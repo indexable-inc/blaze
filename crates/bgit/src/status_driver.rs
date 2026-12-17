@@ -129,82 +129,51 @@ fn dircache_crc32(data: &[u8]) -> u32 {
 impl DirCache {
     fn load(bgit_dir: &Path) -> io::Result<Self> {
         let path = bgit_dir.join("dircache.bgdc");
-        let mut entries = HashMap::new();
-        if let Some(raw) = read_optional(&path)? {
-            if raw.len() < 16
-                || &raw[0..4] != DIRCACHE_MAGIC
-                || u32::from_le_bytes(raw[4..8].try_into().expect("4b")) != DIRCACHE_VERSION
+        // A malformed cache is a miss. Publish entries only after the entire body decodes.
+        let entries = read_optional(&path)?.as_deref().and_then(|raw| {
+            let (body, crc) = raw.split_last_chunk::<4>()?;
+            let (magic, rest) = body.split_first_chunk::<4>()?;
+            let (version, rest) = rest.split_first_chunk::<4>()?;
+            let (count, mut rest) = rest.split_first_chunk::<4>()?;
+            if magic != DIRCACHE_MAGIC || u32::from_le_bytes(*version) != DIRCACHE_VERSION
+                || dircache_crc32(body) != u32::from_le_bytes(*crc)
             {
-                return Ok(Self { path, entries, dirty: false });
+                return None;
             }
-            let body_end = raw.len() - 4;
-            let want_crc = u32::from_le_bytes(raw[body_end..].try_into().expect("4b"));
-            if dircache_crc32(&raw[..body_end]) == want_crc {
-                let count = u32::from_le_bytes(raw[8..12].try_into().expect("4b")) as usize;
-                // Each record takes at least two length bytes and 25 fixed bytes.
-                if count > (body_end - 12) / 27 {
-                    return Ok(Self { path, entries, dirty: false });
-                }
-                let mut pos = 12usize;
-                let mut ok = true;
-                for _ in 0..count {
-                    if pos + 2 > body_end {
-                        ok = false;
-                        break;
-                    }
-                    let dlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-                    pos += 2;
-                    if pos + dlen + 25 > body_end {
-                        ok = false;
-                        break;
-                    }
-                    let Ok(dir) = core::str::from_utf8(&raw[pos..pos + dlen]) else {
-                        ok = false;
-                        break;
-                    };
-                    pos += dlen;
-                    let mtime_ns = u64::from_le_bytes(raw[pos..pos + 8].try_into().expect("8b"));
-                    let ctime_ns =
-                        u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().expect("8b"));
-                    let ino = u64::from_le_bytes(raw[pos + 16..pos + 24].try_into().expect("8b"));
-                    let n_children = raw[pos + 24] as usize;
-                    pos += 25;
-                    if n_children > MAX_SPARSE_CHILDREN {
-                        ok = false;
-                        break;
-                    }
-                    let mut children = Vec::with_capacity(n_children);
-                    for _ in 0..n_children {
-                        if pos + 2 > body_end {
-                            ok = false;
-                            break;
-                        }
-                        let clen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-                        pos += 2;
-                        if pos + clen > body_end {
-                            ok = false;
-                            break;
-                        }
-                        let Ok(cname) = core::str::from_utf8(&raw[pos..pos + clen]) else {
-                            ok = false;
-                            break;
-                        };
-                        pos += clen;
-                        children.push(cname.to_owned());
-                    }
-                    if !ok {
-                        break;
-                    }
-                    entries.insert(
-                        dir.to_owned(),
-                        SparseDirEntry { mtime_ns, ctime_ns, ino, children },
-                    );
-                }
-                if !ok || pos != body_end || entries.len() != count {
-                    entries.clear();
-                }
+            let Ok(count) = usize::try_from(u32::from_le_bytes(*count)) else { return None };
+            if count > rest.len() / 27 {
+                return None;
             }
-        }
+            let mut entries = HashMap::new();
+            for _ in 0..count {
+                let (len, tail) = rest.split_first_chunk::<2>()?;
+                let (dir, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
+                let Ok(dir) = core::str::from_utf8(dir) else { return None };
+                let (mtime, tail) = tail.split_first_chunk::<8>()?;
+                let (ctime, tail) = tail.split_first_chunk::<8>()?;
+                let (ino, tail) = tail.split_first_chunk::<8>()?;
+                let (&n_children, tail) = tail.split_first()?;
+                rest = tail;
+                if usize::from(n_children) > MAX_SPARSE_CHILDREN {
+                    return None;
+                }
+                let mut children = Vec::with_capacity(usize::from(n_children));
+                for _ in 0..n_children {
+                    let (len, tail) = rest.split_first_chunk::<2>()?;
+                    let (name, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
+                    let Ok(name) = core::str::from_utf8(name) else { return None };
+                    children.push(name.to_owned());
+                    rest = tail;
+                }
+                entries.insert(dir.to_owned(), SparseDirEntry {
+                    mtime_ns: u64::from_le_bytes(*mtime),
+                    ctime_ns: u64::from_le_bytes(*ctime),
+                    ino: u64::from_le_bytes(*ino),
+                    children,
+                });
+            }
+            (rest.is_empty() && entries.len() == count).then_some(entries)
+        }).unwrap_or_default();
         Ok(Self { path, entries, dirty: false })
     }
 
@@ -689,24 +658,28 @@ impl NativeGitDriver {
             if let Some(stamps) = stamps_out {
                 for chk in &cached_checks {
                     let dir_str = dirs[chk.slot].path.as_str();
-                    let dir_st = stamps[chk.dir_stamp_idx];
+                    let Some(&dir_st) = stamps.get(chk.dir_stamp_idx) else {
+                        stale_slots.push_in(chk.slot);
+                        continue;
+                    };
                     let entry = self
                         .dircache
                         .as_ref()
                         .and_then(|dc| dc.entries.get(dir_str));
-                    let valid = entry.is_some_and(|e| {
+                    let valid = entry.filter(|e| {
                         CoreKind::of(&dir_st) == CoreKind::Dir
                             && dir_st.mtime_ns > 0
                             && dir_st.mtime_ns == e.mtime_ns
                             && dir_st.ctime_ns == e.ctime_ns
                             && dir_st.ino == e.ino
                     });
-                    if valid {
-                        let e = entry.expect("checked");
+                    if let Some(e) = valid {
                         let mut dl =
                             DirListing::with_capacity(chk.child_count, chk.child_count * 16, alloc);
                         for (k, cname) in e.children.iter().enumerate() {
-                            let cst = stamps[chk.child_start + k];
+                            let cst = *stamps.get(chk.child_start + k).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "short child stamp batch")
+                            })?;
                             let kind = CoreKind::of(&cst);
                             if kind != CoreKind::Gone {
                                 dl.push(cname, stamp_to_file_stat(cst, kind));
@@ -850,10 +823,7 @@ impl NativeGitDriver {
                     continue;
                 }
                 let s = sp.path.as_str();
-                let (dir, leaf) = match s.rfind('/') {
-                    Some(pos) => (&s[..pos], &s[pos + 1..]),
-                    None => ("", s),
-                };
+                let (dir, leaf) = s.rsplit_once('/').unwrap_or(("", s));
                 by_dir.entry(dir).or_default().push((i, leaf));
             }
 
@@ -1118,7 +1088,7 @@ fn run_git_status<'a>(
                 return Ok((status, timing));
             }
             Step::Need(want) => {
-                timing.rounds += 1;
+                timing.rounds = timing.rounds.saturating_add(1);
                 let io0 = Instant::now();
                 let got = match want {
                     Want::ReadFiles(paths) => {
@@ -1302,7 +1272,7 @@ fn run_bgit_only_status<'a>(
         })?;
         add_status_count(&mut timing.list_dirs_count, wave.len());
         timing.list_dirs_us += io0.elapsed().as_micros() as u64;
-        timing.rounds += 1;
+        timing.rounds = timing.rounds.saturating_add(1);
 
         for ((dir, collapsed, tracked_only), maybe_listing) in wave.into_iter().zip(listings) {
             let Some(listing) = maybe_listing else {
@@ -1443,13 +1413,9 @@ fn run_bgit_only_status<'a>(
             let mut handles = Vec::new();
             for chunk in to_hash.chunks(chunk_sz) {
                 let compare = &compare;
-                handles.push(s.spawn(move || compare(chunk)));
+                handles.push(std::thread::Builder::new().spawn_scoped(s, move || compare(chunk)));
             }
-            let mut all = Vec::new();
-            for h in handles {
-                all.extend(h.join().map_err(|_| io::Error::other("status hash worker panicked"))??);
-            }
-            Ok(all)
+            crate::join_workers(handles, "status hash worker panicked")
         })?
     } else {
         compare(&to_hash)?

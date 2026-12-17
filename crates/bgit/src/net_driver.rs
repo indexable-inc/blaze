@@ -43,19 +43,19 @@ pub(crate) fn serve_http<'a>(bind_addr: &str, repo_root: &Path, alloc: Alloc<'a>
     let mut store = open_or_infect(repo_root, alloc)?;
     let listener = TcpListener::bind(bind_addr)?;
     let local = listener.local_addr()?;
-    println!("bgit-http listening on http://{local}/repo.git (objects={})", store.object_count());
+    writeln!(io::stdout(), "bgit-http listening on http://{local}/repo.git (objects={})", store.object_count())?;
     io::stdout().flush()?;
 
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("accept error: {e}");
+                writeln!(io::stderr(), "accept error: {e}")?;
                 continue;
             }
         };
         if let Err(e) = handle_http_conn(&mut stream, &mut store, alloc) {
-            eprintln!("request error: {e}");
+            writeln!(io::stderr(), "request error: {e}")?;
         }
     }
     Ok(())
@@ -82,11 +82,12 @@ fn handle_http_conn<'a>(
                 if n == 0 {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete HTTP request"));
                 }
-                if buf.len() > (256 << 20) + (64 << 20) - n {
+                let bytes = chunk.get(..n).ok_or_else(|| io::Error::other("invalid HTTP read count"))?;
+                if buf.len().saturating_add(bytes.len()) > (256 << 20) + (64 << 20) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP request exceeds wire limit"));
                 }
                 with alloc = alloc {
-                    buf.extend_from_slice(&chunk[..n]);
+                    buf.extend_from_slice(bytes);
                 }
             }
             Err(e) => {
@@ -416,11 +417,12 @@ pub(crate) fn remote_ls_remote<'a>(
     defer {
         if let Some(c) = client.take() {
             if let Err(e) = c.close() {
-                eprintln!("bgit: closing failed upload-pack session: {e}");
+                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
             }
         }
     }
-    let refs = client.as_mut().expect("upload-pack client open").ls_refs(&[], alloc)?;
+    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+    let refs = session.ls_refs(&[], alloc)?;
     for r in &refs {
         match r.oid {
             Some(oid) => writeln!(out, "{oid}\t{}", r.name.as_str())?,
@@ -458,7 +460,7 @@ pub(crate) fn remote_clone<'a>(
     defer {
         if let Some(c) = client.take() {
             if let Err(e) = c.close() {
-                eprintln!("bgit: closing failed upload-pack session: {e}");
+                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
             }
         }
     }
@@ -471,8 +473,9 @@ pub(crate) fn remote_clone<'a>(
     } else {
         &[]
     };
-    let remote_refs = client.as_mut().expect("upload-pack client open").ls_refs(prefixes, alloc)?;
-    let proto = client.as_ref().expect("upload-pack client open").proto_label();
+    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+    let remote_refs = session.ls_refs(prefixes, alloc)?;
+    let proto = session.proto_label();
 
     let mut head_sym = None;
     let mut head_oid: Option<Oid> = None;
@@ -493,11 +496,8 @@ pub(crate) fn remote_clone<'a>(
 
     let mut store = BgitDiskStore::init(dest_dir, alloc)?;
     let shallow = params.depth.map(|_| store.bgit_dir.join("shallow"));
-    let unpacked_count = client
-        .as_mut()
-        .expect("upload-pack client open")
-        .fetch_into_store(&wants, &[], params, shallow.as_deref(), &mut store, alloc)?;
-    let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
+    let unpacked_count = session.fetch_into_store(&wants, &[], params, shallow.as_deref(), &mut store, alloc)?;
+    let reconnects = session.reconnects();
     if let Some(c) = client.take() {
         c.close()?;
     }
@@ -606,15 +606,13 @@ pub(crate) fn remote_fetch<'a>(
     defer {
         if let Some(c) = client.take() {
             if let Err(e) = c.close() {
-                eprintln!("bgit: closing failed upload-pack session: {e}");
+                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
             }
         }
     }
-    let remote_refs = client
-        .as_mut()
-        .expect("upload-pack client open")
-        .ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
-    let proto = client.as_ref().expect("upload-pack client open").proto_label();
+    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+    let remote_refs = session.ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
+    let proto = session.proto_label();
 
     let mut store = open_or_infect(repo_root, alloc)?;
     let mut local_refs = Scratch::new_in(alloc);
@@ -630,11 +628,8 @@ pub(crate) fn remote_fetch<'a>(
         WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid).filter(|oid| !store.has_object(oid)))
     };
 
-    let unpacked_count = client
-        .as_mut()
-        .expect("upload-pack client open")
-        .fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
-    let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
+    let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
+    let reconnects = session.reconnects();
     if let Some(c) = client.take() {
         c.close()?;
     }
@@ -762,11 +757,12 @@ pub(crate) fn remote_push<'a>(
             defer {
                 if let Some(s) = ssh.take() {
                     if let Err(e) = s.finish(false) {
-                        eprintln!("bgit: closing failed receive-pack session: {e}");
+                        let _ = writeln!(io::stderr(), "bgit: closing failed receive-pack session: {e}");
                     }
                 }
             }
-            let advert_bytes = ssh.as_mut().expect("ssh session open").read_pkt_until_flush()?;
+            let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
+            let advert_bytes = session.read_pkt_until_flush()?;
             let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
@@ -802,8 +798,8 @@ pub(crate) fn remote_push<'a>(
             )
             .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
 
-            ssh.as_mut().expect("ssh session open").write_all(&push_req)?;
-            let push_resp = ssh.as_mut().expect("ssh session open").read_to_end()?;
+            session.write_all(&push_req)?;
+            let push_resp = session.read_to_end()?;
             if let Some(s) = ssh.take() {
                 s.finish(false)?;
             }
@@ -829,7 +825,7 @@ fn report_push_result<'a>(
             report.unpack_message.as_str()
         )));
     }
-    if report.refs.len() != 1 || report.refs[0].name.as_str() != expected_ref {
+    if report.refs.len() != 1 || report.refs.first().map(|r| r.name.as_str()) != Some(expected_ref) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("expected a single push status for {expected_ref}"),

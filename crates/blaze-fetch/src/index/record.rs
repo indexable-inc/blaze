@@ -178,6 +178,7 @@ pub(crate) struct Table<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct TooLarge {
     pub(crate) len: u64,
+    pub(crate) most: u64,
 }
 
 impl<'a> Table<'a> {
@@ -226,21 +227,26 @@ impl<'a> Table<'a> {
         validator: Validator<'_>,
         alloc: Alloc<'a>,
     ) -> Result<Vec<u8, Alloc<'a>>, TooLarge> {
-        let name = self.plain(name);
         let (kind, validator) = match validator {
-            Validator::None => (VALIDATOR_NONE, Span::NONE),
-            Validator::Etag(text) => (VALIDATOR_ETAG, self.plain(text)),
-            Validator::LastModified(text) => (VALIDATOR_LAST_MODIFIED, self.plain(text)),
+            Validator::None => (VALIDATOR_NONE, None),
+            Validator::Etag(text) => (VALIDATOR_ETAG, Some(text)),
+            Validator::LastModified(text) => (VALIDATOR_LAST_MODIFIED, Some(text)),
         };
-        let total = HEADER as u64
-            + (order.len() * VERSION_ROW) as u64
-            + (self.deps.len() * DEP_ROW) as u64
-            + (self.features.len() * FEATURE_ROW) as u64
-            + (self.values.len() * VALUE) as u64
+        // Name and validator are outside the file's byte limit. Check the
+        // complete allocation before appending either to the string pool.
+        let body = HEADER as u64
+            + order.len() as u64 * VERSION_ROW as u64
+            + self.deps.len() as u64 * DEP_ROW as u64
+            + self.features.len() as u64 * FEATURE_ROW as u64
+            + self.values.len() as u64 * VALUE as u64
             + self.strings.len() as u64;
-        if self.strings.len() as u64 >= u64::from(NONE_AT) || total > u64::from(u32::MAX) {
-            return Err(TooLarge { len: total });
+        let total = body.saturating_add(name.len() as u64).saturating_add(validator.map_or(0, str::len) as u64);
+        let most = u64::from(u32::MAX).min(isize::MAX as u64);
+        if total > most {
+            return Err(TooLarge { len: total, most });
         }
+        let name = self.plain(name);
+        let validator = validator.map_or(Span::NONE, |text| self.plain(text));
         let mut out = Vec::with_capacity_in(total as usize, alloc);
         out.extend_from_slice(&MAGIC);
         out.push(FORMAT);

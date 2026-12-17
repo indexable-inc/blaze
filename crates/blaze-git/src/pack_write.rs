@@ -326,6 +326,9 @@ pub fn assemble_pack_from_chunks<'a>(
         }
     }
     let count = pack_count(total_entries, most_objects)?;
+    if total_entries > isize::MAX as usize / core::mem::size_of::<WrittenPackEntry>() {
+        return Err(pack_error(8, ErrorKind::BudgetExceeded));
+    }
     out.try_reserve(total_bytes).map_err(|_| pack_error(0, ErrorKind::BudgetExceeded))?;
 
     out.extend_from_slice(b"PACK");
@@ -499,8 +502,11 @@ pub fn encode_loose_object<'a>(
     };
     let mut len_buf = [0u8; 24];
     let len_slice = format_usize_dec(body.len(), &mut len_buf);
+    let raw_len = body.len().checked_add(kind_str.len() + len_slice.len() + 2)
+        .filter(|len| *len <= isize::MAX as usize)
+        .ok_or(pack_error(0, ErrorKind::BudgetExceeded))?;
     let raw = with alloc = alloc {
-        let mut raw = Scratch::with_capacity(kind_str.len() + 1 + len_slice.len() + 1 + body.len());
+        let mut raw = Scratch::with_capacity(raw_len);
         raw.extend_from_slice(kind_str);
         raw.push(b' ');
         raw.extend_from_slice(len_slice);

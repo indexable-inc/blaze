@@ -184,7 +184,7 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
     use crate::http::{Clock, HttpBucket};
     let start = std::time::Instant::now();
     let since_start = || start.elapsed();
-    let unix_s = || now_s + start.elapsed().as_secs();
+    let unix_s = || now_s.saturating_add(start.elapsed().as_secs());
     let clock = Clock { since_start: &since_start, unix_s: &unix_s };
     let (alloc, shared) = (heap.alloc(), heap.shared());
     let connect: Connect<'_, '_, 'a> = &mut |settings: &Settings<'a>| {

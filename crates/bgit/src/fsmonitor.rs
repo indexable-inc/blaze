@@ -269,37 +269,37 @@ impl CachedPromptStatus {
         self.changed_samples.clear();
         for e in &self.entries {
             if e.unmerged {
-                c.conflicted += 1;
+                c.conflicted = c.conflicted.saturating_add(1);
                 if self.changed_samples.len() < 24 {
                     self.changed_samples.push((e.path.clone(), ChangeKind::Conflicted));
                 }
                 continue;
             }
             if e.index == FileStatus::Untracked && e.worktree == FileStatus::Untracked {
-                c.untracked += 1;
+                c.untracked = c.untracked.saturating_add(1);
                 if self.changed_samples.len() < 24 {
                     self.changed_samples.push((e.path.clone(), ChangeKind::Untracked));
                 }
                 continue;
             }
             match e.index {
-                FileStatus::Added => c.staged_added += 1,
-                FileStatus::Modified => c.staged_modified += 1,
-                FileStatus::Deleted => c.staged_deleted += 1,
-                FileStatus::TypeChanged => c.staged_typechanged += 1,
+                FileStatus::Added => c.staged_added = c.staged_added.saturating_add(1),
+                FileStatus::Modified => c.staged_modified = c.staged_modified.saturating_add(1),
+                FileStatus::Deleted => c.staged_deleted = c.staged_deleted.saturating_add(1),
+                FileStatus::TypeChanged => c.staged_typechanged = c.staged_typechanged.saturating_add(1),
                 FileStatus::Unmodified | FileStatus::Untracked | FileStatus::Unmerged => {}
             }
             let kind = match e.worktree {
                 FileStatus::Modified => {
-                    c.modified += 1;
+                    c.modified = c.modified.saturating_add(1);
                     ChangeKind::Modified
                 }
                 FileStatus::Deleted => {
-                    c.deleted += 1;
+                    c.deleted = c.deleted.saturating_add(1);
                     ChangeKind::Deleted
                 }
                 FileStatus::TypeChanged => {
-                    c.typechanged += 1;
+                    c.typechanged = c.typechanged.saturating_add(1);
                     ChangeKind::Modified
                 }
                 FileStatus::Unmodified
@@ -591,7 +591,8 @@ impl RepoMonitor {
             let entries = load_index(&self.root, alloc)?;
             self.cached_index = Some(CachedIndex { sig, entries });
         }
-        Ok(&self.cached_index.as_ref().expect("populated").entries)
+        self.cached_index.as_ref().map(|ci| &ci.entries)
+            .ok_or_else(|| io::Error::other("missing fsmonitor index after load"))
     }
 }
 
@@ -942,14 +943,10 @@ pub(crate) fn try_cached_status<'a>(
     let mut merged = Vec::with_capacity(old.len() + updates.len());
     let mut prior = old.drain(..).peekable();
     for (path, worktree) in updates {
-        while prior.peek().is_some_and(|e| e.path < path) {
-            merged.push(prior.next().expect("peeked entry"));
+        while let Some(entry) = prior.next_if(|e| e.path < path) {
+            merged.push(entry);
         }
-        let index = if prior.peek().is_some_and(|e| e.path == path) {
-            prior.next().expect("peeked entry").index
-        } else {
-            FileStatus::Unmodified
-        };
+        let index = prior.next_if(|e| e.path == path).map_or(FileStatus::Unmodified, |e| e.index);
         if index != FileStatus::Unmodified || worktree != FileStatus::Unmodified {
             merged.push(CachedStatusEntry { path, index, worktree, unmerged: false });
         }

@@ -105,11 +105,13 @@ impl<'a> CacheTree<'a> {
         find_child(&self.nodes, index_bytes, parent_idx, name)
     }
 
-    /// Name slice of `node_idx` in `index_bytes`.
+    /// Name slice of `node_idx` in `index_bytes`, empty for an invalid node or span.
     #[inline]
     pub fn name<'b>(&self, index_bytes: &'b [u8], node_idx: u32) -> &'b [u8] {
-        let node = self.nodes[node_idx as usize];
-        &index_bytes[node.name_start as usize..(node.name_start + node.name_len) as usize]
+        let Some(node) = self.nodes.get(node_idx as usize) else { return &[] };
+        index_bytes.get(node.name_start as usize..)
+            .and_then(|tail| tail.get(..node.name_len as usize))
+            .unwrap_or_default()
     }
 }
 
@@ -224,19 +226,21 @@ pub struct IndexView<'a> {
 
 impl<'a> IndexView<'a> {
     #[inline]
-    fn path_slice(&self, start: u32, len: u32) -> &'a [u8] {
+    fn path_slice(&self, start: u32, len: u32) -> Option<&'a [u8]> {
         let bytes = if self.is_v4 { self.v4_paths } else { self.raw };
-        &bytes[start as usize..start as usize + len as usize]
+        bytes.get(start as usize..)?.get(..len as usize)
     }
 
+    /// Returns an empty path for a span outside this view.
     #[inline]
     pub fn path_bytes(&self, entry: &IndexEntry) -> &'a [u8] {
-        self.path_slice(entry.path_start, entry.path_len)
+        self.path_slice(entry.path_start, entry.path_len).unwrap_or_default()
     }
 
+    /// Returns an empty path for a span outside this view.
     #[inline]
     pub fn conflict_path_bytes(&self, entry: &ConflictEntry) -> &'a [u8] {
-        self.path_slice(entry.path_start, entry.path_len)
+        self.path_slice(entry.path_start, entry.path_len).unwrap_or_default()
     }
 
     #[inline]
@@ -249,7 +253,7 @@ impl<'a> IndexView<'a> {
 
     #[inline]
     pub fn path_str(&self, entry: &IndexEntry) -> Option<&'a str> {
-        core::str::from_utf8(self.path_bytes(entry)).ok()
+        core::str::from_utf8(self.path_slice(entry.path_start, entry.path_len)?).ok()
     }
 
     pub fn find_entry(&self, path: &[u8]) -> Option<usize> {
@@ -326,15 +330,17 @@ impl<'a> OwnedIndex<'a> {
 }
 
 #[inline]
-fn be32(bytes: &[u8], at: usize) -> Option<u32> {
-    let slice = bytes.get(at..at + 4)?;
-    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+fn be32(bytes: &[u8], at: usize) -> Result<u32, GitError> {
+    let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    let word = tail.first_chunk().ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u32::from_be_bytes(*word))
 }
 
 #[inline]
-fn be16(bytes: &[u8], at: usize) -> Option<u16> {
-    let slice = bytes.get(at..at + 2)?;
-    Some(u16::from_be_bytes([slice[0], slice[1]]))
+fn be16(bytes: &[u8], at: usize) -> Result<u16, GitError> {
+    let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    let word = tail.first_chunk().ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u16::from_be_bytes(*word))
 }
 
 #[inline]
@@ -359,11 +365,11 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     if bytes.len() < 12 + 20 || &bytes[..4] != b"DIRC" {
         return Err(err(0, ErrorKind::Malformed));
     }
-    let version = be32(bytes, 4).ok_or_else(|| err(4, ErrorKind::Malformed))?;
+    let version = be32(bytes, 4)?;
     if !(2..=4).contains(&version) {
         return Err(err(4, ErrorKind::UnsupportedVersion(version)));
     }
-    let count = be32(bytes, 8).ok_or_else(|| err(8, ErrorKind::Malformed))?;
+    let count = be32(bytes, 8)?;
     if count > limits.most_index_entries {
         return Err(err(8, ErrorKind::TooManyEntries { count, most: limits.most_index_entries }));
     }
@@ -407,18 +413,18 @@ fn parse_index_body<'i, 'a>(
         if start + 62 > end {
             return Err(err(start, ErrorKind::Malformed));
         }
-        let ctime_sec = be32(bytes, start).unwrap();
-        let ctime_nsec = be32(bytes, start + 4).unwrap();
-        let mtime_sec = be32(bytes, start + 8).unwrap();
-        let mtime_nsec = be32(bytes, start + 12).unwrap();
-        let dev = be32(bytes, start + 16).unwrap();
-        let ino = be32(bytes, start + 20).unwrap();
-        let mode = be32(bytes, start + 24).unwrap();
-        let uid = be32(bytes, start + 28).unwrap();
-        let gid = be32(bytes, start + 32).unwrap();
-        let size = be32(bytes, start + 36).unwrap();
-        let oid = Oid(bytes[start + 40..start + 60].try_into().expect("20 bytes"));
-        let flags = be16(bytes, start + 60).unwrap();
+        let ctime_sec = be32(bytes, start)?;
+        let ctime_nsec = be32(bytes, start + 4)?;
+        let mtime_sec = be32(bytes, start + 8)?;
+        let mtime_nsec = be32(bytes, start + 12)?;
+        let dev = be32(bytes, start + 16)?;
+        let ino = be32(bytes, start + 20)?;
+        let mode = be32(bytes, start + 24)?;
+        let uid = be32(bytes, start + 28)?;
+        let gid = be32(bytes, start + 32)?;
+        let size = be32(bytes, start + 36)?;
+        let oid = Oid(*bytes[start + 40..end].first_chunk().ok_or_else(|| err(start, ErrorKind::Malformed))?);
+        let flags = be16(bytes, start + 60)?;
 
         let assume_valid = flags & 0x8000 != 0;
         let has_extended = flags & 0x4000 != 0;
@@ -432,7 +438,7 @@ fn parse_index_body<'i, 'a>(
             if version < 3 || at + 2 > end {
                 return Err(err(start, ErrorKind::Malformed));
             }
-            let ext = be16(bytes, at).unwrap();
+            let ext = be16(bytes, at)?;
             if ext & !0x6000 != 0 {
                 return Err(err(at, ErrorKind::Malformed));
             }
@@ -563,7 +569,7 @@ fn parse_index_body<'i, 'a>(
             return Err(err(at, ErrorKind::Malformed));
         }
         let sig = &bytes[at..at + 4];
-        let ext_len = be32(bytes, at + 4).unwrap() as usize;
+        let ext_len = be32(bytes, at + 4)? as usize;
         let data_start = at + 8;
         let Some(data_end) = data_start.checked_add(ext_len) else {
             return Err(err(at, ErrorKind::Malformed));
@@ -651,10 +657,7 @@ fn parse_cache_tree<'a>(
         pos += nl + 1;
 
         let oid = if entry_count >= 0 {
-            if pos + 20 > end {
-                return Err(err(pos, ErrorKind::Malformed));
-            }
-            let o = Oid(bytes[pos..pos + 20].try_into().expect("20 bytes"));
+            let o = Oid(*bytes[pos..end].first_chunk().ok_or_else(|| err(pos, ErrorKind::Malformed))?);
             pos += 20;
             Some(o)
         } else {

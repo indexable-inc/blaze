@@ -347,9 +347,9 @@ impl<'p, 'a> Push<'p, 'a> {
     }
 
     /// The op for a queued `doing`, its bytes copied only now.
-    fn op_for(&self, doing: &Doing) -> Op<'a> {
+    fn op_for(&self, doing: &Doing) -> Result<Op<'a>, Failure<'a>> {
         let alloc = self.alloc;
-        match *doing {
+        Ok(match *doing {
             Doing::KeyList => Op::Put { name: self.keys_object(), bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
             Doing::ReadKeyList => Op::Get { name: self.keys_object(), range: None, most: crate::trust::KEY_LIST_MOST },
             Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i) },
@@ -357,17 +357,22 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Begin(i, _) => Op::Begin { name: self.seg_object(i) },
             Doing::Part(i, n) => {
                 let bytes = self.segs[i].bytes;
-                let at = (n as usize - 1) * self.part;
-                let upload = self.uploads[&i].0.clone();
-                Op::Part { name: self.seg_object(i), upload, number: n, bytes: Vec::from_slice_in(&bytes[at..at + self.part.min(bytes.len() - at)], alloc) }
+                let name = self.seg_object(i);
+                let part = (n as usize).checked_sub(1)
+                    .and_then(|index| index.checked_mul(self.part))
+                    .and_then(|at| bytes.get(at..at.saturating_add(self.part).min(bytes.len())))
+                    .ok_or_else(|| refused(&name, None, Why::Malformed("invalid multipart range")))?;
+                let upload = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?.0.clone();
+                Op::Part { name, upload, number: n, bytes: Vec::from_slice_in(part, alloc) }
             }
             Doing::Finish(i) => {
-                let (upload, etags, _) = &self.uploads[&i];
+                let name = self.seg_object(i);
+                let (upload, etags, _) = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
                 let mut parts = Vec::with_capacity_in(etags.len(), alloc);
                 for (n, etag) in (1..=u32::MAX).zip(etags.iter()) {
-                    parts.push((n, etag.clone().expect("every part done before finish")));
+                    parts.push((n, etag.clone().ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart etag")))?));
                 }
-                Op::Finish { name: self.seg_object(i), upload: upload.clone(), parts, cond: Cond::Absent }
+                Op::Finish { name, upload: upload.clone(), parts, cond: Cond::Absent }
             }
             Doing::PutStatement(i) => {
                 let seg = &self.segs[i];
@@ -390,21 +395,23 @@ impl<'p, 'a> Push<'p, 'a> {
                 let name = bundle.id.object(self.namespace).expect("named in new");
                 Op::Put { name, bytes: manifest.clone(), cond: Cond::Any }
             }
-            Doing::PutShard | Doing::PutSketch(..) | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => unreachable!("asked directly, never queued"),
-        }
+            Doing::PutShard | Doing::PutSketch(..) | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => {
+                return Err(refused(&self.root_object, None, Why::Malformed("direct request in upload queue")));
+            }
+        })
     }
 
-    fn flush(&mut self, now: u64, out: &mut Asks<'a>) {
+    fn flush(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
         while self.pending.len() < IN_FLIGHT {
             let Some(doing) = self.queue.pop_front() else { break };
-            let op = self.op_for(&doing);
-            self.report.bytes_put += op.sends();
-            self.pending.ask(out, now, op, doing);
+            let op = self.op_for(&doing)?;
+            self.ask(now, out, op, doing);
         }
+        Ok(())
     }
 
     fn ask(&mut self, now: u64, out: &mut Asks<'a>, op: Op<'a>, doing: Doing) {
-        self.report.bytes_put += op.sends();
+        self.report.bytes_put = self.report.bytes_put.saturating_add(op.sends());
         self.pending.ask(out, now, op, doing);
     }
 
@@ -482,10 +489,14 @@ impl<'p, 'a> Push<'p, 'a> {
             },
             Doing::Part(i, n) => match reply {
                 Reply::Done { etag } => {
-                    let (_, etags, remaining) = self.uploads.get_mut(&i).expect("begun");
-                    etags[n as usize - 1] = Some(etag);
-                    // Pending consumes each part's ticket exactly once.
-                    *remaining -= 1;
+                    let name = self.seg_object(i);
+                    let (_, etags, remaining) = self.uploads.get_mut(&i)
+                        .ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
+                    let slot = (n as usize).checked_sub(1).and_then(|index| etags.as_mut_slice().get_mut(index))
+                        .ok_or_else(|| refused(&name, None, Why::Malformed("invalid multipart number")))?;
+                    *remaining = remaining.checked_sub(1)
+                        .ok_or_else(|| refused(&name, None, Why::Malformed("excess multipart reply")))?;
+                    *slot = Some(etag);
                     if *remaining == 0 {
                         self.queue.push_back(Doing::Finish(i));
                     }
@@ -615,7 +626,7 @@ impl<'p, 'a> Push<'p, 'a> {
         let bytes = root.encode(self.signer, self.alloc);
         self.root_digest = Some(shard::root_digest(&bytes));
         let cond = match (&self.seen, self.cas && !crate::planted(crate::Plant::IgnoreCas)) {
-            (_, false) => Cond::Any,
+            (Some(_) | None, false) => Cond::Any,
             (Some(seen), true) => Cond::Matches(seen.etag.clone()),
             (None, true) => Cond::Absent,
         };
@@ -628,7 +639,7 @@ impl<'p, 'a> Push<'p, 'a> {
     /// merged; the run finished when the older run is done.
     fn merge_step(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
         let (generation, alloc) = (self.generation, self.alloc);
-        let m = self.merging.as_mut().expect("merging");
+        let m = self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?;
         if m.i == m.older.shards().len() {
             let carry = mem::replace(&mut m.carry, Vec::new_in(alloc));
             let mut shards = mem::replace(&mut m.out, Vec::new_in(alloc));
@@ -674,7 +685,8 @@ impl<'p, 'a> Push<'p, 'a> {
             }
             return Ok(());
         }
-        let older_entries = m.loaded.remove(&(true, older.digest)).expect("loaded");
+        let older_entries = m.loaded.remove(&(true, older.digest))
+            .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing older merge shard")))?;
         if let Some(limit) = hi {
             if older_entries.last().is_some_and(|it| it.key >= limit) {
                 return Err(refused(&self.root_object, None, Why::Malformed("overlapping older shards")));
@@ -683,7 +695,8 @@ impl<'p, 'a> Push<'p, 'a> {
         let mut newer_entries: Vec<Entry, Alloc<'a>> = Vec::new_in(alloc);
         for j in first..end {
             let key = (false, m.newer.shards()[j].digest);
-            let entries = &m.loaded[&key];
+            let entries = m.loaded.get(&key)
+                .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing newer merge shard")))?;
             let next = m.newer.covers(j).1;
             if let Some(limit) = next {
                 if entries.last().is_some_and(|it| it.key >= limit) {
@@ -698,7 +711,7 @@ impl<'p, 'a> Push<'p, 'a> {
             }
         }
         let (mut a, mut b) = (0, 0);
-        while a < older_entries.len() || b < newer_entries.len() {
+        loop {
             let take_newer = match (older_entries.get(a), newer_entries.get(b)) {
                 (Some(o), Some(n)) if o.key == n.key => {
                     if o.value != n.value {
@@ -710,7 +723,7 @@ impl<'p, 'a> Push<'p, 'a> {
                 (Some(o), Some(n)) => n.key < o.key,
                 (None, Some(_)) => true,
                 (Some(_), None) => false,
-                (None, None) => unreachable!("the loop's condition"),
+                (None, None) => break,
             };
             if take_newer {
                 m.carry.push(newer_entries[b]);
@@ -728,7 +741,7 @@ impl<'p, 'a> Push<'p, 'a> {
             let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..full_len).collect_in(alloc);
             for part in shard::cut(&full) {
                 let shard = self.put_shard(now, out, generation, part);
-                self.merging.as_mut().expect("merging").out.push(shard);
+                self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?.out.push(shard);
             }
         }
         Ok(())
@@ -737,7 +750,7 @@ impl<'p, 'a> Push<'p, 'a> {
     /// Moves on once nothing is pending or queued.
     fn advance(&mut self, now: u64, out: &mut Asks<'a>) -> Result<bool, Failure<'a>> {
         loop {
-            self.flush(now, out);
+            self.flush(now, out)?;
             if !self.pending.is_empty() {
                 return Ok(false);
             }

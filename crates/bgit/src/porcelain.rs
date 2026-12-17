@@ -38,6 +38,7 @@ use crate::{
     },
     net_driver::{FetchParams, remote_fetch},
     remote_transport::looks_like_remote_url,
+    required_positional,
     worktree_driver::{on_branch_merged, refresh_bgit_if_git_refs_newer},
 };
 
@@ -282,7 +283,7 @@ pub(crate) fn cmd_branch<'a>(
                 (cur, (*new_name).to_owned())
             }
             [old_name, new_name] => ((*old_name).to_owned(), (*new_name).to_owned()),
-            _ => {
+            [] | [_, _, _, ..] => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "usage: bgit branch -m [<old>] <new>",
@@ -332,8 +333,8 @@ pub(crate) fn cmd_branch<'a>(
     }
 
     // Create branch when positional(s) are given without `--list`.
-    if !list_flag && !pos.is_empty() {
-        let name = pos[0].strip_prefix("refs/heads/").unwrap_or(pos[0]);
+    if let (false, Some(&first)) = (list_flag, pos.first()) {
+        let name = first.strip_prefix("refs/heads/").unwrap_or(first);
         let start = pos.get(1).copied().unwrap_or("HEAD");
         let full = format!("refs/heads/{name}");
         if !valid_ref_name(&full) {
@@ -421,7 +422,8 @@ pub(crate) fn cmd_branch<'a>(
                 }
             }
         }
-        let max_w = local.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        // Dynamic fmt widths fit in u16. Limit padding only, never the name.
+        let max_w = local.iter().map(|(n, _)| n.len()).max().unwrap_or(0).min(usize::from(u16::MAX));
         for (name, oid) in &local {
             let is_cur = active.as_deref() == Some(name.as_str());
             if verbose > 0 {
@@ -457,7 +459,7 @@ pub(crate) fn cmd_branch<'a>(
                     io.out,
                     "  {red}{label:<w$}{reset} {dim}{}{reset} {subj}",
                     ShortOid::from_oid(*oid, 7),
-                    w = max_w + if all { 8 } else { 0 }
+                    w = (max_w + if all { 8 } else { 0 }).min(usize::from(u16::MAX))
                 )?;
             } else {
                 writeln!(io.out, "  {red}{label}{reset}")?;
@@ -487,14 +489,13 @@ pub(crate) fn cmd_checkout<'a>(
 
     // Path checkout mode (`bgit checkout -- <path>...` or `bgit checkout <rev> -- <path>...`
     // or `bgit checkout <existing_file>` when no branch/create flag is active).
-    if create.is_none() && force_create.is_none() && !detach && !pos.is_empty() {
-        let first = pos[0];
+    if let (None, None, false, Some((&first, rest))) = (create, force_create, detach, pos.split_first()) {
         let rev_exists = store.resolve_commit(first).map_err(|e| io::Error::other(format!("{e}")))?.is_some();
         if !rev_exists {
             // Treat all positionals as working-tree paths to restore from index!
             return restore_paths_inner(&repo_root, &store, cwd, None, false, true, pos, alloc, io);
         }
-        if pos.len() > 1 {
+        if !rest.is_empty() {
             // `bgit checkout <rev> <path>...` -> restore paths from `<rev>` into both index & worktree.
             return restore_paths_inner(
                 &repo_root,
@@ -503,7 +504,7 @@ pub(crate) fn cmd_checkout<'a>(
                 Some(first),
                 true,
                 true,
-                &pos[1..],
+                rest,
                 alloc,
                 io,
             );
@@ -616,18 +617,16 @@ fn switch_or_checkout_branch<'a>(
     };
 
     let branch_ref = format!("refs/heads/{target}");
-    let is_local_branch = !detach
-        && valid_ref_name(&branch_ref)
-        && store
-            .resolve_ref(&branch_ref)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-            .is_some();
-
-    let target_oid = if is_local_branch {
+    let local_oid = if !detach && valid_ref_name(&branch_ref) {
         store
             .resolve_ref(&branch_ref)
             .map_err(|e| io::Error::other(format!("{e}")))?
-            .expect("verified above")
+    } else {
+        None
+    };
+
+    let target_oid = if let Some(oid) = local_oid {
+        oid
     } else {
         store
             .resolve_commit(target)
@@ -646,7 +645,7 @@ fn switch_or_checkout_branch<'a>(
     let new_idx = index_from_flat_tree(repo_root, &new_flat);
     write_index(repo_root, &new_idx)?;
 
-    if is_local_branch {
+    if local_oid.is_some() {
         let sym = RefTarget::Symbolic(Text::from_str_in(&branch_ref, alloc));
         update_head_target(store, repo_root, &sym, alloc)?;
         writeln!(io.err, "Switched to branch '{target}'")?;
@@ -726,17 +725,17 @@ fn stage_tracked_updates<'a>(
     index: &mut BTreeMap<String, WritableIndexEntry>,
     filters: &[String],
 ) -> io::Result<bool> {
-    let keys: Vec<String> = index
-        .keys()
-        .filter(|p| path_matches_filters(p, filters))
-        .cloned()
+    let keys: Vec<_> = index
+        .iter()
+        .filter(|(p, _)| path_matches_filters(p, filters))
+        .map(|(path, entry)| (path.clone(), entry.mode))
         .collect();
     let matched = !keys.is_empty();
-    for rel in keys {
+    for (rel, mode) in keys {
         match worktree_target(repo_root, &rel).and_then(fs::symlink_metadata) {
             Ok(meta) if meta.is_dir() => {
                 // A submodule's directory represents its recorded commit.
-                if index[&rel].mode != 0o160000 {
+                if mode != 0o160000 {
                     index.remove(&rel);
                 }
             }
@@ -959,8 +958,8 @@ fn summarize_changed_entries<'a>(
             old_b.as_deref().unwrap_or(b""),
             new_b.as_deref().unwrap_or(b""),
         );
-        total_ins += ins;
-        total_del += del;
+        total_ins = total_ins.checked_add(ins).ok_or_else(|| io::Error::other("insertion count overflow"))?;
+        total_del = total_del.checked_add(del).ok_or_else(|| io::Error::other("deletion count overflow"))?;
     }
     Ok((changed.len(), total_ins, total_del))
 }
@@ -995,11 +994,10 @@ fn collect_dirty_worktree_entries<'a>(
     }
     let chunk_sz = candidates.len().div_ceil(workers);
     let chunks: Vec<&[&WritableIndexEntry]> = candidates.chunks(chunk_sz).collect();
-    let mut out = Vec::new();
-    std::thread::scope(|s| -> io::Result<()> {
+    std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            handles.push(s.spawn(move || {
+            handles.push(std::thread::Builder::new().spawn_scoped(s, move || {
                 let mut local = Vec::new();
                 for &e in chunk {
                     if let Some(d) = check_worktree_entry_dirty(repo_root, e)? {
@@ -1009,12 +1007,8 @@ fn collect_dirty_worktree_entries<'a>(
                 Ok::<_, io::Error>(local)
             }));
         }
-        for h in handles {
-            out.extend(h.join().map_err(|_| io::Error::other("diff stat worker panicked"))??);
-        }
-        Ok(())
-    })?;
-    Ok(out)
+        crate::join_workers(handles, "diff stat worker panicked")
+    })
 }
 
 /// Returns `None` if working-tree file is identical to index entry `e`, or `Some(Option<bytes>)`
@@ -1201,15 +1195,15 @@ pub(crate) fn cmd_diff<'a>(
             .map_err(|e| io::Error::other(format!("{e}")))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown rev `{b_s}`")))?;
         Some((read_commit_tree(&store, a_oid, alloc)?, read_commit_tree(&store, b_oid, alloc)?))
-    } else if revs.len() == 2 {
+    } else if let [a, b] = revs.as_slice() {
         let a_oid = store
-            .resolve_commit(&revs[0])
+            .resolve_commit(a)
             .map_err(|e| io::Error::other(format!("{e}")))?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown rev `{}`", revs[0])))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown rev `{a}`")))?;
         let b_oid = store
-            .resolve_commit(&revs[1])
+            .resolve_commit(b)
             .map_err(|e| io::Error::other(format!("{e}")))?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown rev `{}`", revs[1])))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown rev `{b}`")))?;
         Some((read_commit_tree(&store, a_oid, alloc)?, read_commit_tree(&store, b_oid, alloc)?))
     } else {
         None
@@ -1364,9 +1358,9 @@ fn write_diffstat(
     let mut tot_ins = 0usize;
     let mut tot_del = 0usize;
     for (p, ins, del) in rows {
-        tot_ins += *ins;
-        tot_del += *del;
-        let tot = ins + del;
+        tot_ins = tot_ins.checked_add(*ins).ok_or_else(|| io::Error::other("insertion count overflow"))?;
+        tot_del = tot_del.checked_add(*del).ok_or_else(|| io::Error::other("deletion count overflow"))?;
+        let tot = ins.checked_add(*del).ok_or_else(|| io::Error::other("line count overflow"))?;
         let scale = if tot > 40 { 40.0 / tot as f32 } else { 1.0 };
         let plus_n = ((*ins as f32 * scale).round() as usize).min(40);
         let minus_n = ((*del as f32 * scale).round() as usize).min(40 - plus_n);
@@ -1523,14 +1517,12 @@ pub(crate) fn cmd_reset<'a>(
     // Determine if we are unstaging specific paths (`bgit reset <path>...` or `bgit reset <rev> <path>...`).
     let mut target_rev = "HEAD";
     let mut path_args: &[&str] = &[];
-    if !pos.is_empty() {
-        if !soft && !hard && store.resolve_commit(pos[0]).map_err(|e| io::Error::other(format!("{e}")))?.is_none() {
+    if let Some((&first, rest)) = pos.split_first() {
+        if !soft && !hard && store.resolve_commit(first).map_err(|e| io::Error::other(format!("{e}")))?.is_none() {
             path_args = pos;
         } else {
-            target_rev = pos[0];
-            if pos.len() > 1 {
-                path_args = &pos[1..];
-            }
+            target_rev = first;
+            path_args = rest;
         }
     }
 
@@ -1639,7 +1631,7 @@ fn restore_paths_inner<'a>(
         };
 
     if restore_staged {
-        let src = source_tree_map.as_ref().expect("source tree computed");
+        let src = source_tree_map.as_ref().ok_or_else(|| io::Error::other("missing staged restore tree"))?;
         let existing_keys: Vec<String> = index
             .keys()
             .filter(|p| path_matches_filters(p, &filters))
@@ -1736,7 +1728,9 @@ pub(crate) fn cmd_rm<'a>(
     if !matches.flag("force") {
         let head = head_flat_tree(&store, alloc)?;
         for rel in &targets {
-            let entry = &index[rel];
+            let entry = index.get(rel).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("missing index entry for '{rel}'"))
+            })?;
             let in_head = head.get(rel).copied() == Some((entry.mode, entry.oid));
             let disk = worktree_target(&repo_root, rel)?;
             let on_disk = match read_worktree_blob(&disk) {
@@ -1774,8 +1768,8 @@ pub(crate) fn cmd_mv<'a>(
     _io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     let force = matches.flag("force");
-    let src_raw = matches.positional(0).expect("required SRC");
-    let dst_raw = matches.positional(1).expect("required DST");
+    let src_raw = required_positional(matches, 0, "SRC")?;
+    let dst_raw = required_positional(matches, 1, "DST")?;
     let (repo_root, _store) = open_repo_from_cwd(cwd, alloc)?;
     let mut index = load_index(&repo_root, alloc)?;
 
@@ -1868,7 +1862,7 @@ pub(crate) fn cmd_tag<'a>(
         return Ok(());
     }
 
-    let name = pos[0];
+    let name = required_positional(matches, 0, "NAME")?;
     let target_rev = pos.get(1).copied().unwrap_or("HEAD");
     let full = format!("refs/tags/{name}");
     if !valid_ref_name(&full) {
@@ -2052,8 +2046,8 @@ pub(crate) fn cmd_remote<'a>(
             Ok(())
         }
         Some("add") => {
-            let name = matches.positional(0).expect("required NAME");
-            let url = matches.positional(1).expect("required URL");
+            let name = required_positional(matches, 0, "NAME")?;
+            let url = required_positional(matches, 1, "URL")?;
             let key = format!("remote.{name}.url");
             if cfg.get(&key).is_some() {
                 return Err(io::Error::new(
@@ -2069,7 +2063,7 @@ pub(crate) fn cmd_remote<'a>(
             cfg.save_file(&cfg_path)
         }
         Some("remove") => {
-            let name = matches.positional(0).expect("required NAME");
+            let name = required_positional(matches, 0, "NAME")?;
             if !cfg.remove_section("remote", Some(name)) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2079,8 +2073,8 @@ pub(crate) fn cmd_remote<'a>(
             cfg.save_file(&cfg_path)
         }
         Some("rename") => {
-            let old = matches.positional(0).expect("required OLD");
-            let new = matches.positional(1).expect("required NEW");
+            let old = required_positional(matches, 0, "OLD")?;
+            let new = required_positional(matches, 1, "NEW")?;
             if !cfg.rename_subsection("remote", old, new) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2090,7 +2084,7 @@ pub(crate) fn cmd_remote<'a>(
             cfg.save_file(&cfg_path)
         }
         Some("get-url") => {
-            let name = matches.positional(0).expect("required NAME");
+            let name = required_positional(matches, 0, "NAME")?;
             let key = format!("remote.{name}.url");
             let url = cfg.get(&key).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("no such remote: '{name}'"))
@@ -2098,8 +2092,8 @@ pub(crate) fn cmd_remote<'a>(
             writeln!(io.out, "{url}")
         }
         Some("set-url") => {
-            let name = matches.positional(0).expect("required NAME");
-            let url = matches.positional(1).expect("required URL");
+            let name = required_positional(matches, 0, "NAME")?;
+            let url = required_positional(matches, 1, "URL")?;
             let key = format!("remote.{name}.url");
             if cfg.get(&key).is_none() {
                 return Err(io::Error::new(
@@ -2331,13 +2325,12 @@ pub(crate) fn cmd_stash<'a>(
         "apply" | "pop" => {
             let idx = parse_stash_index(matches.positional(0))?;
             let mut entries = read_stash_entries(&repo_root)?;
-            if idx >= entries.len() {
-                return Err(io::Error::new(
+            let (stash_oid, msg) = entries.get(idx).cloned().ok_or_else(|| {
+                io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("stash@{{{idx}}} does not exist"),
-                ));
-            }
-            let (stash_oid, msg) = entries[idx].clone();
+                )
+            })?;
             let stash_tree = read_commit_tree(&store, stash_oid, alloc)?;
             let stash_flat = flatten_tree(&store, stash_tree, alloc)?;
             let head_flat = head_flat_tree(&store, alloc)?;
@@ -2481,7 +2474,7 @@ fn apply_commit_delta<'a>(
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     let no_commit = matches.flag("no-commit");
-    let rev = matches.positional(0).expect("required REV");
+    let rev = required_positional(matches, 0, "REV")?;
     let (repo_root, mut store) = open_repo_from_cwd(cwd, alloc)?;
 
     let head_oid = store

@@ -526,10 +526,16 @@ pub struct Machine<'p, 'l, 'a> {
 impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// A machine wanting every unit of `units`, in order: a whole lock's fetch.
     pub fn new(units: &'p [Unit<'l, 'a>], limits: Limits, alloc: Alloc<'a>) -> Machine<'p, 'l, 'a> {
-        let count = u32::try_from(units.len()).expect("fetch unit count must fit u32");
         let mut machine = Machine::wanting(units, limits, alloc);
-        for unit in 0..count {
-            machine.want(unit);
+        for idx in 0..units.len() {
+            if let Ok(unit) = u32::try_from(idx) {
+                machine.want(unit);
+            } else {
+                // No effect can address this unit. Keep its failure visible in outcomes().
+                machine.states[idx].phase = Phase::Done;
+                machine.outcomes[idx] = Outcome::Failed(Why::Net { failure: NetFailure::Refused });
+                machine.settled += 1;
+            }
         }
         machine
     }
@@ -704,14 +710,16 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         while let Some(&unit) = self.ready.front() {
             // A peer can finish before this WAN request gets a slot. Discard that
             // entry once here instead of scanning the entire queue on each win.
-            if !matches!(self.states[unit.widen_to::<usize>()].phase, Phase::Ready(_)) {
+            let state = &self.states[unit.widen_to::<usize>()];
+            let Phase::Ready(step) = state.phase else {
                 self.ready.pop_front();
                 continue;
-            }
+            };
+            let most = if state.most != 0 { state.most } else { self.first_most(step) };
             let alone = self.in_flight == 0;
-            if alone || self.in_flight.checked_add(self.next_most(unit)).is_some_and(|n| n <= self.limits.bytes_most) {
+            if alone || self.in_flight.checked_add(most).is_some_and(|n| n <= self.limits.bytes_most) {
                 self.ready.pop_front();
-                match self.ask(unit, now) {
+                match self.ask(unit, step, most, now) {
                     Ok(effect) => return Some(effect),
                     Err(why) => {
                         self.fail(unit, Why::Git(why));
@@ -746,7 +754,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         }
         // Batches are append-only and each consumes at least one distinct u32 unit.
         self.probes.push(ProbeBatch { units: probe_units });
-        let nonce = u64::try_from(self.probes.len()).expect("one-based probe index fits u64");
+        let nonce = u64::try_from(self.probes.len()).unwrap_or(u64::MAX);
         Some(Effect::PeerProbe { nonce, hashes })
     }
 
@@ -765,7 +773,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 Phase::Ready(Step::Crate) | Phase::Asked { step: Step::Crate, .. } | Phase::WaitingPeer
             ) && state.peer.is_none()
                 && !self.is_peer_banned(pending.peer.ip());
-            if !eligible {
+            // Repeated peer resizes must leave sequence numbers for all three WAN attempts.
+            if !eligible || state.seq >= u32::MAX - 3 {
                 self.peer_ready.pop_front();
                 self.states[idx].pending_peer = None;
                 self.finish_peer_failure(unit);
@@ -780,7 +789,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             self.peer_ready.pop_front();
             self.states[idx].pending_peer = None;
             let Unit::Crate { sha256, .. } = &self.units[idx] else {
-                unreachable!("only crate units are probed")
+                self.finish_peer_failure(unit);
+                continue;
             };
             let mut url = String::new_in(self.alloc);
             peer::format_crate_url(pending.peer, sha256, &mut url);
@@ -884,7 +894,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         // A resized peer request can be the only remaining work for a unit.
         // Settle its deferred failure even if no further HTTP slot opens.
         for _ in 0..self.peer_ready.len() {
-            let unit = self.peer_ready.pop_front().expect("one pass over pending peers");
+            let Some(unit) = self.peer_ready.pop_front() else { break };
             let idx = unit.widen_to::<usize>();
             if let Some(pending) = self.states[idx].pending_peer {
                 if pending.peer.ip() == ip {
@@ -950,13 +960,6 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         }
     }
 
-    /// The `most` of `unit`'s next request.
-    fn next_most(&self, unit: u32) -> u64 {
-        let state = &self.states[unit as usize];
-        let Phase::Ready(step) = state.phase else { unreachable!("only a ready unit is queued") };
-        if state.most != 0 { state.most } else { self.first_most(step) }
-    }
-
     fn first_most(&self, step: Step) -> u64 {
         let first = if step == Step::GitFetch { self.limits.git_first_most } else { self.limits.first_most };
         self.most(step).min(first)
@@ -972,16 +975,23 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         self.in_flight_peak = self.in_flight_peak.max(self.in_flight);
     }
 
-    fn hold_for(&mut self, unit: u32, bytes: u64, phase: Phase) {
+    fn hold_for(&mut self, unit: u32, bytes: u64, phase: Phase) -> Option<()> {
+        // Unlike a request, a local archive or expanded record can grow past the budget.
+        if bytes > u64::MAX - self.in_flight {
+            self.fail(unit, Why::TooBig { most: u64::MAX - self.in_flight, got: bytes });
+            return None;
+        }
         self.hold(bytes);
         let state = &mut self.states[unit as usize];
         state.held = bytes;
         state.phase = phase;
+        Some(())
     }
 
     fn queue_record(&mut self, unit: u32, record: Vec<u8, Alloc<'a>>, made: Made) {
-        self.hold_for(unit, record.len() as u64, Phase::PutQueued);
-        self.puts.push_back((unit, made, record));
+        if self.hold_for(unit, record.len() as u64, Phase::PutQueued).is_some() {
+            self.puts.push_back((unit, made, record));
+        }
     }
 
     fn take_room<'m>(&mut self, unit: u32, held: u64, room: Result<&'m mut [u8], StoreFailure>) -> Option<&'m mut [u8]> {
@@ -1015,7 +1025,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn looked(&mut self, unit: u32, held: bool) {
         let Some(state) = self.states.get_mut(unit as usize) else { return };
         if state.phase != Phase::Looking {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         }
         if held {
@@ -1058,7 +1068,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn local_found(&mut self, unit: u32, found: LocalArchive, archive: &[u8]) -> Adopt {
         let Some(state) = self.states.get(unit as usize).copied() else { return Adopt::Done };
         if state.phase != Phase::Local {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return Adopt::Done;
         }
         match found {
@@ -1070,7 +1080,9 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                     // Made in place: the archive's bytes, still the driver's, are held against
                     // the budget until `adopt_into`.
                     let key = self.units[unit as usize].key();
-                    self.hold_for(unit, archive.len() as u64, Phase::Adopting);
+                    if self.hold_for(unit, archive.len() as u64, Phase::Adopting).is_none() {
+                        return Adopt::Done;
+                    }
                     return Adopt::Reserve { key, room: room.most };
                 }
                 match self.adopt(unit, archive, Vec::new_in(self.alloc)) {
@@ -1094,7 +1106,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn adopt_into(&mut self, unit: u32, archive: &[u8], room: Result<&mut [u8], StoreFailure>) -> Option<u64> {
         let state = self.states.get(unit as usize).copied()?;
         if state.phase != Phase::Adopting {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return None;
         }
         let room = self.take_room(unit, state.held, room)?;
@@ -1102,7 +1114,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             Ok((out, made)) => {
                 let len = out.written();
                 self.states[unit as usize].adopted = true;
-                self.hold_for(unit, len, Phase::Storing(made));
+                self.hold_for(unit, len, Phase::Storing(made))?;
                 Some(len)
             }
             Err(refused) => {
@@ -1169,11 +1181,11 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             return;
         }
         let Phase::Asked { step, seq, .. } = state.phase else {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         };
         if seq != ask.seq {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         }
         self.asked.retain(|it| *it != ask.unit);
@@ -1270,7 +1282,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                     | Phase::Adopting | Phase::Ready(Step::Advert | Step::GitFetch)
                     | Phase::ReserveQueued | Phase::Reserving | Phase::PutQueued
                     | Phase::Storing(_) | Phase::Done => {
-                        self.stale += 1;
+                        self.stale = self.stale.saturating_add(1);
                         return;
                     }
                 }
@@ -1333,7 +1345,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn stored(&mut self, unit: u32, kept: Result<(), StoreFailure>) {
         let Some(state) = self.states.get(unit as usize).copied() else { return };
         let Phase::Storing(made) = state.phase else {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         };
         self.in_flight -= state.held;
@@ -1426,10 +1438,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         }
     }
 
-    fn ask(&mut self, unit: u32, now: u64) -> Result<Effect<'a>, PktWhy> {
-        let Phase::Ready(step) = self.states[unit as usize].phase else {
-            unreachable!("only a ready unit is queued")
-        };
+    fn ask(&mut self, unit: u32, step: Step, most: u64, now: u64) -> Result<Effect<'a>, PktWhy> {
         let alloc = self.alloc;
         let idx = unit.widen_to::<usize>();
         let mut url = String::new_in(alloc);
@@ -1469,7 +1478,6 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         };
         let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
-        let most = self.next_most(unit);
         self.hold(most);
         let mut ask = Ask { unit, seq: 0 };
         if let Some(state) = self.states.get_mut(idx) {
@@ -1533,8 +1541,9 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// bytes, which the driver keeps until [`Machine::reserved`], are held against the budget.
     fn reserve(&mut self, unit: u32, body: u64, room: u64) {
         let key = self.units[unit as usize].key();
-        self.hold_for(unit, body, Phase::ReserveQueued);
-        self.reserves.push_back((unit, key, room));
+        if self.hold_for(unit, body, Phase::ReserveQueued).is_some() {
+            self.reserves.push_back((unit, key, room));
+        }
     }
 
     /// The reservation [`Effect::Reserve`] asked for `unit`, or why the store made none, with
@@ -1544,7 +1553,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn reserved(&mut self, unit: u32, body: &[u8], room: Result<&mut [u8], StoreFailure>) -> Option<u64> {
         let state = self.states.get(unit as usize).copied()?;
         let Phase::Reserving = state.phase else {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return None;
         };
         let room = self.take_room(unit, state.held, room)?;
@@ -1561,7 +1570,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         match made {
             Ok((out, made)) => {
                 let len = out.written();
-                self.hold_for(unit, len, Phase::Storing(made));
+                self.hold_for(unit, len, Phase::Storing(made))?;
                 Some(len)
             }
             Err(why) => {

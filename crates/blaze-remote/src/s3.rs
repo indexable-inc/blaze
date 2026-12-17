@@ -16,9 +16,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::fmt::Write as _;
-
-use blaze_own::{Alloc, String, Vec, format_in};
+use blaze_own::{Alloc, String, Vec, format_in, format_into};
 
 use crate::settings::Credentials;
 
@@ -45,8 +43,10 @@ fn encode_into(out: &mut String<Alloc<'_>>, text: &str, path: bool) {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (path && b == b'/') {
             out.push(b as char);
         } else {
-            // Writing into a `String` does not fail.
-            write!(out, "%{b:02X}").expect("writing to a string");
+            out.push('%');
+            for digit in blaze_hex::byte_upper(b) {
+                out.push(char::from(digit));
+            }
         }
     }
 }
@@ -115,7 +115,9 @@ pub fn sign<'a>(
         if i > 0 {
             canonical_query.push('&');
         }
-        write!(canonical_query, "{k}={v}").expect("writing to a string");
+        canonical_query.push_str(k);
+        canonical_query.push('=');
+        canonical_query.push_str(v);
     }
     let mut headers: Vec<(String<Alloc<'a>>, String<Alloc<'a>>), Alloc<'a>> = Vec::with_capacity_in(4 + extra.len(), alloc);
     headers.push((String::from_str_in("host", alloc), String::from_str_in(host, alloc)));
@@ -130,7 +132,10 @@ pub fn sign<'a>(
     let mut canonical_headers = String::new_in(alloc);
     let mut signed_headers = String::new_in(alloc);
     for (i, (k, v)) in headers.iter().enumerate() {
-        writeln!(canonical_headers, "{k}:{v}").expect("writing to a string");
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
         if i > 0 {
             signed_headers.push(';');
         }
@@ -268,7 +273,7 @@ fn escape_into(out: &mut String<Alloc<'_>>, text: &str) {
 pub fn complete_body<'a>(parts: &[(u32, String<Alloc<'_>>)], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let mut out = String::from_str_in("<CompleteMultipartUpload>", alloc);
     for (n, etag) in parts {
-        write!(out, "<Part><PartNumber>{n}</PartNumber><ETag>").expect("writing to a string");
+        format_into!(&mut out, "<Part><PartNumber>{n}</PartNumber><ETag>");
         escape_into(&mut out, etag);
         out.push_str("</ETag></Part>");
     }

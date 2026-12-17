@@ -39,6 +39,7 @@ use blaze_own::{AllocFailure, FixedString, Vec};
 
 use crate::bundle::SEGMENTS_MOST;
 use crate::name::{self, BadName, PART_MOST, Toolchain};
+use crate::wire::{id_at, u32_at, u64_at};
 use crate::wire_segment::{
     VerifiedWireSegment, WIRE_MIN_LEN, WIRE_MOST, WireSegmentEncoder, WireSegmentError,
     decode_wire_segment, decode_wire_segment_verified,
@@ -158,7 +159,9 @@ impl core::error::Error for StoreBundleError {}
 
 fn push_padded_64<A: Allocator>(out: &mut Vec<u8, A>, text: &str) -> Result<(), StoreBundleError> {
     let mut field = [0u8; 64];
-    field[..text.len()].copy_from_slice(text.as_bytes());
+    field.get_mut(..text.len()).ok_or(StoreBundleError::Malformed {
+        what: "coordinate exceeds 64 bytes", at: out.len() as u64,
+    })?.copy_from_slice(text.as_bytes());
     out.try_extend_from_slice(&field)?;
     Ok(())
 }
@@ -255,9 +258,15 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
     let mut executable_len = 0u64;
     for &(described, idx) in unique.as_slice() {
         let raw_seg = segments[idx];
-        let index_at = usize::try_from(described.index_at).expect("verified BLPS index fits its slice");
-        for row in raw_seg[index_at..raw_seg.len() - FOOTER].chunks_exact(ENTRY) {
-            let record = Entry::decode(row).expect("verified BLPS index entry");
+        let invalid_index = || StoreBundleError::Malformed {
+            what: "BLPS index outside segment", at: described.index_at,
+        };
+        let index_at = usize::try_from(described.index_at).map_err(|_| invalid_index())?;
+        let index_end = raw_seg.len().checked_sub(FOOTER).ok_or_else(invalid_index)?;
+        let index = raw_seg.get(index_at..index_end).ok_or_else(invalid_index)?;
+        for row in index.chunks_exact(ENTRY) {
+            let record = Entry::decode(row)
+                .map_err(|what| StoreBundleError::Malformed { what, at: described.index_at })?;
             if record.tag == EXECUTABLE_PAGE_TAG {
                 if record.len == 0 {
                     return Err(StoreBundleError::Malformed { what: "empty executable page", at: record.at });
@@ -359,17 +368,17 @@ pub fn inspect_store_bundle(bundle: &[u8]) -> Result<StoreBundleHeader, StoreBun
         what: "truncated store coordinates",
         at: bundle.len() as u64,
     })?;
-    let namespace = Namespace(u64::from_le_bytes(fixed[..8].try_into().expect("namespace")));
+    let namespace = Namespace(u64_at(fixed, 0));
     name::space(namespace)?;
-    let startup_segments = u32::from_le_bytes(fixed[8..12].try_into().expect("startup count"));
+    let startup_segments = u32_at(fixed, 8);
     if startup_segments > segment_count {
         return Err(StoreBundleError::Malformed { what: "invalid startup segment count", at: STARTUP_AT as u64 });
     }
-    let total_raw_bytes = u64::from_le_bytes(fixed[12..20].try_into().expect("raw size"));
+    let total_raw_bytes = u64_at(fixed, 12);
     let toolchain = read_padded_64(&fixed[20..84], "toolchain", (MANIFEST_HEADER_LEN + 20) as u64)?;
     let target = read_padded_64(&fixed[84..148], "target", (MANIFEST_HEADER_LEN + 84) as u64)?;
     let cfg = read_padded_64(&fixed[148..212], "cfg", (MANIFEST_HEADER_LEN + 148) as u64)?;
-    let executable_len = u64::from_le_bytes(fixed[212..].try_into().expect("executable length"));
+    let executable_len = u64_at(fixed, 212);
     if executable_len > total_raw_bytes {
         return Err(StoreBundleError::Malformed {
             what: "executable exceeds bundle raw size",
@@ -638,7 +647,9 @@ pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
     let mut entries: Vec<BundleDirEntry, A> = Vec::try_with_capacity_in(manifest.entries().len(), alloc)?;
     let mut wire_cursor = dir_end;
     let mut raw_sum: u64 = 0;
-    let rows = manifest.contract[FIXED_CONTRACT..].chunks_exact(SEGMENT_CONTRACT);
+    let rows = manifest.contract.get(FIXED_CONTRACT..).ok_or(StoreBundleError::Malformed {
+        what: "truncated store contract", at: MANIFEST_HEADER_LEN as u64,
+    })?.chunks_exact(SEGMENT_CONTRACT);
     for (i, (row, edge)) in rows.zip(manifest.entries()).enumerate() {
         let at = (BUNDLE_HEADER_LEN + i * SEGMENT_CONTRACT) as u64;
         let wire_len_at = at + 32;
@@ -648,10 +659,10 @@ pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
         {
             return Err(StoreBundleError::Malformed { what: "invalid store extent descriptor", at });
         }
-        let digest = ContentId(row[..32].try_into().expect("BLPS digest"));
+        let digest = id_at(row, 0);
         let raw_len = edge.extent.len;
-        let wire_len = u64::from_le_bytes(row[32..40].try_into().expect("compressed length"));
-        let record_count = u32::from_le_bytes(row[40..].try_into().expect("record count"));
+        let wire_len = u64_at(row, 32);
+        let record_count = u32_at(row, 40);
         if raw_len > SEGMENT_MOST {
             return Err(StoreBundleError::TooLarge { what: "segment raw length", len: raw_len, most: SEGMENT_MOST });
         }
@@ -1145,8 +1156,17 @@ impl<A: Allocator + Copy> StreamBundleDecoder<A> {
                     }
                 }
                 StreamState::Directory => {
-                    let prefix_len = self.header.expect("directory follows fixed header").prefix_len;
-                    let need = prefix_len - self.seg_buf.len();
+                    let Some(header) = self.header else {
+                        return self.fail(StoreBundleError::Malformed {
+                            what: "directory without fixed header", at: self.bytes_fed,
+                        });
+                    };
+                    let prefix_len = header.prefix_len;
+                    let Some(need) = prefix_len.checked_sub(self.seg_buf.len()) else {
+                        return self.fail(StoreBundleError::Malformed {
+                            what: "directory exceeds prefix length", at: self.bytes_fed,
+                        });
+                    };
                     let take = need.min(chunk.len() - cursor);
                     if let Err(err) = self.seg_buf.try_extend_from_slice(&chunk[cursor..cursor + take]) {
                         return self.fail(StoreBundleError::Alloc(err));
@@ -1160,8 +1180,16 @@ impl<A: Allocator + Copy> StreamBundleDecoder<A> {
                     }
                 }
                 StreamState::Segments { index } => {
-                    let meta = self.entries.as_slice()[index];
-                    let target_len = usize::try_from(meta.wire_len).expect("validated directory wire length");
+                    let Some(&meta) = self.entries.as_slice().get(index) else {
+                        return self.fail(StoreBundleError::Malformed {
+                            what: "segment outside directory", at: self.bytes_fed,
+                        });
+                    };
+                    let Ok(target_len) = usize::try_from(meta.wire_len) else {
+                        return self.fail(StoreBundleError::TooLarge {
+                            what: "wire segment", len: meta.wire_len, most: usize::MAX as u64,
+                        });
+                    };
                     let need = target_len.saturating_sub(self.seg_buf.len());
                     let take = need.min(chunk.len().saturating_sub(cursor));
                     let slice = &chunk[cursor..cursor + take];
@@ -1320,10 +1348,12 @@ where
     let mut verified_all: Vec<VerifiedWireSegment<'b, A>, A> = Vec::try_with_capacity_in(prefix.entries.len(), alloc)?;
     let mut remaining = header.executable_len;
     for (index, entry) in prefix.entries.as_slice().iter().enumerate() {
-        // The checked cumulative wire length equals the input slice length.
-        let start = usize::try_from(entry.wire_offset).expect("offset inside bundle");
-        let end = usize::try_from(entry.wire_end()).expect("end inside bundle");
-        let wire = &bundle[start..end];
+        let outside = || StoreBundleError::Malformed {
+            what: "wire segment outside bundle", at: entry.wire_offset,
+        };
+        let start = usize::try_from(entry.wire_offset).map_err(|_| outside())?;
+        let end = usize::try_from(entry.wire_end()).map_err(|_| outside())?;
+        let wire = bundle.get(start..end).ok_or_else(outside)?;
         let verified = verify_stream_segment(wire, *entry, alloc)?;
         account_pages(&mut remaining, &verified, index + 1 == prefix.entries.len())?;
         verified_all.try_push(verified).map_err(|r| r.why)?;

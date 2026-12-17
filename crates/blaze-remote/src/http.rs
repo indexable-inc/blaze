@@ -277,7 +277,7 @@ pub(crate) fn reply_for<'a, H: AsRef<str>>(
         return Reply::Failed { why: format_in!(alloc, "{object}: body disagrees with Content-Length") };
     }
     match (want, status) {
-        (_, 404) => Reply::Missing,
+        (Want::Get { .. } | Want::Head | Want::Put | Want::Begin | Want::Part | Want::Finish, 404) => Reply::Missing,
         (Want::Put | Want::Finish, 412) => Reply::Precondition,
         (Want::Get { ranged: false }, 200) | (Want::Get { ranged: true }, 206) => Reply::Got { bytes: body, etag: String::from_str_in(etag, alloc) },
         (Want::Get { ranged: true }, 200) => Reply::Failed { why: format_in!(alloc, "{object}: a ranged read answered with the whole object") },
@@ -292,7 +292,9 @@ pub(crate) fn reply_for<'a, H: AsRef<str>>(
             Some(upload) => Reply::Begun { upload },
             None => Reply::Failed { why: format_in!(alloc, "{object}: starting an upload answered no upload id") },
         },
-        (_, status) => Reply::Failed { why: format_in!(alloc, "{object}: HTTP {status}") },
+        (Want::Get { .. } | Want::Head | Want::Put | Want::Begin | Want::Part | Want::Finish, status) => {
+            Reply::Failed { why: format_in!(alloc, "{object}: HTTP {status}") }
+        }
     }
 }
 
@@ -419,14 +421,18 @@ impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
         let unix_s = (self.clock.unix_s)();
         for Asked { ticket, op, deadline_ms } in asked {
             self.in_flight += 1;
-            self.counts.requests += 1;
-            self.counts.sent += op.sends();
+            self.counts.requests = self.counts.requests.saturating_add(1);
+            self.counts.sent = self.counts.sent.saturating_add(op.sends());
             let object = *op.name();
             match request(&self.access, &op, unix_s, self.alloc, self.shared) {
                 Err(why) => self.ready.push((ticket, Reply::Failed { why: format_in!(self.alloc, "{why}") })),
                 Ok((req, want)) => {
                     let key = self.next_key;
-                    self.next_key += 1;
+                    let Some(next) = key.checked_add(1) else {
+                        self.ready.push((ticket, Reply::Failed { why: format_in!(self.alloc, "{object}: HTTP request keys exhausted") }));
+                        continue;
+                    };
+                    self.next_key = next;
                     let range = if let Op::Get { range, .. } = op { range } else { None };
                     self.asked.insert(key, (ticket, object, want, deadline_ms, range));
                     let allowed = Duration::from_millis(deadline_ms.saturating_sub(now));
@@ -479,7 +485,7 @@ impl<'a> HttpBucket<'a, '_> {
         self.in_flight -= out.len();
         for (_, reply) in out.iter() {
             if let Reply::Got { bytes, .. } = reply {
-                self.counts.received += bytes.len() as u64;
+                self.counts.received = self.counts.received.saturating_add(bytes.len() as u64);
             }
         }
     }
@@ -487,7 +493,8 @@ impl<'a> HttpBucket<'a, '_> {
     /// The reply to the ask `key`.
     fn answered(&mut self, key: u64, answer: &Fetched<'_>, out: &mut Replies<'a>) {
         let Some((ticket, object, want, _, range)) = self.asked.remove(&key) else {
-            panic!("blaze-remote's HTTP bucket: the driver answered key {key}, which names no ask in flight")
+            self.fail_all(&format_args!("the HTTP driver answered unknown key {key}"), out);
+            return;
         };
         out.push((ticket, fetched(&object, want, range, answer, self.alloc)));
     }

@@ -72,7 +72,10 @@ impl<'a> InfectBuilder<'a> {
                     at,
                     kind: ErrorKind::ObjectStore(why),
                 })?;
-        self.store.write_object(kind, &whole[body_start..])?;
+        let body = whole.as_slice().get(body_start..).ok_or(GitError {
+            file: GitFile::LooseObject(oid), at: body_start as u64, kind: ErrorKind::Malformed,
+        })?;
+        self.store.write_object(kind, body)?;
         self.stats.loose_objects_in = self.stats.loose_objects_in.saturating_add(1);
         Ok(())
     }
@@ -276,8 +279,7 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
             head.0.push('\n');
         }
         Some(RefTarget::Direct(oid)) => {
-            let hex = oid.hex();
-            head.0.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            head.0.push_str(crate::ShortOid::from_oid(oid, 40).as_str());
             head.0.push('\n');
         }
         None => {
@@ -303,15 +305,13 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
             }
         };
         if let Some(oid) = oid {
-            let hex = oid.hex();
-            packed.0.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            packed.0.push_str(crate::ShortOid::from_oid(oid, 40).as_str());
             packed.0.push(' ');
             packed.0.push_str(r.name.as_str());
             packed.0.push('\n');
             if let Some(peeled) = r.peeled {
-                let phex = peeled.hex();
                 packed.0.push('^');
-                packed.0.push_str(core::str::from_utf8(&phex).expect("ascii"));
+                packed.0.push_str(crate::ShortOid::from_oid(peeled, 40).as_str());
                 packed.0.push('\n');
             }
         } else {

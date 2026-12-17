@@ -369,7 +369,7 @@ impl<'a> Decoder<'a> {
                 multiply_add(payload, data, factor);
                 continue;
             }
-            let reciprocal = inverse(factor).expect("nonzero pivot");
+            let reciprocal = inverse(factor).ok_or(Error::Inconsistent)?;
             multiply_add(&mut stored[pivot..], &row[pivot..], reciprocal);
             multiply_add(data, payload, reciprocal);
             self.mixed = true;

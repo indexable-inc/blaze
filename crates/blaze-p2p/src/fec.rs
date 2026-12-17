@@ -245,9 +245,7 @@ pub fn fec_encode_stripes(
     }
 
     // Validate every destination before modifying the first stripe.
-    for stripe_idx in 0..num_stripes {
-        let p_buf = &parity_p_out[stripe_idx];
-        let q_buf = &parity_q_out[stripe_idx];
+    for (p_buf, q_buf) in parity_p_out.iter().zip(parity_q_out.iter()).take(num_stripes) {
         if p_buf.len() != slice_len {
             return Err(FecError::SliceLenMismatch { expected: slice_len, actual: p_buf.len() });
         }
@@ -258,9 +256,8 @@ pub fn fec_encode_stripes(
 
     // If a whole stripe exceeds usize, the entire payload fits in the first stripe.
     let stripe_bytes = slice_len.saturating_mul(stripe_data_slices);
-    for (stripe_idx, stripe) in payload.chunks(stripe_bytes).enumerate() {
-        let p_buf = &mut parity_p_out[stripe_idx];
-        let q_buf = &mut parity_q_out[stripe_idx];
+    let destinations = parity_p_out.iter_mut().zip(parity_q_out.iter_mut());
+    for (stripe, (p_buf, q_buf)) in payload.chunks(stripe_bytes).zip(destinations) {
         p_buf.fill(0);
         q_buf.fill(0);
 
@@ -268,12 +265,12 @@ pub fn fec_encode_stripes(
             let present_len = present.len();
 
             for ((p_b, q_b), &d_byte) in
-                p_buf[..present_len].iter_mut().zip(q_buf[..present_len].iter_mut()).zip(present.iter())
+                p_buf.iter_mut().zip(q_buf.iter_mut()).zip(present.iter())
             {
                 *p_b ^= d_byte;
                 *q_b = gf_mul2(*q_b) ^ d_byte;
             }
-            for q_b in &mut q_buf[present_len..slice_len] {
+            for q_b in q_buf.iter_mut().skip(present_len) {
                 // Virtual zero padding contributes 0 to P and only multiplies Q by alpha.
                 *q_b = gf_mul2(*q_b);
             }

@@ -369,7 +369,7 @@ impl<'b> SlabReader<'b> {
                 with alloc = alloc { out.extend_from_slice(decoded); }
             },
         )?;
-        Ok(SlabRecord { oid: rec.oid(), kind: rec.kind, codec, payload })
+        Ok(SlabRecord { oid: rec.oid()?, kind: rec.kind, codec, payload })
     }
 
     /// Reads the record at `offset` directly into `out` (always populated regardless of codec).
@@ -403,7 +403,7 @@ impl<'b> SlabReader<'b> {
                     let (_, _, next) = rec.decode(
                         MAX_OBJECT_BYTES, GitEnginePlant::SkipSlabCrcCheck, NoPlant, out.alloc(), |_| {},
                     )?;
-                    Ok((SlabIndexEntry { oid: rec.oid(), slab_id, offset, raw_len: rec.raw_len }, next))
+                    Ok((SlabIndexEntry { oid: rec.oid()?, slab_id, offset, raw_len: rec.raw_len }, next))
                 });
             match result {
                 Ok((entry, next)) => {
@@ -464,8 +464,9 @@ impl<'b> RecordHeader<'b> {
         })
     }
 
-    fn oid(&self) -> Oid {
-        Oid(self.hdr[..20].try_into().expect("20 bytes"))
+    fn oid(&self) -> Result<Oid, GitError> {
+        self.hdr.first_chunk::<20>().copied().map(Oid)
+            .ok_or_else(|| self.error(0, ErrorKind::Malformed))
     }
 
     fn error(&self, relative: usize, kind: ErrorKind) -> GitError {
@@ -529,7 +530,7 @@ impl<'b> RecordHeader<'b> {
         let next = self.next(self.pos + self.hdr.len() + payload.len())?;
         let verify = |body: &[u8]| -> Result<(), GitError> {
             let matches = if self.hdr.len() == RECORD_HEADER_LEN {
-                oid_of(self.kind, body) == self.oid()
+                oid_of(self.kind, body) == self.oid()?
             } else {
                 let id = crate::merkle::canonical_id(self.kind, body)?;
                 self.hdr[..32] == id.b3.0 && self.hdr[32..52] == id.sha1.0
@@ -803,14 +804,22 @@ impl<'b> SlabIndex<'b> {
         self.count
     }
 
+    /// Returns an empty slice for an out-of-range row.
     #[inline]
     pub fn oid_at(&self, idx: u32) -> &'b [u8] {
+        if idx >= self.count {
+            return &[];
+        }
         let start = BGIX_OIDS_OFF + (idx as usize) * 20;
         &self.bytes[start..start + 20]
     }
 
+    /// An out-of-range row has offset zero, inside the reserved slab header.
     #[inline]
     pub fn loc_at(&self, idx: u32) -> SlabLoc {
+        if idx >= self.count {
+            return SlabLoc { slab_id: 0, offset: 0, raw_len: 0 };
+        }
         let locs_off = BGIX_OIDS_OFF + (self.count as usize) * 20;
         let lens_off = locs_off + (self.count as usize) * 8;
         let packed = u64_le(self.bytes, locs_off + (idx as usize) * 8);
@@ -1070,6 +1079,15 @@ impl<'b> RefTableView<'b> {
         self.count
     }
 
+    fn direct_oid(&self, pos: usize) -> Result<Oid, GitError> {
+        self.bytes.get(pos..)
+            .and_then(|tail| tail.first_chunk::<20>())
+            .copied()
+            .map(Oid)
+            .filter(|oid| *oid != crate::storage::ZERO_OID)
+            .ok_or(GitError { file: GitFile::RefTable, at: pos as u64, kind: ErrorKind::Malformed })
+    }
+
     /// Reads `HEAD` directly from the mapped header in O(1).
     pub fn head(&self) -> Result<Option<BorrowedRefTarget<'b>>, GitError> {
         let pos = 20usize;
@@ -1083,10 +1101,7 @@ impl<'b> RefTableView<'b> {
                         kind: ErrorKind::Malformed,
                     });
                 }
-                let oid = Oid(self.bytes[pos..pos + 20].try_into().expect("20 bytes"));
-                if oid == crate::storage::ZERO_OID {
-                    return Err(GitError { file: GitFile::RefTable, at: pos as u64, kind: ErrorKind::Malformed });
-                }
+                let oid = self.direct_oid(pos)?;
                 Ok(Some(BorrowedRefTarget::Direct(oid)))
             }
             2 => {
@@ -1125,10 +1140,7 @@ impl<'b> RefTableView<'b> {
                         kind: ErrorKind::Malformed,
                     });
                 }
-                let oid = Oid(self.bytes[cur..cur + 20].try_into().expect("20 bytes"));
-                if oid == crate::storage::ZERO_OID {
-                    return Err(GitError { file: GitFile::RefTable, at: cur as u64, kind: ErrorKind::Malformed });
-                }
+                let oid = self.direct_oid(cur)?;
                 BorrowedRefTarget::Direct(oid)
             }
             2 => {
@@ -1150,10 +1162,7 @@ impl<'b> RefTableView<'b> {
         };
         cur += target_len;
         let peeled = if has_peeled != 0 {
-            let p = Oid(self.bytes[cur..cur + 20].try_into().expect("20 bytes"));
-            if p == crate::storage::ZERO_OID {
-                return Err(GitError { file: GitFile::RefTable, at: cur as u64, kind: ErrorKind::Malformed });
-            }
+            let p = self.direct_oid(cur)?;
             cur += 20;
             Some(p)
         } else {

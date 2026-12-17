@@ -372,13 +372,18 @@ impl<'a> Reader<'a> {
 
     /// The answer for the `i`th key of the batch.
     pub fn answer(&self, i: usize) -> Answer {
-        self.answers[i]
+        self.answers.as_slice().get(i).copied().unwrap_or(Answer::Unfetched(Unfetched::Limit {
+            what: "the answer position", len: (i as u64).saturating_add(1), most: self.answers.len() as u64,
+        }))
     }
 
     /// The bytes of a [`Answer::Found`], checked against their digest.
     pub fn found(&self, i: usize) -> Option<&[u8]> {
-        match self.answers[i] {
-            Answer::Found { range, at, len, .. } => Some(&self.ranges[range as usize].bytes[at as usize..at as usize + len as usize]),
+        match self.answer(i) {
+            Answer::Found { range, at, len, .. } => {
+                let bytes = &self.ranges.as_slice().get(range as usize)?.bytes;
+                bytes.as_slice().get(at as usize..(at as usize).checked_add(len as usize)?)
+            }
             Answer::Pending | Answer::Absent | Answer::Unfetched(_) => None,
         }
     }
@@ -497,12 +502,12 @@ impl<'a> Reader<'a> {
                 // decode then holds it to the length its head and rows say.
                 Ok(got) if slot.want == Want::Prefix && got <= slot.buf.len() => {
                     slot.buf.truncate(got);
-                    self.report.bytes_fetched += got as u64;
+                    self.report.bytes_fetched = self.report.bytes_fetched.saturating_add(got as u64);
                     Ok(())
                 }
                 Ok(got) if got != slot.buf.len() => Err(Unfetched::Short { object, got: got as u64, wanted: slot.buf.len() as u64 }),
                 Ok(got) => {
-                    self.report.bytes_fetched += got as u64;
+                    self.report.bytes_fetched = self.report.bytes_fetched.saturating_add(got as u64);
                     Ok(())
                 }
             }
@@ -662,7 +667,7 @@ impl<'a> Reader<'a> {
             match answer {
                 Answer::Found { len, .. } => {
                     self.report.found = self.report.found.saturating_add(1);
-                    self.report.bytes_used += u64::from(*len);
+                    self.report.bytes_used = self.report.bytes_used.saturating_add(u64::from(*len));
                 }
                 Answer::Absent => self.report.absent = self.report.absent.saturating_add(1),
                 Answer::Unfetched(_) => {

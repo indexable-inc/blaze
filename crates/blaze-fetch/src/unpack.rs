@@ -219,12 +219,12 @@ pub struct CrateRoom {
 
 /// The room of the record of `archive`, under `limits`.
 pub fn crate_room(archive: &[u8], limits: &Limits) -> CrateRoom {
-    let stated = match archive.len().checked_sub(4) {
-        Some(at) => u64::from(u32::from_le_bytes(archive[at..].try_into().expect("4 bytes"))),
+    let stated = match archive.last_chunk::<4>() {
+        Some(bytes) => u64::from(u32::from_le_bytes(*bytes)),
         None => 0,
     };
     let inflated = limits.most_inflated.min((archive.len() as u64).saturating_mul(limits.most_ratio));
-    let most = (pack::HEADER + pack::FOOTER) as u64 + inflated.saturating_mul(2);
+    let most = inflated.saturating_mul(2).saturating_add((pack::HEADER + pack::FOOTER) as u64);
     CrateRoom { stated: stated.min(inflated), most }
 }
 
@@ -274,8 +274,8 @@ pub fn crate_record_in<'a, S: Sink>(
     // refused by the gzip reader (`Why::Size`) before the record is finished, so nothing is
     // stored; a short lie only costs a regrowth.
     let room = if planted_size {
-        match archive.len().checked_sub(4) {
-            Some(at) => u64::from(u32::from_le_bytes(archive[at..].try_into().expect("4 bytes"))),
+        match archive.last_chunk::<4>() {
+            Some(bytes) => u64::from(u32::from_le_bytes(*bytes)),
             None => 0,
         }
     } else {
@@ -926,7 +926,8 @@ pub fn git_pack_record_in<'a, S: Sink>(
                 (Mode::Submodule, ListedPayload::Submodule(file.oid), 20)
             }
             // Unreachable from `blaze_git_fetch::files`, which only emits `None` for `Submodule`.
-            (_, None) | (GitMode::Submodule, Some(_)) => return,
+            (GitMode::File | GitMode::Exec | GitMode::Symlink, None)
+            | (GitMode::Submodule, Some(_)) => return,
         };
         let row = match Listed::new(names.len(), file.path, mode, payload) {
             Ok(row) => row,

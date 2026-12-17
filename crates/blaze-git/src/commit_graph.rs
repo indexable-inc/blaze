@@ -292,11 +292,15 @@ impl<'b> CommitGraphLayer<'b> {
         self.layout.count == 0
     }
 
+    /// Returns the zero OID for a position outside this layer.
     #[inline]
     pub fn oid_at_local(&self, local_idx: u32) -> Oid {
-        assert!(local_idx < self.layout.count, "commit-graph OID index out of range");
+        if local_idx >= self.layout.count {
+            return crate::storage::ZERO_OID;
+        }
+        // parse validated exactly count * 20 bytes in OIDL.
         let start = self.layout.oidl_off + (local_idx as usize) * 20;
-        Oid(self.bytes[start..start + 20].try_into().expect("20 bytes"))
+        Oid(core::array::from_fn(|i| self.bytes[start + i]))
     }
 
     /// Binary search for `oid` within this layer via `OIDF` + `OIDL`.
@@ -316,11 +320,22 @@ impl<'b> CommitGraphLayer<'b> {
         None
     }
 
-    /// Read commit metadata at `local_idx`.
+    /// Read commit metadata at `local_idx`. Out-of-layer positions return a
+    /// parentless sentinel with `graph_pos == u32::MAX`, outside the graph domain.
     pub fn commit_at_local(&self, local_idx: u32) -> GraphCommit {
-        assert!(local_idx < self.layout.count, "commit-graph row index out of range");
+        if local_idx >= self.layout.count {
+            return GraphCommit {
+                graph_pos: u32::MAX,
+                tree: crate::storage::ZERO_OID,
+                generation: 0,
+                commit_time: 0,
+                parent1: PARENT_NONE,
+                parent2: PARENT_NONE,
+            };
+        }
+        // parse validated exactly count * 36 bytes in CDAT.
         let base = self.layout.cdat_off + (local_idx as usize) * 36;
-        let tree = Oid(self.bytes[base..base + 20].try_into().expect("20 bytes"));
+        let tree = Oid(core::array::from_fn(|i| self.bytes[base + i]));
         let parent1 = be32(self.bytes, base + 20);
         let parent2 = be32(self.bytes, base + 24);
         let gen_date = be64(self.bytes, base + 28);

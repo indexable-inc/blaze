@@ -54,18 +54,11 @@ pub struct BundleId {
     pub cfg: FixedString<PART_MOST>,
 }
 
-/// A name part already checked by [`name::part`], held inline.
-fn held(part: &str) -> FixedString<PART_MOST> {
-    let mut out = FixedString::new();
-    out.try_push_str(part).expect("a checked name part is at most PART_MOST bytes");
-    out
-}
-
 impl BundleId {
     pub fn new(toolchain: &str, target: &str, cfg: &str) -> Result<BundleId, BadName> {
         name::part("target", target)?;
         name::part("cfg", cfg)?;
-        Ok(BundleId { toolchain: Toolchain::new(toolchain)?, target: held(target), cfg: held(cfg) })
+        Ok(BundleId { toolchain: Toolchain::new(toolchain)?, target: name::cut_to(target), cfg: name::cut_to(cfg) })
     }
 
     pub fn object(&self, namespace: Namespace) -> Result<ObjectName, BadName> {

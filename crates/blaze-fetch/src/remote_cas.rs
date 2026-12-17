@@ -727,7 +727,7 @@ impl<'a> PushAuth<'a> {
     /// Returns `true` if `self` is authorized to push records into `namespace`.
     pub fn can_push_namespace(&self, namespace: RecordNamespace) -> bool {
         match (*self, namespace) {
-            (PushAuth::ReadOnly, _) => false,
+            (PushAuth::ReadOnly, RecordNamespace::PublicOss | RecordNamespace::OrgPrivate { .. }) => false,
             (PushAuth::GitHubOidcOrg { .. } | PushAuth::OrgBearer { .. }, RecordNamespace::PublicOss) => false,
             (
                 PushAuth::GitHubOidcOrg { org_id: auth_org, .. } | PushAuth::OrgBearer { org_id: auth_org, .. },
@@ -1801,9 +1801,11 @@ fn decode_items<'a, T: Copy, M>(
             .map_err(|_| RemoteCasError::AllocFailure)?,
         move |v: Vec<T>| v.drop_with(alloc),
     );
-    let truncated = |end: usize| RemoteCasError::TruncatedFrame {
-        actual: bytes.len(),
-        expected_min: BATCH_HEADER_BYTES + end + BATCH_TRAILER_BYTES,
+    let truncated = |end: usize| {
+        match end.checked_add(BATCH_HEADER_BYTES + BATCH_TRAILER_BYTES) {
+            Some(expected_min) => RemoteCasError::TruncatedFrame { actual: bytes.len(), expected_min },
+            None => RemoteCasError::LengthOverflow,
+        }
     };
     let mut cursor = 0usize;
     let mut total = 0;
@@ -1815,7 +1817,7 @@ fn decode_items<'a, T: Copy, M>(
         let len = usize::try_from(len).map_err(|_| RemoteCasError::LengthOverflow)?;
         total = add_payload(total, len, max_payload_bytes)?;
         cursor = head_end.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
-        let payload = body.get(head_end..cursor).ok_or(truncated(cursor))?;
+        let payload = body.get(head_end..cursor).ok_or_else(|| truncated(cursor))?;
         items.try_push(make_item(key, meta, payload))
             .map_err(|_| RemoteCasError::AllocFailure)?;
     }

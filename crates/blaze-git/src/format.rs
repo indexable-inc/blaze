@@ -457,7 +457,10 @@ fn unmerged_label(e: &StatusEntry<'_>) -> &'static str {
         (FileStatus::Added, FileStatus::Added) => "both added:      ",
         (FileStatus::Deleted | FileStatus::Added | FileStatus::Unmerged
             | FileStatus::Modified | FileStatus::TypeChanged | FileStatus::Unmodified
-            | FileStatus::Untracked, _) => "both modified:   ",
+            | FileStatus::Untracked,
+         FileStatus::Deleted | FileStatus::Added | FileStatus::Unmerged
+            | FileStatus::Modified | FileStatus::TypeChanged | FileStatus::Unmodified
+            | FileStatus::Untracked) => "both modified:   ",
     }
 }
 

@@ -28,7 +28,7 @@ const _: () = assert!(16 + "/t/".len() + PART_MOST + "/index/".len() + 16 + 1 + 
 const _: () = assert!(16 + "/t/".len() + PART_MOST + "/segments/".len() + 64 + ".statement".len() <= NAME_MOST);
 
 /// `text`'s first `N` bytes at most, cut at a character's boundary.
-fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
+pub(crate) fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
     let mut end = text.len().min(N);
     while !text.is_char_boundary(end) {
         end -= 1;

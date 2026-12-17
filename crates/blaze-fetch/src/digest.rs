@@ -290,7 +290,7 @@ impl Hashing {
             }
             Other::Sha512(it) => it.update(bytes),
         }
-        self.len += bytes.len() as u64;
+        self.len = self.len.saturating_add(bytes.len() as u64);
     }
 
     pub fn finish(self) -> Hashed {

@@ -156,8 +156,10 @@ fn size(value: u32) -> usize {
     usize::try_from(value).expect("wire fields fit usize on supported hosts")
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four wire bytes"))
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, DeltaSyncError> {
+    let field = bytes.get(offset..).and_then(|tail| tail.first_chunk::<4>())
+        .ok_or(DeltaSyncError::InvalidLength)?;
+    Ok(u32::from_le_bytes(*field))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
@@ -1160,21 +1162,22 @@ pub fn decode_ribbon_planted(
     if !(RIBBON_HEADER_BYTES + RIBBON_TRAILER_BYTES..=max_frame_bytes).contains(&frame.len()) {
         return Err(DeltaSyncError::InvalidLength);
     }
-    if frame[..8] != RIBBON_MAGIC || read_u32(frame, 8) != RIBBON_VERSION
+    if frame[..8] != RIBBON_MAGIC || read_u32(frame, 8)? != RIBBON_VERSION
         || frame[21] != RIBBON_BAND_WIDTH || frame[22..24] != [0, 0]
     {
         return Err(DeltaSyncError::InvalidHeader);
     }
-    let num_slots = read_u32(frame, 12);
-    let seed = read_u32(frame, 16);
+    let num_slots = read_u32(frame, 12)?;
+    let seed = read_u32(frame, 16)?;
     let fp_bits = frame[20];
-    let (payload, trailer) = frame.split_at(frame.len() - RIBBON_TRAILER_BYTES);
+    let (payload, trailer) = frame.split_last_chunk::<RIBBON_TRAILER_BYTES>()
+        .ok_or(DeltaSyncError::InvalidLength)?;
     let packed = &payload[RIBBON_HEADER_BYTES..];
     if packed.len() != ribbon_body_len(num_slots, fp_bits)? {
         return Err(DeltaSyncError::InvalidLength);
     }
     let tail_bits = (num_slots * u32::from(fp_bits)) % 8;
-    if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
+    if tail_bits != 0 && *packed.last().ok_or(DeltaSyncError::InvalidLength)? >> tail_bits != 0 {
         return Err(DeltaSyncError::InvalidPadding);
     }
     if !plant.has(DeltaSyncPlant::SkipRibbonTrailerVerify)
@@ -1183,7 +1186,7 @@ pub fn decode_ribbon_planted(
         return Err(DeltaSyncError::InvalidDigest);
     }
     Ok(VerifiedRibbonFilter {
-        num_slots, seed, fp_bits, packed, trailer: trailer.try_into().expect("fixed trailer"),
+        num_slots, seed, fp_bits, packed, trailer,
     })
 }
 
@@ -1542,7 +1545,7 @@ fn decode_keys(bytes: &[u8]) -> Result<Vec<[u8; 32]>, DeltaSyncError> using allo
         move |v: Vec<[u8; 32]>| v.drop_with(alloc),
     );
     for chunk in bytes.chunks_exact(32) {
-        let key = chunk.try_into().expect("fixed key width");
+        let key: [u8; 32] = chunk.try_into().map_err(|_| DeltaSyncError::InvalidLength)?;
         if keys.as_slice().last().is_some_and(|last| *last >= key) {
             return Err(DeltaSyncError::NonCanonicalKeys);
         }
@@ -1556,7 +1559,7 @@ using alloc: Alloc<'_> {
     if !(IBLT_HEADER_BYTES + IBLT_TRAILER_BYTES + 4..=limits.max_frame_bytes).contains(&bytes.len()) {
         return Err(DeltaSyncError::InvalidLength);
     }
-    if bytes[..8] != IBLT_MAGIC || read_u32(bytes, 8) != IBLT_VERSION || bytes[14..16] != [0, 0] {
+    if bytes[..8] != IBLT_MAGIC || read_u32(bytes, 8)? != IBLT_VERSION || bytes[14..16] != [0, 0] {
         return Err(DeltaSyncError::InvalidHeader);
     }
     let kind = bytes[12];
@@ -1569,18 +1572,16 @@ using alloc: Alloc<'_> {
         }
         _ => return Err(DeltaSyncError::InvalidKind),
     }
-    let seed = read_u32(bytes, 16);
-    let (payload, trailer) = bytes.split_at(bytes.len() - IBLT_TRAILER_BYTES);
+    let seed = read_u32(bytes, 16)?;
+    let (payload, trailer) = bytes.split_last_chunk::<IBLT_TRAILER_BYTES>()
+        .ok_or(DeltaSyncError::InvalidLength)?;
     let body = &payload[IBLT_HEADER_BYTES..];
-    let first = read_u32(body, 0);
+    let first = read_u32(body, 0)?;
     let need_more = status == IBLT_STATUS_NEED_MORE;
     let second = if need_more {
         0
     } else {
-        if body.len() < 8 {
-            return Err(DeltaSyncError::InvalidLength);
-        }
-        read_u32(body, 4)
+        read_u32(body, 4)?
     };
     let is_sketch = kind != IBLT_KIND_RECONCILE_RESP;
     let expected_len = if is_sketch {
@@ -1613,9 +1614,9 @@ using alloc: Alloc<'_> {
         );
         for symbol in body[8..].chunks_exact(IBLT_SYMBOL_BYTES) {
             symbols.try_push(CodedSymbol {
-                count: i32::from_le_bytes(symbol[..4].try_into().expect("fixed count")),
-                key_sum: symbol[4..36].try_into().expect("fixed key"),
-                hash_sum: read_u64(symbol, 36),
+                count: i32::from_le_bytes(*symbol.first_chunk::<4>().ok_or(DeltaSyncError::InvalidLength)?),
+                key_sum: symbol[4..36].try_into().map_err(|_| DeltaSyncError::InvalidLength)?,
+                hash_sum: u64::from_le_bytes(*symbol.last_chunk::<8>().ok_or(DeltaSyncError::InvalidLength)?),
             }).map_err(|_| DeltaSyncError::Allocation)?;
         }
         let sketch = RatelessSketch { seed, start_index: first, symbols: LinearGuard::dismiss(symbols) };
@@ -1628,7 +1629,8 @@ using alloc: Alloc<'_> {
     let outcome = if need_more {
         PeelOutcome::NeedMore { next_symbol_count: first }
     } else {
-        let (local, remote) = body[8..].split_at(size(first) * 32);
+        let local_len = size(first).checked_mul(32).ok_or(DeltaSyncError::InvalidLength)?;
+        let (local, remote) = body[8..].split_at_checked(local_len).ok_or(DeltaSyncError::InvalidLength)?;
         let only_local = LinearGuard::new(decode_keys(local)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let only_remote = decode_keys(remote)?;
         PeelOutcome::Complete { only_local: LinearGuard::dismiss(only_local), only_remote }
@@ -1958,7 +1960,7 @@ impl DeltaSyncMachine {
         let filter = match decode_ribbon_planted(wire, self.config.limits.max_frame_bytes, plant) {
             Ok(filter) => filter,
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 return Err(error);
             }
         };
@@ -1986,10 +1988,10 @@ impl DeltaSyncMachine {
                 let id = (namespace_index(namespace), waiter.key.key);
                 if self.ribbon.contains(&waiter.key.key) {
                     self.append_pull(waiter.key, waiter.since_ms)?;
-                    self.stats.sync_ribbon_filtered_hits += 1;
+                    self.stats.sync_ribbon_filtered_hits = self.stats.sync_ribbon_filtered_hits.saturating_add(1);
                 } else {
                     push(&mut self.compile_now, waiter.key)?;
-                    self.stats.sync_ribbon_filtered_misses += 1;
+                    self.stats.sync_ribbon_filtered_misses = self.stats.sync_ribbon_filtered_misses.saturating_add(1);
                 }
                 let state = self.in_flight_pulls.get_mut(&id).expect("indexed ribbon waiter");
                 state.waiting = waiter.previous;
@@ -2018,7 +2020,7 @@ impl DeltaSyncMachine {
         }
         self.validate_namespace(key.namespace)?;
         if local_hit {
-            self.stats.sync_local_worktree_hits += 1;
+            self.stats.sync_local_worktree_hits = self.stats.sync_local_worktree_hits.saturating_add(1);
             return Ok(DeltaKeyResolution::LocalHit);
         }
         if self.coalesce(key, plant) {
@@ -2036,13 +2038,13 @@ impl DeltaSyncMachine {
                 return Ok(DeltaKeyResolution::QueuedRemoteFetch);
             }
             if !self.ribbon.contains(&key.key) {
-                self.stats.sync_ribbon_filtered_misses += 1;
+                self.stats.sync_ribbon_filtered_misses = self.stats.sync_ribbon_filtered_misses.saturating_add(1);
                 return Ok(DeltaKeyResolution::CompileLocallyNow);
             }
         }
         self.queue_pull(key, now_ms)?;
         if key.namespace == self.prefetch_namespace() {
-            self.stats.sync_ribbon_filtered_hits += 1;
+            self.stats.sync_ribbon_filtered_hits = self.stats.sync_ribbon_filtered_hits.saturating_add(1);
         }
         Ok(DeltaKeyResolution::QueuedRemoteFetch)
     }
@@ -2052,7 +2054,7 @@ impl DeltaSyncMachine {
         if !plant.has(DeltaSyncPlant::SkipSingleflightDedup)
             && self.in_flight_pulls.get(&id).is_some_and(|state| !state.idle())
         {
-            self.stats.sync_singleflight_coalesced += 1;
+            self.stats.sync_singleflight_coalesced = self.stats.sync_singleflight_coalesced.saturating_add(1);
             return true;
         }
         false
@@ -2092,7 +2094,7 @@ impl DeltaSyncMachine {
                 // Leave a hole until the stack drains so every other index remains stable.
                 self.awaiting_ribbon.as_mut_slice()[index] = None;
                 self.in_flight_pulls.get_mut(&id).expect("queued pull").waiting = queued.previous;
-                self.stats.sync_singleflight_coalesced += 1;
+                self.stats.sync_singleflight_coalesced = self.stats.sync_singleflight_coalesced.saturating_add(1);
                 if self.pending_pulls[namespace_index(namespace)].len() >= self.config.flush_batch_threshold {
                     self.flush_pulls(namespace)?;
                 }
@@ -2134,7 +2136,7 @@ impl DeltaSyncMachine {
             batch_id, namespace, endpoint_url, key_count, requires_oidc: requires_oidc(namespace),
         })?;
         pending.clear();
-        self.stats.sync_batch_frames_sent += 1;
+        self.stats.sync_batch_frames_sent = self.stats.sync_batch_frames_sent.saturating_add(1);
         Ok(())
     }
 
@@ -2222,16 +2224,16 @@ impl DeltaSyncMachine {
         let mut message = match decode_iblt_message(resp_wire, self.config.limits) {
             Ok(message) => LinearGuard::new(message, move |v: IbltMessage| v.drop_with(alloc)),
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 return Err(error);
             }
         };
         let IbltMessage::ReconcileResp { seed, outcome } = &mut *message else {
-            self.stats.sync_rejected_untrusted += 1;
+            self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
             return Err(DeltaSyncError::UnexpectedResponse);
         };
         if *seed != request.seed {
-            self.stats.sync_rejected_untrusted += 1;
+            self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
             return Err(DeltaSyncError::SketchMismatch);
         }
         match outcome {
@@ -2243,8 +2245,8 @@ impl DeltaSyncMachine {
                 let incoming = blaze_own::replace_linear(client_only, Vec::new());
                 blaze_own::replace_linear(&mut self.last_iblt_client_only, incoming).drop_with(alloc);
                 self.reconcile = None;
-                self.stats.sync_iblt_decoded_deltas +=
-                    u64::try_from(missing_on_local.saturating_add(missing_on_remote)).unwrap_or(u64::MAX);
+                self.stats.sync_iblt_decoded_deltas = self.stats.sync_iblt_decoded_deltas
+                    .saturating_add(u64::try_from(missing_on_local.saturating_add(missing_on_remote)).unwrap_or(u64::MAX));
                 Ok(ReconcileStep::Complete { missing_on_local, missing_on_remote })
             }
             PeelOutcome::NeedMore { next_symbol_count } => {
@@ -2312,12 +2314,13 @@ impl DeltaSyncMachine {
         self.clear_pull(NamespacedKey { namespace: expected_ns, key: *expected_key });
         match result {
             Ok(record) => {
-                self.stats.sync_verified_records += 1;
-                self.stats.sync_bytes_pulled += u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                self.stats.sync_verified_records = self.stats.sync_verified_records.saturating_add(1);
+                self.stats.sync_bytes_pulled = self.stats.sync_bytes_pulled
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                 Ok(record)
             }
             Err(error) => {
-                self.stats.sync_rejected_untrusted += 1;
+                self.stats.sync_rejected_untrusted = self.stats.sync_rejected_untrusted.saturating_add(1);
                 Err(error)
             }
         }
@@ -2328,7 +2331,7 @@ impl DeltaSyncMachine {
     }
 
     pub fn record_batch_rtt(&mut self) {
-        self.stats.sync_rtt_count += 1;
+        self.stats.sync_rtt_count = self.stats.sync_rtt_count.saturating_add(1);
     }
 
     pub fn on_record_produced(
@@ -2397,8 +2400,8 @@ impl DeltaSyncMachine {
         })?;
         pending.clear();
         self.pending_push_bytes[index] = 0;
-        self.stats.sync_batch_frames_sent += 1;
-        self.stats.sync_bytes_pushed += total_bytes;
+        self.stats.sync_batch_frames_sent = self.stats.sync_batch_frames_sent.saturating_add(1);
+        self.stats.sync_bytes_pushed = self.stats.sync_bytes_pushed.saturating_add(total_bytes);
         Ok(())
     }
 

@@ -185,7 +185,7 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
                     }
                     return Err(GitError { file: GitFile::Wire, at: 0, kind: ErrorKind::ObjectMissing(oid) });
                 };
-                let expected = seen.0.get_mut(&oid).expect("queued object");
+                let expected = seen.0.get_mut(&oid).ok_or_else(|| pkt_err(0))?;
                 if let Some(want) = *expected {
                     if kind != want {
                         return Err(GitError {
@@ -758,7 +758,7 @@ impl ReceivePackServer {
                 }
             }
 
-            let pack_slice = &request[lines.offset()..];
+            let pack_slice = request.get(lines.offset()..).ok_or_else(|| pkt_err(lines.offset()))?;
             if !any_non_delete && !pack_slice.is_empty() {
                 return Err(pkt_err(lines.offset()));
             }

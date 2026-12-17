@@ -40,7 +40,7 @@ use crate::{
         validate_worktree_path, worktree_target, write_file_atomic, write_file_atomic_mode,
     },
     index_io::{GitConfig, format_unified_diff, make_signature, resolve_identity, write_symlink_atomic},
-    resolve_path,
+    required_positional, resolve_path,
 };
 
 fn vfs_io_err(e: VfsError) -> io::Error {
@@ -362,7 +362,8 @@ pub(crate) fn cmd_vfs<'a>(
                 if long {
                     let kind_ch = if e.is_dir { 'd' } else if e.mode == 0o120000 { 'l' } else { '-' };
                     let b3_hex = e.b3.hex();
-                    let short_b3 = core::str::from_utf8(&b3_hex[..12]).expect("hex");
+                    let short_b3 = core::str::from_utf8(&b3_hex[..12])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     writeln!(
                         io.out,
                         "{kind_ch} {:06o} {:>10} {short_b3} {}",
@@ -380,7 +381,7 @@ pub(crate) fn cmd_vfs<'a>(
         }
         "cat" => {
             let store = BgitVfsDiskStore::open(base_dir, alloc)?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mut buf = Scratch::new_in(alloc);
             let Some(_) = (with alloc = alloc {
@@ -426,7 +427,7 @@ pub(crate) fn cmd_vfs<'a>(
         }
         "write" => {
             let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mode = if matches.flag("exec") { 0o100755 } else { 0o100644 };
             let bytes = if let Some(from) = matches.opt("from") {
@@ -446,7 +447,7 @@ pub(crate) fn cmd_vfs<'a>(
         }
         "mkdir" => {
             let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let cur_root = store.superblock.work_tree.b3;
             let next_root = MerkleVfs::mkdir(&mut store, cur_root, path, alloc)
@@ -458,7 +459,7 @@ pub(crate) fn cmd_vfs<'a>(
         }
         "rm" => {
             let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let recursive = matches.flag("recursive");
             let cur_root = store.superblock.work_tree.b3;
@@ -472,8 +473,8 @@ pub(crate) fn cmd_vfs<'a>(
         }
         "mv" => {
             let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
-            let src = matches.positional(0).expect("required SRC");
-            let dst = matches.positional(1).expect("required DST");
+            let src = required_positional(matches, 0, "SRC")?;
+            let dst = required_positional(matches, 1, "DST")?;
             validate_worktree_path(src)?;
             validate_worktree_path(dst)?;
             let cur_root = store.superblock.work_tree.b3;
@@ -761,7 +762,7 @@ fn cmd_vfs_import<'a>(
     alloc: Alloc<'a>,
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
-    let src = fs::canonicalize(resolve_path(cwd, matches.positional(0).expect("required SRC")))?;
+    let src = fs::canonicalize(resolve_path(cwd, required_positional(matches, 0, "SRC")?))?;
     if !fs::metadata(&src)?.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, src.display().to_string()));
     }
@@ -994,12 +995,16 @@ fn import_os_dir_into_vfs<'a>(
     count: &mut u32,
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    let mut entries: Vec<fs::DirEntry> = Vec::new();
-    for ent in fs::read_dir(cur_dir)? {
-        entries.push(ent?);
-    }
-    entries.sort_by_key(|e| e.file_name());
-    for ent in entries {
+    // Pop in sorted depth-first order without using one call frame per directory.
+    let mut pending = Vec::new();
+    let enqueue = |dir: &Path, stack: &mut Vec<fs::DirEntry>| -> io::Result<()> {
+        let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        stack.extend(entries.into_iter().rev());
+        Ok(())
+    };
+    enqueue(cur_dir, &mut pending)?;
+    while let Some(ent) = pending.pop() {
         let name = ent.file_name();
         if name == ".git" || name == ".bgit" || name == ".blaze" {
             continue;
@@ -1032,7 +1037,7 @@ fn import_os_dir_into_vfs<'a>(
             .map_err(vfs_io_err)?;
             *count = count.checked_add(1).ok_or_else(|| io::Error::other("too many imported files"))?;
         } else if meta.is_dir() {
-            import_os_dir_into_vfs(store, root_dir, &path, database, work_root, count, alloc)?;
+            enqueue(&path, &mut pending)?;
         } else if meta.is_file() {
             let bytes = fs::read(&path)?;
             #[cfg(unix)]
@@ -1184,7 +1189,7 @@ pub(crate) fn cmd_tx<'a>(
             let tx_ws = store.read_tx_superblock()?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "no open transaction (run `bgit tx begin` first)")
             })?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mode = if matches.flag("exec") { 0o100755 } else { 0o100644 };
             let bytes = if let Some(from) = matches.opt("from") {
@@ -1223,7 +1228,7 @@ pub(crate) fn cmd_tx<'a>(
             let tx_ws = store.read_tx_superblock()?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "no open transaction (run `bgit tx begin` first)")
             })?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mut tx = VfsTx::resume(
                 tx_ws.head_commit,
@@ -1254,7 +1259,7 @@ pub(crate) fn cmd_tx<'a>(
             let tx_ws = store.read_tx_superblock()?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "no open transaction (run `bgit tx begin` first)")
             })?;
-            let path = matches.positional(0).expect("required PATH");
+            let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let recursive = matches.flag("recursive");
             let mut tx = VfsTx::resume(
@@ -1286,8 +1291,8 @@ pub(crate) fn cmd_tx<'a>(
             let tx_ws = store.read_tx_superblock()?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "no open transaction (run `bgit tx begin` first)")
             })?;
-            let src = matches.positional(0).expect("required SRC");
-            let dst = matches.positional(1).expect("required DST");
+            let src = required_positional(matches, 0, "SRC")?;
+            let dst = required_positional(matches, 1, "DST")?;
             validate_worktree_path(src)?;
             validate_worktree_path(dst)?;
             let mut tx = VfsTx::resume(
@@ -1447,7 +1452,7 @@ pub(crate) fn cmd_squash<'a>(
     let base_dir = db_override.as_deref().unwrap_or(cwd);
     let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
 
-    let base_rev = matches.positional(0).expect("required BASE_REV");
+    let base_rev = required_positional(matches, 0, "BASE_REV")?;
     let msg_parts = matches
         .opt_all("message", alloc)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
