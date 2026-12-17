@@ -61,6 +61,7 @@ const LINE_LIMITS: blaze_json::Limits = blaze_json::Limits {
 macro_rules! index_fields {
     ($($top:ident => $key:literal,)* ; $($dep:ident => $dep_key:literal,)*) => {
         /// A field of an index line.
+        #[repr(u8)]
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Field {
             Json, $($top,)* Dep, $($dep,)* File,
@@ -227,18 +228,23 @@ pub fn parse_in<'a>(
     let mut order = Vec::with_capacity_in(parsed.len(), alloc);
     {
         let table = &table;
-        let vers = |row: u32| table.str(table.versions[row as usize].vers);
+        let lookup = |row: u32| {
+            let Ok(index) = usize::try_from(row) else { return None };
+            table.versions.as_slice().get(index)
+        };
+        let vers = |row: u32| lookup(row).map(|entry| table.str(entry.vers));
         parsed.as_mut_slice().sort_unstable_by(|a, b| {
-            a.0.cmp_precedence(&b.0).then_with(|| vers(a.1).cmp(vers(b.1))).then(a.1.cmp(&b.1))
+            a.0.cmp_precedence(&b.0).then_with(|| vers(a.1).cmp(&vers(b.1))).then(a.1.cmp(&b.1))
         });
         // Exact spellings are adjacent in input order. Equal precedence alone
         // does not make two versions identical (build metadata can differ).
         let mut previous = None;
         for (_, row, line) in parsed.as_slice() {
-            let version = vers(*row);
+            let entry = lookup(*row).ok_or_else(|| refused(0, Field::Vers, Bad::Missing))?;
+            let version = table.str(entry.vers);
             if let Some((prior_version, prior_line)) = previous {
                 if prior_version == version && prior_line != *line {
-                    return Err(refused(table.versions[*row as usize].line, Field::Vers, Bad::Twice));
+                    return Err(refused(entry.line, Field::Vers, Bad::Twice));
                 }
             }
             previous = Some((version, *line));
@@ -375,7 +381,15 @@ impl<'a> Line<'_, '_, 'a> {
                 },
                 // cargo's `Option`s: null is none.
                 (Field::Features2 | Field::Yanked | Field::Links | Field::RustVersion | Field::Pubtime | Field::V, Event::Null) => {}
-                (field, other) => {
+                (
+                    Field::Json | Field::Deps | Field::Cksum | Field::Features | Field::Features2
+                    | Field::Yanked | Field::Links | Field::RustVersion | Field::Pubtime | Field::V
+                    | Field::Dep | Field::DepName | Field::DepReq | Field::DepFeatures | Field::DepOptional
+                    | Field::DepDefaultFeatures | Field::DepTarget | Field::DepKind | Field::DepRegistry
+                    | Field::DepPackage | Field::DepPublic | Field::DepArtifact | Field::File,
+                    other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+                        | Event::Key(_) | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap),
+                ) => {
                     invalid.get_or_insert(field);
                     self.skip(&mut reader, other)?;
                 }
@@ -435,7 +449,8 @@ impl<'a> Line<'_, '_, 'a> {
             match self.next(reader)? {
                 Event::EndList => return Ok(()),
                 Event::StartMap => self.dep(reader, invalid)?,
-                other => {
+                other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+                    | Event::Key(_) | Event::StartList | Event::EndMap) => {
                     invalid.get_or_insert(Field::Dep);
                     self.skip(reader, other)?;
                 }
@@ -506,7 +521,15 @@ impl<'a> Line<'_, '_, 'a> {
                     self.skip(reader, Event::StartList)?;
                 }
                 (Field::DepTarget | Field::DepRegistry | Field::DepPackage | Field::DepKind | Field::DepPublic | Field::DepArtifact, Event::Null) => {}
-                (field, other) => {
+                (
+                    Field::Json | Field::Name | Field::Vers | Field::Deps | Field::Cksum | Field::Features | Field::Features2
+                    | Field::Yanked | Field::Links | Field::RustVersion | Field::Pubtime | Field::V
+                    | Field::Dep | Field::DepName | Field::DepReq | Field::DepFeatures | Field::DepOptional
+                    | Field::DepDefaultFeatures | Field::DepTarget | Field::DepKind | Field::DepRegistry
+                    | Field::DepPackage | Field::DepPublic | Field::DepArtifact | Field::File,
+                    other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+                        | Event::Key(_) | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap),
+                ) => {
                     invalid.get_or_insert(field);
                     whole = false;
                     self.skip(reader, other)?;
@@ -544,7 +567,8 @@ impl<'a> Line<'_, '_, 'a> {
                     let span = self.table.text(&text);
                     self.table.values.push(span);
                 }
-                other => {
+                other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::StartMap | Event::EndMap) => {
                     invalid.get_or_insert(field);
                     valid = false;
                     self.skip(reader, other)?;
@@ -564,7 +588,8 @@ impl<'a> Line<'_, '_, 'a> {
                     let (values, _) = self.feature_values(reader, field, invalid)?;
                     self.table.features.push(FRow { name, values });
                 }
-                other => {
+                other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+                    | Event::Key(_) | Event::EndList | Event::StartMap | Event::EndMap) => {
                     invalid.get_or_insert(field);
                     self.skip(reader, other)?;
                 }
@@ -586,12 +611,12 @@ pub(crate) fn is_pubtime(text: &str) -> bool {
         return false;
     }
     let shape = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (19, b'Z')];
-    if shape.iter().any(|&(at, byte)| bytes[at] != byte) {
+    if shape.iter().any(|&(at, byte)| bytes.get(at) != Some(&byte)) {
         return false;
     }
     let digits = |from: usize, to: usize| -> Option<u32> {
         let mut n = 0u32;
-        for &d in &bytes[from..to] {
+        for &d in bytes.get(from..to)? {
             if !d.is_ascii_digit() {
                 return None;
             }

@@ -58,6 +58,18 @@
         "crates/blaze-p2p/src/mesh.rs",
         "crates/blaze-p2p/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing and slicing in Bloom, FEC, mesh and trust code.",
+      "mechanism": "Use checked slice access, destructuring and iterators across four modules. Replace three array::from_fn calls in mesh and FEC with Stage-0-compatible initialization.",
+      "files": [
+        "crates/blaze-p2p/src/bloom.rs",
+        "crates/blaze-p2p/src/fec.rs",
+        "crates/blaze-p2p/src/mesh.rs",
+        "crates/blaze-p2p/src/trust.rs"
+      ]
     }
   ],
   "open": [
@@ -80,6 +92,7 @@
     "H102 cross-crate seam audit across (blaze-p2p, blaze-fetch, blaze-remote) confirmed consistent trust, digest, and wire framing contracts with zero open P0/P1 findings (#3959).",
     "H171 production panic-free untrusted-input sweep hardened all 5 production source modules and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 canonical namespace, responder/parity cap, and digest-integrity sweep hardened 5 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
-    "H275 static review found no signature drift in BLAKE3 hashing, Ed25519 verification or test signing through blaze-pqc. No compilation ran."
+    "H275 static review found no signature drift in BLAKE3 hashing, Ed25519 verification or test signing through blaze-pqc. No compilation ran.",
+    "H310 static audit of all six production files found no remaining Safe-by-Default violations or listed Stage-0 traps. No builds or tests ran."
   ]
 }

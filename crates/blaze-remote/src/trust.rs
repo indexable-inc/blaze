@@ -156,7 +156,7 @@ impl core::error::Error for BadSeed {}
 /// Whether `statement`'s signature holds over its body under the key it names, by
 /// blaze-ed25519: `Err` carries its reason. Counted once, in `ledger`.
 fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, key_at(&statement.signature, 0));
+    ledger.note_signature(&statement.signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -166,7 +166,7 @@ fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), bla
 /// Whether `signature` is `key`'s over `domain || 0x00 || body`, by blaze-ed25519 (its parts
 /// hashed in turn, nothing copied): `Err` carries its reason. Counted once, in `ledger`.
 pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, key_at(signature, 0));
+    ledger.note_signature(signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -177,7 +177,7 @@ pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: 
 /// what `bound` names (a published set's id, published/set.rs), so it stands for that alone.
 /// Counted once, in `ledger`, as [`verify_sig`].
 pub(crate) fn verify_bound(key: &PublicKey, domain: &str, bound: &[u8], body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, key_at(signature, 0));
+    ledger.note_signature(signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -224,6 +224,10 @@ impl<'a> Ledger<'a> {
     pub fn reset(&self) {
         self.checks.set(Checks::default());
         self.checked.borrow_mut().clear();
+    }
+
+    fn note_signature(&self, signature: &[u8; 64]) {
+        self.note(Check::Signature, core::array::from_fn(|i| signature[i]));
     }
 
     /// Counts one check of `what`.
@@ -428,7 +432,8 @@ impl<'a> KeyList<'a> {
         put_u64(&mut out, self.namespace.0);
         put_u64(&mut out, self.serial);
         put_u64(&mut out, self.issued);
-        put_u32(&mut out, self.keys.len() as u32);
+        // Bounded limits the count to KEYS_MOST. An overflow marker is invalid on decode.
+        put_u32(&mut out, u32::try_from(self.keys.len()).unwrap_or(u32::MAX));
         put_u32(&mut out, 0);
         put_u64(&mut out, 0);
         for key in &self.keys {
@@ -448,57 +453,65 @@ impl<'a> KeyList<'a> {
     /// `anchors` (counted in `ledger`); its keys in `alloc`.
     pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, anchors: &[PublicKey], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<KeyList<'a>, Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
+        let truncated = || refuse(Why::Malformed("truncated key list"));
         crate::name::space(namespace).map_err(|why| refuse(Why::Name(why)))?;
         if bytes.len() as u64 > KEY_LIST_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: KEY_LIST_MOST }));
         }
-        if bytes.len() < KEYS_HEADER + 96 || bytes[0..4] != *b"BLRK" || u32_at(bytes, 4) != 1 {
+        if bytes.len() < KEYS_HEADER + 96 || !bytes.starts_with(b"BLRK") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a key list of format 1")));
         }
-        let count = u32_at(bytes, 32) as usize;
+        let count = usize::try_from(u32_at(bytes, 32).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("key count exceeds address space")))?;
         if count > KEYS_MOST || bytes.len() != KEYS_HEADER + count * KEY_ENTRY + 96 {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (KEYS_HEADER + count.min(KEYS_MOST) * KEY_ENTRY + 96) as u64 }));
         }
         let body_len = bytes.len() - 64;
-        let anchor = PublicKey(key_at(bytes, body_len - 32));
+        let anchor = PublicKey(key_at(bytes, body_len - 32).ok_or_else(truncated)?);
         if !anchors.contains(&anchor) {
             return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::UnknownSigner));
         }
-        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, &bytes[..body_len], &sig_at(bytes, body_len), ledger) {
+        let signed = bytes.get(..body_len).ok_or_else(truncated)?;
+        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, signed, &sig_at(bytes, body_len).ok_or_else(truncated)?, ledger) {
             return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::Signature(why)));
         }
-        let found = u64_at(bytes, 8);
+        let found = u64_at(bytes, 8).ok_or_else(truncated)?;
         if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        if bytes[36..KEYS_HEADER].iter().any(|byte| *byte != 0) {
+        let padding = signed.get(36..KEYS_HEADER).ok_or_else(|| refuse(Why::Malformed("truncated key list header")))?;
+        if padding.iter().any(|byte| *byte != 0) {
             return Err(refuse(Why::Malformed("nonzero key list padding")));
         }
         let mut unique = BTreeSet::new_in(alloc);
         let mut keys = Vec::with_capacity_in(count, alloc);
         for i in 0..count {
             let at = KEYS_HEADER + i * KEY_ENTRY;
-            let key = PublicKey(key_at(bytes, at));
+            let key = PublicKey(key_at(bytes, at).ok_or_else(truncated)?);
             if !unique.insert(key) {
                 return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("duplicate builder key")));
             }
-            let revoked = match u32_at(bytes, at + 36) {
+            let revoked = match u32_at(bytes, at + 36).ok_or_else(truncated)? {
                 0 => false,
                 1 => true,
                 _ => return Err(refuse(Why::Malformed("a key's revoked flag is neither 0 nor 1"))),
             };
-            let roles = Roles(u32_at(bytes, at + 32));
+            let roles = Roles(u32_at(bytes, at + 32).ok_or_else(truncated)?);
             if roles.0 & !(Roles::BUILD.0 | Roles::ROOT.0) != 0 {
                 return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("unknown builder role bits")));
             }
-            let from = u64_at(bytes, at + 40);
-            let until = u64_at(bytes, at + 48);
+            let from = u64_at(bytes, at + 40).ok_or_else(truncated)?;
+            let until = u64_at(bytes, at + 48).ok_or_else(truncated)?;
             if from > until {
                 return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("inverted builder key validity window")));
             }
             keys.push(KeyEntry { key, roles, revoked, from, until });
         }
-        Ok(KeyList { namespace, serial: u64_at(bytes, 16), issued: u64_at(bytes, 24), keys: Bounded::new(keys).map_err(refuse)? })
+        Ok(KeyList {
+            namespace,
+            serial: u64_at(bytes, 16).ok_or_else(truncated)?,
+            issued: u64_at(bytes, 24).ok_or_else(truncated)?,
+            keys: Bounded::new(keys).map_err(refuse)?,
+        })
     }
 
     /// Whether `key` may sign an object needing `role` issued at `at`.
@@ -597,7 +610,12 @@ impl Verifier for Bound<'_, '_> {
             Err(Why::NotValid { .. }) => return Err(Refused::Expired { signer, issued: statement.issued }),
             Err(Why::Revoked) => return Err(Refused::Revoked { signer }),
             Err(Why::Role { .. }) => return Err(Refused::Role { signer }),
-            Err(_) => return Err(Refused::Untrusted { signer }),
+            Err(
+                Why::UnknownSigner | Why::Signature(_) | Why::Namespace { .. } | Why::Toolchain | Why::Digest
+                | Why::TooLarge { .. } | Why::TooMany { .. } | Why::Segment(_) | Why::Statement(_) | Why::Wire(_)
+                | Why::Length { .. } | Why::Malformed(_) | Why::OutsideSegment | Why::StaleKeyList { .. }
+                | Why::NotDeterministic { .. } | Why::Private { .. } | Why::Tier | Why::Name(_),
+            ) => return Err(Refused::Untrusted { signer }),
         }
         // blaze-keyed's `Refused::Signature` has no field for blaze-ed25519's reason.
         if statement_holds(statement, self.ledger).is_err() {

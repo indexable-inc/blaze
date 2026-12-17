@@ -93,7 +93,7 @@ pub fn index_path_in(name: &str, out: &mut String<Alloc<'_>>) -> Result<(), Name
         out.push_str(part);
     }
     out.str("/").str(name);
-    out.as_mut_str()[start..].make_ascii_lowercase();
+    out.as_mut_str().get_mut(start..).ok_or(NameRefused::UrlTooLong)?.make_ascii_lowercase();
     Ok(())
 }
 
@@ -102,8 +102,8 @@ fn dep_prefix(name: &str) -> [&str; 3] {
     match name.len() {
         1 => ["1", "", ""],
         2 => ["2", "", ""],
-        3 => ["3", "/", &name[..1]],
-        _ => [&name[..2], "/", &name[2..4]],
+        3 => ["3", "/", name.get(..1).unwrap_or_default()],
+        _ => [name.get(..2).unwrap_or_default(), "/", name.get(2..4).unwrap_or_default()],
     }
 }
 
@@ -172,7 +172,9 @@ impl RegistryKey {
     pub fn of(index_url: &str) -> RegistryKey {
         let full = crate::Blake3::of(index_url.as_bytes()).0;
         let mut key = [0; 16];
-        key.copy_from_slice(&full[..16]);
+        for (dst, src) in key.iter_mut().zip(full) {
+            *dst = src;
+        }
         RegistryKey(key)
     }
 }
@@ -363,12 +365,13 @@ pub(crate) fn render_crate_url<'a, E>(
         return Ok(());
     }
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        append(out, &rest[..open])?;
-        rest = &rest[open..];
-        let Some((text, marker)) = MARKERS.iter().find(|(text, _)| rest.starts_with(*text)) else {
+    while let Some((literal, after_open)) = rest.split_once('{') {
+        append(out, literal)?;
+        let Some((tail, marker)) = MARKERS.iter().find_map(|(text, marker)| {
+            after_open.strip_prefix(text.strip_prefix('{')?).map(|tail| (tail, marker))
+        }) else {
             append(out, "{")?;
-            rest = &rest[1..];
+            rest = after_open;
             continue;
         };
         match marker {
@@ -380,7 +383,9 @@ pub(crate) fn render_crate_url<'a, E>(
                     append(out, part)?;
                 }
                 if matches!(marker, Marker::LowerPrefix) {
-                    out.as_mut_str()[start..].make_ascii_lowercase();
+                    if let Some(prefix) = out.as_mut_str().get_mut(start..) {
+                        prefix.make_ascii_lowercase();
+                    }
                 }
             }
             Marker::Sha256 => {
@@ -388,7 +393,7 @@ pub(crate) fn render_crate_url<'a, E>(
                 append(out, blaze_hex::encode_array_str::<32, 64>(sha256, &mut encoded))?;
             }
         }
-        rest = &rest[text.len()..];
+        rest = tail;
     }
     append(out, rest)
 }

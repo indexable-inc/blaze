@@ -80,14 +80,15 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
             "invalid index length {} at {}", raw.len(), idx_path.display()
         )));
     }
+    let truncated = || {
+        io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display()))
+    };
     let checksum_at = raw.len().checked_sub(20).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, format!("missing index checksum at {}", idx_path.display()))
     })?;
-    let (body, trailer) = raw.split_at(checksum_at);
-    if body.len() < 12 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display())));
-    }
-    let (header, entries) = body.split_at(12);
+    let body = raw.get(..checksum_at).ok_or_else(truncated)?;
+    let trailer = raw.get(checksum_at..).ok_or_else(truncated)?;
+    let entries = body.get(12..).ok_or_else(truncated)?;
     if &blaze_sha1::digest(body) != trailer {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "index SHA-1 mismatch at {}", idx_path.display()
@@ -95,7 +96,7 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     }
     // Every supported DIRC version needs at least 64 bytes per entry. Reject
     // impossible counts before the parser reserves its entry table.
-    let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    let count = u32::from_be_bytes(body.get(8..12).ok_or_else(truncated)?.try_into().map_err(|_| truncated())?);
     if count > Limits::SHIPPED.most_index_entries {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "too many index entries"));
     }
@@ -217,7 +218,7 @@ pub(crate) fn write_index(
         out.extend_from_slice(&e.file_size.to_be_bytes());
         out.extend_from_slice(&e.oid.0);
         let name_bytes = e.path.as_bytes();
-        let flags = (name_bytes.len().min(0x0fff)) as u16;
+        let flags = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX).min(0x0fff);
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(name_bytes);
         out.push(0);
@@ -292,6 +293,12 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     assert_eq!(fs::read(root.join("a")).unwrap(), b"unstaged");
 }
 
+// Git DIRC stores the low 32 bits of stat fields, including 64-bit inode numbers.
+fn dirc_word(bytes: [u8; 8]) -> u32 {
+    let [a, b, c, d, _, _, _, _] = bytes;
+    u32::from_le_bytes([a, b, c, d])
+}
+
 /// Builds a `WritableIndexEntry` from on-disk `symlink_metadata` + blob `oid`.
 pub(crate) fn stat_to_index_entry(
     repo_root: &Path,
@@ -312,12 +319,12 @@ pub(crate) fn stat_to_index_entry(
         0o100644
     };
     Ok(WritableIndexEntry {
-        ctime_sec: meta.ctime() as u32,
-        ctime_nsec: meta.ctime_nsec() as u32,
-        mtime_sec: meta.mtime() as u32,
-        mtime_nsec: meta.mtime_nsec() as u32,
-        dev: meta.dev() as u32,
-        ino: meta.ino() as u32,
+        ctime_sec: dirc_word(meta.ctime().to_le_bytes()),
+        ctime_nsec: dirc_word(meta.ctime_nsec().to_le_bytes()),
+        mtime_sec: dirc_word(meta.mtime().to_le_bytes()),
+        mtime_nsec: dirc_word(meta.mtime_nsec().to_le_bytes()),
+        dev: dirc_word(meta.dev().to_le_bytes()),
+        ino: dirc_word(meta.ino().to_le_bytes()),
         mode,
         uid: meta.uid(),
         gid: meta.gid(),
@@ -1211,7 +1218,7 @@ impl GitConfig {
             } else {
                 out.push_str(&format!("[{s}]\n"));
             }
-            for (k, v) in &grouped[&(s, sb)] {
+            for (k, v) in grouped.get(&(s, sb)).into_iter().flatten() {
                 out.push_str(&format!("\t{k} = {v}\n"));
             }
         }
@@ -1293,7 +1300,7 @@ pub(crate) fn resolve_identity(repo_root: &Path) -> io::Result<(String, String, 
         .unwrap_or_else(|| format!("{name}@localhost"));
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0);
     Ok((name, email, ts))
 }
@@ -1387,34 +1394,23 @@ pub(crate) fn format_unified_diff(
         hunks.push((start, end));
     }
 
-    // Track 1-based line numbers in `a` and `b` at each op index.
-    let mut a_pos = Vec::with_capacity(ops.len() + 1);
-    let mut b_pos = Vec::with_capacity(ops.len() + 1);
-    let (mut la, mut lb) = (1usize, 1usize);
-    for op in &ops {
-        a_pos.push(la);
-        b_pos.push(lb);
-        match op {
-            DiffOp::Equal(_) => {
-                la += 1;
-                lb += 1;
-            }
-            DiffOp::Delete(_) => la += 1,
-            DiffOp::Insert(_) => lb += 1,
-        }
-    }
-    a_pos.push(la);
-    b_pos.push(lb);
-
+    // Gaps between hunks contain only unchanged lines.
+    let (mut cursor, mut la, mut lb) = (0usize, 1usize, 1usize);
     for (h_start, h_end) in hunks {
-        let old_count = a_pos[h_end] - a_pos[h_start];
-        let new_count = b_pos[h_end] - b_pos[h_start];
-        let old_start = if old_count == 0 { a_pos[h_start].saturating_sub(1) } else { a_pos[h_start] };
-        let new_start = if new_count == 0 { b_pos[h_start].saturating_sub(1) } else { b_pos[h_start] };
+        la += h_start - cursor;
+        lb += h_start - cursor;
+        let hunk = ops.iter().skip(h_start).take(h_end - h_start);
+        let old_count = hunk.clone().filter(|op| !matches!(op, DiffOp::Insert(_))).count();
+        let new_count = hunk.clone().filter(|op| !matches!(op, DiffOp::Delete(_))).count();
+        let old_start = if old_count == 0 { la - 1 } else { la };
+        let new_start = if new_count == 0 { lb - 1 } else { lb };
+        la += old_count;
+        lb += new_count;
+        cursor = h_end;
         out.push_str(&format!(
             "{cyan}@@ -{old_start},{old_count} +{new_start},{new_count} @@{reset}\n"
         ));
-        for op in &ops[h_start..h_end] {
+        for op in hunk {
             match *op {
                 DiffOp::Equal(line) => {
                     out.push(' ');
@@ -1462,126 +1458,100 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
 
 /// Myers O((N+M)D) line diff (with common prefix/suffix trimming and bounded fallback for huge files).
 fn compute_line_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
-    let mut prefix = 0usize;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < a.len()
-        && suffix + prefix < b.len()
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    for &line in &a[..prefix] {
-        ops.push(DiffOp::Equal(line));
-    }
-
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
-    let n = a_mid.len();
-    let m = b_mid.len();
-
-    if n == 0 {
-        for &line in b_mid {
-            ops.push(DiffOp::Insert(line));
+    let (mut left, mut right) = (a, b);
+    let mut ops = Vec::new();
+    while let (Some((&x, xs)), Some((&y, ys))) = (left.split_first(), right.split_first()) {
+        if x != y {
+            break;
         }
-    } else if m == 0 {
-        for &line in a_mid {
-            ops.push(DiffOp::Delete(line));
+        ops.push(DiffOp::Equal(x));
+        left = xs;
+        right = ys;
+    }
+    let tail = left;
+    while let (Some((x, xs)), Some((y, ys))) = (left.split_last(), right.split_last()) {
+        if x != y {
+            break;
         }
+        left = xs;
+        right = ys;
+    }
+
+    if left.is_empty() || right.is_empty() {
+        ops.extend(left.iter().copied().map(DiffOp::Delete));
+        ops.extend(right.iter().copied().map(DiffOp::Insert));
+    } else if let Some(mid) = bounded_diff(left, right) {
+        ops.extend(mid);
     } else {
-        let max_d = (n + m).min(4096);
-        let offset = max_d as isize;
-        let mut v = vec![0isize; 2 * max_d + 1];
-        let mut trace: Vec<Vec<isize>> = Vec::new();
-        let mut solved_d: Option<usize> = None;
-
-        'outer: for d in 0..=max_d {
-            trace.push(v.clone());
-            let d_i = d as isize;
-            let mut k = -d_i;
-            while k <= d_i {
-                let idx = (k + offset) as usize;
-                let mut x = if k == -d_i
-                    || (k != d_i && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize])
-                {
-                    v[(k + 1 + offset) as usize]
-                } else {
-                    v[(k - 1 + offset) as usize] + 1
-                };
-                let mut y = x - k;
-                while (x as usize) < n
-                    && (y as usize) < m
-                    && a_mid[x as usize] == b_mid[y as usize]
-                {
-                    x += 1;
-                    y += 1;
-                }
-                v[idx] = x;
-                if (x as usize) >= n && (y as usize) >= m {
-                    solved_d = Some(d);
-                    break 'outer;
-                }
-                k += 2;
-            }
-        }
-
-        if let Some(d_end) = solved_d {
-            let mut mid_ops = Vec::new();
-            let mut x = n as isize;
-            let mut y = m as isize;
-            for d in (1..=d_end).rev() {
-                let v_prev = &trace[d];
-                let d_i = d as isize;
-                let k = x - y;
-                let prev_k = if k == -d_i
-                    || (k != d_i
-                        && v_prev[(k - 1 + offset) as usize] < v_prev[(k + 1 + offset) as usize])
-                {
-                    k + 1
-                } else {
-                    k - 1
-                };
-                let prev_x = v_prev[(prev_k + offset) as usize];
-                let prev_y = prev_x - prev_k;
-                while x > prev_x && y > prev_y {
-                    x -= 1;
-                    y -= 1;
-                    mid_ops.push(DiffOp::Equal(a_mid[x as usize]));
-                }
-                if x == prev_x {
-                    y -= 1;
-                    mid_ops.push(DiffOp::Insert(b_mid[y as usize]));
-                } else {
-                    x -= 1;
-                    mid_ops.push(DiffOp::Delete(a_mid[x as usize]));
-                }
-            }
-            while x > 0 && y > 0 {
-                x -= 1;
-                y -= 1;
-                mid_ops.push(DiffOp::Equal(a_mid[x as usize]));
-            }
-            mid_ops.reverse();
-            ops.extend(mid_ops);
-        } else {
-            // Bounded hunk replacement when edit distance exceeds 4096 lines.
-            for &line in a_mid {
-                ops.push(DiffOp::Delete(line));
-            }
-            for &line in b_mid {
-                ops.push(DiffOp::Insert(line));
-            }
-        }
+        // Replace the entire middle when the edit distance exceeds the budget.
+        ops.extend(left.iter().copied().map(DiffOp::Delete));
+        ops.extend(right.iter().copied().map(DiffOp::Insert));
     }
-
-    for &line in &a[a.len() - suffix..] {
-        ops.push(DiffOp::Equal(line));
-    }
+    ops.extend(tail.iter().skip(left.len()).copied().map(DiffOp::Equal));
     ops
+}
+
+// Row d stores the furthest x at each deletion count j, i.e. diagonal k = 2*j - d.
+// Use the same tie break when walking the trace backwards.
+fn bounded_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Option<Vec<DiffOp<'a>>> {
+    fn predecessor(row: &[usize], j: usize) -> Option<(usize, usize)> {
+        let insert = row.get(j).copied();
+        let delete = j.checked_sub(1).and_then(|i| row.get(i)).copied();
+        if insert > delete {
+            Some((j, insert?))
+        } else {
+            Some((j.checked_sub(1)?, delete?))
+        }
+    }
+
+    // The common prefix has already been consumed, so row zero ends at (0, 0).
+    let mut trace = vec![vec![0usize]];
+    let mut end = None;
+    'search: for d in 1..=(a.len() + b.len()).min(4096) {
+        let prev = trace.last()?;
+        let mut row = Vec::with_capacity(d + 1);
+        for j in 0..=d {
+            let (prev_j, prev_x) = predecessor(prev, j)?;
+            let mut x = prev_x + (j - prev_j);
+            let mut y = (x + d).checked_sub(2 * j)?;
+            while let (Some(lhs), Some(rhs)) = (a.get(x), b.get(y)) {
+                if lhs != rhs {
+                    break;
+                }
+                x += 1;
+                y += 1;
+            }
+            if x == a.len() && y == b.len() {
+                end = Some(j);
+                break 'search;
+            }
+            row.push(x);
+        }
+        trace.push(row);
+    }
+
+    let mut j = end?;
+    let (mut x, mut y) = (a.len(), b.len());
+    let mut ops = Vec::new();
+    for (depth, row) in trace.iter().enumerate().rev() {
+        let (prev_j, prev_x) = predecessor(row, j)?;
+        let prev_y = (prev_x + depth).checked_sub(2 * prev_j)?;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            ops.push(DiffOp::Equal(*a.get(x)?));
+        }
+        if j == prev_j {
+            y = y.checked_sub(1)?;
+            ops.push(DiffOp::Insert(*b.get(y)?));
+        } else {
+            x = x.checked_sub(1)?;
+            ops.push(DiffOp::Delete(*a.get(x)?));
+        }
+        j = prev_j;
+    }
+    ops.reverse();
+    Some(ops)
 }
 
 /// Checks whether a candidate repo-relative path matches any user pathspec filter.
@@ -1640,7 +1610,7 @@ pub(crate) fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -
         && meta.ctime() == i64::from(e.ctime_sec)
         && meta.ctime_nsec() == i64::from(e.ctime_nsec)
         && meta.len() == u64::from(e.file_size)
-        && (e.ino == 0 || (meta.ino() as u32) == e.ino)
+        && (e.ino == 0 || dirc_word(meta.ino().to_le_bytes()) == e.ino)
 }
 
 /// O(changed) recursive tree diff: skips any subtree whose OID is identical on both sides!

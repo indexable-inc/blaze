@@ -183,7 +183,8 @@ fn load_commit_meta<'a, S: ObjectStore<'a> + ?Sized>(
     scratch: &mut CapVec<u8>,
 ) -> Result<(u32, u64, Scratch<'a, Oid>), GitError> using alloc: Alloc<'a> {
     // A wide merge can discover many commits before the next queue pop.
-    if discovered >= most_commits.min(MergeLimits::SHIPPED.most_commits) as usize {
+    let most = most_commits.min(MergeLimits::SHIPPED.most_commits);
+    if discovered >= usize::try_from(most).unwrap_or(usize::MAX) {
         return Err(GitError {
             file: GitFile::Merge, at: discovered as u64 + 1, kind: ErrorKind::BudgetExceeded,
         });
@@ -378,33 +379,22 @@ pub enum BlobMerge<'a> {
 /// Returns `true` if `bytes` looks binary (contains a NUL byte in the first 8,000 bytes, matching
 /// Git's `buffer_is_binary` heuristic).
 pub fn is_binary(bytes: &[u8]) -> bool {
-    let probe = &bytes[..bytes.len().min(8_000)];
+    let probe = bytes.get(..8_000).unwrap_or(bytes);
     memchr(0, probe).is_some()
 }
 
 fn split_lines<'b, 'a>(bytes: &'b [u8], most: usize) -> Option<Scratch<'a, &'b [u8]>> using alloc: Alloc<'a> {
     let mut lines = Scratch::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
         if lines.len() == most {
             return None;
         }
-        match memchr(b'\n', &bytes[pos..]) {
-            Some(off) => {
-                let end = pos + off + 1;
-                lines.push(&bytes[pos..end]);
-                pos = end;
-            }
-            None => {
-                lines.push(&bytes[pos..]);
-                break;
-            }
-        }
+        lines.push(line);
     }
     Some(lines)
 }
 
-/// One changed hunk between `base[base_start..base_end]` and `target[target_start..target_end]`.
+/// One changed hunk, with half-open ranges in the base and target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct DiffHunk {
     base_start: usize,
@@ -430,20 +420,12 @@ fn myers_diff_hunks<'a>(
     max_d: usize,
 ) -> Option<Scratch<'a, DiffHunk>> using alloc: Alloc<'a> {
     // Trim common prefix and common suffix in O(N) first!
-    let mut prefix = 0usize;
-    let min_len = a.len().min(b.len());
-    while prefix < min_len && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while prefix + suffix < min_len
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let a_tail = a.get(prefix..)?;
+    let b_tail = b.get(prefix..)?;
+    let suffix = a_tail.iter().rev().zip(b_tail.iter().rev()).take_while(|(x, y)| x == y).count();
+    let a_mid = a_tail.get(..a_tail.len().checked_sub(suffix)?)?;
+    let b_mid = b_tail.get(..b_tail.len().checked_sub(suffix)?)?;
     let n = a_mid.len();
     let m = b_mid.len();
     if n.abs_diff(m) > max_d {
@@ -468,7 +450,9 @@ fn myers_diff_hunks<'a>(
     if limit == 0 {
         return None;
     }
-    let offset = limit as isize;
+    let offset = isize::try_from(limit).ok()?;
+    let n_end = isize::try_from(n).ok()?;
+    let m_end = isize::try_from(m).ok()?;
     let width = 2 * limit + 1;
     let mut v = guard(CapVec::from_elem(0isize, width), alloc);
     // Store snapshots of V for backtracking: only the active window `[-d..=d]` per step d!
@@ -478,60 +462,65 @@ fn myers_diff_hunks<'a>(
     let mut found_d: Option<usize> = None;
     'outer: for d in 0..=limit {
         trace_starts.push(trace_data.len());
-        let d_i = d as isize;
+        let d_i = isize::try_from(d).ok()?;
         let mut k = -d_i;
         while k <= d_i {
-            let idx = (k + offset) as usize;
-            let mut x = if k == -d_i || (k != d_i && v.0[idx - 1] < v.0[idx + 1]) {
-                v.0[idx + 1]
+            let idx = usize::try_from(k + offset).ok()?;
+            let mut x = if k == -d_i {
+                *v.0.get(idx + 1)?
             } else {
-                v.0[idx - 1] + 1
+                let left = *v.0.get(idx.checked_sub(1)?)?;
+                if k != d_i && left < *v.0.get(idx + 1)? {
+                    *v.0.get(idx + 1)?
+                } else {
+                    left + 1
+                }
             };
             let mut y = x - k;
-            while (x as usize) < n && (y as usize) < m && a_mid[x as usize] == b_mid[y as usize] {
+            while x < n_end && y < m_end
+                && a_mid.get(usize::try_from(x).ok()?)? == b_mid.get(usize::try_from(y).ok()?)?
+            {
                 x += 1;
                 y += 1;
             }
-            v.0[idx] = x;
-            if (x as usize) >= n && (y as usize) >= m {
-                // Save final d snapshot and stop.
-                let lo = (offset - d_i) as usize;
-                let hi = (offset + d_i) as usize;
-                trace_data.extend_from_slice(&v.0[lo..=hi]);
+            *v.0.get_mut(idx)? = x;
+            if x >= n_end && y >= m_end {
+                // Backtracking only reads snapshots before the final step.
                 found_d = Some(d);
                 break 'outer;
             }
             k += 2;
         }
-        let lo = (offset - d_i) as usize;
-        let hi = (offset + d_i) as usize;
-        trace_data.extend_from_slice(&v.0[lo..=hi]);
+        trace_data.extend_from_slice(v.0.get(limit - d..=limit + d)?);
     }
 
     let final_d = found_d?;
 
     // Backtrack matching pairs `(ax, by)` from `(n, m)` to `(0, 0)`.
     let mut matches = Scratch::new();
-    let mut x = n as isize;
-    let mut y = m as isize;
+    let mut x = n_end;
+    let mut y = m_end;
     for d in (1..=final_d).rev() {
-        let prev_d = (d - 1) as isize;
-        let prev_start = trace_starts[d - 1];
-        let prev_v = |diag: isize| -> isize { trace_data[prev_start + (diag + prev_d) as usize] };
+        let d_i = isize::try_from(d).ok()?;
+        let prev_start = *trace_starts.get(d - 1)?;
+        let prev_v = |diag: isize| -> Option<isize> {
+            let shift = usize::try_from(diag + d_i - 1).ok()?;
+            trace_data.get(prev_start.checked_add(shift)?).copied()
+        };
 
         let k = x - y;
-        let prev_k = if k == -(d as isize) || (k != d as isize && prev_v(k - 1) < prev_v(k + 1)) {
+        let prev_k = if k == -d_i || (k != d_i && prev_v(k - 1)? < prev_v(k + 1)?) {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = prev_v(prev_k);
+        let prev_x = prev_v(prev_k)?;
         let prev_y = prev_x - prev_k;
 
         while x > prev_x && y > prev_y {
             x -= 1;
             y -= 1;
-            matches.push((x as usize, y as usize));
+            matches.push((usize::try_from(x).ok()?, usize::try_from(y).ok()?));
         }
         x = prev_x;
         y = prev_y;
@@ -539,7 +528,7 @@ fn myers_diff_hunks<'a>(
     while x > 0 && y > 0 {
         x -= 1;
         y -= 1;
-        matches.push((x as usize, y as usize));
+        matches.push((usize::try_from(x).ok()?, usize::try_from(y).ok()?));
     }
     matches.reverse();
 
@@ -605,7 +594,8 @@ fn merge_blobs_in<'a>(
         return BlobMerge::Clean(copy_bytes(ours));
     }
     // Oversized blobs and labels cannot be materialized as text conflicts.
-    if base.len().max(ours.len()).max(theirs.len()) > crate::Limits::SHIPPED.most_object_bytes as usize
+    let most_bytes = usize::try_from(crate::Limits::SHIPPED.most_object_bytes).unwrap_or(usize::MAX);
+    if base.len().max(ours.len()).max(theirs.len()) > most_bytes
         || opts.ours_label.len().max(opts.base_label.len()).max(opts.theirs_label.len()) > crate::MAX_PATH_BYTES
         || is_binary(base) || is_binary(ours) || is_binary(theirs)
     {
@@ -645,9 +635,11 @@ fn merge_blobs_in<'a>(
         let region_start = next_o.min(next_t);
 
         // Emit unchanged base lines before this region.
-        while base_pos < region_start {
-            out.extend_from_slice(base_lines[base_pos]);
-            base_pos += 1;
+        let Some(unchanged) = base_lines.get(base_pos..region_start) else {
+            return emit_whole_conflict(base, ours, theirs, opts);
+        };
+        for line in unchanged {
+            out.extend_from_slice(line);
         }
 
         // Check whether only one side acts cleanly before the other starts.
@@ -659,7 +651,10 @@ fn merge_blobs_in<'a>(
             (Some(_), Some(_)) | (None, None) => None,
         };
         if let Some((h, lines, index)) = single {
-            for line in &lines[h.target_start..h.target_end] {
+            let Some(changed) = lines.get(h.target_start..h.target_end) else {
+                return emit_whole_conflict(base, ours, theirs, opts);
+            };
+            for line in changed {
                 out.extend_from_slice(line);
             }
             base_pos = h.base_end;
@@ -674,8 +669,11 @@ fn merge_blobs_in<'a>(
         loop {
             let before = (oi, ti);
             for (hunks, index) in [(&h_ours, &mut oi), (&h_theirs, &mut ti)] {
-                while *index < hunks.len() && hunks[*index].base_start <= region_end {
-                    region_end = region_end.max(hunks[*index].base_end);
+                while let Some(hunk) = hunks.get(*index) {
+                    if hunk.base_start > region_end {
+                        break;
+                    }
+                    region_end = region_end.max(hunk.base_end);
                     *index += 1;
                 }
             }
@@ -686,8 +684,17 @@ fn merge_blobs_in<'a>(
 
         // Materialize ours and theirs slices over [region_start..region_end].
         let region = region_start..region_end;
-        let ours_region = apply_hunks(&base_lines, &ours_lines, &h_ours[oi_start..oi], region.clone());
-        let theirs_region = apply_hunks(&base_lines, &theirs_lines, &h_theirs[ti_start..ti], region);
+        let (Some(base_region), Some(ours_hunks), Some(theirs_hunks)) = (
+            base_lines.get(region.clone()), h_ours.get(oi_start..oi), h_theirs.get(ti_start..ti),
+        ) else {
+            return emit_whole_conflict(base, ours, theirs, opts);
+        };
+        let Some(ours_region) = apply_hunks(&base_lines, &ours_lines, ours_hunks, region.clone()) else {
+            return emit_whole_conflict(base, ours, theirs, opts);
+        };
+        let Some(theirs_region) = apply_hunks(&base_lines, &theirs_lines, theirs_hunks, region) else {
+            return emit_whole_conflict(base, ours, theirs, opts);
+        };
 
         if ours_region.as_slice() == theirs_region.as_slice()
             || plant.has(GitEnginePlant::SkipThreeWayConflict)
@@ -696,14 +703,13 @@ fn merge_blobs_in<'a>(
             out.extend_from_slice(&ours_region);
         } else {
             conflicted = true;
-            append_conflict(&mut out, &base_lines[region_start..region_end], &ours_region, &theirs_region, opts);
+            append_conflict(&mut out, base_region, &ours_region, &theirs_region, opts);
         }
         base_pos = region_end;
     }
 
-    while base_pos < base_lines.len() {
-        out.extend_from_slice(base_lines[base_pos]);
-        base_pos += 1;
+    for line in base_lines.iter().skip(base_pos) {
+        out.extend_from_slice(line);
     }
 
     if conflicted { BlobMerge::Conflicted(out) } else { BlobMerge::Clean(out) }
@@ -714,22 +720,22 @@ fn apply_hunks<'a>(
     target: &[&[u8]],
     hunks: &[DiffHunk],
     region: core::ops::Range<usize>,
-) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+) -> Option<Scratch<'a, u8>> using alloc: Alloc<'a> {
     let mut out = Scratch::new();
     let mut cur = region.start;
     for h in hunks {
-        for line in &base[cur..h.base_start] {
+        for line in base.get(cur..h.base_start)? {
             out.extend_from_slice(line);
         }
-        for line in &target[h.target_start..h.target_end] {
+        for line in target.get(h.target_start..h.target_end)? {
             out.extend_from_slice(line);
         }
         cur = h.base_end;
     }
-    for line in &base[cur..region.end] {
+    for line in base.get(cur..region.end)? {
         out.extend_from_slice(line);
     }
-    out
+    Some(out)
 }
 
 fn append_conflict_marker(prefix: &[u8], label: &str, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
@@ -834,7 +840,7 @@ fn read_tree_entries<'a, S: ObjectStore<'a> + ?Sized>(
     // Compare by bare name here. Git's wire order can place "foo.txt" between
     // "foo" and "foo/", hiding a directory/file conflict from the merge cursors.
     out.sort_unstable_by(|a, b| a.name.as_slice().cmp(b.name.as_slice()));
-    if out.windows(2).any(|pair| pair[0].name == pair[1].name) {
+    if out.windows(2).any(|pair| matches!(pair, [a, b] if a.name == b.name)) {
         return Err(GitError { file: GitFile::TreeObject(oid), at: 0, kind: ErrorKind::Malformed });
     }
     Ok(out)
@@ -1071,7 +1077,10 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                 };
                 if let Some(&dst_idx) = renames.get(&b.oid) {
                     stats.renames_detected = stats.renames_detected.saturating_add(1);
-                    let name = copy_bytes(&entries[dst_idx].name);
+                    let dst = entries.get(dst_idx).ok_or(GitError {
+                        file: GitFile::Merge, at: dst_idx as u64, kind: ErrorKind::Malformed,
+                    })?;
+                    let name = copy_bytes(&dst.name);
                     result_entries.push(OwnedTreeEntry { mode: modified.mode, name, oid: modified.oid });
                 } else {
                     conflict_out(conflict(ConflictKind::ModifyDelete));
@@ -1173,7 +1182,7 @@ fn index_exact_additions<'a>(
             ambiguous.0.insert(b.oid);
         }
         match other.binary_search_by(|e| e.name.as_slice().cmp(b.name.as_slice())) {
-            Ok(idx) if !other[idx].is_dir() && other[idx].as_stage() != b.as_stage() => {}
+            Ok(idx) if other.get(idx).is_some_and(|e| !e.is_dir() && e.as_stage() != b.as_stage()) => {}
             Ok(_) | Err(_) => { ambiguous.0.insert(b.oid); }
         }
     }
@@ -1301,19 +1310,15 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
         });
     }
 
-    let base_tree = if bases.is_empty() {
-        None
-    } else if bases.len() == 1 {
-        Some(commit_tree(store, graph, bases[0])?)
-    } else {
+    let base_tree = if let Some((&first, rest)) = bases.split_first() {
         // Criss-cross merge: fold multiple LCAs into a virtual merge base tree.
-        let mut virtual_tree = commit_tree(store, graph, bases[0])?;
-        if bases.len() - 1 > usize::from(opts.limits.most_virtual_depth) {
+        let mut virtual_tree = commit_tree(store, graph, first)?;
+        if rest.len() > usize::from(opts.limits.most_virtual_depth) {
             return Err(GitError {
                 file: GitFile::Merge, at: bases.len() as u64, kind: ErrorKind::BudgetExceeded,
             });
         }
-        for &next_base in &bases[1..] {
+        for &next_base in rest {
             let next_tree = commit_tree(store, graph, next_base)?;
             let sub = merge_trees_planted(
                 store,
@@ -1327,6 +1332,8 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
             virtual_tree = sub.tree;
         }
         Some(virtual_tree)
+    } else {
+        None
     };
 
     let mut res = merge_trees_planted(

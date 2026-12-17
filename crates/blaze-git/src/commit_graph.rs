@@ -55,22 +55,18 @@ pub struct GraphCommit {
 }
 
 #[inline]
-fn be32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], GitError> {
+    bytes.get(at..).and_then(crate::read_array).ok_or_else(|| err(at, ErrorKind::Malformed))
 }
 
 #[inline]
-fn be64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_be_bytes([
-        bytes[at],
-        bytes[at + 1],
-        bytes[at + 2],
-        bytes[at + 3],
-        bytes[at + 4],
-        bytes[at + 5],
-        bytes[at + 6],
-        bytes[at + 7],
-    ])
+fn be32(bytes: &[u8], at: usize) -> Result<u32, GitError> {
+    field(bytes, at).map(u32::from_be_bytes)
+}
+
+#[inline]
+fn be64(bytes: &[u8], at: usize) -> Result<u64, GitError> {
+    field(bytes, at).map(u64::from_be_bytes)
 }
 
 #[inline]
@@ -86,30 +82,30 @@ impl<'b> CommitGraphLayer<'b> {
             return Err(err(0, ErrorKind::BudgetExceeded));
         }
         // 8-byte header + at least 1 sentinel chunk entry (12B) + 20-byte trailer.
-        if bytes.len() < 8 + 12 + 20 || &bytes[..4] != b"CGPH" {
+        if bytes.len() < 8 + 12 + 20 || !bytes.starts_with(b"CGPH") {
             return Err(err(0, ErrorKind::Malformed));
         }
-        let version = bytes[4];
+        let [version, hash_version, chunks, bases] = field::<4>(bytes, 4)?;
         if version != 1 {
             return Err(err(4, ErrorKind::UnsupportedVersion(u32::from(version))));
         }
-        let hash_version = bytes[5];
         if hash_version != 1 {
             return Err(err(5, ErrorKind::UnsupportedVersion(u32::from(hash_version))));
         }
-        let num_chunks = usize::from(bytes[6]);
+        let num_chunks = usize::from(chunks);
         let table_end = 8 + (num_chunks + 1) * 12;
         if table_end + 20 > bytes.len() {
             return Err(err(8, ErrorKind::Malformed));
         }
         let end = bytes.len() - 20;
         let sentinel = table_end - 12;
-        if be32(bytes, sentinel) != 0 || be64(bytes, sentinel + 4) != end as u64
-            || be64(bytes, 12) != table_end as u64
+        if be32(bytes, sentinel)? != 0 || be64(bytes, sentinel + 4)? != end as u64
+            || be64(bytes, 12)? != table_end as u64
         {
             return Err(err(sentinel, ErrorKind::Malformed));
         }
-        if blaze_sha1::digest(&bytes[..end])[..] != bytes[end..] {
+        let body = bytes.get(..end).ok_or_else(|| err(end, ErrorKind::Malformed))?;
+        if blaze_sha1::digest(body) != field::<20>(bytes, end)? {
             return Err(err(end, ErrorKind::ChecksumMismatch));
         }
 
@@ -120,19 +116,20 @@ impl<'b> CommitGraphLayer<'b> {
         let mut base_hashes = (0, 0);
         let mut ids = [0u32; 255];
 
-        for i in 0..num_chunks {
+        let ids = ids.get_mut(..num_chunks).ok_or_else(|| err(6, ErrorKind::Malformed))?;
+        for (i, slot) in ids.iter_mut().enumerate() {
             let entry = 8 + i * 12;
-            let id = &bytes[entry..entry + 4];
-            ids[i] = be32(bytes, entry);
-            let start = be64(bytes, entry + 4);
-            let next = be64(bytes, entry + 16);
-            if ids[i] == 0 || start > next || next > end as u64 {
+            let id = field::<4>(bytes, entry)?;
+            *slot = u32::from_be_bytes(id);
+            let start = be64(bytes, entry + 4)?;
+            let next = be64(bytes, entry + 16)?;
+            if *slot == 0 || start > next || next > end as u64 {
                 return Err(err(entry, ErrorKind::Malformed));
             }
             // Both offsets are now bounded by the borrowed slice, even on 32-bit hosts.
-            let off = start as usize;
-            let len = (next - start) as usize;
-            match id {
+            let off = usize::try_from(start).map_err(|_| err(entry, ErrorKind::Malformed))?;
+            let len = usize::try_from(next - start).map_err(|_| err(entry, ErrorKind::Malformed))?;
+            match &id {
                 b"OIDF" => oidf = Some((off, len)),
                 b"OIDL" => oidl = Some((off, len)),
                 b"CDAT" => cdat = Some((off, len)),
@@ -141,9 +138,9 @@ impl<'b> CommitGraphLayer<'b> {
                 _ => {}
             }
         }
-        ids[..num_chunks].sort_unstable();
-        if ids[..num_chunks].windows(2).any(|pair| pair[0] == pair[1])
-            || base_hashes.1 != usize::from(bytes[7]) * 20
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair.first() == pair.last())
+            || base_hashes.1 != usize::from(bases) * 20
         {
             return Err(err(7, ErrorKind::Malformed));
         }
@@ -157,7 +154,7 @@ impl<'b> CommitGraphLayer<'b> {
         }
         let mut last = 0u32;
         for b in 0..256usize {
-            let c = be32(bytes, oidf_off + b * 4);
+            let c = be32(bytes, oidf_off + b * 4)?;
             if c < last {
                 return Err(err(oidf_off + b * 4, ErrorKind::Malformed));
             }
@@ -174,36 +171,37 @@ impl<'b> CommitGraphLayer<'b> {
         let mut needs_cycle_walk = false;
         for local in 0..count {
             let oid = oidl_off + local as usize * 20;
-            let bucket = oidf_off + usize::from(bytes[oid]) * 4;
-            if local >= be32(bytes, bucket)
-                || (bucket > oidf_off && local < be32(bytes, bucket - 4))
-                || (local > 0 && bytes[oid - 20..oid] >= bytes[oid..oid + 20])
+            let [prefix] = field::<1>(bytes, oid)?;
+            let bucket = oidf_off + usize::from(prefix) * 4;
+            if local >= be32(bytes, bucket)?
+                || (bucket > oidf_off && local < be32(bytes, bucket - 4)?)
+                || (local > 0 && field::<20>(bytes, oid - 20)? >= field::<20>(bytes, oid)?)
             {
                 return Err(err(oid, ErrorKind::Malformed));
             }
 
             let row = cdat_off + local as usize * 36;
-            let first = be32(bytes, row + 20);
-            let second = be32(bytes, row + 24);
-            let generation = be32(bytes, row + 28) >> 2;
+            let first = be32(bytes, row + 20)?;
+            let second = be32(bytes, row + 24)?;
+            let generation = be32(bytes, row + 28)? >> 2;
             if first != PARENT_NONE && (generation == 0 || generation == 0x3fff_ffff) {
                 needs_cycle_walk = true;
             }
-            let valid_parent = |pos: u32| {
+            let valid_parent = |pos: u32| -> Result<bool, GitError> {
                 if pos >= base_offset + count || pos == base_offset + local {
-                    return false;
+                    return Ok(false);
                 }
                 if pos < base_offset || generation == 0 || generation == 0x3fff_ffff {
-                    return true;
+                    return Ok(true);
                 }
                 let parent = cdat_off + (pos - base_offset) as usize * 36;
-                (be32(bytes, parent + 28) >> 2) < generation
+                Ok((be32(bytes, parent + 28)? >> 2) < generation)
             };
             if first == PARENT_NONE {
                 if second != PARENT_NONE {
                     return Err(err(row + 24, ErrorKind::Malformed));
                 }
-            } else if !valid_parent(first) {
+            } else if !valid_parent(first)? {
                 return Err(err(row + 20, ErrorKind::Malformed));
             } else if second & EDGE_MASK != 0 {
                 // EDGE lists follow CDAT order. Consume each once, including its final word.
@@ -219,8 +217,8 @@ impl<'b> CommitGraphLayer<'b> {
                     if edge_len - edge_cursor < 4 {
                         return Err(err(edge_start + edge_cursor, ErrorKind::Malformed));
                     }
-                    let raw = be32(bytes, edge_start + edge_cursor);
-                    if !valid_parent(raw & !EDGE_MASK) {
+                    let raw = be32(bytes, edge_start + edge_cursor)?;
+                    if !valid_parent(raw & !EDGE_MASK)? {
                         return Err(err(edge_start + edge_cursor, ErrorKind::Malformed));
                     }
                     edge_cursor += 4;
@@ -231,7 +229,7 @@ impl<'b> CommitGraphLayer<'b> {
                 if edge_cursor - list_start < 8 {
                     return Err(err(edge_start + list_start, ErrorKind::Malformed));
                 }
-            } else if second != PARENT_NONE && !valid_parent(second) {
+            } else if second != PARENT_NONE && !valid_parent(second)? {
                 return Err(err(row + 24, ErrorKind::Malformed));
             }
         }
@@ -255,36 +253,49 @@ impl<'b> CommitGraphLayer<'b> {
         if !self.layout.needs_cycle_walk {
             return Ok(());
         }
-        let mut children = Scratch::with_capacity(self.layout.count as usize);
+        // The validated CDAT and OIDL chunks require 56 bytes per commit.
+        let mut children = Scratch::with_capacity((self.layout.count as usize).min(self.bytes.len() / 56));
+        let malformed = || err(self.layout.cdat_off, ErrorKind::Malformed);
         for _ in 0..self.layout.count {
             children.push(0usize);
         }
+        let mut status = Ok(());
         for local in 0..self.layout.count {
-            self.visit_parents(&self.commit_at_local(local), |pos| {
+            self.visit_parents(&self.read_commit(local)?, |pos| {
                 if pos >= self.layout.base_offset {
-                    children[(pos - self.layout.base_offset) as usize] += 1;
+                    if let Some(count) = children.get_mut((pos - self.layout.base_offset) as usize) {
+                        *count += 1;
+                    } else {
+                        status = Err(malformed());
+                    }
                 }
             });
         }
+        status?;
         let mut tips = Scratch::new();
         for local in 0..self.layout.count {
-            if children[local as usize] == 0 {
+            if *children.get(local as usize).ok_or_else(malformed)? == 0 {
                 tips.push(local);
             }
         }
         let mut remaining = self.layout.count;
         while let Some(local) = tips.pop() {
-            remaining -= 1;
-            self.visit_parents(&self.commit_at_local(local), |pos| {
+            remaining = remaining.checked_sub(1).ok_or_else(malformed)?;
+            let mut status = Ok(());
+            self.visit_parents(&self.read_commit(local)?, |pos| {
                 if pos >= self.layout.base_offset {
                     let parent = pos - self.layout.base_offset;
-                    let count = &mut children[parent as usize];
+                    let Some(count) = children.get_mut(parent as usize).filter(|c| **c != 0) else {
+                        status = Err(malformed());
+                        return;
+                    };
                     *count -= 1;
                     if *count == 0 {
                         tips.push_in(parent);
                     }
                 }
             });
+            status?;
         }
         if remaining != 0 {
             return Err(err(self.layout.cdat_off, ErrorKind::Malformed));
@@ -310,18 +321,22 @@ impl<'b> CommitGraphLayer<'b> {
         }
         // parse validated exactly count * 20 bytes in OIDL.
         let start = self.layout.oidl_off + (local_idx as usize) * 20;
-        Oid(core::array::from_fn(|i| self.bytes[start + i]))
+        field(self.bytes, start).map(Oid).unwrap_or(crate::storage::ZERO_OID)
     }
 
     /// Binary search for `oid` within this layer via `OIDF` + `OIDL`.
     pub fn find_local(&self, oid: &Oid) -> Option<u32> {
-        let first = usize::from(oid.0[0]);
-        let mut lo = if first == 0 { 0 } else { be32(self.bytes, self.layout.oidf_off + (first - 1) * 4) };
-        let mut hi = be32(self.bytes, self.layout.oidf_off + first * 4);
+        let first = usize::from(*oid.0.first()?);
+        let bucket = self.layout.oidf_off + first * 4;
+        let mut lo = if first == 0 { 0 } else {
+            let Ok(value) = be32(self.bytes, bucket - 4) else { return None };
+            value
+        };
+        let Ok(mut hi) = be32(self.bytes, bucket) else { return None };
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let start = self.layout.oidl_off + (mid as usize) * 20;
-            match self.bytes[start..start + 20].cmp(&oid.0[..]) {
+            match self.bytes.get(start..start + 20)?.cmp(oid.0.as_slice()) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(mid),
@@ -333,32 +348,36 @@ impl<'b> CommitGraphLayer<'b> {
     /// Read commit metadata at `local_idx`. Out-of-layer positions return a
     /// parentless sentinel with `graph_pos == u32::MAX`, outside the graph domain.
     pub fn commit_at_local(&self, local_idx: u32) -> GraphCommit {
+        self.read_commit(local_idx).unwrap_or(GraphCommit {
+            graph_pos: u32::MAX,
+            tree: crate::storage::ZERO_OID,
+            generation: 0,
+            commit_time: 0,
+            parent1: PARENT_NONE,
+            parent2: PARENT_NONE,
+        })
+    }
+
+    fn read_commit(&self, local_idx: u32) -> Result<GraphCommit, GitError> {
         if local_idx >= self.layout.count {
-            return GraphCommit {
-                graph_pos: u32::MAX,
-                tree: crate::storage::ZERO_OID,
-                generation: 0,
-                commit_time: 0,
-                parent1: PARENT_NONE,
-                parent2: PARENT_NONE,
-            };
+            return Err(err(self.layout.cdat_off, ErrorKind::Malformed));
         }
         // parse validated exactly count * 36 bytes in CDAT.
         let base = self.layout.cdat_off + (local_idx as usize) * 36;
-        let tree = Oid(core::array::from_fn(|i| self.bytes[base + i]));
-        let parent1 = be32(self.bytes, base + 20);
-        let parent2 = be32(self.bytes, base + 24);
-        let gen_date = be64(self.bytes, base + 28);
-        let generation = (gen_date >> 34) as u32;
+        let tree = Oid(field(self.bytes, base)?);
+        let parent1 = be32(self.bytes, base + 20)?;
+        let parent2 = be32(self.bytes, base + 24)?;
+        let gen_date = be64(self.bytes, base + 28)?;
+        let generation = u32::try_from(gen_date >> 34).map_err(|_| err(base + 28, ErrorKind::Malformed))?;
         let commit_time = gen_date & 0x0000_0003_ffff_ffff;
-        GraphCommit {
+        Ok(GraphCommit {
             graph_pos: self.layout.base_offset + local_idx,
             tree,
             generation,
             commit_time,
             parent1,
             parent2,
-        }
+        })
     }
 
     /// Visit global parent positions in graph order, including octopus edges.
@@ -376,7 +395,7 @@ impl<'b> CommitGraphLayer<'b> {
             let mut idx = (commit.parent2 & !EDGE_MASK) as usize;
             let max_entries = edge_len / 4;
             while idx < max_entries {
-                let raw = be32(self.bytes, edge_off + idx * 4);
+                let Ok(raw) = be32(self.bytes, edge_off + idx * 4) else { return };
                 let is_last = raw & EDGE_MASK != 0;
                 visit(raw & !EDGE_MASK);
                 if is_last {
@@ -451,9 +470,9 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
                 if len != i * 20 {
                     return Err(err(7, ErrorKind::Malformed));
                 }
-                for (j, hash) in raw[start..start + len].chunks_exact(20).enumerate() {
-                    let base = raw_layers[j];
-                    if hash != &base[base.len() - 20..] {
+                let hashes = raw.get(start..start + len).ok_or_else(|| err(start, ErrorKind::Malformed))?;
+                for (hash, base) in hashes.chunks_exact(20).zip(raw_layers.iter()) {
+                    if !base.ends_with(hash) {
                         return Err(err(7, ErrorKind::ChecksumMismatch));
                     }
                 }

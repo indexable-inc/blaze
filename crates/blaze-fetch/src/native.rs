@@ -104,13 +104,6 @@ pub enum NativeError {
     Alloc(AllocFailure),
 }
 
-fn hex(out: &mut (impl Put + ?Sized), bytes: &[u8; 32]) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.byte(DIGITS[usize::from(byte >> 4)]).byte(DIGITS[usize::from(byte & 15)]);
-    }
-}
-
 impl Show for NativeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
@@ -122,9 +115,9 @@ impl Show for NativeError {
             }
             NativeError::Digest { pinned, got } => {
                 out.str("the archive's SHA-256 is ");
-                hex(out, got);
+                out.hex_bytes(got);
                 out.str(", the pin says ");
-                hex(out, pinned);
+                out.hex_bytes(pinned);
                 out.str(": refused before a byte of it is unpacked");
             }
             NativeError::NoDecoder { format, piece } => {
@@ -137,13 +130,13 @@ impl Show for NativeError {
             NativeError::Unpack(e) => _ = out.show(e),
             NativeError::Tree { pinned, got } => {
                 out.str("the unpacked tree's digest is ");
-                hex(out, got);
+                out.hex_bytes(got);
                 out.str(", the pin says ");
-                hex(out, pinned);
+                out.hex_bytes(pinned);
             }
             NativeError::TreePending { got } => {
                 out.str("the pin's tree is PENDING; the unpacked tree's digest is ");
-                hex(out, got);
+                out.hex_bytes(got);
                 out.str(" (check what it holds, then pin it as the archive's \"tree\")");
             }
             NativeError::Alloc(e) => _ = out.put_display(e),
@@ -180,10 +173,10 @@ pub fn url_in<'a>(release: &str, name: &str, alloc: Alloc<'a>) -> Result<String<
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => url.push(char::from(byte)),
             _ => {
-                const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
                 url.push('%');
-                url.push(char::from(DIGITS[usize::from(byte >> 4)]));
-                url.push(char::from(DIGITS[usize::from(byte & 15)]));
+                for digit in blaze_hex::byte_upper(byte) {
+                    url.push(char::from(digit));
+                }
             }
         }
     }
@@ -266,7 +259,17 @@ pub fn record_in<'a, S: Sink>(
             let inflate = Inflate { most_out: most_unpacked, most_ratio, most_header: 4096 };
             unpack::gzip_member(bytes, inflate, alloc, |piece| into.take(piece), |why| why).map_err(|why| match why {
                 UnpackError::AfterGzip { extra } => NativeError::After { extra },
-                other => NativeError::Unpack(other),
+                UnpackError::Gzip(_)
+                | UnpackError::Tar(_)
+                | UnpackError::Outside { .. }
+                | UnpackError::HardLink { .. }
+                | UnpackError::Pack(_)
+                | UnpackError::GitAnswer(_)
+                | UnpackError::GitPack(_)
+                | UnpackError::GitStore(_)
+                | UnpackError::GitTree(_)
+                | UnpackError::NoCommit
+                | UnpackError::Alloc(_) => NativeError::Unpack(why),
             })?;
         }
         Format::TarBz2 => {

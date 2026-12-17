@@ -81,6 +81,26 @@
         "crates/bgit/src/status_driver.rs",
         "crates/bgit/src/vfs_driver.rs"
       ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked production indexing, slicing and narrowing conversions, and make directory cache output deterministic.",
+      "mechanism": "Use checked ranges and slot lookups, slice patterns, explicit integer conversions and ordered cache traversal before the byte limit and checksum.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/fsmonitor.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/machine.rs",
+        "crates/bgit/src/main.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/remote_transport.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_cli.rs",
+        "crates/bgit/src/vfs_driver.rs",
+        "crates/bgit/src/worktree_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -94,6 +114,7 @@
     "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959).",
     "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 path/symlink containment, bounded allocation/transport/slab caps, and digest-verification sweep hardened 13 files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
-    "H275 static review found that the machine tests relied on the unavailable blaze-own testing feature. No other signature mismatch was found in workspace calls, including blaze-git, Git fetch, CLI, HTTP/2 and TLS. No compilation ran."
+    "H275 static review found that the machine tests relied on the unavailable blaze-own testing feature. No other signature mismatch was found in workspace calls, including blaze-git, Git fetch, CLI, HTTP/2 and TLS. No compilation ran.",
+    "H310 reviewed all 15 production Rust files against the six safety rules and listed Stage-0 traps. Static review only, with no builds or tests."
   ]
 }

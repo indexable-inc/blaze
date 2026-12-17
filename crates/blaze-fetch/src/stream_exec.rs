@@ -346,12 +346,10 @@ impl PgoSpinePlanner {
         }
         seen_ids.as_mut_slice().sort_unstable();
         let seen_slice = seen_ids.as_slice();
-        let mut dup_idx = 1usize;
-        while dup_idx < seen_slice.len() {
-            if seen_slice[dup_idx - 1] == seen_slice[dup_idx] {
-                return Err(StreamExecError::DuplicateSlotId { slot_id: seen_slice[dup_idx] });
+        for (&prev, &slot_id) in seen_slice.iter().zip(seen_slice.iter().skip(1)) {
+            if prev == slot_id {
+                return Err(StreamExecError::DuplicateSlotId { slot_id });
             }
-            dup_idx += 1;
         }
         drop(seen_ids);
 
@@ -394,9 +392,8 @@ impl PgoSpinePlanner {
 
             let mut best_rank: Option<u32> = None;
             let mut best_hot = 0u64;
-            let mut idx = prof_slice.partition_point(|prof| prof.slot_id < sp.slot_id);
-            while idx < prof_slice.len() && prof_slice[idx].slot_id == sp.slot_id {
-                let prof = prof_slice[idx];
+            let idx = prof_slice.partition_point(|prof| prof.slot_id < sp.slot_id);
+            for prof in prof_slice.iter().skip(idx).take_while(|prof| prof.slot_id == sp.slot_id) {
                 if let Some(rank) = prof.startup_rank {
                     best_rank = Some(match best_rank {
                         Some(prev) => prev.min(rank),
@@ -406,7 +403,6 @@ impl PgoSpinePlanner {
                 if prof.hot_entry_count > best_hot {
                     best_hot = prof.hot_entry_count;
                 }
-                idx += 1;
             }
             if let Some(rank) = best_rank {
                 startup_total_bytes = startup_total_bytes
@@ -504,7 +500,7 @@ impl PgoSpinePlanner {
             });
         }
         let mut cursor = 0u64;
-        for (idx, desc) in chunks[..startup_chunks].iter().enumerate() {
+        for (idx, desc) in chunks.iter().take(startup_chunks).enumerate() {
             if desc.priority != ChunkPriority::StartupSpine {
                 return Err(StreamExecError::NonMonotonicPriority { chunk_id: desc.chunk_id });
             }
@@ -555,13 +551,13 @@ impl MerkleProof {
     #[inline]
     pub fn siblings(&self) -> &[[u8; 32]] {
         let len = self.depth().min(MAX_MERKLE_DEPTH);
-        &self.siblings[..len]
+        self.siblings.get(..len).unwrap_or_default()
     }
 
     #[inline]
     pub fn siblings_mut(&mut self) -> &mut [[u8; 32]] {
         let len = self.depth().min(MAX_MERKLE_DEPTH);
-        &mut self.siblings[..len]
+        self.siblings.get_mut(..len).unwrap_or_default()
     }
 }
 
@@ -1072,10 +1068,12 @@ impl MerkleTree<'_> {
             siblings: [[0; 32]; MAX_MERKLE_DEPTH],
         };
         while width > 1 {
-            let (level, rest) = levels.split_at(width);
+            let level = levels.get(..width).ok_or(StreamExecError::InvalidHeader)?;
+            let rest = levels.get(width..).ok_or(StreamExecError::InvalidHeader)?;
             if let Some(sibling) = level.get(index ^ 1) {
                 // MAX_CHUNKS bounds the depth to 16, below MAX_MERKLE_DEPTH.
-                proof.siblings[usize::from(proof.depth)] = *sibling;
+                *proof.siblings.get_mut(usize::from(proof.depth))
+                    .ok_or(StreamExecError::InvalidHeader)? = *sibling;
                 proof.depth += 1;
             }
             levels = rest;
@@ -1124,14 +1122,15 @@ fn with_merkle_tree<T>(
         let end = nodes.len();
         for i in (start..end).step_by(2) {
             let level = nodes.as_slice();
+            let left = level.get(i).ok_or(StreamExecError::InvalidHeader)?;
             let parent = if i + 1 < end {
                 #[cfg(test)]
                 {
                     hashes += 1;
                 }
-                merkle_parent_hash(&level[i], &level[i + 1])
+                merkle_parent_hash(left, level.get(i + 1).ok_or(StreamExecError::InvalidHeader)?)
             } else {
-                level[i]
+                *left
             };
             nodes.try_push(parent).map_err(|_| StreamExecError::AllocFailure)?;
         }
@@ -1676,17 +1675,13 @@ fn pack_stream_bundle_ordered<'id>(
             .filter(|&len| len <= MAX_PACKED_PAYLOAD_BYTES)
             .ok_or(StreamExecError::AllocFailure)?;
 
-        let mut startup_order = u32::MAX;
         let lo = startup_slice.partition_point(|entry| entry.0 < sp.slot_id);
-        if lo < startup_slice.len() && startup_slice[lo].0 == sp.slot_id {
-            startup_order = startup_slice[lo].1;
-        }
+        let startup_order = startup_slice.get(lo).filter(|entry| entry.0 == sp.slot_id)
+            .map_or(u32::MAX, |entry| entry.1);
 
-        let mut pgo_weight = 0u64;
         let wlo = weight_slice.partition_point(|entry| entry.slot_id < sp.slot_id);
-        if wlo < weight_slice.len() && weight_slice[wlo].slot_id == sp.slot_id {
-            pgo_weight = weight_slice[wlo].weight;
-        }
+        let pgo_weight = weight_slice.get(wlo).filter(|entry| entry.slot_id == sp.slot_id)
+            .map_or(0, |entry| entry.weight);
         let priority = if startup_order != u32::MAX {
             ChunkPriority::StartupSpine
         } else if pgo_weight > 0 {
@@ -1721,12 +1716,10 @@ fn pack_stream_bundle_ordered<'id>(
     }
     seen_ids.as_mut_slice().sort_unstable();
     let seen_slice = seen_ids.as_slice();
-    let mut dup_idx = 1usize;
-    while dup_idx < seen_slice.len() {
-        if seen_slice[dup_idx - 1] == seen_slice[dup_idx] {
-            return Err(StreamExecError::DuplicateSlotId { slot_id: seen_slice[dup_idx] });
+    for (&prev, &slot_id) in seen_slice.iter().zip(seen_slice.iter().skip(1)) {
+        if prev == slot_id {
+            return Err(StreamExecError::DuplicateSlotId { slot_id });
         }
-        dup_idx += 1;
     }
     drop(seen_ids);
 
@@ -1758,7 +1751,8 @@ fn pack_stream_bundle_ordered<'id>(
 
     let ranked_slice = ranked.as_slice();
     for item in ranked_slice {
-        let sp = &slots[item.input_index];
+        let sp = slots.get(item.input_index)
+            .ok_or(StreamExecError::UnknownSlotId { slot_id: item.slot_id })?;
         let must_flush = match cur_priority {
             None => false,
             Some(prev_prio) => {
@@ -1778,7 +1772,8 @@ fn pack_stream_bundle_ordered<'id>(
                 });
             }
             let chunk_end = cur_chunk_start + cur_chunk_len;
-            let chunk_slice = &payload_bytes.as_slice()[cur_chunk_start..chunk_end];
+            let chunk_slice = payload_bytes.as_slice().get(cur_chunk_start..chunk_end)
+                .ok_or(StreamExecError::NonMonotonicChunkRange { chunk_id })?;
             let digest = blaze_ids::b3::hash(chunk_slice);
             let byte_offset = u64::try_from(cur_chunk_start).map_err(|_| StreamExecError::AllocFailure)?;
             let byte_len = u32::try_from(cur_chunk_len).map_err(|_| StreamExecError::InvalidChunkSize {
@@ -1838,7 +1833,8 @@ fn pack_stream_bundle_ordered<'id>(
             });
         }
         let chunk_end = cur_chunk_start + cur_chunk_len;
-        let chunk_slice = &payload_bytes.as_slice()[cur_chunk_start..chunk_end];
+        let chunk_slice = payload_bytes.as_slice().get(cur_chunk_start..chunk_end)
+            .ok_or(StreamExecError::NonMonotonicChunkRange { chunk_id })?;
         let digest = blaze_ids::b3::hash(chunk_slice);
         let byte_offset = u64::try_from(cur_chunk_start).map_err(|_| StreamExecError::AllocFailure)?;
         let byte_len = u32::try_from(cur_chunk_len).map_err(|_| StreamExecError::InvalidChunkSize {
@@ -2012,7 +2008,10 @@ impl<'id> MonorepoIndex<'id> {
                 .try_push(PlannedBinaryFetch { key, binary })
                 .map_err(|_| StreamExecError::AllocFailure)?;
         }
-        self.entries.as_mut_slice()[at..].rotate_right(1);
+        self.entries.as_mut_slice().get_mut(at..)
+            .filter(|tail| !tail.is_empty())
+            .ok_or(StreamExecError::MonorepoBinaryNotFound)?
+            .rotate_right(1);
         Ok(())
     }
 
@@ -2025,7 +2024,7 @@ impl<'id> MonorepoIndex<'id> {
     ) -> Result<StreamBinaryRef, StreamExecError> {
         let key = StreamBinaryKey::try_new(package, bin, target)?;
         let at = self.search(&key).map_err(|_| StreamExecError::MonorepoBinaryNotFound)?;
-        Ok(self.entries()[at].binary)
+        Ok(self.entries().get(at).ok_or(StreamExecError::MonorepoBinaryNotFound)?.binary)
     }
 
     /// Plans the network fetch for running `(package, bin, target)`: strictly isolated to that
@@ -2076,7 +2075,7 @@ impl<'id> MonorepoIndex<'id> {
             move |v: CapVec<PlannedBinaryFetch>| v.drop_with(alloc),
         );
         targets
-            .try_push(self.entries()[at])
+            .try_push(*self.entries().get(at).ok_or(StreamExecError::MonorepoBinaryNotFound)?)
             .map_err(|_| StreamExecError::AllocFailure)?;
         if plant == StreamExecPlant::DownloadSiblingMonorepoPackages {
             for (index, entry) in self.entries().iter().enumerate() {
@@ -2151,7 +2150,7 @@ impl<'id> VerifiedStreamHeader<'id> {
     pub fn chunk_for_slot(&self, slot_id: u32) -> Option<u32> {
         let slice = self.slots.as_slice();
         let at = slice.binary_search_by(|entry| entry.slot_id.cmp(&slot_id)).ok()?;
-        Some(slice[at].chunk_id)
+        Some(slice.get(at)?.chunk_id)
     }
 
     /// Returns the slice of all lazy `slot_id`s belonging to `chunk_id` in `O(1)` without allocating.
@@ -2159,10 +2158,9 @@ impl<'id> VerifiedStreamHeader<'id> {
         let Ok(idx) = usize::try_from(chunk_id) else {
             return &[];
         };
-        match self.slot_range(idx) {
-            Some(range) => &self.chunk_slots.as_slice()[range],
-            None => &[],
-        }
+        self.slot_range(idx)
+            .and_then(|range| self.chunk_slots.as_slice().get(range))
+            .unwrap_or_default()
     }
 
     fn slot_range(&self, idx: usize) -> Option<core::ops::Range<usize>> {
@@ -2469,7 +2467,9 @@ fn verify_stream_header_inner<'id>(
         }
         let cidx = usize::try_from(chunk_id)
             .map_err(|_| StreamExecError::ChunkIndexOutOfBounds { chunk_id, chunk_count })?;
-        per_chunk_counts.as_mut_slice()[cidx] = per_chunk_counts.as_slice()[cidx]
+        let count = per_chunk_counts.as_mut_slice().get_mut(cidx)
+            .ok_or(StreamExecError::ChunkIndexOutOfBounds { chunk_id, chunk_count })?;
+        *count = count
             .checked_add(1)
             .ok_or(StreamExecError::TooManySlots { count: slot_count_usize, max: MAX_SLOTS })?;
         prev_slot_id = Some(slot_id);
@@ -2506,7 +2506,8 @@ fn verify_stream_header_inner<'id>(
     }
 
     let mut write_cursors = LinearGuard::new(
-        CapVec::try_from_slice(&chunk_slot_offsets.as_slice()[..chunk_count_usize])
+        CapVec::try_from_slice(chunk_slot_offsets.as_slice().get(..chunk_count_usize)
+            .ok_or(StreamExecError::InvalidHeader)?)
             .map_err(|_| StreamExecError::AllocFailure)?,
         move |v: CapVec<u32>| v.drop_with(alloc),
     );
@@ -2521,10 +2522,11 @@ fn verify_stream_header_inner<'id>(
                 chunk_id: sm.chunk_id,
                 chunk_count,
             })?;
-        let dst = usize::try_from(write_cursors.as_slice()[cidx])
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        chunk_slots.as_mut_slice()[dst] = sm.slot_id;
-        write_cursors.as_mut_slice()[cidx] += 1;
+        let cursor = write_cursors.as_mut_slice().get_mut(cidx)
+            .ok_or(StreamExecError::InvalidHeader)?;
+        let dst = usize::try_from(*cursor).map_err(|_| StreamExecError::InvalidHeader)?;
+        *chunk_slots.as_mut_slice().get_mut(dst).ok_or(StreamExecError::InvalidHeader)? = sm.slot_id;
+        *cursor = cursor.checked_add(1).ok_or(StreamExecError::InvalidHeader)?;
     }
 
     Ok(VerifiedStreamHeader {
@@ -2679,9 +2681,9 @@ impl<'id> StreamExecMachine<'id> {
         let mut bytes_from_local_store = 0u64;
 
         // 1. Mark every locally cached content-addressed chunk ready immediately (0 bytes fetched).
-        for (idx, desc) in header_guard.chunks().iter().enumerate() {
+        for (desc, state) in header_guard.chunks().iter().zip(chunk_states.as_mut_slice()) {
             if local_store_has_chunk(&desc.digest) {
-                chunk_states.as_mut_slice()[idx] = ChunkState::VerifiedAndMapped;
+                *state = ChunkState::VerifiedAndMapped;
                 bytes_from_local_store = bytes_from_local_store
                     .checked_add(u64::from(desc.byte_len))
                     .ok_or(StreamExecError::AllocFailure)?;
@@ -2707,9 +2709,8 @@ impl<'id> StreamExecMachine<'id> {
         let mut run_start_chunk: Option<u32> = None;
         let mut run_offset = 0u64;
         let mut run_end = 0u64;
-        for (idx, desc) in header_guard.chunks().iter().enumerate() {
-            let is_missing = chunk_states.as_slice()[idx] == ChunkState::Missing;
-            if is_missing {
+        for (desc, &state) in header_guard.chunks().iter().zip(chunk_states.as_slice()) {
+            if state == ChunkState::Missing {
                 match run_start_chunk {
                     None => {
                         run_start_chunk = Some(desc.chunk_id);
@@ -2814,12 +2815,9 @@ impl<'id> StreamExecMachine<'id> {
             self.halted = true;
             return Err(StreamExecError::UnknownChunkId { chunk_id, chunk_count });
         };
-        let idx = usize::try_from(chunk_id)
-            .map_err(|_| StreamExecError::UnknownChunkId { chunk_id, chunk_count })?;
-
         // Rule 74 (verify-once): already mapped chunks (local cache or completed Range preemption)
         // are immutable; ignore late duplicate deliveries without re-verifying or remapping.
-        if self.chunk_states.as_slice()[idx] == ChunkState::VerifiedAndMapped {
+        if self.chunk_state(chunk_id).ok_or(StreamExecError::InvalidHeader)? == ChunkState::VerifiedAndMapped {
             return Ok(());
         }
 
@@ -2853,7 +2851,8 @@ impl<'id> StreamExecMachine<'id> {
         let idx = usize::try_from(chunk_id).map_err(|_| StreamExecError::UnknownChunkId {
             chunk_id, chunk_count: self.header.chunk_count(),
         })?;
-        if self.chunk_states.as_slice()[idx] == ChunkState::VerifiedAndMapped {
+        let state = self.chunk_states.as_mut_slice().get_mut(idx).ok_or(StreamExecError::InvalidHeader)?;
+        if *state == ChunkState::VerifiedAndMapped {
             return Ok(());
         }
         let bytes_downloaded = self
@@ -2869,10 +2868,11 @@ impl<'id> StreamExecMachine<'id> {
         let range = self.header.slot_range(idx).ok_or(StreamExecError::InvalidHeader)?;
         let slot_count = u32::try_from(range.len()).map_err(|_| StreamExecError::InvalidHeader)?;
         let mut woken = 0usize;
-        if self.chunk_states.as_slice()[idx] == ChunkState::RangeInFlight {
+        if *state == ChunkState::RangeInFlight {
             // Each chunk is mapped once, so the total work is bounded by MAX_SLOTS.
             for pos in range {
-                if self.parked_slots.as_slice()[pos / 32] & (1u32 << (pos % 32)) != 0 {
+                let word = self.parked_slots.as_slice().get(pos / 32).ok_or(StreamExecError::InvalidHeader)?;
+                if *word & (1u32 << (pos % 32)) != 0 {
                     woken += 1;
                 }
             }
@@ -2910,7 +2910,7 @@ impl<'id> StreamExecMachine<'id> {
         }
 
         self.verified_checks += 1;
-        self.chunk_states.as_mut_slice()[idx] = ChunkState::VerifiedAndMapped;
+        *state = ChunkState::VerifiedAndMapped;
         self.bytes_downloaded = bytes_downloaded;
         self.total_remaining -= 1;
         self.startup_remaining = startup_remaining;
@@ -2936,7 +2936,7 @@ impl<'id> StreamExecMachine<'id> {
         let chunk_count = self.header.chunk_count();
         let idx = usize::try_from(chunk_id)
             .map_err(|_| StreamExecError::UnknownChunkId { chunk_id, chunk_count })?;
-        match self.chunk_states.as_slice()[idx] {
+        match self.chunk_states.as_slice().get(idx).copied().ok_or(StreamExecError::InvalidHeader)? {
             ChunkState::VerifiedAndMapped => Ok(FaultResolution::AlreadyMapped { chunk_id }),
             ChunkState::RangeInFlight => {
                 let erased = Erased::new(alloc.alloc());
@@ -2953,7 +2953,8 @@ impl<'id> StreamExecMachine<'id> {
                 with alloc = erased.handle() {
                     self.park_slot_unique(idx, slot_id)?;
                 }
-                self.chunk_states.as_mut_slice()[idx] = ChunkState::RangeInFlight;
+                *self.chunk_states.as_mut_slice().get_mut(idx).ok_or(StreamExecError::InvalidHeader)? =
+                    ChunkState::RangeInFlight;
                 Ok(FaultResolution::PreemptAndPark {
                     action: StreamAction::PriorityRangeFetch {
                         chunk_id,
@@ -2973,7 +2974,7 @@ impl<'id> StreamExecMachine<'id> {
         let range = self.header.slot_range(idx).ok_or(StreamExecError::InvalidHeader)?;
         let start = range.start;
         let slots = self.header.chunk_slots.as_slice();
-        let relative = slots[range].binary_search(&slot_id)
+        let relative = slots.get(range).ok_or(StreamExecError::InvalidHeader)?.binary_search(&slot_id)
             .map_err(|_| StreamExecError::UnknownSlotId { slot_id })?;
         let pos = start + relative;
         if self.parked_slots.is_empty() {
@@ -2981,7 +2982,7 @@ impl<'id> StreamExecMachine<'id> {
             self.parked_slots.try_resize(words, 0)
                 .map_err(|_| StreamExecError::AllocFailure)?;
         }
-        let word = &mut self.parked_slots.as_mut_slice()[pos / 32];
+        let word = self.parked_slots.as_mut_slice().get_mut(pos / 32).ok_or(StreamExecError::InvalidHeader)?;
         let bit = 1u32 << (pos % 32);
         if *word & bit == 0 {
             *word |= bit;
@@ -3126,9 +3127,10 @@ pub fn decode_merkle_proof(bytes: &[u8]) -> Result<MerkleProof, StreamExecError>
     if bytes.len() < 9 || bytes.len() > MAX_BOOT_PROOF_BYTES {
         return Err(StreamExecError::InvalidHeader);
     }
-    let leaf_index = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let leaf_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let depth_u8 = bytes[8];
+    let mut cur = WireCursor::new(bytes);
+    let leaf_index = u32::from_le_bytes(cur.read_array()?);
+    let leaf_count = u32::from_le_bytes(cur.read_array()?);
+    let [depth_u8] = cur.read_array()?;
     let depth = usize::from(depth_u8);
     if depth > MAX_MERKLE_DEPTH {
         return Err(StreamExecError::InvalidHeader);
@@ -3138,15 +3140,8 @@ pub fn decode_merkle_proof(bytes: &[u8]) -> Result<MerkleProof, StreamExecError>
         return Err(StreamExecError::InvalidHeader);
     }
     let mut siblings = [[0u8; 32]; MAX_MERKLE_DEPTH];
-    let mut i = 0usize;
-    while i < depth {
-        let start = 9usize.saturating_add(i.saturating_mul(32));
-        let end = start.saturating_add(32);
-        let Some(slice) = bytes.get(start..end) else {
-            return Err(StreamExecError::InvalidHeader);
-        };
-        siblings[i].copy_from_slice(slice);
-        i += 1;
+    for sibling in siblings.iter_mut().take(depth) {
+        *sibling = cur.read_array()?;
     }
     Ok(MerkleProof { leaf_index, leaf_count, depth: depth_u8, siblings })
 }
@@ -3328,6 +3323,7 @@ impl<'id> BootStreamDecoder<'id> {
         self.compact_if_needed();
         loop {
             let avail = self.buf.len().saturating_sub(self.cursor);
+            let mut cur = WireCursor { bytes: self.buf.as_slice(), pos: self.cursor };
             match self.stage {
                 BootDecodeStage::Finished => return Ok(None),
                 BootDecodeStage::Failed => return Err(StreamExecError::InvalidHeader),
@@ -3335,24 +3331,17 @@ impl<'id> BootStreamDecoder<'id> {
                     if avail < 10 {
                         return Ok(None);
                     }
-                    let slice = self.buf.as_slice();
-                    let start = self.cursor;
-                    if slice.get(start..start + 6) != Some(&BOOT_STREAM_MAGIC[..]) {
+                    if cur.read_array::<6>()? != BOOT_STREAM_MAGIC {
                         self.stage = BootDecodeStage::Failed;
                         return Err(StreamExecError::InvalidHeader);
                     }
-                    let hdr_len_u32 = u32::from_le_bytes([
-                        slice[start + 6],
-                        slice[start + 7],
-                        slice[start + 8],
-                        slice[start + 9],
-                    ]);
+                    let hdr_len_u32 = u32::from_le_bytes(cur.read_array()?);
                     let hdr_len = usize::try_from(hdr_len_u32).unwrap_or(usize::MAX);
                     if hdr_len == 0 || hdr_len > MAX_BOOT_HEADER_BYTES {
                         self.stage = BootDecodeStage::Failed;
                         return Err(StreamExecError::InvalidHeader);
                     }
-                    self.cursor = start + 10;
+                    self.cursor = cur.pos;
                     self.stage = BootDecodeStage::NeedHeaderAndAttLen { hdr_len };
                 }
                 BootDecodeStage::NeedHeaderAndAttLen { hdr_len } => {
@@ -3360,14 +3349,8 @@ impl<'id> BootStreamDecoder<'id> {
                     if avail < needed {
                         return Ok(None);
                     }
-                    let slice = self.buf.as_slice();
-                    let att_pos = self.cursor.saturating_add(hdr_len);
-                    let att_len_u32 = u32::from_le_bytes([
-                        slice[att_pos],
-                        slice[att_pos + 1],
-                        slice[att_pos + 2],
-                        slice[att_pos + 3],
-                    ]);
+                    cur.take_slice(hdr_len)?;
+                    let att_len_u32 = u32::from_le_bytes(cur.read_array()?);
                     let att_len = usize::try_from(att_len_u32).unwrap_or(usize::MAX);
                     if att_len > MAX_BOOT_ATTESTATION_BYTES {
                         self.stage = BootDecodeStage::Failed;
@@ -3380,31 +3363,22 @@ impl<'id> BootStreamDecoder<'id> {
                     if avail < needed {
                         return Ok(None);
                     }
-                    let hdr_start = self.cursor;
-                    let hdr_end = hdr_start.saturating_add(hdr_len);
-                    let att_start = hdr_end.saturating_add(4);
-                    let att_end = att_start.saturating_add(att_len);
-                    self.cursor = att_end;
+                    let header_bytes = cur.take_slice(hdr_len)?;
+                    cur.take_slice(4)?;
+                    let attestation_json = cur.take_slice(att_len)?;
+                    self.cursor = cur.pos;
                     self.stage = BootDecodeStage::NeedFrameChunkId;
-                    let slice = self.buf.as_slice();
                     return Ok(Some(BootStreamEvent::HeaderAndAttestation {
-                        header_bytes: &slice[hdr_start..hdr_end],
-                        attestation_json: &slice[att_start..att_end],
+                        header_bytes,
+                        attestation_json,
                     }));
                 }
                 BootDecodeStage::NeedFrameChunkId => {
                     if avail < 4 {
                         return Ok(None);
                     }
-                    let slice = self.buf.as_slice();
-                    let start = self.cursor;
-                    let chunk_id = u32::from_le_bytes([
-                        slice[start],
-                        slice[start + 1],
-                        slice[start + 2],
-                        slice[start + 3],
-                    ]);
-                    self.cursor = start + 4;
+                    let chunk_id = u32::from_le_bytes(cur.read_array()?);
+                    self.cursor = cur.pos;
                     if chunk_id == BOOT_STREAM_EOF_CHUNK_ID {
                         if avail != 4 {
                             self.stage = BootDecodeStage::Failed;
@@ -3419,20 +3393,13 @@ impl<'id> BootStreamDecoder<'id> {
                     if avail < 4 {
                         return Ok(None);
                     }
-                    let slice = self.buf.as_slice();
-                    let start = self.cursor;
-                    let proof_len_u32 = u32::from_le_bytes([
-                        slice[start],
-                        slice[start + 1],
-                        slice[start + 2],
-                        slice[start + 3],
-                    ]);
+                    let proof_len_u32 = u32::from_le_bytes(cur.read_array()?);
                     let proof_len = usize::try_from(proof_len_u32).unwrap_or(usize::MAX);
                     if proof_len < 9 || proof_len > MAX_BOOT_PROOF_BYTES {
                         self.stage = BootDecodeStage::Failed;
                         return Err(StreamExecError::InvalidHeader);
                     }
-                    self.cursor = start + 4;
+                    self.cursor = cur.pos;
                     self.stage = BootDecodeStage::NeedProofAndPayloadLen { chunk_id, proof_len };
                 }
                 BootDecodeStage::NeedProofAndPayloadLen { chunk_id, proof_len } => {
@@ -3440,43 +3407,33 @@ impl<'id> BootStreamDecoder<'id> {
                     if avail < needed {
                         return Ok(None);
                     }
-                    let start = self.cursor;
-                    let proof_end = start.saturating_add(proof_len);
-                    let slice = self.buf.as_slice();
-                    let proof = match decode_merkle_proof(&slice[start..proof_end]) {
+                    let proof = match decode_merkle_proof(cur.take_slice(proof_len)?) {
                         Ok(p) => p,
                         Err(e) => {
                             self.stage = BootDecodeStage::Failed;
                             return Err(e);
                         }
                     };
-                    let payload_len_u32 = u32::from_le_bytes([
-                        slice[proof_end],
-                        slice[proof_end + 1],
-                        slice[proof_end + 2],
-                        slice[proof_end + 3],
-                    ]);
+                    let payload_len_u32 = u32::from_le_bytes(cur.read_array()?);
                     let payload_len = usize::try_from(payload_len_u32).unwrap_or(usize::MAX);
                     if payload_len_u32 == 0 || payload_len_u32 > STREAM_CHUNK_SIZE {
                         self.stage = BootDecodeStage::Failed;
                         return Err(StreamExecError::InvalidHeader);
                     }
-                    self.cursor = proof_end + 4;
+                    self.cursor = cur.pos;
                     self.stage = BootDecodeStage::NeedPayload { chunk_id, proof, payload_len };
                 }
                 BootDecodeStage::NeedPayload { chunk_id, proof, payload_len } => {
                     if avail < payload_len {
                         return Ok(None);
                     }
-                    let start = self.cursor;
-                    let end = start.saturating_add(payload_len);
-                    self.cursor = end;
+                    let payload = cur.take_slice(payload_len)?;
+                    self.cursor = cur.pos;
                     self.stage = BootDecodeStage::NeedFrameChunkId;
-                    let slice = self.buf.as_slice();
                     return Ok(Some(BootStreamEvent::Chunk {
                         chunk_id,
                         proof,
-                        payload: &slice[start..end],
+                        payload,
                     }));
                 }
             }

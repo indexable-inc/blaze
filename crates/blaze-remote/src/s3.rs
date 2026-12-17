@@ -44,7 +44,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 fn encode_into(out: &mut String<Alloc<'_>>, text: &str, path: bool) {
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (path && b == b'/') {
-            out.push(b as char);
+            out.push(char::from(b));
         } else {
             out.push('%');
             for digit in blaze_hex::byte_upper(b) {
@@ -64,7 +64,7 @@ pub fn encode<'a>(text: &str, path: bool, alloc: Alloc<'a>) -> String<Alloc<'a>>
 /// The civil date and time of `unix_s`, as `YYYYMMDDTHHMMSSZ` (Howard Hinnant's
 /// days-to-civil).
 pub fn amz_date(unix_s: u64, alloc: Alloc<'_>) -> String<Alloc<'_>> {
-    let days = (unix_s / 86_400) as i64;
+    let days = unix_s / 86_400;
     let secs = unix_s % 86_400;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -129,7 +129,7 @@ pub fn sign<'a>(
     }
     let host = host_of(endpoint);
     let date_time = amz_date(unix_s, alloc);
-    let date = &date_time[..8];
+    let date = date_time.as_str().get(..8).ok_or("invalid S3 signing date")?;
     let payload = sha256_hex(body, alloc);
     let mut uri = String::new_in(alloc);
     uri.push('/');

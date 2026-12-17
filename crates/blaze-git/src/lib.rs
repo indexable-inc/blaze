@@ -132,8 +132,9 @@ fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
             return None;
         }
         let end = blaze_memchr::memchr(b'\n', bytes).unwrap_or(bytes.len());
-        let line = &bytes[..end];
-        bytes = &bytes[(end + 1).min(bytes.len())..];
+        let line = bytes.get(..end)?;
+        let rest = bytes.get(end..)?;
+        bytes = rest.strip_prefix(b"\n").unwrap_or(rest);
         Some(line.strip_suffix(b"\r").unwrap_or(line))
     })
 }
@@ -345,13 +346,16 @@ impl FileStat {
         dev: u64,
         mode: u32,
     ) -> FileStat {
+        let mtime = core::time::Duration::from_nanos(mtime_ns);
+        let ctime = core::time::Duration::from_nanos(ctime_ns);
+        // Even u64::MAX nanoseconds yields fewer than 2^35 seconds.
         FileStat {
             kind,
             size,
-            mtime_sec: (mtime_ns / 1_000_000_000) as i64,
-            mtime_nsec: (mtime_ns % 1_000_000_000) as u32,
-            ctime_sec: (ctime_ns / 1_000_000_000) as i64,
-            ctime_nsec: (ctime_ns % 1_000_000_000) as u32,
+            mtime_sec: i64::from_le_bytes(mtime.as_secs().to_le_bytes()),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: i64::from_le_bytes(ctime.as_secs().to_le_bytes()),
+            ctime_nsec: ctime.subsec_nanos(),
             ino,
             dev,
             mode,
@@ -382,7 +386,10 @@ impl ShortOid {
 
     pub fn as_str(&self) -> &str {
         // Hex digits from `Oid::hex` are guaranteed ASCII.
-        match core::str::from_utf8(&self.buf[..usize::from(self.len)]) {
+        let Some(prefix) = self.buf.get(..usize::from(self.len)) else {
+            return "<invalid oid>";
+        };
+        match core::str::from_utf8(prefix) {
             Ok(hex) => hex,
             Err(_) => "<invalid oid>",
         }

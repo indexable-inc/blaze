@@ -168,8 +168,8 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
             let head = head.strip_suffix(']').ok_or(bad.clone())?.trim();
             close(section.take(), &mut out);
             if let Some(name) = head.strip_prefix("submodule") {
-                let name = name.trim();
-                if !(name.len() >= 2 && name.starts_with('"') && name.ends_with('"')) || name[1..name.len() - 1].contains(['"', '\\']) {
+                let name = name.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(bad.clone())?;
+                if name.contains(['"', '\\']) {
                     return Err(bad);
                 }
                 section = Some((None, None));
@@ -205,7 +205,7 @@ fn uncommented(text: &str) -> Option<&str> {
     for (at, byte) in text.bytes().enumerate() {
         match byte {
             b'"' => quoted = !quoted,
-            b'#' | b';' if !quoted => return Some(text[..at].trim_end()),
+            b'#' | b';' if !quoted => return Some(text.get(..at)?.trim_end()),
             _ => {}
         }
     }
@@ -250,7 +250,7 @@ pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<
             if cut < host_end {
                 return None;
             }
-            base = &base[..cut];
+            base = base.get(..cut)?;
             rest = next;
         } else {
             break;

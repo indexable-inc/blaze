@@ -165,7 +165,7 @@ fn is_semver_num(s: &str) -> bool {
     if bytes.is_empty() {
         return false;
     }
-    if bytes.len() > 1 && bytes[0] == b'0' {
+    if bytes.len() > 1 && s.starts_with('0') {
         return false;
     }
     bytes.iter().all(u8::is_ascii_digit)
@@ -183,7 +183,7 @@ fn is_semver_ident_list(s: &str, check_leading_zero_numeric: bool) -> bool {
         }
         if check_leading_zero_numeric
             && part.len() > 1
-            && part.as_bytes()[0] == b'0'
+            && part.starts_with('0')
             && part.bytes().all(|b| b.is_ascii_digit())
         {
             return false;

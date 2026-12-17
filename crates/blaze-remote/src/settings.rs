@@ -42,7 +42,8 @@ pub const FILE: &str = "remote.json";
 pub const CREDENTIALS: &str = "remote-credentials.json";
 
 /// The most bytes a settings or credentials file may be: a few hundred are expected.
-pub const FILE_MOST: u64 = 1 << 20;
+pub const FILE_MOST: u64 = FILE_BYTES as u64;
+const FILE_BYTES: usize = 1 << 20;
 
 /// The environment, as the entry point hands it down: the pairs it chose (rule 75).
 pub type Env<'e> = EnvView<'e>;
@@ -189,7 +190,7 @@ impl fmt::Display for Unread<'_> {
 
 /// `bytes` read as JSON, then as a `T`, both in `alloc`.
 pub(crate) fn read_json<'a, T: FromValue<Alloc<'a>>>(bytes: &[u8], alloc: Alloc<'a>) -> Result<T, Unread<'a>> {
-    let limits = blaze_json::Limits { most_bytes: FILE_MOST as usize, ..blaze_json::Limits::DEFAULT };
+    let limits = blaze_json::Limits { most_bytes: FILE_BYTES, ..blaze_json::Limits::DEFAULT };
     let value = blaze_json::read_in(bytes, limits, alloc).map_err(Unread::Json)?;
     Cursor::root(&value, alloc).get().map_err(Unread::Shape)
 }
@@ -276,7 +277,9 @@ pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => bytes.extend_from_slice(chunk.get(..n).ok_or_else(|| {
+                FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache read exceeded buffer"))
+            })?),
             // A signal arrived before any byte: the read is the same read, not a second try.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(FileWhy::Io(e)),
@@ -520,7 +523,7 @@ fn env_text<'a>(env: Env<'_>, name: &'static str, alloc: Alloc<'a>) -> Result<Op
         Err(_) => Err(SettingsError::NotUtf8 { var: name }),
         Ok(None) => Ok(None),
         Ok(Some(value)) if value.is_empty() => Ok(None),
-        Ok(Some(value)) if value.len() > FILE_MOST as usize => Err(SettingsError::Name(BadName {
+        Ok(Some(value)) if value.len() > FILE_BYTES => Err(SettingsError::Name(BadName {
             what: name,
             name: name::cut_to("<redacted>"),
             len: value.len(),
@@ -548,7 +551,7 @@ fn one<'a, T>(what: &'static str, file: Option<T>, env: Option<T>, from: &mut Ve
 
 /// The anchor keys `texts` name, given as `of`'s.
 fn anchors<'a, S: AsRef<str>>(of: &AnchorsOf<'a>, texts: &[S], alloc: Alloc<'a>) -> Result<Vec<PublicKey, Alloc<'a>>, SettingsError<'a>> {
-    let mut out = Vec::with_capacity_in(texts.len(), alloc);
+    let mut out = Vec::with_capacity_in(texts.len().min(256), alloc);
     for text in texts {
         let text = text.as_ref();
         match PublicKey::from_hex(text) {
@@ -568,7 +571,8 @@ pub(crate) fn parse_origin(url: &str) -> Option<(&str, &str, u16)> {
         host.parse::<core::net::Ipv6Addr>().ok()?;
         (host, suffix)
     } else {
-        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let mid = authority.find(':').unwrap_or(authority.len());
+        let (host, suffix) = (authority.get(..mid)?, authority.get(mid..)?);
         if host.len() > 253 || host.split('.').any(|label| {
             label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
                 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -638,7 +642,7 @@ impl<'a> Settings<'a> {
             name::part("bucket", name)?;
         }
 
-        let mut namespaces = Vec::with_capacity_in(form.namespaces.len() + 1, alloc);
+        let mut namespaces = Vec::with_capacity_in(form.namespaces.len().min(256) + 1, alloc);
         let mut seen = blaze_own::BTreeSet::new_in(alloc);
         for it in &form.namespaces {
             let namespace = name::namespace_named(&it.name)?;

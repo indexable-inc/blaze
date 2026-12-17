@@ -380,29 +380,17 @@ impl BloomBlock {
     /// Bitwise OR of two 256-bit blocks (join-semilattice operation).
     #[inline]
     pub const fn union(self, other: BloomBlock) -> BloomBlock {
-        BloomBlock([
-            self.0[0] | other.0[0],
-            self.0[1] | other.0[1],
-            self.0[2] | other.0[2],
-            self.0[3] | other.0[3],
-            self.0[4] | other.0[4],
-            self.0[5] | other.0[5],
-            self.0[6] | other.0[6],
-            self.0[7] | other.0[7],
-        ])
+        let [a, b, c, d, e, f, g, h] = self.0;
+        let [i, j, k, l, m, n, o, p] = other.0;
+        BloomBlock([a | i, b | j, c | k, d | l, e | m, f | n, g | o, h | p])
     }
 
     /// Number of set bits across all 8 lanes (`0..=256`).
     #[inline]
     pub const fn count_ones(self) -> u32 {
-        self.0[0].count_ones()
-            + self.0[1].count_ones()
-            + self.0[2].count_ones()
-            + self.0[3].count_ones()
-            + self.0[4].count_ones()
-            + self.0[5].count_ones()
-            + self.0[6].count_ones()
-            + self.0[7].count_ones()
+        let [a, b, c, d, e, f, g, h] = self.0;
+        a.count_ones() + b.count_ones() + c.count_ones() + d.count_ones()
+            + e.count_ones() + f.count_ones() + g.count_ones() + h.count_ones()
     }
 }
 
@@ -468,10 +456,8 @@ impl BloomHaveIndex {
         }
         let (block_idx, masks) = split_block_probe(key, count);
         if let Some(block) = self.blocks.as_mut_slice().get_mut(block_idx) {
-            let mut lane = 0usize;
-            while lane < BLOOM_BLOCK_WORDS {
-                block.0[lane] |= masks[lane];
-                lane += 1;
+            for (word, &mask) in block.0.iter_mut().zip(masks.iter()) {
+                *word |= mask;
             }
         }
     }
@@ -479,22 +465,7 @@ impl BloomHaveIndex {
     /// Returns `true` if `key` may be present, or `false` if `key` is **guaranteed absent**.
     #[inline]
     pub fn might_have(&self, key: &[u8; 32]) -> bool {
-        let count = self.blocks.len();
-        if count == 0 {
-            return false;
-        }
-        let (block_idx, masks) = split_block_probe(key, count);
-        let Some(block) = self.blocks.as_slice().get(block_idx) else {
-            return false;
-        };
-        let mut lane = 0usize;
-        while lane < BLOOM_BLOCK_WORDS {
-            if (block.0[lane] & masks[lane]) != masks[lane] {
-                return false;
-            }
-            lane += 1;
-        }
-        true
+        bloom_blocks_might_have(self.blocks.as_slice(), key)
     }
 
     /// Returns a new [`BloomHaveIndex`] equal to the monotone bitwise-OR union `self | other`.
@@ -516,12 +487,8 @@ impl BloomHaveIndex {
         );
         let left = self.blocks.as_slice();
         let right = other.blocks.as_slice();
-        let mut i = 0usize;
-        while i < count {
-            let merged = left[i].union(right[i]);
-            out.try_push(merged)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            i += 1;
+        for (&a, &b) in left.iter().zip(right.iter()) {
+            out.try_push(a.union(b)).map_err(|_| RemoteCasError::AllocFailure)?;
         }
         Ok(BloomHaveIndex { blocks: LinearGuard::dismiss(out) })
     }
@@ -537,10 +504,8 @@ impl BloomHaveIndex {
         }
         let dst = self.blocks.as_mut_slice();
         let src = other.blocks.as_slice();
-        let mut i = 0usize;
-        while i < count {
-            dst[i] = dst[i].union(src[i]);
-            i += 1;
+        for (word, &other) in dst.iter_mut().zip(src.iter()) {
+            *word = word.union(other);
         }
         Ok(())
     }
@@ -581,14 +546,7 @@ pub fn bloom_blocks_might_have(blocks: &[BloomBlock], key: &[u8; 32]) -> bool {
     let Some(block) = blocks.get(block_idx) else {
         return false;
     };
-    let mut lane = 0usize;
-    while lane < BLOOM_BLOCK_WORDS {
-        if (block.0[lane] & masks[lane]) != masks[lane] {
-            return false;
-        }
-        lane += 1;
-    }
-    true
+    block.0.iter().zip(masks.iter()).all(|(&word, &mask)| (word & mask) == mask)
 }
 
 impl<'a> DropWith<Alloc<'a>> for BloomHaveIndex {
@@ -1084,15 +1042,16 @@ pub fn decode_pull_batch_resp<'a, 'id, A: Allocator>(
             BATCH_KIND_PULL_RESP,
             max_payload_bytes,
             |meta| {
-                if meta[2] != 0 || meta[3] != 0 {
+                let [status, flag, r0, r1] = read_array::<4>(meta, 0)?;
+                if r0 != 0 || r1 != 0 {
                     return Err(RemoteCasError::NonZeroReservedField);
                 }
-                let status = match meta[0] {
+                let status = match status {
                     0 => BatchItemStatus::Missing,
                     1 => BatchItemStatus::Found,
                     status => return Err(RemoteCasError::InvalidItemStatus { status }),
                 };
-                let verified = match meta[1] {
+                let verified = match flag {
                     0 => false,
                     1 => true,
                     flag => return Err(RemoteCasError::InvalidSignatureFlag { flag }),
@@ -1199,21 +1158,27 @@ pub const PUSH_BATCH_RESP_BYTES: usize = BATCH_HEADER_BYTES + 16 + BATCH_TRAILER
 /// Encodes a fixed 64-byte `BLZBAT01` push acknowledgement frame (zero heap allocation).
 pub fn encode_push_batch_resp(ack: PushBatchAck) -> [u8; PUSH_BATCH_RESP_BYTES] {
     let mut out = [0u8; PUSH_BATCH_RESP_BYTES];
-    out[0..8].copy_from_slice(&BATCH_MAGIC);
-    out[8..12].copy_from_slice(&BATCH_VERSION.to_le_bytes());
-    out[12] = BATCH_KIND_PUSH_RESP;
-    out[13] = 0;
-    out[14..16].copy_from_slice(&0u16.to_le_bytes());
-    out[16..20].copy_from_slice(&ack.accepted_count.to_le_bytes());
-    out[20..24].copy_from_slice(&ack.deduplicated_count.to_le_bytes());
-    out[24..28].copy_from_slice(&ack.rejected_count.to_le_bytes());
-    out[28..32].copy_from_slice(&0u32.to_le_bytes());
-
+    let mut dst = out.iter_mut();
     let mut hasher = blaze_ids::b3::Hasher::new();
     hasher.update(BATCH_TRAILER_DOMAIN);
-    hasher.update(&out[0..32]);
-    let trailer = hasher.finalize();
-    out[32..64].copy_from_slice(&trailer);
+    let parts: [&[u8]; 7] = [
+        &BATCH_MAGIC,
+        &BATCH_VERSION.to_le_bytes(),
+        &[BATCH_KIND_PUSH_RESP, 0, 0, 0],
+        &ack.accepted_count.to_le_bytes(),
+        &ack.deduplicated_count.to_le_bytes(),
+        &ack.rejected_count.to_le_bytes(),
+        &[0; 4],
+    ];
+    for part in parts {
+        hasher.update(part);
+        for (&byte, slot) in part.iter().zip(dst.by_ref()) {
+            *slot = byte;
+        }
+    }
+    for (slot, &byte) in dst.zip(hasher.finalize().iter()) {
+        *slot = byte;
+    }
     out
 }
 
@@ -1649,15 +1614,16 @@ fn split_block_probe(key: &[u8; 32], block_count: usize) -> (usize, [u32; BLOOM_
     let h_lo = u32::from_le_bytes([b0, b1, b2, b3]);
     let h_hi = u32::from_le_bytes([b4, b5, b6, b7]);
 
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = SPLIT_BLOCK_SALT;
     let masks = [
-        1u32 << (h_lo.wrapping_mul(SPLIT_BLOCK_SALT[0]) >> 27),
-        1u32 << (h_lo.wrapping_mul(SPLIT_BLOCK_SALT[1]) >> 27),
-        1u32 << (h_lo.wrapping_mul(SPLIT_BLOCK_SALT[2]) >> 27),
-        1u32 << (h_lo.wrapping_mul(SPLIT_BLOCK_SALT[3]) >> 27),
-        1u32 << (h_hi.wrapping_mul(SPLIT_BLOCK_SALT[4]) >> 27),
-        1u32 << (h_hi.wrapping_mul(SPLIT_BLOCK_SALT[5]) >> 27),
-        1u32 << (h_hi.wrapping_mul(SPLIT_BLOCK_SALT[6]) >> 27),
-        1u32 << (h_hi.wrapping_mul(SPLIT_BLOCK_SALT[7]) >> 27),
+        1u32 << (h_lo.wrapping_mul(s0) >> 27),
+        1u32 << (h_lo.wrapping_mul(s1) >> 27),
+        1u32 << (h_lo.wrapping_mul(s2) >> 27),
+        1u32 << (h_lo.wrapping_mul(s3) >> 27),
+        1u32 << (h_hi.wrapping_mul(s4) >> 27),
+        1u32 << (h_hi.wrapping_mul(s5) >> 27),
+        1u32 << (h_hi.wrapping_mul(s6) >> 27),
+        1u32 << (h_hi.wrapping_mul(s7) >> 27),
     ];
 
     (block_idx, masks)
@@ -1824,7 +1790,7 @@ fn decode_items<'a, T: Copy, M>(
         let head_end = cursor.checked_add(ITEM_HEADER_BYTES).ok_or(RemoteCasError::LengthOverflow)?;
         let header = body.get(cursor..head_end).ok_or_else(|| truncated(head_end))?;
         let key = read_array(header, 0)?;
-        let (len, meta) = read_meta(&header[32..])?;
+        let (len, meta) = read_meta(header.get(32..).ok_or_else(|| truncated(head_end))?)?;
         let len = usize::try_from(len).map_err(|_| RemoteCasError::LengthOverflow)?;
         total = add_payload(total, len, max_payload_bytes)?;
         cursor = head_end.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
@@ -1870,14 +1836,13 @@ fn parse_batch_envelope<'a>(
             expected: BATCH_VERSION,
         });
     }
-    let kind = bytes[12];
+    let [kind, flags] = read_array::<2>(bytes, 12)?;
     if kind != expected_kind {
         return Err(RemoteCasError::UnexpectedBatchKind {
             found: kind,
             expected: expected_kind,
         });
     }
-    let flags = bytes[13];
     if flags != 0 {
         return Err(RemoteCasError::NonZeroReservedField);
     }

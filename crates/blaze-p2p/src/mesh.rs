@@ -283,22 +283,21 @@ impl OutboundAction {
                 ..
             } => {
                 let n = usize::from(*count);
-                if n == 0 || n > MAX_ACTION_WANT_KEYS {
-                    return Err(WireError::InvalidFieldValue {
+                let mut packed = [0u8; MAX_ACTION_WANT_KEYS * 32];
+                let bytes = packed.get_mut(..n * 32).filter(|b| !b.is_empty())
+                    .ok_or(WireError::InvalidFieldValue {
                         field: "want_count",
                         value: u64::from(*count),
-                    });
-                }
-                let mut packed = [0u8; MAX_ACTION_WANT_KEYS * 32];
-                for (i, d) in digests.iter().take(n).enumerate() {
-                    packed[i * 32..(i + 1) * 32].copy_from_slice(d);
+                    })?;
+                for (chunk, digest) in bytes.chunks_exact_mut(32).zip(digests) {
+                    chunk.copy_from_slice(digest);
                 }
                 let frame = Frame::RecordWantBatch(RecordWantBatchFrame {
                     transfer_id: *transfer_id,
                     sent_at_us: *sent_at_us,
                     want_parity: *want_parity,
                     count: *count,
-                    digests_bytes: &packed[..n * 32],
+                    digests_bytes: bytes,
                 });
                 encode_frame(session_id, &frame, out)
             }
@@ -487,7 +486,8 @@ impl TransferSlot {
     ) {
         self.active = true;
         self.hedged = false;
-        self.attempted[0] = peer.peer_id;
+        let [first, ..] = &mut self.attempted;
+        *first = peer.peer_id;
         self.attempted_len = 1;
         self.peer_index = peer_index;
         self.peer_id = peer.peer_id;
@@ -535,15 +535,15 @@ impl P2pMeshCore {
     #[must_use]
     pub fn new(policy: &TrustedNamespacePolicy, config: MeshConfig) -> Self {
         let ns_hash = *policy.namespace_hash();
-        let peers = core::array::from_fn(|_| PeerEntry::empty(ns_hash));
-        let slots = core::array::from_fn(|_| TransferSlot::empty());
+        let peers = [(); MAX_PEERS].map(|_| PeerEntry::empty(ns_hash));
+        const EMPTY_SLOT: TransferSlot = TransferSlot::empty();
         Self {
             policy: policy.clone(),
             config,
             next_transfer_id: 1,
             stats: Stats::default(),
             peers,
-            slots,
+            slots: [EMPTY_SLOT; MAX_ACTIVE_SLOTS],
             outbox: [None; MAX_OUTBOUND_ACTIONS],
             outbox_head: 0,
             outbox_len: 0,
@@ -571,16 +571,15 @@ impl P2pMeshCore {
     #[must_use]
     pub fn peer_score(&self, peer_id: PeerId) -> Option<&PeerScore> {
         let idx = self.find_peer_index(peer_id)?;
-        Some(&self.peers[idx].score)
+        Some(&self.peers.get(idx)?.score)
     }
 
     /// Returns `true` if `peer_id` has delivered a complete Bloom filter for this namespace.
     #[must_use]
     pub fn peer_has_bloom(&self, peer_id: PeerId) -> bool {
-        let Some(idx) = self.find_peer_index(peer_id) else {
-            return false;
-        };
-        self.peers[idx].bloom.is_complete()
+        self.find_peer_index(peer_id)
+            .and_then(|idx| self.peers.get(idx))
+            .is_some_and(|peer| peer.bloom.is_complete())
     }
 
     /// Registers or refreshes a LAN peer with an initial RTT estimate and stripe width `fec_max_k`.
@@ -597,10 +596,11 @@ impl P2pMeshCore {
             fec_max_k
         };
         if let Some(idx) = self.find_peer_index(peer_id) {
-            self.peers[idx].fec_max_k = clamped_k;
-            self.peers[idx].score.last_seen_us = now_us;
+            let peer = self.peers.get_mut(idx).ok_or(MeshError::PeerTableFull)?;
+            peer.fec_max_k = clamped_k;
+            peer.score.last_seen_us = now_us;
             if initial_rtt_us > 0 {
-                self.peers[idx].score.record_rtt_sample(initial_rtt_us);
+                peer.score.record_rtt_sample(initial_rtt_us);
             }
             return Ok(());
         }
@@ -610,15 +610,15 @@ impl P2pMeshCore {
             let mut pinned = [false; MAX_PEERS];
             for slot in &self.slots {
                 if slot.active {
-                    pinned[slot.peer_index] = true;
+                    *pinned.get_mut(slot.peer_index)? = true;
                 }
             }
-            self.peers.iter().enumerate()
-                .filter(|(idx, peer)| !peer.score.quarantined && !pinned[*idx])
-                .min_by_key(|(_, peer)| peer.score.last_seen_us)
+            self.peers.iter().zip(pinned).enumerate()
+                .filter(|(_, (peer, pinned))| !peer.score.quarantined && !*pinned)
+                .min_by_key(|(_, (peer, _))| peer.score.last_seen_us)
                 .map(|(idx, _)| idx)
         }).ok_or(MeshError::PeerTableFull)?;
-        self.peers[idx] = PeerEntry {
+        *self.peers.get_mut(idx).ok_or(MeshError::PeerTableFull)? = PeerEntry {
             active: true,
             peer_id,
             fec_max_k: clamped_k,
@@ -634,7 +634,7 @@ impl P2pMeshCore {
         if self.outbox_len == 0 {
             return None;
         }
-        let action = self.outbox[self.outbox_head].take();
+        let action = self.outbox.get_mut(self.outbox_head)?.take();
         self.outbox_head = (self.outbox_head + 1) % MAX_OUTBOUND_ACTIONS;
         self.outbox_len -= 1;
         action
@@ -663,7 +663,10 @@ impl P2pMeshCore {
         if self.is_completed(&record_digest) {
             return;
         }
-        self.completed[self.completed_write_pos] = record_digest;
+        let Some(entry) = self.completed.get_mut(self.completed_write_pos) else {
+            return;
+        };
+        *entry = record_digest;
         self.completed_write_pos = (self.completed_write_pos + 1) % COMPLETED_RING_LEN;
         if self.completed_count < COMPLETED_RING_LEN {
             self.completed_count += 1;
@@ -675,7 +678,7 @@ impl P2pMeshCore {
             return Err(MeshError::OutboundQueueFull);
         }
         let tail = (self.outbox_head + self.outbox_len) % MAX_OUTBOUND_ACTIONS;
-        self.outbox[tail] = Some(action);
+        *self.outbox.get_mut(tail).ok_or(MeshError::OutboundQueueFull)? = Some(action);
         self.outbox_len += 1;
         Ok(())
     }
@@ -686,7 +689,6 @@ impl P2pMeshCore {
 
     fn ensure_peer(&mut self, peer_id: PeerId, now_us: u64) -> Result<usize, MeshError> {
         if let Some(idx) = self.find_peer_index(peer_id) {
-            self.peers[idx].score.last_seen_us = now_us;
             return Ok(idx);
         }
         self.register_peer(peer_id, 0, DEFAULT_STRIPE_DATA_SLICES, now_us)?;
@@ -707,16 +709,20 @@ impl P2pMeshCore {
         self.slots.iter().any(|s| s.active && s.record_digest == *digest)
     }
 
-    fn pair_legs(&mut self, primary: usize, alternate: usize) {
-        let mut attempted = self.slots[primary].attempted;
-        let len = self.slots[primary].attempted_len;
-        attempted[len] = self.slots[alternate].peer_id;
+    fn pair_legs(&mut self, primary: usize, alternate: usize) -> Result<(), MeshError> {
+        let slot = self.slots.get(primary).ok_or(MeshError::SlotTableFull)?;
+        let mut attempted = slot.attempted;
+        let len = slot.attempted_len;
+        *attempted.get_mut(len).ok_or(MeshError::PeerTableFull)? =
+            self.slots.get(alternate).ok_or(MeshError::SlotTableFull)?.peer_id;
         for idx in [primary, alternate] {
-            self.slots[idx].attempted = attempted;
-            self.slots[idx].attempted_len = len + 1;
-            self.slots[idx].hedged = true;
+            let slot = self.slots.get_mut(idx).ok_or(MeshError::SlotTableFull)?;
+            slot.attempted = attempted;
+            slot.attempted_len = len + 1;
+            slot.hedged = true;
         }
         self.stats.races_started = self.stats.races_started.saturating_add(1);
+        Ok(())
     }
 
     /// Computes Bloom-filter deltas for `wanted` digests across all healthy peers, allocates
@@ -731,9 +737,13 @@ impl P2pMeshCore {
     ) -> Result<usize, MeshError> {
         // Per-peer pending want-batch buffers so multiple records targeting the same peer coalesce
         // into one single-flight `RecordWantBatch` packet.
-        let mut peer_batches = [[[0u8; 32]; MAX_ACTION_WANT_KEYS]; MAX_PEERS];
-        let mut peer_batch_lens = [0usize; MAX_PEERS];
-        let mut peer_transfer_ids = [0u64; MAX_PEERS];
+        #[derive(Clone, Copy, Default)]
+        struct PendingBatch {
+            digests: [[u8; 32]; MAX_ACTION_WANT_KEYS],
+            len: usize,
+            transfer_id: u64,
+        }
+        let mut peer_batches = [PendingBatch::default(); MAX_PEERS];
         let mut scheduled_records = 0usize;
         // Each live slot owns one future ACK or Cancel. Pending batches also
         // consume capacity, even before they enter the physical queue.
@@ -755,7 +765,7 @@ impl P2pMeshCore {
                 break;
             }
             // Keep only the two lowest (cost, peer_id) pairs in one pass.
-            let mut candidates = [(u64::MAX, PeerId::MAX, usize::MAX); 2];
+            let [mut best, mut second] = [(u64::MAX, PeerId::MAX, usize::MAX); 2];
             for (p_idx, peer) in self.peers.iter().enumerate() {
                 if !peer.active || peer.score.quarantined {
                     continue;
@@ -767,22 +777,22 @@ impl P2pMeshCore {
                     self.stats.bloom_hits = self.stats.bloom_hits.saturating_add(1);
                     if peer.score.can_accept_inflight(est_bytes) {
                         let rank = (peer.score.rank_cost(), peer.peer_id, p_idx);
-                        if rank < candidates[0] {
-                            candidates[1] = candidates[0];
-                            candidates[0] = rank;
-                        } else if rank < candidates[1] {
-                            candidates[1] = rank;
+                        if rank < best {
+                            second = best;
+                            best = rank;
+                        } else if rank < second {
+                            second = rank;
                         }
                     }
                 }
             }
             let mut primary: Option<usize> = None;
-            for &(_, _, p_idx) in candidates.iter().take(desired_legs) {
+            for &(_, _, p_idx) in [best, second].iter().take(desired_legs) {
                 if p_idx == usize::MAX {
                     break;
                 }
-                let need_new_batch = peer_batch_lens[p_idx] == 0
-                    || peer_batch_lens[p_idx] == MAX_ACTION_WANT_KEYS;
+                let batch = peer_batches.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?;
+                let need_new_batch = batch.len == 0 || batch.len == MAX_ACTION_WANT_KEYS;
                 let required = 1 + usize::from(need_new_batch);
                 if committed + required > MAX_OUTBOUND_ACTIONS {
                     continue;
@@ -792,36 +802,26 @@ impl P2pMeshCore {
                 };
 
                 // Flush peer batch if already full so every key fits cleanly under MTU/action cap.
-                if peer_batch_lens[p_idx] == MAX_ACTION_WANT_KEYS {
+                if batch.len == MAX_ACTION_WANT_KEYS {
                     self.flush_peer_want_batch(
-                        p_idx,
-                        peer_transfer_ids[p_idx],
-                        &peer_batches[p_idx],
-                        peer_batch_lens[p_idx],
-                        now_us,
+                        p_idx, batch.transfer_id, &batch.digests, batch.len, now_us,
                     )?;
-                    peer_batch_lens[p_idx] = 0;
-                    peer_transfer_ids[p_idx] = 0;
+                    batch.len = 0;
                 }
 
-                if peer_transfer_ids[p_idx] == 0 {
-                    peer_transfer_ids[p_idx] = self.alloc_transfer_id();
+                if batch.len == 0 {
+                    batch.transfer_id = self.alloc_transfer_id();
                 }
 
-                let tid = peer_transfer_ids[p_idx];
-
-                self.slots[slot_idx].activate(
-                    p_idx, &self.peers[p_idx], tid, *digest, now_us, est_bytes,
-                );
-                self.peers[p_idx].score.inflight_bytes =
-                    self.peers[p_idx].score.inflight_bytes.saturating_add(est_bytes);
-
-                let pos = peer_batch_lens[p_idx];
-                peer_batches[p_idx][pos] = *digest;
-                peer_batch_lens[p_idx] = pos + 1;
+                let peer = self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?;
+                let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+                *batch.digests.get_mut(batch.len).ok_or(MeshError::OutboundQueueFull)? = *digest;
+                batch.len += 1;
+                slot.activate(p_idx, peer, batch.transfer_id, *digest, now_us, est_bytes);
+                peer.score.inflight_bytes = peer.score.inflight_bytes.saturating_add(est_bytes);
                 committed += required;
                 if let Some(first) = primary {
-                    self.pair_legs(first, slot_idx);
+                    self.pair_legs(first, slot_idx)?;
                 } else {
                     primary = Some(slot_idx);
                 }
@@ -832,14 +832,10 @@ impl P2pMeshCore {
             }
         }
 
-        for p_idx in 0..MAX_PEERS {
-            if peer_batch_lens[p_idx] > 0 {
+        for (p_idx, batch) in peer_batches.iter().enumerate() {
+            if batch.len > 0 {
                 self.flush_peer_want_batch(
-                    p_idx,
-                    peer_transfer_ids[p_idx],
-                    &peer_batches[p_idx],
-                    peer_batch_lens[p_idx],
-                    now_us,
+                    p_idx, batch.transfer_id, &batch.digests, batch.len, now_us,
                 )?;
             }
         }
@@ -861,7 +857,7 @@ impl P2pMeshCore {
                 value: u64::try_from(count).unwrap_or(u64::MAX),
             })
         })?;
-        let to_peer = self.peers[p_idx].peer_id;
+        let to_peer = self.peers.get(p_idx).ok_or(MeshError::PeerTableFull)?.peer_id;
         let want_parity = self.config.want_parity_slices.min(2);
         self.push_outbound(OutboundAction::SendWantBatch {
             to_peer,
@@ -882,14 +878,15 @@ impl P2pMeshCore {
 
         // 1. Cancel timed-out slots first to free capacity and penalize stalled peers.
         for s_idx in 0..MAX_ACTIVE_SLOTS {
-            if !self.slots[s_idx].active {
+            let slot = self.slots.get(s_idx).ok_or(MeshError::SlotTableFull)?;
+            if !slot.active {
                 continue;
             }
-            let elapsed = now_us.saturating_sub(self.slots[s_idx].started_at_us);
+            let elapsed = now_us.saturating_sub(slot.started_at_us);
             if elapsed >= self.config.transfer_timeout_us {
-                let p_idx = self.slots[s_idx].peer_index;
+                let p_idx = slot.peer_index;
                 self.cancel_leg(p_idx, s_idx, CancelReason::TimedOut)?;
-                self.peers[p_idx].score.on_loss(1);
+                self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?.score.on_loss(1);
                 actions_emitted += 1;
             }
         }
@@ -905,15 +902,16 @@ impl P2pMeshCore {
             if committed + 2 > MAX_OUTBOUND_ACTIONS {
                 break;
             }
-            let slot = &self.slots[s_idx];
+            let slot = self.slots.get(s_idx).ok_or(MeshError::SlotTableFull)?;
             if !slot.active || slot.hedged || slot.attempted_len == MAX_PEERS {
                 continue;
             }
             let digest = slot.record_digest;
-            let attempted = &slot.attempted[..slot.attempted_len];
+            let attempted = slot.attempted.get(..slot.attempted_len).ok_or(MeshError::PeerTableFull)?;
             let started_at_us = slot.started_at_us;
 
-            let primary_rtt = self.peers[slot.peer_index].score.ewma_rtt_us;
+            let primary_rtt = self.peers.get(slot.peer_index)
+                .ok_or(MeshError::PeerTableFull)?.score.ewma_rtt_us;
             let hedge_threshold =
                 primary_rtt.saturating_mul(2).max(self.config.straggler_hedge_after_us);
             if now_us.saturating_sub(started_at_us) < hedge_threshold {
@@ -954,16 +952,16 @@ impl P2pMeshCore {
             };
 
             let tid = self.alloc_transfer_id();
-            self.slots[free_slot].activate(
-                alt_p_idx, &self.peers[alt_p_idx], tid, digest, now_us, est_bytes,
-            );
-            self.pair_legs(s_idx, free_slot);
+            let peer = self.peers.get_mut(alt_p_idx).ok_or(MeshError::PeerTableFull)?;
+            let slot = self.slots.get_mut(free_slot).ok_or(MeshError::SlotTableFull)?;
+            slot.activate(alt_p_idx, peer, tid, digest, now_us, est_bytes);
+            peer.score.inflight_bytes = peer.score.inflight_bytes.saturating_add(est_bytes);
+            self.pair_legs(s_idx, free_slot)?;
             committed += 2;
-            self.peers[alt_p_idx].score.inflight_bytes =
-                self.peers[alt_p_idx].score.inflight_bytes.saturating_add(est_bytes);
 
             let mut digests = [[0u8; 32]; MAX_ACTION_WANT_KEYS];
-            digests[0] = digest;
+            let [first, ..] = &mut digests;
+            *first = digest;
             self.flush_peer_want_batch(alt_p_idx, tid, &digests, 1, now_us)?;
             actions_emitted += 1;
         }
@@ -1014,30 +1012,29 @@ impl P2pMeshCore {
                 let Some(idx) = self.find_peer_index(from_peer) else {
                     return Ok(None);
                 };
-                self.peers[idx].score.last_seen_us = now_us;
                 idx
             }
         };
-        self.peers[p_idx].score.packets_received =
-            self.peers[p_idx].score.packets_received.saturating_add(1);
+        let peer = self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?;
+        peer.score.last_seen_us = now_us;
+        peer.score.packets_received = peer.score.packets_received.saturating_add(1);
 
-        if self.peers[p_idx].score.quarantined {
+        if peer.score.quarantined {
             return Ok(None);
         }
 
         match frame {
             Frame::PeerAnnounce(ann) => {
-                self.peers[p_idx].fec_max_k = ann.fec_max_k;
-                self.peers[p_idx].max_slice_bytes = Some(ann.max_slice_bytes);
+                peer.fec_max_k = ann.fec_max_k;
+                peer.max_slice_bytes = Some(ann.max_slice_bytes);
                 if now_us > ann.sent_at_us {
                     let one_way = now_us - ann.sent_at_us;
-                    self.peers[p_idx].score.record_rtt_sample(one_way.saturating_mul(2));
+                    peer.score.record_rtt_sample(one_way.saturating_mul(2));
                 }
                 Ok(None)
             }
             Frame::RecordHaveBloom(bf) => {
-                self.peers[p_idx]
-                    .bloom
+                peer.bloom
                     .ingest_fragment(
                         bf.epoch,
                         bf.fragment_index,
@@ -1055,7 +1052,7 @@ impl P2pMeshCore {
             Frame::RecordWantBatch(_) | Frame::CancelTransfer(_) => Ok(None),
             Frame::AckNack(ack) => {
                 if ack.echo_sent_at_us > 0 && now_us >= ack.echo_sent_at_us {
-                    self.peers[p_idx].score.record_rtt_sample(now_us - ack.echo_sent_at_us);
+                    peer.score.record_rtt_sample(now_us - ack.echo_sent_at_us);
                 }
                 Ok(None)
             }
@@ -1091,7 +1088,7 @@ impl P2pMeshCore {
         slot_idx: usize,
         reason: CancelReason,
     ) -> Result<(), MeshError> {
-        let slot = &self.slots[slot_idx];
+        let slot = self.slots.get(slot_idx).ok_or(MeshError::SlotTableFull)?;
         let cancel = OutboundAction::SendCancel {
             to_peer: slot.peer_id,
             frame: CancelTransferFrame {
@@ -1101,8 +1098,8 @@ impl P2pMeshCore {
             },
         };
         self.push_outbound(cancel)?;
-        let slot = &mut self.slots[slot_idx];
-        let score = &mut self.peers[p_idx].score;
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let score = &mut self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?.score;
         score.inflight_bytes = score.inflight_bytes.saturating_sub(slot.reserved_inflight_bytes);
         let digest = slot.record_digest;
         let hedged = slot.hedged;
@@ -1128,12 +1125,18 @@ impl P2pMeshCore {
         slot_idx: usize,
         error: TrustError,
     ) -> MeshError {
-        let peer_id = self.slots[slot_idx].peer_id;
-        let record_digest = self.slots[slot_idx].record_digest;
-        self.peers[p_idx].score.record_trust_violation();
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return MeshError::SlotTableFull;
+        };
+        let peer_id = slot.peer_id;
+        let record_digest = slot.record_digest;
+        let Some(peer) = self.peers.get_mut(p_idx) else {
+            return MeshError::PeerTableFull;
+        };
+        peer.score.record_trust_violation();
         self.stats.rejected_untrusted = self.stats.rejected_untrusted.saturating_add(1);
         for idx in 0..MAX_ACTIVE_SLOTS {
-            if self.slots[idx].active && self.slots[idx].peer_id == peer_id {
+            if self.slots.get(idx).is_some_and(|s| s.active && s.peer_id == peer_id) {
                 if let Err(err) = self.cancel_leg(p_idx, idx, CancelReason::UntrustedRejected) {
                     return err;
                 }
@@ -1170,15 +1173,15 @@ impl P2pMeshCore {
             Err(err) => return Err(self.reject_untrusted_leg(p_idx, slot_idx, err)),
         };
 
-        let expected_digest = self.slots[slot_idx].record_digest;
-        let verified_stmt = match verify_statement_only(&self.policy, &expected_digest, &statement)
+        let slot = self.slots.get(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let verified_stmt = match verify_statement_only(&self.policy, &slot.record_digest, &statement)
         {
             Ok(v) => v,
             Err(err) => return Err(self.reject_untrusted_leg(p_idx, slot_idx, err)),
         };
 
         self.bind_total(p_idx, slot_idx, verified_stmt.byte_len(), true)?;
-        let slot = &mut self.slots[slot_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
         if slot.verified_statement.as_ref().is_some_and(|prev| prev != &verified_stmt) {
             return Err(self.reject_metadata(p_idx, slot_idx));
         }
@@ -1187,7 +1190,9 @@ impl P2pMeshCore {
     }
 
     fn reject_metadata(&mut self, p_idx: usize, slot_idx: usize) -> MeshError {
-        let slot = &self.slots[slot_idx];
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return MeshError::SlotTableFull;
+        };
         let error = MeshError::InconsistentTransferMetadata {
             peer_id: slot.peer_id,
             transfer_id: slot.transfer_id,
@@ -1229,7 +1234,7 @@ impl P2pMeshCore {
             }
         };
 
-        let slot = &self.slots[slot_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
         if let Some(prev) = slot.declared_total_bytes {
             if prev == len {
                 return Ok(());
@@ -1261,7 +1266,7 @@ impl P2pMeshCore {
                 }
             }
         }
-        self.slots[slot_idx].declared_total_bytes = Some(len);
+        slot.declared_total_bytes = Some(len);
         Ok(())
     }
 
@@ -1274,17 +1279,20 @@ impl P2pMeshCore {
         width: u16,
         slice_len: u16,
     ) -> Result<usize, MeshError> {
-        let slot = &self.slots[slot_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
         let Ok(idx) = usize::try_from(stripe_id) else {
             return Err(self.reject_metadata(p_idx, slot_idx));
         };
-        if idx >= MAX_STRIPES_PER_SLOT || slot.slice_len.is_some_and(|sl| sl != slice_len)
+        let Some(stripe) = slot.stripes.get(idx) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
+        if slice_len == 0 || width == 0 || slot.slice_len.is_some_and(|sl| sl != slice_len)
             || slot.max_slice_bytes.is_some_and(|max| slice_len > max)
             || width > slot.nominal_stripe_k
         {
             return Err(self.reject_metadata(p_idx, slot_idx));
         }
-        let previous = slot.stripes[idx].stripe_data_slices;
+        let previous = stripe.stripe_data_slices;
         if previous != 0 {
             if previous != width {
                 return Err(self.reject_metadata(p_idx, slot_idx));
@@ -1311,20 +1319,22 @@ impl P2pMeshCore {
             let limit = usize::try_from(self.policy.max_record_bytes())
                 .map_or(MAX_SLOT_RECORD_BYTES, |max| max.min(MAX_SLOT_RECORD_BYTES));
             if first + k > ceil_div(limit, sl)
-                || slot.stripes[..idx].iter().any(|s| {
+                || slot.stripes.iter().take(idx).any(|s| {
                     s.stripe_data_slices != 0 && s.stripe_data_slices < slot.nominal_stripe_k
                 })
-                || (k < nominal && slot.stripes[idx + 1..].iter().any(|s| s.stripe_data_slices != 0))
+                || (k < nominal && slot.stripes.iter().skip(idx + 1).any(|s| s.stripe_data_slices != 0))
             {
                 // Only the final stripe may be short, even when parity precedes data.
                 return Err(self.reject_metadata(p_idx, slot_idx));
             }
         }
 
-        let slot = &mut self.slots[slot_idx];
+        let Some(stripe) = slot.stripes.get_mut(idx) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
         slot.slice_len = Some(slice_len);
-        slot.stripes[idx].stripe_data_slices = width;
-        slot.stripes[idx].slice_len = slice_len;
+        stripe.stripe_data_slices = width;
+        stripe.slice_len = slice_len;
         Ok(idx)
     }
 
@@ -1349,12 +1359,16 @@ impl P2pMeshCore {
         let stripe_idx = self.bind_stripe(
             p_idx, slot_idx, frame.stripe_id, frame.stripe_data_slices, frame.slice_len,
         )?;
-        let slot = &mut self.slots[slot_idx];
-        let stripe = &mut slot.stripes[stripe_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let Some(stripe) = slot.stripes.get_mut(stripe_idx) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
         let sl = usize::from(frame.slice_len);
         let global = stripe_idx * usize::from(slot.nominal_stripe_k) + usize::from(frame.slice_index);
         let start = global * sl;
-        let dst = &mut slot.data[start..start + sl];
+        let Some(dst) = slot.data.get_mut(start..start + sl) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
         let bit = 1u64 << frame.slice_index;
         if stripe.data_present_mask & bit == 0 {
             dst.copy_from_slice(frame.data);
@@ -1385,10 +1399,17 @@ impl P2pMeshCore {
         let stripe_idx = self.bind_stripe(
             p_idx, slot_idx, frame.stripe_id, frame.stripe_data_slices, frame.slice_len,
         )?;
-        let slot = &mut self.slots[slot_idx];
-        let stripe = &mut slot.stripes[stripe_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let Some(stripe) = slot.stripes.get_mut(stripe_idx) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
         let parity_idx = usize::from(frame.parity_index);
-        let dst = &mut slot.parity[stripe_idx][parity_idx][..usize::from(frame.slice_len)];
+        let Some(dst) = slot.parity.get_mut(stripe_idx)
+            .and_then(|pair| pair.get_mut(parity_idx))
+            .and_then(|buf| buf.get_mut(..usize::from(frame.slice_len)))
+        else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
         let present = if parity_idx == 0 {
             &mut stripe.has_parity_p
         } else {
@@ -1424,8 +1445,12 @@ impl P2pMeshCore {
         slot_idx: usize,
         stripe_idx: usize,
     ) -> Result<(), MeshError> {
-        let slot = &mut self.slots[slot_idx];
-        let stripe = slot.stripes[stripe_idx];
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let invalid = MeshError::InconsistentTransferMetadata {
+            peer_id: slot.peer_id,
+            transfer_id: slot.transfer_id,
+        };
+        let stripe = slot.stripes.get_mut(stripe_idx).ok_or(invalid)?;
         if stripe.recovered || stripe.stripe_data_slices == 0 || stripe.slice_len == 0 {
             return Ok(());
         }
@@ -1445,10 +1470,6 @@ impl P2pMeshCore {
 
         let sl = usize::from(stripe.slice_len);
         let nominal_k = usize::from(slot.nominal_stripe_k);
-        let invalid = MeshError::InconsistentTransferMetadata {
-            peer_id: slot.peer_id,
-            transfer_id: slot.transfer_id,
-        };
         let stripe_byte_start = stripe_idx
             .checked_mul(nominal_k)
             .and_then(|s| s.checked_mul(sl))
@@ -1457,10 +1478,10 @@ impl P2pMeshCore {
         let stripe_byte_end = stripe_byte_start.checked_add(stripe_byte_len).ok_or(invalid)?;
         let data = slot.data.get_mut(stripe_byte_start..stripe_byte_end).ok_or(invalid)?;
 
-        let p_opt =
-            if stripe.has_parity_p { Some(&slot.parity[stripe_idx][0][..sl]) } else { None };
-        let q_opt =
-            if stripe.has_parity_q { Some(&slot.parity[stripe_idx][1][..sl]) } else { None };
+        let [p, q] = slot.parity.get(stripe_idx).ok_or(invalid)?;
+        let p_opt = if stripe.has_parity_p { Some(p.get(..sl).ok_or(invalid)?) } else { None };
+        let q_opt = if stripe.has_parity_q { Some(q.get(..sl).ok_or(invalid)?) } else { None };
+        let score = &mut self.peers.get_mut(p_idx).ok_or(invalid)?.score;
 
         let recovered_slices = fec_recover_contiguous(
             data,
@@ -1473,16 +1494,13 @@ impl P2pMeshCore {
         .map_err(MeshError::Fec)?;
 
         if recovered_slices > 0 {
-            slot.stripes[stripe_idx].data_present_mask = mask_all;
-            slot.stripes[stripe_idx].recovered = true;
+            stripe.data_present_mask = mask_all;
+            stripe.recovered = true;
             slot.fec_recovered_stripes = slot.fec_recovered_stripes.saturating_add(1);
 
             self.stats.fec_recoveries = self.stats.fec_recoveries.saturating_add(1);
-            self.peers[p_idx].score.fec_recoveries =
-                self.peers[p_idx].score.fec_recoveries.saturating_add(1);
-            self.peers[p_idx]
-                .score
-                .on_loss(u64::try_from(recovered_slices).map_err(|_| invalid)?);
+            score.fec_recoveries = score.fec_recoveries.saturating_add(1);
+            score.on_loss(u64::try_from(recovered_slices).map_err(|_| invalid)?);
         }
 
         Ok(())
@@ -1495,19 +1513,23 @@ impl P2pMeshCore {
         now_us: u64,
         verified_out: &'a mut [u8],
     ) -> Result<Option<VerifiedDelivery<'a>>, MeshError> {
-        let Some(total_bytes) = self.slots[slot_idx].declared_total_bytes else {
+        let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
+        let Some(total_bytes) = slot.declared_total_bytes else {
             return Ok(None);
         };
-        let Some(slice_len_u16) = self.slots[slot_idx].slice_len else {
+        let Some(slice_len_u16) = slot.slice_len else {
             return Ok(None);
         };
-        let Some(verified_stmt) = self.slots[slot_idx].verified_statement.clone() else {
+        let Some(verified_stmt) = slot.verified_statement.clone() else {
             // Never return bytes without a verified Ed25519 SignedRecordStatement!
             return Ok(None);
         };
 
         let slice_len = usize::from(slice_len_u16);
-        let nominal_k = usize::from(self.slots[slot_idx].nominal_stripe_k);
+        let nominal_k = usize::from(slot.nominal_stripe_k);
+        if slice_len == 0 || nominal_k == 0 {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        }
         let total_slices = ceil_div(total_bytes, slice_len);
         let num_stripes = ceil_div(total_slices, nominal_k);
         if num_stripes == 0 || num_stripes > MAX_STRIPES_PER_SLOT {
@@ -1517,12 +1539,11 @@ impl P2pMeshCore {
         let Ok(last_stripe) = u32::try_from(num_stripes - 1) else {
             return Err(self.reject_metadata(p_idx, slot_idx));
         };
-        for stripe_idx in 0..num_stripes {
+        for (stripe_idx, stripe) in slot.stripes.iter().take(num_stripes).enumerate() {
             let expected_k_usize = (total_slices - stripe_idx * nominal_k).min(nominal_k);
             let Ok(expected_k) = u16::try_from(expected_k_usize) else {
                 return Ok(None);
             };
-            let stripe = self.slots[slot_idx].stripes[stripe_idx];
             if stripe.stripe_data_slices != expected_k {
                 return Ok(None);
             }
@@ -1533,17 +1554,24 @@ impl P2pMeshCore {
         }
 
         // The digest excludes padding. Require canonical zeros for direct and FEC slices.
-        let padded_end = total_slices * slice_len;
-        if self.slots[slot_idx].data[total_bytes..padded_end].iter().any(|&byte| byte != 0) {
+        let Some(padding) = total_slices.checked_mul(slice_len)
+            .and_then(|end| slot.data.get(total_bytes..end))
+        else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
+        if padding.iter().any(|&byte| byte != 0) {
             return Err(self.reject_metadata(p_idx, slot_idx));
         }
 
         // Verify BLAKE3 content digest BEFORE touching `verified_out`!
-        let verified_in_slot =
-            match verify_bytes_against_statement(&verified_stmt, &self.slots[slot_idx].data[..total_bytes]) {
-                Ok(v) => v,
-                Err(err) => return Err(self.reject_untrusted_leg(p_idx, slot_idx, err)),
-            };
+        let Some(payload) = slot.data.get(..total_bytes) else {
+            return Err(self.reject_metadata(p_idx, slot_idx));
+        };
+        let verified_in_slot = match verify_bytes_against_statement(&verified_stmt, payload) {
+            Ok(v) => v,
+            Err(err) => return Err(self.reject_untrusted_leg(p_idx, slot_idx, err)),
+        };
+        let score = &mut self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?.score;
 
         // Copy verified bytes via the sealed trust-boundary helper (writes nothing if too small).
         let provided = verified_out.len();
@@ -1552,30 +1580,30 @@ impl P2pMeshCore {
             return Err(MeshError::OutputBufferTooSmall { needed: total_bytes, provided });
         };
 
-        let winner_peer = self.slots[slot_idx].peer_id;
-        let winner_tid = self.slots[slot_idx].transfer_id;
-        let record_digest = self.slots[slot_idx].record_digest;
-        let started_at_us = self.slots[slot_idx].started_at_us;
-        let reserved = self.slots[slot_idx].reserved_inflight_bytes;
-        let fec_recovered_stripes = self.slots[slot_idx].fec_recovered_stripes;
+        let winner_peer = slot.peer_id;
+        let winner_tid = slot.transfer_id;
+        let record_digest = slot.record_digest;
+        let started_at_us = slot.started_at_us;
+        let reserved = slot.reserved_inflight_bytes;
+        let fec_recovered_stripes = slot.fec_recovered_stripes;
 
-        self.slots[slot_idx].clear();
-        self.mark_completed(record_digest);
+        slot.clear();
 
         let rtt_sample = now_us.saturating_sub(started_at_us);
-        self.peers[p_idx].score.record_rtt_sample(rtt_sample);
-        self.peers[p_idx].score.on_clean_completion(reserved);
+        score.record_rtt_sample(rtt_sample);
+        score.on_clean_completion(reserved);
+        self.mark_completed(record_digest);
         self.stats.verified_bytes =
             self.stats.verified_bytes.saturating_add(verified_stmt.byte_len());
 
         // Proactively cancel ALL losing racing legs FIRST so outbox headroom is prioritized for
         // halting wasted bandwidth before sending the winner's completion ACK.
         for other_idx in 0..MAX_ACTIVE_SLOTS {
-            if !self.slots[other_idx].active || self.slots[other_idx].record_digest != record_digest
-            {
+            let other = self.slots.get(other_idx).ok_or(MeshError::SlotTableFull)?;
+            if !other.active || other.record_digest != record_digest {
                 continue;
             }
-            let loser_idx = self.slots[other_idx].peer_index;
+            let loser_idx = other.peer_index;
             self.cancel_leg(loser_idx, other_idx, CancelReason::CompletedByFasterPeer)?;
         }
 
@@ -1747,8 +1775,7 @@ impl P2pPeerResponder {
             }) {
                 continue;
             }
-            if let Some(slot_idx) = self.sends.iter().position(|s| !s.active) {
-                let slot = &mut self.sends[slot_idx];
+            if let Some(slot) = self.sends.iter_mut().find(|s| !s.active) {
                 slot.active = true;
                 slot.transfer_id = batch.transfer_id;
                 slot.record_digest = digest;
@@ -1872,11 +1899,16 @@ impl P2pPeerResponder {
         let start = global_slice * sl;
         let end = start.saturating_add(sl).min(payload.len());
 
+        let present = payload.get(start..end).ok_or(WireError::InvalidFieldValue {
+            field: "slice_index",
+            value: u64::from(slice_index),
+        })?;
         let mut padded = [0u8; MAX_SLICE_DATA_BYTES];
-        if start < payload.len() {
-            let copy_len = end - start;
-            padded[..copy_len].copy_from_slice(&payload[start..end]);
-        }
+        let data = padded.get_mut(..sl).ok_or(WireError::InvalidFieldValue {
+            field: "slice_len",
+            value: u64::from(self.slice_len),
+        })?;
+        data.get_mut(..present.len()).ok_or(WireError::Truncated)?.copy_from_slice(present);
 
         let total_bytes = u32::try_from(payload.len()).map_err(|_| WireError::InvalidFieldValue {
             field: "total_bytes",
@@ -1891,7 +1923,7 @@ impl P2pPeerResponder {
             stripe_data_slices: this_k,
             total_bytes,
             slice_len: self.slice_len,
-            data: &padded[..sl],
+            data,
         });
         encode_frame(self.session_id, &frame, out)
     }
@@ -1929,23 +1961,30 @@ impl P2pPeerResponder {
 
         let mut p_buf = [0u8; MAX_SLICE_DATA_BYTES];
         let mut q_buf = [0u8; MAX_SLICE_DATA_BYTES];
+        let invalid_len = WireError::InvalidFieldValue {
+            field: "slice_len",
+            value: u64::from(self.slice_len),
+        };
+        let p = p_buf.get_mut(..sl).ok_or(invalid_len)?;
+        let q = q_buf.get_mut(..sl).ok_or(invalid_len)?;
         for local_idx in (0..usize::from(this_k)).rev() {
             let start = (first_slice + local_idx) * sl;
             let end = start.saturating_add(sl).min(payload.len());
-            let present = if start < payload.len() { &payload[start..end] } else { &[] };
-            let present_len = present.len();
-            for ((p_b, q_b), &d_byte) in
-                p_buf[..present_len].iter_mut().zip(q_buf[..present_len].iter_mut()).zip(present.iter())
-            {
+            let present = payload.get(start..end).ok_or(WireError::InvalidFieldValue {
+                field: "stripe_id",
+                value: u64::from(stripe_id),
+            })?;
+            let mut q_bytes = q.iter_mut();
+            for ((&d_byte, p_b), q_b) in present.iter().zip(p.iter_mut()).zip(&mut q_bytes) {
                 *p_b ^= d_byte;
                 *q_b = crate::fec::gf_mul2(*q_b) ^ d_byte;
             }
-            for q_b in &mut q_buf[present_len..sl] {
+            for q_b in q_bytes {
                 *q_b = crate::fec::gf_mul2(*q_b);
             }
         }
 
-        let parity_slice = if parity_index == 0 { &p_buf[..sl] } else { &q_buf[..sl] };
+        let parity_slice = if parity_index == 0 { p } else { q };
         let frame = Frame::ParitySlice(ParitySliceFrame {
             transfer_id,
             record_digest: *record_digest,

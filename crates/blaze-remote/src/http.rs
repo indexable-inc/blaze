@@ -124,7 +124,7 @@ pub(crate) fn valid_request(op: &Op<'_>) -> bool {
         Op::Finish { upload, parts, cond, .. } => {
             s3::valid_upload(upload) && (1..=10_000).contains(&parts.len())
                 && parts.iter().all(|(n, tag)| (1..=10_000).contains(n) && valid_etag(tag))
-                && parts.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                && parts.iter().zip(parts.iter().skip(1)).all(|(a, b)| a.0 < b.0)
                 && valid_cond(cond)
         }
         Op::Put { cond, .. } => valid_cond(cond),

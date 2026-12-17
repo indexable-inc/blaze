@@ -119,7 +119,7 @@ impl Manifest {
         if !(1..=MAX_ENTRIES).contains(&self.entries.len()) {
             return Err(Security(Refusal::InvalidLength));
         }
-        if self.entries.windows(2).any(|pair| pair[0].shard_key >= pair[1].shard_key) {
+        if self.entries.iter().zip(self.entries.iter().skip(1)).any(|(a, b)| a.shard_key >= b.shard_key) {
             return Err(Security(Refusal::UnorderedKeys));
         }
         self.entries.iter().try_for_each(Entry::check)
@@ -163,7 +163,7 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, RemoteShardError>
 }
 
 fn split_field(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
-    (len <= bytes.len()).then(|| bytes.split_at(len))
+    Some((bytes.get(..len)?, bytes.get(len..)?))
 }
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], RemoteShardError> {
@@ -215,7 +215,7 @@ pub fn encode_signed_bundle(
 
 pub fn decode_signed_bundle(bytes: &[u8]) -> Result<SignedShardBundle, RemoteShardError> {
     let len = bytes.len().checked_sub(SIGNATURE).ok_or(Security(Refusal::InvalidLength))?;
-    let (body, signature) = bytes.split_at(len);
+    let (body, signature) = split_field(bytes, len).ok_or(Security(Refusal::InvalidLength))?;
     let signature = signature.try_into().map_err(|_| Security(Refusal::InvalidLength))?;
     Ok(SignedShardBundle { manifest: decode_manifest(body)?, signature })
 }
@@ -239,7 +239,7 @@ fn verify_pinned(
 ) -> Result<Manifest, RemoteShardError> {
     let SignedShardBundle { manifest, signature } = decode_signed_bundle(bytes)?;
     let public = pins.get(&manifest.signing_key_id).ok_or(Security(Refusal::UntrustedKey))?;
-    let body = &bytes[..bytes.len() - SIGNATURE];
+    let body = bytes.strip_suffix(&signature).ok_or(Security(Refusal::InvalidLength))?;
     blaze_ed25519::verify_parts(public, &[DOMAIN, body], &signature)
         .map_err(|why| Security(Refusal::Signature(why)))?;
     if manifest.expires_at_unix_secs <= now {
@@ -288,10 +288,11 @@ pub fn verify_extent(entry: &Entry, bytes: &[u8]) -> Result<(), RemoteShardError
         let padding = (block - len % block) % block;
         let padded = len.checked_add(padding).ok_or_else(invalid)?;
         let (part, tail) = split_field(payload, padded).ok_or_else(invalid)?;
-        if part[len..].iter().any(|&byte| byte != 0) {
+        let (data, gap) = split_field(part, len).ok_or_else(invalid)?;
+        if gap.iter().any(|&byte| byte != 0) {
             return Err(invalid());
         }
-        if !edge.extent.matches_bytes(&part[..len]) {
+        if !edge.extent.matches_bytes(data) {
             return Err(Security(Refusal::DigestMismatch));
         }
         remaining = tail;
@@ -387,7 +388,9 @@ pub fn fetch_inline_batch(
         remaining = remaining.checked_sub(object.len()).ok_or(Security(Refusal::InvalidLength))?;
         let manifest = verify_pinned(bundle, &trusted, now, target, producer)?;
         // The exact prefix length forces decode_manifest to accept only one row.
-        let entry = manifest.entries[0];
+        let &[entry] = manifest.entries.as_slice() else {
+            return Err(Security(Refusal::InvalidLength));
+        };
         if entry.shard_key != *key {
             return Err(Security(Refusal::WrongKey));
         }
@@ -451,7 +454,7 @@ pub fn fetch_batch(
             let Ok(index) = rows.binary_search_by_key(key, |row| row.shard_key) else {
                 return Err(Security(Refusal::WrongKey));
             };
-            let entry = rows[index];
+            let entry = *rows.get(index).ok_or(Security(Refusal::WrongKey))?;
             // Charge even aliases to bound downstream structural validation work.
             let len = usize::try_from(entry.byte_len).map_err(|why| Security(Refusal::ExtentSize(why)))?;
             total = total.checked_add(len).filter(|&n| n <= MAX_BATCH_BYTES)
@@ -478,7 +481,11 @@ pub fn fetch_batch(
             verified.insert(entry.extent_digest, Arc::from(bytes));
         }
     }
-    let rows = entries.into_iter().map(|entry| (entry, Arc::clone(&verified[&entry.extent_digest]))).collect();
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = verified.get(&entry.extent_digest).ok_or(Security(Refusal::InvalidExtent))?;
+        rows.push((entry, Arc::clone(object)));
+    }
     Ok((expiry, rows))
 }
 

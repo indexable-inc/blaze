@@ -827,11 +827,10 @@ pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) ->
         }
     };
     // The untrusted header only selects the configured anchors. Decode authenticates it.
-    if bytes.len() < 16 {
+    let Some(namespace) = crate::wire::u64_at(&bytes, 8).map(Namespace) else {
         rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: truncated key list namespace ({} bytes)", bytes.len()), None));
         return rows;
-    }
-    let namespace = Namespace(crate::wire::u64_at(&bytes, 8));
+    };
     let Some(ns) = settings.namespace(namespace) else {
         rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: no settings for namespace {}", Space(namespace)), Some("configure the namespace and its anchors")));
         return rows;

@@ -386,19 +386,23 @@ pub(crate) fn gzip_member<E>(
 ) -> Result<(), E> {
     let mut gzip = GzipDecoder::new_in(inflate, alloc);
     let mut piece = Vec::new_in(alloc);
-    let mut fed_at = 0usize;
+    let mut remaining = archive;
+    let bad_length = || error(UnpackError::Pack(PackRefused::Form { why: "gzip input length out of bounds" }));
     loop {
         piece.clear();
-        let input = &archive[fed_at..(fed_at + PIECE).min(archive.len())];
+        let input = remaining.get(..PIECE).unwrap_or(remaining);
         let fed = gzip.feed(input, &mut piece).map_err(|e| error(UnpackError::Gzip(e)))?;
-        fed_at += fed.consumed;
+        if fed.consumed > input.len() {
+            return Err(bad_length());
+        }
+        remaining = remaining.get(fed.consumed..).ok_or_else(bad_length)?;
         take(&piece)?;
         if fed.done || input.is_empty() {
             break;
         }
     }
     gzip.finish().map_err(|e| error(UnpackError::Gzip(e)))?;
-    let extra = archive.len() as u64 - gzip.stream_len();
+    let extra = (archive.len() as u64).checked_sub(gzip.stream_len()).ok_or_else(bad_length)?;
     if extra != 0 {
         return Err(error(UnpackError::AfterGzip { extra }));
     }
@@ -427,7 +431,9 @@ impl<'a, 't, S: Sink> TarInto<'a, 't, S> {
     pub(crate) fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> {
         while !self.ended && !bytes.is_empty() {
             let step = self.reader.step(bytes).map_err(UnpackError::Tar)?;
-            bytes = &bytes[step.consumed..];
+            bytes = bytes.get(step.consumed..).ok_or(UnpackError::Pack(PackRefused::Form {
+                why: "tar reader consumed beyond input",
+            }))?;
             match step.event {
                 None => break,
                 Some(Event::End) => self.ended = true,
@@ -502,21 +508,23 @@ struct TarNameSuffix<'a> {
 
 impl TarNameSuffix<'_> {
     fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> {
+        let bad_frame = || UnpackError::Pack(PackRefused::Form { why: "tar framing offset out of bounds" });
         while !bytes.is_empty() {
             if self.remaining != 0 {
                 let n = self.remaining.min(bytes.len());
-                self.meta.try_extend_from_slice(&bytes[..n]).map_err(UnpackError::Alloc)?;
+                let part = bytes.get(..n).ok_or_else(bad_frame)?;
+                self.meta.try_extend_from_slice(part).map_err(UnpackError::Alloc)?;
                 self.remaining -= n;
-                bytes = &bytes[n..];
+                bytes = bytes.get(n..).ok_or_else(bad_frame)?;
                 if self.remaining == 0 {
-                    if self.header[156] == b'L' {
+                    if self.header.get(156) == Some(&b'L') {
                         self.long_slash = Some(Self::ends_in_slash(self.meta.as_slice()));
                     } else {
                         let mut data = self.meta.as_slice();
                         while !data.is_empty() {
                             let bad = || UnpackError::Outside { path: Cut::of(data) };
                             let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
-                            let len = core::str::from_utf8(&data[..space]).map_err(|_| bad())?
+                            let len = core::str::from_utf8(data.get(..space).ok_or_else(bad)?).map_err(|_| bad())?
                                 .parse::<usize>().map_err(|_| bad())?;
                             let record = data.get(space + 1..len.saturating_sub(1)).ok_or_else(bad)?;
                             if let Some(path) = record.strip_prefix(b"path=") {
@@ -531,39 +539,46 @@ impl TarNameSuffix<'_> {
                 }
             } else if self.skip != 0 {
                 let n = usize::try_from(self.skip).unwrap_or(usize::MAX).min(bytes.len());
-                self.skip -= u64::try_from(n).map_err(|_| UnpackError::Outside { path: Cut::of(&self.header[..100]) })?;
-                bytes = &bytes[n..];
+                self.skip -= u64::try_from(n).map_err(|_| bad_frame())?;
+                bytes = bytes.get(n..).ok_or_else(bad_frame)?;
             } else {
-                let n = (512 - self.have).min(bytes.len());
-                self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+                let dest = self.header.get_mut(self.have..).ok_or_else(bad_frame)?;
+                let n = dest.len().min(bytes.len());
+                let part = bytes.get(..n).ok_or_else(bad_frame)?;
+                dest.get_mut(..n).ok_or_else(bad_frame)?.copy_from_slice(part);
                 self.have += n;
-                bytes = &bytes[n..];
-                if self.have == 512 {
+                bytes = bytes.get(n..).ok_or_else(bad_frame)?;
+                if self.have == self.header.len() {
                     self.have = 0;
                     let h = &self.header;
+                    let name = h.get(..100).ok_or_else(bad_frame)?;
+                    let kind = *h.get(156).ok_or_else(bad_frame)?;
+                    let field = h.get(124..136).ok_or_else(bad_frame)?;
+                    let (&first, rest) = field.split_first().ok_or_else(bad_frame)?;
                     // The reader checked the size field (octal or positive base-256).
-                    let mut size = if h[124] & 128 != 0 {
-                        h[125..136].iter().fold(0u64, |v, &b| (v << 8) | u64::from(b))
+                    let mut size = if first & 128 != 0 {
+                        rest.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b))
                     } else {
-                        h[124..136].iter().filter(|b| b.is_ascii_digit())
+                        field.iter().filter(|b| b.is_ascii_digit())
                             .fold(0u64, |v, &b| (v << 3) | u64::from(b - b'0'))
                     };
-                    if !matches!(h[156], b'L' | b'K' | b'x' | b'g') {
+                    if !matches!(kind, b'L' | b'K' | b'x' | b'g') {
                         self.slash = self.long_slash.take().unwrap_or_else(|| {
-                            Self::ends_in_slash(&h[..100])
-                                || (h[0] == 0 && &h[257..263] == b"ustar\0" && h[345] != 0)
+                            Self::ends_in_slash(name)
+                                || (name.first() == Some(&0) && h.get(257..263) == Some(b"ustar\0".as_slice())
+                                    && h.get(345).is_some_and(|&byte| byte != 0))
                         });
                         size = self.pax_size.take().unwrap_or(size);
                     }
                     self.skip = (512 - size % 512) % 512;
-                    if matches!(h[156], b'L' | b'x') {
+                    if matches!(kind, b'L' | b'x') {
                         if size > u64::from(MAX_META) {
-                            return Err(UnpackError::Outside { path: Cut::of(&h[..100]) });
+                            return Err(UnpackError::Outside { path: Cut::of(name) });
                         }
                         self.meta.clear();
                         self.remaining = usize::try_from(size)
-                            .map_err(|_| UnpackError::Outside { path: Cut::of(&h[..100]) })?;
-                        if self.remaining == 0 && h[156] == b'L' {
+                            .map_err(|_| UnpackError::Outside { path: Cut::of(name) })?;
+                        if self.remaining == 0 && kind == b'L' {
                             self.long_slash = Some(false);
                         }
                     } else {
@@ -577,7 +592,7 @@ impl TarNameSuffix<'_> {
 
     fn ends_in_slash(name: &[u8]) -> bool {
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        name[..end].ends_with(b"/")
+        name.get(..end).is_some_and(|path| path.ends_with(b"/"))
     }
 }
 
@@ -614,11 +629,15 @@ where
     let mut total_bytes = 0u64;
 
     gzip_member(archive, inflate, alloc, |piece| {
-        let mut at = 0usize;
-        while !ended && at < piece.len() {
-            let step = reader.step(&piece[at..]).map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
-            suffix.take(&piece[at..at + step.consumed]).map_err(TarGzError::Unpack)?;
-            at += step.consumed;
+        let mut remaining = piece;
+        while !ended && !remaining.is_empty() {
+            let step = reader.step(remaining).map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
+            let bad_length = || TarGzError::Unpack(UnpackError::Pack(PackRefused::Form {
+                why: "tar reader consumed beyond input",
+            }));
+            let consumed = remaining.get(..step.consumed).ok_or_else(bad_length)?;
+            remaining = remaining.get(step.consumed..).ok_or_else(bad_length)?;
+            suffix.take(consumed).map_err(TarGzError::Unpack)?;
             match step.event {
                 None => break,
                 Some(Event::End) => {
@@ -946,7 +965,9 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     walked.map_err(UnpackError::GitTree)?;
 
     let mut source_id = [0u8; 32];
-    source_id[..20].copy_from_slice(&commit.0);
+    for (dst, byte) in source_id.iter_mut().zip(commit.0.iter()) {
+        *dst = *byte;
+    }
     let mut builder =
         Builder::with_sink(pack::Kind::Git, source_id, limits.pack, 0, out, alloc).map_err(UnpackError::Pack)?;
     let mut blob = Vec::new_in(alloc);
@@ -1063,7 +1084,9 @@ pub fn git_pack_record_in<'a, S: Sink>(
         return Err(err);
     }
     let mut source = [0u8; 32];
-    source[..20].copy_from_slice(&commit.0);
+    for (dst, byte) in source.iter_mut().zip(commit.0.iter()) {
+        *dst = *byte;
+    }
     let mut builder =
         Builder::with_sink(pack::Kind::Git, source, limits.pack, total, out, alloc).map_err(UnpackError::Pack)?;
     for row in listed.iter() {

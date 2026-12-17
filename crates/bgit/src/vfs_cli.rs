@@ -375,7 +375,10 @@ pub(crate) fn cmd_vfs<'a>(
                 if long {
                     let kind_ch = if e.is_dir { 'd' } else if e.mode == 0o120000 { 'l' } else { '-' };
                     let b3_hex = e.b3.hex();
-                    let short_b3 = core::str::from_utf8(&b3_hex[..12])
+                    let prefix = b3_hex.get(..12).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "short BLAKE3 digest")
+                    })?;
+                    let short_b3 = core::str::from_utf8(prefix)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     writeln!(
                         io.out,

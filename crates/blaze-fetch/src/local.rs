@@ -120,7 +120,7 @@ pub struct ArchiveName {
 impl ArchiveName {
     pub fn as_str(&self) -> &str {
         // Only ASCII bytes are ever written (`archive_name`).
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len)).unwrap_or_default()).unwrap_or("")
     }
 }
 
@@ -184,8 +184,9 @@ pub fn archive_name(unit: &Unit<'_, '_>) -> Result<ArchiveName, AdoptRefused> {
     let mut out = ArchiveName { bytes: [0; NAME_MOST], len: 0 };
     let mut at = 0;
     for part in [name.as_bytes(), b"-", version.as_bytes(), SUFFIX.as_bytes()] {
-        out.bytes[at..at + part.len()].copy_from_slice(part);
-        at += part.len();
+        let end = at + part.len();
+        out.bytes.get_mut(at..end).ok_or(AdoptRefused::Name)?.copy_from_slice(part);
+        at = end;
     }
     // At most NAME_MOST (135), by the checks above.
     out.len = u8::try_from(at).map_err(|_| AdoptRefused::Name)?;

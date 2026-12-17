@@ -52,7 +52,7 @@ impl<'a> IgnoreStack<'a> {
             folders: guard(Vec::new(), alloc),
             total_rules: 0,
             max_rules: limits.most_ignore_rules.min(Limits::SHIPPED.most_ignore_rules),
-            remaining_bytes: Limits::SHIPPED.most_object_bytes as usize,
+            remaining_bytes: usize::try_from(Limits::SHIPPED.most_object_bytes).unwrap_or(usize::MAX),
             rules_capped: false,
         }
     }
@@ -83,7 +83,10 @@ impl<'a> IgnoreStack<'a> {
         with alloc = alloc {
             let rules = self.parse_rules(bytes, plant);
             match self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base_dir.as_bytes())) {
-                Ok(at) => self.folders.0[at].rules = rules,
+                Ok(at) => match self.folders.0.get_mut(at) {
+                    Some(folder) => folder.rules = rules,
+                    None => self.rules_capped = true,
+                },
                 Err(at) => {
                     if rules.is_empty() {
                         return;
@@ -143,10 +146,11 @@ impl<'a> IgnoreStack<'a> {
 
         // Root first, then each directory prefix in increasing order of precedence.
         for end in core::iter::once(0).chain(blaze_memchr::memchr_iter(b'/', path.as_bytes())) {
-            let base = &path[..end];
+            let Some(base) = path.get(..end) else { return ignored };
             if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
             {
-                if let Some(val) = eval_rules(&self.folders.0[idx].rules, base, path, is_dir) {
+                let Some(folder) = self.folders.0.get(idx) else { return ignored };
+                if let Some(val) = eval_rules(&folder.rules, base, path, is_dir) {
                     ignored = val;
                 }
             }
@@ -179,33 +183,22 @@ fn parse_rule_line<'a>(
 ) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a> {
     // Strip UTF-8 BOM on line 1 if present.
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
-    if raw.is_empty() || raw[0] == b'#' {
+    if *raw.first()? == b'#' {
         return None;
     }
     // Trim unescaped trailing spaces.
-    let mut end = raw.len();
-    while end > 0 && raw[end - 1] == b' ' {
-        let mut backslashes = 0usize;
-        let mut k = end - 1;
-        while k > 0 && raw[k - 1] == b'\\' {
-            backslashes += 1;
-            k -= 1;
-        }
-        if backslashes % 2 == 1 {
+    let mut line = raw;
+    while let Some(rest) = line.strip_suffix(b" ") {
+        if rest.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
             break;
         }
-        end -= 1;
+        line = rest;
     }
-    let line = &raw[..end];
-    if line.is_empty() {
-        return None;
-    }
-
-    let (negated, rest) = if line[0] == b'!' {
+    let (negated, rest) = if let Some(rest) = line.strip_prefix(b"!") {
         if plant.has(GitStatusPlant::IgnoreNegation) {
             return None;
         }
-        (true, &line[1..])
+        (true, rest)
     } else {
         (false, line)
     };
@@ -243,29 +236,12 @@ fn parse_rule_line<'a>(
 
 fn rule_matches(rule: &IgnoreRule<'_>, rel: &str) -> bool {
     let pat = rule.pattern.as_slice();
-    let target = rel.as_bytes();
-    if rule.literal {
-        return if rule.anchored {
-            target == pat
-        } else {
-            let basename = match target.iter().rposition(|&b| b == b'/') {
-                Some(i) => &target[i + 1..],
-                None => target,
-            };
-            basename == pat
-        };
-    }
-
-    if rule.anchored {
-        glob_match(pat, target)
+    let target = if rule.anchored {
+        rel.as_bytes()
     } else {
-        // Non-anchored pattern without `/` matches the basename (or any component if it has `**`).
-        let basename = match target.iter().rposition(|&b| b == b'/') {
-            Some(i) => &target[i + 1..],
-            None => target,
-        };
-        glob_match(pat, basename)
-    }
+        rel.rsplit('/').next().unwrap_or(rel).as_bytes()
+    };
+    if rule.literal { target == pat } else { glob_match(pat, target) }
 }
 
 /// Iterative glob matcher supporting `*`, `?`, `[...]`, `\x`, and `**` path-segment wildcards.
@@ -280,12 +256,12 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti: usize = 0;
 
-    while ti < text.len() {
+    while let Some(&ch) = text.get(ti) {
         // Handle `**` segment wildcard.
-        if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
-            let at_start = pi == 0 || pat[pi - 1] == b'/';
+        if pat.get(pi..).is_some_and(|tail| tail.starts_with(b"**")) {
+            let at_start = pi == 0 || pat.get(pi - 1) == Some(&b'/');
             let after = pi + 2;
-            let at_end = after == pat.len() || pat[after] == b'/';
+            let at_end = after == pat.len() || pat.get(after) == Some(&b'/');
             if at_start && at_end {
                 if after == pat.len() {
                     // Trailing `**` matches everything remaining.
@@ -299,10 +275,10 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
             }
         }
 
-        if pi < pat.len() {
-            match pat[pi] {
+        if let Some(&token) = pat.get(pi) {
+            match token {
                 b'\\' if pi + 1 < pat.len() => {
-                    if text[ti] == pat[pi + 1] {
+                    if pat.get(pi + 1) == Some(&ch) {
                         pi += 2;
                         ti += 1;
                         continue;
@@ -314,19 +290,19 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
                     pi += 1;
                     continue;
                 }
-                b'?' if text[ti] != b'/' => {
+                b'?' if ch != b'/' => {
                     pi += 1;
                     ti += 1;
                     continue;
                 }
-                b'[' if text[ti] != b'/' => {
-                    if let Some((true, next_pi)) = match_char_class(pat, pi + 1, text[ti]) {
+                b'[' if ch != b'/' => {
+                    if let Some((true, next_pi)) = match_char_class(pat, pi + 1, ch) {
                         pi = next_pi;
                         ti += 1;
                         continue;
                     }
                 }
-                b if b == text[ti] => {
+                b if b == ch => {
                     pi += 1;
                     ti += 1;
                     continue;
@@ -337,7 +313,7 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 
         if let Some(sp) = star_pi {
             // Single `*` never crosses `/`.
-            if text[star_ti] != b'/' {
+            if text.get(star_ti).is_some_and(|&b| b != b'/') {
                 star_ti += 1;
                 ti = star_ti;
                 pi = sp + 1;
@@ -345,7 +321,7 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
             }
         }
         if let Some((resume, start)) = globstar {
-            if let Some(slash) = memchr(b'/', &text[start..]) {
+            if let Some(slash) = text.get(start..).and_then(|tail| memchr(b'/', tail)) {
                 ti = start + slash + 1;
                 pi = resume;
                 globstar = Some((pi, ti));
@@ -358,9 +334,9 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 
     // Consume trailing `*` or `/**` or `**`.
     while pi < pat.len() {
-        if pat[pi] == b'*' {
+        if pat.get(pi) == Some(&b'*') {
             pi += 1;
-        } else if pat[pi..].starts_with(b"/**") && pi + 3 == pat.len() {
+        } else if pat.get(pi..) == Some(b"/**".as_slice()) {
             pi += 3;
         } else {
             break;
@@ -370,28 +346,23 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
-    if i >= pat.len() {
-        return None;
-    }
-    let negated = pat[i] == b'!' || pat[i] == b'^';
+    let negated = matches!(*pat.get(i)?, b'!' | b'^');
     if negated {
         i += 1;
     }
     let mut matched = false;
     let mut first = true;
-    while i < pat.len() {
-        if pat[i] == b']' && !first {
+    while let Some(&token) = pat.get(i) {
+        if token == b']' && !first {
             return Some((if negated { !matched } else { matched }, i + 1));
         }
         first = false;
-        let lo = if pat[i] == b'\\' && i + 1 < pat.len() {
+        if token == b'\\' && i + 1 < pat.len() {
             i += 1;
-            pat[i]
-        } else {
-            pat[i]
-        };
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            let hi = pat[i + 2];
+        }
+        let lo = *pat.get(i)?;
+        if pat.get(i + 1) == Some(&b'-') && *pat.get(i + 2)? != b']' {
+            let hi = *pat.get(i + 2)?;
             if ch >= lo && ch <= hi {
                 matched = true;
             }

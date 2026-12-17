@@ -755,7 +755,7 @@ fn stage_tracked_updates<'a>(
 
 fn under_gitlink(index: &BTreeMap<String, WritableIndexEntry>, rel: &str) -> bool {
     for (end, _) in rel.match_indices('/') {
-        if let Some(entry) = index.get(&rel[..end]) {
+        if let Some(entry) = rel.get(..end).and_then(|prefix| index.get(prefix)) {
             if entry.mode == 0o160000 {
                 return true;
             }
@@ -768,7 +768,8 @@ fn under_gitlink(index: &BTreeMap<String, WritableIndexEntry>, rel: &str) -> boo
 // prove that the indexed descendants were replaced by a regular file.
 fn has_file_parent(repo_root: &Path, rel: &str) -> io::Result<bool> {
     for (end, _) in rel.match_indices('/') {
-        let meta = fs::symlink_metadata(repo_root.join(&rel[..end]))?;
+        let prefix = rel.get(..end).ok_or_else(|| io::Error::other("invalid path boundary"))?;
+        let meta = fs::symlink_metadata(repo_root.join(prefix))?;
         if !meta.is_dir() {
             return Ok(meta.is_file());
         }
@@ -1365,9 +1366,14 @@ fn write_diffstat(
         tot_ins = tot_ins.checked_add(*ins).ok_or_else(|| io::Error::other("insertion count overflow"))?;
         tot_del = tot_del.checked_add(*del).ok_or_else(|| io::Error::other("deletion count overflow"))?;
         let tot = ins.checked_add(*del).ok_or_else(|| io::Error::other("line count overflow"))?;
-        let scale = if tot > 40 { 40.0 / tot as f32 } else { 1.0 };
-        let plus_n = ((*ins as f32 * scale).round() as usize).min(40);
-        let minus_n = ((*del as f32 * scale).round() as usize).min(40 - plus_n);
+        // Round each bar to the nearest column, giving insertions priority on ties.
+        let width = |lines: usize| {
+            let denominator = tot.max(40) as u128;
+            usize::try_from((lines as u128 * 40 + denominator / 2) / denominator)
+                .map_err(io::Error::other)
+        };
+        let plus_n = width(*ins)?;
+        let minus_n = width(*del)?.min(40 - plus_n);
         writeln!(
             out,
             " {p:<max_path$} | {tot:>4} {green}{}{reset}{red}{}{reset}",
@@ -1983,7 +1989,8 @@ pub(crate) fn cmd_rev_parse<'a>(
             })?;
         if let Some(len_str) = short_opt {
             let n = len_str.parse::<usize>().unwrap_or(7).clamp(4, 40);
-            writeln!(io.out, "{}", ShortOid::from_oid(oid, n as u8))?;
+            let width = u8::try_from(n).map_err(io::Error::other)?;
+            writeln!(io.out, "{}", ShortOid::from_oid(oid, width))?;
         } else {
             writeln!(io.out, "{oid}")?;
         }
@@ -2327,7 +2334,7 @@ pub(crate) fn cmd_stash<'a>(
             entries.insert(0, (stash_oid, label.lines().next().unwrap_or("").to_owned()));
             // Only push grows the log. Budget the 40 hex digits, space and newline
             // per entry before publishing the new stash ref.
-            let mut remaining = MAX_STASH_LOG as usize;
+            let mut remaining = usize::try_from(MAX_STASH_LOG).map_err(io::Error::other)?;
             for (_, msg) in &entries {
                 remaining = remaining.checked_sub(msg.len().saturating_add(42)).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "stash log too large")

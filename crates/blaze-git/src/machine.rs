@@ -485,7 +485,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 Phase::Boot => {
                     let count = if self.worktree_kind == WorktreeKind::Bare { 17 } else { 18 };
                     let mut paths = Scratch::with_capacity(count);
-                    for &(scope, rel) in &CONTROL_FILES[..count] {
+                    for &(scope, rel) in CONTROL_FILES.iter().take(count) {
                         paths.push(ScopedPath::new(scope, rel, self.alloc));
                     }
                     return Ok(Step::Need(Want::ReadFiles(paths)));
@@ -591,7 +591,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     }
 
                     if self.opts.untracked == UntrackedMode::Off {
-                        self.queue_unverified_stats(view);
+                        self.queue_unverified_stats(view)?;
                         self.phase = Phase::StatRemaining;
                     } else {
                         collect_tracked_dirs(
@@ -602,7 +602,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             n,
                             self.opts.limits.most_dir_depth,
                             &mut self.walk_queue,
-                        );
+                        )?;
                         self.tracked_dirs_prequeued = true;
                         self.phase = Phase::WalkDirs;
                     }
@@ -644,7 +644,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let idx_view = self.index.as_ref().ok_or_else(|| unexpected_reply(GitFile::Index))?.view();
                     let mut paths = Scratch::with_capacity(self.stat_pending_indices.len());
                     for &idx in self.stat_pending_indices.iter() {
-                        let p = idx_view.path_str(&idx_view.entries[idx]).ok_or(GitError {
+                        let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
                             file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -662,7 +662,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let idx_view = self.index.as_ref().ok_or_else(|| unexpected_reply(GitFile::Index))?.view();
                     let mut paths = Scratch::with_capacity(self.hash_file_indices.len());
                     for &idx in self.hash_file_indices.iter() {
-                        let p = idx_view.path_str(&idx_view.entries[idx]).ok_or(GitError {
+                        let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
                             file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -680,7 +680,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let idx_view = self.index.as_ref().ok_or_else(|| unexpected_reply(GitFile::Index))?.view();
                     let mut paths = Scratch::with_capacity(self.hash_link_indices.len());
                     for &idx in self.hash_link_indices.iter() {
-                        let p = idx_view.path_str(&idx_view.entries[idx]).ok_or(GitError {
+                        let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
                             file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -715,9 +715,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let mut remaining = MAX_PACK.most_object;
                     self.pack_range_map.clear();
                     for pending in self.pending_pack_objs.iter() {
-                        let pack_oid = self.pack_oids[pending.pack_idx];
-                        let pack_end = self.pack_sizes[pending.pack_idx].saturating_sub(20);
-                        let offsets = &self.pack_offsets[pending.pack_idx];
+                        let pack_oid = *self.pack_oids.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
+                        let pack_end = self.pack_sizes.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.saturating_sub(20);
+                        let offsets = self.pack_offsets.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
                         let pos = offsets.binary_search_by_key(&pending.offset, |row| row.0)
                             .map_err(|_| GitError {
                                 file: GitFile::PackIndex(pack_oid),
@@ -744,7 +744,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             offset: pending.offset,
                             len,
                         });
-                        self.pack_range_map.push((len, offsets[pos].1));
+                        self.pack_range_map.push((len, offsets.get(pos).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.1));
                     }
                     if reads.is_empty() {
                         self.phase = Phase::ObjectsStart;
@@ -778,36 +778,37 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 if files.len() != want_len {
                     return Err(unexpected_reply(GitFile::Head));
                 }
-                self.packed_refs_raw = files[2].take();
+                self.packed_refs_raw = files.get_mut(2).ok_or_else(|| unexpected_reply(GitFile::Head))?.take();
+                let file = |i: usize| files.get(i).and_then(Option::as_ref).map(|bytes| bytes.as_slice());
 
                 let state_files = StateFiles {
-                    rebase_merge_msgnum: files[6].as_ref().map(|bytes| bytes.as_slice()),
-                    rebase_merge_end: files[7].as_ref().map(|bytes| bytes.as_slice()),
-                    rebase_merge_interactive: files[8].is_some(),
-                    rebase_apply_rebasing: files[9].is_some(),
-                    rebase_apply_applying: files[10].is_some(),
-                    rebase_apply_next: files[11].as_ref().map(|bytes| bytes.as_slice()),
-                    rebase_apply_last: files[12].as_ref().map(|bytes| bytes.as_slice()),
-                    merge_head: files[13].is_some(),
-                    cherry_pick_head: files[14].is_some(),
-                    revert_head: files[15].is_some(),
-                    bisect_log: files[16].is_some(),
+                    rebase_merge_msgnum: file(6),
+                    rebase_merge_end: file(7),
+                    rebase_merge_interactive: file(8).is_some(),
+                    rebase_apply_rebasing: file(9).is_some(),
+                    rebase_apply_applying: file(10).is_some(),
+                    rebase_apply_next: file(11),
+                    rebase_apply_last: file(12),
+                    merge_head: file(13).is_some(),
+                    cherry_pick_head: file(14).is_some(),
+                    revert_head: file(15).is_some(),
+                    bisect_log: file(16).is_some(),
                 };
                 self.repo_state = detect_repo_state(&state_files)?;
 
-                let root_gitignore = files.get(17).and_then(|bytes| bytes.as_deref());
-                if let Some(excl) = files[4].as_deref() {
+                let root_gitignore = file(17);
+                if let Some(excl) = file(4) {
                     self.ignores.set_info_exclude(excl, self.plant);
                 }
                 if let Some(root_ig) = root_gitignore {
                     self.ignores.add_folder_gitignore("", root_ig, self.plant);
                 }
-                if let Some(stash) = files[3].as_deref() {
+                if let Some(stash) = file(3) {
                     self.counts.stashed = count_stashes(stash);
                 }
 
                 // Parse HEAD.
-                let head_bytes = files[0].as_deref().ok_or(GitError {
+                let head_bytes = file(0).ok_or(GitError {
                     file: GitFile::Head,
                     at: 0,
                     kind: ErrorKind::Missing,
@@ -824,7 +825,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
 
                 // Parse `.git/config`.
-                if let Some(cfg_bytes) = files[1].as_deref() {
+                if let Some(cfg_bytes) = file(1) {
                     let branch = self.branch_name.as_ref().map(|name| name.0.as_str());
                     self.config = parse_config(cfg_bytes, branch, self.alloc);
                     if self.config.bare {
@@ -834,7 +835,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 self.upstream_ref = self.config.upstream_ref(self.alloc);
 
                 // Parse optional commit-graph-chain.
-                if let Some(chain_bytes) = files[5].as_deref() {
+                if let Some(chain_bytes) = file(5) {
                     self.graph_layer_oids = parse_graph_chain(chain_bytes)?;
                 }
 
@@ -851,8 +852,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 // Validate the complete chain before retaining any layer. Split graph
                 // positions include all preceding layers, even for the first parent.
                 {
-                    let mut layers = Scratch::with_capacity(items.len() - cursor);
-                    for (i, item) in items[cursor..].iter_mut().enumerate() {
+                    let mut layers = Scratch::with_capacity(expected.len().max(1));
+                    for (i, item) in items.iter_mut().skip(cursor).enumerate() {
                         if let Some(bytes) = item.bytes.take() {
                             if let Some(hash) = expected.get(i) {
                                 if !bytes.ends_with(&hash.0) {
@@ -877,7 +878,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     }
                 }
                 if cursor != 0 {
-                    let idx_data = &mut items[0];
+                    let idx_data = items.first_mut().ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     if let Some(bytes) = idx_data.bytes.take() {
                         self.index = Some(OwnedIndex::parse(bytes, self.opts.limits, self.plant)?);
                     }
@@ -956,7 +957,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     // Check if a non-root directory has a `.gitignore` file to load before processing!
                     if !wd.path.0.is_empty() && entries.entries
                         .binary_search_by(|e| entries.name_bytes(e).cmp(b".gitignore"))
-                        .is_ok_and(|i| entries.entries[i].stat.kind == FileKind::File)
+                        .is_ok_and(|i| entries.entries.get(i).is_some_and(|e| e.stat.kind == FileKind::File))
                     {
                         self.pending_ignore_dirs
                             .push(guard(cap::String::from_str(wd.path.0.as_str()), alloc));
@@ -998,7 +999,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 let pending =
                     core::mem::replace(&mut self.stat_pending_indices, Scratch::new());
                 for (&idx, st) in pending.iter().zip(stats.iter()) {
-                    let entry = &view.entries[idx];
+                    let entry = view.entries.get(idx).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     let path = view.path_bytes(entry);
                     if !matches!(st.stat.kind, FileKind::Gone | FileKind::File)
                         && path.rsplit(|&b| b == b'/').next().is_some_and(|name| {
@@ -1029,7 +1030,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     if self.opts.detail == Detail::Presence && self.counts.modified > 0 {
                         break;
                     }
-                    let entry = &view.entries[idx];
+                    let entry = view.entries.get(idx).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     let path_bytes = view.path_bytes(entry);
                     let Some(bytes) = maybe_bytes.as_deref() else {
                         self.counts.deleted = self.counts.deleted.saturating_add(1);
@@ -1061,7 +1062,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     if self.opts.detail == Detail::Presence && self.counts.modified > 0 {
                         break;
                     }
-                    let entry = &view.entries[idx];
+                    let entry = view.entries.get(idx).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     let path_bytes = view.path_bytes(entry);
                     let Some(target) = maybe_target.as_deref() else {
                         self.counts.typechanged = self.counts.typechanged.saturating_add(1);
@@ -1108,7 +1109,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             at,
                             kind: ErrorKind::ObjectStore(why),
                         })?;
-                        let body = guard(cap::Vec::from_slice(&whole[body_start..]), alloc);
+                        let body = guard(cap::Vec::from_slice(whole.get(body_start..)
+                            .ok_or_else(|| unexpected_reply(GitFile::LooseObject(oid)))?), alloc);
                         self.objects.0.insert(oid, (kind, body));
                     } else {
                         still_missing.push(oid);
@@ -1185,7 +1187,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 self.pack_idx_bytes.clear();
                 self.pack_offsets.clear();
                 for (i, item) in items.iter_mut().enumerate() {
-                    let pack_oid = self.pack_oids[i];
+                    let pack_oid = *self.pack_oids.get(i).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
                     let bytes = item.bytes.take().ok_or(GitError {
                         file: GitFile::PackIndex(pack_oid),
                         at: 0,
@@ -1200,22 +1202,26 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     idx.verify_checksum().map_err(error)?;
                     idx.verify_ordering().map_err(error)?;
                     // Both index versions end in the pack digest followed by the index digest.
-                    if bytes[bytes.len() - 40..bytes.len() - 20] != pack_oid.0 {
+                    let digest = bytes.len().checked_sub(40)
+                        .ok_or_else(|| unexpected_reply(GitFile::PackIndex(pack_oid)))?;
+                    if bytes.get(digest..digest + 20) != Some(pack_oid.0.as_slice()) {
                         return Err(GitError {
                             file: GitFile::PackIndex(pack_oid),
-                            at: (bytes.len() - 40) as u64,
+                            at: digest as u64,
                             kind: ErrorKind::ChecksumMismatch,
                         });
                     }
-                    let end = self.pack_sizes[i].saturating_sub(20);
-                    let mut offsets = Scratch::with_capacity(idx.len() as usize);
+                    let end = self.pack_sizes.get(i).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.saturating_sub(20);
+                    let mut offsets = Scratch::with_capacity((idx.len() as usize).min(bytes.len() / 20));
                     for row in 0..idx.len() {
                         offsets.push((idx.offset(row, end).map_err(error)?, row));
                     }
                     offsets.sort_unstable();
                     for pair in offsets.windows(2) {
-                        if pair[0].0 == pair[1].0 {
-                            return Err(error((pair[1].0, store::StoreWhy::IdxOffset { entry: pair[1].1 })));
+                        if let [left, right] = pair {
+                            if left.0 == right.0 {
+                                return Err(error((right.0, store::StoreWhy::IdxOffset { entry: right.1 })));
+                            }
                         }
                     }
                     self.pack_offsets.push(offsets);
@@ -1246,37 +1252,26 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
     // Worktree & tracked file helpers
     // -----------------------------------------------------------------------
 
-    fn queue_unverified_stats(&mut self, parsed: IndexView<'_>) using alloc: Alloc<'a> {
+    fn queue_unverified_stats(&mut self, parsed: IndexView<'_>) -> Result<(), GitError> using alloc: Alloc<'a> {
         self.stat_pending_indices.clear();
-        for (i, entry) in parsed.entries.iter().enumerate() {
+        if parsed.entries.len() != self.verified_entries.len() {
+            return Err(unexpected_reply(GitFile::Index));
+        }
+        for (i, (entry, verified)) in parsed.entries.iter().zip(self.verified_entries.iter_mut()).enumerate() {
             if entry.assume_valid || entry.skip_worktree || entry.is_sparse_dir() || entry.is_gitlink() {
-                self.verified_entries[i] = true;
-                continue;
-            }
-            if !self.verified_entries[i] {
+                *verified = true;
+            } else if !*verified {
                 self.stat_pending_indices.push(i);
             }
         }
+        Ok(())
     }
 
     fn prepare_remaining_stats(&mut self) -> Result<(), GitError> using alloc: Alloc<'a> {
         let Some(owned) = self.index.take() else {
             return Ok(());
         };
-        let parsed = owned.view();
-        self.stat_pending_indices.clear();
-        for (i, entry) in parsed.entries.iter().enumerate() {
-            if self.verified_entries[i] {
-                continue;
-            }
-            if entry.assume_valid || entry.skip_worktree || entry.is_sparse_dir() || entry.is_gitlink() {
-                self.verified_entries[i] = true;
-                continue;
-            }
-            // Any direct file inside a listed directory was already verified or marked deleted in
-            // `process_buffered_dirs`; remaining entries live inside ignored/unwalked subtrees.
-            self.stat_pending_indices.push(i);
-        }
+        self.queue_unverified_stats(owned.view())?;
         self.index = Some(owned);
         Ok(())
     }
@@ -1288,15 +1283,16 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         let parsed = owned_opt.as_ref().map(OwnedIndex::view);
 
         // When `prequeued`, `buffered` is in exact top-down pre-order (every parent precedes its
-        // descendants). Track the current ignored ancestor slot and any non-dir (e.g. symlink)
+        // descendants). Track the current ignored ancestor path and any non-dir (e.g. symlink)
         // ancestor that replaced a tracked directory so descendants never produce spurious entries.
-        let mut ignored_slot: Option<usize> = None;
+        let mut ignored_path: Option<&str> = None;
         let mut non_dir_prefixes: Scratch<'_, Guarded<'_, cap::String>> = Scratch::new();
 
-        for slot in 0..buffered.len() {
-            let (wd, listing) = &buffered[slot];
-            if wd.collapse_group.is_some_and(|id| self.collapse_found[id]) {
-                continue;
+        for (wd, listing) in buffered.iter() {
+            if let Some(id) = wd.collapse_group {
+                if *self.collapse_found.get(id).ok_or_else(|| unexpected_reply(GitFile::Worktree))? {
+                    continue;
+                }
             }
 
             if prequeued && !non_dir_prefixes.is_empty() {
@@ -1306,26 +1302,25 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     path == ps
                         || (path.len() > ps.len()
                             && path.starts_with(ps)
-                            && path.as_bytes()[ps.len()] == b'/')
+                            && path.as_bytes().get(ps.len()) == Some(&b'/'))
                 }) {
                     continue;
                 }
             }
 
             let dir_is_ignored = if prequeued && !wd.path.0.is_empty() {
-                let under_ignored = ignored_slot.is_some_and(|ig_slot| {
-                    let anc = buffered[ig_slot].0.path.0.as_str();
+                let under_ignored = ignored_path.is_some_and(|anc| {
                     wd.path.0.len() > anc.len()
                         && wd.path.0.as_str().starts_with(anc)
-                        && wd.path.0.as_bytes()[anc.len()] == b'/'
+                        && wd.path.0.as_bytes().get(anc.len()) == Some(&b'/')
                 });
                 if under_ignored {
                     true
                 } else if self.ignores.is_ignored(wd.path.0.as_str(), true) {
-                    ignored_slot = Some(slot);
+                    ignored_path = Some(wd.path.0.as_str());
                     true
                 } else {
-                    ignored_slot = None;
+                    ignored_path = None;
                     false
                 }
             } else {
@@ -1334,7 +1329,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
             let prefix_len = if wd.path.0.is_empty() { 0 } else { wd.path.0.len() + 1 };
             let idx_slice = match parsed {
-                Some(idx) => &idx.entries[wd.index_start..wd.index_end],
+                Some(idx) => idx.entries.get(wd.index_start..wd.index_end).ok_or_else(|| unexpected_reply(GitFile::Index))?,
                 None => &[],
             };
 
@@ -1363,16 +1358,17 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     });
                 }
 
-                // Scoped binary search ONLY inside this directory's `[index_start..index_end)`,
-                // comparing local suffix `&path[prefix_len..]` with zero allocations!
+                // Search only the local suffix within this directory's index range.
                 let tracked = parsed.and_then(|idx| {
-                    idx_slice.binary_search_by(|ie| idx.path_bytes(ie)[prefix_len..].cmp(name_bytes))
-                        .ok().map(|pos| (idx, pos))
+                    match idx_slice.binary_search_by(|ie| idx.path_bytes(ie).get(prefix_len..).cmp(&Some(name_bytes))) {
+                        Ok(pos) => Some((idx, pos)),
+                        Err(_) => None,
+                    }
                 });
                 if let Some((idx, rel_pos)) = tracked {
                     let idx_pos = wd.index_start + rel_pos;
-                    self.verified_entries[idx_pos] = true;
-                    let idx_entry = &idx.entries[idx_pos];
+                    *self.verified_entries.get_mut(idx_pos).ok_or_else(|| unexpected_reply(GitFile::Index))? = true;
+                    let idx_entry = idx.entries.get(idx_pos).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     if !idx_entry.assume_valid
                         && !idx_entry.skip_worktree
                         && !idx_entry.is_sparse_dir()
@@ -1403,24 +1399,19 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     .filter(|_| (is_dir || prequeued) && !idx_slice.is_empty())
                 {
                     let lo = idx_slice.partition_point(|ie| {
-                        let rel = &idx.path_bytes(ie)[prefix_len..];
-                        let n = rel.len().min(name_bytes.len());
-                        match rel[..n].cmp(&name_bytes[..n]) {
-                            core::cmp::Ordering::Less => true,
-                            core::cmp::Ordering::Greater => false,
-                            core::cmp::Ordering::Equal if rel.len() <= name_bytes.len() => true,
-                            core::cmp::Ordering::Equal => rel[name_bytes.len()] < b'/',
-                        }
+                        let rel = idx.path_bytes(ie).get(prefix_len..).unwrap_or_default();
+                        rel.iter().copied().cmp(name_bytes.iter().copied().chain(core::iter::once(b'/')))
+                            == core::cmp::Ordering::Less
                     });
                     let under_child = |ie: &IndexEntry| {
-                        let rel = &idx.path_bytes(ie)[prefix_len..];
+                        let rel = idx.path_bytes(ie).get(prefix_len..).unwrap_or_default();
                         rel.starts_with(name_bytes) && rel.get(name_bytes.len()) == Some(&b'/')
                     };
                     let count = if prequeued {
                         // Only need to know whether any entry is tracked.
                         if idx_slice.get(lo).is_some_and(under_child) { 1 } else { 0 }
                     } else {
-                        idx_slice[lo..].partition_point(under_child)
+                        idx_slice.get(lo..).ok_or_else(|| unexpected_reply(GitFile::Index))?.partition_point(under_child)
                     };
                     (wd.index_start + lo, wd.index_start + lo + count)
                 } else {
@@ -1502,8 +1493,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     if let Some(group_id) = wd.collapse_group {
-                        if !self.collapse_found[group_id] {
-                            self.collapse_found[group_id] = true;
+                        let found = self.collapse_found.get_mut(group_id).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
+                        if !*found {
+                            *found = true;
                             self.counts.untracked = self.counts.untracked.saturating_add(1);
                             self.record_child_scratch(ChangeKind::Untracked);
                             if let Some(root) = self.collapse_roots.get(group_id)
@@ -1537,20 +1529,20 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             if let (None, Some(idx)) = (wd.collapse_group, parsed) {
                 let mut i = wd.index_start;
                 while i < wd.index_end {
-                    let entry = &idx.entries[i];
-                    let rel = &idx.path_bytes(entry)[prefix_len..];
+                    let entry = idx.entries.get(i).ok_or_else(|| unexpected_reply(GitFile::Index))?;
+                    let rel = idx.path_bytes(entry).get(prefix_len..).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     if let Some(slash) = memchr(b'/', rel) {
-                        let sub = &rel[..slash];
+                        let sub = rel.get(..slash).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                         // O(log block) binary search to find end of `sub/` block instead of O(N) scan!
-                        let rest = &idx.entries[i..wd.index_end];
+                        let rest = idx.entries.get(i..wd.index_end).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                         let block_len = rest.partition_point(|e2| {
-                            let r2 = &idx.path_bytes(e2)[prefix_len..];
-                            r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/'
+                            let r2 = idx.path_bytes(e2).get(prefix_len..).unwrap_or_default();
+                            r2.starts_with(sub) && r2.get(slash) == Some(&b'/')
                         });
                         if !listing.has_name(sub) {
                             for k in i..i + block_len {
-                                let e2 = &idx.entries[k];
-                                if !self.verified_entries[k]
+                                let e2 = idx.entries.get(k).ok_or_else(|| unexpected_reply(GitFile::Index))?;
+                                if !*self.verified_entries.get(k).ok_or_else(|| unexpected_reply(GitFile::Index))?
                                     && !e2.assume_valid
                                     && !e2.skip_worktree
                                     && !e2.is_sparse_dir()
@@ -1558,7 +1550,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                                 {
                                     let p2 = idx.path_bytes(e2);
                                     self.counts.deleted = self.counts.deleted.saturating_add(1);
-                                    self.verified_entries[k] = true;
+                                    *self.verified_entries.get_mut(k).ok_or_else(|| unexpected_reply(GitFile::Index))? = true;
                                     self.record_sample_bytes(p2, ChangeKind::Deleted);
                                     self.record_worktree_entry(p2, FileStatus::Deleted);
                                 }
@@ -1566,7 +1558,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         }
                         i += block_len.max(1);
                     } else {
-                        if !self.verified_entries[i]
+                        if !*self.verified_entries.get(i).ok_or_else(|| unexpected_reply(GitFile::Index))?
                             && !entry.assume_valid
                             && !entry.skip_worktree
                             && !entry.is_sparse_dir()
@@ -1574,7 +1566,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         {
                             let p = idx.path_bytes(entry);
                             self.counts.deleted = self.counts.deleted.saturating_add(1);
-                            self.verified_entries[i] = true;
+                            *self.verified_entries.get_mut(i).ok_or_else(|| unexpected_reply(GitFile::Index))? = true;
                             self.record_sample_bytes(p, ChangeKind::Deleted);
                             self.record_worktree_entry(p, FileStatus::Deleted);
                         }
@@ -1681,11 +1673,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
         // Fast stat match (Git's `ce_match_stat_basic` + racy-git rule).
         let size_match = u64::from(entry.size) == (stat.size & 0xffff_ffff);
-        let mtime_match = entry.mtime_sec == (stat.mtime_sec as u32)
+        let mtime_match = i64::from(entry.mtime_sec) == (stat.mtime_sec & 0xffff_ffff)
             && (entry.mtime_nsec == 0 || entry.mtime_nsec == stat.mtime_nsec);
-        let ctime_match = entry.ctime_sec == (stat.ctime_sec as u32)
+        let ctime_match = i64::from(entry.ctime_sec) == (stat.ctime_sec & 0xffff_ffff)
             && (entry.ctime_nsec == 0 || entry.ctime_nsec == stat.ctime_nsec);
-        let ino_match = entry.ino == 0 || entry.ino == (stat.ino as u32);
+        let ino_match = entry.ino == 0 || u64::from(entry.ino) == (stat.ino & 0xffff_ffff);
 
         // Nanosecond-precision racy-git check: when both the index entry and `.git/index` carry
         // sub-second timestamps (APFS, ext4, xfs, btrfs), compare `(sec, nsec)` so files written
@@ -1891,11 +1883,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
     fn pack_location(&self, oid: &Oid) -> Result<Option<(usize, u64)>, GitError> {
         for (p_idx, idx_raw) in self.pack_idx_bytes.iter().enumerate() {
-            let file = GitFile::PackIndex(self.pack_oids[p_idx]);
+            let file = GitFile::PackIndex(*self.pack_oids.get(p_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?);
             let error = |(at, why)| GitError { file, at, kind: ErrorKind::ObjectStore(why) };
             let idx = Idx::parse(idx_raw, MAX_PACK.most_objects).map_err(error)?;
             if let Ok(pos) = idx.search(oid) {
-                let end = self.pack_sizes[p_idx].saturating_sub(20);
+                let end = self.pack_sizes.get(p_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.saturating_sub(20);
                 return Ok(Some((p_idx, idx.offset(pos, end).map_err(error)?)));
             }
         }
@@ -1934,7 +1926,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         prev.reverse();
         for (range, &(len, row)) in ranges.iter().zip(self.pack_range_map.iter()) {
             let mut pending = prev.pop().ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
-            let pack_oid = self.pack_oids[pending.pack_idx];
+            let pack_oid = *self.pack_oids.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
             let window = range.bytes.as_deref().ok_or(GitError {
                 file: GitFile::PackData(pack_oid),
                 at: pending.offset,
@@ -1943,7 +1935,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             if window.len() as u64 != len {
                 return Err(unexpected_reply(GitFile::PackData(pack_oid)));
             }
-            let raw = &self.pack_idx_bytes[pending.pack_idx];
+            let raw = self.pack_idx_bytes.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
             let idx = Idx::parse(raw, MAX_PACK.most_objects).map_err(|(at, why)| GitError {
                 file: GitFile::PackIndex(pack_oid),
                 at,
@@ -1952,8 +1944,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             let expected = Oid(idx.id(row).try_into().map_err(|_| unexpected_reply(GitFile::PackIndex(pack_oid)))?);
             if raw.starts_with(b"\xfftOc") {
                 // Idx::parse checked the full v2 layout and row is from the verified offset table.
-                let at = 8 + 256 * 4 + idx.len() as usize * 20 + row as usize * 4;
-                if raw[at..at + 4] != blaze_deflate::crc32(window).to_be_bytes() {
+                let at = 8 + 256 * 4 + u64::from(idx.len()) * 20 + u64::from(row) * 4;
+                let at = usize::try_from(at).map_err(|_| unexpected_reply(GitFile::PackIndex(pack_oid)))?;
+                if raw.get(at..at.saturating_add(4)) != Some(blaze_deflate::crc32(window).to_be_bytes().as_slice()) {
                     return Err(GitError {
                         file: GitFile::PackData(pack_oid),
                         at: pending.offset,
@@ -2206,7 +2199,7 @@ pub fn hash_worktree_blob(bytes: &[u8], autocrlf: AutoCrlf) -> Oid using alloc: 
 
 /// Git's standard binary sniff (`buffer_is_binary`): NUL byte in the first 8000 bytes.
 fn is_binary(bytes: &[u8]) -> bool {
-    let probe = &bytes[..bytes.len().min(8000)];
+    let probe = bytes.get(..8000).unwrap_or(bytes);
     memchr(0, probe).is_some()
 }
 
@@ -2223,13 +2216,14 @@ fn collect_tracked_dirs<'a>(
     end: usize,
     max_depth: u16,
     out: &mut cap::Vec<WalkDir<'a>>,
-) using alloc: Alloc<'a> {
+) -> Result<(), GitError> using alloc: Alloc<'a> {
     let path = if prefix_len == 0 {
         guard(cap::String::new(), alloc)
     } else {
-        let dir_bytes = &idx.path_bytes(&idx.entries[start])[..prefix_len - 1];
+        let first = idx.entries.get(start).ok_or_else(|| unexpected_reply(GitFile::Index))?;
+        let dir_bytes = idx.path_bytes(first).get(..prefix_len - 1).ok_or_else(|| unexpected_reply(GitFile::Index))?;
         let Ok(s) = core::str::from_utf8(dir_bytes) else {
-            return;
+            return Ok(());
         };
         guard(cap::String::from_str(s), alloc)
     };
@@ -2241,12 +2235,14 @@ fn collect_tracked_dirs<'a>(
         collapse_group: None,
     });
     if depth >= max_depth {
-        return;
+        return Ok(());
     }
 
     let mut i = start;
     while i < end {
-        let rel = &idx.path_bytes(&idx.entries[i])[prefix_len..];
+        let entry = idx.entries.get(i).ok_or_else(|| unexpected_reply(GitFile::Index))?;
+        let path = idx.path_bytes(entry);
+        let rel = path.get(prefix_len..).ok_or_else(|| unexpected_reply(GitFile::Index))?;
         let Some(slash) = memchr(b'/', rel) else {
             i += 1;
             continue;
@@ -2255,16 +2251,16 @@ fn collect_tracked_dirs<'a>(
             i += 1;
             continue;
         }
-        let sub = &rel[..slash];
-        let rest = &idx.entries[i..end];
+        let sub = rel.get(..slash).ok_or_else(|| unexpected_reply(GitFile::Index))?;
+        let rest = idx.entries.get(i..end).ok_or_else(|| unexpected_reply(GitFile::Index))?;
         let block_len = rest.partition_point(|e2| {
-            let r2 = &idx.path_bytes(e2)[prefix_len..];
-            r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/'
+            let r2 = idx.path_bytes(e2).get(prefix_len..).unwrap_or_default();
+            r2.starts_with(sub) && r2.get(slash) == Some(&b'/')
         });
         let child_end = i + block_len;
         // Skip degenerate sparse-dir entries whose path ends right at the trailing `/`.
         let child_prefix = prefix_len + slash + 1;
-        if child_end > i && idx.path_bytes(&idx.entries[i]).len() > child_prefix {
+        if child_end > i && path.len() > child_prefix {
             collect_tracked_dirs(
                 idx,
                 child_prefix,
@@ -2273,8 +2269,9 @@ fn collect_tracked_dirs<'a>(
                 child_end,
                 max_depth,
                 out,
-            );
+            )?;
         }
         i = child_end.max(i + 1);
     }
+    Ok(())
 }

@@ -35,7 +35,9 @@ pub(crate) fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
     }
     let mut held = FixedString::new();
     // A fresh buffer has N bytes free and end only decreases from min(len, N).
-    let _ = held.try_push_str(&text[..end]);
+    if let Some(prefix) = text.get(..end) {
+        let _ = held.try_push_str(prefix);
+    }
     held
 }
 
@@ -284,7 +286,13 @@ pub(crate) fn valid_component(bytes: &[u8]) -> bool {
     {
         return false;
     }
-    let stem = bytes.split(|&b| b == b'.').next().unwrap_or_default().trim_ascii_end();
+    let mut stem = bytes.split(|&b| b == b'.').next().unwrap_or_default();
+    while let [prefix @ .., last] = stem {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        stem = prefix;
+    }
     if [b"con", b"prn", b"aux", b"nul"].iter().any(|name| stem.eq_ignore_ascii_case(*name)) {
         return false;
     }

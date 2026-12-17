@@ -1647,7 +1647,8 @@ impl<'t> TomlCursor<'t> {
         let Some(quote @ (b'"' | b'\'')) = self.peek() else { return Err(self.err(start)) };
         let quotes = [quote; 3];
         let multiline = self.starts_with(&quotes);
-        let delimiter = &quotes[..if multiline { 3 } else { 1 }];
+        let single = [quote];
+        let delimiter: &[u8] = if multiline { &quotes } else { &single };
         self.at += delimiter.len();
         if multiline {
             if self.peek() == Some(b'\r') {

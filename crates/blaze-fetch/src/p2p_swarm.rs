@@ -880,7 +880,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         }
 
         if self.machine.chunk_state(chunk_id) != Some(ChunkState::VerifiedAndMapped) {
-            let flight = self.in_flight.as_slice()[ci];
+            let flight = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
             if flight.primary.is_none() && flight.hedge.is_none() {
                 if let Some(next_src) = self.pick_fastest_source(&desc, now_us, Some(source), true)
                     .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
@@ -903,7 +903,8 @@ impl<'id> SwarmPeerScheduler<'id> {
         out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
-        let desc = self.machine.header().chunks()[ci];
+        let desc = *self.machine.header().chunks().get(ci).ok_or(StreamExecError::InvalidHeader)?;
+        let flight = self.in_flight.as_mut_slice().get_mut(ci).ok_or(StreamExecError::InvalidHeader)?;
         out_actions.emit(
             alloc,
             StreamAction::FetchChunkFrom {
@@ -914,8 +915,6 @@ impl<'id> SwarmPeerScheduler<'id> {
                 hedged,
             },
         )?;
-        self.increment_in_flight(source, u64::from(desc.byte_len));
-        let flight = &mut self.in_flight.as_mut_slice()[ci];
         if hedged {
             flight.hedge = Some(source);
             flight.hedge_dispatched_us = now_us;
@@ -924,6 +923,7 @@ impl<'id> SwarmPeerScheduler<'id> {
             flight.primary = Some(source);
             flight.primary_dispatched_us = now_us;
         }
+        self.increment_in_flight(source, u64::from(desc.byte_len));
         Ok(())
     }
 
@@ -951,12 +951,12 @@ impl<'id> SwarmPeerScheduler<'id> {
         // Happy-Eyeballs speculative race at t = 0: dispatch fastest peer AND OriginCdn in parallel!
         let mut ci = 0usize;
         while ci < chunk_count {
-            let desc = self.machine.header().chunks()[ci];
+            let desc = *self.machine.header().chunks().get(ci).ok_or(StreamExecError::InvalidHeader)?;
             if self.machine.chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped) {
                 ci += 1;
                 continue;
             }
-            let flight = self.in_flight.as_slice()[ci];
+            let flight = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
             let is_urgent = desc.priority == ChunkPriority::StartupSpine || flight.preempted;
             if !is_urgent {
                 ci += 1;
@@ -1007,12 +1007,12 @@ impl<'id> SwarmPeerScheduler<'id> {
         // Assign disjoint chunks by minimum EFT up to each source's dynamic BDP window (~0% dup bytes!).
         let mut idx = 0usize;
         while idx < chunk_count {
-            let desc = self.machine.header().chunks()[idx];
+            let desc = *self.machine.header().chunks().get(idx).ok_or(StreamExecError::InvalidHeader)?;
             if self.machine.chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped) {
                 idx += 1;
                 continue;
             }
-            let flight = self.in_flight.as_slice()[idx];
+            let flight = *self.in_flight.as_slice().get(idx).ok_or(StreamExecError::InvalidHeader)?;
             let is_urgent = desc.priority == ChunkPriority::StartupSpine || flight.preempted;
             if is_urgent || flight.primary.is_some() || flight.hedge.is_some() {
                 idx += 1;
@@ -1053,12 +1053,12 @@ impl<'id> SwarmPeerScheduler<'id> {
 
         let mut ci = 0usize;
         while ci < chunk_count {
-            let desc = self.machine.header().chunks()[ci];
+            let desc = *self.machine.header().chunks().get(ci).ok_or(StreamExecError::InvalidHeader)?;
             if self.machine.chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped) {
                 ci += 1;
                 continue;
             }
-            let flight = self.in_flight.as_slice()[ci];
+            let flight = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
             let byte_len = u64::from(desc.byte_len);
             let is_urgent = desc.priority == ChunkPriority::StartupSpine || flight.preempted;
 
@@ -1096,10 +1096,11 @@ impl<'id> SwarmPeerScheduler<'id> {
                         p.stats.record_timeout(now_us);
                     }
                 }
+                let active = self.in_flight.as_mut_slice().get_mut(ci).ok_or(StreamExecError::InvalidHeader)?;
                 if hedged {
-                    self.in_flight.as_mut_slice()[ci].hedge = None;
+                    active.hedge = None;
                 } else {
-                    self.in_flight.as_mut_slice()[ci].primary = None;
+                    active.primary = None;
                 }
                 self.decrement_in_flight(source, byte_len);
                 self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
@@ -1107,7 +1108,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                 stalled = Some(source);
             }
             if let Some(source) = stalled {
-                let remaining = self.in_flight.as_slice()[ci];
+                let remaining = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
                 if remaining.primary.is_none() && remaining.hedge.is_none() {
                     if let Some(stealer) = self
                         .pick_fastest_source(&desc, now_us, Some(source), true)
@@ -1123,10 +1124,9 @@ impl<'id> SwarmPeerScheduler<'id> {
             }
 
             // 2. Regime-2 cooperative straggler work-stealing (>1.5x faster idle source steals!).
-            let flight_now = self.in_flight.as_slice()[ci];
-            if let (false, Some(slow_src), None) = (is_urgent, flight_now.primary, flight_now.hedge) {
+            if let (false, Some(slow_src), None) = (is_urgent, flight.primary, flight.hedge) {
                 let slow_rem = self.source_stats(slow_src).map_or(u64::MAX, |s| {
-                    s.remaining_duration_us(byte_len, flight_now.primary_dispatched_us, now_us)
+                    s.remaining_duration_us(byte_len, flight.primary_dispatched_us, now_us)
                 });
                 if let Some(fast_src) = self.pick_fastest_source(&desc, now_us, Some(slow_src), true) {
                     let fast_dur = self
@@ -1143,7 +1143,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                                 chunk_id: desc.chunk_id,
                             },
                         )?;
-                        self.in_flight.as_mut_slice()[ci].primary = None;
+                        self.in_flight.as_mut_slice().get_mut(ci).ok_or(StreamExecError::InvalidHeader)?.primary = None;
                         self.decrement_in_flight(slow_src, byte_len);
                         self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
                         self.dispatch_chunk(ci, fast_src, false, now_us, out_actions, alloc)?;
@@ -1264,7 +1264,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                             out_actions.emit(alloc, StreamAction::BanPeer { peer: peer_id, reason })?;
                             if self.machine.chunk_state(chunk_id) != Some(ChunkState::VerifiedAndMapped)
                             {
-                                let flight = self.in_flight.as_slice()[ci];
+                                let flight = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
                                 let next_src = if flight.primary.is_none() && flight.hedge.is_none() {
                                     self.pick_fastest_source(&desc, now_us, None, true)
                                 } else if flight.primary.is_none() {
@@ -1307,17 +1307,18 @@ impl<'id> SwarmPeerScheduler<'id> {
         }
 
         // A refused cancellation leaves that transfer live and accounted for.
-        let flight = self.in_flight.as_slice()[ci];
+        let flight = *self.in_flight.as_slice().get(ci).ok_or(StreamExecError::InvalidHeader)?;
         for (loser, hedged) in [(flight.primary, false), (flight.hedge, true)] {
             let Some(loser) = loser else { continue };
             if self.plant != SwarmPlant::SkipCancelOnWin {
                 out_actions.emit(alloc, StreamAction::CancelTransfer { source: loser, chunk_id })?;
                 self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
             }
+            let active = self.in_flight.as_mut_slice().get_mut(ci).ok_or(StreamExecError::InvalidHeader)?;
             if hedged {
-                self.in_flight.as_mut_slice()[ci].hedge = None;
+                active.hedge = None;
             } else {
-                self.in_flight.as_mut_slice()[ci].primary = None;
+                active.primary = None;
             }
             self.decrement_in_flight(loser, byte_len);
         }
@@ -1948,10 +1949,11 @@ impl SpeculativeRaceCoordinator {
             return Err(RaceError::UntrustedPayload);
         }
         if let Some(existing_idx) = self.find_target(&spec.digest, spec.kind) {
-            if self.targets.as_slice()[existing_idx].verified {
+            let existing = self.target_at(existing_idx)?;
+            if existing.verified {
                 return Ok(RaceStartStatus::AlreadyVerified);
             }
-            if self.has_active_leg(existing_idx) {
+            if existing.active_legs != 0 {
                 return Ok(RaceStartStatus::CoalescedInFlight);
             }
             let legs = self.dispatch_race_legs(existing_idx, spec.now_us)?;
@@ -1997,7 +1999,8 @@ impl SpeculativeRaceCoordinator {
         let target_count = self.targets.len();
         let mut idx = 0usize;
         while idx < target_count {
-            if !self.targets.as_slice()[idx].verified && !self.has_active_leg(idx) {
+            let target = self.target_at(idx)?;
+            if !target.verified && target.active_legs == 0 {
                 match self.dispatch_race_legs(idx, now_us) {
                     Ok(legs) if legs > 0 => dispatched = dispatched.saturating_add(1),
                     Ok(_) | Err(RaceError::NoHealthySource) => {}
@@ -2014,13 +2017,11 @@ impl SpeculativeRaceCoordinator {
     /// every slower losing leg.
     pub fn on_payload_received(&mut self, delivery: RaceDelivery<'_>) -> Result<bool, RaceError>
     using alloc: Alloc<'_> {
-        let idx = self.delivery_leg_index(delivery.source_id, delivery.req_id)?;
-        if self.targets.as_slice()[self.in_flight.as_slice()[idx].target_idx].kind
-            == RaceTargetKind::StoreBundleSegment
-        {
+        let (idx, target_idx) = self.delivery_leg(delivery.source_id, delivery.req_id)?;
+        if self.target_at(target_idx)?.kind == RaceTargetKind::StoreBundleSegment {
             return Err(RaceError::UntrustedPayload);
         }
-        let (leg, target) = self.take_leg(idx);
+        let (leg, target) = self.take_leg(idx)?;
 
         // Refuse payloads from sources already banned for tampering.
         if self.is_source_banned(leg.source_id) {
@@ -2136,12 +2137,12 @@ impl SpeculativeRaceCoordinator {
         now_us: u64,
         verify: impl FnOnce([u8; 32]) -> Result<T, StoreBundleVerificationError>,
     ) -> Result<Option<T>, RaceError> using alloc: Alloc<'_> {
-        let idx = self.delivery_leg_index(source_id, req_id)?;
-        let target = self.targets.as_slice()[self.in_flight.as_slice()[idx].target_idx];
+        let (idx, target_idx) = self.delivery_leg(source_id, req_id)?;
+        let target = self.target_at(target_idx)?;
         if target.kind != RaceTargetKind::StoreBundleSegment {
             return Err(RaceError::UntrustedPayload);
         }
-        let (leg, target) = self.take_leg(idx);
+        let (leg, target) = self.take_leg(idx)?;
         let byte_count = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         if self.is_source_banned(source_id) {
             self.stats.unverified_bytes_rejected =
@@ -2169,7 +2170,7 @@ impl SpeculativeRaceCoordinator {
                     self.stats.unverified_bytes_rejected.saturating_add(byte_count);
                 if !target.verified
                     && (leg.transport != RaceTransport::CloudflareR2Http3
-                        || !self.has_active_leg(leg.target_idx))
+                        || target.active_legs == 0)
                 {
                     self.handle_tampered_leg(leg, reason, now_us)?;
                 }
@@ -2178,18 +2179,21 @@ impl SpeculativeRaceCoordinator {
         }
     }
 
-    fn delivery_leg_index(&self, source_id: SourceId, req_id: ReqId) -> Result<usize, RaceError> {
-        self.in_flight.as_slice().iter()
-            .position(|leg| leg.source_id == source_id && leg.req_id == req_id)
+    fn delivery_leg(&self, source_id: SourceId, req_id: ReqId) -> Result<(usize, usize), RaceError> {
+        self.in_flight.as_slice().iter().enumerate()
+            .find(|(_, leg)| leg.source_id == source_id && leg.req_id == req_id)
+            .map(|(idx, leg)| (idx, leg.target_idx))
             .ok_or(RaceError::UnknownRequest { req_id })
     }
 
-    fn take_leg(&mut self, idx: usize) -> (RaceInFlightLeg, RaceTargetState) {
+    fn take_leg(&mut self, idx: usize) -> Result<(RaceInFlightLeg, RaceTargetState), RaceError> {
+        let leg = self.in_flight.as_slice().get(idx).ok_or(RaceError::UntrustedPayload)?;
+        let state = self.targets.as_mut_slice().get_mut(leg.target_idx).ok_or(RaceError::UntrustedPayload)?;
+        state.active_legs = state.active_legs.checked_sub(1).ok_or(RaceError::UntrustedPayload)?;
+        let target = *state;
         let leg = self.in_flight.remove_swap(idx);
-        self.targets.as_mut_slice()[leg.target_idx].active_legs -= 1;
-        let target = self.targets.as_slice()[leg.target_idx];
         self.decrement_source_in_flight(leg.source_id, u64::from(target.byte_len));
-        (leg, target)
+        Ok((leg, target))
     }
 
     fn reserve_actions(&mut self, additional: usize) -> Result<(), RaceError> using alloc: Alloc<'_> {
@@ -2221,8 +2225,9 @@ impl SpeculativeRaceCoordinator {
         let elapsed_us = now_us.saturating_sub(leg.dispatched_us).max(1);
         self.record_source_verified(leg.source_id, expected_bytes, elapsed_us);
         let winner_latency = now_us.saturating_sub(target.started_us);
-        self.targets.as_mut_slice()[leg.target_idx].verified = true;
-        self.targets.as_mut_slice()[leg.target_idx].winner_latency_us = Some(winner_latency);
+        let state = self.targets.as_mut_slice().get_mut(leg.target_idx).ok_or(RaceError::UntrustedPayload)?;
+        state.verified = true;
+        state.winner_latency_us = Some(winner_latency);
         match leg.transport {
             RaceTransport::LanIxtp01UdpFec => {
                 self.stats.lan_wins = self.stats.lan_wins.saturating_add(1);
@@ -2237,9 +2242,9 @@ impl SpeculativeRaceCoordinator {
         if losers_count != 0 {
             let mut idx = 0usize;
             while idx < self.in_flight.len() {
-                let other = self.in_flight.as_slice()[idx];
+                let other = *self.in_flight.as_slice().get(idx).ok_or(RaceError::UntrustedPayload)?;
                 if other.target_idx == leg.target_idx {
-                    self.take_leg(idx);
+                    self.take_leg(idx)?;
                     self.actions
                         .try_push(RaceAction::CancelInFlight {
                             source_id: other.source_id,
@@ -2276,8 +2281,8 @@ impl SpeculativeRaceCoordinator {
         now_us: u64,
         is_connection_reset: bool,
     ) -> Result<(), RaceError> using alloc: Alloc<'_> {
-        let leg_idx = self.delivery_leg_index(source_id, req_id)?;
-        let (leg, target) = self.take_leg(leg_idx);
+        let (leg_idx, _) = self.delivery_leg(source_id, req_id)?;
+        let (leg, target) = self.take_leg(leg_idx)?;
         for src in self.sources.as_mut_slice() {
             if src.source_id == source_id {
                 if is_connection_reset {
@@ -2288,7 +2293,7 @@ impl SpeculativeRaceCoordinator {
                 break;
             }
         }
-        if !target.verified && !self.has_active_leg(leg.target_idx) {
+        if !target.verified && target.active_legs == 0 {
             match self.dispatch_race_legs(leg.target_idx, now_us) {
                 Ok(_) | Err(RaceError::NoHealthySource) => {}
                 Err(err) => return Err(err),
@@ -2326,9 +2331,9 @@ impl SpeculativeRaceCoordinator {
                 // Immediately cancel & prune ALL other outstanding legs on this banned peer.
                 let mut idx = 0usize;
                 while idx < self.in_flight.len() {
-                    let other = self.in_flight.as_slice()[idx];
+                    let other = *self.in_flight.as_slice().get(idx).ok_or(RaceError::UntrustedPayload)?;
                     if other.source_id == leg.source_id {
-                        self.take_leg(idx);
+                        self.take_leg(idx)?;
                         self.actions
                             .try_push(RaceAction::CancelInFlight {
                                 source_id: other.source_id,
@@ -2345,7 +2350,8 @@ impl SpeculativeRaceCoordinator {
                 let target_count = self.targets.len();
                 let mut ti = 0usize;
                 while ti < target_count {
-                    if !self.targets.as_slice()[ti].verified && !self.has_active_leg(ti) {
+                    let target = self.target_at(ti)?;
+                    if !target.verified && target.active_legs == 0 {
                         match self.dispatch_race_legs(ti, now_us) {
                             Ok(_) | Err(RaceError::NoHealthySource) => {}
                             Err(err) => return Err(err),
@@ -2366,7 +2372,7 @@ impl SpeculativeRaceCoordinator {
         for src in self.sources.as_mut_slice() {
             let _ = src.stats.maybe_revive(now_us);
         }
-        let target = self.targets.as_slice()[target_idx];
+        let target = self.target_at(target_idx)?;
         let byte_len = u64::from(target.byte_len);
 
         let best_lan = self.pick_best_by_transport(RaceTransport::LanIxtp01UdpFec, now_us, byte_len);
@@ -2402,10 +2408,11 @@ impl SpeculativeRaceCoordinator {
         transport: RaceTransport,
         now_us: u64,
     ) -> Result<(), RaceError> using alloc: Alloc<'_> {
-        let target = self.targets.as_slice()[target_idx];
+        let state = self.targets.as_mut_slice().get_mut(target_idx).ok_or(RaceError::UntrustedPayload)?;
+        let target = *state;
+        let active_legs = state.active_legs.checked_add(1).ok_or(RaceError::UntrustedPayload)?;
         let req_id = ReqId(self.next_req_id);
         self.next_req_id = self.next_req_id.saturating_add(1);
-        self.increment_source_in_flight(source_id, u64::from(target.byte_len));
         self.in_flight
             .try_push(RaceInFlightLeg {
                 target_idx,
@@ -2416,7 +2423,8 @@ impl SpeculativeRaceCoordinator {
             })
             .map_err(|_| RaceError::AllocFailure)?;
         // Dispatch reserves both queues and adds at most one leg per transport.
-        self.targets.as_mut_slice()[target_idx].active_legs += 1;
+        state.active_legs = active_legs;
+        self.increment_source_in_flight(source_id, u64::from(target.byte_len));
         self.actions
             .try_push(RaceAction::DispatchFetch {
                 source_id,
@@ -2476,8 +2484,8 @@ impl SpeculativeRaceCoordinator {
             .position(|t| t.kind == kind && ct_eq_32(&t.digest, digest))
     }
 
-    fn has_active_leg(&self, target_idx: usize) -> bool {
-        self.targets.as_slice()[target_idx].active_legs != 0
+    fn target_at(&self, target_idx: usize) -> Result<RaceTargetState, RaceError> {
+        self.targets.as_slice().get(target_idx).copied().ok_or(RaceError::UntrustedPayload)
     }
 
     fn source_stats_mut(&mut self, id: SourceId) -> Option<&mut PeerStats> {
@@ -2514,12 +2522,13 @@ impl SpeculativeRaceCoordinator {
 
     pub fn is_verified(&self, digest: &[u8; 32], kind: RaceTargetKind) -> bool {
         self.find_target(digest, kind)
-            .is_some_and(|idx| self.targets.as_slice()[idx].verified)
+            .and_then(|idx| self.targets.as_slice().get(idx))
+            .is_some_and(|target| target.verified)
     }
 
     pub fn winner_latency_us(&self, digest: &[u8; 32], kind: RaceTargetKind) -> Option<u64> {
         let idx = self.find_target(digest, kind)?;
-        self.targets.as_slice()[idx].winner_latency_us
+        self.targets.as_slice().get(idx)?.winner_latency_us
     }
 
     pub fn source_stats(&self, source_id: SourceId) -> Option<PeerStats> {

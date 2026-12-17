@@ -36,23 +36,25 @@ pub(crate) fn resolve_symbolic<'s>(
         return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
     }
     let mut seen = [start; MAX_HOPS as usize + 1];
-    let mut hops = 0usize;
+    let mut current = start;
+    let mut slots = 1usize;
     loop {
-        match lookup(seen[hops])? {
+        match lookup(current)? {
             None => return Ok(None),
             Some(BorrowedRefTarget::Direct(oid)) => return Ok(Some(oid)),
             Some(BorrowedRefTarget::Symbolic(next)) => {
                 if !valid_ref_name(next.as_bytes()) {
                     return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
                 }
-                if seen[..=hops].contains(&next) {
+                if seen.contains(&next) {
                     return Err(GitError { file, at: 0, kind: ErrorKind::RefCycle });
                 }
-                if hops == usize::from(MAX_HOPS) {
-                    return Err(GitError { file, at: 0, kind: ErrorKind::DepthExceeded { most: MAX_HOPS } });
-                }
-                hops += 1;
-                seen[hops] = next;
+                let slot = seen.get_mut(slots).ok_or(GitError {
+                    file, at: 0, kind: ErrorKind::DepthExceeded { most: MAX_HOPS },
+                })?;
+                *slot = next;
+                slots += 1;
+                current = next;
             }
         }
     }
@@ -77,28 +79,56 @@ pub(crate) fn kind_from_u8(v: u8) -> Option<ObjectKind> {
     }
 }
 
+// Stage-0 cannot use slice::get in const functions. Callers validate field
+// extents before decoding. A short field yields zero without a partial read.
+#[inline]
+const fn field_tail(mut bytes: &[u8], mut skip: usize) -> &[u8] {
+    if skip > bytes.len() {
+        return &[];
+    }
+    while skip != 0 {
+        let [_, tail @ ..] = bytes else { return &[] };
+        bytes = tail;
+        skip -= 1;
+    }
+    bytes
+}
+
 #[inline]
 pub(crate) const fn u16_le(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
+    let &[a, b, ..] = field_tail(b, at) else { return 0 };
+    u16::from_le_bytes([a, b])
 }
 
 #[inline]
 pub(crate) const fn u32_le(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    let &[a, b, c, d, ..] = field_tail(b, at) else { return 0 };
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[inline]
 pub(crate) const fn u64_le(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
+    let &[a, b, c, d, e, f, g, h, ..] = field_tail(b, at) else { return 0 };
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+/// Seek directly to runtime offsets so decoding a table stays linear even
+/// when the compiler doesn't optimize the const reader's prefix walk.
+pub(crate) mod fields {
+    #[inline]
+    pub(crate) fn u16_le(b: &[u8], at: usize) -> u16 {
+        b.get(at..).map_or(0, |tail| super::u16_le(tail, 0))
+    }
+
+    #[inline]
+    pub(crate) fn u32_le(b: &[u8], at: usize) -> u32 {
+        b.get(at..).map_or(0, |tail| super::u32_le(tail, 0))
+    }
+
+    #[inline]
+    pub(crate) fn u64_le(b: &[u8], at: usize) -> u64 {
+        b.get(at..).map_or(0, |tail| super::u64_le(tail, 0))
+    }
 }
 
 /// Target of a Git reference (`HEAD` or `refs/...`).
@@ -230,7 +260,7 @@ impl<'a, T: ObjectStore<'a> + RefStore<'a>> RepoStore<'a> for T {}
 #[inline]
 pub fn git_tree_name_cmp(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> Ordering {
     let n = a.len().min(b.len());
-    match a[..n].cmp(&b[..n]) {
+    match a.get(..n).cmp(&b.get(..n)) {
         Ordering::Equal => {
             let ca = a.get(n).copied().or_else(|| a_is_dir.then_some(b'/'));
             let cb = b.get(n).copied().or_else(|| b_is_dir.then_some(b'/'));
@@ -296,38 +326,29 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> R
         remaining = remaining.checked_sub(entry.name.len() + overhead).ok_or(GitError {
             file: GitFile::Worktree, at: i as u64, kind: ErrorKind::BudgetExceeded,
         })?;
-        order.push(i);
+        order.push((i, entry));
     }
     // A file and a directory of the same name need not be adjacent in Git tree order.
-    order.sort_unstable_by(|&a, &b| entries[a].name.cmp(entries[b].name));
+    order.sort_unstable_by(|a, b| a.1.name.cmp(b.1.name));
     for pair in order.windows(2) {
-        if entries[pair[0]].name == entries[pair[1]].name {
-            return Err(bad(pair[1]));
-        }
-    }
-    order.sort_unstable_by(|&a, &b| {
-        let ea = entries[a];
-        let eb = entries[b];
-        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
-            .then_with(|| a.cmp(&b))
-    });
-    for &idx in order.iter() {
-        let e = entries[idx];
-        // Git omits leading zeros on tree entry modes (`40000`, `100644`, `100755`, `120000`, `160000`).
-        let mut octal = [0u8; 11];
-        let mut pos = octal.len();
-        let mut m = e.mode;
-        if m == 0 {
-            pos -= 1;
-            octal[pos] = b'0';
-        } else {
-            while m != 0 {
-                pos -= 1;
-                octal[pos] = b'0' + (m & 7) as u8;
-                m >>= 3;
+        if let [a, b] = pair {
+            if a.1.name == b.1.name {
+                return Err(bad(b.0));
             }
         }
-        write(&octal[pos..]);
+    }
+    order.sort_unstable_by(|&(_, ea), &(_, eb)| {
+        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
+    });
+    for &(idx, e) in order.iter() {
+        write(match e.mode {
+            0o040000 => b"40000",
+            0o100644 => b"100644",
+            0o100755 => b"100755",
+            0o120000 => b"120000",
+            0o160000 => b"160000",
+            _ => return Err(bad(idx)),
+        });
         write(b" ");
         write(e.name);
         write(b"\0");
@@ -411,20 +432,23 @@ fn write_sig_line(prefix: &[u8], sig: Signature<'_>, write: &mut impl FnMut(&[u8
 
 fn write_i64_decimal(val: i64, write: &mut impl FnMut(&[u8])) {
     let mut digits = [0u8; 20];
-    let mut at = digits.len();
     let mut mag = val.unsigned_abs();
     if val < 0 {
         write(b"-");
     }
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (mag % 10) as u8;
+    for slot in digits.iter_mut().rev() {
+        let [digit, ..] = (mag % 10).to_le_bytes();
+        *slot = b'0' + digit;
         mag /= 10;
         if mag == 0 {
             break;
         }
     }
-    write(&digits[at..]);
+    let mut decimal = digits.as_slice();
+    while let [0, rest @ ..] = decimal {
+        decimal = rest;
+    }
+    write(decimal);
 }
 
 /// Parsed fields of a Git annotated tag object.
@@ -450,8 +474,9 @@ pub(crate) fn parse_tag_body(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, Git
     let mut target_kind = None;
     let mut name: Option<&[u8]> = None;
     while pos < body.len() {
-        let nl = memchr(b'\n', &body[pos..]).map_or(body.len(), |i| pos + i);
-        let line = &body[pos..nl];
+        let tail = body.get(pos..).ok_or_else(|| bad(pos))?;
+        let nl = memchr(b'\n', tail).map_or(body.len(), |i| pos + i);
+        let line = body.get(pos..nl).ok_or_else(|| bad(pos))?;
         if line.is_empty() {
             break;
         }
@@ -601,35 +626,6 @@ impl<'a> MemStore<'a> {
             }))
         })
     }
-
-    fn visit_refs(
-        &self,
-        prefix: &str,
-        alloc: Alloc<'a>,
-        mut visit: impl FnMut(RefEntry<'a>),
-    ) -> Result<(), GitError> {
-        for (name, target) in self.refs.0.iter() {
-            let name = name.as_str();
-            if !name.starts_with(prefix) {
-                continue;
-            }
-            let oid = match target {
-                RefTarget::Direct(oid) => Some(*oid),
-                RefTarget::Symbolic(_) => self.resolve_internal(name)?,
-            };
-            let peeled = if let Some(oid) = oid {
-                peel_tag(self, oid, 8, alloc)?
-            } else {
-                None
-            };
-            visit(RefEntry {
-                name: Text::from_str_in(name, alloc),
-                target: target.clone_in(alloc),
-                peeled,
-            });
-        }
-        Ok(())
-    }
 }
 
 impl<'a> ObjectStore<'a> for MemStore<'a> {
@@ -677,7 +673,9 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
         for oid in self.objects.0.keys() {
             out.push(*oid);
         }
-        out[start..].sort_unstable();
+        out.get_mut(start..).ok_or(GitError {
+            file: GitFile::SlabIndex, at: start as u64, kind: ErrorKind::Malformed,
+        })?.sort_unstable();
         Ok(())
     }
 }
@@ -713,12 +711,25 @@ impl<'a> RefStore<'a> for MemStore<'a> {
         using alloc: Alloc<'a>
     {
         out.clear();
-        self.visit_refs(prefix, alloc, |entry| {
-            with alloc = alloc {
-                out.push(entry);
+        for (name, target) in self.refs.0.iter() {
+            if name.as_str().starts_with(prefix) {
+                out.push(RefEntry {
+                    name: Text::from_str_in(name.as_str(), alloc),
+                    target: target.clone_in(alloc),
+                    peeled: None,
+                });
             }
-        })?;
+        }
         out.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        for entry in out.iter_mut() {
+            let oid = match &entry.target {
+                RefTarget::Direct(oid) => Some(*oid),
+                RefTarget::Symbolic(_) => self.resolve_internal(entry.name.as_str())?,
+            };
+            if let Some(oid) = oid {
+                entry.peeled = peel_tag(self, oid, 8, alloc)?;
+            }
+        }
         Ok(())
     }
 

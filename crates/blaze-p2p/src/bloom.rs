@@ -104,16 +104,17 @@ fn validate_hash_k(hash_k: u8) -> Result<(), BloomError> {
 #[inline]
 fn probe_params(seed: u64, digest: &[u8; 32], num_blocks: usize) -> (usize, u16, u16) {
     let mut input = [0u8; 48];
-    input[0..8].copy_from_slice(&BLOOM_HASH_DOMAIN);
-    input[8..16].copy_from_slice(&seed.to_le_bytes());
-    input[16..48].copy_from_slice(digest);
-    let h = blaze_blake3::hash(&input);
+    let bytes = BLOOM_HASH_DOMAIN.into_iter().chain(seed.to_le_bytes()).chain(*digest);
+    for (dst, byte) in input.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
+    let [a, b, _, _, _, _, _, _, c, d, e, f, ..] = blaze_blake3::hash(&input);
 
-    let block_sel = usize::from(u16::from_le_bytes([h[0], h[1]]));
+    let block_sel = usize::from(u16::from_le_bytes([a, b]));
     let block_offset = (block_sel % num_blocks) * BLOOM_BLOCK_BYTES;
 
-    let h1 = u16::from_le_bytes([h[8], h[9]]) & 511;
-    let h2 = (u16::from_le_bytes([h[10], h[11]]) & 511) | 1;
+    let h1 = u16::from_le_bytes([c, d]) & 511;
+    let h2 = (u16::from_le_bytes([e, f]) & 511) | 1;
     (block_offset, h1, h2)
 }
 
@@ -172,7 +173,9 @@ impl RecordBloom {
         namespace_hash: [u8; 32],
     ) -> Result<Self, BloomError> {
         let mut bloom = Self::new(bytes.len(), hash_k, seed, epoch, namespace_hash)?;
-        bloom.bits[..bytes.len()].copy_from_slice(bytes);
+        bloom.bits.get_mut(..bytes.len())
+            .ok_or(BloomError::InvalidByteLen(bytes.len()))?
+            .copy_from_slice(bytes);
         bloom.item_count = item_count;
         Ok(bloom)
     }
@@ -185,7 +188,8 @@ impl RecordBloom {
             let bit = h1.wrapping_add(u16::from(probe).wrapping_mul(h2)) & 511;
             let byte_idx = block_offset + usize::from(bit >> 3);
             let bit_mask = 1u8 << (bit & 7);
-            self.bits[byte_idx] |= bit_mask;
+            let Some(byte) = self.bits.get_mut(byte_idx) else { return };
+            *byte |= bit_mask;
         }
         self.item_count = self.item_count.saturating_add(1);
     }
@@ -200,7 +204,8 @@ impl RecordBloom {
             let bit = h1.wrapping_add(u16::from(probe).wrapping_mul(h2)) & 511;
             let byte_idx = block_offset + usize::from(bit >> 3);
             let bit_mask = 1u8 << (bit & 7);
-            if (self.bits[byte_idx] & bit_mask) == 0 {
+            let Some(&byte) = self.bits.get(byte_idx) else { return false };
+            if (byte & bit_mask) == 0 {
                 return false;
             }
         }
@@ -211,14 +216,10 @@ impl RecordBloom {
     /// [`Self::contains`] into `out`, returning the number of matched digests written.
     pub fn filter_present(&self, wanted: &[[u8; 32]], out: &mut [[u8; 32]]) -> usize {
         let mut written = 0usize;
-        for digest in wanted {
-            if written >= out.len() {
-                break;
-            }
-            if self.contains(digest) {
-                out[written] = *digest;
-                written += 1;
-            }
+        let present = wanted.iter().filter(|digest| self.contains(digest));
+        for (slot, digest) in out.iter_mut().zip(present) {
+            *slot = *digest;
+            written += 1;
         }
         written
     }
@@ -248,7 +249,7 @@ impl RecordBloom {
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bits[..usize::from(self.byte_len)]
+        self.bits.get(..usize::from(self.byte_len)).unwrap_or_default()
     }
 
     /// Active Bloom bitset length in bytes.

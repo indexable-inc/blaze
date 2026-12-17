@@ -1,5 +1,4 @@
-//! Little-endian fields of the bucket's objects. Every decoder checks an object's whole length
-//! before it reads a field, so these index without a further check.
+//! Little-endian fields of the bucket's objects. Missing or incomplete fields return `None`.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -11,31 +10,27 @@ use blaze_own::Vec;
 
 use crate::trust::Why;
 
-// Callers have already checked the enclosing header or row. Derive both
-// the source width and destination width from the field type.
-fn field<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
-    let mut value = [0; N];
-    value.copy_from_slice(&bytes[at..][..N]);
-    value
+fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..)?.first_chunk::<N>().copied()
 }
 
-pub(crate) fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(field(bytes, at))
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    field(bytes, at).map(u32::from_le_bytes)
 }
 
-pub(crate) fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(field(bytes, at))
+pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    field(bytes, at).map(u64::from_le_bytes)
 }
 
-pub(crate) fn id_at(bytes: &[u8], at: usize) -> ContentId {
-    ContentId(field(bytes, at))
+pub(crate) fn id_at(bytes: &[u8], at: usize) -> Option<ContentId> {
+    field(bytes, at).map(ContentId)
 }
 
-pub(crate) fn key_at(bytes: &[u8], at: usize) -> [u8; 32] {
+pub(crate) fn key_at(bytes: &[u8], at: usize) -> Option<[u8; 32]> {
     field(bytes, at)
 }
 
-pub(crate) fn sig_at(bytes: &[u8], at: usize) -> [u8; 64] {
+pub(crate) fn sig_at(bytes: &[u8], at: usize) -> Option<[u8; 64]> {
     field(bytes, at)
 }
 

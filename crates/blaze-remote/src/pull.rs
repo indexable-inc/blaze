@@ -90,12 +90,13 @@ impl Proven<'_> {
     pub fn payload(&self, rec: &segment::Rec) -> Option<&[u8]> {
         // Rec has public fields. Slice only with offsets from the checked, key-sorted index.
         let Ok(i) = self.records().binary_search_by_key(&rec.key, |entry| entry.key) else { return None };
-        let entry = &self.records()[i];
+        let entry = self.records().get(i)?;
         if entry != rec {
             return None;
         }
         let start = usize::try_from(entry.at).ok()?;
-        self.bytes.as_slice().get(start..start.checked_add(entry.len as usize)?)
+        let len = usize::try_from(entry.len).ok()?;
+        self.bytes.as_slice().get(start..start.checked_add(len)?)
     }
 
     pub fn namespace(&self) -> Namespace {
@@ -442,12 +443,13 @@ impl<'b, 'a> Remote<'b, 'a> {
         for segment in &bundle.segments {
             self.check_location(namespace, segment)?;
         }
-        let sketch = if bundle::has_sketch(&bytes) && (known.is_some() || self.held.values().any(|it| it.namespace == namespace)) {
+        let has_sketch = bundle::has_sketch(&bytes).ok_or_else(|| Refusal::new(&object, None, Why::Malformed("truncated bundle manifest")))?;
+        let sketch = if has_sketch && (known.is_some() || self.held.values().any(|it| it.namespace == namespace)) {
             Some(self.reconcile_bundle(&bundle, &bytes, known)?)
         } else {
             None
         };
-        let missing = sketch.as_ref().map_or(&bundle.segments[..], |(missing, _)| missing.as_slice());
+        let missing: &[SegmentRef] = sketch.as_ref().map_or(&*bundle.segments, |(missing, _)| missing.as_slice());
         // Fetch keeps all prefetched bytes until the store takes them. Bound the
         // combined working set across calls, before requesting any segment.
         let mut total = 0u64;
@@ -697,7 +699,10 @@ impl Source for Remote<'_, '_> {
             if held.bytes.len() as u64 != segment.size() {
                 return Err(StoreError::Fetched { segment: id, len: held.bytes.len() as u64, wanted: segment.size() });
             }
-            out.copy_from_slice(&held.bytes[range.start as usize..range.end as usize]);
+            let invalid = || StoreError::Other { what: "requested range outside the held segment" };
+            let start = usize::try_from(range.start).map_err(|_| invalid())?;
+            let end = usize::try_from(range.end).map_err(|_| invalid())?;
+            out.copy_from_slice(held.bytes.as_slice().get(start..end).ok_or_else(invalid)?);
             if range.start == 0 && range.end == segment.size() {
                 self.held.remove(&id);
             }

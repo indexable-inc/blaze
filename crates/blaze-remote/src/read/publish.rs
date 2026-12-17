@@ -41,7 +41,7 @@ impl From<StoreError> for PublishError {
 impl core::fmt::Display for PublishError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         fn hex(id: &ContentId) -> Hex<'_> {
-            Hex(&id.0[..6])
+            Hex(id.0.get(..6).unwrap_or(&id.0))
         }
         match self {
             PublishError::Segment(error) => write!(f, "{error}"),
@@ -61,6 +61,23 @@ impl core::error::Error for PublishError {}
 pub struct Sealed<'a> {
     pub object: Object,
     pub bytes: Vec<u8, Alloc<'a>>,
+}
+
+fn records(bytes: &[u8], at: u64, count: u32) -> Result<core::slice::ChunksExact<'_, u8>, PublishError> {
+    let bad = || StoreError::Other { what: "segment index outside segment" };
+    let start = usize::try_from(at).map_err(|_| bad())?;
+    let len = usize::try_from(count).map_err(|_| bad())?.checked_mul(ENTRY).ok_or_else(bad)?;
+    let run = bytes.get(start..).and_then(|tail| tail.get(..len)).ok_or_else(bad)?;
+    Ok(run.chunks_exact(ENTRY))
+}
+
+fn payload<'a>(bytes: &'a [u8], entry: &Entry, segment: ContentId, index: u32) -> Result<&'a [u8], PublishError> {
+    let bad = || PublishError::Entry { segment, index, what: "payload outside segment" };
+    let at = usize::try_from(entry.at).map_err(|_| bad())?;
+    let len = usize::try_from(entry.len).map_err(|_| bad())?;
+    bytes.get(at..)
+        .and_then(|tail| tail.get(..len))
+        .ok_or_else(bad)
 }
 
 /// The objects of an origin holding `segments` (whole plain segments of `namespace`), at
@@ -105,30 +122,31 @@ pub fn publish_bound<'a>(
         if described.count > form::COUNT_MOST || form::SUMMARY_HEADER as u64 + u64::from(pages) * form::FENCE as u64 > form::SUMMARY_MOST {
             return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "too many records or index pages for a summary" });
         }
-        let count = described.count as usize;
+        let run = records(bytes, described.index_at, described.count)?;
+        let count = run.len();
         if count > isize::MAX as usize / REMOTE_ENTRY {
             return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "index too large for this platform" });
         }
         let mut remaining = described.index_at - blaze_keyed::store::HEADER as u64;
-        let run = &bytes[described.index_at as usize..described.index_at as usize + count * ENTRY];
         let mut index: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(count * REMOTE_ENTRY, alloc);
         let mut keys: Vec<ContentId, Alloc<'_>> = Vec::with_capacity_in(count, alloc);
-        for i in 0..count {
-            let raw = &run[i * ENTRY..(i + 1) * ENTRY];
-            let entry = Entry::decode(raw).map_err(|what| PublishError::Entry { segment: described.digest, index: i as u32, what })?;
-            let payload = &bytes[entry.at as usize..entry.at as usize + entry.len as usize];
+        for (i, raw) in (0..described.count).zip(run) {
+            let entry = Entry::decode(raw).map_err(|what| PublishError::Entry { segment: described.digest, index: i, what })?;
+            let payload = payload(bytes, &entry, described.digest, i)?;
             remaining = remaining.checked_sub(u64::from(entry.len)).ok_or(PublishError::Entry {
-                segment: described.digest, index: i as u32, what: "records exceed the segment payload area",
+                segment: described.digest, index: i, what: "records exceed the segment payload area",
             })?;
             index.extend_from_slice(raw);
             index.extend_from_slice(&crate::segment::value_digest(entry.tag, payload).0);
             keys.push(entry.key);
         }
-        let mut digests: Vec<ContentId, Alloc<'_>> = Vec::with_capacity_in(pages as usize, alloc);
-        for page in 0..pages as usize {
-            let from = page * page_entries as usize * REMOTE_ENTRY;
-            let to = (from + page_entries as usize * REMOTE_ENTRY).min(index.len());
-            digests.push(form::page_digest(&index[from..to]));
+        let page_size = usize::try_from(page_entries).map_err(|_| PublishError::Entry {
+            segment: described.digest, index: described.count, what: "unaddressable page size",
+        })?;
+        let chunks = index.chunks(page_size * REMOTE_ENTRY);
+        let mut digests: Vec<ContentId, Alloc<'_>> = Vec::with_capacity_in(chunks.len(), alloc);
+        for page in chunks {
+            digests.push(form::page_digest(page));
         }
         let mut summary = Vec::new_in(alloc);
         form::encode_summary(described.digest, &keys, page_entries, &digests, &mut summary)
@@ -168,18 +186,21 @@ pub fn publish_bound<'a>(
         None => signer.sign(domain, body, alloc),
         Some(bound) => {
             let mut message = [0u8; 32 + form::HEAD_SIGNED];
-            message[..32].copy_from_slice(&bound.0);
-            message[32..].copy_from_slice(body);
+            for (dst, src) in message.iter_mut().zip(bound.0.iter().chain(body)) {
+                *dst = *src;
+            }
             signer.sign(domain, &message, alloc)
         }
     });
     // The prefix (published.md): the head, the manifest, then each row's summary in row order,
     // the same bytes as the three objects, so each part is checked as they are.
-    let mut prefix = Vec::with_capacity_in(prefix_len as usize, alloc);
+    let capacity = usize::try_from(prefix_len).map_err(|_| PublishError::PrefixTooLarge { len: prefix_len })?;
+    let mut prefix = Vec::with_capacity_in(capacity, alloc);
     prefix.extend_from_slice(&head);
     prefix.extend_from_slice(&manifest);
     for row in rows.iter() {
-        let summary = &out[summaries[&row.segment]];
+        let summary = summaries.get(&row.segment).and_then(|&i| out.as_slice().get(i))
+            .ok_or(PublishError::Entry { segment: row.segment, index: 0, what: "missing sealed summary" })?;
         prefix.extend_from_slice(&summary.bytes);
     }
     out.push(Sealed { object: Object::Manifest(digest), bytes: manifest });
@@ -257,16 +278,14 @@ pub fn seal_pack_index<'a>(
             index_at: described.index_at,
             count: described.count,
         });
-        let count = described.count as usize;
-        let run = &bytes[described.index_at as usize..described.index_at as usize + count * ENTRY];
-        for i in 0..count {
-            let raw = &run[i * ENTRY..(i + 1) * ENTRY];
+        let run = records(bytes, described.index_at, described.count)?;
+        for (i, raw) in (0..described.count).zip(run) {
             let entry = Entry::decode(raw).map_err(|what| PublishError::Entry {
                 segment: described.digest,
-                index: i as u32,
+                index: i,
                 what,
             })?;
-            let payload = &bytes[entry.at as usize..entry.at as usize + entry.len as usize];
+            let payload = payload(bytes, &entry, described.digest, i)?;
             pack_recs.push(PackRecord {
                 key: entry.key,
                 value_digest: crate::segment::value_digest(entry.tag, payload),

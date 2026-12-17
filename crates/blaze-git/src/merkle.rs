@@ -19,7 +19,6 @@ use core::{cmp::Ordering, fmt};
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
-use blaze_memchr::memchr;
 use blaze_own::{
     Alloc,
     cap::Vec as CapVec,
@@ -33,7 +32,7 @@ use crate::{
     pack_write::format_usize_dec,
     plant::GitEnginePlant,
     slab::{MAX_OBJECT_BYTES, SlabPayload},
-    storage::{ObjectStore, Signature, ZERO_OID, encode_commit_into, git_tree_name_cmp, u16_le, u32_le, u64_le},
+    storage::{ObjectStore, Signature, ZERO_OID, encode_commit_into, git_tree_name_cmp, fields::{u16_le, u32_le, u64_le}},
 };
 
 /// BLAKE3 `derive_key` context string for `bgit` blob leaves (`file_b3`).
@@ -63,13 +62,12 @@ impl B3Id {
 
     #[inline]
     pub const fn is_zero(self) -> bool {
-        let b = self.0;
-        let mut i = 0;
-        while i < 32 {
-            if b[i] != 0 {
+        let mut bytes: &[u8] = &self.0;
+        while let [first, tail @ ..] = bytes {
+            if *first != 0 {
                 return false;
             }
-            i += 1;
+            bytes = tail;
         }
         true
     }
@@ -81,11 +79,10 @@ impl B3Id {
 
     /// Lowercase ASCII hex representation (64 bytes, zero allocation).
     pub fn hex(&self) -> [u8; 64] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + (n - 10) };
         let mut out = [0u8; 64];
-        for (i, &b) in self.0.iter().enumerate() {
-            out[2 * i] = HEX[usize::from(b >> 4)];
-            out[2 * i + 1] = HEX[usize::from(b & 0x0f)];
+        for (pair, &b) in out.chunks_exact_mut(2).zip(&self.0) {
+            pair.copy_from_slice(&[digit(b >> 4), digit(b & 15)]);
         }
         out
     }
@@ -96,10 +93,9 @@ impl B3Id {
             return None;
         }
         let mut out = [0u8; 32];
-        for i in 0..32 {
-            let hi = hex_nibble(bytes[2 * i])?;
-            let lo = hex_nibble(bytes[2 * i + 1])?;
-            out[i] = (hi << 4) | lo;
+        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            let [hi, lo] = pair else { return None };
+            *slot = (hex_nibble(*hi)? << 4) | hex_nibble(*lo)?;
         }
         Some(B3Id(out))
     }
@@ -126,7 +122,7 @@ impl fmt::Display for B3Id {
 impl fmt::Debug for B3Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.hex();
-        let s = core::str::from_utf8(&hex[..16]).map_err(|_| fmt::Error)?;
+        let s = core::str::from_utf8(hex.get(..16).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
         write!(f, "B3Id({s}..)")
     }
 }
@@ -230,19 +226,18 @@ impl B3TreeEntry<'_> {
 /// Formats a Git octal mode without leading zeros (e.g. `40000`, `100644`, `100755`, `120000`).
 #[inline]
 fn format_octal_mode(mode: u32, buf: &mut [u8; 11]) -> &[u8] {
-    let mut pos = buf.len();
     let mut m = mode;
-    if m == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while m != 0 {
-            pos -= 1;
-            buf[pos] = b'0' + (m & 7) as u8;
-            m >>= 3;
+    let mut digits = 0;
+    for slot in buf.iter_mut().rev() {
+        let [low, ..] = m.to_le_bytes();
+        *slot = b'0' + (low & 7);
+        digits += 1;
+        m >>= 3;
+        if m == 0 {
+            break;
         }
     }
-    &buf[pos..]
+    buf.get(buf.len() - digits..).unwrap_or_default()
 }
 
 /// A Git component whose byte length fits the canonical tree record.
@@ -297,22 +292,20 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     }
 
     let mut order = Scratch::with_capacity(entries.len());
-    order.extend_from_iter(0..entries.len());
+    order.extend_from_iter(entries.iter().enumerate());
     // A file and directory with the same name can straddle "name-x" in Git order.
-    order.sort_unstable_by(|&a, &b| entries[a].name.cmp(entries[b].name));
-    for pair in order.windows(2) {
-        if entries[pair[0]].name == entries[pair[1]].name {
+    order.sort_unstable_by(|a, b| a.1.name.cmp(b.1.name));
+    for (left, right) in order.iter().zip(order.iter().skip(1)) {
+        if left.1.name == right.1.name {
             return Err(GitError {
                 file: GitFile::MerkleTree,
-                at: pair[1] as u64,
+                at: right.0 as u64,
                 kind: ErrorKind::Malformed,
             });
         }
     }
     if !plant.has(GitEnginePlant::WrongTreeSortOrder) && entries.iter().any(|e| e.is_dir()) {
-        order.sort_unstable_by(|&a, &b| {
-            let ea = entries[a];
-            let eb = entries[b];
+        order.sort_unstable_by(|&(_, ea), &(_, eb)| {
             git_tree_name_cmp(ea.name, ea.is_dir(), eb.name, eb.is_dir())
         });
     }
@@ -323,8 +316,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     let mut git_body_len = 0usize;
     let mut octal_buf = [0u8; 11];
 
-    for (pos, &idx) in order.iter().enumerate() {
-        let e = entries[idx];
+    for (pos, &(_, e)) in order.iter().enumerate() {
         let overflow = GitError {
             file: GitFile::MerkleTree,
             at: pos as u64,
@@ -373,9 +365,10 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     sha1_hasher.update(&[0u8]);
 
     let mut name_off = 0u32;
-    for &idx in order.iter() {
-        let e = entries[idx];
-        let name_len = e.name.len() as u16;
+    for &(idx, e) in order.iter() {
+        let name_len = u16::try_from(e.name.len()).map_err(|_| GitError {
+            file: GitFile::MerkleTree, at: idx as u64, kind: ErrorKind::BudgetExceeded,
+        })?;
         out.extend_from_slice(&e.mode.to_le_bytes());
         out.extend_from_slice(&name_off.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
@@ -400,8 +393,8 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     }
 
     // Name arena.
-    for &idx in order.iter() {
-        out.extend_from_slice(entries[idx].name);
+    for &(_, e) in order.iter() {
+        out.extend_from_slice(e.name);
     }
 
     let b3 = B3Id(b3_hasher.finalize());
@@ -546,18 +539,11 @@ impl<'b> B3TreeView<'b> {
             at: off as u64,
             kind: ErrorKind::Malformed,
         })?;
-        if name_end > self.bytes.len() {
-            return Err(GitError {
-                file: GitFile::MerkleTree,
-                at: off as u64,
-                kind: ErrorKind::Malformed,
-            });
-        }
-        let mut child_b3 = B3Id::ZERO;
-        child_b3.0.copy_from_slice(&self.bytes[off + 12..off + 44]);
-        let mut child_sha1 = ZERO_OID;
-        child_sha1.0.copy_from_slice(&self.bytes[off + 44..off + 64]);
-        Ok(B3TreeEntry { mode, name: &self.bytes[name_start..name_end], child_b3, child_sha1 })
+        let bad = GitError { file: GitFile::MerkleTree, at: off as u64, kind: ErrorKind::Malformed };
+        let child_b3 = B3Id(crate::read_array(self.bytes.get(off + 12..).ok_or(bad)?).ok_or(bad)?);
+        let child_sha1 = Oid(crate::read_array(self.bytes.get(off + 44..).ok_or(bad)?).ok_or(bad)?);
+        let name = self.bytes.get(name_start..name_end).ok_or(bad)?;
+        Ok(B3TreeEntry { mode, name, child_b3, child_sha1 })
     }
 
     /// Binary search for `(name, is_dir)` using exact Git tree ordering (`O(log K)`).
@@ -685,48 +671,35 @@ pub struct B3CommitInput<'b> {
 /// keeping `author`, `committer`, `encoding`, `gpgsig`, `mergetag`, custom headers, and message
 /// verbatim.
 fn commit_metadata_suffix(raw_git_commit: &[u8]) -> &[u8] {
-    let mut pos = 0usize;
-    while pos < raw_git_commit.len() {
-        let nl = memchr(b'\n', &raw_git_commit[pos..]).map_or(raw_git_commit.len(), |i| pos + i);
-        let line = &raw_git_commit[pos..nl];
-        if line.starts_with(b"tree ") || line.starts_with(b"parent ") {
-            pos = if nl < raw_git_commit.len() { nl + 1 } else { nl };
-        } else {
+    let mut suffix = raw_git_commit;
+    for line in raw_git_commit.split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(b"tree ") && !line.starts_with(b"parent ") {
             break;
         }
+        suffix = suffix.get(line.len()..).unwrap_or_default();
     }
-    &raw_git_commit[pos..]
+    suffix
 }
 
 /// Strips non-standard commit headers (only invoked when `GitEnginePlant::DropCommitExtraHeaders`
 /// is active in a DST planted-bug control!).
 fn strip_extra_commit_headers<'a>(raw: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let mut out = Scratch::with_capacity(raw.len());
-    let mut pos = 0usize;
     let mut skipping_continuation = false;
-    while pos < raw.len() {
-        let nl = memchr(b'\n', &raw[pos..]).map_or(raw.len(), |i| pos + i);
-        let line = &raw[pos..nl];
-        let next = if nl < raw.len() { nl + 1 } else { nl };
-        if line.is_empty() {
-            out.extend_from_slice(&raw[pos..]);
-            break;
+    let mut body = false;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if line == b"\n" {
+            body = true;
         }
-        if line[0] == b' ' {
-            if !skipping_continuation {
-                out.extend_from_slice(&raw[pos..next]);
-            }
-        } else if line.starts_with(b"tree ")
-            || line.starts_with(b"parent ")
-            || line.starts_with(b"author ")
-            || line.starts_with(b"committer ")
-        {
-            skipping_continuation = false;
-            out.extend_from_slice(&raw[pos..next]);
-        } else {
-            skipping_continuation = true;
+        if !body && !line.starts_with(b" ") {
+            skipping_continuation = !(line.starts_with(b"tree ")
+                || line.starts_with(b"parent ")
+                || line.starts_with(b"author ")
+                || line.starts_with(b"committer "));
         }
-        pos = next;
+        if body || !skipping_continuation {
+            out.extend_from_slice(line);
+        }
     }
     out
 }
@@ -830,9 +803,9 @@ pub fn build_b3_commit(
 /// Zero-copy view over a canonical `B3Commit` binary record.
 #[derive(Clone, Copy, Debug)]
 pub struct B3CommitView<'b> {
-    bytes: &'b [u8],
-    parent_count: usize,
-    git_body_off: usize,
+    tree: &'b [u8; 32],
+    parents: &'b [u8],
+    raw: &'b [u8],
 }
 
 impl<'b> B3CommitView<'b> {
@@ -856,41 +829,38 @@ impl<'b> B3CommitView<'b> {
                 kind: ErrorKind::Malformed,
             });
         }
-        let parsed = crate::objects::parse_commit_body(ZERO_OID, &bytes[git_body_off..])?;
-        if bytes[..32] == [0u8; 32] || parsed.parents().count() != parent_count
-            || bytes[B3_COMMIT_PREFIX_LEN..git_body_off].chunks_exact(32).any(|p| p == &[0u8; 32])
+        let bad = GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed };
+        let tree: &[u8; 32] = bytes.get(..32).ok_or(bad)?.try_into().map_err(|_| bad)?;
+        let parents = bytes.get(B3_COMMIT_PREFIX_LEN..git_body_off).ok_or(bad)?;
+        let raw = bytes.get(git_body_off..).ok_or(bad)?;
+        let parsed = crate::objects::parse_commit_body(ZERO_OID, raw)?;
+        if *tree == [0u8; 32] || parsed.parents().count() != parent_count
+            || parents.chunks_exact(32).any(|p| p == &[0u8; 32])
         {
-            return Err(GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed });
+            return Err(bad);
         }
-        Ok(B3CommitView { bytes, parent_count, git_body_off })
+        Ok(B3CommitView { tree, parents, raw })
     }
 
     #[inline]
     pub fn tree_b3(&self) -> B3Id {
-        let mut tree = B3Id::ZERO;
-        tree.0.copy_from_slice(&self.bytes[..32]);
-        tree
+        B3Id(*self.tree)
     }
 
     #[inline]
     pub const fn parent_count(&self) -> usize {
-        self.parent_count
+        self.parents.len() / 32
     }
 
     #[inline]
     pub fn parent_b3(&self, idx: usize) -> Option<B3Id> {
-        if idx >= self.parent_count {
-            return None;
-        }
-        let off = B3_COMMIT_PREFIX_LEN + idx * 32;
-        let mut parent = B3Id::ZERO;
-        parent.0.copy_from_slice(&self.bytes[off..off + 32]);
-        Some(parent)
+        let off = idx.checked_mul(32)?;
+        crate::read_array(self.parents.get(off..)?).map(B3Id)
     }
 
     #[inline]
     pub fn raw_git_commit(&self) -> &'b [u8] {
-        &self.bytes[self.git_body_off..]
+        self.raw
     }
 }
 
@@ -924,7 +894,8 @@ pub fn encode_b3_tag(input: &B3TagInput<'_>, out: &mut CapVec<u8>) -> DualId usi
 /// Zero-copy view over a canonical `B3Tag` binary record.
 #[derive(Clone, Copy, Debug)]
 pub struct B3TagView<'b> {
-    bytes: &'b [u8],
+    target: &'b [u8; 32],
+    raw: &'b [u8],
 }
 
 impl<'b> B3TagView<'b> {
@@ -932,28 +903,24 @@ impl<'b> B3TagView<'b> {
         if bytes.len() > MAX_OBJECT_BYTES {
             return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
         }
-        if bytes.len() < B3_TAG_PREFIX_LEN || bytes[..B3_TAG_PREFIX_LEN] == [0u8; 32] {
-            return Err(GitError {
-                file: GitFile::TagObject(ZERO_OID),
-                at: 0,
-                kind: ErrorKind::Malformed,
-            });
+        let bad = GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed };
+        let target: &[u8; 32] = bytes.get(..B3_TAG_PREFIX_LEN).ok_or(bad)?.try_into().map_err(|_| bad)?;
+        if *target == [0u8; 32] {
+            return Err(bad);
         }
-        let raw = &bytes[B3_TAG_PREFIX_LEN..];
+        let raw = bytes.get(B3_TAG_PREFIX_LEN..).ok_or(bad)?;
         crate::storage::parse_tag_body(ZERO_OID, raw)?;
-        Ok(B3TagView { bytes })
+        Ok(B3TagView { target, raw })
     }
 
     #[inline]
     pub fn target_b3(&self) -> B3Id {
-        let mut target = B3Id::ZERO;
-        target.0.copy_from_slice(&self.bytes[..32]);
-        target
+        B3Id(*self.target)
     }
 
     #[inline]
     pub fn raw_git_tag(&self) -> &'b [u8] {
-        &self.bytes[B3_TAG_PREFIX_LEN..]
+        self.raw
     }
 }
 
@@ -972,9 +939,9 @@ pub(crate) fn canonical_id(kind: ObjectKind, body: &[u8]) -> Result<DualId, GitE
         ObjectKind::Commit => {
             let commit = B3CommitView::parse(body)?;
             let mut h = blaze_blake3::Hasher::new_derive_key(COMMIT_DOMAIN);
-            h.update(&body[..32]);
+            h.update(commit.tree);
             h.update(&u32::from(u16_le(body, 32)).to_le_bytes());
-            h.update(&body[B3_COMMIT_PREFIX_LEN..commit.git_body_off]);
+            h.update(commit.parents);
             h.update(commit_metadata_suffix(commit.raw_git_commit()));
             Ok(DualId { b3: B3Id(h.finalize()), sha1: oid_of(kind, commit.raw_git_commit()) })
         }
@@ -1285,7 +1252,9 @@ impl<'a, S: DualObjectStore<'a> + ?Sized> ObjectStore<'a> for DualAsGitStore<'_,
         for d in &duals {
             out.push(d.sha1);
         }
-        out[start..].sort_unstable();
+        out.get_mut(start..).ok_or(GitError {
+            file: GitFile::Slab, at: start as u64, kind: ErrorKind::Malformed,
+        })?.sort_unstable();
         Ok(())
     }
 }
@@ -1394,7 +1363,9 @@ impl<'a> DualObjectStore<'a> for SimDualStore<'a> {
         for (&b3, obj) in self.by_b3.0.iter() {
             out.push(DualId { b3, sha1: obj.sha1 });
         }
-        out[start..].sort_unstable();
+        out.get_mut(start..).ok_or(GitError {
+            file: GitFile::Slab, at: start as u64, kind: ErrorKind::Malformed,
+        })?.sort_unstable();
         Ok(())
     }
 }

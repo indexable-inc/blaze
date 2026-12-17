@@ -107,13 +107,14 @@ impl<'a> InfectBuilder<'a> {
         // tags from their objects, so a cached peeled OID is only framing here.
         let malformed = |at| GitError { file: GitFile::PackedRefs, at, kind: ErrorKind::Malformed };
         let mut records = Scratch::new_in(self.alloc);
+        let most = usize::try_from(crate::Limits::SHIPPED.most_index_entries).unwrap_or(usize::MAX);
         let mut can_peel = false;
         let mut offset = 0usize;
         for raw in packed_refs.split(|&b| b == b'\n') {
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             let at = offset as u64;
             offset += raw.len() + 1;
-            if line.is_empty() || line[0] == b'#' {
+            if line.is_empty() || line.starts_with(b"#") {
                 can_peel = false;
             } else if let Some(peeled) = line.strip_prefix(b"^") {
                 if !can_peel || peeled.len() != 40 || Oid::parse_hex(peeled).is_none() {
@@ -122,7 +123,7 @@ impl<'a> InfectBuilder<'a> {
                 can_peel = false;
             } else {
                 let (oid, name) = packed_record(line).ok_or_else(|| malformed(at))?;
-                if records.len() >= crate::Limits::SHIPPED.most_index_entries as usize {
+                if records.len() >= most {
                     return Err(GitError { file: GitFile::PackedRefs, at, kind: ErrorKind::BudgetExceeded });
                 }
                 records.push_in((name, oid, at));
@@ -130,9 +131,9 @@ impl<'a> InfectBuilder<'a> {
             }
         }
         records.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for pair in records.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(malformed(pair[1].2));
+        for (previous, current) in records.iter().zip(records.iter().skip(1)) {
+            if previous.0 == current.0 {
+                return Err(malformed(current.2));
             }
         }
         for &(name, oid, _) in records.iter() {
@@ -188,6 +189,7 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
 ) -> Result<InfectedImage<'a>, GitError> using alloc: Alloc<'a> {
     let mut oids = Scratch::new();
     store.list_oids_into(&mut oids)?;
+    oids.sort_unstable();
 
     let mut slab = SlabWriter::new(0, compression, alloc);
     let mut obj_buf = Scratch::new();
@@ -264,6 +266,7 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
 ) -> Result<DisinfectedGit<'a>, GitError> using alloc: Alloc<'a> {
     let mut oids = Scratch::new();
     store.list_oids_into(&mut oids)?;
+    oids.sort_unstable();
 
     let mut pack_bytes = OutputVec::new_in(alloc);
     let written = write_pack_from_store_planted(

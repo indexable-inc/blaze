@@ -579,7 +579,9 @@ impl RepoMonitor {
                 || rel == ".gitmodules"
                 || rel == ".gitattributes";
             if let Some(d) = self.diff_baseline.as_mut().filter(|d| !d.needs_full) {
-                if d.pending_paths.len() >= blaze_git::Limits::SHIPPED.most_worktree_entries as usize {
+                let limit = usize::try_from(blaze_git::Limits::SHIPPED.most_worktree_entries)
+                    .unwrap_or(usize::MAX);
+                if d.pending_paths.len() >= limit {
                     d.needs_full = true;
                     d.pending_paths.clear();
                 } else {
@@ -951,7 +953,8 @@ pub(crate) fn try_cached_status<'a>(
     // Validate before touching the snapshot, then merge in a single pass.
     let old = &mut base.snapshot.entries;
     if updates.iter().any(|(path, _)| {
-        old.binary_search_by(|e| e.path.cmp(path)).is_ok_and(|i| old[i].unmerged)
+        old.binary_search_by(|e| e.path.cmp(path))
+            .is_ok_and(|i| old.get(i).map_or(true, |entry| entry.unmerged))
     }) {
         return Ok(None);
     }

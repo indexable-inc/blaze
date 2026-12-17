@@ -438,7 +438,9 @@ pub(crate) fn cmd_unmount_path(mnt: &Path, force: bool, writer: &mut dyn Write) 
 }
 
 fn now_unix_sec() -> u32 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(1_700_000_000, |d| d.as_secs() as u32)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1_700_000_000, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
 }
 
 struct SharedVfsState<'a> {

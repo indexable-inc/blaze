@@ -162,7 +162,7 @@ impl<'a> Nfs3Conn<'a> {
             };
             let hdr = u32::from_be_bytes(header.try_into().map_err(|_| ())?);
             let is_last = (hdr & 0x8000_0000) != 0;
-            let frag_len = (hdr & 0x7fff_ffff) as usize;
+            let frag_len = usize::try_from(hdr & 0x7fff_ffff).map_err(|_| ())?;
             if self.assembled.0.len().saturating_add(frag_len) > MOST_RPC_RECORD_BYTES {
                 self.over_limit = true;
                 return Err(());
@@ -191,7 +191,7 @@ impl<'a> Nfs3Conn<'a> {
                     self.over_limit = true;
                     return Err(());
                 }
-                let rm = 0x8000_0000u32 | (reply_body.len() as u32);
+                let rm = 0x8000_0000u32 | u32::try_from(reply_body.len()).map_err(|_| ())?;
                 tx_out.extend_from_slice(&rm.to_be_bytes());
                 tx_out.extend_from_slice(&reply_body);
             }
@@ -438,7 +438,7 @@ fn handle_nfs3<'a>(
             let ino = r.fh()?;
             let offset = r.u64()?;
             let count = r.u32()?;
-            let clamped = count.min(MAX_TRANSFER_BYTES) as usize;
+            let clamped = usize::try_from(count.min(MAX_TRANSFER_BYTES)).ok()?;
             r.accept(xid, out)?;
             let mut data = Scratch::new();
             match vfs.read(ino, offset, clamped, store, &mut data) {
@@ -462,7 +462,7 @@ fn handle_nfs3<'a>(
             let count = r.u32()?;
             let stable = r.u32()?;
             let data = r.opaque()?;
-            if stable > 2 || count > MAX_TRANSFER_BYTES || data.len() != count as usize {
+            if stable > 2 || count > MAX_TRANSFER_BYTES || data.len() != usize::try_from(count).ok()? {
                 return None;
             }
             r.accept(xid, out)?;
@@ -573,11 +573,11 @@ fn handle_nfs3<'a>(
             r.fixed(8)?; // cookieverf
             let plus = proc_id == NFS_PROC_READDIRPLUS;
             let (mut dir_budget, limit, extra) = if plus {
-                (r.u32()? as usize, 512, 88 + 16)
+                (usize::try_from(r.u32()?).ok()?, 512, 88 + 16)
             } else {
                 (usize::MAX, 2048, 0)
             };
-            let count = r.u32()? as usize;
+            let count = usize::try_from(r.u32()?).ok()?;
             r.accept(xid, out)?;
             // Status, post_op_attr, cookie verifier, list terminator and EOF.
             let overhead = 4 + 88 + 8 + 8;
@@ -787,7 +787,7 @@ impl<'b> XdrReader<'b> {
     }
 
     fn opaque(&mut self) -> Option<&'b [u8]> {
-        let len = self.u32()? as usize;
+        let len = usize::try_from(self.u32()?).ok()?;
         self.fixed(len)
     }
 

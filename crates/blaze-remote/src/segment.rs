@@ -64,9 +64,9 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
     let len = bytes.len() as u64;
     let described = if crate::planted(crate::Plant::SkipSegmentDigest) {
         // The plant: the header and footer only, as a ranged read sees them, its digest unchecked.
-        (bytes.len() >= HEADER + FOOTER)
-            .then(|| plain::describe(&bytes[..HEADER], &bytes[bytes.len() - FOOTER..], len))
-            .flatten()
+        bytes.len().checked_sub(FOOTER)
+            .filter(|&at| at >= HEADER)
+            .and_then(|at| plain::describe(bytes.get(..HEADER)?, bytes.get(at..)?, len))
             .ok_or(StoreError::Other { what: "its header and footer are not a plain segment's" })?
     } else {
         plain::check_segment(bytes)?
@@ -79,7 +79,7 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
     if described.count > crate::read::form::COUNT_MOST {
         return Err(StoreError::Layout { segment: id, what: "too many records for a remote segment", at: described.index_at });
     }
-    let mut records = Vec::try_with_capacity_in(described.count as usize, alloc)
+    let mut records = Vec::try_with_capacity_in(run.chunks(ENTRY).len(), alloc)
         .map_err(|_| StoreError::Other { what: "could not allocate the remote segment's records" })?;
     // The store checks each range independently. Bound total work as well, so
     // repeated references to one large payload cannot amplify value hashing.
@@ -92,12 +92,15 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
             what: "the combined record lengths exceed the segment's payload area",
             at,
         })?;
-        let payload = entry
+        let outside = || StoreError::Layout { segment: id, what: "an entry places its payload outside the segment", at };
+        let end = entry
             .at
             .checked_add(u64::from(entry.len))
             .filter(|end| *end <= described.index_at)
-            .and_then(|end| bytes.get(entry.at as usize..end as usize))
-            .ok_or(StoreError::Layout { segment: id, what: "an entry places its payload outside the segment", at })?;
+            .ok_or_else(outside)?;
+        let start = usize::try_from(entry.at).map_err(|_| outside())?;
+        let end = usize::try_from(end).map_err(|_| outside())?;
+        let payload = bytes.get(start..end).ok_or_else(outside)?;
         if plain::record_crc(&entry.key, entry.tag, payload) != entry.crc {
             return Err(StoreError::Layout { segment: id, what: "record CRC-32C mismatch", at });
         }
@@ -113,7 +116,7 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
 /// so only under `sign` or a test, where `std` is linked.
 #[cfg(any(feature = "sign", test))]
 pub fn make<'a, P: AsRef<[u8]>>(namespace: Namespace, records: &[(RecordRef, P)], alloc: Alloc<'a>) -> Result<std::vec::Vec<u8, Alloc<'a>>, StoreError> {
-    if records.len() > crate::read::form::COUNT_MOST as usize {
+    if records.len() as u64 > u64::from(crate::read::form::COUNT_MOST) {
         return Err(StoreError::Other { what: "too many records for a remote segment" });
     }
     let mut refs = Vec::try_with_capacity_in(records.len(), alloc)
