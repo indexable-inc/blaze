@@ -17,7 +17,7 @@
 //! with the site's expected type as a hint, push it (or a forced `()`) into the site, and are
 //! `!`.
 
-use blaze_air::const_eval_seam::{ConstTryDischarge, ConstTryKind};
+use blaze_air::const_eval_seam::ConstTryDischarge;
 use blaze_own::Alloc;
 use blaze_own::blaze_int::idx;
 
@@ -26,12 +26,18 @@ use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, LangItem, List, Mutbl, PatId};
-use crate::machine::{BreakCtx, Expectation, Flow, Frame, Lower, Machine, MatchNarrow, Source, Then};
+use crate::machine::{BreakCtx, Expectation, Flow, Frame, Lower, Machine, MatchNarrow, PendingTry, Source, Then};
 use crate::selected::TypeStack;
-use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
-use crate::world::{Def, ImplPolarity, PClause, Shape, World};
+use crate::ty::{Cause, Goal, Ty, TyFlags, TyView, TypeCtx};
+use crate::world::{AssocKind, Def, PClause, Shape, World};
 
 use super::MAX_INITIAL_CAPACITY;
+
+enum TryFamily {
+    Option,
+    CoreResult,
+    LocalResult,
+}
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `check_fn`'s start: the owner's where-clauses become assumptions, the return site is
@@ -129,7 +135,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let output_kind = sig.types.node(sig.output)?;
                 let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
-                        && self.try_kind(k)? == Some(ConstTryKind::ResultErr)
+                        && matches!(self.try_kind(k)?, Some(TryFamily::CoreResult | TryFamily::LocalResult))
                 } else if let crate::PNode::Union(args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                 } else {
@@ -322,50 +328,52 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    /// A registered constructor identifies its parent even if its spelling changes.
-    fn try_kind(&mut self, k: crate::ids::ItemKey) -> Result<Option<ConstTryKind>, Stop> {
-        let some = self.reads.lang_path(LangItem::OptionSome)?;
-        let none = self.reads.lang_path(LangItem::OptionNone)?;
-        let option_known = some.is_some() || none.is_some();
-        if option_known && [some, none].into_iter().flatten().all(|def| {
-            matches!(def, Def::Ctor { adt, .. } if adt == k)
-        }) {
-            return Ok(Some(ConstTryKind::OptionNone));
-        }
-        let Some(adt) = self.reads.adt_header(k)? else { return Ok(None) };
-        if adt.kind != crate::world::AdtKind::Enum {
+    /// Only ask for paths known to exist. A missing lang path is a front-end
+    /// gap, whereas the lang index records absence as a normal dependency.
+    fn try_kind(&mut self, k: crate::ids::ItemKey) -> Result<Option<TryFamily>, Stop> {
+        let Some(family) = self.try_candidate(k)? else { return Ok(None) };
+        // Even a registered Option or its ok_or output must implement the
+        // nominal trait resolved through the same branch method as `?`.
+        if self.reads.lang_item(LangItem::TryTraitBranch)?.is_none() {
             return Ok(None);
         }
-        let count = match adt.variants {
-            crate::world::AdtVariantNames::Names(names) => names.len(),
-            crate::world::AdtVariantNames::Variants(variants) => variants.len(),
-        };
-        let has = |name| adt.variants.contains(crate::ids::Name::of(name));
-        let kind = if count == 2 && has("Ok") && has("Err") {
-            ConstTryKind::ResultErr
-        } else if !option_known && count == 2 && has("Some") && has("None") {
-            ConstTryKind::OptionNone
-        } else {
-            return Ok(None);
-        };
-        // There is no Result constructor lang item. Require the resolved Try trait's
-        // own nominal impl, never a blanket candidate or just matching variant names.
-        let Some(branch) = self.reads.lang_path(LangItem::TryTraitBranch)? else {
-            return Ok((!option_known).then_some(kind));
-        };
-        let Def::Fn(branch) = branch else { return Ok(None) };
+        let Some(Def::Fn(branch)) = self.reads.lang_path(LangItem::TryTraitBranch)? else { return Ok(None) };
         let Some(parent) = self.reads.assoc_parent(branch)? else { return Ok(None) };
-        let tr = parent.container;
-        for &imp in self.reads.impls_of(tr, Shape::Adt(k))? {
-            if let Some(header) = self.reads.impl_header(imp)? {
-                if header.trait_ == Some(tr) && header.polarity == ImplPolarity::Positive
-                    && matches!(header.types.node(header.self_ty)?, crate::PNode::Adt(key, _) if key == k)
-                {
-                    return Ok(Some(kind));
+        let marker = super::AdtMarker::Try(parent.container);
+        Ok(super::has_adt_marker(&mut self.reads, k, marker, super::HeaderPolicy::Exact)?.then_some(family))
+    }
+
+    fn try_candidate(&mut self, k: crate::ids::ItemKey) -> Result<Option<TryFamily>, Stop> {
+        let mut option = None;
+        for item in [LangItem::OptionSome, LangItem::OptionNone] {
+            if self.reads.lang_item(item)?.is_some() {
+                let Some(Def::Ctor { adt, .. }) = self.reads.lang_path(item)? else { return Ok(None) };
+                if option.is_some_and(|other| other != adt) {
+                    return Ok(None);
                 }
+                option = Some(adt);
             }
         }
-        Ok(None)
+        if let Some(adt) = option {
+            if k == adt {
+                return Ok(Some(TryFamily::Option));
+            }
+            let methods = self.reads.inherent(Shape::Adt(adt), crate::ids::Name::of("ok_or"))?;
+            if methods.is_empty() {
+                // Option is known, but there is no core Result identity.
+                return Ok(self.try_adt_shape(k, false)?.filter(|family| matches!(family, TryFamily::LocalResult)));
+            }
+            let [method] = methods else { return Ok(None) };
+            if !matches!(method.kind, AssocKind::Fn { self_param: true }) {
+                return Ok(None);
+            }
+            let Some(sig) = self.reads.fn_sig(method.item)? else { return Ok(None) };
+            if !matches!(sig.types.node(sig.output)?, crate::PNode::Adt(result, _) if result == k) {
+                return Ok(None);
+            }
+            return self.try_adt_shape(k, true);
+        }
+        self.try_adt_shape(k, false)
     }
 
     /// A const function still has a normal return site, even at arity zero.
@@ -382,22 +390,141 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Finalizes `inferred_err_var` for `Result<T, _>` / `T ! _` functions from all collected
-    /// `Err(...)` coercions and deferred `?` (`FromResidual`) obligations, then replays them so
-    /// union injection/widening adjustments and `From`/`FromResidual` selections are recorded.
+    /// `Err(...)` coercions and deferred `?` (`FromResidual`) obligations. Register the predicates
+    /// before numeric fallback so trait selection can constrain the error types.
     fn resolve_inferred_err(&mut self) -> Result<(), Stop> {
-        let Some(ev) = self.inferred_err_var.take() else { return Ok(()) };
+        let inferred = self.inferred_err_var.take();
+        if inferred.is_none() && self.deferred.try_obs.is_empty() {
+            return Ok(());
+        }
         let mut coercions = crate::scratch_vec(self.alloc);
         blaze_own::swap_linear(&mut *coercions, &mut self.deferred.value_mut().inferred_err_coercions);
-        let mut try_obs = crate::scratch_vec(self.alloc);
-        blaze_own::swap_linear(&mut *try_obs, &mut self.deferred.value_mut().try_obs);
         self.select()?;
+        if let Some(ev) = inferred {
+            self.finalize_error_type(ev, &coercions)?;
+        }
+        for i in 0..self.deferred.try_obs.len() {
+            let &(item, fargs, cause, _) = self.deferred.try_obs.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            self.register_item_clauses(item, fargs, cause)?;
+        }
+        Ok(())
+    }
+
+    /// Once selection and numeric fallback have settled, plan each payload conversion
+    /// using the resolved error types. An unsuffixed `Err(1)` can now inject `i32`.
+    pub(crate) fn check_try_adjustments(&mut self) -> Result<(), Stop> {
+        use blaze_hash::{HashMap, HashSet};
+        use blaze_ty::union_ty::UnionError;
+
+        let mut batches = HashMap::new_in(self.alloc);
+        let mut order = blaze_own::Vec::new_in(self.alloc);
+        for i in 0..self.deferred.try_obs.len() {
+            let &(_, args, cause, site) = self.deferred.try_obs.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            let Some(pending) = site else { continue };
+            let Some((members, dst, src)) = self.try_error_types(pending, args)? else { continue };
+            let (sites, _) = batches.try_get_or_insert_with(&members, |&key| {
+                (key, (blaze_own::Vec::new_in(self.alloc), None))
+            }).map_err(table_alloc)?;
+            let ok = self.checked_expr_ty(pending.expr)?;
+            order.try_push((members, sites.len(), dst, At::of(cause), i)).map_err(|r| table_alloc(r.why))?;
+            sites.try_push((pending.expr, ok, src)).map_err(|r| table_alloc(r.why))?;
+        }
+        if order.is_empty() {
+            return Ok(());
+        }
+        let mut unsatisfied = HashSet::new_in(self.alloc);
+        for diag in self.diags.iter().filter(|diag| diag.code == DiagCode::Unsatisfied) {
+            unsatisfied.try_get_or_insert_with(&diag.at, |&at| at).map_err(table_alloc)?;
+        }
+        // Compute each destination once, replaying interleaved sites in obligation order.
+        for &(members, index, dst, callee, obligation) in order.iter() {
+            let (sites, batch) = batches.get_mut(&members).ok_or(CheckError::Limit(Limit::Table))?;
+            let results = match batch {
+                Some(results) => results,
+                None => batch.insert(self.ty.union_try_adjustments(members, sites.as_slice(), self.alloc)?),
+            };
+            let &(expr, _, src) = sites.get(index).ok_or(CheckError::Limit(Limit::Table))?;
+            match *results.get(index).ok_or(CheckError::Limit(Limit::Table))? {
+                Ok(Some(kind)) => {
+                    let &(item, args, _, _) = self.deferred.try_obs.get(obligation).ok_or(CheckError::Limit(Limit::Table))?;
+                    if !unsatisfied.contains(&callee) && self.matches_core_residual_impl(item, args)? {
+                        self.try_adjusts.try_push((expr, kind, dst)).map_err(|r| table_alloc(r.why))?;
+                    }
+                }
+                Ok(None) => {}
+                // An explicit From or FromResidual can convert a non-member. Explain
+                // failure only when selection failed at this generated callee.
+                Err(UnionError::NotSubset { .. } | UnionError::RefCannotWiden)
+                    if !unsatisfied.contains(&callee) => {}
+                Err(error) => self.diagnose_union_try(expr, dst, src, error)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// After identifying core Result, require its blanket impl. A concrete
+    /// conversion can have the same bounds after substitution.
+    fn matches_core_residual_impl(
+        &mut self, item: crate::ids::ItemKey, args: crate::TyList,
+    ) -> Result<bool, Stop> {
+        use super::await_impl::Holding;
+        use crate::PNode;
+        use crate::world::AdtKind;
+
+        let Some(parent) = self.reads.assoc_parent(item)? else { return Ok(false) };
+        let Some(from) = self.lang(LangItem::From)? else { return Ok(false) };
+        let target = self.ty.resolve(self.ty.list_get(args, 0))?;
+        let TyView::Adt(key, _) = self.view(target) else { return Ok(false) };
+        let Holding::Unique(imp) = self.holding_impl(parent.container, Shape::Adt(key), args)? else {
+            return Ok(false);
+        };
+        let Some(header) = self.reads.impl_header(imp)? else { return Ok(false) };
+        let types = header.types;
+        let [residual] = types.list(header.trait_args.list())? else { return Ok(false) };
+        let (PNode::Adt(receiver, to), PNode::Adt(family, source)) =
+            (types.node(header.self_ty)?, types.node(*residual)?) else { return Ok(false) };
+        if header.generics != 3 || receiver != key || family != key {
+            return Ok(false);
+        }
+        let ([value, dst], [never, src]) = (types.list(to)?, types.list(source)?) else { return Ok(false) };
+        let (PNode::Param(t), PNode::Param(f), PNode::Param(e), PNode::Adt(empty, params)) =
+            (types.node(*value)?, types.node(*dst)?, types.node(*src)?, types.node(*never)?)
+        else { return Ok(false) };
+        if [t, e, f].iter().any(|&index| index >= header.generics)
+            || t == f || t == e || e == f || params.len != 0
+        {
+            return Ok(false);
+        }
+        let Some(infallible) = self.reads.adt(empty)? else { return Ok(false) };
+        if infallible.kind != AdtKind::Enum || infallible.generics != 0 {
+            return Ok(false);
+        }
+        if !infallible.variants.is_empty() {
+            return Ok(false);
+        }
+        let predicates = self.reads.predicates(imp)?;
+        for &clause in predicates.clauses {
+            let PClause::Trait { trait_, args: bound } = clause else { continue };
+            if trait_ == from
+                && let [target, input] = predicates.types.list(bound)?
+                && predicates.types.node(*target)? == PNode::Param(f)
+                && predicates.types.node(*input)? == PNode::Param(e)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn finalize_error_type(&mut self, ev: Ty, coercions: &[(Option<ExprId>, Ty)]) -> Result<(), Stop> {
         let ev_res = self.ty.shallow_resolve(ev);
         let final_err_ty = if self.is_ty_var(ev_res) {
             let mut members = crate::scratch_vec::<Ty>(self.alloc);
             for &(_, src_ty) in coercions.iter() {
                 self.collect_inferred_err_members(src_ty, &mut members)?;
             }
-            for &(_, fargs, _) in try_obs.iter() {
+            for i in 0..self.deferred.try_obs.len() {
+                let &(_, fargs, _, _) = self.deferred.try_obs.get(i).ok_or(CheckError::Limit(Limit::Table))?;
                 if self.ty.list_len(fargs) >= 2 {
                     let self_ty = self.ty.resolve(self.ty.list_get(fargs, 0))?;
                     let matches_owner = matches!(
@@ -434,8 +561,131 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.diag(DiagCode::Mismatch, expr_opt.map_or(At::Body, At::Expr), About::types(final_err_ty, src_ty));
             }
         }
-        for &(item, fargs, cause) in try_obs.iter() {
-            self.register_predicates(item, fargs, cause)?;
+        Ok(())
+    }
+
+    /// Check the canonical variant names and parameter positions on the definition.
+    fn try_adt_shape(&mut self, key: crate::ids::ItemKey, core_result: bool) -> Result<Option<TryFamily>, Stop> {
+        use crate::ids::Name;
+        use crate::world::{AdtKind, CtorKind};
+
+        let Some(adt) = self.reads.adt(key)? else { return Ok(None) };
+        let [first, second] = adt.variants else { return Ok(None) };
+        if adt.kind != AdtKind::Enum {
+            return Ok(None);
+        }
+        if !core_result && adt.generics == 1 {
+            let (some, none) = if first.name == Name::of("Some") { (first, second) } else { (second, first) };
+            if some.name != Name::of("Some") || none.name != Name::of("None")
+                || some.ctor != CtorKind::Tuple || none.ctor != CtorKind::Unit
+            {
+                return Ok(None);
+            }
+            let ([value], []) = (adt.checked_fields(some)?, adt.checked_fields(none)?) else {
+                return Ok(None);
+            };
+            return Ok(matches!(adt.types.node(value.ty)?, crate::PNode::Param(0)).then_some(TryFamily::Option));
+        }
+        let (ok, err) = if first.name == Name::of("Ok") { (first, second) } else { (second, first) };
+        if adt.generics != 2
+            || ok.name != Name::of("Ok") || err.name != Name::of("Err")
+            || ok.ctor != CtorKind::Tuple || err.ctor != CtorKind::Tuple
+        {
+            return Ok(None);
+        }
+        let ([value], [error]) = (adt.checked_fields(ok)?, adt.checked_fields(err)?) else {
+            return Ok(None);
+        };
+        let canonical = matches!(adt.types.node(value.ty)?, crate::PNode::Param(0))
+            && matches!(adt.types.node(error.ty)?, crate::PNode::Param(1));
+        Ok(canonical.then_some(if core_result { TryFamily::CoreResult } else { TryFamily::LocalResult }))
+    }
+
+    /// Membership keys erase lifetimes and tag order. Only trait selection
+    /// can authorize the residual call independently of the payload adjustment.
+    fn try_error_types(
+        &mut self, PendingTry { operand, output, .. }: PendingTry, args: crate::TyList,
+    ) -> Result<Option<(crate::TyList, Ty, Ty)>, Stop> {
+        let target = self.ty.resolve(output)?;
+        let source_ty = self.ty.resolve(operand)?;
+        let (TyView::Adt(key, to), TyView::Adt(source, from)) = (self.view(target), self.view(source_ty)) else {
+            return Ok(None);
+        };
+        if key != source || self.ty.list_len(to) != 2 || self.ty.list_len(from) != 2 {
+            return Ok(None);
+        }
+        let dst = self.ty.list_get(to, 1);
+        let src = self.ty.list_get(from, 1);
+        // A nominal destination may implement From<SrcUnion> itself.
+        let TyView::Union(members) = self.view(dst) else { return Ok(None) };
+        // register_predicates deferred the lang method FromResidual<R> for Self.
+        // Its R must carry the operand's error in the same Result family.
+        if self.ty.list_len(args) != 2 || self.ty.resolve(self.ty.list_get(args, 0))? != target {
+            return Ok(None);
+        }
+        // Local Result shapes support error inference, but their FromResidual
+        // owns the conversion. Even an identical From bound can go unused.
+        if !matches!(self.try_kind(key)?, Some(TryFamily::CoreResult)) {
+            return Ok(None);
+        }
+        let residual = self.ty.resolve(self.ty.list_get(args, 1))?;
+        let TyView::Adt(family, params) = self.view(residual) else { return Ok(None) };
+        if family != key || self.ty.list_len(params) != 2 || self.ty.list_get(params, 1) != src {
+            return Ok(None);
+        }
+        // Unresolved type, numeric or const variables anywhere in either payload
+        // leave membership undecided. Writeback reports any remaining ambiguity.
+        if self.is_err(src)
+            || self.ty.ty_flags(src).has(TyFlags::HAS_INFER)
+            || self.ty.ty_flags(dst).has(TyFlags::HAS_INFER)
+        {
+            return Ok(None);
+        }
+        Ok(Some((members, dst, src)))
+    }
+
+    fn diagnose_union_try(
+        &mut self, expr: ExprId, dst: Ty, src: Ty, error: blaze_ty::union_ty::UnionError,
+    ) -> Result<(), Stop> {
+        use blaze_ty::union_ty::UnionError;
+        use crate::diag::Because;
+
+        let member = |ty: blaze_ty::Ty| Ty(ty.node().bits());
+        let rule = |rule, says| Because::Reference { rule, says };
+        let (expected, found, because) = match error {
+            UnionError::AllocationRefused(cause) => return Err(table_alloc(cause).into()),
+            UnionError::StepLimitExceeded => return Err(CheckError::Limit(Limit::Steps).into()),
+            UnionError::TooManyMembers { count } => (
+                dst, src, Because::Count { expected: u32::from(u16::MAX) + 1, got: crate::table_index(count)? },
+            ),
+            UnionError::DuplicateMember { key } => (
+                dst, member(key), rule("union.duplicate-member", "Two union members are identical after lifetime erasure."),
+            ),
+            UnionError::ParamOverlap { lhs, rhs } => (
+                member(lhs), member(rhs), rule("union.param-overlap", "These union members may instantiate to the same type."),
+            ),
+            UnionError::NotSubset { missing_member } => (
+                dst, member(missing_member), rule("union.not-subset", "The destination error union lacks this source member."),
+            ),
+            UnionError::RefCannotWiden => (
+                dst, src, rule("union.ref-cannot-widen", "A union cannot be widened through a reference."),
+            ),
+            UnionError::UnknownMember { key } => (
+                dst, member(key), rule("union.unknown-member", "This type is not a member of the union."),
+            ),
+            UnionError::RedundantArm { key } => (
+                dst, member(key), rule("union.redundant-arm", "An earlier arm already covers this union member."),
+            ),
+            UnionError::ImplForbidden => (
+                dst, src, rule("union.impl-forbidden", "User-defined implementations on union types are forbidden."),
+            ),
+            UnionError::NoImplicitUnion { lhs, rhs } => (
+                member(lhs), member(rhs), rule("union.no-implicit-union", "Branches of different types require an explicit union."),
+            ),
+        };
+        self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(expected, found));
+        if let Some(diag) = self.diags.last_mut() {
+            diag.because = Some(because);
         }
         Ok(())
     }
@@ -613,16 +863,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// Only the residual local remains to check. The synthetic conversion has
-    /// no runtime callee and contributes nothing to either coercion site.
-    fn const_residual(&mut self, e: ExprId, arm: u32) -> Result<Option<ExprId>, Stop> {
+    /// Mark generated union conversions before checking the return expression.
+    /// Only const discharge skips the call and checks just its residual local.
+    fn prepare_residual(&mut self, e: ExprId, arm: u32) -> Result<Option<ExprId>, Stop> {
         let Some(site) = super::const_try::detect_desugared_try_match(&self.body, e) else {
             return Ok(None);
         };
         // Nested closures and async blocks have their own return sites.
-        if arm != site.break_arm
-            || (self.const_block_depth == 0 && (self.ret_sites.len() != 1 || !self.owner_discharges_const_try()?))
-        {
+        if arm != site.break_arm {
             return Ok(None);
         }
         let malformed = CheckError::Malformed(Malformed::Expr(site.residual_call));
@@ -631,8 +879,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let residual = site.residual_operand(&self.body).ok_or(malformed)?;
         let operand = self.checked_expr_ty(site.operand)?;
+        if self.const_block_depth == 0 && (self.ret_sites.len() != 1 || !self.owner_discharges_const_try()?) {
+            let Some(&ret) = self.ret_sites.last() else { return Ok(None) };
+            // The closure tail can determine the output after the generated return.
+            // Keep its inference variable even if an earlier arm provides a hint.
+            let output = self.checked_coerce_site(ret)?.expected;
+            let target = self.ty.shallow_resolve(output);
+            let operand = self.ty.shallow_resolve(operand);
+            let mut pending = self.is_ty_var(operand) || self.is_ty_var(target);
+            if let TyView::Adt(_, to) = self.view(target) {
+                if self.ty.list_len(to) == 2 {
+                    let dst = self.ty.shallow_resolve(self.ty.list_get(to, 1));
+                    pending |= self.is_ty_var(dst) || matches!(self.view(dst), TyView::Union(_));
+                }
+            }
+            if pending {
+                self.pending_union_try = Some((callee, PendingTry { expr: e, operand, output }));
+            }
+            return Ok(None);
+        }
         let is_option = if let TyView::Adt(k, _) = self.view(operand) {
-            self.try_kind(k)? == Some(ConstTryKind::OptionNone)
+            matches!(self.try_kind(k)?, Some(TryFamily::Option))
         } else {
             false
         };
@@ -677,104 +944,79 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if f.c & 4 != 0 {
                     let prev_arm = f.a.checked_sub(1).and_then(|i| arm_list.get(idx(i)))
                         .ok_or(CheckError::Malformed(Malformed::List { column: "arms", start: arms.start, len: arms.len }))?;
-                    let unguarded = prev_arm.guard.is_none();
-                    let pat = self.body.pat(prev_arm.pat)?;
-                    match pat {
-                        Pat::Wild | Pat::Bind { sub: None, ty: None, .. } => {
-                            if unguarded {
-                                if let Some(narrow) = self.match_narrow.last_mut() {
-                                    narrow.remaining.clear();
-                                }
-                            }
+                    let mut narrow = self.match_narrow.pop().ok_or(CheckError::Malformed(Malformed::Pat(prev_arm.pat)))?;
+                    // An untyped binding preserves the union column. Once only one
+                    // member remains its subpattern instead describes that payload.
+                    let mut root = prev_arm.pat;
+                    if narrow.remaining.len() > 1 {
+                        let mut fuel = self.body.pats.len();
+                        while let Pat::Bind { ty: None, sub: Some(inner), .. } = self.body.pat(root)? {
+                            fuel = fuel.checked_sub(1).ok_or(CheckError::Malformed(Malformed::Pat(root)))?;
+                            root = inner;
                         }
-                        Pat::Or { alts } => {
-                            let alt_pats = self.body.pat_list(alts)?;
-                            let mut all_typed = !alt_pats.is_empty();
-                            let mut has_catchall = false;
-                            let mut matched_vs = crate::scratch_vec::<u32>(self.alloc);
-                            with alloc = self.alloc { matched_vs.try_reserve(alt_pats.len().min(MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
-                            for &ap in alt_pats {
-                                let alt_kind = self.body.pat(ap)?;
-                                if matches!(alt_kind, Pat::Wild | Pat::Bind { sub: None, ty: None, .. }) {
-                                    has_catchall = true;
+                    }
+                    let alternatives = if let Pat::Or { alts } = self.body.pat(root)? {
+                        self.body.pat_list(alts)?
+                    } else {
+                        core::slice::from_ref(&root)
+                    };
+                    let guarded = prev_arm.guard.is_some();
+                    let mut redundant = None;
+                    let mut all_typed = true;
+                    for &p in alternatives {
+                        let pat = self.body.pat(p)?;
+                        let pattern = match pat {
+                            Pat::Bind { ty: None, sub: Some(sub), .. } if !self.irrefutable_payload(sub, &mut narrow.steps)? => None,
+                            Pat::Wild | Pat::Bind { ty: None, .. } => {
+                                all_typed = false;
+                                Some(UnionPat::Residual)
+                            }
+                            Pat::Bind { ty: Some(_), .. } => self.indexed_union_pat(p, Some(narrow.orig_members))?,
+                            Pat::Missing | Pat::Or { .. }
+                            | Pat::Tuple { .. } | Pat::Ref { .. } | Pat::Lit(_) | Pat::NegLit(_)
+                            | Pat::Path(_) | Pat::TupleStruct { .. } | Pat::Struct { .. }
+                            | Pat::Record { .. } | Pat::Slice { .. } | Pat::Range { .. }
+                            | Pat::Regex { .. } => None,
+                        };
+                        let Some(pattern) = pattern else {
+                            all_typed = false;
+                            continue;
+                        };
+                        if let (UnionPat::Variant(tag), Pat::Bind { sub: Some(sub), .. }) = (pattern, pat) {
+                            if !guarded && narrow.remaining.contains(tag)
+                                // Check a range together with the previous rows, even if it
+                                // might cover the domain by itself.
+                                && (matches!(self.body.pat(sub)?, Pat::Range { .. })
+                                    || !self.irrefutable_payload(sub, &mut narrow.steps)?)
+                            {
+                                // Alternatives and separate arms contribute rows to the same
+                                // member's matrix. A guard can fail even for a matching row.
+                                let (roots, coverage) = narrow.payloads.try_get_or_insert_with(&tag, |&key| {
+                                    (key, (blaze_own::Vec::new_in(self.alloc), super::match_exhaust::PayloadCoverage::new(self.alloc)))
+                                }).map_err(table_alloc)?;
+                                roots.try_push(sub).map_err(|r| table_alloc(r.why))?;
+                                let member = self.ty.list_get(narrow.orig_members, tag);
+                                if !self.payloads_may_cover(sub, member, coverage, roots.len())?
+                                    || !self.payloads_cover_type(roots.as_slice(), member, &mut narrow.steps)?
+                                {
                                     all_typed = false;
-                                } else if matches!(alt_kind, Pat::Bind { sub: None, ty: Some(_), .. }) {
-                                    let m = self
-                                        .union_pats
-                                        .iter()
-                                        .rev()
-                                        .find(|&&(p, _)| p == ap)
-                                        .map(|&(_, kind)| kind);
-                                    match m {
-                                        Some(UnionPat::Variant(v)) => {
-                                            with alloc = self.alloc { matched_vs.try_push(v) }.map_err(|r| table_alloc(r.why))?;
-                                        }
-                                        Some(UnionPat::Residual) | None => all_typed = false,
-                                    }
-                                } else {
-                                    all_typed = false;
-                                }
-                            }
-                            if !matched_vs.is_empty() {
-                                let mut redundant_ty: Option<Ty> = None;
-                                if let Some(narrow) = self.match_narrow.last_mut() {
-                                    let orig_members = narrow.orig_members;
-                                    for &v in matched_vs.iter() {
-                                        let present = narrow.remaining.iter().any(|&idx| idx == v);
-                                        if all_typed && !present && redundant_ty.is_none() {
-                                            redundant_ty = Some(self.ty.list_get(orig_members, v));
-                                        }
-                                        if unguarded {
-                                            narrow.remaining.retain(|&idx| idx != v);
-                                        }
-                                    }
-                                }
-                                if let Some(ty) = redundant_ty {
-                                    self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
-                                }
-                            }
-                            if has_catchall && unguarded {
-                                if let Some(narrow) = self.match_narrow.last_mut() {
-                                    narrow.remaining.clear();
+                                    continue;
                                 }
                             }
                         }
-                        Pat::Bind { sub: None, ty: Some(_), .. } => {
-                            let matched = self
-                                .union_pats
-                                .iter()
-                                .rev()
-                                .find(|&&(p, _)| p == prev_arm.pat)
-                                .map(|&(_, kind)| kind);
-                            if let Some(UnionPat::Variant(v)) = matched {
-                                let mut redundant_ty: Option<Ty> = None;
-                                if let Some(narrow) = self.match_narrow.last_mut() {
-                                    let present = narrow.remaining.iter().any(|&idx| idx == v);
-                                    if !present {
-                                        redundant_ty = Some(self.ty.list_get(narrow.orig_members, v));
-                                    }
-                                    if unguarded {
-                                        narrow.remaining.retain(|&idx| idx != v);
-                                    }
-                                }
-                                if let Some(ty) = redundant_ty {
-                                    self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
-                                }
-                            }
+                        let bound = super::union_try::check_union_match_narrowing(&mut narrow.remaining, pattern, guarded);
+                        if bound.is_none() && redundant.is_none() {
+                            redundant = Some(match pattern {
+                                UnionPat::Variant(tag) => self.ty.list_get(narrow.orig_members, tag),
+                                UnionPat::Residual => f.t,
+                            });
                         }
-                        Pat::Missing
-                        | Pat::Bind { sub: Some(_), .. }
-                        | Pat::Tuple { .. }
-                        | Pat::Ref { .. }
-                        | Pat::Lit(_)
-                        | Pat::NegLit(_)
-                        | Pat::Path(_)
-                        | Pat::TupleStruct { .. }
-                        | Pat::Struct { .. }
-                        | Pat::Record { .. }
-                        | Pat::Slice { .. }
-                        | Pat::Range { .. }
-                        | Pat::Regex { .. } => {}
+                    }
+                    self.match_narrow.try_push(narrow).map_err(|r| table_alloc(r.why))?;
+                    if let Some(ty) = redundant {
+                        if all_typed || alternatives.len() == 1 {
+                            self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
+                        }
                     }
                 }
                 self.match_pats(f, e, arm_list)
@@ -787,7 +1029,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.diverges = false;
                 self.resume(f, 4)?;
                 if matches!(self.body.expr(arm.body)?, crate::body::Expr::Return { .. }) {
-                    if let Some(residual) = self.const_residual(e, f.a)? {
+                    if let Some(residual) = self.prepare_residual(e, f.a)? {
                         self.push_expr(residual, Expectation::None, Then::Nothing)?;
                         return Ok(Flow::Wait);
                     }
@@ -830,11 +1072,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if n > u32::from(u16::MAX) + 1 {
                         return Err(CheckError::Limit(Limit::Table).into());
                     }
-                    let mut remaining = blaze_own::Vec::try_with_capacity_in(idx(n).min(MAX_INITIAL_CAPACITY), self.alloc).map_err(table_alloc)?;
-                    for i in 0..n {
-                        remaining.try_push(i).map_err(|r| table_alloc(r.why))?;
-                    }
-                    self.match_narrow.try_push(MatchNarrow { orig_members, remaining, peeled_mode }).map_err(|r| table_alloc(r.why))?;
+                    let remaining = super::union_try::UnionRemaining::new(n, self.alloc).map_err(table_alloc)?;
+                    let payloads = blaze_hash::HashMap::new_in(self.alloc);
+                    self.match_narrow.try_push(MatchNarrow { orig_members, remaining, payloads, steps: 0, peeled_mode })
+                        .map_err(|r| table_alloc(r.why))?;
                     return Ok(true);
                 }
                 TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
@@ -855,34 +1096,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(arm) = arms.get(idx(f.a)) {
             f.a += 1;
             self.resume(f, 2)?;
-            let narrowing = f.c & 4 != 0 && matches!(self.body.pat(arm.pat)?, Pat::Bind { ty: None, .. });
+            let narrowing = f.c & 4 != 0 && matches!(self.body.pat(arm.pat)?, Pat::Wild | Pat::Bind { ty: None, .. });
             if let (true, Some(narrow)) = (narrowing, self.match_narrow.last()) {
                 let orig_members = narrow.orig_members;
-                let orig_len = idx(self.ty.list_len(orig_members));
                 let rem_len = narrow.remaining.len();
                 let mode = narrow.peeled_mode;
-                if rem_len < orig_len {
-                    if rem_len == 0 {
-                        self.push_pat(arm.pat, self.common.never, mode)?;
-                        return Ok(Flow::Wait);
-                    } else if let [rem_v] = narrow.remaining.as_slice() {
-                        let rem_v = *rem_v;
-                        let member_ty = self.ty.list_get(orig_members, rem_v);
-                        self.union_pats.try_push((arm.pat, UnionPat::Variant(rem_v))).map_err(|r| table_alloc(r.why))?;
-                        self.push_pat(arm.pat, member_ty, mode)?;
-                        return Ok(Flow::Wait);
-                    } else {
-                        let mut rem_tys = crate::scratch_vec::<Ty>(self.alloc);
-                        with alloc = self.alloc { rem_tys.try_reserve(rem_len.min(MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
-                        for &idx in narrow.remaining.iter() {
-                            with alloc = self.alloc { rem_tys.try_push(self.ty.list_get(orig_members, idx)) }.map_err(|r| table_alloc(r.why))?;
+                if rem_len < idx(self.ty.list_len(orig_members)) {
+                    let pattern = narrow.remaining.residual_pattern();
+                    let bound = match pattern {
+                        None => self.common.never,
+                        Some(UnionPat::Variant(tag)) => self.ty.list_get(orig_members, tag),
+                        Some(UnionPat::Residual) => {
+                            let mut rem_tys = crate::scratch_vec::<Ty>(self.alloc);
+                            with alloc = self.alloc { rem_tys.try_reserve(rem_len.min(MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
+                            for tag in narrow.remaining.tags() {
+                                with alloc = self.alloc { rem_tys.try_push(self.ty.list_get(orig_members, tag)) }.map_err(|r| table_alloc(r.why))?;
+                            }
+                            let list = self.mk_list(&rem_tys)?;
+                            self.mk(TyView::Union(list))?
                         }
-                        let rem_list = self.mk_list(&rem_tys)?;
-                        let sub_union = self.mk(TyView::Union(rem_list))?;
-                        self.union_pats.try_push((arm.pat, UnionPat::Residual)).map_err(|r| table_alloc(r.why))?;
-                        self.push_pat(arm.pat, sub_union, mode)?;
-                        return Ok(Flow::Wait);
+                    };
+                    if let Some(kind) = pattern {
+                        self.union_pats.try_push((arm.pat, kind)).map_err(|r| table_alloc(r.why))?;
                     }
+                    self.push_pat(arm.pat, bound, mode)?;
+                    return Ok(Flow::Wait);
                 }
             }
             self.push_pat(arm.pat, f.t, 0)?;
@@ -1005,19 +1243,62 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 }
 
 #[test]
-fn const_try_distinguishes_registered_types_from_variant_lookalikes() -> Result<(), Stop> {
-    use crate::fixture::{Bb, rung_7c};
+fn ok_or_and_option_require_their_own_try_impl_in_either_result_order() -> Result<(), Stop> {
+    use crate::fixture::{Bb, Fx};
     use crate::infer::InferCtx;
     use crate::machine::Plant;
-    use crate::world::{CtorKind, Reads};
+    use crate::world::Reads;
 
-    for (item, variant, kind) in [
-        (LangItem::OptionSome, 0, CtorKind::Tuple),
-        (LangItem::OptionNone, 1, CtorKind::Unit),
-    ] {
-        let (mut world, items) = rung_7c();
+    for reversed in [false, true] {
+        for result_has_try in [false, true] {
+            let mut world = Fx::new();
+            let fx = &mut world;
+            let (t, e) = (fx.param(0), fx.param(1));
+            let (result, _) = if reversed {
+                fx.enum_("Result", 2, &[("Err", &[e]), ("Ok", &[t])])
+            } else {
+                fx.enum_("Result", 2, &[("Ok", &[t]), ("Err", &[e])])
+            };
+            let option = fx.option_with_ok_or(result, None);
+            let tr = fx.tr("Try", 1, Default::default(), &[]);
+            let branch = fx.trait_fn(tr, "branch", true, &[t], t);
+            fx.lang_def(LangItem::TryTraitBranch, Def::Fn(branch));
+            // Only one of the two registered types implements Try.
+            if result_has_try {
+                let res = fx.adt(result, &[t, e]);
+                fx.imp("impl<T, E> Try for Result<T, E>", 2, res, Some((tr, &[])), &[], Default::default());
+            } else {
+                let opt = fx.adt(option, &[t]);
+                fx.imp("impl<T> Try for Option<T>", 1, opt, Some((tr, &[])), &[], Default::default());
+            }
+            fx.finish();
+            let mut b = Bb::new();
+            let root = b.block(&[], None);
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut ctx = InferCtx::new_in(alloc);
+            let reads = Reads::new_in(&*fx, alloc);
+            let mut machine = crate::machine_boxed(b.view(branch, root), reads, &mut ctx, Plant::None, alloc)?;
+            let carriers = (machine.try_kind(result)?, machine.try_kind(option)?);
+            if result_has_try {
+                assert!(matches!(carriers, (Some(TryFamily::CoreResult), None)));
+            } else {
+                assert!(matches!(carriers, (None, Some(TryFamily::Option))));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn const_try_distinguishes_registered_types_from_variant_lookalikes() -> Result<(), Stop> {
+    use crate::fixture::{Bb, rung_7c_without};
+    use crate::infer::InferCtx;
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    for item in [LangItem::OptionSome, LangItem::OptionNone] {
+        let (mut world, items) = rung_7c_without(Some(item));
         let fx = &mut world;
-        fx.lang_def(item, Def::Ctor { adt: items.option, variant, kind });
         let t = fx.param(0);
         let e = fx.param(1);
         let (maybe, _) = fx.enum_("Maybe", 1, &[("Some", &[t]), ("None", &[])]);

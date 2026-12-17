@@ -124,7 +124,10 @@ mod tests {
     }
 
     fn try_world() -> TryWorld {
-        let (mut fx, items) = rung_7c();
+        try_world_with(rung_7c())
+    }
+
+    fn try_world_with((mut fx, items): (Fx, crate::fixture::Rung7c)) -> TryWorld {
         let n = fx.u32();
         let result = fx.adt(items.result, &[n, n]);
         let option = fx.adt(items.option, &[n]);
@@ -162,7 +165,7 @@ mod tests {
         crate::walk(&mut *machine, None)?;
         assert_eq!(machine.const_block_depth, 0);
         assert_eq!(machine.const_try_discharges(), discharge.as_slice());
-        let Outcome::Done(body) = crate::writeback_boxed(machine)? else {
+        let Outcome::Done(body) = crate::writeback_boxed(machine, &mut None)? else {
             return Err(CheckError::Malformed(Malformed::HoleInAnswer).into());
         };
         Ok(body)
@@ -252,7 +255,7 @@ mod tests {
         assert_eq!(machine.const_check(), Err(Stop::Error(malformed)));
         machine.body.root = block;
         machine.const_check()?;
-        let Outcome::Done(body) = crate::writeback_boxed(machine)? else {
+        let Outcome::Done(body) = crate::writeback_boxed(machine, &mut None)? else {
             return Err(CheckError::Malformed(Malformed::HoleInAnswer).into());
         };
         assert!(super::is_const_try_discharged(&view, &body, q));
@@ -368,12 +371,39 @@ mod tests {
     }
 
     #[test]
+    fn no_core_status_without_try_discharges_option_in_const_initializer() -> Result<(), Stop> {
+        let (mut fx, items) = crate::fixture::rung_7c_without_option_lang_items();
+        let (t, e) = (fx.param(0), fx.param(1));
+        let (status, _) = fx.enum_("Status", 2, &[("Ok", &[t]), ("Err", &[e])]);
+        let n = fx.u32();
+        let output = fx.adt(status, &[n, n]);
+        let owner = fx.func("STATUS", 0, &[], output, Default::default());
+        fx.set_const_initializer(owner);
+        let TryWorld { fx, .. } = try_world_with((fx, items));
+
+        let mut b = Bb::new();
+        let callee = b.path(&["some_fn"]);
+        let operand = b.call(callee, &[]);
+        let q = b.try_op(operand);
+        let ctor = b.path(&["Status", "Ok"]);
+        let root = b.call(ctor, &[q]);
+        let view = b.view(owner, root);
+        let body = checked(&fx, view, Some(site(&view, q, true)))?;
+        assert!(body.diags.is_empty(), "{:?}", body.diags);
+        assert!(super::is_const_try_discharged(&view, &body, q));
+        Ok(())
+    }
+
+    #[test]
     fn result_and_option_return_sites_still_propagate() -> Result<(), Stop> {
         let TryWorld { fx, propagate, result_item, option_item, .. } = try_world();
-        for (owner, function, constructor, expected) in [
-            (propagate, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
-            (result_item, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
-            (option_item, "some_fn", ["Option", "Some"], "Option<u32>"),
+        let no_core = try_world_with(crate::fixture::rung_7c_without_option_lang_items());
+        for (fx, owner, function, constructor, expected) in [
+            (&fx, propagate, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
+            (&fx, result_item, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
+            (&fx, option_item, "some_fn", ["Option", "Some"], "Option<u32>"),
+            (&no_core.fx, no_core.result_item, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
+            (&no_core.fx, no_core.option_item, "some_fn", ["Option", "Some"], "Option<u32>"),
         ] {
             let mut b = Bb::new();
             let callee = b.path(&[function]);
@@ -383,11 +413,11 @@ mod tests {
             let root = b.call(ctor, &[q]);
             let view = b.view(owner, root);
             let shape = detect_desugared_try_match(&view, q).ok_or(CheckError::Malformed(Malformed::Expr(q)))?;
-            let body = checked(&fx, view, None)?;
+            let body = checked(fx, view, None)?;
             assert!(body.diags.is_empty(), "{:?}", body.diags);
             assert!(!super::is_const_try_discharged(&view, &body, q));
-            assert_type(&fx, &body, q, "u32");
-            assert_type(&fx, &body, shape.residual_call, expected);
+            assert_type(fx, &body, q, "u32");
+            assert_type(fx, &body, shape.residual_call, expected);
             assert!(body.callees.column::<0>().contains(&shape.residual_call));
         }
         Ok(())

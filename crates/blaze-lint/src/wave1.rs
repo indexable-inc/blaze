@@ -254,7 +254,7 @@ pub fn lint_with_wave1<'a>(
     )?;
     Ok(Linted {
         findings: done.findings,
-        children: crate::copy_children(&scratch),
+        children: crate::copy_children(&scratch)?,
         test_at_end: done.test_at_end,
         cost: done.cost,
         tokens: done.tokens,
@@ -443,7 +443,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         in_use: bool,
         function_end: Option<usize>,
         parent: usize,
-    ) using alloc: Alloc<'_> {
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
         let v = Tokens { text, toks, links };
         let t = toks[i];
         // The engine identifies the actual function body, including after generics,
@@ -455,7 +455,7 @@ impl<'o, 'a> Stream<'o, 'a> {
                     self.pending_function = None;
                     if let Some(outer) = self.function.take() {
                         with alloc = stack.allocator() {
-                            stack.columns_mut().push(outer);
+                            stack.columns_mut().try_push(outer)?;
                         }
                     }
                     self.function = Some(Function { start, end, score: 0, control_end: 0 });
@@ -474,7 +474,7 @@ impl<'o, 'a> Stream<'o, 'a> {
             }
         }
         if t.in_attr() {
-            return;
+            return Ok(());
         }
         if WAVE2 && !in_macro {
             if let Some(out) = &mut self.out {
@@ -485,7 +485,7 @@ impl<'o, 'a> Stream<'o, 'a> {
             self.enter_macro(v, i);
         }
         if !WAVE1 {
-            return;
+            return Ok(());
         }
         let allowed = if in_macro {
             match self.macro_body {
@@ -506,10 +506,11 @@ impl<'o, 'a> Stream<'o, 'a> {
             }
             if let Some(range) = self.check(CHECKS[at], v, i, in_use, function_end) {
                 if let Some(out) = &mut self.out {
-                    out.push(SyntaxFinding { lint: IDS[at], range });
+                    out.try_push(SyntaxFinding { lint: IDS[at], range })?;
                 }
             }
         }
+        Ok(())
     }
 
     fn enter_macro(&mut self, v: Tokens<'_>, bang: usize) {

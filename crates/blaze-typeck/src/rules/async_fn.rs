@@ -44,33 +44,9 @@ const MOST_TYPE_NODES: usize = 65_536;
 /// Append at most `remaining` children, preserving portable declaration order.
 /// Stop the iterator on the first excess child before a large list can reserve scratch.
 pub(super) fn bounded_portable_children(
-    table: PTys<'_>, node: PNode, out: &mut Vec<PTy>, mut remaining: usize, limit: Limit, alloc: Alloc<'_>,
+    table: PTys<'_>, node: PNode, out: &mut Vec<PTy>, remaining: usize, limit: Limit, alloc: Alloc<'_>,
 ) -> Result<(), CheckError> {
-    struct Children<F>(F);
-    impl<F: FnMut(PTy) -> bool> Extend<PTy> for Children<F> {
-        fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
-            for child in iter {
-                if !(self.0)(child) {
-                    break;
-                }
-            }
-        }
-    }
-    let mut result = Ok(());
-    // children_of may call extend several times. Preserve the first refusal.
-    table.children_of(node, &mut Children(|child| {
-        if result.is_err() {
-            return false;
-        }
-        if remaining == 0 {
-            result = Err(CheckError::Limit(limit));
-            return false;
-        }
-        remaining -= 1;
-        result = with alloc = alloc { out.try_push(child) }.map_err(|r| table_alloc(r.why));
-        result.is_ok()
-    }))?;
-    result
+    with alloc = alloc { table.collect_bounded(node, out, remaining, limit) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

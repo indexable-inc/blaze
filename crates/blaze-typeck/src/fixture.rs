@@ -911,6 +911,24 @@ impl Fx {
         (key, keys)
     }
 
+    /// The core Option constructors and the signature linking Option to Result.
+    pub fn option_with_ok_or(&mut self, result: ItemKey, omit: Option<LangItem>) -> ItemKey {
+        let t = self.param(0);
+        let e = self.param(1);
+        let (option, _) = self.enum_("Option", 1, &[("Some", &[t]), ("None", &[])]);
+        if omit != Some(LangItem::OptionSome) {
+            self.lang_def(LangItem::OptionSome, Def::Ctor { adt: option, variant: 0, kind: CtorKind::Tuple });
+        }
+        if omit != Some(LangItem::OptionNone) {
+            self.lang_def(LangItem::OptionNone, Def::Ctor { adt: option, variant: 1, kind: CtorKind::Unit });
+        }
+        let receiver = self.adt(option, &[t]);
+        let output = self.adt(result, &[t, e]);
+        let imp = self.imp("impl<T> Option<T>", 1, receiver, None, &[], Vec::new());
+        self.impl_fn_own(imp, "ok_or", true, 1, &[receiver, e], output, Vec::new());
+        option
+    }
+
     /// `use path::name;`: `name` alone resolves to `def`.
     pub fn use_path(&mut self, name: &str, def: Def) {
         self.paths.push((Vec::from([Name::of(name)]), def));
@@ -918,6 +936,15 @@ impl Fx {
 
     /// Makes `def` the definition a desugaring's path to `l` names.
     pub fn lang_def(&mut self, l: LangItem, def: Def) {
+        if matches!(l, LangItem::OptionSome | LangItem::OptionNone)
+            && let Def::Ctor { adt, variant, .. } = def
+            && let Some(row) = self.adts.iter().find(|row| row.key == adt)
+            && let Some(ctor) = row.variants.get(crate::u32_to_usize(variant))
+        {
+            self.lang(l, ctor.key);
+        } else if let (LangItem::TryTraitBranch, Def::Fn(branch)) = (l, def) {
+            self.lang(l, branch);
+        }
         self.lang_paths.push((l, def));
     }
 
@@ -1272,6 +1299,12 @@ impl Fx {
         let assoc = assoc.iter().map(|&(n, t)| (Name::of(n), t)).collect();
         self.impls.push(ImplRow { key, generics, self_ty, trait_: tr, trait_args, assoc, clauses, polarity: crate::world::ImplPolarity::Positive });
         key
+    }
+
+    /// Remove an impl before replacing it and rebuilding the fixture indexes.
+    #[cfg(test)]
+    pub(crate) fn remove_impl(&mut self, imp: ItemKey) {
+        self.impls.retain(|row| row.key != imp);
     }
 
     /// Makes impl `imp` negative (`impl !Trait for T`) or a reservation, as its `!` or
@@ -1945,7 +1978,8 @@ impl Bb {
     /// hands over (`BodyView::call_arg_ints`).
     pub fn int_valued(&mut self, suffix: Option<IntSuffix>, value: u128) -> ExprId {
         let e = self.e(Expr::Lit(Lit::Int(suffix)));
-        self.call_arg_ints.push((e, value));
+        let at = self.call_arg_ints.partition_point(|&(key, _)| key < e);
+        self.call_arg_ints.insert(at, (e, value));
         e
     }
 
@@ -3087,6 +3121,14 @@ pub fn rung_7c() -> (Fx, Rung7c) {
     rung_7c_without(None)
 }
 
+/// A `#![no_core]` world where only the Result desugaring paths are registered.
+pub fn rung_7c_without_option_lang_items() -> (Fx, Rung7c) {
+    let (mut fx, items) = rung_7c();
+    fx.lang.retain(|(item, _)| !matches!(item, LangItem::OptionSome | LangItem::OptionNone));
+    fx.lang_paths.retain(|(item, _)| !matches!(item, LangItem::OptionSome | LangItem::OptionNone));
+    (fx, items)
+}
+
 /// [`rung_7c`] with the desugaring path to `drop` left unanswered (the world lacks it, as
 /// front2's lang index once lacked `#[lang]` on enum variants).
 pub fn rung_7c_without(drop: Option<LangItem>) -> (Fx, Rung7c) {
@@ -3118,6 +3160,7 @@ pub fn rung_7c_without(drop: Option<LangItem>) -> (Fx, Rung7c) {
     let from_output = fx.trait_fn(try_tr, "from_output", false, &[output], p0);
     let sized_self = fx.bound(sized, &[p0]);
     let from_tr = fx.tr("From", 2, Vec::from([sized_self]), &[]);
+    fx.lang(LangItem::From, from_tr);
     fx.trait_fn(from_tr, "from", false, &[p1], p0);
 
     let res_p0_p1 = fx.adt(result, &[p0, p1]);
@@ -3171,7 +3214,7 @@ pub fn rung_7c_without(drop: Option<LangItem>) -> (Fx, Rung7c) {
     let res_unit_out_error = fx.adt(result, &[unit, out_error_t]);
     fx.impl_fn(out_impl, "line", true, &[r_out, r_cx, r_str], res_unit_out_error);
 
-    let (option, _) = fx.enum_("Option", 1, &[("Some", &[p0]), ("None", &[])]);
+    let option = fx.option_with_ok_or(result, drop);
     let opt_p0 = fx.adt(option, &[p0]);
     let opt_inf = fx.adt(option, &[infallible_t]);
     fx.imp("impl<T> Try for Option<T>", 1, opt_p0, Some((try_tr, &[])), &[("Output", p0), ("Residual", opt_inf)], Vec::new());

@@ -42,6 +42,9 @@ pub enum BorrowAirError {
     Allocation(AllocFailure),
     Column(CheckError),
     Flow(FlowError),
+    Regions(crate::region_facts::RegionsUnread),
+    MissingField { expr: ExprId, insertion_point: usize },
+    MissingPatDef { pat: PatId, insertion_point: usize },
 }
 
 /// A checked body, its diagnostics, or the questions needed to finish checking.
@@ -75,7 +78,7 @@ const INVALID: BorrowAirError = BorrowAirError::Flow(FlowError::InvalidStageA);
 type Emit<T> = Result<T, BorrowAirError>;
 
 fn flow_index(n: usize) -> Emit<u32> {
-    u32::try_from(n).map_err(|_: core::num::TryFromIntError| INVALID)
+    crate::table_index(n).map_err(BorrowAirError::Column)
 }
 
 // Each recursive operand list has its own guard. A failed input or a closed
@@ -143,7 +146,7 @@ pub fn emit_structural_air<'m, F: Facts>(
         {
             // Parameter patterns have no initializer expression. Only the head
             // records the references removed before type checking the product.
-            let sig = facts.sig(body.owner).map_err(|_: crate::region_facts::RegionsUnread| INVALID)?;
+            let sig = facts.sig(body.owner).map_err(BorrowAirError::Regions)?;
             let heads = facts.region_tys().unwrap_or_else(|| ck.types.view());
             let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(BorrowAirError::Column)? else {
                 return Err(INVALID);
@@ -416,7 +419,8 @@ impl<'m, F: Facts> Lower<'_, '_, '_, 'm, F> {
                 let field = if let Expr::TupleField { index, .. } = expr {
                     index
                 } else {
-                    let row = self.ck.fields.column::<0>().binary_search(&e).map_err(|_insertion_point: usize| INVALID)?;
+                    let row = self.ck.fields.column::<0>().binary_search(&e)
+                        .map_err(|insertion_point| BorrowAirError::MissingField { expr: e, insertion_point })?;
                     *self.ck.fields.column::<2>().get(row).ok_or(INVALID)?
                 };
                 self.field(place, base_ty, field)?
@@ -863,7 +867,8 @@ impl<'m, F: Facts> Lower<'_, '_, '_, 'm, F> {
     ) -> Emit<(Option<Place>, u32)> {
         if let PNode::Adt(key, _) = self.node(ty)? {
             if self.facts.adt(key).ok_or(INVALID)?.is_enum {
-                let row = self.ck.pat_defs.column::<0>().binary_search(&pat).map_err(|_insertion_point: usize| INVALID)?;
+                let row = self.ck.pat_defs.column::<0>().binary_search(&pat)
+                    .map_err(|insertion_point| BorrowAirError::MissingPatDef { pat, insertion_point })?;
                 let Def::Ctor { adt, variant, .. } = *self.ck.pat_defs.column::<1>().get(row).ok_or(INVALID)? else {
                     return Err(INVALID);
                 };
@@ -1477,12 +1482,12 @@ mod tests {
         assert_eq!(read_shape(tys, &[hole], ty, &Counts, &mut shape, alloc),
             Err(ShapeRefusal::Unnameable { part: 0 }));
         assert_eq!(read_shape(tys, &[], many, &Counts, &mut shape, alloc),
-            Err(ShapeRefusal::Bound { part: 0 }));
+            Err(ShapeRefusal::Bound { part: 0, index: None }));
         assert_eq!(read_shape(tys, &[opaque], borrowed, &Counts, &mut shape, alloc),
-            Err(ShapeRefusal::Bound { part: 1 }));
+            Err(ShapeRefusal::Bound { part: 1, index: None }));
         let inputs = vec![ty; crate::u32_to_usize(MOST_REGION_STEPS) - 1];
         assert_eq!(read_shape(tys, &inputs, ty, &Counts, &mut shape, alloc),
-            Err(ShapeRefusal::Bound { part: MOST_REGION_STEPS - 1 }));
+            Err(ShapeRefusal::Bound { part: MOST_REGION_STEPS - 1, index: None }));
         assert_eq!(read_shape(tys, &inputs[1..], ty, &Counts, &mut shape, alloc), Ok(()));
     }
 

@@ -913,7 +913,7 @@ mod tests {
         check(Config::cases(256), |t| -> Result<(), Broke> {
             let width = t.range(1..128, "bits");
             let bits = u8::try_from(width)
-                .map_err(|_| Broke::Oracle(std::format!("out-of-range width {width}")))?;
+                .map_err(|cause| Broke::Oracle(std::format!("out-of-range width {width}: {cause}")))?;
             let signed = t.coin("signed");
             if matches!(bits, 8 | 16 | 32 | 64) {
                 if SubByteInt::new(bits, signed).is_some() {

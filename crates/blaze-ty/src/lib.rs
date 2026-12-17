@@ -51,6 +51,7 @@ mod ids;
 mod index;
 mod infer;
 mod kind;
+mod layout;
 mod memo;
 mod print;
 mod relate;
@@ -87,6 +88,7 @@ pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
 pub use guarded::GuardedVec;
 pub use infer::{VarId, VarSnapshot, Vars};
+pub use layout::{PtrBytes, TargetLayout};
 pub use lit_union::{
     LiteralAtom, LiteralAtomKind, LiteralUnionError, LiteralUnionLayout, LiteralUnionSet,
     LiteralUnionTagWidth, LiteralWidenPlan, MAX_LITERAL_UNION_ATOMS, MAX_U8_LITERAL_UNION_ATOMS,

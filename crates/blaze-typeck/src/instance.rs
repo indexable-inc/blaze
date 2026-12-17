@@ -817,7 +817,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             Kind::Tuple => PNode::Tuple(ground.intern_list(slice)?),
             Kind::Record(s, d) => {
                 if let Some(names) = cx.record_names(s) {
-                    ground.register_record_schema(s, names).map_err(|crate::portable::Full| CheckError::Limit(Limit::Table))?;
+                    ground.register_record_schema(s, names)?;
                 }
                 let l = ground.intern_list(slice)?;
                 return Ok(Some(ground.intern_record_with_defaults(s, l, d)?));

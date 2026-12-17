@@ -20,6 +20,21 @@ use crate::relate::{Constraints, Cx, Kind, Owner};
 use crate::types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 use crate::{Bad, Refused, Variance, call};
 
+#[test]
+fn column_reads_keep_the_bad_node_and_list_coordinates() {
+    use blaze_typeck::{CheckError, Malformed, PTys};
+
+    let facts = Facts::default();
+    let nodes = [PNode::Tuple(List { start: 7, len: 3 })];
+    let cols = Columns::new(PTys::flat(&nodes, &[]), &facts, &facts);
+    let missing = crate::must_err(cols.node(PTy(9)), "missing node");
+    assert_eq!(missing.node, PTy(9));
+    assert_eq!(missing.why, Why::Read(CheckError::Malformed(Malformed::TypeOrder { node: 9, child: 9 })));
+    let list = crate::must_err(cols.kids(PTy(0)), "missing children");
+    assert_eq!(list.node, PTy(0));
+    assert_eq!(list.why, Why::Read(CheckError::Malformed(Malformed::List { column: "types.lists", start: 7, len: 3 })));
+}
+
 /// Each test table explicitly answers the facts it does not model.
 fn absent<T>() -> Result<blaze_query::Answer<T, HeadNeed>, FactRefused> {
     Ok(blaze_query::Answer::absent())

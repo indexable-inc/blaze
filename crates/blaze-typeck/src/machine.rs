@@ -475,6 +475,8 @@ pub(crate) struct MachineSnapshot<S> {
     adj_scratch: usize,
     callees: usize,
     const_try_discharges: usize,
+    pending_union_try: Option<(ExprId, PendingTry)>,
+    try_adjusts: usize,
     call_sites: usize,
     indirect_calls: usize,
     unresolved_operators: usize,
@@ -508,7 +510,11 @@ pub(crate) struct MatchNarrow<'a> {
     /// Original union member list of the scrutinee (after optional ref-peeling).
     pub orig_members: TyList,
     /// Uncovered indices into `orig_members`, in original order.
-    pub remaining: Vec<u32, Alloc<'a>>,
+    pub remaining: crate::rules::union_try::UnionRemaining<'a>,
+    /// Unguarded payload rows and conservative coverage bounds per member.
+    pub payloads: HashMap<u32, (Vec<PatId, Alloc<'a>>, crate::rules::match_exhaust::PayloadCoverage<'a>), Alloc<'a>>,
+    /// Matrix work shared by all arms and members of this match.
+    pub steps: usize,
     /// Default binding mode accumulated from peeling references off the scrutinee.
     pub peeled_mode: u32,
 }
@@ -652,6 +658,14 @@ const fn decode_closure_kind(tag: u8) -> Option<crate::ty::ClosureKind> {
     }
 }
 
+/// Retain the enclosing output even after a closure's return site leaves the stack.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingTry {
+    pub expr: ExprId,
+    pub operand: Ty,
+    pub output: Ty,
+}
+
 /// One grant owns the lists used by deferred checks across inference probes.
 #[blaze::linear]
 pub(crate) struct DeferredChecks {
@@ -662,10 +676,9 @@ pub(crate) struct DeferredChecks {
     /// Coercions into `inferred_err_var` deferred until `finish_body` so multiple distinct error
     /// types unify into a single canonical error union instead of forcing the first error type.
     pub inferred_err_coercions: blaze_own::cap::Vec<(Option<ExprId>, Ty)>,
-    /// `FromResidual::from_residual` predicate registrations deferred until `inferred_err_var` is
-    /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
-    /// prematurely to the first `?` error type.
-    pub try_obs: blaze_own::cap::Vec<(ItemKey, TyList, Cause)>,
+    /// Defer FromResidual until argument types and any inferred return error settle.
+    /// Only generated question marks carry a potential union conversion.
+    pub try_obs: blaze_own::cap::Vec<(ItemKey, TyList, Cause, Option<PendingTry>)>,
     /// Each `become`'s callee signature, compared with `own_sig` over the settled types
     /// (rules/tail_call.rs `tail_call_signatures`).
     pub tail_calls: blaze_own::cap::Vec<crate::rules::tail_call::PendingTailCall>,
@@ -776,6 +789,10 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     // Sparse results, rows read whole.
     /// Adjustments in the order made, indexed by expression via an intrusive LIFO list.
     pub adjust: AdjustLog<'a>,
+    /// Generated FromResidual callee and its enclosing question mark.
+    pub pending_union_try: Option<(ExprId, PendingTry)>,
+    /// Conversions on the Err payload only. The match expression itself yields Ok's payload.
+    pub try_adjusts: Vec<(ExprId, AdjustKind, Ty), Alloc<'a>>,
     pub callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
     /// Explicit call arguments and instantiated formals retained through selection.
     pub call_sites: Vec<crate::named_args::CallSite, Alloc<'a>>,
@@ -891,6 +908,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub union_pats: Vec<(PatId, UnionPat), Alloc<'a>>,
     /// Per-match narrowing stack for structural union scrutinees (`rules/control.rs`).
     pub match_narrow: Vec<MatchNarrow<'a>, Alloc<'a>>,
+    /// Lazily indexed pattern resolutions shared by payload and final coverage checks.
+    pub matrix_scratch: Option<blaze_own::Box<crate::rules::match_exhaust::MatrixScratch<'a>, Alloc<'a>>>,
     /// Registered structural record schemas -> ranges into `record_names`.
     pub record_schemas: Vec<(RecordSchema, List), Alloc<'a>>,
     /// Canonical sorted field names referenced by `record_schemas`.
@@ -1091,6 +1110,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             pat_ty,
             local_ty,
             adjust: AdjustLog::new_in(body.exprs.len(), alloc),
+            pending_union_try: None,
+            try_adjusts: Vec::new_in(alloc),
             callees: Vec::new_in(alloc),
             call_sites: Vec::new_in(alloc),
             indirect_calls: Vec::new_in(alloc),
@@ -1143,6 +1164,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_fields: Vec::new_in(alloc),
             union_pats: Vec::new_in(alloc),
             match_narrow: Vec::new_in(alloc),
+            matrix_scratch: None,
             record_schemas,
             record_names,
             assumed_row_lacks: Vec::new_in(alloc),
@@ -1309,6 +1331,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let b = core::mem::size_of::<Frame>() * self.frames.len()
             + core::mem::size_of_val(self.diags.as_slice())
             + core::mem::size_of::<(ExprId, AdjustKind, Ty)>() * self.adjust.len()
+            + core::mem::size_of_val(self.try_adjusts.as_slice())
             + core::mem::size_of_val(self.callees.as_slice())
             + core::mem::size_of_val(self.const_try_discharges.as_slice())
             + core::mem::size_of_val(self.defs.as_slice())
@@ -3084,6 +3107,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             adj_scratch: self.deferred.adj_scratch.len(),
             callees: self.callees.len(),
             const_try_discharges: self.const_try_discharges.len(),
+            pending_union_try: self.pending_union_try,
+            try_adjusts: self.try_adjusts.len(),
             call_sites: self.call_sites.len(),
             indirect_calls: self.indirect_calls.len(),
             unresolved_operators: self.unresolved_operators.len(),
@@ -3130,10 +3155,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.callee_links.truncate(s.callees);
         self.callees.truncate(s.callees);
         self.const_try_discharges.truncate(s.const_try_discharges);
+        self.pending_union_try = s.pending_union_try;
+        self.try_adjusts.truncate(s.try_adjusts);
         self.call_sites.truncate(s.call_sites);
         self.indirect_calls.truncate(s.indirect_calls);
         self.unresolved_operators.truncate(s.unresolved_operators);
         self.bindings.value_mut().rollback(s.bindings, self.alloc);
+        if self.matrix_scratch.as_ref().is_some_and(|cache| cache.indexed_past([s.defs, s.const_args, s.union_pats])) {
+            self.matrix_scratch = None;
+        }
         self.defs.truncate(s.defs);
         self.const_args.truncate(s.const_args);
         self.fields.truncate(s.fields);
@@ -3692,23 +3722,22 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         variant: u32,
         declared: &[crate::world::Field],
         name: Name,
-    ) -> Option<u32> {
+    ) -> Result<Option<u32>, CheckError> {
         if declared.len() <= NAME_HASH_THRESHOLD {
-            return declared.iter().position(|d| d.name == name).and_then(|i| u32::try_from(i).ok());
+            return declared.iter().position(|d| d.name == name).map(crate::table_index).transpose();
         }
         let key = NameIndexKey::AdtFields(adt, variant);
         if let Some(map) = self.name_index.get(&key) {
-            return map.get(&name).copied();
+            return Ok(map.get(&name).copied());
         }
         let mut map = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         for (i, d) in declared.iter().enumerate() {
-            if let Ok(idx) = u32::try_from(i) {
-                map.entry(d.name).or_insert(idx);
-            }
+            let index = crate::table_index(i)?;
+            map.try_get_or_insert_with(&d.name, |&field| (field, index)).map_err(crate::error::table_alloc)?;
         }
         let out = map.get(&name).copied();
-        self.name_index.insert(key, map);
-        out
+        self.name_index.try_get_or_insert_with(&key, |&k| (k, map)).map_err(crate::error::table_alloc)?;
+        Ok(out)
     }
 
     /// First variant index with `name` in `variants` (for `adt`): zero-alloc linear scan for
@@ -3817,12 +3846,26 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Registers `item`'s where-clauses, instantiated with `args`
     /// (`add_required_obligations_for_hir`).
     pub(crate) fn register_predicates(&mut self, item: ItemKey, args: TyList, cause: Cause) -> Result<(), Stop> {
-        if self.return_boundary == 0 && self.mode == self.body.fn_mode && self.inferred_err_var.is_some()
+        let site = self.pending_union_try.filter(|&(callee, _)| cause == Cause::Expr(callee));
+        let inferring = self.return_boundary == 0 && self.mode == self.body.fn_mode && self.inferred_err_var.is_some();
+        if (site.is_some() || inferring)
             && self.reads.lang_path(LangItem::TryTraitFromResidual)? == Some(Def::Fn(item))
         {
-            with alloc = self.alloc { self.deferred.value_mut().try_obs.try_push((item, args, cause)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+            if site.is_some() {
+                self.pending_union_try = None;
+            }
+            let obligation = (item, args, cause, site.map(|(_, pending)| pending));
+            with alloc = self.alloc { self.deferred.value_mut().try_obs.try_push(obligation) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
             return Ok(());
         }
+        self.register_item_clauses(item, args, cause)
+    }
+
+    /// Register all predicates, including those replayed after error inference.
+    pub(crate) fn register_item_clauses(
+        &mut self, item: ItemKey, args: TyList, cause: Cause,
+    ) -> Result<(), Stop> {
         let preds = self.reads.predicates(item)?;
         for (nth, clause) in preds.clauses.iter().enumerate() {
             if let PClause::RowLacks { row, field } = *clause {

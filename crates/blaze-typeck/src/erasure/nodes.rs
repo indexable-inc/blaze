@@ -516,7 +516,20 @@ using alloc: Alloc<'_> {
         }
     }
     copy_rows(ids, body.method_name_ranges, &mut out.method_name_ranges)?;
-    copy_rows(ids, body.call_arg_ints, &mut out.call_arg_ints)?;
+    let mut previous = None;
+    for &(key, value) in body.call_arg_ints {
+        if previous.is_some_and(|old| old > key) {
+            return Err(CheckError::Malformed(Malformed::ExecProjection { owner: body.owner }));
+        }
+        previous = Some(key);
+        let mapped = match key.0.checked_sub(crate::body::PAT_INT_BASE) {
+            Some(index) => ids.pat(PatId(index))?.map(crate::body::pat_int_key).transpose()?,
+            None => ids.operation(key)?,
+        };
+        if let Some(id) = mapped {
+            out.call_arg_ints.try_push((id, value)).map_err(|r| table_alloc(r.why))?;
+        }
+    }
     copy_rows(ids, body.legacy_args, &mut out.legacy_args)?;
     copy_rows(ids, body.record_expr_schemas, &mut out.record_expr_schemas)?;
     copy_rows(ids, body.loop_marks, &mut out.loop_marks)?;
@@ -609,6 +622,51 @@ fn compact_keeps_shared_runtime_nodes_and_rebuilds_lists_in_source_order() {
     assert_eq!(v.segments.len(), 1);
     assert!(v.ghost_lets.is_empty() && v.ghost_blocks.is_empty() && v.proof_blocks.is_empty());
     assert!(v.requires.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn compact_remaps_integer_patterns_separately_from_expressions() {
+    use crate::{ItemKey, fixture::Bb, tests::success};
+
+    let mut b = Bb::new();
+    let _discarded = success(b.int_pat_value(17));
+    let kept = success(b.int_pat_value(255));
+    let input = b.int_valued(None, 42);
+    let value = b.bool();
+    let root = b.match_(input, &[(kept, value)]);
+    let body = b.view(ItemKey(2), root);
+    let alloc = blaze_own::testing::heap().alloc();
+    let (result, _) = with alloc = alloc { success(compact(&body, None)) };
+    let view = result.view(body.types);
+    assert_eq!(view.source_pats, &[kept]);
+    assert_eq!(view.call_arg_int(input), Some(42));
+    assert_eq!(success(view.pat_int(PatId(0))), Some(255));
+    assert_eq!(view.call_arg_ints.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn compact_rejects_expression_key_after_integer_patterns() {
+    use crate::{ItemKey, body::PAT_INT_BASE, fixture::Bb, tests::success};
+
+    let mut b = Bb::new();
+    for value in 0..3 {
+        let _pat = success(b.int_pat_value(value));
+    }
+    let root = b.int_valued(None, 42);
+    let body = BodyView {
+        call_arg_ints: &[
+            (ExprId(PAT_INT_BASE), 0),
+            (ExprId(PAT_INT_BASE + 1), 1),
+            (ExprId(PAT_INT_BASE + 2), 2),
+            (ExprId(0), 42),
+        ],
+        ..b.view(ItemKey(2), root)
+    };
+    let alloc = blaze_own::testing::heap().alloc();
+    let result = with alloc = alloc { compact(&body, None) };
+    assert!(matches!(result, Err(CheckError::Malformed(Malformed::ExecProjection { owner: ItemKey(2) }))));
 }
 
 #[cfg(test)]

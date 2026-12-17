@@ -52,7 +52,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
             let mut record = |child: ExprId, binding| -> Result<(), CheckError> {
                 if matches!(body.expr(child)?, Expr::Loop { .. }) {
-                    let i = loops.binary_search(&child).map_err(|_| TABLE_LIMIT)?;
+                    let i = loops.binary_search(&child).map_err(|insertion| {
+                        CheckError::Malformed(crate::Malformed::MissingLoop { expr: child, insertion })
+                    })?;
                     *bindings.get_mut(i).ok_or(TABLE_LIMIT)? = Some(binding);
                 }
                 Ok(())

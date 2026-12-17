@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedSliceCopyCast,
     name: "unchecked-slice-copy-cast",
     lint: "unchecked_slice_copy_cast",
-    version: 3,
+    version: 13,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unchecked-slice-copy-cast",

@@ -72,8 +72,9 @@ pub enum DomainSyntaxError {
     TooManyBranches { max: usize },
     NumberOutOfRange { negative: bool },
     SemverPartOverflow,
-    InvalidIpv4Address,
+    InvalidIpv4Address(TextHead<64>),
     InvalidIpv4Prefix,
+    Ipv4PrefixOverflow,
 }
 
 /// Typed failure returned by [`PatternDomainCheck`].
@@ -675,8 +676,13 @@ fn parse_u32_part(s: &str) -> Result<u32, DomainSyntaxError> {
     if b.is_empty() || (b.len() > 1 && b.first() == Some(&b'0')) || !b.iter().all(|c| c.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidSemver);
     }
-    // Nonempty ASCII digits were proved above, so only overflow remains.
-    s.parse::<u32>().map_err(|_: core::num::ParseIntError| DomainSyntaxError::SemverPartOverflow)
+    s.parse::<u32>().map_err(|cause| {
+        if matches!(cause.kind(), core::num::IntErrorKind::PosOverflow) {
+            DomainSyntaxError::SemverPartOverflow
+        } else {
+            DomainSyntaxError::InvalidSemver
+        }
+    })
 }
 
 fn parse_sem_parts(raw: &str) -> Result<(u32, Option<u32>, Option<u32>), DomainSyntaxError> {
@@ -810,12 +816,19 @@ fn parse_cidr_one(raw: &str) -> Result<Interval<u32>, DomainSyntaxError> {
     let Some((ip_str, pref_str)) = s.split_once('/') else {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     };
-    let ip: Ipv4Addr = ip_str.parse().map_err(|_: core::net::AddrParseError| DomainSyntaxError::InvalidIpv4Address)?;
+    let ip = ip_str.parse::<Ipv4Addr>()
+        .map_err(|cause| DomainSyntaxError::InvalidIpv4Address(TextHead::shown(&cause)))?;
     let pb = pref_str.as_bytes();
     if pb.is_empty() || (pb.len() > 1 && pb.first() == Some(&b'0')) || !pb.iter().all(|b| b.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
-    let prefix: u8 = pref_str.parse().map_err(|_: core::num::ParseIntError| DomainSyntaxError::InvalidIpv4Prefix)?;
+    let prefix = pref_str.parse::<u8>().map_err(|cause| {
+        if matches!(cause.kind(), core::num::IntErrorKind::PosOverflow) {
+            DomainSyntaxError::Ipv4PrefixOverflow
+        } else {
+            DomainSyntaxError::InvalidIpv4Prefix
+        }
+    })?;
     if prefix > 32 {
         return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
@@ -844,6 +857,7 @@ mod tests {
         PatternDomainCheck, RefinedDomainTy, TypeckDomainPlant, TypeckPatternDomain,
         parse_cidr_one, parse_i64, parse_u32_part,
     };
+    use crate::tests::success;
     use blaze_zir::{Edition, lower_file};
     use edition::BlazeEdition;
 
@@ -856,7 +870,8 @@ mod tests {
         assert_eq!(parse_i64("bad"), Err(DomainSyntaxError::InvalidNumber));
         assert_eq!(parse_i64("-9223372036854775809"), Err(DomainSyntaxError::NumberOutOfRange { negative: true }));
         assert_eq!(parse_u32_part("4294967296"), Err(DomainSyntaxError::SemverPartOverflow));
-        assert!(matches!(parse_cidr_one("256.0.0.1/8"), Err(DomainSyntaxError::InvalidIpv4Address)));
+        assert!(matches!(parse_cidr_one("256.0.0.1/8"), Err(DomainSyntaxError::InvalidIpv4Address(cause)) if !cause.kept().is_empty()));
+        assert!(matches!(parse_cidr_one("127.0.0.1/256"), Err(DomainSyntaxError::Ipv4PrefixOverflow)));
         assert!(matches!(parse_cidr_one("127.0.0.1/33"), Err(DomainSyntaxError::InvalidIpv4Prefix)));
     }
 
@@ -1097,17 +1112,16 @@ mod tests {
             impl Law for SameClaim { proof fn assoc(x: bool) ensures(x == x) {} }
         "#;
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, blaze_ext()).map_err(|_| "lower law")?;
+            let file = success(lower_file(src, Edition::Edition2024, blaze_ext()));
             let file = crate::zir::Guarded::new(file, alloc);
             let view = file.view();
-            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
-            let law = item(view.item_kind.iter().position(|&k| k == ItemKind::Trait.byte()).ok_or("law")?)?;
+            let item = |i: usize| ItemIdx(success(blaze_own::blaze_int::len32(i)));
+            let law = item(view.item_kind.iter().position(|&k| k == ItemKind::Trait.byte()).ok_or("law")?);
             let mut impls = view.item_kind.iter().enumerate()
                 .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
             for expected in [false, false, false, false, false, true] {
-                let witness = impls.next().ok_or("missing impl")??;
-                let report = PatternDomainCheck::check_trait_impl_laws(view, law, witness)
-                    .map_err(|_| "check assoc")?;
+                let witness = impls.next().ok_or("missing impl")?;
+                let report = success(PatternDomainCheck::check_trait_impl_laws(view, law, witness));
                 let report = crate::zir::Guarded::new(report, alloc);
                 assert_eq!(report.all_discharged, expected, "{witness:?}");
                 assert_eq!(report.discharged.len(), usize::from(expected));
@@ -1154,25 +1168,24 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).map_err(|_| "lower ZIR")?;
+            let file = success(lower_file(src, Edition::Edition2024, ext));
             let file = crate::zir::Guarded::new(file, alloc);
             let view = file.view();
 
-            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
-            let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).ok_or("trait")?)?;
+            let item = |i: usize| ItemIdx(success(blaze_own::blaze_int::len32(i)));
+            let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).ok_or("trait")?);
             let mut impls = view.item_kind.iter().enumerate()
                 .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
-            let semver = impls.next().ok_or("SemverDomain impl")??;
-            let unproven = impls.next().ok_or("UnprovenDomain impl")??;
-            let duplicate = impls.next().ok_or("Duplicate impl")??;
+            let semver = impls.next().ok_or("SemverDomain impl")?;
+            let unproven = impls.next().ok_or("UnprovenDomain impl")?;
+            let duplicate = impls.next().ok_or("Duplicate impl")?;
             assert_eq!(impls.next(), None);
 
-            let ok = PatternDomainCheck::check_trait_impl_laws(
+            let ok = success(PatternDomainCheck::check_trait_impl_laws(
                 view,
                 trait_idx,
                 semver,
-            )
-            .map_err(|_| "check SemverDomain laws")?;
+            ));
             let ok = crate::zir::Guarded::new(ok, alloc);
             assert!(ok.all_discharged);
             assert_eq!(ok.discharged.len(), 3);
@@ -1180,12 +1193,11 @@ mod tests {
                 law.law_name.kept() == "assoc" && law.kind == LawDischargeKind::Expr));
             assert!(ok.missing_laws.is_empty());
 
-            let incomplete = PatternDomainCheck::check_trait_impl_laws(
+            let incomplete = success(PatternDomainCheck::check_trait_impl_laws(
                 view,
                 trait_idx,
                 unproven,
-            )
-            .map_err(|_| "check UnprovenDomain laws")?;
+            ));
             let incomplete = crate::zir::Guarded::new(incomplete, alloc);
             assert!(!incomplete.all_discharged);
             assert_eq!(incomplete.discharged.len(), 1);

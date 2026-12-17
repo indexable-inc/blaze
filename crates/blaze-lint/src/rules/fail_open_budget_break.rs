@@ -1,20 +1,20 @@
 //! A budget exit must not turn an incomplete search into a successful negative answer.
 
 use blaze_hash::cap::Map;
-use blaze_own::cap::Vec;
+use blaze_own::{Alloc, cap::Vec};
 
 use super::func_scan::is_for_loop_start;
 use super::scope_track::is_locally_allowed;
 use super::{Kind, Module, Sink, View, closure_end, find_fn_parts, find_loop_body_open, nested_item_end, path_end};
 use crate::engine::K;
-use crate::{Rule, Template, TestBits};
+use crate::{LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::FailOpenBudgetBreak,
     template: Template::FailOpenBudgetBreak,
     name: "fail-open-budget-break",
     lint: "fail_open_budget_break",
-    version: 3,
+    version: 25,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "fail-open-break",
@@ -68,21 +68,42 @@ impl Block<'_> {
     }
 }
 
-pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
-    let Some((_, params_end, body, end)) = find_fn_parts(v, at) else { return };
-    let Some(arrow) = (params_end + 1..body).find(|&i| v.pair(i, b'-', b'>')) else { return };
-    let Some((name, _)) = path_end(v, arrow + 2) else { return };
+pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) -> Result<(), LintError> {
+    let Some((_, params_end, body, end)) = find_fn_parts(v, at) else { return Ok(()) };
+    let Some(arrow) = (params_end + 1..body).find(|&i| v.pair(i, b'-', b'>')) else { return Ok(()) };
+    let Some((name, _)) = path_end(v, arrow + 2) else { return Ok(()) };
     if !v.is_ident(name, "Result") {
-        return;
+        return Ok(());
     }
 
     with alloc = sink.alloc {
-        let mut loops: Vec<Loop> = Vec::new();
-        let mut blocks = Vec::new();
-        let mut headers = Map::new();
-        let mut labels: Map<&str, usize> = Map::new();
-        let mut breaks = Vec::new();
-        blocks.push(Block::default());
+        let mut scan = Scan {
+            loops: Vec::new(), blocks: Vec::new(), headers: Map::new(), labels: Map::new(), breaks: Vec::new(),
+        };
+        let result = scan.check(v, sink, body, end);
+        scan.breaks.free();
+        scan.labels.free();
+        scan.headers.free();
+        scan.blocks.free();
+        scan.loops.free();
+        result
+    }
+}
+
+struct Scan<'a> {
+    loops: Vec<Loop>,
+    blocks: Vec<Block<'a>>,
+    headers: Map<usize, usize>,
+    labels: Map<&'a str, usize>,
+    breaks: Vec<(usize, usize)>,
+}
+
+impl<'a> Scan<'a> {
+    fn check(
+        &mut self, v: &View<'a, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize,
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
+        let Self { loops, blocks, headers, labels, breaks } = self;
+        blocks.try_push(Block::default())?;
         let mut guard_open = None;
         let mut else_open = None;
         let mut i = body + 1;
@@ -94,7 +115,7 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
             let Some(block) = blocks.last_mut() else { break };
             if matches!(v.ident(i), Some("while" | "loop")) || is_for_loop_start(v, i) {
                 if let Some(open) = find_loop_body_open(v, i + 1).filter(|&open| open < end) {
-                    headers.insert(open, i);
+                    let _previous = headers.try_insert(open, i)?;
                 }
             } else if v.is_ident(i, "if") {
                 guard_open = budget_body(v, i + 1);
@@ -119,19 +140,19 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
                         || (v.is_ident(before, "return") && matches!(v.kind(close + 1), Some(K::P(b';' | b'}'))));
                     child.own_loop = Some(loops.len());
                     child.target = child.own_loop;
-                    loops.push(Loop { open: i, next: None, success: false, returned });
+                    loops.try_push(Loop { open: i, next: None, success: false, returned })?;
                 }
                 if labeled {
                     let label = v.str_at(keyword - 2);
-                    child.label = Some((label, labels.insert(label, blocks.len())));
+                    child.label = Some((label, labels.try_insert(label, blocks.len())?));
                 }
-                blocks.push(child);
+                blocks.try_push(child)?;
             } else if v.punct(i, b'}') {
                 let Some(mut closed) = blocks.pop() else { break };
                 let Some(parent) = blocks.last_mut() else { break };
                 if let Some((label, previous)) = closed.label {
                     if let Some(target) = previous {
-                        labels.insert(label, target);
+                        let _previous = labels.try_insert(label, target)?;
                     } else {
                         let _removed = labels.remove(label);
                     }
@@ -182,12 +203,12 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
                 if let Some(index) = target.filter(|&k| loops[k].open < guard) {
                     let next = i + 1 + usize::from(labeled);
                     if matches!(v.kind(next), Some(K::P(b';' | b'}' | b',' | b')' | b']'))) {
-                        breaks.push((i, index));
+                        breaks.try_push((i, index))?;
                     } else if loops[index].returned && success_end(v, next).is_some_and(|after| {
                         matches!(v.kind(after), Some(K::P(b';' | b'}' | b',')))
                     }) {
                         loops[index].success = true;
-                        breaks.push((i, index));
+                        breaks.try_push((i, index))?;
                     }
                 }
             } else if v.is_ident(i, "continue") {
@@ -229,11 +250,7 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
                 sink.report(v.span(site, site), 0);
             }
         }
-        breaks.free();
-        labels.free();
-        headers.free();
-        blocks.free();
-        loops.free();
+        Ok(())
     }
 }
 

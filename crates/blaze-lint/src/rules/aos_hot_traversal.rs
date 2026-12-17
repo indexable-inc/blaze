@@ -24,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::AosHotTraversal,
     name: "aos-hot-traversal",
     lint: "aos_hot_traversal",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "aos-hot-traversal",

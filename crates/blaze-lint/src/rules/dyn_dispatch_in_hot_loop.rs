@@ -24,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DynDispatchInHotLoop,
     name: "dyn-dispatch-in-hot-loop",
     lint: "dyn_dispatch_in_hot_loop",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

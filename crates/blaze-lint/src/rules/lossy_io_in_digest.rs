@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyIoInDigest,
     name: "lossy-io-in-digest",
     lint: "lossy_io_in_digest",
-    version: 4,
+    version: 14,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

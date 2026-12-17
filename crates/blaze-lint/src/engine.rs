@@ -45,7 +45,7 @@ pub(crate) fn is_fn_modifier(word: &str) -> bool {
     matches!(
         word,
         "default" | "const" | "async" | "unsafe" | "safe" | "gen" | "final"
-            | "pure" | "comptime" | "spec" | "proof"
+            | "pure" | "comptime" | "spec" | "proof" | "ghost"
     )
 }
 
@@ -580,15 +580,16 @@ fn run<'a>(
     count(bytes.checked_add(unit.holes.len()).ok_or(LintError::TooMany)?)?;
     let need_toks = bytes / 5 + 8;
     if scratch.toks.capacity() < need_toks {
-        scratch.toks.reserve(need_toks);
+        scratch.toks.try_reserve(need_toks)?;
     }
     if scratch.match_pos.capacity() < need_toks {
-        scratch.match_pos.reserve(need_toks);
+        scratch.match_pos.try_reserve(need_toks)?;
     }
     if scratch.children.capacity() < unit.holes.len() {
-        scratch.children.reserve(unit.holes.len());
+        scratch.children.try_reserve(unit.holes.len())?;
     }
     let mut pass = Pass {
+        refused: None,
         line_comments: &mut scratch.line_comments,
         line_cache: None,
         attr_cache: None,
@@ -652,14 +653,14 @@ fn run<'a>(
             local_allows: pass.local_allows,
             scope: pass.scope,
         };
-        crate::rules::edition_unit(rules, &view, pass.cands, pass.fix_buf);
+        crate::rules::edition_unit(rules, &view, pass.cands, pass.fix_buf)?;
     }
     match wave1.active.waves() {
         (false, false) => pass.walk::<false, false>(false, wave1),
         (true, false) => pass.walk::<true, false>(false, wave1),
         (false, true) => pass.walk::<false, true>(false, wave1),
         (true, true) => pass.walk::<true, true>(false, wave1),
-    }
+    }?;
     crate::large_result::record_cost(rules, unit.scope, &mut pass.cost);
     let test_at_end = pass.test_at(low_u32(unit.text.len().saturating_sub(1)));
     let from = count(out.list.len())?;
@@ -690,6 +691,7 @@ pub(crate) fn run_file_imports<'a>(
     let scratch = &mut scratch.buffers.0;
     scratch.clear();
     let mut pass = Pass {
+        refused: None,
         line_comments: &mut scratch.line_comments,
         line_cache: None,
         attr_cache: None,
@@ -744,7 +746,7 @@ pub(crate) fn run_file_imports<'a>(
         cap_types: scope.cap_types,
     };
     pass.lex(&[], None)?;
-    pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
+    pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled())?;
     let from = count(out.list.len())?;
     with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
     let to = count(out.list.len())?;
@@ -763,6 +765,8 @@ fn own_bytes(unit: &Unit<'_>) -> usize {
 }
 
 pub(crate) struct Pass<'u, 's, 'a> {
+    /// Rule callbacks latch the first refusal until the walk releases its scratch state.
+    refused: Option<blaze_own::AllocFailure>,
     line_comments: &'s mut Vec<Span>,
     line_cache: Option<(Span, crate::Context)>,
     /// First non-attribute token and byte end of the target of a stacked attribute list.
@@ -948,8 +952,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 return Err(LintError::BadHole { index, hole: *hole });
             }
             self.read_run(at, start, &mut st, tokens.as_mut())?;
-            self.toks.push(Tok::new(hole.start, hole.end, K::Hole, NO_WORD, 0));
-            self.match_pos.push(NO_MATCH_POS);
+            self.toks.try_push(Tok::new(hole.start, hole.end, K::Hole, NO_WORD, 0))?;
+            self.match_pos.try_push(NO_MATCH_POS)?;
             st.prev_dot = 0;
             st.prev_colon = 0;
             st.prev_decl_intro = false;
@@ -962,7 +966,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         self.read_run(at, len, &mut st, tokens.as_mut())?;
         self.delim_stack.clear();
-        self.index_angles();
+        self.index_angles()?;
         if self.saw_allow_attr {
             let view = crate::rules::View {
                 text: self.text,
@@ -972,7 +976,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 local_allows: &[],
                 scope: self.scope,
             };
-            crate::rules::scope_track::index(&view, self.local_allows);
+            crate::rules::scope_track::index(&view, self.local_allows)?;
         }
         Ok(())
     }
@@ -988,8 +992,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return Ok(());
         }
         let Some(tokens) = tokens else {
-            self.lex_run(from, to, st);
-            return Ok(());
+            return self.lex_run(from, to, st);
         };
         let bad = LintError::BadZirUnit { unit: tokens.unit };
         let file_start = tokens.base.checked_add(low_u32(from)).ok_or(bad)?;
@@ -1016,15 +1019,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if crate::index(start) < at {
                 return Err(bad);
             }
-            self.read_zir_trivia(at, crate::index(start), st);
+            self.read_zir_trivia(at, crate::index(start), st)?;
             let kind = word_kind(word);
             if matches!(kind, SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::COMMENT) {
-                self.read_zir_trivia(crate::index(start), crate::index(end), st);
+                self.read_zir_trivia(crate::index(start), crate::index(end), st)?;
             } else if matches!(kind, SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG)
                 || (text.len() > 1 && kind.is_punct())
             {
                 // Grouped operators like `..=` need individual punctuation spans.
-                self.lex_run(crate::index(start), crate::index(end), st);
+                self.lex_run(crate::index(start), crate::index(end), st)?;
             } else {
                 let k = if kind == SyntaxKind::IDENT && (text.starts_with("r#") || text.starts_with("k#")) {
                     K::Raw
@@ -1043,36 +1046,37 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 } else {
                     K::Other
                 };
-                self.push_token(k, start, end, st);
+                self.push_token(k, start, end, st)?;
             }
             at = crate::index(end);
             consumed += 1;
         }
         tokens.words = &tokens.words[consumed..];
         tokens.ranges = &tokens.ranges[consumed..];
-        self.read_zir_trivia(at, to, st);
+        self.read_zir_trivia(at, to, st)?;
         Ok(())
     }
 
     // Whitespace and ordinary comments aren't included in the packed parser words.
     // The lexer distinguishes line comments
     // from `//` inside a block comment, and visits only gaps containing a comment opener.
-    fn read_zir_trivia(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
+    fn read_zir_trivia(&mut self, from: usize, to: usize, st: &mut LexState) -> Result<(), LintError> using alloc: Alloc<'_> {
         if memchr(b'/', &self.bytes[from..to]).is_some() {
-            self.lex_run(from, to, st);
+            self.lex_run(from, to, st)?;
         }
+        Ok(())
     }
 
-    fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
+    fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) -> Result<(), LintError> using alloc: Alloc<'_> {
         if from >= to {
-            return;
+            return Ok(());
         }
         let slice = &self.bytes[from..to];
         if is_ignorable_gap(slice) {
             if memchr(b'/', slice).is_some() {
-                self.scan_gap_comments(from, to);
+                self.scan_gap_comments(from, to)?;
             }
-            return;
+            return Ok(());
         }
         let mut pos = low_u32(from);
         for token in tokenize(&self.text[from..to], FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -1082,18 +1086,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let k = match token.kind {
                 TokenKind::Whitespace | TokenKind::BlockComment { .. } => continue,
                 TokenKind::LineComment { .. } => {
-                    self.line_comment(start, end);
+                    self.line_comment(start, end)?;
                     continue;
                 }
                 TokenKind::Eof => break,
                 kind => token_kind(kind),
             };
-            self.push_token(k, start, end, st);
+            self.push_token(k, start, end, st)?;
         }
+        Ok(())
     }
 
     #[inline]
-    fn push_token(&mut self, k: K, start: u32, end: u32, st: &mut LexState) using alloc: Alloc<'_> {
+    fn push_token(&mut self, k: K, start: u32, end: u32, st: &mut LexState) -> Result<(), LintError> using alloc: Alloc<'_> {
         // The one probe per identifier: its number in the rules' word table, or none.
         let mut trig = 0u64;
         let word = match k {
@@ -1287,7 +1292,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         st.prefix_matches -= 1;
                     }
                     let resume = !loop_body && !item;
-                    self.lex_blocks.push(LexBlock {
+                    self.lex_blocks.try_push(LexBlock {
                         in_loop_body: st.in_loop_body,
                         in_comptime: st.in_comptime,
                         pending_item: st.pending_item && !item,
@@ -1296,7 +1301,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         header: if resume { st.header } else { LoopHeader::None },
                         prefix_matches: if resume { st.prefix_matches } else { 0 },
                         loop_group_depth: st.loop_group_depth,
-                    });
+                    })?;
                     st.in_loop_body |= st.header == LoopHeader::While;
                     st.header = LoopHeader::None;
                     st.prefix_matches = 0;
@@ -1382,11 +1387,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
         // Record O(1) delimiter match positions (`(` `[` `{` <-> `)` `]` `}`).
         let tok_idx = self.toks.len();
-        self.toks.push(Tok::new(start, end, k, word, flags));
-        self.match_pos.push(NO_MATCH_POS);
+        self.toks.try_push(Tok::new(start, end, k, word, flags))?;
+        self.match_pos.try_push(NO_MATCH_POS)?;
         match k {
             K::P(b'(' | b'[' | b'{') => {
-                self.delim_stack.push(low_u32(tok_idx));
+                self.delim_stack.try_push(low_u32(tok_idx))?;
             }
             K::P(close_ch @ (b')' | b']' | b'}')) => {
                 let want_open = match close_ch {
@@ -1422,6 +1427,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             word != NO_WORD && (WORD_CLASS[usize::from(word)] & WC_DECL_INTRO) != 0;
         st.prev_let = word == W_LET;
         st.prev_end = end;
+        Ok(())
     }
 
     fn comptime_fn(&self, fn_at: usize) -> bool {
@@ -1440,17 +1446,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         false
     }
 
-    fn line_comment(&mut self, start: u32, end: u32) using alloc: Alloc<'_> {
-        self.line_comments.push(Span::new(start, end));
+    fn line_comment(&mut self, start: u32, end: u32) -> Result<(), LintError> using alloc: Alloc<'_> {
+        self.line_comments.try_push(Span::new(start, end))?;
         if self.rules.runs(Rule::Allocs) {
             self.cost.add(Rule::Allocs);
             self.alloc_comment(start, end);
         }
+        if let Some(why) = self.refused {
+            return Err(LintError::Refused(why));
+        }
+        Ok(())
     }
 
     /// Records each `//` line comment inside a gap already verified by
     /// `is_ignorable_gap` to contain only ASCII whitespace and `//` line comments.
-    fn scan_gap_comments(&mut self, from: usize, to: usize) using alloc: Alloc<'_> {
+    fn scan_gap_comments(&mut self, from: usize, to: usize) -> Result<(), LintError> using alloc: Alloc<'_> {
         let mut i = from;
         // Bounded: each turn advances `i` past whitespace or one line comment.
         while i < to {
@@ -1459,12 +1469,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 b'/' => {
                     let Some(rest) = self.bytes.get(i + 2..to) else { break };
                     let end = memchr(b'\n', rest).map_or(to, |nl| i + 2 + nl);
-                    self.line_comment(low_u32(i), low_u32(end));
+                    self.line_comment(low_u32(i), low_u32(end))?;
                     i = if end < to { end + 1 } else { to };
                 }
                 _ => break,
             }
         }
+        Ok(())
     }
 
     // ---- token access -------------------------------------------------------------------
@@ -1626,7 +1637,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if flavor.meets(TestBits::ATTR) {
             region.attr_end = region.attr_end.max(span.end);
         }
-        self.regions.push(region);
+        if let Err(blaze_own::Refused { why, .. }) = self.regions.try_push(region) {
+            self.refused.get_or_insert(why);
+        }
     }
 
     #[inline]
@@ -1654,7 +1667,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         &mut self,
         top_level_imports: bool,
         wave1: &mut crate::wave1::Stream<'_, '_>,
-    ) using alloc: Alloc<'_> {
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
         let n = self.toks.len();
         self.enter_import_scope(0, n, false);
         let run_seqs = (self.saw & SAW_SEQ) != 0
@@ -1674,7 +1687,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
         // Item declarations can shadow uses that precede them in the same scope.
         let wrappers = if run_edition && self.rules.runs(Rule::LegacyContainerWrapper) {
-            crate::rules::WrapperLocals::collect(&self.token_view())
+            crate::rules::WrapperLocals::collect(&self.token_view())?
         } else {
             crate::rules::WrapperLocals::new()
         };
@@ -1702,6 +1715,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut vec_runs = crate::autofix::ParallelVecs::default();
         let mut linear_methods = crate::linear_in_loop::LinearMethods::new();
         let mut map_errors = crate::rules::lossy_map_err::Bindings::new();
+        let mut evaluated_until = 0;
         let mut store_bindings = crate::rules::silent_store_error_drop::Bindings::new();
         let mut handles = HandleIndex {
             index_uses: None,
@@ -1717,7 +1731,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut i = 0;
         // Bounded: one turn per token (fuses walk, L1-resident `SEQ_DFA`, `heap_leak`,
         // `unused_mut`, and 20+ module rules into one linear streaming scan).
-        while i < n {
+        let walk_result = 'walk: loop {
+            if let Some(why) = self.refused {
+                break Err(LintError::Refused(why));
+            }
+            if i >= n {
+                break Ok(());
+            }
             #[cfg(test)]
             {
                 assert_eq!(i, self.walk_visits, "walk skipped or revisited token {i}");
@@ -1733,10 +1753,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 });
                 wave1.cap_types = self.cap_types;
-                wave1.token::<WAVE1, WAVE2>(
+                if let Err(error) = wave1.token::<WAVE1, WAVE2>(
                     self.text, self.toks, self.match_pos, i, self.in_use, function_end,
                     self.frames.last().map_or(usize::MAX, |frame| crate::index(frame.open_tok)),
-                );
+                ) {
+                    break Err(error);
+                }
             }
             let before = self.cands.len();
             if run_imports {
@@ -1753,7 +1775,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 continue;
             }
             if run_mut_borrows {
-                self.mut_borrow_event(i, t, &mut mut_borrows);
+                if let Err(error) = self.mut_borrow_event(i, t, &mut mut_borrows) {
+                    break Err(error);
+                }
             }
             if run_io_refs {
                 self.io_ref_event(i, t, &mut io_refs);
@@ -1766,7 +1790,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             while self.cands.len() > before {
                 if let Some(cand) = self.cands.pop() {
-                    deferred.push(cand);
+                    if let Err(error) = deferred.try_push(cand) {
+                        break 'walk Err(error.into());
+                    }
                 }
             }
             let map_call = run_map_err && !t.in_attr()
@@ -1790,7 +1816,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let generic_impl = read_impl_bounds && t.k == K::Ident && t.word() == W_IMPL
                 && !t.in_attr() && !t.after_dot() && !t.after_colons()
                 && self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'));
-            if store_word || err_arm || map_call || map_errors.active() || generic_impl
+            let macro_scope = run_map_err && t.k == K::Ident && !t.in_attr()
+                && i >= module_stream.quoted_until()
+                && ((i < evaluated_until && t.word() == W_USE)
+                    || (self.tok(i + 1).is_some_and(|next| next.k == K::P(b'!'))
+                        && self.str_of(t) == "macro_rules"));
+            if run_map_err && t.k == K::P(b'}') {
+                map_errors.end_macro_scope(i);
+                if let Some(error) = map_errors.refusal() {
+                    break Err(error);
+                }
+            }
+            if store_word || err_arm || map_call || macro_scope || map_errors.active() || generic_impl
                 || run_module_stream || run_edition
             {
                 let view = crate::rules::View {
@@ -1801,17 +1838,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
+                if macro_scope {
+                    let close = self.frames.last().and_then(|frame| view.closing(crate::index(frame.open_tok)));
+                    map_errors.observe_macro_scope(&view, i, close.unwrap_or(usize::MAX));
+                }
                 if map_errors.active() {
                     map_errors.observe(&view, i, t);
+                }
+                if let Some(error) = map_errors.refusal() {
+                    break Err(error);
                 }
                 if (store_word || err_arm) && i >= module_stream.quoted_until() {
                     let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
                     if store_word {
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
                         store_bindings.check_word(&view, i, brace, &mut sink);
                     }
                     if err_arm {
                         crate::rules::swallowed_error_cause::err_arm(&view, i, brace, &mut map_errors);
+                        if let Some(error) = map_errors.refusal() {
+                            break Err(error);
+                        }
                     }
                 }
                 if generic_impl {
@@ -1819,19 +1866,39 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if let Some(body) = end.filter(|&j| view.punct(j, b'{')) {
                         let mask = crate::rules::unchecked_slice_copy_cast::impl_copy_params(&view, i, body);
                         if mask != 0 {
-                            pending_impls.push((body, mask));
+                            if let Err(error) = pending_impls.try_push((body, mask)) {
+                                break Err(error.into());
+                            }
                         }
                     }
                 }
                 if run_module_stream {
-                    module_stream.token(self.rules, &view, self.cands, i, self.in_use);
+                    if let Err(error) = module_stream.token(self.rules, &view, self.cands, i, self.in_use) {
+                        break Err(error);
+                    }
+                }
+                // The unit import pass skips token trees. Track the outermost evaluated
+                // input so its block imports are observed without revisiting ordinary uses.
+                if run_map_err && t.k == K::P(b'!') && !t.in_attr()
+                    && i >= evaluated_until && i >= module_stream.quoted_until()
+                {
+                    if let Some(end) = crate::rules::macro_input_end(&view, i) {
+                        evaluated_until = end + 1;
+                    }
                 }
                 if (map_call || run_edition) && i >= module_stream.quoted_until() {
                     if map_call {
-                        map_errors.check(&view, i, self.rules);
+                        map_errors.check(&view, i, self.rules, self.test_at(t.start));
+                        if let Some(error) = map_errors.refusal() {
+                            break Err(error);
+                        }
                     }
                     if run_edition {
-                        crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use, &wrappers);
+                        if let Err(error) = crate::rules::edition_token(
+                            self.rules, &view, self.cands, self.fix_buf, i, self.in_use, &wrappers,
+                        ) {
+                            break Err(error);
+                        }
                     }
                 }
             }
@@ -1973,7 +2040,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::NoExpectTooManyArgs, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::NoExpectTooManyArgs, alloc };
                         if let Some(next) = crate::rules::no_expect_many_args::check_attr_at(
                             &view, &mut sink, i, &mut next_test,
                         ) {
@@ -2011,7 +2078,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
+                            let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PathBySpelling, alloc };
                             crate::rules::path_by_spelling::check_eq(&view, &mut sink, i);
                         }
                     }
@@ -2039,7 +2106,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                     // Leading `::` resolves directly in the extern prelude.
                                     let bound = if prev.after_colons() { 0 } else { self.battery_bound };
                                     let in_test = self.test_at(prev.start) != TestBits::NONE;
-                                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PreferBstdBattery, alloc };
                                     crate::rules::prefer_bstd_battery::check_qualified_at(
                                         &view, &mut sink, i - 1, in_test, &mut self.battery_reported, bound,
                                     );
@@ -2072,17 +2139,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::FmtIdiom, alloc };
                         crate::rules::fmt_idiom::check_hex_lit(&view, &mut sink, i);
                     }
                 }
                 K::Life | K::Int | K::Float | K::P(_) | K::Other => {}
             }
             i += 1;
-        }
+        };
+        // Release all partial rule state before propagating the first failure.
         let before = if top_level_imports { 0 } else { self.cands.len() };
-        for &binding in mut_borrows.active.iter() {
-            self.finish_mut_borrow(binding);
+        if walk_result.is_ok() {
+            for &binding in mut_borrows.active.iter() {
+                self.finish_mut_borrow(binding);
+            }
         }
         if let Some(index) = mutations {
             index.free();
@@ -2098,13 +2168,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         handles.locals.free();
         mut_borrows.pending.free();
-        self.finish_io_refs(io_refs);
-        self.finish_imports(imports);
-        self.finish_parallel_vecs(vec_runs);
+        if walk_result.is_ok() && self.refused.is_none() {
+            self.finish_io_refs(io_refs);
+            self.finish_imports(imports);
+            self.finish_parallel_vecs(vec_runs);
+        } else {
+            io_refs.free();
+            imports.free();
+        }
         linear_methods.finish();
         while self.cands.len() > before {
             if let Some(cand) = self.cands.pop() {
-                deferred.push(cand);
+                if let Err(blaze_own::Refused { why, .. }) = deferred.try_push(cand) {
+                    self.refused.get_or_insert(why);
+                    break;
+                }
             }
         }
         // Preserve the original group order, then order any additional groups by rule ID.
@@ -2126,11 +2204,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let rank = DEFERRED_RANK[cand.template.rule().index()];
             (rank, cand.range.start, cand.range.end, cand.template.id())
         });
-        self.cands.extend_from_slice(&deferred);
+        let append_result = self.cands.try_extend_from_slice(&deferred);
         deferred.free();
-        map_errors.finish(self.cands);
+        let capture_result = map_errors.finish(self.cands);
         store_bindings.free();
-        module_stream.finish(self.cands);
+        let stream_result = module_stream.finish(self.cands);
+        walk_result?;
+        if let Some(why) = self.refused {
+            return Err(LintError::Refused(why));
+        }
+        append_result?;
+        capture_result?;
+        stream_result?;
         if !top_level_imports && self.rules.runs_any(RuleSet::COMPLEXITY_DENY_MASK) {
             crate::complexity_lint::run_for_pass(
                 self.text,
@@ -2140,6 +2225,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.cands,
             );
         }
+        Ok(())
     }
 
     #[inline]
@@ -2201,7 +2287,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     if let Some(s) = &mut self.sig {
                         s.depth += 1;
                     }
-                    self.frames.push(Frame {
+                    if let Err(blaze_own::Refused { why, .. }) = self.frames.try_push(Frame {
                         import_prefix: None,
                         in_module,
                         assoc,
@@ -2216,7 +2302,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         saved_digest_context: self.scope.has_digest_context,
                         saved_impl_copy_params: self.scope.impl_copy_params,
                         in_sig: true,
-                    });
+                    }) {
+                        self.refused.get_or_insert(why);
+                    }
                     return;
                 }
                 in_is_empty = self.tok(sig.fn_at + 1)
@@ -2232,7 +2320,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 in_const = self.is_word(self.back(at, 1), "const");
                 self.sig = None;
                 if sig.item != u32::MAX {
-                    self.bodies.push(sig.item);
+                    if let Err(blaze_own::Refused { why, .. }) = self.bodies.try_push(sig.item) {
+                        self.refused.get_or_insert(why);
+                        return;
+                    }
                 }
                 Block::Fn
             }
@@ -2244,7 +2335,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.header = None;
         self.header_query = false;
         let import_prefix = self.import_prefix(open_tok);
-        self.frames.push(Frame {
+        if let Err(blaze_own::Refused { why, .. }) = self.frames.try_push(Frame {
             import_prefix,
             in_module: in_module || block == Block::Module,
             assoc: block.container() || (block != Block::Fn && assoc),
@@ -2259,7 +2350,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             saved_digest_context: self.scope.has_digest_context,
             saved_impl_copy_params: self.scope.impl_copy_params,
             in_sig: false,
-        });
+        }) {
+            self.refused.get_or_insert(why);
+            return;
+        }
         // Split modules have already resolved direct use items in their keyed scope.
         let module = block == Block::Module && !self.has_holes;
         let end = self.closing(open_tok).unwrap_or(self.toks.len());
@@ -2413,7 +2507,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             impl_copy_params: self.scope.impl_copy_params,
             context,
         };
-        self.children.push(scope);
+        if let Err(blaze_own::Refused { why, .. }) = self.children.try_push(scope) {
+            self.refused.get_or_insert(why);
+        }
     }
 
     fn on_word(
@@ -2441,7 +2537,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
-                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
+                let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::SharedLock, alloc };
                 crate::rules::shared_lock::check_at(&view, &mut sink, i);
             }
             if self.rules.runs(Rule::Recursion) {
@@ -2473,7 +2569,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                            let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PreferBstdBattery, alloc };
                             crate::rules::prefer_bstd_battery::check_use_at(
                                 &view,
                                 &mut sink,
@@ -2527,7 +2623,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CloneInLoop, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::CloneInLoop, alloc };
                         crate::rules::clone_in_loop::check_at(&view, &mut sink, i);
                     }
                 }
@@ -2550,6 +2646,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             scope: self.scope,
                         };
                         let mut sink = crate::rules::Sink {
+                            refused: &mut self.refused,
                             cands: self.cands,
                             template: Template::IncompleteKeyHashDestructure,
                             alloc,
@@ -2577,7 +2674,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CapabilityShadowed, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::CapabilityShadowed, alloc };
                         if let Some(next) = crate::rules::capability_shadowed::check_fn_at(&view, &mut sink, i) {
                             self.cap_skip_until = next;
                         }
@@ -2595,7 +2692,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::FmtIdiom, alloc };
                         if let Some(next) = crate::rules::fmt_idiom::check_fn_at(&view, &mut sink, i) {
                             self.fmt_skip_until = next;
                         }
@@ -2613,7 +2710,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::StringDispatch, alloc };
                         if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_FN) {
                             self.sd_skip_until = next;
                         }
@@ -2630,7 +2727,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
                         if let Some(next) = crate::rules::parallel_maps::check_fn_at(&view, &mut sink, i) {
                             self.pm_skip_until = next;
                         }
@@ -2660,7 +2757,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::StringDispatch, alloc };
                         if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_IMPL) {
                             self.sd_skip_until = next;
                         }
@@ -2720,7 +2817,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ThreadBoundCache, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::ThreadBoundCache, alloc };
                         if let Some(next) = crate::rules::thread_bound_cache::check_struct_at(&view, &mut sink, i) {
                             self.tbc_skip_until = next;
                         }
@@ -2737,7 +2834,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
                         if let Some(next) = crate::rules::parallel_maps::check_struct_at(&view, &mut sink, i) {
                             self.pm_skip_until = next;
                         }
@@ -2754,7 +2851,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelBuckets, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::ParallelBuckets, alloc };
                         if let Some(next) = crate::rules::parallel_buckets::check_struct_at(&view, &mut sink, i) {
                             self.pb_skip_until = next;
                         }
@@ -2780,7 +2877,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
+                            let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::IndexedSliceLoop, alloc };
                             crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_FOR);
                         }
                     }
@@ -2795,7 +2892,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::IndexedSliceLoop, alloc };
                         crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_WHILE);
                     }
                 }
@@ -2892,7 +2989,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 local_allows: &self.local_allows[..],
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                            let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PreferBstdBattery, alloc };
                             crate::rules::prefer_bstd_battery::check_extern_crate_at(
                                 &view,
                                 &mut sink,
@@ -2940,7 +3037,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             local_allows: &self.local_allows[..],
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::StringDispatch, alloc };
                         let _ = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_MATCH);
                     }
                 }
@@ -3040,7 +3137,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 };
                 let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
                 if i >= quoted_until && !t.in_attr() && (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::DiscardedError, alloc };
                     crate::rules::discarded_error::check_word(
                         &view, i, word_id, brace, rules.runs(Rule::IgnoredFallibleResult), &mut sink,
                     );
@@ -3049,11 +3146,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rules.runs(Rule::HostTargetFact)
                     && !self.scope.marks.has(crate::rules::HOST_GLUE)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::HostTargetFact, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::HostTargetFact, alloc };
                     crate::rules::host_target_fact::check_word(&view, &mut sink, i, word_id);
                 }
                 if (class & WC_MOD_CORE_ASSERT) != 0 && rules.runs(Rule::CoreAssertEq) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CoreAssertEq, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::CoreAssertEq, alloc };
                     crate::rules::core_assert_eq::check_at(&view, &mut sink, i);
                 }
                 if (class & (WC_MOD_SPELLING_KW | WC_MOD_SPELLING_METHOD)) != 0
@@ -3061,16 +3158,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rules.runs(Rule::PathBySpelling)
                     && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PathBySpelling, alloc };
                     crate::rules::path_by_spelling::check_word(&view, &mut sink, i, word_id, class);
                 }
                 if (class & WC_MOD_FREESTANDING) != 0 && rules.runs(Rule::FreestandingBound) {
                     let root_allowed = self.scope.bin_root || self.scope.marks.has(crate::rules::BOUND_ROOT);
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FreestandingBound, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::FreestandingBound, alloc };
                     crate::rules::freestanding_bound::check_word(&view, &mut sink, i, word_id, root_allowed);
                 }
                 if (class & WC_MOD_SHARED_LOCK) != 0 && !t.in_attr() && rules.runs(Rule::SharedLock) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::SharedLock, alloc };
                     crate::rules::shared_lock::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_ALLOC_LOOP) != 0
@@ -3080,14 +3177,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 {
                     let capability = self.capability_constructor(i);
                     let block_close = self.enclosing_brace_end();
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::AllocInLoop, alloc };
                     crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id, capability, block_close);
                 }
                 if (class & WC_MOD_PTR_CHASE) != 0
                     && !t.in_attr()
                     && rules.runs(Rule::PointerChasingCollection)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PointerChasingCollection, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::PointerChasingCollection, alloc };
                     crate::rules::pointer_chasing_collection::check_at(&view, &mut sink, i, word_id);
                 }
                 if (class & WC_MOD_COMPILE_PAT) != 0
@@ -3096,7 +3193,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw_in_loop & SAW_COMPILE_PAT) != 0
                     && rules.runs(Rule::CompileInLoop)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CompileInLoop, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::CompileInLoop, alloc };
                     crate::rules::compile_in_loop::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_ZIP) != 0
@@ -3105,7 +3202,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw & SAW_ZIP) != 0
                     && rules.runs(Rule::ZipTruncating)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ZipTruncating, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::ZipTruncating, alloc };
                     crate::rules::zip_truncating::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_COLLECT) != 0
@@ -3114,7 +3211,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw & SAW_COLLECT) != 0
                     && rules.runs(Rule::CollectThenIter)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CollectThenIter, alloc };
+                    let mut sink = crate::rules::Sink { refused: &mut self.refused, cands: self.cands, template: Template::CollectThenIter, alloc };
                     crate::rules::collect_then_iter::check_at(&view, &mut sink, i);
                 }
             }
@@ -3129,8 +3226,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     #[inline]
     pub(crate) fn push_cand(&mut self, cand: Cand) {
+        if self.refused.is_some() {
+            return;
+        }
         with alloc = self.alloc {
-            self.cands.push(cand);
+            if let Err(blaze_own::Refused { why, .. }) = self.cands.try_push(cand) {
+                self.refused.get_or_insert(why);
+            }
         }
     }
 
@@ -3323,7 +3425,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Cache token positions, not capability resolution. Imports at each
     /// call determine whether handle_at can suggest a sharing method.
     fn declared_handle(
-        &self, index: &mut HandleIndex<'u>, recv: Receiver<'u>, call: usize,
+        &mut self, index: &mut HandleIndex<'u>, recv: Receiver<'u>, call: usize,
     ) -> Option<HandleKind> using alloc: Alloc<'_> {
         if recv.is_field {
             if !index.fields_ready {
@@ -3331,7 +3433,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let Some(name) = self.word(self.tok(k)) else { continue };
                     if let Some(ty) = self.handle_type(k) {
                         if !index.fields.contains_key(name) {
-                            index.fields.insert(name, ty);
+                            if let Err(blaze_own::Refused { why, .. }) = index.fields.try_insert(name, ty) {
+                                self.refused.get_or_insert(why);
+                                return None;
+                            }
                         }
                     }
                 }
@@ -3345,7 +3450,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let ty = self.handle_type(k).or_else(|| self.handle_value(k));
             if let Some(ty) = ty {
                 if !index.locals.get(name).is_some_and(|&(decl, _)| decl >= from) {
-                    index.locals.insert(name, (k, ty));
+                    if let Err(blaze_own::Refused { why, .. }) = index.locals.try_insert(name, (k, ty)) {
+                        self.refused.get_or_insert(why);
+                        return None;
+                    }
                 }
             }
         }
@@ -3480,7 +3588,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let marked = run_rec && self.line_context(t.start).recursion_above != 0;
                 let has_contract = run_unproven && self.fn_has_contract(i);
                 let idx = low_u32(self.fns.len());
-                self.fns.push(FnRec {
+                if let Err(blaze_own::Refused { why, .. }) = self.fns.try_push(FnRec {
                     at: low_u32(i),
                     name: Span::new(n.start, n.end),
                     assoc: self.assoc_now(),
@@ -3488,7 +3596,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     recursive: false,
                     marked,
                     has_contract,
-                });
+                }) {
+                    self.refused.get_or_insert(why);
+                    return;
+                }
                 idx
             } else {
                 u32::MAX
@@ -4066,11 +4177,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Pair candidate type angles once for every rule. Ordinary groups isolate
     /// comparisons from outer types. Only '<' needs a forward link, so reuse
     /// its vacant delimiter slot and the lexer's stack.
-    fn index_angles(&mut self) using alloc: Alloc<'_> {
-        let Some(first) = self.toks.iter().position(|t| t.k == K::P(b'<')) else { return };
+    fn index_angles(&mut self) -> Result<(), LintError> using alloc: Alloc<'_> {
+        let Some(first) = self.toks.iter().position(|t| t.k == K::P(b'<')) else { return Ok(()) };
         for (i, tok) in self.toks.iter().enumerate().skip(first) {
             match tok.k {
-                K::P(b'<') => self.delim_stack.push(low_u32(i)),
+                K::P(b'<') => self.delim_stack.try_push(low_u32(i))?,
                 K::P(b'>') if !self.after_pipe(i + 1) && !self.arrow(i)
                     && !self.token_view().pair(i - 1, b'=', b'>') =>
                 {
@@ -4081,7 +4192,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                K::P(b'(' | b'[' | b'{') => self.delim_stack.push(NO_MATCH_POS),
+                K::P(b'(' | b'[' | b'{') => self.delim_stack.try_push(NO_MATCH_POS)?,
                 // A generic default uses a single '='. The first '=' of
                 // '==' or '=>' invalidates pending angles at this depth.
                 K::P(b'=') if !self.token_view().pair(i, b'=', b'=') && !self.token_view().pair(i, b'=', b'>') => {}
@@ -4099,6 +4210,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
         }
         self.delim_stack.clear();
+        Ok(())
     }
 
     fn closing_angle(&self, open: usize, limit: usize) -> Option<usize> {
@@ -5823,7 +5935,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Accumulate binding agreement once per function/name. An unknown or
     /// conflicting binding permanently rules out an automatic rewrite there.
-    fn record_owner(&self, handles: &mut HandleIndex<'u>, k: usize, token: Tok) using alloc: Alloc<'_> {
+    fn record_owner(&mut self, handles: &mut HandleIndex<'u>, k: usize, token: Tok) using alloc: Alloc<'_> {
         let from = match self.sig {
             Some(sig) => sig.fn_at,
             None => {
@@ -5861,7 +5973,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(_) => return,
             None => owner,
         };
-        handles.owners.insert(key, agreed);
+        if let Err(blaze_own::Refused { why, .. }) = handles.owners.try_insert(key, agreed) {
+            self.refused.get_or_insert(why);
+        }
     }
 
     fn owner_of_type(&self, mut k: usize) -> Option<RenameReceiver> {
@@ -5974,7 +6088,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    fn mut_borrow_event(&mut self, i: usize, tok: Tok, state: &mut MutBorrows<'u>) using alloc: Alloc<'_> {
+    fn mut_borrow_event(&mut self, i: usize, tok: Tok, state: &mut MutBorrows<'u>) -> Result<(), LintError> using alloc: Alloc<'_> {
         match tok.k {
             K::P(b'{' | b'(' | b'[') => {
                 state.delimiter_depth += 1;
@@ -5992,7 +6106,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         if let Some(binding) = state.active.pop() {
                             let name = self.str_of(binding.name);
                             if let Some(previous) = binding.previous {
-                                state.names.insert(name, previous);
+                                let _shadow = state.names.try_insert(name, previous)?;
                             } else {
                                 // No shadowed binding to restore. Only absence matters.
                                 let _removed = state.names.remove(name);
@@ -6007,21 +6121,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 while state.pending.last().is_some_and(|b| b.depth == state.delimiter_depth) {
                     if let Some(mut binding) = state.pending.pop() {
                         binding.depth = state.brace_depth;
-                        binding.previous = state.names.insert(self.str_of(binding.name), state.active.len());
-                        state.active.push(binding);
+                        binding.previous = state.names.try_insert(self.str_of(binding.name), state.active.len())?;
+                        state.active.try_push(binding)?;
                     }
                 }
             }
             K::Ident if tok.word() == W_LET => {
-                let Some(next) = self.tok(i + 1) else { return };
+                let Some(next) = self.tok(i + 1) else { return Ok(()) };
                 let is_mut = next.k == K::Ident && next.word() == W_MUT;
                 let name = if is_mut { self.tok(i + 2) } else { Some(next) };
-                let Some(name) = name.filter(|t| t.k == K::Ident) else { return };
+                let Some(name) = name.filter(|t| t.k == K::Ident) else { return Ok(()) };
                 let spelling = self.str_of(name);
                 if (is_mut || state.names.contains_key(spelling)) && !spelling.starts_with('_')
                     && self.tok(i + 2 + usize::from(is_mut)).is_some_and(|t| matches!(t.k, K::P(b'=' | b':')))
                 {
-                    state.pending.push(MutBinding {
+                    state.pending.try_push(MutBinding {
                         range: Span::new(tok.start, name.end),
                         name,
                         mut_start: next.start,
@@ -6030,14 +6144,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         rebound: false,
                         shadowed: !is_mut,
                         previous: None,
-                    });
+                    })?;
                 }
             }
             K::Ident if !state.active.is_empty() => {
                 let prev = self.back(i, 1);
                 // A declaration is not an assignment to the previous binding.
                 if state.pending.last().is_some_and(|binding| binding.name.start == tok.start) {
-                    return;
+                    return Ok(());
                 }
                 let borrowed = prev.is_some_and(|p| p.k == K::Ident && matches!(p.word(), W_UNIQ | W_MUT))
                     && self.back(i, 2).is_some_and(|p| p.k == K::P(b'&'));
@@ -6056,6 +6170,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
+        Ok(())
     }
 
     fn mut_borrow_assign(&self, i: usize) -> bool {
@@ -6789,7 +6904,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if a.word() == W_FOR {
                     if let (Some(idx), Some(xs)) = (self.tok(j + 1), self.tok(j + 6)) {
                         if let Some(&at) = nearest.get(&(self.str_of(xs), self.str_of(idx))) {
-                            uses.insert(j, at);
+                            if let Err(blaze_own::Refused { why, .. }) = uses.try_insert(j, at) {
+                                self.refused.get_or_insert(why);
+                                break;
+                            }
                         }
                     }
                 }
@@ -6797,7 +6915,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && self.tok(j + 3).is_some_and(|t| t.k == K::P(b']'))
                 {
                     if let Some(b) = self.tok(j + 2).filter(|t| t.k == K::Ident) {
-                        nearest.insert((self.str_of(a), self.str_of(b)), j);
+                        if let Err(blaze_own::Refused { why, .. }) = nearest.try_insert((self.str_of(a), self.str_of(b)), j) {
+                            self.refused.get_or_insert(why);
+                            break;
+                        }
                     }
                 }
             }
@@ -6945,11 +7066,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- the end ------------------------------------------------------------------------
 
-    fn fix_text(&self, text: Run) -> Result<&str, LintError> {
-        let bytes = self.fix_buf.get(text.range()).ok_or(LintError::TooMany)?;
-        core::str::from_utf8(bytes).map_err(|_| LintError::TooMany)
-    }
-
     /// The candidates outside the test code their rule exempts, written out.
     fn emit(&mut self, out: &mut crate::FindingColumns) -> Result<(), LintError> using alloc: Alloc<'_> {
         if self.cands.is_empty() {
@@ -6964,72 +7080,59 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let args_from = count(out.args.len())?;
             if let Some(arg) = c.arg {
-                out.args.push(arg);
+                out.args.try_push(arg)?;
             }
             let args = Run { from: args_from, to: count(out.args.len())? };
             let fixes_from = count(out.fixes.len())?;
+            let edits_from = count(out.edits.len())?;
             match c.plan {
                 Plan::None => {}
                 Plan::Rename { row, name, after } => {
                     let rename = renames[crate::index(row)];
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(name, rename.new)?;
                     if after != u32::MAX {
                         out.push_edit(Span::new(after, after), rename.suffix)?;
                     }
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::Strip { tokens } => {
-                    let edits_from = count(out.edits.len())?;
                     for token in tokens {
                         out.push_edit(token, "")?;
                     }
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::Replace { range, text } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(range, text)?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::ReplaceAndDelete { range, text, delete } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(range, text)?;
                     out.push_edit(delete, "")?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::WrapStartsWith { amp, middle, after_rhs } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(amp, "")?;
                     out.push_edit(middle, ".starts_with(")?;
                     out.push_edit(Span::new(after_rhs, after_rhs), ")")?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::WrapFrom { before_expr, after_expr, as_end, prefix, add_close } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(Span::new(before_expr, before_expr), prefix)?;
                     out.push_edit(Span::new(after_expr, as_end), if add_close { ")" } else { "" })?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::NegateReplace { bang_at, range, text } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(Span::new(bang_at, bang_at), "!")?;
                     out.push_edit(range, text)?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
                 Plan::MoveEffects { delete, at, text } => {
-                    let edits_from = count(out.edits.len())?;
                     out.push_edit(delete, "")?;
-                    out.push_edit(Span::new(at, at), self.fix_text(text)?)?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                    out.push_edit(Span::new(at, at), fix_text(self.fix_buf.as_slice(), text)?)?;
                 }
                 Plan::ReplaceBuf { range, text } => {
-                    let edits_from = count(out.edits.len())?;
-                    out.push_edit(range, self.fix_text(text)?)?;
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                    out.push_edit(range, fix_text(self.fix_buf.as_slice(), text)?)?;
                 }
             }
+            if !matches!(c.plan, Plan::None) {
+                let edits = Run { from: edits_from, to: count(out.edits.len())? };
+                out.fixes.try_push(Fix { edits })?;
+            }
             let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
-            out.list.push(Finding { template: c.template, range: c.range, args, fixes });
+            out.list.try_push(Finding { template: c.template, range: c.range, args, fixes })?;
         }
         Ok(())
     }
@@ -7523,9 +7626,31 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
     base.len() == 12 && base.starts_with("sandbox-") && base.ends_with("exec")
 }
 
+fn fix_text(buf: &[u8], text: Run) -> Result<&str, LintError> {
+    let bytes = buf.get(text.range()).ok_or(LintError::BadFixRange { text, len: buf.len() })?;
+    core::str::from_utf8(bytes).map_err(|cause| LintError::BadFixUtf8 { text, cause })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
+
+    #[test]
+    fn fix_text_distinguishes_bad_ranges_from_split_characters() {
+        use crate::{LintError, Run};
+
+        let buf = "abé".as_bytes();
+        let text = Run { from: 1, to: 3 };
+        let Err(LintError::BadFixUtf8 { text: rejected, cause }) = super::fix_text(buf, text) else {
+            panic!("expected an incomplete UTF-8 sequence");
+        };
+        assert_eq!(rejected, text);
+        assert_eq!(cause.valid_up_to(), 1);
+        assert_eq!(cause.error_len(), None);
+        let past = Run { from: 1, to: 5 };
+        assert_eq!(super::fix_text(buf, past), Err(LintError::BadFixRange { text: past, len: 4 }));
+        assert_eq!(super::fix_text(buf, Run { from: 1, to: 4 }), Ok("bé"));
+    }
 
     #[test]
     fn invalid_public_ranges_select_nothing() {

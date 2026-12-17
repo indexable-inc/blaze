@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionMacroRules,
     name: "blaze-edition-macro-rules",
     lint: "blaze_edition_macro_rules",
-    version: 1,
+    version: 11,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "blaze-edition-macro-rules",

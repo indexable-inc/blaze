@@ -694,9 +694,8 @@ impl Stalled {
         let alloc = cx.alloc();
         let mut steps = crate::scratch_vec::<PendingWhyStep>(alloc);
         let Some(leaf) = cx.why_chain(goal, &mut steps, reads, alloc)? else { return Ok(self.diag) };
-        let limit = |_| CheckError::Limit(Limit::Steps);
-        let start = u32::try_from(c.why.len()).map_err(limit)?;
-        let len = u32::try_from(steps.len()).map_err(limit)?;
+        let start = crate::table_index(c.why.len())?;
+        let len = crate::table_index(steps.len())?;
         start.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
         for step in steps.iter() {
             let goal = match step.goal {
@@ -1036,7 +1035,7 @@ impl LocalWitnesses<'_, '_> {
         let Some(&self_ty) = goal_types.list(args)?.first() else { return Err(unheld()) };
         let PNode::Tuple(list) = goal_types.node(flow)? else { return Err(unheld()) };
         match goal_types.list(list)?.iter().position(|&t| t == self_ty) {
-            Some(i) => u32::try_from(i).map_err(|_: core::num::TryFromIntError| CheckError::Limit(Limit::Steps).into()),
+            Some(i) => crate::table_index(i).map_err(StalledError::Check),
             None => Err(unheld()),
         }
     }

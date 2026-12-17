@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionAsCast,
     name: "blaze-edition-as-cast",
     lint: "blaze_edition_as_cast",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {

@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedIndexInProd,
     name: "unchecked-index-in-prod",
     lint: "unchecked_index_in_prod",
-    version: 2,
+    version: 16,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-index-in-prod",

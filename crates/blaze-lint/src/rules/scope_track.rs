@@ -10,7 +10,7 @@ use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
 /// The lexer has already paired delimiters. Index only units with allow/expect/allow_unsafe tokens,
 /// and allocate only for recognized suppressions. Attribute starts are monotone, so
 /// each rule paints each covered token at most once, even with nested duplicate masks.
-pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc: Alloc<'_> {
+pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) -> Result<(), crate::LintError> using alloc: Alloc<'_> {
     let mut covered = [0usize; RuleMask::BITS];
     let mut inner_end = view.len();
     let mut i = 0;
@@ -86,7 +86,7 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
                 continue;
             }
             if masks.is_empty() {
-                masks.resize(view.len(), RuleMask::EMPTY);
+                masks.try_resize(view.len(), RuleMask::EMPTY)?;
             }
             while let Some(bit) = bits.pop_first() {
                 let id = usize::from(bit);
@@ -110,6 +110,7 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
             }
         }
     }
+    Ok(())
 }
 
 /// Visit direct lint attributes and cfg_attr payloads in token order. Skip each

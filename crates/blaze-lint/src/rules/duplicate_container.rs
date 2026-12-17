@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DuplicateContainer,
     name: "duplicate-container",
     lint: "duplicate_container",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {

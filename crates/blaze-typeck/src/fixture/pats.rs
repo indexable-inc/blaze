@@ -8,7 +8,7 @@ use crate::body::{Arm, BindAnn, BodyPath, Expr, Pat, Segment};
 use crate::ids::{ExprId, List, Mutbl, Name, PatId, PathIdx, Range, ScopeId};
 
 impl Bb {
-    fn push_pat(&mut self, p: Pat) -> PatId {
+    pub(crate) fn push_pat(&mut self, p: Pat) -> PatId {
         let at = ordinal(self.pats.len());
         self.pats.push(p);
         self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
@@ -24,6 +24,14 @@ impl Bb {
     /// `lit` pattern (`true`, `false`, `0`, ...).
     pub fn lit_pat(&mut self, lit: crate::body::Lit) -> PatId {
         self.push_pat(Pat::Lit(lit))
+    }
+
+    /// An unsuffixed pattern literal with its magnitude supplied by lowering.
+    pub fn int_pat_value(&mut self, value: u128) -> Result<PatId, crate::CheckError> {
+        let p = self.lit_pat(crate::body::Lit::Int(None));
+        let key = crate::body::pat_int_key(p)?;
+        self.call_arg_ints.push((key, value));
+        Ok(p)
     }
 
     /// Unit-variant or const path pattern `segments[0]::segments[1]::..`.
@@ -110,6 +118,21 @@ impl Bb {
         }
         let flist = List { start: fstart, len: ordinal(fields.len()) };
         self.push_pat(Pat::Struct { path, fields: flist, rest })
+    }
+
+    /// A typed binding that selects a structural union member.
+    pub fn bind_typed(&mut self, name: &str, ty: crate::portable::PTy) -> PatId {
+        self.bind_typed_sub(name, ty, None)
+    }
+
+    /// A union member binding with an optional payload pattern.
+    pub fn bind_typed_sub(&mut self, name: &str, ty: crate::portable::PTy, sub: Option<PatId>) -> PatId {
+        self.push_pat(Pat::Bind {
+            ann: BindAnn { by_ref: None, mutable: false },
+            name: Name::of(name),
+            sub,
+            ty: Some(ty),
+        })
     }
 
     /// A `mut name` binding.

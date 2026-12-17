@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionProcMacro,
     name: "blaze-edition-proc-macro",
     lint: "blaze_edition_proc_macro",
-    version: 1,
+    version: 11,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "blaze-edition-proc-macro",
@@ -68,7 +68,7 @@ pub(crate) const FN_LIKE: Module = Module {
     template: Template::ProcMacroFnLike,
     name: "proc-macro-fn-like",
     lint: "proc_macro_fn_like",
-    version: 1,
+    version: 11,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "proc-macro-fn-like",
@@ -81,7 +81,7 @@ pub(crate) const NO_MACROS: Module = Module {
     template: Template::NoMacrosInBlazeEdition,
     name: "no-macros-in-blaze-edition",
     lint: "no_macros_in_blaze_edition",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "no-macros-in-blaze-edition",

@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IgnoredFallibleResult,
     name: "ignored-fallible-result",
     lint: "ignored_fallible_result",
-    version: 2,
+    version: 12,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "ignored-fallible-result",

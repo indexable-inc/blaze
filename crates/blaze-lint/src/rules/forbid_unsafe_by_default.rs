@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ForbidUnsafeByDefault,
     name: "forbid-unsafe-by-default",
     lint: "forbid_unsafe_by_default",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "forbid-unsafe-by-default",

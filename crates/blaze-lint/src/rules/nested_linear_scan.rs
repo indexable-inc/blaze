@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::NestedLinearScan,
     name: "nested-linear-scan",
     lint: "nested_linear_scan",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

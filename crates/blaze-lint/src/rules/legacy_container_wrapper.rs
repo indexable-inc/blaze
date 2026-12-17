@@ -9,14 +9,14 @@ use super::{
     item_terminator, legacy_vec_in_blaze_edition::import_entry, module_scopes, scope_track::matching_angle_close,
 };
 use crate::engine::{Cand, K, Plan};
-use crate::{Arg, Rule, Span, Template, TestBits};
+use crate::{Arg, LintError, Rule, Span, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::LegacyContainerWrapper,
     template: Template::LegacyContainerWrapper,
     name: "legacy-container-wrapper",
     lint: "legacy_container_wrapper",
-    version: 8,
+    version: 22,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -88,36 +88,60 @@ impl Locals {
             .is_some_and(|&(k, _, end)| k == key && i < end)
     }
 
-    fn bind_both(&mut self, module: usize, key: u8, start: usize, end: usize) using alloc: Alloc<'_> {
+    fn bind_both(&mut self, module: usize, key: u8, start: usize, end: usize) -> Result<(), LintError> using alloc: Alloc<'_> {
         for namespace in [Namespace::Type, Namespace::Value] {
-            self.ranges.push(((module, namespace, key), start, end));
+            self.ranges.try_push(((module, namespace, key), start, end))?;
         }
+        Ok(())
     }
 
     fn bind_pattern(
         &mut self, view: &View<'_, '_>, module: usize, from: usize, to: usize, start: usize, end: usize,
-    ) using alloc: Alloc<'_> {
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
+        let mut outcome = Ok(());
         each_pattern_name(view, from, to, |at| {
             let key = Self::key(view.path_ident(at));
-            if key != 0 {
+            if key != 0 && outcome.is_ok() {
                 with alloc = alloc {
                     // The binding token itself is never a use, even after a field colon.
                     // Only the value namespace is shadowed once the pattern succeeds.
-                    self.bind_both(module, key, at, at + 1);
-                    self.ranges.push(((module, Namespace::Value, key), start, end));
+                    outcome = self.bind_both(module, key, at, at + 1);
+                    if outcome.is_ok() {
+                        outcome = self.ranges.try_push(((module, Namespace::Value, key), start, end))
+                            .map_err(LintError::from);
+                    }
                 }
             }
         });
+        outcome
     }
 
-    pub(crate) fn collect(view: &View<'_, '_>) -> Self using alloc: Alloc<'_> {
-        let mut names = Self { modules: module_scopes(view), ranges: Vec::new(), extern_aliases: 0 };
-        let mut scopes: Vec<(usize, usize)> = Vec::new();
+    pub(crate) fn collect(view: &View<'_, '_>) -> Result<Self, LintError> using alloc: Alloc<'_> {
+        let local = super::local_macro_masks(view)?;
+        let mut names = Self::new();
+        let mut scopes = Vec::new();
         let mut imports = Vec::new();
+        let result = names.populate(view, &local, &mut scopes, &mut imports);
+        local.free();
+        scopes.free();
+        imports.free();
+        match result {
+            Ok(()) => Ok(names),
+            Err(error) => {
+                names.free();
+                Err(error)
+            }
+        }
+    }
+
+    fn populate(
+        &mut self, view: &View<'_, '_>, local: &super::LocalMacros, scopes: &mut Vec<(usize, usize)>,
+        imports: &mut Vec<(usize, usize, u8, usize, usize)>,
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
+        self.modules = module_scopes(view)?;
         let mut in_use = false;
-        let local = super::local_macro_masks(view);
-        for i in code_tokens(view, &local) {
-            let Some(&module) = names.modules.get(i) else { break };
+        for i in code_tokens(view, local) {
+            let Some(&module) = self.modules.get(i) else { break };
             while scopes.last().is_some_and(|&(_, end)| end <= i) {
                 let _ = scopes.pop();
             }
@@ -147,12 +171,12 @@ impl Locals {
                     let root = path_root(view, i, true).map(|(first, _)| first);
                     if legacy_root(imported) {
                         if alias || root != imported_at {
-                            names.ranges.push(((module, Namespace::Type, key), start, end));
+                            self.ranges.try_push(((module, Namespace::Type, key), start, end))?;
                         }
                     } else if let Some(first) = root.filter(|&first| !alias && legacy_root(view.path_ident(first))) {
-                        imports.push((first, module, key, start, end));
+                        imports.try_push((first, module, key, start, end))?;
                     } else {
-                        names.bind_both(module, key, start, end);
+                        self.bind_both(module, key, start, end)?;
                     }
                 }
             } else if view.is_ident(i, "use") {
@@ -164,23 +188,27 @@ impl Locals {
                 let key = Self::key(view.path_ident(name));
                 if scopes.is_empty() && renamed && legacy_root(view.path_ident(name)) {
                     // A crate-root alias also rebinds `::name` in child modules.
-                    names.extern_aliases |= key;
+                    self.extern_aliases |= key;
                 } else if key != 0 {
-                    names.ranges.push(((module, Namespace::Type, key), start, end));
+                    self.ranges.try_push(((module, Namespace::Type, key), start, end))?;
                 }
             } else if view.punct(i, b'{') {
-                scopes.push((i, view.closing(i).unwrap_or(end)));
+                scopes.try_push((i, view.closing(i).unwrap_or(end)))?;
             } else if matches!(view.ident(i), Some("match" | "for" | "if" | "while")) {
+                let mut outcome = Ok(());
                 control_patterns(view, i, end, |from, to, visible, stop| {
                     with alloc = alloc {
-                        names.bind_pattern(view, module, from, to, visible, stop);
+                        if outcome.is_ok() {
+                            outcome = self.bind_pattern(view, module, from, to, visible, stop);
+                        }
                     }
                 });
+                outcome?;
             } else if view.is_ident(i, "let") && !conditional_let(view, i) {
                 if let Some(semi) = find_stmt_semi(view, i + 1, end) {
                     let Some(eq) = field_separator(view, i + 1, semi, b'=') else { continue };
                     let to = top_colon(view, i + 1, eq).unwrap_or(eq);
-                    names.bind_pattern(view, module, i + 1, to, semi + 1, end);
+                    self.bind_pattern(view, module, i + 1, to, semi + 1, end)?;
                 }
             } else if matches!(view.ident(i), Some("struct" | "enum" | "union" | "mod" | "type" | "trait" | "fn" | "impl" | "const" | "static")) {
                 let mut name = i + 1;
@@ -192,24 +220,28 @@ impl Locals {
                     if view.is_ident(i, "struct") && super::thread_bound_cache::struct_body_or_semi(view, i)
                         .is_some_and(|at| view.punct(at, b'(') || view.punct(at, b';'))
                     {
-                        names.bind_both(module, key, start, end);
+                        self.bind_both(module, key, start, end)?;
                     } else {
                         let namespace = if matches!(view.ident(i), Some("fn" | "const" | "static")) {
                             Namespace::Value
                         } else {
                             Namespace::Type
                         };
-                        names.ranges.push(((module, namespace, key), start, end));
+                        self.ranges.try_push(((module, namespace, key), start, end))?;
                     }
                 }
                 if view.is_ident(i, "fn") {
                     if let Some((open, close, body, stop)) = find_fn_parts(view, i) {
+                        let mut outcome = Ok(());
                         each_part(view, open + 1, close, |from, to| {
                             let Some(colon) = top_colon(view, from, to) else { return };
                             with alloc = alloc {
-                                names.bind_pattern(view, module, from, colon, body, stop);
+                                if outcome.is_ok() {
+                                    outcome = self.bind_pattern(view, module, from, colon, body, stop);
+                                }
                             }
                         });
+                        outcome?;
                     }
                 }
                 if matches!(view.ident(i), Some("fn" | "struct" | "enum" | "union" | "trait" | "impl" | "type")) {
@@ -217,29 +249,30 @@ impl Locals {
                     if let Some(close) = matching_angle_close(view, open) {
                         let stop = item_terminator(view, close + 1, view.is_ident(i, "fn"))
                             .map_or(end, |at| view.closing(at).unwrap_or(at));
+                        let mut outcome = Ok(());
                         each_part(view, open + 1, close, |param, _| {
                             let key = Self::key(view.path_ident(param));
-                            if key != 0 {
-                                with alloc = alloc { names.ranges.push(((module, Namespace::Type, key), open, stop)); }
+                            if key != 0 && outcome.is_ok() {
+                                with alloc = alloc {
+                                    outcome = self.ranges.try_push(((module, Namespace::Type, key), open, stop));
+                                }
                             }
                         });
+                        outcome?;
                     }
                 }
             }
         }
-        local.free();
-        scopes.free();
-        names.index_ranges();
+        self.index_ranges();
         // Imports can precede the local module or alias that owns their path.
-        imports.retain_mut(|(first, ..)| names.root_shadowed(view, *first));
+        imports.retain_mut(|(first, ..)| self.root_shadowed(view, *first));
         if !imports.is_empty() {
             for &(_, module, key, start, end) in imports.iter() {
-                names.bind_both(module, key, start, end);
+                self.bind_both(module, key, start, end)?;
             }
-            names.index_ranges();
+            self.index_ranges();
         }
-        imports.free();
-        names
+        Ok(())
     }
 
     fn root_shadowed(&self, view: &View<'_, '_>, first: usize) -> bool {
@@ -527,15 +560,15 @@ fn type_plan(view: &View<'_, '_>, i: usize, range: Span, text: &'static str) -> 
 
 pub(super) fn check_at(
     view: &View<'_, '_>, cands: &mut Vec<Cand>, i: usize, in_use: bool, locals: &Locals,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     let (kind, replacement) = match view.path_ident(i) {
         Some("LinearGuard") => (0, None),
         Some("GuardedVec" | "CapVec") => (1, Some("bstd::cap::Vec")),
         Some("ABox") => (2, Some("bstd::cap::Box")),
         Some("Vec") if owns_vec(view, i) => (3, Some("bstd::cap::Vec")),
-        Some(_) | None => return,
+        Some(_) | None => return Ok(()),
     };
-    let Some(tok) = view.tok(i) else { return };
+    let Some(tok) = view.tok(i) else { return Ok(()) };
     if !view.scope.blaze_edition || view.safety_allowed(i, RULE.rule) || tok.after_dot()
         || (tok.is_decl_name() && (in_use || i == 0 || !view.is_ident(i - 1, "as")))
         || (i > 0 && matches!(view.ident(i - 1), Some("const" | "static" | "let")))
@@ -543,11 +576,11 @@ pub(super) fn check_at(
             && matches!(view.ident(i - 2), Some("let" | "static")))
         || (view.punct(i + 1, b':') && !view.colons(i + 1))
     {
-        return;
+        return Ok(());
     }
     // A grouped import inherits the path before its opening brace. Resolve
     // that path for ownership, but never replace a prefix shared by siblings.
-    let Some((first, grouped)) = path_root(view, i, in_use) else { return };
+    let Some((first, grouped)) = path_root(view, i, in_use) else { return Ok(()) };
     let absolute = first >= 2 && view.colons(first - 2);
     let is_type = in_use || type_site(view, first);
     if first == i {
@@ -556,10 +589,10 @@ pub(super) fn check_at(
         if absolute || locals.shadows(name, i, namespace)
             || (!is_type && view.colons(i + 1) && locals.shadows(name, i, Namespace::Type))
         {
-            return;
+            return Ok(());
         }
     } else if !legacy_root(view.path_ident(first)) || locals.root_shadowed(view, first) {
-        return;
+        return Ok(());
     }
     let ambiguous_glob = first == i && locals.shadows(Some("*"), i, Namespace::Type);
     let first = if grouped { i } else { first };
@@ -569,7 +602,8 @@ pub(super) fn check_at(
     } else {
         replacement.and_then(|text| type_plan(view, i, range, text)).unwrap_or(Plan::None)
     };
-    cands.push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan });
+    cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan })?;
+    Ok(())
 }
 
 #[cfg(test)]

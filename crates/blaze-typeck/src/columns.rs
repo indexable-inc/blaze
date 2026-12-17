@@ -495,6 +495,16 @@ impl<'a> Checked<'a> {
         self.local_region_owners.get(idx).map(|row| row.1)
     }
 
+    /// The error payload conversion of the desugared `?` match `e`, if non-identity.
+    /// The target is the error union. Ordinary expression adjustments apply to the
+    /// success value and must never see this conversion.
+    pub fn try_adjustment_of(&self, e: ExprId) -> Option<(AdjustKind, PTy)> {
+        let rows = &self.types.try_adjusts;
+        let Ok(at) = rows.column::<0>().binary_search(&e) else { return None };
+        let (_, &kind, &target) = rows.get(at)?;
+        Some((kind, target))
+    }
+
     /// How pattern `p` matches or narrows a structural union, if applicable.
     pub fn union_pat_of(&self, p: PatId) -> Option<UnionPat> {
         let at = self.union_pats.column::<0>().binary_search(&p).ok()?;

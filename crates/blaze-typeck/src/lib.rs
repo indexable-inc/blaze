@@ -163,6 +163,7 @@ pub use rules::smartcast;
 #[cfg(feature = "machine-check")]
 pub use rules::machine_check;
 pub use rules::pattern_domain;
+pub use rules::pod_check;
 pub use rules::verified_by;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};
@@ -675,7 +676,8 @@ fn run_with_reports<'a, 'w, W: World, C: TypeCtx>(
     m.arith_policy = extras.arith_policy;
     m.target_ptr_bits = extras.target_ptr_bits;
     let walked = walk(&mut *m, lints);
-    let log = m.reads.take_log();
+    // Successful walks still ask layout questions during writeback.
+    let mut log = if walked.is_err() || m.reads.holed() { m.reads.take_log() } else { None };
     // A handle the context could not read fails the body by name (rule 20), unless the run met
     // a hole: then it makes no result at all and the next run reads again.
     let unreadable = m.ty.take_malformed();
@@ -704,7 +706,7 @@ fn run_with_reports<'a, 'w, W: World, C: TypeCtx>(
                     core::mem::swap(&mut report.arith_report, m.arith_report.value_mut());
                 }
             }
-            let done = writeback_boxed(m)?;
+            let done = writeback_boxed(m, &mut log)?;
             // The writeback reads too: a handle it could not read fails the body as above.
             match ty.take_malformed() {
                 Some(bad) => Err(CheckError::Malformed(bad)),
@@ -736,8 +738,11 @@ fn machine_boxed<'b, 'w, 'c, 'a, W: World, C: TypeCtx>(
 
 /// [`Machine::writeback`] of a boxed machine, moved out in this frame, not [`run`]'s.
 #[inline(never)]
-fn writeback_boxed<'a, W: World, C: TypeCtx>(m: blaze_own::Box<Machine<'_, '_, '_, 'a, W, C>, Alloc<'a>>) -> Result<Outcome<'a>, CheckError> {
-    blaze_own::Box::into_inner(m).writeback()
+fn writeback_boxed<'a, W: World, C: TypeCtx>(
+    m: blaze_own::Box<Machine<'_, '_, '_, 'a, W, C>, Alloc<'a>>,
+    log: &mut Option<crate::zir::Guarded<'a, AskLog>>,
+) -> Result<Outcome<'a>, CheckError> {
+    blaze_own::Box::into_inner(m).writeback(log)
 }
 
 /// The size of [`run`]'s frame's one machine handle: a pointer and the allocator, never the
@@ -799,8 +804,6 @@ fn walk<'a, W: World, C: TypeCtx>(
     // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
     m.check_match_exhaustiveness()?;
     m.check_wildcard_enum_match()?;
-    // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
-    m.pod_zeroable_adts()?;
     // Address-stability move prohibition for `#[blaze::immovable]` types (rules/immovable.rs).
     m.check_immovable()
 }

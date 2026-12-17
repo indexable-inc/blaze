@@ -91,6 +91,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // (rules/await_impl.rs); before `select_all`, which reports an ambiguous operand.
         self.await_impls()?;
         self.select_all()?;
+        self.check_try_adjustments()?;
         if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
             self.check_named_arguments()?;
             let mut descent = crate::scratch_vec(self.alloc);

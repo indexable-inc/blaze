@@ -211,9 +211,8 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
 /// The call rule for borrow checking.
 pub(crate) type Production = OneRule;
 
-/// Why the one rule did not relate a call (`Form::OneRule`): blaze-borrow's [`Refused`], kept
-/// to what a refusal record orders and hashes by, and the adapter's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Why the rule or its lowering adapter refused the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OneRuleWhy {
     /// A region count that is not known (an opaque's captures not filed, a trait's lifetimes
     /// not answered, a body's type): the node, why, and which count of the call it was.
@@ -227,7 +226,7 @@ pub enum OneRuleWhy {
     Unselected { node: PTy, trait_: ItemKey, why: Unselected },
     /// An input that does not fit its own description (a bug, typed): the node, and which
     /// description it broke (rule 19).
-    Malformed { node: PTy, why: MalformedWhy },
+    Malformed { node: PTy, why: MalformedWhy, cause: Option<Bad> },
     /// A value whose flow origins are not its type's slots (an opaque type, an alias, a trait
     /// object with predicate slots, a fn item with argument slots, a body's type) or not laid
     /// exactly: D156's C3, the flow laying slots, comes first.
@@ -249,9 +248,8 @@ pub enum OneRuleWhy {
     /// RPITIT's target) reads the head of `item`, which is not filed: the need, named
     /// (`crate::Refused::Unmade`, query-answers.md). Never read as "no clause".
     HeadUnmade { item: ItemKey },
-    /// A clause fact the walk asked has no answer: a refused head, a malformed input, two
-    /// answers (`crate::Refused::Fact`).
-    FactRefused(crate::FactRefused),
+    /// A clause fact or body-local input failed. Keep its original typed cause.
+    FactRefused(crate::lower::LowerCause),
 }
 
 /// Which count of a call the one rule could not make ([`OneRuleWhy::Count`]).
@@ -342,10 +340,12 @@ pub enum MalformedWhy {
     FreshSlots,
     /// The adapter: a value's slot range past `u32` (`Lower::value_slots`).
     ValueSlots,
+    Narrowed,
+    LifetimeRead,
 }
 
 impl MalformedWhy {
-    pub const ALL: [MalformedWhy; 20] = [
+    pub const ALL: [MalformedWhy; 22] = [
         MalformedWhy::ColumnLength,
         MalformedWhy::LifetimePast,
         MalformedWhy::LifetimeArgs,
@@ -366,6 +366,8 @@ impl MalformedWhy {
         MalformedWhy::EarlyLifetimeSlot,
         MalformedWhy::FreshSlots,
         MalformedWhy::ValueSlots,
+        MalformedWhy::Narrowed,
+        MalformedWhy::LifetimeRead,
     ];
 
     pub const fn index(self) -> usize {
@@ -390,6 +392,8 @@ impl MalformedWhy {
             Self::EarlyLifetimeSlot => 17,
             Self::FreshSlots => 18,
             Self::ValueSlots => 19,
+            Self::Narrowed => 20,
+            Self::LifetimeRead => 21,
         }
     }
 
@@ -415,6 +419,8 @@ impl MalformedWhy {
             MalformedWhy::EarlyLifetimeSlot => "adapter: an early-bound lifetime with no slot",
             MalformedWhy::FreshSlots => "adapter: fresh slots past u32",
             MalformedWhy::ValueSlots => "adapter: a value's slots past u32",
+            MalformedWhy::Narrowed => "an index outside the target integer range",
+            MalformedWhy::LifetimeRead => "a lifetime parameter read failed",
         }
     }
 
@@ -435,6 +441,8 @@ impl MalformedWhy {
             Bad::NotOfKind => MalformedWhy::NotOfKind,
             Bad::HeaderKids { .. } => MalformedWhy::HeaderKids,
             Bad::StepBound => MalformedWhy::StepBound,
+            Bad::Narrowed(_) | Bad::Index { .. } => MalformedWhy::Narrowed,
+            Bad::LifetimeRead { .. } => MalformedWhy::LifetimeRead,
         }
     }
 }
@@ -481,9 +489,9 @@ impl OneRuleWhy {
             Refused::Shape { a, b, why, .. } => OneRuleWhy::Shape { a, b, why },
             Refused::HigherRanked { node, binder, .. } => OneRuleWhy::HigherRanked { node, binder },
             Refused::Unselected { node, trait_, why, .. } => OneRuleWhy::Unselected { node, trait_, why: Unselected::of(why) },
-            Refused::Malformed { node, what, .. } => OneRuleWhy::Malformed { node, why: MalformedWhy::of(what) },
+            Refused::Malformed { node, what, .. } => OneRuleWhy::Malformed { node, why: MalformedWhy::of(what), cause: Some(what) },
             Refused::Unmade(need) => OneRuleWhy::HeadUnmade { item: need.item },
-            Refused::Fact(why) => OneRuleWhy::FactRefused(why),
+            Refused::Fact(why) => OneRuleWhy::FactRefused(crate::lower::LowerCause::Fact(why)),
         }
     }
 }
@@ -1511,7 +1519,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             self.nested_body_slots(&mut sc.bodies, &mut sc.body_seen, e)?;
             if self.call_body_rows(&mut sc, BodyMode::Signatures, e)? != Some(true) {
-                return self.one_refuse(imp, OneRuleWhy::Malformed { node: tc.ty(), why: MalformedWhy::BodyParamsUnread }, e);
+                return self.one_refuse(imp, OneRuleWhy::Malformed { node: tc.ty(), why: MalformedWhy::BodyParamsUnread, cause: None }, e);
             }
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             for &(ty, at) in operands {
@@ -3328,13 +3336,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             return Ok(());
         }
         if gl.len() != types.len() {
-            return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::ClosureArgCount }, e);
+            return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::ClosureArgCount, cause: None }, e);
         }
         // Each type argument's slots are its positions in this grain (`npos` and the count the
         // rule laid agree), so `origin(p, k)` below is position `k` of argument `p`.
         for (&node, a) in gl.iter().zip(types) {
             if self.npos(node, e)? != a.at.count().get() {
-                return self.one_refuse(item, OneRuleWhy::Malformed { node, why: MalformedWhy::ClosureArgSlots }, e);
+                return self.one_refuse(item, OneRuleWhy::Malformed { node, why: MalformedWhy::ClosureArgSlots, cause: None }, e);
             }
         }
         // The callee's early-bound lifetimes as the rule instanced them (the `lifetimes` run of
@@ -3352,7 +3360,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 continue;
             }
             let Some(o) = lifetimes.nth(j).and_then(|s| col.get(s.index())) else {
-                return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::EarlyLifetimeSlot }, e);
+                return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::EarlyLifetimeSlot, cause: None }, e);
             };
             let _ = inst.insert(Region::Param(i), Some(*o));
             j += 1;
@@ -3367,7 +3375,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     fn fresh_slots(&mut self, col: &mut ScratchVec<Origin, A>, n: u32, item: ItemKey, e: ExprId) -> Result<SlotRange, Refusal> {
         let Ok(start) = u32::try_from(col.len()) else { return self.refuse(Form::Bound, e) };
         let Some(range) = SlotRange::new(Slot::new(start), SlotCount::new(n)) else {
-            return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::FreshSlots }, e);
+            return self.one_refuse(item, OneRuleWhy::Malformed { node: PTy(0), why: MalformedWhy::FreshSlots, cause: None }, e);
         };
         // A short generic argument list can repeat a type with a large scalar arity.
         // Bound the expanded column before issuing any origins for this argument.
@@ -3412,7 +3420,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         }
         let Ok(start) = u32::try_from(col.len()) else { return self.refuse(Form::Bound, e) };
         let Some(at) = SlotRange::new(Slot::new(start), SlotCount::new(n)) else {
-            return self.one_refuse(item, OneRuleWhy::Malformed { node: ty, why: MalformedWhy::ValueSlots }, e);
+            return self.one_refuse(item, OneRuleWhy::Malformed { node: ty, why: MalformedWhy::ValueSlots, cause: None }, e);
         };
         let Ok(width) = usize::try_from(n) else { return self.refuse(Form::Bound, e) };
         let origins = &self.origs[self.origin_range(pi.start, width, e)?];

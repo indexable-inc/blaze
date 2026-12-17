@@ -868,8 +868,8 @@ pub struct CallBounds<'s> {
 pub enum ShapeRefusal {
     /// A type of the table could not be read.
     Unknown { part: u32 },
-    /// The walk went past its bound.
-    Bound { part: u32 },
+    /// A walk limit was reached, or `index` exceeded the shape table width.
+    Bound { part: u32, index: Option<usize> },
     /// An ADT whose head's lifetime count is not known.
     AdtUnknown { part: u32, adt: ItemKey },
     /// An opaque type's captured lifetimes, or a projection's trait and own lifetime
@@ -967,10 +967,10 @@ fn under<'id, A: Allocator + Copy>(
     while let Some(x) = stack.pop() {
         *steps += 1;
         if *steps > MOST_REGION_STEPS {
-            return Err(ShapeRefusal::Bound { part });
+            return Err(ShapeRefusal::Bound { part, index: None });
         }
         let node = tys.node(x).map_err(unread(part))?;
-        n = n.checked_add(own_slots(x, node, arity, part)?).ok_or(ShapeRefusal::Bound { part })?;
+        n = n.checked_add(own_slots(x, node, arity, part)?).ok_or(ShapeRefusal::Bound { part, index: None })?;
         match node {
             PNode::Param(i) => joins.push(i),
             PNode::Tuple(l)
@@ -1016,7 +1016,7 @@ fn queue_args<'id, A: Allocator>(
 ) -> Result<(), ShapeRefusal> {
     let args = tys.list(args).map_err(unread(part))?;
     if args.len() > crate::u32_to_usize(MOST_REGION_STEPS - steps).saturating_sub(stack.len()) {
-        return Err(ShapeRefusal::Bound { part });
+        return Err(ShapeRefusal::Bound { part, index: None });
     }
     for &arg in args.iter().rev() {
         stack.push(cx, arg);
@@ -1033,7 +1033,10 @@ fn own_slots(t: PTy, node: PNode, arity: &dyn Arity, part: u32) -> Result<u32, S
 }
 
 fn shape_index(n: usize, part: u32) -> Result<u32, ShapeRefusal> {
-    u32::try_from(n).map_err(|_: core::num::TryFromIntError| ShapeRefusal::Bound { part })
+    let Ok(index) = u32::try_from(n) else {
+        return Err(ShapeRefusal::Bound { part, index: Some(n) });
+    };
+    Ok(index)
 }
 
 /// Sorts and dedups `joins[lo..]`; its new end.
@@ -1091,7 +1094,7 @@ fn read_shape_in<A: Allocator + Copy>(
         while let Some(t) = stack.pop() {
             steps += 1;
             if steps > MOST_REGION_STEPS {
-                return Err(ShapeRefusal::Bound { part });
+                return Err(ShapeRefusal::Bound { part, index: None });
             }
             let node = tys.node(t).map_err(unread(part))?;
             if output_part {
@@ -1125,7 +1128,7 @@ fn read_shape_in<A: Allocator + Copy>(
             }
             match node {
                 PNode::Ref(_, i) | PNode::OutRef(i) => {
-                    remaining_slots = remaining_slots.checked_sub(1).ok_or(ShapeRefusal::Bound { part })?;
+                    remaining_slots = remaining_slots.checked_sub(1).ok_or(ShapeRefusal::Bound { part, index: None })?;
                     out.marks.push(Mark::Own);
                     stack.push(cx, i);
                 }
@@ -1139,7 +1142,7 @@ fn read_shape_in<A: Allocator + Copy>(
                 }
                 PNode::Adt(_, l) => {
                     let slots = own_slots(t, node, arity, part)?;
-                    remaining_slots = remaining_slots.checked_sub(slots).ok_or(ShapeRefusal::Bound { part })?;
+                    remaining_slots = remaining_slots.checked_sub(slots).ok_or(ShapeRefusal::Bound { part, index: None })?;
                     for _ in 0..slots {
                         out.marks.push(Mark::Own);
                     }
@@ -1152,8 +1155,8 @@ fn read_shape_in<A: Allocator + Copy>(
                     let written =
                         under(cx, tys, l, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
                     let hi = dedup_from(&mut out.joins, lo, part)?;
-                    let regions = written.checked_add(1).ok_or(ShapeRefusal::Bound { part })?;
-                    remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
+                    let regions = written.checked_add(1).ok_or(ShapeRefusal::Bound { part, index: None })?;
+                    remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part, index: None })?;
                     out.marks.push(Mark::Object { lo, hi, regions });
                 }
                 PNode::Param(i) => out.marks.push(Mark::Param(i)),
@@ -1164,8 +1167,8 @@ fn read_shape_in<A: Allocator + Copy>(
                     let written =
                         under(cx, tys, args, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
                     let hi = dedup_from(&mut out.joins, lo, part)?;
-                    let regions = own.checked_add(written).ok_or(ShapeRefusal::Bound { part })?;
-                    remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
+                    let regions = own.checked_add(written).ok_or(ShapeRefusal::Bound { part, index: None })?;
+                    remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part, index: None })?;
                     let opaque = if let PNode::Opaque(k, _) = node { Some(k) } else { None };
                     out.marks.push(Mark::Proj { lo, hi, regions, opaque });
                 }

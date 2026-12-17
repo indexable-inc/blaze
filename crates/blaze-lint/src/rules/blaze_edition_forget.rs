@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionForget,
     name: "blaze-edition-forget",
     lint: "blaze_edition_forget",
-    version: 1,
+    version: 11,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "blaze-edition-forget",

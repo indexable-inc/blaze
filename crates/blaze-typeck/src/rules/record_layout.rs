@@ -285,7 +285,7 @@ pub enum RecordLayoutError {
     /// Caller's allocator refused memory while building layout proof tables.
     AllocFailed,
     Allocation(crate::AllocationCause),
-    FieldIndexOverflow { index: usize },
+    FieldIndexOverflow(blaze_own::blaze_int::Narrowed),
 }
 
 impl fmt::Display for RecordLayoutError {
@@ -360,7 +360,7 @@ impl fmt::Display for RecordLayoutError {
                     "#[repr(blaze_record)] field #{field_index} hit nested ADT cycle or recursion limit"
                 )
             }
-            RecordLayoutError::FieldIndexOverflow { index } => write!(f, "record field index {index} exceeds u32"),
+            RecordLayoutError::FieldIndexOverflow(cause) => write!(f, "record field index overflow, {cause}"),
             RecordLayoutError::Allocation(cause) => write!(f, "record layout allocation failed: {cause}"),
             RecordLayoutError::AllocFailed => {
                 write!(f, "allocator refused memory while computing #[repr(blaze_record)] layout")
@@ -606,7 +606,7 @@ fn align_up_u64(value: u64, align: u32, field_index: u32) -> Result<u64, RecordL
 }
 
 fn record_index(index: usize) -> Result<u32, RecordLayoutError> {
-    u32::try_from(index).map_err(|_: core::num::TryFromIntError| RecordLayoutError::FieldIndexOverflow { index })
+    blaze_own::blaze_int::len32(index).map_err(RecordLayoutError::FieldIndexOverflow)
 }
 
 /// Checks the static layout and soundness of a `#[repr(blaze_record)]` record specification.

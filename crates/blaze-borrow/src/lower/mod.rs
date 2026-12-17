@@ -181,7 +181,7 @@ pub enum ClosureRefused {
 }
 
 /// A form the lowering does not take yet, or a fact it lacks: named, never guessed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     /// A closure expression the lowering did not lay, `why` first (the class a run's notes are
     /// counted by).
@@ -354,6 +354,8 @@ pub enum Form {
     /// variable's type, `Checked::local_ty`, as `closure_value` does.)
     Malformed,
     Bound,
+    /// The builder had no blocks (`blaze_flow::FlowError::Empty`). Other builder
+    /// failures retain their specific error in [`LowerCause::Builder`].
     Builder,
     /// Two locals saved across a suspension with one identity (identity.rs): the builder could
     /// not tell which one a slot holds. The fix is a role of its own for one, in the lowering.
@@ -400,7 +402,7 @@ pub enum Form {
     /// then placeholders, a stricter reading that reads regions the impl ties as unrelated (a
     /// false "a lifetime must outlive another": `get<'a>(x: <Wrap<'a> as Tr>::A) -> &'a u8`):
     /// made only as [`Lowered::coarse`], the body refused by it only if it has a finding.
-    ProjectionUnbound { trait_: ItemKey, why: ProjectionUnbound },
+    ProjectionUnbound { trait_: ItemKey, why: ProjectionUnbound, cause: Option<ProjectionCause> },
     /// A relation STRICTER than Rust's made outside a call's signature: three or more positions
     /// (or two of one value) made equal, or each made to outlive the others, where Rust
     /// relates them one way or through one of them only. `why` says which relation. Made only
@@ -465,7 +467,7 @@ pub enum Unified {
 
 /// Which step of laying a declared projection through its selected impl failed
 /// ([`Form::ProjectionUnbound`]; lib.rs `lay_over_in`, `sig_impl`, `lay_through_impl`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectionUnbound {
     /// No row at the body's root (`Checked::selected_at(root)`) names this trait and name.
     NoRow,
@@ -508,7 +510,7 @@ pub enum ProjectionUnbound {
 /// Which count `lay_over_in` could not make on the way to a declared projection's slots
 /// ([`ProjectionUnbound::SlotsUncounted`]): blaze-borrow `Columns`' `Unknown`, by name, or the
 /// input's column shorter than the counted range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Uncounted {
     /// `Facts::adt(adt)` answered nothing: the body's facts hold no row for an ADT its own
     /// signature names (one the type check normalized away, as `Wrap` in
@@ -523,6 +525,7 @@ pub enum Uncounted {
     Hole,
     /// The region table could not be read at a node.
     Table,
+    Read(blaze_typeck::CheckError),
     Bound,
     Overflow,
     /// The counted range `lo..hi` is past the input's column of `len` slots.
@@ -541,6 +544,7 @@ impl Uncounted {
             Why::BodyType => Uncounted::BodyType,
             Why::Hole => Uncounted::Hole,
             Why::Table => Uncounted::Table,
+            Why::Read(cause) => Uncounted::Read(cause),
             Why::Bound => Uncounted::Bound,
             Why::Overflow => Uncounted::Overflow,
         }
@@ -625,6 +629,41 @@ pub enum AwaitUnrelated {
 pub struct Refusal {
     pub form: Form,
     pub range: Range,
+}
+
+/// A failed input to lowering. Body-local operations use the body owner as the
+/// item in `Form::OneRule`, just like a place count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowerCause {
+    Fact(crate::FactRefused),
+    UnionTags { source: PTy, cause: blaze_own::AllocFailure },
+    Builder(blaze_flow::FlowError),
+    Saved(blaze_flow::Bound),
+    SavedPlan(blaze_flow::Bound),
+    LinearIndex(blaze_own::blaze_int::Narrowed),
+    DropLifetimes { count: u32, cause: core::num::TryFromIntError },
+    LocalCount { count: u32, cause: core::num::TryFromIntError },
+    CaptureDeclared { node: PTy, cause: blaze_typeck::CheckError },
+    CaptureValue { node: PTy, cause: blaze_typeck::CheckError },
+    ClosureInputs { node: PTy, cause: blaze_typeck::CheckError },
+    InteriorNode { node: PTy, cause: blaze_typeck::CheckError },
+    RecordChildren { node: PTy, cause: blaze_typeck::CheckError },
+    TargetChildren { node: PTy, cause: blaze_typeck::CheckError },
+    InteriorRef { node: PTy, cause: blaze_typeck::CheckError },
+    InteriorList(blaze_typeck::CheckError),
+    InteriorTuple(blaze_typeck::CheckError),
+}
+
+impl Refusal {
+    fn failure(callee: ItemKey, range: Range, cause: LowerCause) -> Self {
+        Self { form: Form::OneRule { callee, why: OneRuleWhy::FactRefused(cause) }, range }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionCause {
+    Regions(RegionsUnread),
+    ParameterCount { count: u32, cause: core::num::TryFromIntError },
 }
 
 /// A callee's signature laid as the flow's positions (`Lower::call_laid`): one region per
@@ -1540,6 +1579,80 @@ impl<A: Allocator + Copy> CallDoneScratch<A> {
     }
 }
 
+enum PayloadEvidence {
+    Unknown,
+    Empty,
+    Full,
+    Interval { lo: u128, hi: u128, last: u128 },
+}
+
+#[derive(Clone, Copy)]
+enum TagCoverage {
+    Required,
+    MaybeConsumed,
+    Consumed,
+}
+
+// The allocator-owning Vec drops with the map on every exit, including allocation failure.
+struct PayloadCoverage<A: Allocator> {
+    state: TagCoverage,
+    bits: [u64; 4],
+    intervals: Vec<(u128, u128), A>,
+}
+
+impl<A: Allocator> PayloadCoverage<A> {
+    fn record(
+        &mut self, evidence: PayloadEvidence, limit: usize, range: Range,
+        failed: impl FnOnce(blaze_own::AllocFailure) -> Refusal,
+    ) -> Result<(), Refusal> {
+        let bound = || Refusal { form: Form::Bound, range };
+        let complete = match evidence {
+            PayloadEvidence::Unknown => {
+                self.state = TagCoverage::MaybeConsumed;
+                return Ok(());
+            }
+            PayloadEvidence::Empty => return Ok(()),
+            PayloadEvidence::Full => true,
+            PayloadEvidence::Interval { lo, hi, last } if last <= u128::from(u8::MAX) => {
+                let (Ok(lo), Ok(hi)) = (u8::try_from(lo), u8::try_from(hi)) else { return Err(bound()) };
+                for rank in lo..=hi {
+                    let word = self.bits.get_mut(usize::from(rank / 64)).ok_or_else(bound)?;
+                    *word |= 1u64 << (rank % 64);
+                }
+                let count = self.bits.iter().map(|word| word.count_ones()).sum::<u32>();
+                u128::from(count) == last + 1
+            }
+            PayloadEvidence::Interval { lo: 0, hi, last } if hi == last => true,
+            PayloadEvidence::Interval { lo, hi, last } => {
+                // Sorted disjoint runs have increasing ends. Merge all touching runs at once.
+                let runs = &mut self.intervals;
+                let start = runs.as_slice().partition_point(|&(_, b)| b.saturating_add(1) < lo);
+                let end = runs.as_slice().partition_point(|&(a, _)| a <= hi.saturating_add(1));
+                if start == end {
+                    if runs.len() >= limit {
+                        return Err(bound());
+                    }
+                    runs.try_insert_slice_shift(start, &[(lo, hi)]).map_err(failed)?;
+                } else {
+                    let touching = runs.get_mut(start..end).ok_or_else(bound)?;
+                    let &(_, upper) = touching.last().ok_or_else(bound)?;
+                    let first = touching.first_mut().ok_or_else(bound)?;
+                    *first = (lo.min(first.0), hi.max(upper));
+                    if start + 1 < end {
+                        drop(runs.drain(start + 1..end));
+                    }
+                }
+                runs.as_slice() == [(0, last)]
+            }
+        };
+        // Unknown patterns never erase known ranks or prevent a later proof of completeness.
+        if complete {
+            self.state = TagCoverage::Consumed;
+        }
+        Ok(())
+    }
+}
+
 /// One body's lowering. `R` is the call rule (rule 78, D156: one_call.rs); a lowering named
 /// without it is production's ([`one_call::Production`]).
 struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_call::Production> {
@@ -1559,6 +1672,8 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     npos_memo: ScratchVec<core::cell::Cell<u32>, A>,
     /// Relative slot starts and lengths of aggregate children, shared by all projections.
     child_slots: BTreeMap<PTy, ScratchVec<(u32, u32), A>, A>,
+    /// Original field tags shared by all residual patterns of the same union.
+    union_tags: BTreeMap<PTy, BTreeMap<PTy, u32, A>, A>,
     closure_counts: core::cell::RefCell<BTreeMap<usize, Option<u32>, A>>,
     closure_depth: core::cell::Cell<usize>,
     copy_inline: [core::cell::Cell<(u32, u8)>; INLINE_MEMO],
@@ -1987,8 +2102,16 @@ const MOST_POSITIONS: u32 = 4096;
 
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c, F, A, R> {
     fn take_flow(&mut self, range: Range) -> Result<Flow<A>, Refusal> {
+        use blaze_flow::FlowError;
+
         let b = core::mem::replace(&mut self.b, FlowBuilder::new_in(1, 0, self.alloc));
-        b.finish().map_err(|_| Refusal { form: Form::Builder, range })
+        b.finish().map_err(|cause| match cause {
+            FlowError::Empty => Refusal { form: Form::Builder, range },
+            FlowError::UnfilledBlock(_) | FlowError::NotInBlock | FlowError::Unterminated(_)
+            | FlowError::InvalidStageA | FlowError::InvalidSubsetStatement(_) => {
+                Refusal::failure(self.body.owner, range, LowerCause::Builder(cause))
+            }
+        })
     }
 
     #[inline(never)]
@@ -2057,6 +2180,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             drop_memo,
             npos_memo,
             child_slots: BTreeMap::new_in(alloc),
+            union_tags: BTreeMap::new_in(alloc),
             closure_counts: core::cell::RefCell::new(BTreeMap::new_in(alloc)),
             closure_depth: core::cell::Cell::new(0),
             copy_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, 0u8))),
@@ -2226,9 +2350,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    fn pat_range(&self, p: PatId) -> Range {
+        self.body.pat_ranges.get(p.ix()).copied().unwrap_or(Range { start: 0, end: 0 })
+    }
+
     fn refuse_pat<T>(&self, form: Form, p: PatId) -> Result<T, Refusal> {
-        let range = self.body.pat_ranges.get(p.ix()).copied().unwrap_or(Range { start: 0, end: 0 });
-        Err(Refusal { form, range })
+        Err(Refusal { form, range: self.pat_range(p) })
     }
 
     fn span(&self, e: ExprId) -> Span {
@@ -2976,7 +3103,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             };
                             todo.push(Step::Ty(x, if is_strict { DropMode::Strict } else { DropMode::Glue }));
                         }
-                        let lts = usize::try_from(af.lifetimes).map_err(|_| Refusal { form: Form::Bound, range: range_of(self.body, e) })?;
+                        let lts = usize::try_from(af.lifetimes).map_err(|cause| {
+                            Refusal::failure(k, range_of(self.body, e), LowerCause::DropLifetimes { count: af.lifetimes, cause })
+                        })?;
                         let drop_lts = self.drop_row(self.facts.drop_lifetimes(k), lts, k, DropFact::Lifetimes, e)?;
                         // A `Drop` impl's lifetimes are each observed (RFC 1327) unless
                         // `#[may_dangle]`, which the answerer does not read on lifetimes; for
@@ -5915,7 +6044,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// it only adds findings), noted as `Form::ProjectionUnbound` ([`Lowered::coarse`]): the
     /// body is refused by that name only if it has a finding.
     fn unbound(&self, trait_: ItemKey, why: ProjectionUnbound, e: ExprId) -> Through {
-        self.coarse_step(Form::ProjectionUnbound { trait_, why }, e);
+        self.coarse_step(Form::ProjectionUnbound { trait_, why, cause: None }, e);
         Through::Placeholders
     }
 
@@ -12631,7 +12760,115 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    fn payload_evidence(&self, member: PTy, p: PatId, pattern: Pat, e: ExprId) -> Result<PayloadEvidence, Refusal> {
+        use blaze_typeck::Lit;
+
+        let mut node = self.node(member, e)?;
+        let referenced = matches!(node, PNode::Ref(..));
+        let mut fuel = MOST_POSITIONS;
+        while let PNode::Ref(_, inner) = node {
+            let Some(left) = fuel.checked_sub(1) else { return self.refuse_pat(Form::Bound, p) };
+            fuel = left;
+            node = self.node(inner, e)?;
+        }
+        if let (true, Pat::Lit(Lit::ByteStr(n))) = (referenced, pattern) {
+            if let PNode::Array(_, len) = node {
+                if n == 0 && matches!(self.node(len, e)?, PNode::ConstValue { bits: 0, .. }) {
+                    return Ok(PayloadEvidence::Full);
+                }
+            }
+            return Ok(PayloadEvidence::Empty);
+        }
+        if let (PNode::Bool, Pat::Lit(Lit::Bool(value))) = (node, pattern) {
+            let rank = u128::from(value);
+            return Ok(PayloadEvidence::Interval { lo: rank, hi: rank, last: 1 });
+        }
+
+        let (last, sign) = if matches!(node, PNode::Char) {
+            (0x10ffff - 0x800, 0)
+        } else {
+            let (width, signed) = if let PNode::Int(kind) = node {
+                (kind.bit_width(0), true)
+            } else if let PNode::Uint(kind) = node {
+                (kind.bit_width(0), false)
+            } else if matches!(pattern, Pat::Lit(_) | Pat::NegLit(_))
+                && (matches!(node, PNode::Str | PNode::Float(_))
+                    || (referenced && matches!(pattern, Pat::Lit(Lit::Str | Lit::CStr))))
+            {
+                return Ok(PayloadEvidence::Empty);
+            } else {
+                return Ok(PayloadEvidence::Unknown);
+            };
+            // Without a target width, typeck counts only the wildcard range `..`
+            // toward coverage of usize and isize.
+            if width == 0 {
+                return Ok(if matches!(pattern, Pat::Range { lo: None, hi: None, .. }) {
+                    PayloadEvidence::Full
+                } else {
+                    PayloadEvidence::Empty
+                });
+            }
+            if width > 128 {
+                return self.refuse_pat(Form::Malformed, p);
+            }
+            (u128::MAX >> (128 - width), if signed { 1u128 << (width - 1) } else { 0 })
+        };
+        let rank = |id: PatId| -> Result<Option<u128>, Refusal> {
+            let lit = self.pattern(id)?;
+            if !matches!(lit, Pat::Lit(Lit::Char | Lit::Int(_)) | Pat::NegLit(Lit::Int(_))) {
+                return Ok(None);
+            }
+            // Pattern magnitudes occupy the high half of BodyView's integer column.
+            let Some(key) = (1u32 << 31).checked_add(id.0) else { return self.refuse_pat(Form::Bound, id) };
+            let rows = self.body.call_arg_ints;
+            let Ok(i) = rows.binary_search_by_key(&ExprId(key), |&(key, _)| key) else {
+                if matches!(pattern, Pat::Range { .. }) {
+                    return self.refuse_pat(Form::Malformed, id);
+                }
+                return Ok(None);
+            };
+            let Some(&(_, n)) = rows.get(i) else { return self.refuse_pat(Form::Malformed, id) };
+            let value = if matches!(node, PNode::Char) {
+                // Dense character ranks make U+E000 adjacent to U+D7FF.
+                if !matches!(lit, Pat::Lit(Lit::Char)) {
+                    return self.refuse_pat(Form::Malformed, id);
+                }
+                match n {
+                    0..=0xd7ff => Some(n),
+                    0xe000..=0x10ffff => Some(n - 0x800),
+                    _ => None,
+                }
+            } else if matches!(lit, Pat::NegLit(_)) {
+                sign.checked_sub(n).filter(|_| sign != 0)
+            } else if matches!(lit, Pat::Lit(Lit::Int(_))) {
+                sign.checked_add(n).filter(|&value| value <= last)
+            } else {
+                None
+            };
+            let Some(value) = value else { return self.refuse_pat(Form::Malformed, id) };
+            Ok(Some(value))
+        };
+
+        if let Pat::Range { lo, hi, inclusive } = pattern {
+            let start = match lo { Some(id) => rank(id)?, None => Some(0) };
+            let end = match hi { Some(id) => rank(id)?, None => Some(last) };
+            let (Some(lo), Some(end)) = (start, end) else { return Ok(PayloadEvidence::Unknown) };
+            let exclusive = hi.is_some() && !inclusive;
+            if end < lo || (exclusive && end == lo) {
+                return Ok(PayloadEvidence::Empty);
+            }
+            Ok(PayloadEvidence::Interval { lo, hi: if exclusive { end - 1 } else { end }, last })
+        } else if let Some(value) = rank(p)? {
+            Ok(PayloadEvidence::Interval { lo: value, hi: value, last })
+        } else {
+            // A literal without a magnitude provides no evidence of exhaustion.
+            Ok(PayloadEvidence::Empty)
+        }
+    }
+
     fn match_dispatch(&mut self, e: ExprId, dest: Option<Local>) -> Result<(), Refusal> {
+        use blaze_typeck::UnionPat;
+
         let v = self.pop(e)?;
         let p = self.as_place(v, e)?;
         let arms = if let Expr::Match { arms, .. } = self.expr(e)? {
@@ -12646,6 +12883,154 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.fresh();
             self.vals.push(Val { at: At::Const, ty });
             return Ok(());
+        }
+        // Check original tags in source order before scheduling the arms in reverse.
+        // Only the payload matrix can decide coverage for more complex patterns.
+        if !self.ck.union_pats.is_empty()
+            && arms.iter().any(|arm| matches!(self.ck.union_pat_of(arm.pat), Some(UnionPat::Residual)))
+        {
+            let mut source = v.ty;
+            let mut fuel = MOST_POSITIONS;
+            while let Some((_, inner)) = self.pattern_ref(source)? {
+                let Some(left) = fuel.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                fuel = left;
+                source = inner;
+            }
+            let PNode::Union(original) = self.node(source.ty, e)? else { return self.refuse(Form::Malformed, e) };
+            use blaze_own::{DropWith, Erased, LinearGuard, cap};
+            #[derive(Clone, Copy)]
+            enum Coverage {
+                Union(PTy),
+                Payload { tag: u32, member: PTy },
+            }
+            // Absent keys and partial scalar sets both require a residual member.
+            let mut required_tags = crate::index32(original.len);
+            let mut coverage = BTreeMap::<u32, PayloadCoverage<A>, A>::new_in(self.alloc);
+            let erased = Erased::new(self.alloc);
+            let cap = erased.handle();
+            let mut pending = LinearGuard::new(cap::Vec::new(), move |rows: cap::Vec<(PatId, Coverage)>| {
+                rows.drop_with(cap)
+            });
+            let push = |this: &Self, work: &mut cap::Vec<(PatId, Coverage)>, p, state| {
+                let result = with alloc = cap { work.try_push((p, state)) };
+                result.map_err(|err| Refusal::failure(
+                    this.body.owner, this.pat_range(p), LowerCause::UnionTags { source: source.ty, cause: err.why },
+                ))
+            };
+            for arm in arms {
+                let pat = arm.pat;
+                let kind = self.ck.union_pat_of(pat);
+                if let Some(UnionPat::Residual) = kind {
+                    let PNode::Union(rest) = self.node(self.pattern_type(pat)?, e)? else {
+                        return self.refuse_pat(Form::Malformed, pat);
+                    };
+                    if rest.len < 2 || rest.len >= original.len {
+                        return self.refuse_pat(Form::Malformed, pat);
+                    }
+                    // bind_walk checks strict tag order, so counting required tags
+                    // proves their presence without rescanning the original union.
+                    let mut required = Some(required_tags);
+                    for &member in self.list(rest, e)? {
+                        let tag = self.original_union_tag(source.ty, member, pat)?;
+                        match coverage.get(&tag).map(|row| row.state) {
+                            Some(TagCoverage::Consumed) => return self.refuse_pat(Form::Malformed, pat),
+                            Some(TagCoverage::MaybeConsumed) => {}
+                            None | Some(TagCoverage::Required) => required = required.and_then(|n| n.checked_sub(1)),
+                        }
+                    }
+                    if required != Some(0) {
+                        return self.refuse_pat(Form::Malformed, pat);
+                    }
+                }
+                if arm.guard.is_none() {
+                    // Carry the original tag through @ and | across unguarded arms.
+                    let mut remaining = self.body.pats.len();
+                    push(self, &mut pending, pat, Coverage::Union(source.ty))?;
+                    while let Some((p, state)) = pending.pop() {
+                        let Some(left) = remaining.checked_sub(1) else { return self.refuse_pat(Form::Bound, p) };
+                        remaining = left;
+                        let pattern = self.pattern(p)?;
+                        let union = self.ck.union_pat_of(p);
+                        if let (None, Pat::Or { alts }) = (union, pattern) {
+                            let alternatives = self.body_rows(self.body.pat_lists, alts, e)?;
+                            if alternatives.len() > remaining.saturating_sub(pending.len()) {
+                                return self.refuse_pat(Form::Bound, p);
+                            }
+                            for &alt in alternatives {
+                                push(self, &mut pending, alt, state)?;
+                            }
+                            continue;
+                        }
+                        let (state, sub, irrefutable) = if let (
+                            Coverage::Union(_), Some(UnionPat::Residual), Pat::Bind { sub: Some(inner), .. },
+                        ) = (state, union, pattern)
+                        {
+                            // A nested variant indexes this remainder, even through another @ or |.
+                            (Coverage::Union(self.pattern_type(p)?), Some(inner), false)
+                        } else if let (Coverage::Union(current), Some(UnionPat::Variant(v)), Pat::Bind { sub, .. }) =
+                            (state, union, pattern)
+                        {
+                            let original = (current != source.ty).then_some(source.ty);
+                            let (member, tag) = self.union_variant(TyD::of(current), original, v, p)?;
+                            (Coverage::Payload { tag, member }, sub, sub.is_none())
+                        } else if let (Coverage::Payload { tag, member }, None, Pat::Ref { inner, .. }) =
+                            (state, union, pattern)
+                        {
+                            let PNode::Ref(_, referent) = self.node(member, e)? else {
+                                return self.refuse_pat(Form::Malformed, p);
+                            };
+                            (Coverage::Payload { tag, member: referent }, Some(inner), false)
+                        } else if let (None, Pat::Bind { ty, sub, .. }) = (union, pattern) {
+                            // As in typeck's peel_payload, a typed binding can
+                            // discriminate a union, but only aliases a scalar.
+                            if ty.is_none() || matches!(state, Coverage::Payload { member, .. }
+                                if !matches!(self.node(member, e)?, PNode::Union(_)))
+                            {
+                                (state, sub, sub.is_none())
+                            } else {
+                                (state, None, false)
+                            }
+                        } else {
+                            (state, None, matches!((union, pattern), (None, Pat::Wild)))
+                        };
+                        if let Some(inner) = sub {
+                            push(self, &mut pending, inner, state)?;
+                        } else if let Coverage::Payload { tag, member } = state {
+                            use blaze_own::btree::Entry;
+                            let range = self.pat_range(p);
+                            let failed = |cause| Refusal::failure(
+                                self.body.owner, range, LowerCause::UnionTags { source: source.ty, cause },
+                            );
+                            let row = match coverage.entry(tag) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => entry.try_insert(PayloadCoverage {
+                                    state: TagCoverage::Required,
+                                    bits: [0; 4],
+                                    intervals: Vec::new_in(self.alloc),
+                                }).map_err(|err| failed(err.why))?,
+                            };
+                            if matches!(row.state, TagCoverage::Consumed) {
+                                continue;
+                            }
+                            let evidence = if irrefutable {
+                                PayloadEvidence::Full
+                            } else if union.is_none() && matches!(pattern, Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. }) {
+                                self.payload_evidence(member, p, pattern, e)?
+                            } else {
+                                PayloadEvidence::Unknown
+                            };
+                            let required = matches!(row.state, TagCoverage::Required);
+                            row.record(evidence, self.body.pats.len(), range, failed)?;
+                            if required && !matches!(row.state, TagCoverage::Required) {
+                                let Some(left) = required_tags.checked_sub(1) else {
+                                    return self.refuse_pat(Form::Malformed, p);
+                                };
+                                required_tags = left;
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut binds: ScratchVec<Block, A> = ScratchVec::new_in(self.alloc);
         for _ in arms {
@@ -13029,6 +13414,53 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.bind_walk(p, v, from, BindPass::Whole)
     }
 
+    /// Resolve a local variant to its member and field in the original scrutinee.
+    fn union_variant(&mut self, ty: TyD, source: Option<PTy>, tag: u32, p: PatId) -> Result<(PTy, u32), Refusal> {
+        let root = self.body.root;
+        let (None, PNode::Union(members)) = (ty.wrap, self.node(ty.ty, root)?) else {
+            return self.refuse_pat(Form::Malformed, p);
+        };
+        let Ok(index) = usize::try_from(tag) else {
+            return self.refuse_pat(Form::Malformed, p);
+        };
+        let Some(&member) = self.list(members, root)?.get(index) else {
+            return self.refuse_pat(Form::Malformed, p);
+        };
+        let field = match source {
+            Some(original) => self.original_union_tag(original, member, p)?,
+            None => tag,
+        };
+        Ok((member, field))
+    }
+
+    /// Portable type IDs need not follow union order. Share the source field indices
+    /// between residual validation and nested variant projection.
+    fn original_union_tag(&mut self, source: PTy, member: PTy, p: PatId) -> Result<u32, Refusal> {
+        if !self.union_tags.contains_key(&source) {
+            let root = self.body.root;
+            let PNode::Union(original) = self.node(source, root)? else {
+                return self.refuse_pat(Form::Malformed, p);
+            };
+            let owner = self.body.owner;
+            let range = self.pat_range(p);
+            let failed = |cause| Refusal::failure(owner, range, LowerCause::UnionTags { source, cause });
+            let mut tags = BTreeMap::new_in(self.alloc);
+            for (index, &ty) in self.list(original, root)?.iter().enumerate() {
+                let Ok(tag) = u32::try_from(index) else {
+                    return self.refuse_pat(Form::Bound, p);
+                };
+                if tags.try_insert(ty, tag).map_err(|err| failed(err.why))?.is_some() {
+                    return self.refuse_pat(Form::Malformed, p);
+                }
+            }
+            let _ = self.union_tags.try_insert(source, tags).map_err(|err| failed(err.why))?;
+        }
+        match self.union_tags.get(&source).and_then(|tags| tags.get(&member)) {
+            Some(&tag) => Ok(tag),
+            None => self.refuse_pat(Form::Malformed, p),
+        }
+    }
+
     /// [`Self::bind_pattern_from`] for one pass (pattern_forms.rs [`BindPass`]): the whole
     /// pattern, or a guarded arm's bindings before and after its guard. Its work list also
     /// holds an or-pattern's blocks ([`BindItem`]): each alternative binds in a block of its
@@ -13052,20 +13484,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let i = alias.partition_point(|&(q, _, _)| q < p);
             alias.get(i).filter(|pair| pair.0 == p).map_or(p, |pair| pair.1)
         };
-        let bind_value = |s: &mut Self, p: PatId, place: Place, ty: TyD, lt: TyD, residual: bool| -> Result<(), Refusal> {
+        let bind_value = |s: &mut Self, p: PatId, place: Place, ty: TyD, lt: TyD| -> Result<(), Refusal> {
             let l = s.binding_local(p, lt, first_binding(p))?;
             let lp = s.place_of(l);
             let span = s.pat_span(p);
             s.b.stmt(StmtKind::StorageLive(l), span);
-            if !residual && (ty.wrap.is_some() || !s.same_up_to_alias(ty.ty, lt.ty, root)?) {
-                return s.refuse_pat(Form::BindingMode, p);
-            }
             let op = s.operand(Val { at: At::Place(place), ty }, root)?;
             s.b.assign(lp, op, if p == whole { from.unwrap_or(span) } else { span });
             s.relate(place, lp, lt, root)
         };
         let mut stack: ScratchVec<BindItem, A> = ScratchVec::new_in(self.alloc);
-        stack.push(BindItem::Pat(p, place, v.ty, 0));
+        stack.push(BindItem::Pat(p, place, v.ty, 0, None));
         // Each pattern once, plus each or-pattern's join/start/goto and `@` post-subpattern bind.
         let mut remaining = self.body.pats.len().saturating_mul(5).saturating_add(1);
         while let Some(item) = stack.pop() {
@@ -13073,11 +13502,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse_pat(Form::Bound, whole);
             }
             remaining -= 1;
-            let (p, mut place, mut ty, mut mode) = match item {
-                BindItem::Pat(p, pl, t, m) => (p, pl, t, m),
-                BindItem::BindAfterSub { p, place, ty, is_residual } => {
+            let (p, mut place, mut ty, mut mode, mut source_union) = match item {
+                BindItem::Pat(p, pl, t, m, source) => (p, pl, t, m, source),
+                BindItem::BindAfterSub { p, place, ty } => {
                     let lt = self.binding_ty(p)?;
-                    bind_value(self, p, place, ty, lt, is_residual)?;
+                    bind_value(self, p, place, ty, lt)?;
                     continue;
                 }
                 BindItem::Start(b) => {
@@ -13125,21 +13554,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         }
                     }
                     if let Some(blaze_typeck::UnionPat::Variant(v)) = union_pat {
-                        let (None, PNode::Union(ul)) = (ty.wrap, self.node(ty.ty, root)?) else {
-                            return self.refuse_pat(Form::Malformed, p);
-                        };
-                        let members = self.list(ul, root)?;
-                        let Some(v_idx) = usize::try_from(v).ok() else {
-                            return self.refuse_pat(Form::Malformed, p);
-                        };
-                        let Some(&mt) = members.get(v_idx) else {
-                            return self.refuse_pat(Form::Malformed, p);
-                        };
+                        // Tags index the residual, but loans and lifetime slots belong to
+                        // the original scrutinee. Project its field for the selected member.
+                        let (mt, field) = self.union_variant(ty, source_union, v, p)?;
+                        ty = source_union.take().map_or(ty, TyD::of);
                         let mty = TyD::of(mt);
-                        place = self.project(place, ty, Proj::Field(v), mty, false, root)?;
+                        place = self.project(place, ty, Proj::Field(field), mty, false, root)?;
                         ty = mty;
+                    } else if let Some(blaze_typeck::UnionPat::Residual) = union_pat {
+                        let residual = self.pattern_ref(lt)?.map_or(lt, |(_, inner)| inner);
+                        let (None, PNode::Union(source), PNode::Union(members)) =
+                            (ty.wrap, self.node(ty.ty, root)?, self.node(residual.ty, root)?)
+                        else {
+                            return self.refuse_pat(Form::Malformed, p);
+                        };
+                        // The pattern type records the exact remainder after typeck accounts
+                        // for guards and combined payload coverage, before binding by reference.
+                        if residual.ty != self.pattern_type(p)? || members.len < 2 || members.len >= source.len {
+                            return self.refuse_pat(Form::Malformed, p);
+                        }
+                        // Each narrowing must preserve the current union's order. Nested
+                        // projections still use the original scrutinee's lifetime slots.
+                        let mut previous = None;
+                        for &member in self.list(members, root)? {
+                            let tag = self.original_union_tag(ty.ty, member, p)?;
+                            if matches!(previous, Some(prev) if tag <= prev) {
+                                return self.refuse_pat(Form::Malformed, p);
+                            }
+                            previous = Some(tag);
+                        }
+                        source_union = source_union.or(Some(ty.ty));
+                        ty = residual;
                     }
-                    let is_residual = matches!(union_pat, Some(blaze_typeck::UnionPat::Residual));
                     let by_ref = match ann.by_ref {
                         Some(m) => Some(m),
                         None if ann.mutable => None,
@@ -13156,35 +13602,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         (BindPass::GuardRefs(g), None) => self.guard_ref_binding(p, place, ty, lt, g, first_binding(p))?,
                         (BindPass::GuardMoves, Some(_)) => {}
                         (BindPass::GuardMoves | BindPass::Whole, None) => {
+                            if ty.wrap.is_some() || !self.same_up_to_alias(ty.ty, lt.ty, root)? {
+                                return self.refuse_pat(Form::BindingMode, p);
+                            }
                             if pass == BindPass::GuardMoves {
                                 let first = first_binding(p);
                                 let _ = self.upvar_places.remove(&first);
                             }
+                            // Copy obligations use the original place's lifetime offsets.
+                            let ty = source_union.map_or(ty, TyD::of);
                             // A by-value `x @ sub` must read or borrow the fields in `sub`
                             // before moving the whole place.
                             if sub.is_some() {
-                                stack.push(BindItem::BindAfterSub { p, place, ty, is_residual });
+                                stack.push(BindItem::BindAfterSub { p, place, ty });
                             } else {
-                                bind_value(self, p, place, ty, lt, is_residual)?;
+                                bind_value(self, p, place, ty, lt)?;
                             }
                         }
                         (BindPass::GuardRefs(_) | BindPass::Whole, Some(m)) => {
                             let l = self.binding_local(p, lt, first_binding(p))?;
                             self.b.stmt(StmtKind::StorageLive(l), self.pat_span(p));
-                            if !is_residual {
-                                let PNode::Ref(rm, inner) = self.node(lt.ty, root)? else {
-                                    return self.refuse_pat(Form::BindingMode, p);
-                                };
-                                if rm != m || ty.wrap.is_some() || !self.same_up_to_alias(inner, ty.ty, root)? {
-                                    return self.refuse_pat(Form::BindingMode, p);
-                                }
+                            let PNode::Ref(rm, inner) = self.node(lt.ty, root)? else {
+                                return self.refuse_pat(Form::BindingMode, p);
+                            };
+                            if rm != m || ty.wrap.is_some() || !self.same_up_to_alias(inner, ty.ty, root)? {
+                                return self.refuse_pat(Form::BindingMode, p);
                             }
                             let kind = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
                             self.borrow(place, ty, kind, l, root)?;
                         }
                     }
                     if let Some(s) = sub {
-                        stack.push(BindItem::Pat(s, place, ty, mode));
+                        stack.push(BindItem::Pat(s, place, ty, mode, source_union));
                     }
                 }
                 Pat::Ref { inner, .. } => {
@@ -13192,9 +13641,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         return self.refuse_pat(Form::Malformed, p);
                     };
                     let q = self.project(place, ty, Proj::Deref, it, false, root)?;
-                    stack.push(BindItem::Pat(inner, q, it, 0));
+                    stack.push(BindItem::Pat(inner, q, it, 0, None));
                 }
-                Pat::Or { alts } => self.or_alternatives(p, alts, place, ty, mode, &mut stack, &binds)?,
+                Pat::Or { alts } => self.or_alternatives(p, alts, place, ty, mode, source_union, &mut stack, &binds)?,
                 Pat::Slice { elems, rest } => self.slice_elements(p, elems, rest, place, ty, mode, &mut stack, &binds)?,
                 Pat::Tuple { elems, rest } => {
                     let PNode::Tuple(l) = self.node(ty.ty, root)? else {
@@ -13216,7 +13665,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             continue;
                         }
                         let q = self.project(place, ty, Proj::Field(fi), TyD::of(ft), false, root)?;
-                        stack.push(BindItem::Pat(sp, q, TyD::of(ft), mode));
+                        stack.push(BindItem::Pat(sp, q, TyD::of(ft), mode, None));
                     }
                 }
                 Pat::TupleStruct { elems, rest, .. } => {
@@ -13273,7 +13722,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         }
                         let ft = TyD::of(ft);
                         let q = self.project(place, ty, Proj::Field(fi), ft, false, root)?;
-                        stack.push(BindItem::Pat(sp, q, ft, mode));
+                        stack.push(BindItem::Pat(sp, q, ft, mode, None));
                     }
                 }
             }
@@ -13282,7 +13731,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn pat_span(&self, p: PatId) -> Span {
-        let r = self.body.pat_ranges.get(p.ix()).copied().unwrap_or(Range { start: 0, end: 0 });
+        let r = self.pat_range(p);
         Span { lo: r.start, hi: r.end }
     }
 
@@ -13341,7 +13790,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 Proj::Field(fi)
             };
             let q = self.project(base, ty, proj, ft, f.drop_impl, root)?;
-            stack.push(BindItem::Pat(sp, q, ft, mode));
+            stack.push(BindItem::Pat(sp, q, ft, mode, None));
         }
         Ok(())
     }

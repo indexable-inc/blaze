@@ -35,7 +35,7 @@ use blaze_typeck::regions::Region;
 use blaze_typeck::{CaptureKind, Checked, ExprId, ItemKey, Name, PNode, PTy};
 
 use crate::lower::one_call::{CallRule, CountAt, FactsArity, OneRuleWhy};
-use crate::lower::{Facts, Form, Lower, MOST_POSITIONS, ProjectionUnbound, Refusal, TyD};
+use crate::lower::{Facts, Form, Lower, MOST_POSITIONS, ProjectionCause, ProjectionUnbound, Refusal, TyD};
 
 /// The most body types nested by capture one count walks through (a closure capturing a
 /// closure capturing ...): past it, `Form::Bound` (rule 18), never an unbounded recursion.
@@ -470,7 +470,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         match u.why {
             Why::Bound | Why::Overflow => self.refuse(Form::Bound, e),
             Why::Fact(blaze_typeck::regions::Unknown::AdtLifetimes(_)) => self.refuse(Form::UnknownAdt, e),
-            Why::Fact(_) | Why::BodyType | Why::Hole | Why::Table => self.refuse(Form::OneRule { callee: self.body.owner, why: OneRuleWhy::counted(u, CountAt::Place) }, e),
+            Why::Fact(_) | Why::BodyType | Why::Hole | Why::Table | Why::Read(_) => self.refuse(Form::OneRule { callee: self.body.owner, why: OneRuleWhy::counted(u, CountAt::Place) }, e),
         }
     }
 
@@ -626,7 +626,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 frame.at += dc.len();
                 match dn {
                     PNode::Alias { trait_, .. } if frames.len() >= MAX_IMPL_PROJ_DEPTH => {
-                        self.coarse_step(Form::ProjectionUnbound { trait_, why: ProjectionUnbound::InsideImplValue }, e);
+                        self.coarse_step(Form::ProjectionUnbound { trait_, why: ProjectionUnbound::InsideImplValue, cause: None }, e);
                     }
                     PNode::Alias { trait_, name, .. } => {
                         if let Some((vty, vslots, bound)) = self.through_impl(&heads, trait_, name, d, &mine_mapped, frame.binds.as_ref(), frames.len(), e)? {
@@ -722,7 +722,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             rp.groups.truncate(groups);
                             rp.caps.truncate(caps);
                         }
-                        self.coarse_step(Form::ProjectionUnbound { trait_, why: ProjectionUnbound::ValueUnaligned }, e);
+                        self.coarse_step(Form::ProjectionUnbound { trait_, why: ProjectionUnbound::ValueUnaligned, cause: None }, e);
                         let n = match body.count(b) {
                             Ok(n) => n.get(),
                             Err(u) => return self.uncounted(u, e),
@@ -838,7 +838,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         e: ExprId,
     ) -> Result<ThroughImpl<'b, A>, Refusal> {
         let note = |why: ProjectionUnbound| -> Result<ThroughImpl<'b, A>, Refusal> {
-            self.coarse_step(Form::ProjectionUnbound { trait_, why }, e);
+            self.coarse_step(Form::ProjectionUnbound { trait_, why, cause: None }, e);
             Ok(None)
         };
         let Ok(Kids::List(raw_args)) = heads.kids(d) else { return note(ProjectionUnbound::SelfTypeUnread) };
@@ -921,7 +921,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let ProjectionHeader { self_col, trait_col, value, mut regs, gat_base } =
             match self.projection_header(imp, name, own_len, mine) {
                 Ok(header) => header,
-                Err(why) => return note(why),
+                Err((why, cause)) => {
+                    self.coarse_step(Form::ProjectionUnbound { trait_, why, cause }, e);
+                    return Ok(None);
+                }
             };
         let mut ty_binds: ScratchVec<Option<(PTy, usize, usize)>, A> = ScratchVec::new_in(self.alloc);
         let mut ty_slots: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
@@ -1090,28 +1093,37 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         name: Name,
         own_len: usize,
         mine: &[Option<Region>],
-    ) -> Result<ProjectionHeader<'b, A>, ProjectionUnbound> {
+    ) -> Result<ProjectionHeader<'b, A>, (ProjectionUnbound, Option<ProjectionCause>)> {
         let facts: &'b F = self.facts;
         let regions = facts.regions();
-        let (self_col, trait_col) = regions.impl_header(imp).map_err(|_| ProjectionUnbound::ImplHeaderUnread)?;
-        let value = regions.impl_assoc(imp, name).map_err(|_| ProjectionUnbound::ImplAssocUnread)?;
-        let params = regions.lifetime_params(imp).map_err(|_| ProjectionUnbound::ImplParamsUnread)?;
+        let (self_col, trait_col) = regions.impl_header(imp).map_err(|cause| {
+            (ProjectionUnbound::ImplHeaderUnread, Some(ProjectionCause::Regions(cause)))
+        })?;
+        let value = regions.impl_assoc(imp, name).map_err(|cause| {
+            (ProjectionUnbound::ImplAssocUnread, Some(ProjectionCause::Regions(cause)))
+        })?;
+        let params = regions.lifetime_params(imp).map_err(|cause| {
+            (ProjectionUnbound::ImplParamsUnread, Some(ProjectionCause::Regions(cause)))
+        })?;
         let trait_own: &[Region] = match trait_col {
             Some(tc) => tc.own(),
             None if own_len == 0 => &[],
-            None => return Err(ProjectionUnbound::GatLifetimes),
+            None => return Err((ProjectionUnbound::GatLifetimes, None)),
         };
         let tl = trait_own.len();
-        let gat = mine.get(tl..own_len).ok_or(ProjectionUnbound::GatLifetimes)?;
-        let gat_base = usize::try_from(params.count()).map_err(|_| ProjectionUnbound::SelfRegionUnnumbered)?;
-        let count = gat_base.checked_add(gat.len()).ok_or(ProjectionUnbound::GatLifetimes)?;
+        let gat = mine.get(tl..own_len).ok_or((ProjectionUnbound::GatLifetimes, None))?;
+        let count = params.count();
+        let gat_base = usize::try_from(count).map_err(|cause| {
+            (ProjectionUnbound::SelfRegionUnnumbered, Some(ProjectionCause::ParameterCount { count, cause }))
+        })?;
+        let count = gat_base.checked_add(gat.len()).ok_or((ProjectionUnbound::GatLifetimes, None))?;
         if count > crate::index32(MOST_POSITIONS) {
-            return Err(ProjectionUnbound::GatLifetimes);
+            return Err((ProjectionUnbound::GatLifetimes, None));
         }
         let mut regs = ScratchVec::with_capacity_in(count, self.alloc);
         regs.resize(gat_base, None);
         for (&ir, &dr) in trait_own.iter().zip(mine.iter()) {
-            bind_one_region(&mut regs, ir, dr)?;
+            bind_one_region(&mut regs, ir, dr).map_err(|why| (why, None))?;
         }
         regs.extend_from_slice(gat);
         Ok(ProjectionHeader { self_col, trait_col, value, regs, gat_base })

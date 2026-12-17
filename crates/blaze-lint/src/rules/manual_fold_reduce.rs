@@ -29,7 +29,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualFoldReduce,
     name: "manual-fold-reduce",
     lint: "manual_fold_reduce",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "manual-fold-reduce",

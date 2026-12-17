@@ -121,6 +121,7 @@ pub enum MachineCheckError {
     EmptyMachine,
     /// Machine declared more states than [`MAX_GRAPH_STATES`].
     TooManyStates { count: usize, max: usize },
+    StateNumberOverflow(blaze_own::blaze_int::Narrowed),
     /// Machine declared more transitions than [`MAX_MINIMIZE_EDGES`].
     TooManyTransitions { count: usize, max: usize },
     /// Machine declared more distinct event labels than [`MAX_MACHINE_EVENTS`].
@@ -250,7 +251,8 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         count: spec.states.len(),
         max: MAX_GRAPH_STATES,
     };
-    let state_number = |n: usize| u16::try_from(n).map_err(|_: core::num::TryFromIntError| too_many_states());
+    let state_number = |n: usize| blaze_own::blaze_int::Cast::<usize, u16>::narrow(n)
+        .map_err(MachineCheckError::StateNumberOverflow);
     let state_capacity = |full: blaze_machine::Full<StateId>| MachineCheckError::TooManyStates {
         count: spec.states.len(),
         max: full.cap,

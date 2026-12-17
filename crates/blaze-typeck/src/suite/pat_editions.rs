@@ -312,9 +312,11 @@ fn pattern_peeling_checks_the_last_permitted_reference() {
 fn slice_rest_must_name_an_element_before_counting_fixed_patterns() {
     let mut fx = Fx::new();
     let u = fx.u8();
-    let ty = fx.array(u, 0);
+    let array = fx.array(u, 0);
+    let slice = fx.ty(PNode::Slice(u));
     let unit = fx.unit();
-    let owner = fx.func("inspect", 0, &[ty], unit, Vec::new());
+    let arrays = fx.func("arrays", 0, &[array], unit, Vec::new());
+    let slices = fx.func("slices", 0, &[slice], unit, Vec::new());
     fx.finish();
     let mut b = Bb::new();
     let value = b.param("value");
@@ -323,7 +325,9 @@ fn slice_rest_must_name_an_element_before_counting_fixed_patterns() {
     let stmt = b.let_(pat, None, init);
     let root = b.block(&[stmt], None);
     let alloc = blaze_own::testing::heap().alloc();
-    let mut cx = super::InferCtx::new_in(alloc);
-    let result = super::check_with(&b.view(owner, root), &fx, &mut cx, &super::Needs::new_in(alloc), Plant::None, alloc);
-    assert!(matches!(result, Err(crate::CheckError::Malformed(crate::Malformed::Pat(p))) if p == pat));
+    for owner in [arrays, slices] {
+        let mut cx = super::InferCtx::new_in(alloc);
+        let result = super::check_with(&b.view(owner, root), &fx, &mut cx, &super::Needs::new_in(alloc), Plant::None, alloc);
+        assert!(matches!(result, Err(crate::CheckError::Malformed(crate::Malformed::Pat(p))) if p == pat));
+    }
 }

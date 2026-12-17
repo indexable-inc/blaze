@@ -41,7 +41,7 @@ use crate::world::{ImplPolarity, Shape, World};
 
 /// Only a unique applicable impl can supply the callee.
 #[derive(Clone, Copy)]
-enum Holding {
+pub(super) enum Holding {
     None,
     Unique(ItemKey),
     Ambiguous,
@@ -71,7 +71,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let t = self.ty.list_get(args, 0);
             let t = self.ty.resolve(t)?;
             let Some(shape) = self.shape(t) else { continue };
-            match self.holding_into_future(tr, shape, args)? {
+            match self.holding_impl(tr, shape, args)? {
                 Holding::Unique(imp) => {
                     let Some(iargs) = self.instantiate_impl_at(imp, tr, args)? else {
                         // It matched in the probe: the same unification cannot fail outside it.
@@ -155,7 +155,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// Every impl of `tr` in `shape`'s bucket and the blanket bucket that holds at `args`
     /// (self first), each tried in a probe rolled back.
-    fn holding_into_future(&mut self, tr: ItemKey, shape: Shape, args: TyList) -> Result<Holding, Stop> {
+    pub(super) fn holding_impl(&mut self, tr: ItemKey, shape: Shape, args: TyList) -> Result<Holding, Stop> {
         let mut h = Holding::None;
         let mut earlier: &[ItemKey] = &[];
         for b in crate::impl_tree::impl_buckets(shape) {
@@ -190,7 +190,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// `imp`'s generic arguments, fresh, with its header unified with `args[0]: tr<args[1..]>`;
     /// `None` when it is another trait's, not positive, or does not unify (nothing is rolled
     /// back here: a probe's caller does that).
-    fn instantiate_impl_at(&mut self, imp: ItemKey, tr: ItemKey, args: TyList) -> Result<Option<TyList>, Stop> {
+    pub(super) fn instantiate_impl_at(&mut self, imp: ItemKey, tr: ItemKey, args: TyList) -> Result<Option<TyList>, Stop> {
         let Some(h) = self.reads.impl_header(imp)? else { return Ok(None) };
         if h.trait_ != Some(tr) || h.polarity != ImplPolarity::Positive
             || h.trait_args.list().len.checked_add(1) != Some(self.ty.list_len(args))

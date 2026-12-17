@@ -104,7 +104,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             column: "ADT variants", start: 0, len: 1,
                         }))?;
                         let fields = adt.checked_fields(v)?;
-                        match self.find_adt_field(k, 0, fields, want) {
+                        match self.find_adt_field(k, 0, fields, want)? {
                             Some(at) => {
                                 let &field = fields.get(crate::u32_to_usize(at)).ok_or(CheckError::Malformed(Malformed::List {
                                     column: "ADT fields", start: at, len: 1,
@@ -231,7 +231,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             column: "ADT variants", start: var_idx, len: 1,
                         }))?;
                         let fs = adt.checked_fields(v)?;
-                        match self.find_adt_field(k, var_idx, fs, want) {
+                        match self.find_adt_field(k, var_idx, fs, want)? {
                             Some(_) if adt.kind != AdtKind::Enum && !self.reads.member_visible(k, want)? => {
                                 // E0616: a field the body may not name. Not autoderef's
                                 // case: no later step can have it instead.

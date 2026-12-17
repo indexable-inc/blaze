@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionDerefImpl,
     name: "blaze-edition-deref-impl",
     lint: "blaze_edition_deref_impl",
-    version: 1,
+    version: 11,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "blaze-edition-deref-impl",

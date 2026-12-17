@@ -11,7 +11,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedSymbolUnderscoreStrip,
     name: "unchecked-symbol-underscore-strip",
     lint: "unchecked_symbol_underscore_strip",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-symbol-underscore-strip",
