@@ -33,7 +33,7 @@ use blaze_tokens::{OpenError, Tokens};
 use crate::{
     expansion::Expansion,
     key::CallKey,
-    record::{COLUMNS, RecordError},
+    record::{COLUMNS, RecordColumn, RecordError},
     token_record::{OriginMaps, TokenRecordError},
 };
 
@@ -59,7 +59,15 @@ pub enum KeptError {
     /// Bytes past the set's last column.
     Trailing,
     /// The writer's allocator refused to grow.
-    OutOfMemory,
+    OutOfMemory(blaze_own::AllocFailure),
+    /// A malformed integer in the entry's column.
+    Leb { index: usize, column: RecordColumn, at: usize, error: blaze_leb128::LebError },
+    /// A token's text is invalid at a byte offset relative to the entry's text column.
+    TokenUtf8 { index: usize, at: usize, error: core::str::Utf8Error },
+    /// Invalid text in an asked atom's name or value.
+    AskedUtf8 { field: &'static str, error: core::str::Utf8Error },
+    /// An entry exceeds a stream table limit.
+    Stream { index: usize, error: crate::StreamError },
     /// One of two expansions under `key` did not read back for comparing.
     Unreadable { key: CallKey },
     /// The set's token atom table ([`crate::atoms`]) refused, or refused a token written to it.
@@ -80,6 +88,8 @@ pub enum KeptError {
     TooLarge,
     /// The expansion's tokens make no token record ([`Expansion::token_record`]).
     TokenRecord { error: TokenRecordError },
+    /// The embedded token record cannot start at an aligned offset.
+    TokenAlignment(blaze_format::zero_copy::ZeroCopyError),
     /// The bytes between an entry's columns and its token record are not the zeros written.
     TokenPad,
 }
@@ -92,7 +102,11 @@ impl fmt::Display for KeptError {
             KeptError::Atoms { error } => write!(f, "a kept expansions set whose token atoms are not as written: {error}"),
             KeptError::Table { what, index } => write!(f, "a kept expansions set with {what} (at {index})"),
             KeptError::Trailing => f.write_str("a kept expansions set with bytes past its last column"),
-            KeptError::OutOfMemory => f.write_str("a kept expansions set whose allocator refused to grow"),
+            KeptError::OutOfMemory(error) => write!(f, "allocating a kept expansions set: {error}"),
+            KeptError::Leb { index, column, at, error } => write!(f, "kept entry {index}, {column:?} at byte {at}: {error}"),
+            KeptError::TokenUtf8 { index, at, error } => write!(f, "kept entry {index}, token starting at text byte {at}: {error}"),
+            KeptError::AskedUtf8 { field, error } => write!(f, "a kept cfg atom's {field}: {error}"),
+            KeptError::Stream { index, error } => write!(f, "kept entry {index}: {error}"),
             KeptError::Unreadable { key } => write!(f, "an expansion under call key {:02x?} that did not read back to be compared", key.0.0.get(..8).ok_or(fmt::Error)?),
             KeptError::Short { what } => write!(f, "a kept expansions set cut short in {what}"),
             KeptError::KeyOrder { index } => write!(f, "a kept expansions set whose key {index} is not above the one before"),
@@ -102,6 +116,7 @@ impl fmt::Display for KeptError {
             KeptError::TwoValues { key } => write!(f, "two expansions under one call key {:02x?} with different bytes (rule 21: the key misses an input)", key.0.0.get(..8).ok_or(fmt::Error)?),
             KeptError::TooLarge => f.write_str("a kept expansions set past what its layout counts"),
             KeptError::TokenRecord { error } => write!(f, "a kept expansion whose tokens make no token record: {error}"),
+            KeptError::TokenAlignment(error) => write!(f, "aligning a kept token record: {error:?}"),
             KeptError::TokenPad => f.write_str("a kept expansion whose bytes before its token record are not the zeros written"),
         }
     }
@@ -115,10 +130,6 @@ pub(super) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, KeptError> {
         return Err(KeptError::Short { what: "a 32-bit word" });
     };
     Ok(u32::from_le_bytes([a, b, c, d]))
-}
-
-pub(crate) fn oom<E>(_: E) -> KeptError {
-    KeptError::OutOfMemory
 }
 
 pub(crate) fn narrow(value: usize) -> Result<u32, KeptError> {
@@ -153,7 +164,7 @@ impl<'a> Asked<'a> {
             let bytes = &mut self.bytes.0;
             let additional = ATOM_HEAD + usize::from(name_len) + usize::from(value_len);
             narrow(bytes.len() + additional)?;
-            bytes.try_reserve(additional).map_err(oom)?;
+            bytes.try_reserve(additional).map_err(KeptError::OutOfMemory)?;
             bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
             bytes.extend_from_slice(&name_len.to_le_bytes());
             bytes.extend_from_slice(&value_len.to_le_bytes());
@@ -187,7 +198,7 @@ fn asked_growth_failure_preserves_the_previous_atoms() {
         let before = asked.bytes.0.len();
         fail.fail_at(fail.seen());
         let name = "a longer name that forces a growth beyond the initial allocation";
-        assert!(matches!(asked.push(name, Some("value"), false), Err(KeptError::OutOfMemory)));
+        assert!(matches!(asked.push(name, Some("value"), false), Err(KeptError::OutOfMemory(_))));
         assert_eq!((asked.len(), asked.bytes.0.len()), (1, before));
         asked.push(name, Some("value"), false).expect("retry");
         assert!(AskedIter::checked(&asked.bytes.0, asked.len()).is_ok());
@@ -243,9 +254,9 @@ impl<'e> AskedIter<'e> {
         if answer > 1 || present > 1 || (present == 0 && value_len != 0) {
             return Err(invalid);
         }
-        let text = |part: &'e [u8]| core::str::from_utf8(part).map_err(|_| KeptError::Asked { what: "an atom that is not UTF-8" });
-        let name = text(bytes.get(ATOM_HEAD..ATOM_HEAD + name_len).ok_or(invalid)?)?;
-        let value = text(bytes.get(ATOM_HEAD + name_len..end).ok_or(invalid)?)?;
+        let text = |field, part: &'e [u8]| core::str::from_utf8(part).map_err(|error| KeptError::AskedUtf8 { field, error });
+        let name = text("name", bytes.get(ATOM_HEAD..ATOM_HEAD + name_len).ok_or(invalid)?)?;
+        let value = text("value", bytes.get(ATOM_HEAD + name_len..end).ok_or(invalid)?)?;
         self.bytes = bytes.get(end..).ok_or(invalid)?;
         self.left -= 1;
         Ok(Some(AskedAtom { name, value: (present == 1).then_some(value), answer: answer == 1 }))
@@ -295,7 +306,7 @@ impl<'e> KeptEntry<'e> {
             *place = bytes.get(at..end).ok_or(KeptError::Short { what: "an entry's columns" })?;
             at = end;
         }
-        let tokens_at = align_up(at, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
+        let tokens_at = align_up(at, TOKENS_ALIGN).map_err(KeptError::TokenAlignment)?;
         let tokens_end = tokens_at.checked_add(wide(u32_at(bytes, tokens_len_at)?)).ok_or(KeptError::TooLarge)?;
         let tokens = bytes.get(tokens_at..tokens_end).ok_or(KeptError::Short { what: "an entry's token record" })?;
         if bytes.get(at..tokens_at).ok_or(KeptError::TokenPad)?.iter().any(|&b| b != 0) {
@@ -359,10 +370,10 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
         *len = narrow(column.0.len())?;
         end = end.checked_add(column.0.len()).ok_or(KeptError::TooLarge)?;
     }
-    let tokens_at = align_up(end, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
+    let tokens_at = align_up(end, TOKENS_ALIGN).map_err(KeptError::TokenAlignment)?;
     let total = tokens_at.checked_add(tokens.len()).ok_or(KeptError::TooLarge)?;
     with alloc = alloc {
-        let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc);
+        let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(KeptError::OutOfMemory)?, alloc);
         let out = &mut storage.0;
         out.extend_from_slice(&asked.count.to_le_bytes());
         out.extend_from_slice(&asked_len.to_le_bytes());

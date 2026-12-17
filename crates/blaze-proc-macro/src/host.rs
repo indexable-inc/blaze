@@ -42,10 +42,12 @@ use std::{
 };
 
 use blaze_expand::{Edition, HostAsk, HostError, HostWhy, ProcCall, ProcLimit, Produced, ReadAnswer, ReadKind, Reads};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::Alloc;
 use bstd::sync::PublishOnce;
 
 use crate::{
+    guarded::{Scratch, shared_guard},
     confined_worker::{ConfinedWorkerPool, WORKER_EXPAND_DEADLINE},
     hook::AtomicList,
     module::{Exported, ModuleRecord, SAFETY_MARKER_FILE, sha256_hex},
@@ -481,19 +483,19 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The bytes a `Hash` writes, in order, hashed whole.
+/// Hash each write in order without buffering the settings.
 #[derive(Default)]
-struct Bytes(Vec<u8>);
+struct Bytes(blaze_sha256::Sha256);
 
 impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
-        let digest = blaze_sha256::digest(&self.0);
+        let digest = self.0.finish();
         let [a, b, c, d, e, f, g, h, ..] = digest;
         u64::from_le_bytes([a, b, c, d, e, f, g, h])
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.0.update(bytes);
     }
 }
 
@@ -536,7 +538,7 @@ impl Runtime {
         settings.hash(&mut bytes);
         bytes.write(std::env::consts::ARCH.as_bytes());
         bytes.write(std::env::consts::OS.as_bytes());
-        let code_id = sha256_hex(&bytes.0);
+        let code_id = blaze_hex::Hex(&bytes.0.finish()).to_string();
         Ok(Runtime {
             code_id,
             slots: AtomicList::new(heap.shared()),
@@ -685,16 +687,20 @@ impl Runtime {
     /// `modules`' order.
     pub fn load_all(&self, modules: &[&ModuleRecord], workers: usize) -> Result<Vec<Result<Arc<Loaded>, RuntimeError>>, RuntimeError> {
         let next = AtomicUsize::new(0);
+        let shared = self.heap.shared();
         let worker = || {
-            let mut done = Vec::new();
+            let mut done = shared_guard(blaze_own::cap::Vec::new(), shared);
             loop {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 let Some(module) = modules.get(at) else { return done };
-                done.push((at, self.load(module)));
+                with alloc = shared.local() {
+                    done.0.push((at, self.load(module)));
+                }
             }
         };
-        let mut all: Vec<(usize, Result<Arc<Loaded>, RuntimeError>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+        let mut all = std::thread::scope(|scope| {
+            let alloc = shared.local();
+            let mut handles = GuardedVec::new_in(alloc);
             let mut failure = None;
             for n in 0..workers.clamp(1, modules.len().max(1)) {
                 let handle = std::thread::Builder::new()
@@ -709,11 +715,15 @@ impl Runtime {
                     }
                 }
             }
-            let mut all = Vec::new();
+            let mut all = GuardedVec::with_capacity_in(modules.len(), alloc);
             // Join every worker even after failures so the scope never rethrows a worker panic.
             for handle in handles {
                 match handle.join() {
-                    Ok(done) => all.extend(done),
+                    Ok(mut done) => {
+                        while let Some(entry) = done.0.pop() {
+                            all.push(entry);
+                        }
+                    }
                     Err(payload) => {
                         failure.get_or_insert_with(|| {
                             RuntimeError::Engine(format!("module loader thread panicked: {}", panic_payload_message(&*payload)))
@@ -726,7 +736,7 @@ impl Runtime {
                 None => Ok(all),
             }
         })?;
-        all.sort_by_key(|(at, _)| *at);
+        all.sort_unstable_by_key(|(at, _)| *at);
         Ok(all.into_iter().map(|(_, loaded)| loaded).collect())
     }
 
@@ -910,12 +920,12 @@ pub(crate) struct CallContext {
     pub(crate) sandbox: Sandbox,
     pub(crate) output_limit: usize,
     /// Reply buffer filled by `host_dispatch` and drained by `host_reply`.
-    pub(crate) reply: Vec<u8>,
+    pub(crate) reply: GuardedVec<'static, u8>,
     /// Reply buffer filled by `host_comptime_frame`, kept live until the next `comptime_frame`
     /// call (matching `blaze_comptime_sys::c_export::InprocFrameFn`).
     pub(crate) comptime_reply: crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>>,
     /// Final expansion output frame written once by `host_output`.
-    pub(crate) output: Option<Vec<u8>>,
+    output: Option<Scratch<'static, u8>>,
     /// First fatal host-side stop recorded during the call.
     pub(crate) stop: Option<Stop>,
     pub(crate) server_error: Option<ServerError>,
@@ -926,6 +936,16 @@ pub(crate) struct CallContext {
 }
 
 impl CallContext {
+    fn request_text<'a>(&mut self, field: &str, bytes: &'a [u8]) -> Option<&'a str> {
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                self.stop.get_or_insert_with(|| Stop(format!("{field} is not UTF-8: {error}")));
+                None
+            }
+        }
+    }
+
     fn record_panic(&mut self, payload: Box<dyn std::any::Any + Send>) {
         let msg = panic_payload_message(&*payload);
         self.stop.get_or_insert_with(|| Stop(format!("host callback panicked: {msg}")));
@@ -1029,7 +1049,13 @@ pub(crate) fn output_from_host(ctx: &mut CallContext, slice: &[u8]) {
         ctx.stop = Some(Stop(format!("gave {} bytes of output, more than its {}", slice.len(), ctx.output_limit)));
         return;
     }
-    ctx.output = Some(slice.to_vec());
+    with alloc = ctx.comptime_reply.1 {
+        let mut output = Scratch::new();
+        match output.try_extend_from_slice(slice) {
+            Ok(()) => ctx.output = Some(output),
+            Err(error) => ctx.stop = Some(Stop(format!("copying {} bytes of macro output: {error:?}", slice.len()))),
+        }
+    }
 }
 
 /// `BlazePmHostCallbacks::dispatch` trampoline.
@@ -1132,10 +1158,7 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
             ctx.stop = Some(Stop("null or oversized variable name passed to host env_var".to_owned()));
             return -1;
         };
-        let Ok(name_str) = core::str::from_utf8(name_bytes) else {
-            ctx.stop = Some(Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name_bytes))));
-            return -1;
-        };
+        let Some(name_str) = ctx.request_text("environment variable name", name_bytes) else { return -1 };
         match ctx.sandbox.var(name_str) {
             Ok(Some(value)) => {
                 // SAFETY: Guest guarantees `into` is valid for writes up to `capacity` bytes.
@@ -1249,12 +1272,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
         }
         Call::Args => write_comptime_answer(ctx, &Answer::Words { words: Words::EMPTY }),
         Call::Env { name } => {
-            let Ok(name_str) = core::str::from_utf8(name) else {
-                ctx.stop.get_or_insert_with(|| {
-                    Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name)))
-                });
-                return -1;
-            };
+            let Some(name_str) = ctx.request_text("environment variable name", name) else { return -1 };
             match ctx.sandbox.var(name_str) {
                 Ok(Some(value)) => write_comptime_answer(ctx, &Answer::Value { value: Some(value.as_bytes()) }),
                 Ok(None) => write_comptime_answer(ctx, &Answer::Value { value: None }),
@@ -1265,23 +1283,30 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             }
         }
         Call::EnvAll => {
-            let names = ctx.sandbox.track_env_names();
-            let mut words = Vec::new();
-            for name in &names {
+            let package = ctx.sandbox.track_env_names();
+            let alloc = ctx.comptime_reply.1;
+            let mut words = with alloc = alloc { Scratch::new() };
+            for name in package.env_names() {
                 match ctx.sandbox.var(name) {
                     Ok(Some(val)) => {
                         // Include '=' and the terminating NUL before growing the list.
-                        let size = words.len().checked_add(name.len())
-                            .and_then(|n| n.checked_add(val.len()))
+                        let additional = name.len().checked_add(val.len())
                             .and_then(|n| n.checked_add(2));
-                        if !matches!(size, Some(n) if n <= crate::wide(WireLimits::SHIPPED.most_words)) {
+                        let remaining = crate::wide(WireLimits::SHIPPED.most_words).saturating_sub(words.len());
+                        let Some(additional) = additional.filter(|&n| n <= remaining) else {
                             ctx.stop = Some(Stop("environment list exceeds comptime wire limit".to_owned()));
                             return -1;
+                        };
+                        with alloc = alloc {
+                            if let Err(error) = words.try_reserve(additional) {
+                                ctx.stop = Some(Stop(format!("allocating the environment list: {error:?}")));
+                                return -1;
+                            }
+                            words.extend_from_slice(name.as_bytes());
+                            words.push(b'=');
+                            words.extend_from_slice(val.as_bytes());
+                            words.push(0);
                         }
-                        words.extend_from_slice(name.as_bytes());
-                        words.push(b'=');
-                        words.extend_from_slice(val.as_bytes());
-                        words.push(0);
                     }
                     Ok(None) => {}
                     Err(refused) => {
@@ -1327,10 +1352,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             }
         }
         Call::TrackPath { path } => {
-            let Ok(path_str) = core::str::from_utf8(path) else {
-                ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 path in comptime TrackPath".to_owned()));
-                return -1;
-            };
+            let Some(path_str) = ctx.request_text("comptime TrackPath path", path) else { return -1 };
             if let Err(stop) = ctx.sandbox.track_path(path_str) {
                 ctx.stop.get_or_insert(stop);
                 return -1;
@@ -1338,10 +1360,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             write_comptime_answer(ctx, &Answer::Done)
         }
         Call::TrackEnv { name, .. } => {
-            let Ok(name_str) = core::str::from_utf8(name) else {
-                ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 variable in comptime TrackEnv".to_owned()));
-                return -1;
-            };
+            let Some(name_str) = ctx.request_text("comptime TrackEnv variable", name) else { return -1 };
             if let Err(refused) = ctx.sandbox.var(name_str) {
                 ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
                 return -1;
@@ -1353,7 +1372,12 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             if len > WireLimits::SHIPPED.most_random {
                 write_comptime_answer(ctx, &Answer::Error(SysError::TooLarge))
             } else {
-                let zeros = vec![0u8; crate::wide(len)];
+                let alloc = ctx.comptime_reply.1;
+                let mut zeros = with alloc = alloc { Scratch::new() };
+                if let Err(error) = (with alloc = alloc { zeros.try_resize(crate::wide(len), 0u8) }) {
+                    ctx.stop = Some(Stop(format!("allocating {len} bytes of deterministic entropy: {error:?}")));
+                    return -1;
+                }
                 write_comptime_answer(ctx, &Answer::Random { bytes: &zeros })
             }
         }
@@ -1572,9 +1596,9 @@ impl Runtime {
         package: Arc<Package>,
         limits: Limits,
         mark: &mut crate::parts::Mark<'_>,
-    ) -> Result<(CallContext, Vec<u8>), CallError> {
+    ) -> Result<(CallContext, GuardedVec<'static, u8>), CallError> {
         CallError::check_kind(export.kind, call)?;
-        let mut run_input = Vec::new();
+        let mut run_input = GuardedVec::new_in(self.heap.alloc());
         let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
             if let ServerError::Limit(limit) = error {
                 CallError::Limit { limit, why: error.to_string() }
@@ -1588,7 +1612,7 @@ impl Runtime {
             server,
             sandbox: Sandbox::new(package),
             output_limit: limits.output,
-            reply: Vec::new(),
+            reply: GuardedVec::new_in(self.heap.alloc()),
             comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
             output: None,
             stop: None,
@@ -1626,7 +1650,7 @@ impl Runtime {
             .map_err(&named)?;
 
         let call_result = pool
-            .expand(&mut call_ctx, export.index, &run_input, WORKER_EXPAND_DEADLINE, self.heap.alloc())
+            .expand(&mut call_ctx, export.index, &run_input, WORKER_EXPAND_DEADLINE, self.heap.shared())
             .map_err(|err| named(CallError::Sandbox(err)))?;
 
         let in_call = mark.split();
@@ -1710,7 +1734,7 @@ fn finish_expansion<'a>(
     let outcome = resolve_outcome(call_ctx, export.index, call_result).map_err(&named)?;
     mark.lap(Part::Outcome);
     // Record any tracked environment variables and paths from the bridge server.
-    for tracked in core::mem::take(&mut call_ctx.server.tracked) {
+    for tracked in call_ctx.server.take_tracked() {
         match tracked {
             Tracked::Env(name) => {
                 if let Err(refused) = call_ctx.sandbox.var(&name) {

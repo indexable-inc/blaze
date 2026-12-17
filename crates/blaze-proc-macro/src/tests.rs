@@ -568,7 +568,7 @@ fn an_attribute_without_arguments_gets_an_empty_stream() {
     let item = lex("fn f() {}", EDITION, alloc).expect("the item lexes");
     let empty = blaze_expand::TokenStream::new_in(alloc);
     let served = |kind, attr_args| {
-        let mut run_input = Vec::new();
+        let mut run_input = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         let call = ProcCall { kind, input: &item, attr_args, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
         crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("served");
         run_input
@@ -577,7 +577,7 @@ fn an_attribute_without_arguments_gets_an_empty_stream() {
     assert_eq!(bare, served(ProcKind::Attr, Some(&empty)), "`#[m]` is served as `#[m()]`");
     assert_ne!(bare, served(ProcKind::FnLike, None), "control: one stream, the planted bug, reads differently");
     // Arguments on a call that takes none are refused, not dropped.
-    let mut run_input = Vec::new();
+    let mut run_input = blaze_build_script::guarded::GuardedVec::new_in(alloc);
     let call = ProcCall { kind: ProcKind::Derive, input: &item, attr_args: Some(&empty), file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let refused = crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, alloc, &mut run_input).err();
     assert!(matches!(refused, Some(crate::server::ServerError::ArgumentsOnNonAttribute { kind: ProcKind::Derive })), "{refused:?}");

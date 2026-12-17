@@ -16,6 +16,7 @@ use std::{
 use blaze_build_script::{
     Env, Outputs, OutputsRef,
     env::{DepMetadata, Given, PackageFacts},
+    guarded::GuardedVec,
     key::{CMode, RunLimits},
     probe::Row,
     served::{InPackage, in_package},
@@ -709,7 +710,12 @@ fn script_modules(
     // table itself, independently of the bytes read from the file.
     const MAX_TOKENS: usize = (64 << 20) / core::mem::size_of::<&str>();
     let mut scanner = crate::server::source_tokens(text);
-    let tokens: Vec<&str> = scanner.by_ref().take(MAX_TOKENS).collect();
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("script module scan: {error}")))?;
+    let scratch = blaze_own::Erased::new(&frame);
+    let alloc = scratch.handle();
+    let mut tokens = GuardedVec::new_in(alloc);
+    tokens.extend_from_iter(scanner.by_ref().take(MAX_TOKENS));
     if scanner.next().is_some() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("too many script tokens in {}", file.display())));
     }
@@ -742,8 +748,7 @@ fn script_modules(
                 // Expansion resolves '..' lexically, even when a cancelled
                 // directory does not exist or is a symlink.
                 let root = blaze_expand::ReadRoot { origin: blaze_expand::SourceOrigin::Package, package: "" };
-                let alloc = blaze_own::Erased::new(std::alloc::Global);
-                let parts = blaze_expand::include_target(root, folder, written, alloc.handle()).map_err(|error| {
+                let parts = blaze_expand::include_target(root, folder, written, alloc).map_err(|error| {
                     std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: {decoded}: {error}", file.display()))
                 })?;
                 let path = parts.iter().copied().collect::<PathBuf>();
@@ -765,11 +770,12 @@ fn script_modules(
         }
     }
     rest = tokens.as_slice();
-    let mut paths = Vec::new();
+    let mut paths = GuardedVec::new_in(alloc);
     let mut use_default = true;
-    let mut dirs = vec![module_dir];
+    let mut dirs = GuardedVec::new_in(alloc);
+    dirs.push(module_dir);
     let mut in_inline = false;
-    let mut scopes = Vec::new();
+    let mut scopes = GuardedVec::new_in(alloc);
     // Outer inline scopes retain all their directories. A per-level cap alone
     // permits quadratic growth with deeply nested declarations.
     let mut path_bytes = 64usize << 20;
@@ -826,8 +832,8 @@ fn script_modules(
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
                         format!("too many conditional module paths in {}", file.display())));
                 }
-                let mut children = Vec::new();
-                for literal in paths.drain(..) {
+                let mut children = GuardedVec::new_in(alloc);
+                for &literal in &paths {
                     let mut decoded = String::new();
                     if !blaze_expand::decode_str_literal(literal, |ch| decoded.push(ch)) {
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid #[path] in {}", file.display())));
@@ -841,6 +847,7 @@ fn script_modules(
                         }
                     }
                 }
+                paths.clear();
                 if use_default {
                     for dir in &dirs {
                         if *delimiter == "{" {
@@ -1282,8 +1289,9 @@ fn select_module(
     sorted.sort_unstable();
     let lines = [format!("name {name}"), format!("version {version}"), format!("features {}", sorted.join(","))];
 
-    let mut exact_matches = Vec::new();
-    let mut fallback_matches = Vec::new();
+    let scratch = blaze_own::Erased::new(sorted.allocator());
+    let mut exact_matches = GuardedVec::new_in(scratch.handle());
+    let mut fallback_matches = GuardedVec::new_in(scratch.handle());
 
     for (dir, identity) in records(store)? {
         let first_line = identity.lines().next();
@@ -1564,7 +1572,10 @@ pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitI
 fn checked_links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Result<Vec<(UnitId, &'g str, bool)>, UnitScriptError> {
     let mut found = BTreeMap::<UnitId, (&'g str, bool)>::new();
     let target = served(graph, script).and_then(|id| graph.units.get(id.index()));
-    let mut stack: Vec<_> = inputs_of(graph, target)?.into_iter().map(|(unit, links)| (unit, links, true)).collect();
+    let direct = inputs_of(graph, target)?;
+    let scratch = blaze_own::Erased::new(direct.allocator());
+    let mut stack = GuardedVec::new_in(scratch.handle());
+    stack.extend_from_iter(direct.iter().map(|&(unit, links)| (unit, links, true)));
     if stack.is_empty() {
         return Ok(Vec::new());
     }
@@ -1574,7 +1585,7 @@ fn checked_links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Result
             Some(seen) => seen.1 |= direct,
             None => {
                 found.insert(unit, (links, direct));
-                stack.extend(inputs_of(graph, index.get(&unit).copied())?.into_iter().map(|(up, links)| (up, links, false)));
+                stack.extend_from_iter(inputs_of(graph, index.get(&unit).copied())?.into_iter().map(|(up, links)| (up, links, false)));
             }
         }
     }
@@ -1602,8 +1613,11 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
             return Err(missing(run.script, run.links));
         }
     }
-    let mut ids = Vec::new();
-    for (input, links, direct) in checked_links_closure(graph, script)? {
+    let closure = checked_links_closure(graph, script)?;
+    let scratch = blaze_own::Erased::new(closure.allocator());
+    let alloc = scratch.handle();
+    let mut ids = GuardedVec::with_capacity_in(given.len(), alloc);
+    for &(input, links, direct) in &closure {
         if !runs.get(&input).map_or(false, |run| run.links == links && run.direct == direct) {
             return Err(missing(input, links));
         }
@@ -1620,11 +1634,7 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
         return Ok(ServedLinks { deps: Vec::new(), producers: Vec::new() });
     }
     let index = served_index(graph);
-    let mut inputs: Vec<Vec<UnitId>> = Vec::new();
-    for id in &ids {
-        inputs.push(inputs_of(graph, index.get(id).copied())?.into_iter().map(|(up, _)| up).collect());
-    }
-    let order = order_after(&ids, &inputs).map_err(|_| UnitScriptError::LinksCycle { package: package(unit) })?;
+    let order = ordered_scripts(graph, &ids, &index, alloc)?;
     let mut deps: Vec<DepMetadata<'g>> = Vec::new();
     let mut made = BTreeMap::new();
     for id in order {
@@ -1632,10 +1642,12 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
         if run.direct {
             deps.extend(run.outputs.metadata().map(|(key, value)| DepMetadata { links: run.links, key, value }));
         }
-        let ups: Vec<(&str, &DepProducer)> = inputs_of(graph, index.get(&id).copied())?.into_iter()
-            .map(|(up, links)| made.get(&up).map(|producer| (links, producer)).ok_or_else(|| missing(up, links)))
-            .collect::<Result<_, _>>()?;
+        let mut ups = GuardedVec::new_in(alloc);
+        for (up, links) in inputs_of(graph, index.get(&id).copied())? {
+            ups.push((links, made.get(&up).ok_or_else(|| missing(up, links))?));
+        }
         let upstream = DepProducer::closure(&ups);
+        drop(ups);
         made.insert(id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream));
     }
     let producers = given
@@ -1662,7 +1674,8 @@ pub fn outputs_given<'a>(
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, UnitScriptError> {
     let served = served_links(graph, script, given)?;
-    let producers: Vec<(&str, &DepProducer)> = served.producers.iter().map(|(links, producer)| (*links, producer)).collect();
+    let mut producers = GuardedVec::with_capacity_in(served.producers.len(), alloc);
+    producers.extend_from_iter(served.producers.iter().map(|(links, producer)| (*links, producer)));
     outputs_viewing_on(runtime, setting, graph, script, side_cfg, tree, root, &served.deps, &producers, alloc)
 }
 
@@ -1708,7 +1721,7 @@ fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<&Unit<'_>>) -> Result<
 
 /// The build-script units of `graph` in an order where each comes after every script of its
 /// [`links_inputs`]: a work list over those edges (Kahn's), ties by unit id, no recursion.
-/// A script left over is in a cycle, refused by name.
+/// If any scripts remain blocked, name one that participates in a cycle.
 pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError> {
     let mut scripts = Vec::new();
     for (at, unit) in graph.units.iter().enumerate() {
@@ -1717,12 +1730,27 @@ pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError
             scripts.push(UnitId(id));
         }
     }
-    let index = served_index(graph);
-    let mut inputs: Vec<Vec<UnitId>> = Vec::new();
-    for id in &scripts {
-        inputs.push(inputs_of(graph, index.get(id).copied())?.into_iter().map(|(up, _)| up).collect());
+    if scripts.is_empty() {
+        return Ok(scripts);
     }
-    order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle {
+    let index = served_index(graph);
+    let scratch = blaze_own::Erased::new(scripts.allocator());
+    ordered_scripts(graph, &scripts, &index, scratch.handle())
+}
+
+fn ordered_scripts(
+    graph: &UnitGraph<'_>,
+    scripts: &[UnitId],
+    index: &BTreeMap<UnitId, &Unit<'_>>,
+    alloc: Alloc<'_>,
+) -> Result<Vec<UnitId>, UnitScriptError> {
+    let mut inputs = GuardedVec::with_capacity_in(scripts.len(), alloc);
+    for id in scripts {
+        let mut edges = GuardedVec::new_in(alloc);
+        edges.extend_from_iter(inputs_of(graph, index.get(id).copied())?.into_iter().map(|(up, _)| up));
+        inputs.push(edges);
+    }
+    order_after(scripts, &inputs, alloc).map_err(|at| UnitScriptError::LinksCycle {
         package: scripts.get(at).and_then(|id| graph.units.get(id.index())).map(package)
             .unwrap_or_else(|| format!("script at position {at}")),
     })
@@ -1730,10 +1758,16 @@ pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError
 
 /// `items` ordered so each comes after its `inputs` (those of them among `items`; others are
 /// not waited on), ties in the order given. `Err` names the index of an item in a cycle.
-fn order_after(items: &[UnitId], inputs: &[Vec<UnitId>]) -> Result<Vec<UnitId>, usize> {
+fn order_after(
+    items: &[UnitId],
+    inputs: &[impl core::ops::Deref<Target = [UnitId]>],
+    alloc: Alloc<'_>,
+) -> Result<Vec<UnitId>, usize> {
     let at = |id: UnitId| items.binary_search(&id).ok();
-    let mut waiting: Vec<usize> = inputs.iter().map(|i| i.iter().filter(|u| at(**u).is_some()).count()).collect();
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    let mut waiting = GuardedVec::with_capacity_in(inputs.len(), alloc);
+    waiting.extend_from_iter(inputs.iter().map(|i| i.iter().filter(|u| at(**u).is_some()).count()));
+    let mut dependents = GuardedVec::with_capacity_in(items.len(), alloc);
+    dependents.extend_from_iter(items.iter().map(|_| GuardedVec::new_in(alloc)));
     for (i, ins) in inputs.iter().enumerate() {
         for d in ins.iter().filter_map(|u| at(*u)) {
             dependents.get_mut(d).ok_or(d)?.push(i);
@@ -1753,10 +1787,14 @@ fn order_after(items: &[UnitId], inputs: &[Vec<UnitId>]) -> Result<Vec<UnitId>, 
             }
         }
     }
-    match waiting.iter().position(|w| *w != 0) {
-        Some(stuck) => Err(stuck),
-        None => Ok(order),
+    let Some(mut stuck) = waiting.iter().position(|w| *w != 0) else { return Ok(order) };
+    // A blocked script can merely depend on a cycle. Follow unresolved inputs
+    // until one repeats, reusing the now-empty ready set for visited indices.
+    while ready.insert(stuck) {
+        stuck = inputs.get(stuck).ok_or(stuck)?.iter().filter_map(|id| at(*id))
+            .find(|&i| waiting.get(i).is_some_and(|&count| count != 0)).ok_or(stuck)?;
     }
+    Err(stuck)
 }
 
 /// A dependency's `links` metadata as its dependents' scripts take it: each `cargo::metadata`
@@ -1783,8 +1821,8 @@ pub fn outputs_by_served<'a>(
     };
     // Each script's run, by the script unit, for its dependents' metadata; and, for a script
     // whose served unit has `links`, what its dependents' scripts are served of it (brief S1).
-    let mut ran_by_script: Vec<(UnitId, usize)> = Vec::new();
-    let mut producers: Vec<(UnitId, DepProducer)> = Vec::new();
+    let mut ran_by_script = GuardedVec::<(UnitId, usize)>::new_in(alloc);
+    let mut producers = GuardedVec::<(UnitId, DepProducer)>::new_in(alloc);
     for script in order {
         let unit = match build_script(graph, script) {
             Ok(unit) => unit,
@@ -1797,15 +1835,15 @@ pub fn outputs_by_served<'a>(
             failed.push((script, UnitScriptError::ServesNothing { package: package(unit) }));
             continue;
         };
-        let mut deps = Vec::new();
-        let mut given: Vec<(&str, &DepProducer)> = Vec::new();
+        let mut deps = GuardedVec::new_in(alloc);
+        let mut given = GuardedVec::new_in(alloc);
         let mut missing = None;
         for (input, links) in links_inputs(graph, script) {
             let producer = producers.iter().find(|(s, _)| *s == input).map(|(_, producer)| producer);
             let previous = ran_by_script.iter().find(|(s, _)| *s == input).and_then(|(_, at)| done.get(*at));
             match (previous, producer) {
                 (Some((_, run)), Some(producer)) => {
-                    deps.extend(dep_metadata(links, &run.outputs));
+                    deps.extend_from_iter(dep_metadata(links, &run.outputs));
                     given.push((links, producer));
                 }
                 (None, Some(_) | None) | (Some(_), None) => {
@@ -1826,6 +1864,8 @@ pub fn outputs_by_served<'a>(
         // Brief S1b: what is upstream of this script, for its readers (a forwarded path).
         let upstream = DepProducer::closure(&given);
         let ran = outputs_viewing(runtime, setting, graph, script, blaze_own::Share::share(&tree), blaze_own::Share::share(&root), &deps, &given, alloc);
+        drop(given);
+        drop(deps);
         match ran {
             Ok(ran) => {
                 if target.links.is_some() {
@@ -1890,10 +1930,12 @@ mod tests {
         // script with no inputs keeps its place by id.
         let items = [UnitId(1), UnitId(3), UnitId(7)];
         let inputs = [vec![], vec![UnitId(7)], vec![]];
-        assert_eq!(order_after(&items, &inputs), Ok(vec![UnitId(1), UnitId(7), UnitId(3)]));
+        assert_eq!(order_after(&items, &inputs, alloc), Ok(vec![UnitId(1), UnitId(7), UnitId(3)]));
         // A cycle is refused, never run in some order.
         let cycle = [vec![UnitId(3)], vec![UnitId(1)], vec![]];
-        assert!(order_after(&items, &cycle).is_err());
+        assert!(order_after(&items, &cycle, alloc).is_err());
+        let blocked = [vec![UnitId(3)], vec![UnitId(7)], vec![UnitId(3)]];
+        assert_eq!(order_after(&items, &blocked, alloc), Err(1));
     }
 
     #[test]

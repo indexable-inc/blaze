@@ -124,7 +124,7 @@ pub struct NativeScriptRun<'a> {
     /// Files its compiles read outside the sysroot and the package (the toolchain's own
     /// headers are not listed by `-MD`): none expected.
     pub other_reads: usize,
-    pub stderr: std::vec::Vec<u8>,
+    pub stderr: GuardedVec<'a, u8>,
     pub wall: Duration,
 }
 
@@ -350,22 +350,23 @@ const TREE_LIMITS: bstd::fs::WalkLimits = bstd::fs::WalkLimits {
 };
 
 /// Workspace walk. Skip generated trees and VCS metadata at every level.
-pub fn listed_under(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
-    list_files(root, folder, false, |path| !matches!(path.rsplit('/').next(), Some("target" | ".blaze" | ".git" | BLAZE_TMP_DIR)))
+pub fn listed_under<'a>(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, alloc: Alloc<'a>) -> Result<GuardedVec<'a, Listed>, NativeScriptError> {
+    list_files(root, folder, false, alloc, |path| !matches!(path.rsplit('/').next(), Some("target" | ".blaze" | ".git" | BLAZE_TMP_DIR)))
 }
 
 /// Include empty directories and every subtree in the checkout's served root listing.
 /// Only the root hides .blaze and a cargo-tagged target. Nested names are ordinary inputs.
-pub(crate) fn listed_workspace_with_dirs(
+pub(crate) fn listed_workspace_with_dirs<'a>(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     folder: &str,
     tree: &crate::script_sandbox::Tree,
-) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
+    alloc: Alloc<'a>,
+) -> Result<GuardedVec<'a, Listed>, NativeScriptError> {
     let failed = |why| NativeScriptError::Files { folder: folder.to_owned(), why };
     let Some(crate::script_sandbox::Node::Folder(names)) = tree.node("").map_err(|e| failed(e.to_string()))? else {
         return Err(failed("missing workspace directory".to_owned()));
     };
-    let entries = list_files(root, folder, true, |path| {
+    let entries = list_files(root, folder, true, alloc, |path| {
         path.contains('/') || names.binary_search_by(|(name, _)| name.as_slice().cmp(path.as_bytes())).is_ok()
     })?;
     // A native process can read a link's spelling or descend through a directory
@@ -379,16 +380,17 @@ pub(crate) fn listed_workspace_with_dirs(
 }
 
 /// Only the run's own scratch directory is reserved. A script owns every other subtree.
-fn listed_under_out_dir(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
-    list_files(root, folder, false, |path| path != BLAZE_TMP_DIR)
+fn listed_under_out_dir<'a>(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, alloc: Alloc<'a>) -> Result<GuardedVec<'a, Listed>, NativeScriptError> {
+    list_files(root, folder, false, alloc, |path| path != BLAZE_TMP_DIR)
 }
 
-pub(crate) fn list_files(
+pub(crate) fn list_files<'a>(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     folder: &str,
     include_dirs: bool,
+    alloc: Alloc<'a>,
     descend: impl Fn(&str) -> bool,
-) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
+) -> Result<GuardedVec<'a, Listed>, NativeScriptError> {
     let io = root.world();
     let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
@@ -397,7 +399,7 @@ pub(crate) fn list_files(
     // objects and generated headers: a few thousand files in a few dozen folders) with room,
     // and refuse, naming the folder, a script that left a tree no record should hold: 32,768
     // folders, 262,144 entries in all, 64 levels deep.
-    let mut out = std::vec::Vec::new();
+    let mut out = GuardedVec::new_in(alloc);
     root.walk(&cx, None, TREE_LIMITS, cx.frame(), |entries, enter| {
         for i in 0..entries.len() {
             let kind = entries.kind(i);
@@ -422,20 +424,35 @@ pub(crate) fn list_files(
     Ok(out)
 }
 
+#[derive(Debug)]
+pub(crate) enum TreeWalkError {
+    Start(bstd::Stopped),
+    Walk(bstd::fs::WalkError<bstd::path::PathError>),
+}
+
+impl core::fmt::Display for TreeWalkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Start(cause) => write!(f, "starting a directory walk: {cause}"),
+            Self::Walk(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
 /// Lists every entry under `root` for cleanup or certification of a whole directory grant.
 /// A workspace ignore rule cannot exclude files that a granted directory lets a script read.
 pub(crate) fn walk_tree<'a>(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     alloc: Alloc<'a>,
-) -> Option<(Scratch<'a, Guarded<'a, CapString>>, Scratch<'a, Guarded<'a, CapString>>)> {
+) -> Result<(Scratch<'a, Guarded<'a, CapString>>, Scratch<'a, Guarded<'a, CapString>>), TreeWalkError> {
     let io = root.world();
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).ok()?;
+    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(TreeWalkError::Start)?;
     let (mut dirs, mut files) = with alloc = alloc { (Scratch::new(), Scratch::new()) };
     root.walk(&cx, None, TREE_LIMITS, cx.frame(), |entries, enter| {
         with alloc = alloc {
             for i in 0..entries.len() {
                 let kind = entries.kind(i);
-                let path = entries.path(i).map_err(|_| "entry is not a valid path")?;
+                let path = entries.path(i)?;
                 if kind == bstd::fs::EntryKind::Dir {
                     dirs.push(guard(CapString::from_str(path.as_str()), alloc));
                     enter.enter(i);
@@ -443,13 +460,13 @@ pub(crate) fn walk_tree<'a>(
                     files.push(guard(CapString::from_str(path.as_str()), alloc));
                 }
             }
-            Ok::<(), &'static str>(())
+            Ok::<(), bstd::path::PathError>(())
         }
     })
-    .ok()?;
+    .map_err(TreeWalkError::Walk)?;
     dirs.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     files.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    Some((dirs, files))
+    Ok((dirs, files))
 }
 
 /// The bytes one read of a stored file's digest takes: one buffer, reused for every chunk of
@@ -837,7 +854,7 @@ mod stored_tests {
             .map_err(|e| NativeScriptError::Files { folder: out.to_owned(), why: e.to_string() })?;
         let out_dir = crate::record::subdir_for_abs(&fs_root, out)
             .map_err(|e| NativeScriptError::Files { folder: out.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
-        let listed = super::listed_under_out_dir(&out_dir, out)?;
+        let listed = super::listed_under_out_dir(&out_dir, out, alloc)?;
         store_out_dir(&fs_root, out, files, &listed, outputs, FileLimits::DEFAULT, alloc)
     }
 
@@ -852,9 +869,10 @@ mod stored_tests {
         }
         let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
         let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
-        let entries = super::listed_under_out_dir(&dir, &out).expect("outputs");
+        let alloc = blaze_own::testing::heap().alloc();
+        let entries = super::listed_under_out_dir(&dir, &out, alloc).expect("outputs");
         assert!(entries.iter().map(|file| file.name.as_str()).eq(expected));
-        assert!(listed_under(&dir, &out).expect("workspace").is_empty());
+        assert!(listed_under(&dir, &out, alloc).expect("workspace").is_empty());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -868,10 +886,11 @@ mod stored_tests {
         let tree = Tree::Dir(RealRoot::resolve(&checkout).expect("workspace"));
         let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
         let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("workspace dir");
-        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree).expect("direct subtree");
+        let alloc = blaze_own::testing::heap().alloc();
+        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).expect("direct subtree");
         assert_eq!(entries[0].name, "nested");
         std::os::unix::fs::symlink("nested", checkout.join("alias")).expect("link");
-        assert!(super::listed_workspace_with_dirs(&dir, &out, &tree).is_err());
+        assert!(super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).is_err());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -917,7 +936,7 @@ mod stored_tests {
         assert!(off.headers.is_empty());
         assert!(path("foo.d").exists());
         let on = super::collect_outputs(&dir, &c, true, alloc).expect("-MD");
-        assert_eq!(on.headers, vec![("include/stdio.h".to_owned(), [0; 32])]);
+        assert_eq!(on.headers.as_slice(), &[("include/stdio.h".to_owned(), [0; 32])]);
         assert_eq!(on.other_reads, 1);
         assert!(!path("foo.d").exists());
         assert!(on.kept.iter().map(|file| file.name.as_str()).eq(user.map(|(name, _)| name)));
@@ -1099,7 +1118,7 @@ mod stored_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
         let out_dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
-        let listed = listed_under(&out_dir, &out).expect("listed");
+        let listed = listed_under(&out_dir, &out, alloc).expect("listed");
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         let err = super::store_out_dir_checked(
             &fs_root,
@@ -1122,7 +1141,7 @@ mod stored_tests {
         // Control: removing the leaked file and writing a clean file passes.
         std::fs::remove_file(format!("{out}/leaked.so")).expect("rm leaked.so");
         std::fs::write(format!("{out}/clean.a"), b"!<arch>\nclean bytes\n").expect("write clean.a");
-        let listed_clean = listed_under(&out_dir, &out).expect("listed clean");
+        let listed_clean = listed_under(&out_dir, &out, alloc).expect("listed clean");
         let mut clean_out = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         let stored = super::store_out_dir_checked(
             &fs_root,
@@ -1217,7 +1236,7 @@ mod stored_tests {
             let val = env.iter().find(|(k, _)| k.as_str() == var).expect("env var").1.as_str();
             let leaked_path = format!("{out}/leaked_{var}.rs");
             std::fs::write(&leaked_path, format!("pub const {var}: &str = {val:?};\n")).expect("write leaked file");
-            let listed = listed_under(&out_dir, &out).expect("listed");
+            let listed = listed_under(&out_dir, &out, alloc).expect("listed");
             let mut outputs = Outputs::new_in("/out", alloc);
             let err = super::store_out_dir_checked(&fs_root, &out, &files, &listed, &mut outputs, FileLimits::DEFAULT, forbidden.as_slice(), alloc)
                 .unwrap_err();
@@ -1301,15 +1320,15 @@ mod stored_tests {
             std::fs::create_dir_all(&tmp_dir).expect("create .blaze-tmp");
             let zsh_prefix = format!("{tmp_dir}/zsh");
 
-            let mut sh_helpers = std::vec::Vec::new();
-            let mut sh_reads = std::vec::Vec::new();
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut sh_helpers = super::GuardedVec::new_in(alloc);
+            let mut sh_reads = super::GuardedVec::new_in(alloc);
             crate::script::append_posix_sh_confinement(&mut sh_helpers, &mut sh_reads);
             if !sh_helpers.iter().any(|p| p == "/bin/cat") {
                 sh_helpers.push("/bin/cat".to_owned());
             }
             let helper_refs: std::vec::Vec<&str> = sh_helpers.iter().map(std::string::String::as_str).collect();
 
-            let alloc = blaze_own::testing::heap().alloc();
             let (world, out_root) = native_world(std::path::Path::new(&out)).expect("native world");
             let run_shell = |shell: &str, script_body: &str| -> (Exit, std::string::String, std::string::String) {
                 let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
@@ -1365,9 +1384,10 @@ mod stored_tests {
                     report: ReportSpec::WholeRoots,
                 })
                 .expect("hermetic spec");
-                let out_dir = OutDir { root: out_id, folder: &out, dir: blaze_own::Share::share(&out_root), package_root: None };
+                let out_dir = OutDir { alloc, root: out_id, folder: &out, dir: blaze_own::Share::share(&out_root), package_root: None };
                 let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
-                let ran = hermetic.run(&cx, &spec, &out_dir, alloc).expect("hermetic run");
+                let held = guard(hermetic.run(&cx, &spec, &out_dir, alloc).expect("hermetic run"), alloc);
+                let ran = &held.0;
                 (
                     ran.exit,
                     std::string::String::from_utf8_lossy(&ran.stdout).into_owned(),
@@ -1394,7 +1414,7 @@ mod stored_tests {
             let (exit, _, stderr) = run_shell("/bin/bash", "echo scratch > \"$TMPDIR/scratch.txt\"");
             assert_eq!(exit, Exit::Exited(0), "write to $TMPDIR failed: stderr={stderr:?}");
             assert!(std::path::Path::new(&format!("{tmp_dir}/scratch.txt")).is_file());
-            let listed = listed_under(&out_root, &out).expect("listed_under");
+            let listed = listed_under(&out_root, &out, alloc).expect("listed_under");
             assert!(listed.is_empty(), ".blaze-tmp files must be excluded from OUT_DIR listing: {listed:?}");
 
             // 5. Security invariant: arbitrary writes to /private/var/tmp/evil.txt MUST STILL BE DENIED.
@@ -1602,13 +1622,6 @@ fn build_script_roots_and_mounts<'a, 's>(
     Ok(ScriptRootsMounts { roots, mounts, output, package_root })
 }
 
-/// How a native run ended.
-struct Ran {
-    exit: Exit,
-    stdout: std::vec::Vec<u8>,
-    stderr: std::vec::Vec<u8>,
-}
-
 /// A native build script's budget (D177 requires one; native_sandbox held none but the
 /// deadline). CPU: the deadline times [`NativeBudget::cpus`], since a script's group (make,
 /// clang) runs that many at once; on Linux `RLIMIT_CPU` holds each process of the group alone,
@@ -1632,6 +1645,7 @@ impl NativeBudget {
 /// after a stopped one. When a certification run mounts the workspace as a [`RootKind::Package`],
 /// `package_root` holds that root's id and its admitted relative file paths.
 pub(crate) struct OutDir<'d> {
+    pub(crate) alloc: Alloc<'d>,
     pub(crate) root: RootId,
     pub(crate) folder: &'d str,
     pub(crate) dir: bstd::fs::Dir<bstd::fs::ReadWrite>,
@@ -1673,8 +1687,9 @@ impl RootFiles for OutDir<'_> {
     /// listed here: [`store_out_dir`] refuses it by name next ([`NativeScriptError::NotAFile`]).
     fn list_output(&self, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault> {
         use std::io::Read as _;
-        let listed = listed_under_out_dir(&self.dir, self.folder).map_err(|_| self.refused(FilesOp::ListOutput, None))?;
-        let mut buf = vec![0u8; CHUNK];
+        let listed = listed_under_out_dir(&self.dir, self.folder, self.alloc).map_err(|_| self.refused(FilesOp::ListOutput, None))?;
+        let mut buf = GuardedVec::new_in(self.alloc);
+        buf.resize(CHUNK, 0u8);
         for file in listed.iter().filter(|file| file.kind == bstd::fs::EntryKind::File) {
             let path = RelPath::new(&file.name, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| self.refused(FilesOp::ListOutput, None))?;
             let failed = |e| self.refused(FilesOp::ListOutput, Some(&e));
@@ -1725,9 +1740,9 @@ fn pinned_dsymutil_paths() -> Option<&'static (std::string::String, std::string:
         .as_ref()
 }
 
-struct CollectedOutputs {
-    kept: std::vec::Vec<Listed>,
-    headers: std::vec::Vec<(std::string::String, [u8; 32])>,
+struct CollectedOutputs<'a> {
+    kept: GuardedVec<'a, Listed>,
+    headers: GuardedVec<'a, (std::string::String, [u8; 32])>,
     other_reads: usize,
 }
 
@@ -1819,15 +1834,15 @@ fn clang_reads<'a>(
     recognized.then_some(read)
 }
 
-fn collect_outputs(
+fn collect_outputs<'a>(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     c: &CInputs<'_>,
     injected_md: bool,
-    alloc: Alloc<'_>,
-) -> Result<CollectedOutputs, NativeScriptError> {
-    let listed = listed_under_out_dir(root, c.out_dir)?;
+    alloc: Alloc<'a>,
+) -> Result<CollectedOutputs<'a>, NativeScriptError> {
+    let listed = listed_under_out_dir(root, c.out_dir, alloc)?;
     let world = root.world();
-    let mut kept = std::vec::Vec::with_capacity(listed.len().min(MAX_TREE_ENTRIES));
+    let mut kept = GuardedVec::with_capacity_in(listed.len(), alloc);
     let mut headers = std::collections::BTreeSet::new();
     let mut header_bytes_left = TASK_FRAME;
     let mut other_reads = 0usize;
@@ -1901,8 +1916,9 @@ fn collect_outputs(
         }
         kept.push(file);
     }
-    let headers = headers.into_iter().map(|name| (name, [0; 32])).collect();
-    Ok(CollectedOutputs { kept, headers, other_reads })
+    let mut ordered = GuardedVec::with_capacity_in(headers.len(), alloc);
+    ordered.extend_from_iter(headers.into_iter().map(|name| (name, [0; 32])));
+    Ok(CollectedOutputs { kept, headers: ordered, other_reads })
 }
 
 /// Runs `script` confined and makes its record's outputs.
@@ -1959,8 +1975,8 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     // shell wrapper (Rule 1 + Rule 9). Only when `script.facts` is `None` (standalone tests that
     // pass no fact shim) do we stage `pinned-rustc-<sha256>.sh`.
     let mut fallback_pinned_rustc = None;
-    let mut sh_helpers: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-    let mut sh_reads: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    let mut sh_helpers = GuardedVec::new();
+    let mut sh_reads = GuardedVec::new();
     if script.facts.is_none() {
         let shim_dir = Path::new(script.files).parent().ok_or_else(|| NativeScriptError::Files {
             folder: script.files.to_owned(),
@@ -2319,7 +2335,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         report: ReportSpec::WholeRoots,
     })
     .map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
-    let files = OutDir { root: output, folder: c.out_dir, dir: blaze_own::Share::share(&out_root), package_root };
+    let files = OutDir { alloc, root: output, folder: c.out_dir, dir: blaze_own::Share::share(&out_root), package_root };
     // Lent before the child starts, ended after it and its process group are gone (the run
     // kills the group): a token it kept comes back by count (jobserver.rs).
     let lent = match script.jobs {
@@ -2327,14 +2343,25 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         None => None,
     };
     let started = Instant::now();
-    let ran = hermetic.run(&cx, &spec, &files, alloc);
-    // Clean up the per-script temp directory inside `OUT_DIR` whether the script succeeded or failed.
-    let _ = std::fs::remove_dir_all(tmp_dir.0.as_str());
-    if let Some(lent) = lent {
-        lent.end().map_err(|error| NativeScriptError::Jobs { program: program(), error })?;
+    let ran = hermetic.run(&cx, &spec, &files, alloc).map(|run| guard(run, alloc));
+    // Attempt both teardown operations before returning any failure.
+    let cleanup = std::fs::remove_dir_all(tmp_dir.0.as_str());
+    let returned = lent.map(|loan| loan.end()).transpose();
+    if let Err(error) = cleanup {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            let mut why = format!("removing script scratch directory: {error}");
+            if let Err(run) = &ran {
+                why.push_str(&format!("; run failed: {run}"));
+            }
+            if let Err(jobs) = &returned {
+                why.push_str(&format!("; returning jobserver tokens: {jobs:?}"));
+            }
+            return Err(NativeScriptError::Files { folder: tmp_dir.0.as_str().to_owned(), why });
+        }
     }
-    let ran = ran.map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
-    let ran = Ran { exit: ran.exit, stdout: ran.stdout.to_vec(), stderr: ran.stderr.to_vec() };
+    returned.map_err(|error| NativeScriptError::Jobs { program: program(), error })?;
+    let held = ran.map_err(|error| NativeScriptError::Refused { program: program(), fault: error.fault })?;
+    let ran = &held.0;
     let wall = started.elapsed();
     if ran.exit != Exit::Exited(0) {
         // `cc` passes the compiler's own messages on as `cargo:warning=` lines on standard
@@ -2342,22 +2369,26 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         let out = std::string::String::from_utf8_lossy(&ran.stdout);
         let err = std::string::String::from_utf8_lossy(&ran.stderr);
         let warned = out.lines().filter(|l| l.contains("warning=") && (l.contains("error") || l.contains("fatal")));
-        let warnings: std::vec::Vec<&str> = warned.take(10).collect();
-        let mut tail: std::vec::Vec<&str> = err.lines().rev().chain(warnings.into_iter().rev()).take(30).collect();
+        let mut warnings = GuardedVec::with_capacity(10);
+        warnings.extend_from_iter(warned.take(10));
+        let mut tail = GuardedVec::with_capacity(30);
+        tail.extend_from_iter(err.lines().rev().chain(warnings.iter().rev().copied()).take(30));
         tail.reverse();
-        let out_tail: std::vec::Vec<&str> = out.lines().rev().take(10).collect();
-        let out_tail: std::vec::Vec<&str> = out_tail.into_iter().rev().collect();
+        let mut out_tail = GuardedVec::with_capacity(10);
+        out_tail.extend_from_iter(out.lines().rev().take(10));
+        out_tail.reverse();
         // What confined it, rendered again from the same spec (one plan, one rendering).
         let confinement = bstd::procs::hermetic::confinement(&spec, &files, alloc)
             .map_err(|fault| NativeScriptError::Refused { program: program(), fault })?;
+        let confinement = guard(confinement, alloc);
         let gave_no_reason = matches!(ran.exit, Exit::Signaled(_)) || (ran.stdout.is_empty() && ran.stderr.is_empty());
         return Err(NativeScriptError::Failed {
             program: program(),
             exit: ran.exit,
             stderr: tail.join("\n"),
             stdout: out_tail.join("\n"),
-            confinement: bstd::procs::hermetic::confinement_digest(&confinement),
-            profile: gave_no_reason.then(|| std::string::String::from_utf8_lossy(&confinement).into_owned()),
+            confinement: bstd::procs::hermetic::confinement_digest(&confinement.0),
+            profile: gave_no_reason.then(|| std::string::String::from_utf8_lossy(&confinement.0).into_owned()),
         });
     }
 
@@ -2419,7 +2450,8 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
             *digest = blaze_sha256::digest(bytes.as_slice());
         }
     }
-    let mut keyed: std::vec::Vec<(&str, [u8; 32])> = headers.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+    let mut keyed = GuardedVec::with_capacity(headers.len());
+    keyed.extend_from_iter(headers.iter().map(|(p, d)| (p.as_str(), *d)));
     let digest = headers_digest(&mut keyed);
-    Ok(NativeScriptRun { outputs, rerun_if_changed, headers: digest, headers_read: headers.len(), other_reads, stderr: ran.stderr, wall })
+    Ok(NativeScriptRun { outputs, rerun_if_changed, headers: digest, headers_read: headers.len(), other_reads, stderr: GuardedVec::from_slice(&ran.stderr), wall })
 }

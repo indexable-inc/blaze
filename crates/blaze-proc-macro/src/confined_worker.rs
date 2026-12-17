@@ -44,7 +44,15 @@ use blaze_core::{
     lock::Lock,
     wait::Clock as _,
 };
+use blaze_own::SharedAlloc;
+#[cfg(any(unix, test))]
 use blaze_own::Alloc;
+#[cfg(any(unix, test))]
+use blaze_build_script::guarded::GuardedVec;
+#[cfg(unix)]
+use blaze_own::Heap;
+#[cfg(unix)]
+use crate::guarded::{SharedGuarded, shared_guard};
 
 use crate::host::CallContext;
 #[cfg(unix)]
@@ -202,14 +210,14 @@ frame_tags! {
 
 /// Encodes one framed message `[body_len: u32 LE][tag: u8][payload...]` where `body_len = 1 + payload.len()`.
 #[cfg(any(unix, test))]
-pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_frame<'a>(tag: u8, payload: &[u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, u8>, String> {
     let body_len = payload
         .len()
         .checked_add(1)
         .filter(|&n| n <= MAX_FRAME_BYTES)
         .ok_or_else(|| format!("IPC frame payload of {} bytes exceeds limit {MAX_FRAME_BYTES}", payload.len()))?;
     let body_len_u32 = u32::try_from(body_len).map_err(|e| format!("IPC frame length {body_len} exceeds u32: {e}"))?;
-    let mut out = Vec::with_capacity(4 + body_len);
+    let mut out = GuardedVec::with_capacity_in(4 + body_len, alloc);
     out.extend_from_slice(&body_len_u32.to_le_bytes());
     out.push(tag);
     out.extend_from_slice(payload);
@@ -270,6 +278,10 @@ pub fn check_platform_confinement(module: &str) -> Result<(), SandboxError> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerEnd { Failed, AbortSent, Completed }
+
 /// One live OS-confined worker process serving expansions for a single compiled proc-macro module.
 #[cfg(unix)]
 struct ConfinedWorker {
@@ -277,7 +289,7 @@ struct ConfinedWorker {
     child: Option<LinkedChild>,
     raw_stdout: Option<OwnedFd>,
     raw_stderr: Option<OwnedFd>,
-    incoming: Vec<u8>,
+    incoming: SharedGuarded<'static, blaze_own::cap::Vec<u8>>,
 }
 
 #[cfg(unix)]
@@ -289,9 +301,10 @@ impl ConfinedWorker {
         worker_exe: &str,
         dylib_path: &str,
         decls_sym: &str,
-        alloc: Alloc<'_>,
+        shared: SharedAlloc<'static>,
     ) -> Result<Self, SandboxError> {
         check_platform_confinement(module)?;
+        let alloc = shared.local();
 
         let [host_fd, child_fd] = ipc_pair().map_err(|(op, errno)| SandboxError::Socket {
             module: module.to_owned(),
@@ -321,19 +334,19 @@ impl ConfinedWorker {
             child: Some(started.child),
             raw_stdout,
             raw_stderr,
-            incoming: Vec::new(),
+            incoming: shared_guard(blaze_own::cap::Vec::new(), shared),
         };
 
-        let mut stderr_tail = Vec::new();
+        let mut stderr_tail = GuardedVec::new_in(alloc);
         let started_at = Instant::now();
         match worker.read_frame(started_at, WORKER_INIT_DEADLINE, &mut stderr_tail) {
             Ok((tag, payload)) => match WorkerTag::from_byte(tag) {
                 Some(WorkerTag::ReadyOk) if payload.is_empty() => Ok(worker),
                 Some(WorkerTag::ReadyErr) => {
-                    let msg = String::from_utf8(payload).unwrap_or_else(|error| {
-                        format!("invalid UTF-8 in worker ReadyErr: {}", error.utf8_error())
+                    let msg = core::str::from_utf8(&payload).map(str::to_owned).unwrap_or_else(|error| {
+                        format!("invalid UTF-8 in worker ReadyErr: {}", error)
                     });
-                    let status = worker.reap_after_failure(&mut stderr_tail);
+                    let status = worker.reap_after_failure(&mut stderr_tail, WorkerEnd::Failed);
                     Err(SandboxError::Init {
                         module: module.to_owned(),
                         why: format_failure(&msg, status.as_deref(), &stderr_tail),
@@ -342,7 +355,7 @@ impl ConfinedWorker {
                 None | Some(WorkerTag::ReadyOk | WorkerTag::Dispatch | WorkerTag::Output
                     | WorkerTag::EnvVar | WorkerTag::CurrentDir | WorkerTag::ComptimeFrame
                     | WorkerTag::ExpandDoneOk | WorkerTag::ExpandDonePanic) => {
-                    let status = worker.reap_after_failure(&mut stderr_tail);
+                    let status = worker.reap_after_failure(&mut stderr_tail, WorkerEnd::Failed);
                     Err(SandboxError::Init {
                         module: module.to_owned(),
                         why: format_failure(&format!("unexpected handshake tag 0x{tag:02x}"), status.as_deref(), &stderr_tail),
@@ -350,7 +363,7 @@ impl ConfinedWorker {
                 }
             },
             Err(why) => {
-                let status = worker.reap_after_failure(&mut stderr_tail);
+                let status = worker.reap_after_failure(&mut stderr_tail, WorkerEnd::Failed);
                 Err(SandboxError::Init {
                     module: module.to_owned(),
                     why: format_failure(&why, status.as_deref(), &stderr_tail),
@@ -361,7 +374,7 @@ impl ConfinedWorker {
 
     /// Returns `true` when this pooled worker's socket has not received hangup/EOF.
     fn is_alive(&self) -> bool {
-        if !self.incoming.is_empty() {
+        if !self.incoming.0.is_empty() {
             return false;
         }
         let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
@@ -380,7 +393,7 @@ impl ConfinedWorker {
         }
     }
 
-    fn drain_pipes(&self, stderr_tail: &mut Vec<u8>) {
+    fn drain_pipes(&self, stderr_tail: &mut GuardedVec<'_, u8>) {
         if let Some(ref fd) = self.raw_stdout {
             drain_raw_pipe(fd, &mut |_| {});
         }
@@ -390,7 +403,7 @@ impl ConfinedWorker {
     }
 
     fn send_frame(&self, tag: HostTag, payload: &[u8], started_at: Instant, deadline: Duration) -> Result<(), String> {
-        let frame = encode_frame(tag.byte(), payload)?;
+        let frame = encode_frame(tag.byte(), payload, self.incoming.1.local())?;
         let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
         write_all_nonblocking(fd, &frame, started_at, deadline)
     }
@@ -399,15 +412,17 @@ impl ConfinedWorker {
         &mut self,
         started_at: Instant,
         deadline: Duration,
-        stderr_tail: &mut Vec<u8>,
-    ) -> Result<(u8, Vec<u8>), String> {
+        stderr_tail: &mut GuardedVec<'_, u8>,
+    ) -> Result<(u8, GuardedVec<'static, u8>), String> {
         let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
         let mut read_buf = [0u8; 16 * 1024];
         loop {
             self.drain_pipes(stderr_tail);
-            if let Some((tag, payload, consumed)) = try_split_frame(&self.incoming)? {
-                let owned = payload.to_vec();
-                self.incoming.drain(..consumed);
+            if let Some((tag, payload, consumed)) = try_split_frame(&self.incoming.0)? {
+                let owned = GuardedVec::from_slice_in(payload, self.incoming.1.local());
+                let keep = self.incoming.0.len() - consumed;
+                self.incoming.0.copy_within(consumed.., 0);
+                self.incoming.0.truncate(keep);
                 return Ok((tag, owned));
             }
             if started_at.elapsed() >= deadline {
@@ -424,7 +439,10 @@ impl ConfinedWorker {
             // include bytes of a following frame, outside this frame's limit.
             match blaze_sys::posix::io::read(fd, &mut read_buf) {
                 Ok(0) => return Err("worker closed IPC socket unexpectedly (EOF)".to_owned()),
-                Ok(n) => self.incoming.extend_from_slice(read_buf.get(..n).ok_or("invalid IPC read count")?),
+                Ok(n) => with alloc = self.incoming.1.local() {
+                    let chunk = read_buf.get(..n).ok_or("invalid IPC read count")?;
+                    self.incoming.0.try_extend_from_slice(chunk).map_err(|error| format!("buffering IPC frame: {error}"))?;
+                },
                 Err(blaze_sys::Errno::Intr | blaze_sys::Errno::Again) => continue,
                 Err(errno) => return Err(format!("read failed (errno {})", errno.raw())),
             }
@@ -433,35 +451,42 @@ impl ConfinedWorker {
 
     /// Reaps a failed/crashed child, waiting briefly first so a crashing signal (`SIGSEGV`,
     /// `SIGABRT`, `SIGSYS`, etc.) is captured before force-killing its process group.
-    fn reap_after_failure(&mut self, stderr_tail: &mut Vec<u8>) -> Option<String> {
+    fn reap_after_failure(&mut self, stderr_tail: &mut GuardedVec<'_, u8>, end: WorkerEnd) -> Option<String> {
         let child = self.child.take()?;
         let grace = blaze_core::wait::Deadline::after(child.clock().now(), CRASH_REAP_GRACE);
         let exit = match child.wait_until(grace) {
-            Ok(Waited::Ended(exit)) => describe_exit(&exit),
+            // A worker acknowledges Abort by exiting successfully.
+            Ok(Waited::Ended(blaze_core::linked::Exit::Exited(0))) if end == WorkerEnd::AbortSent => None,
+            Ok(Waited::Ended(exit)) => Some(describe_exit(&exit)),
             Ok(Waited::Running(still)) => match still.kill_group() {
-                Ok(exit) => describe_exit(&exit),
-                Err(err) => format!("worker termination failed: {err:?}"),
+                Ok(exit) => Some(describe_exit(&exit)),
+                Err(err) => Some(format!("worker termination failed: {err:?}")),
             },
-            Err(err) => format!("worker wait failed: {err:?}"),
+            Err(err) => Some(format!("worker wait failed: {err:?}")),
         };
         self.drain_pipes(stderr_tail);
-        Some(exit)
+        exit
     }
 
     /// Cleanly terminates a pooled worker on pool drop or overflow.
     fn shutdown_and_reap(&mut self) {
         if let Some(child) = self.child.take() {
             let grace = blaze_core::wait::Deadline::after(child.clock().now(), SHUTDOWN_GRACE);
-            if self.send_frame(HostTag::Shutdown, &[], Instant::now(), SHUTDOWN_GRACE).is_err() {
-                drop(child);
+            if let Err(error) = self.send_frame(HostTag::Shutdown, &[], Instant::now(), SHUTDOWN_GRACE) {
+                worker_diagnostic(format_args!("sending shutdown: {error}"));
+                if let Err(error) = child.kill_group() {
+                    worker_diagnostic(format_args!("worker termination after shutdown send failed: {error:?}"));
+                }
                 return;
             }
             match child.wait_until(grace) {
                 Ok(Waited::Ended(_)) => {}
                 Ok(Waited::Running(still)) => {
-                    let _ = still.kill_group();
+                    if let Err(error) = still.kill_group() {
+                        worker_diagnostic(format_args!("worker termination failed: {error:?}"));
+                    }
                 }
-                Err(_) => {}
+                Err(error) => worker_diagnostic(format_args!("worker wait failed: {error:?}")),
             }
         }
     }
@@ -486,7 +511,7 @@ pub(crate) struct ConfinedWorkerPool {
     #[cfg(unix)]
     decls_sym: String,
     #[cfg(unix)]
-    idle: Lock<Vec<ConfinedWorker>>,
+    idle: Lock<[Option<ConfinedWorker>; MAX_POOLED_WORKERS]>,
 }
 
 impl ConfinedWorkerPool {
@@ -531,17 +556,17 @@ impl ConfinedWorkerPool {
                 worker_exe: exe_str,
                 dylib_path: dylib_str,
                 decls_sym,
-                idle: Lock::new("proc_macro.confined_worker_pool", Vec::new()),
+                idle: Lock::new("proc_macro.confined_worker_pool", core::array::from_fn(|_| None)),
             })
         }
     }
 
     #[cfg(unix)]
-    fn checkout(&self, alloc: Alloc<'_>) -> Result<ConfinedWorker, SandboxError> {
+    fn checkout(&self, alloc: SharedAlloc<'static>) -> Result<ConfinedWorker, SandboxError> {
         loop {
             let candidate = {
                 let mut guard = self.idle.lock();
-                guard.pop()
+                guard.iter_mut().rev().find_map(Option::take)
             };
             match candidate {
                 Some(worker) if worker.is_alive() => return Ok(worker),
@@ -563,8 +588,8 @@ impl ConfinedWorkerPool {
     fn checkin(&self, worker: ConfinedWorker) {
         let overflow = {
             let mut guard = self.idle.lock();
-            if guard.len() < MAX_POOLED_WORKERS {
-                guard.push(worker);
+            if let Some(slot) = guard.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(worker);
                 None
             } else {
                 Some(worker)
@@ -581,11 +606,11 @@ impl ConfinedWorkerPool {
         index: u32,
         run_input: &[u8],
         deadline: Duration,
-        alloc: Alloc<'_>,
+        shared: SharedAlloc<'static>,
     ) -> Result<Result<u32, Box<dyn std::any::Any + Send>>, SandboxError> {
         #[cfg(not(unix))]
         {
-            let _ = (call_ctx, index, run_input, deadline, alloc);
+            let _ = (call_ctx, index, run_input, deadline, shared);
             return Err(SandboxError::UnsupportedPlatform { os: std::env::consts::OS });
         }
         #[cfg(unix)]
@@ -595,43 +620,46 @@ impl ConfinedWorkerPool {
             call_ctx.stop = Some(Stop(format!("confined worker input of {} bytes exceeds frame limit", run_input.len())));
             return Ok(Ok(0));
         }
-        let mut worker = self.checkout(alloc)?;
+        let mut worker = self.checkout(shared)?;
+        let alloc = shared.local();
         let started_at = Instant::now();
-        let mut stderr_tail = Vec::new();
+        let mut stderr_tail = GuardedVec::new_in(alloc);
 
-        let mut payload = Vec::with_capacity(4 + run_input.len());
+        let mut payload = GuardedVec::with_capacity_in(4 + run_input.len(), alloc);
         payload.extend_from_slice(&index.to_le_bytes());
         payload.extend_from_slice(run_input);
 
         if let Err(why) = worker.send_frame(HostTag::Expand, &payload, started_at, deadline) {
-            let status = worker.reap_after_failure(&mut stderr_tail);
+            let status = worker.reap_after_failure(&mut stderr_tail, WorkerEnd::Failed);
             call_ctx.stop.get_or_insert_with(|| {
                 Stop(format!("confined proc-macro worker send failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
             });
             return Ok(Ok(0));
         }
 
-        let mut clean_done = false;
+        let reply_failed = |stop: &mut Option<Stop>, what: &str, why: String| {
+            let message = format!("confined worker {what} failed: {why}");
+            if let Some(primary) = stop {
+                primary.0.push_str("; ");
+                primary.0.push_str(&message);
+            } else {
+                *stop = Some(Stop(message));
+            }
+        };
+        let mut end = WorkerEnd::Failed;
         let mut call_result: Result<u32, Box<dyn std::any::Any + Send>> = Ok(0);
 
         loop {
             let (tag_byte, req) = match worker.read_frame(started_at, deadline, &mut stderr_tail) {
                 Ok(frame) => frame,
                 Err(why) => {
-                    let status = worker.reap_after_failure(&mut stderr_tail);
-                    call_ctx.stop.get_or_insert_with(|| {
-                        Stop(format!("confined proc-macro worker {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                    });
+                    call_ctx.stop.get_or_insert_with(|| Stop(format!("confined proc-macro worker {why}")));
                     break;
                 }
             };
             let Some(tag) = WorkerTag::from_byte(tag_byte) else {
-                let status = worker.reap_after_failure(&mut stderr_tail);
                 call_ctx.stop.get_or_insert_with(|| {
-                    Stop(format!(
-                        "confined proc-macro worker sent unknown frame tag 0x{tag_byte:02x}{}",
-                        status.map_or(String::new(), |s| format!(" ({s})"))
-                    ))
+                    Stop(format!("confined proc-macro worker sent unknown frame tag 0x{tag_byte:02x}"))
                 });
                 break;
             };
@@ -646,14 +674,11 @@ impl ConfinedWorkerPool {
                     };
                     call_ctx.reply.clear();
                     if let Err(why) = send_res {
-                        let status = worker.reap_after_failure(&mut stderr_tail);
-                        call_ctx.stop.get_or_insert_with(|| {
-                            Stop(format!("confined worker dispatch reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                        });
+                        reply_failed(&mut call_ctx.stop, "dispatch reply", why);
                         break;
                     }
                     if call_ctx.stop.is_some() {
-                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        end = WorkerEnd::AbortSent;
                         break;
                     }
                 }
@@ -665,19 +690,16 @@ impl ConfinedWorkerPool {
                         worker.send_frame(HostTag::OutputAck, &[], started_at, deadline)
                     };
                     if let Err(why) = send_res {
-                        let status = worker.reap_after_failure(&mut stderr_tail);
-                        call_ctx.stop.get_or_insert_with(|| {
-                            Stop(format!("confined worker output ack failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                        });
+                        reply_failed(&mut call_ctx.stop, "output ack", why);
                         break;
                     }
                     if call_ctx.stop.is_some() {
-                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        end = WorkerEnd::AbortSent;
                         break;
                     }
                 }
                 WorkerTag::EnvVar => {
-                    let mut reply = Vec::new();
+                    let mut reply = GuardedVec::new_in(alloc);
                     if req.len() > crate::wide(blaze_comptime::WireLimits::SHIPPED.most_name) {
                         call_ctx.stop = Some(Stop(format!("environment variable name of {} bytes exceeds wire limit", req.len())));
                     }
@@ -696,9 +718,9 @@ impl ConfinedWorkerPool {
                                     call_ctx.stop = Some(Stop(refused.to_string()));
                                 }
                             },
-                            Err(_) => {
+                            Err(error) => {
                                 call_ctx.stop = Some(Stop(format!(
-                                    "read the variable {:?}, whose name is not UTF-8",
+                                    "read the variable {:?}, whose name is not UTF-8: {error}",
                                     String::from_utf8_lossy(&req)
                                 )));
                             }
@@ -710,14 +732,11 @@ impl ConfinedWorkerPool {
                         worker.send_frame(HostTag::EnvVarReply, &reply, started_at, deadline)
                     };
                     if let Err(why) = send_res {
-                        let status = worker.reap_after_failure(&mut stderr_tail);
-                        call_ctx.stop.get_or_insert_with(|| {
-                            Stop(format!("confined worker env reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                        });
+                        reply_failed(&mut call_ctx.stop, "env reply", why);
                         break;
                     }
                     if call_ctx.stop.is_some() {
-                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        end = WorkerEnd::AbortSent;
                         break;
                     }
                 }
@@ -731,7 +750,7 @@ impl ConfinedWorkerPool {
                         call_ctx.stop = Some(Stop("current directory exceeds IPC frame limit".to_owned()));
                         break;
                     }
-                    let mut reply = Vec::with_capacity(1 + dir.len());
+                    let mut reply = GuardedVec::with_capacity_in(1 + dir.len(), alloc);
                     reply.push(1u8);
                     reply.extend_from_slice(dir.as_bytes());
                     let send_res = if call_ctx.stop.is_some() {
@@ -740,16 +759,17 @@ impl ConfinedWorkerPool {
                         worker.send_frame(HostTag::CurrentDirReply, &reply, started_at, deadline)
                     };
                     if let Err(why) = send_res {
-                        let status = worker.reap_after_failure(&mut stderr_tail);
-                        call_ctx.stop.get_or_insert_with(|| {
-                            Stop(format!("confined worker cwd reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                        });
+                        reply_failed(&mut call_ctx.stop, "cwd reply", why);
+                        break;
+                    }
+                    if call_ctx.stop.is_some() {
+                        end = WorkerEnd::AbortSent;
                         break;
                     }
                 }
                 WorkerTag::ComptimeFrame => {
                     let rc = handle_comptime_frame(call_ctx, &req);
-                    let mut reply = Vec::new();
+                    let mut reply = GuardedVec::new_in(alloc);
                     if rc == 0 && call_ctx.comptime_reply.0.len() > MAX_FRAME_BYTES - 2 {
                         call_ctx.stop = Some(Stop("comptime reply exceeds IPC frame limit".to_owned()));
                     } else if rc == 0 {
@@ -767,46 +787,40 @@ impl ConfinedWorkerPool {
                         worker.send_frame(HostTag::ComptimeFrameReply, &reply, started_at, deadline)
                     };
                     if let Err(why) = send_res {
-                        let status = worker.reap_after_failure(&mut stderr_tail);
-                        call_ctx.stop.get_or_insert_with(|| {
-                            Stop(format!("confined worker comptime reply failed: {}", format_failure(&why, status.as_deref(), &stderr_tail)))
-                        });
+                        reply_failed(&mut call_ctx.stop, "comptime reply", why);
                         break;
                     }
                     if fatal {
-                        let _ = worker.reap_after_failure(&mut stderr_tail);
+                        end = WorkerEnd::AbortSent;
                         break;
                     }
                 }
                 WorkerTag::ExpandDoneOk => {
                     let Ok(status) = <[u8; 4]>::try_from(req.as_slice()) else {
-                        let _ = worker.reap_after_failure(&mut stderr_tail);
                         call_ctx.stop.get_or_insert_with(|| {
                             Stop(format!("confined worker sent malformed ExpandDoneOk ({} bytes)", req.len()))
                         });
                         break;
                     };
                     call_result = Ok(u32::from_le_bytes(status));
-                    clean_done = true;
+                    end = WorkerEnd::Completed;
                     break;
                 }
                 WorkerTag::ExpandDonePanic => {
-                    let msg = match String::from_utf8(req) {
-                        Ok(msg) => msg,
+                    let msg = match core::str::from_utf8(&req) {
+                        Ok(msg) => msg.to_owned(),
                         Err(error) => {
                             call_ctx.stop.get_or_insert_with(|| {
-                                Stop(format!("invalid UTF-8 in worker ExpandDonePanic: {}", error.utf8_error()))
+                                Stop(format!("invalid UTF-8 in worker ExpandDonePanic: {}", error))
                             });
-                            let _ = worker.reap_after_failure(&mut stderr_tail);
                             break;
                         }
                     };
                     call_result = Err(Box::new(msg));
-                    clean_done = true;
+                    end = WorkerEnd::Completed;
                     break;
                 }
                 WorkerTag::ReadyOk | WorkerTag::ReadyErr => {
-                    let _ = worker.reap_after_failure(&mut stderr_tail);
                     call_ctx.stop.get_or_insert_with(|| {
                         Stop("confined proc-macro worker sent duplicate Ready frame".to_owned())
                     });
@@ -815,7 +829,16 @@ impl ConfinedWorkerPool {
             }
         }
 
-        if clean_done
+        if end != WorkerEnd::Completed {
+            let status = worker.reap_after_failure(&mut stderr_tail, end);
+            if let Some(stop) = &mut call_ctx.stop {
+                stop.0 = format_failure(&stop.0, status.as_deref(), &stderr_tail);
+            } else if !stderr_tail.is_empty() || status.is_some() {
+                // The sandbox owns the typed refusal. Keep the worker diagnostic secondary.
+                worker_diagnostic(format_args!("{}", format_failure("after refusal", status.as_deref(), &stderr_tail)));
+            }
+        }
+        if end == WorkerEnd::Completed
             && call_ctx.stop.is_none()
             && call_ctx.sandbox.env_refused.is_none()
             && call_ctx.sandbox.refused.is_none()
@@ -936,11 +959,12 @@ pub(crate) fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
 }
 
 #[cfg(unix)]
-pub(crate) fn push_tail(tail: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+pub(crate) fn push_tail(tail: &mut GuardedVec<'_, u8>, chunk: &[u8], cap: usize) {
     tail.extend_from_slice(chunk);
     if tail.len() > cap {
         let drop_len = tail.len() - cap;
-        tail.drain(..drop_len);
+        tail.copy_within(drop_len.., 0);
+        tail.truncate(cap);
     }
 }
 
@@ -1172,22 +1196,33 @@ pub fn maybe_run_worker_and_exit() {
 }
 
 #[cfg(unix)]
-fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
+fn worker_diagnostic(error: fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if writeln!(std::io::stderr(), "confined proc-macro worker: {error}").is_err() {
+        // The IPC channel and stderr may both be closed during teardown.
+        return;
+    }
+}
+
+#[cfg(unix)]
+fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), String> {
     while !bytes.is_empty() {
         match blaze_sys::posix::io::write(fd, bytes) {
-            Ok(0) => return Err(()),
-            Ok(n) => bytes = bytes.get(n..).ok_or(())?,
+            Ok(0) => return Err("worker IPC write made no progress".to_owned()),
+            Ok(n) => bytes = bytes.get(n..).ok_or("invalid worker IPC write length")?,
             Err(blaze_sys::Errno::Intr) => continue,
-            Err(_) => return Err(()),
+            Err(errno) => return Err(format!("worker IPC write failed (errno {})", errno.raw())),
         }
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8]) -> Result<(), ()> {
-    let frame = encode_frame(tag.byte(), payload).map_err(|_| ())?;
-    worker_write_all(fd, &frame)
+fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8], alloc: Alloc<'_>) -> Result<(), String> {
+    encode_frame(tag.byte(), payload, alloc).and_then(|frame| worker_write_all(fd, &frame)).map_err(|error| {
+        worker_diagnostic(format_args!("sending frame 0x{:02x}: {error}", tag.byte()));
+        error
+    })
 }
 
 #[cfg(unix)]
@@ -1208,7 +1243,7 @@ fn worker_read_exact(fd: blaze_sys::Fd, buf: &mut [u8]) -> Result<bool, ()> {
 }
 
 #[cfg(unix)]
-fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()> {
+fn worker_read_frame(fd: blaze_sys::Fd, alloc: Alloc<'static>) -> Result<Option<(HostTag, GuardedVec<'static, u8>)>, ()> {
     let mut hdr = [0u8; 4];
     if !worker_read_exact(fd, &mut hdr)? {
         return Ok(None);
@@ -1234,7 +1269,8 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
     if !valid {
         return Err(());
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = GuardedVec::new_in(alloc);
+    payload.resize(len, 0u8);
     if !worker_read_exact(fd, &mut payload)? {
         return Err(());
     }
@@ -1243,22 +1279,23 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
 
 #[cfg(unix)]
 struct WorkerCallCtx {
+    alloc: Alloc<'static>,
     fd: blaze_sys::Fd,
-    reply_buf: Vec<u8>,
-    comptime_reply: Vec<u8>,
+    reply_buf: GuardedVec<'static, u8>,
+    comptime_reply: GuardedVec<'static, u8>,
     /// Single-entry probe-then-fill cache for the shim's 2-call `answer()` pattern on `env_var`.
-    cached_env: Option<(Vec<u8>, Vec<u8>)>,
+    cached_env: Option<(GuardedVec<'static, u8>, GuardedVec<'static, u8>)>,
     /// Single-entry probe-then-fill cache for `current_dir`.
-    cached_cwd: Option<Vec<u8>>,
+    cached_cwd: Option<GuardedVec<'static, u8>>,
     aborted: bool,
 }
 
 #[cfg(unix)]
 impl WorkerCallCtx {
     /// Only a frame of the expected kind can complete a synchronous callback.
-    fn request(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<Vec<u8>> {
-        if worker_send_frame(self.fd, tag, bytes).is_ok() {
-            if let Ok(Some((reply, payload))) = worker_read_frame(self.fd) {
+    fn request(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<GuardedVec<'static, u8>> {
+        if worker_send_frame(self.fd, tag, bytes, self.alloc).is_ok() {
+            if let Ok(Some((reply, payload))) = worker_read_frame(self.fd, self.alloc) {
                 if reply == expected {
                     return Some(payload);
                 }
@@ -1268,10 +1305,10 @@ impl WorkerCallCtx {
         None
     }
 
-    fn value(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<Vec<u8>> {
+    fn value(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<GuardedVec<'static, u8>> {
         let payload = self.request(tag, bytes, expected)?;
         match payload.as_slice() {
-            [1, value @ ..] => Some(value.to_vec()),
+            [1, value @ ..] => Some(GuardedVec::from_slice_in(value, self.alloc)),
             [0] => None,
             _ => {
                 self.aborted = true;
@@ -1377,7 +1414,7 @@ unsafe extern "C" fn worker_cb_env_var(
                 return -1;
             };
             // Only keep an owned name if the caller still needs a second call.
-            let key = if val.len() > capacity { name_bytes.to_vec() } else { Vec::new() };
+            let key = GuardedVec::from_slice_in(if val.len() > capacity { name_bytes } else { &[] }, ctx.alloc);
             (key, val)
         }
     };
@@ -1472,24 +1509,27 @@ pub fn run_worker_main() -> i32 {
     if flag.as_bytes() != PM_WORKER_FLAG.as_bytes() {
         return 2;
     }
+    let alloc = Heap::process().alloc();
+    let send_err = |msg: &str| {
+        if worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes(), alloc).is_err() {
+            worker_diagnostic(format_args!("initialization failed: {msg}"));
+        }
+    };
     let Some(dylib_os) = args.next() else {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"missing dylib path argument");
+        send_err("missing dylib path argument");
         return 1;
     };
     let Some(decls_os) = args.next() else {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"missing decls symbol argument");
+        send_err("missing decls symbol argument");
         return 1;
     };
 
     let Ok(c_decls) = CString::new(decls_os.as_bytes()) else {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"decls symbol contains interior NUL");
+        send_err("decls symbol contains interior NUL");
         return 1;
     };
     let dylib_path = Path::new(&dylib_os);
     let decls_name = decls_os.to_string_lossy();
-    let send_err = |msg: &str| {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
-    };
     // RunLink made this descriptor inheritable for the worker exec only.
     if let Err(errno) = blaze_sys::posix::io::set_close_on_exec(fd, true) {
         send_err(&format!("cloexec(worker IPC) failed (errno {})", errno.raw()));
@@ -1515,13 +1555,13 @@ pub fn run_worker_main() -> i32 {
     let expand_fn: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
     let decls_ptr: *const c_void = decls_sym.cast_const();
 
-    if worker_send_frame(fd, WorkerTag::ReadyOk, &[]).is_err() {
+    if worker_send_frame(fd, WorkerTag::ReadyOk, &[], alloc).is_err() {
         return 1;
     }
 
     // Serve pooled expansion requests until `HostTag::Shutdown` or EOF.
     loop {
-        let frame = match worker_read_frame(fd) {
+        let frame = match worker_read_frame(fd, alloc) {
             Ok(Some(frame)) => frame,
             Ok(None) => return 0,
             Err(()) => return 1,
@@ -1538,9 +1578,10 @@ pub fn run_worker_main() -> i32 {
                     }
                 }
                 let mut call_ctx = WorkerCallCtx {
+                    alloc,
                     fd,
-                    reply_buf: Vec::new(),
-                    comptime_reply: Vec::new(),
+                    reply_buf: GuardedVec::new_in(alloc),
+                    comptime_reply: GuardedVec::new_in(alloc),
                     cached_env: None,
                     cached_cwd: None,
                     aborted: false,
@@ -1564,13 +1605,13 @@ pub fn run_worker_main() -> i32 {
                 }
                 match result {
                     Ok(status) => {
-                        if worker_send_frame(fd, WorkerTag::ExpandDoneOk, &status.to_le_bytes()).is_err() {
+                        if worker_send_frame(fd, WorkerTag::ExpandDoneOk, &status.to_le_bytes(), alloc).is_err() {
                             return 1;
                         }
                     }
                     Err(payload) => {
                         let msg = crate::host::panic_payload_message(&*payload);
-                        if worker_send_frame(fd, WorkerTag::ExpandDonePanic, msg.as_bytes()).is_err() {
+                        if worker_send_frame(fd, WorkerTag::ExpandDonePanic, msg.as_bytes(), alloc).is_err() {
                             return 1;
                         }
                     }
@@ -1614,10 +1655,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_dispatch_cannot_copy_a_stale_reply() {
+        let alloc = blaze_own::testing::heap().alloc();
         let mut ctx = WorkerCallCtx {
+            alloc,
             fd: blaze_sys::Fd::new(PM_WORKER_FD as i32),
-            reply_buf: vec![1, 2],
-            comptime_reply: Vec::new(),
+            reply_buf: GuardedVec::from_slice_in(&[1, 2], alloc),
+            comptime_reply: GuardedVec::new_in(alloc),
             cached_env: None,
             cached_cwd: None,
             aborted: false,
@@ -1638,11 +1681,12 @@ mod tests {
     #[test]
     fn worker_checks_payload_lengths_before_dispatch() {
         use std::{io::Write as _, os::fd::AsRawFd as _, os::unix::net::UnixStream};
+        let alloc = blaze_own::testing::heap().alloc();
         let accepts = |tag: HostTag, payload: &[u8]| {
             let (reader, mut writer) = UnixStream::pair().unwrap();
-            writer.write_all(&encode_frame(tag.byte(), payload).unwrap()).unwrap();
+            writer.write_all(&encode_frame(tag.byte(), payload, alloc).unwrap()).unwrap();
             drop(writer);
-            matches!(worker_read_frame(blaze_sys::Fd::new(reader.as_raw_fd())), Ok(Some(_)))
+            matches!(worker_read_frame(blaze_sys::Fd::new(reader.as_raw_fd()), alloc), Ok(Some(_)))
         };
         for tag in [HostTag::Shutdown, HostTag::Abort, HostTag::OutputAck] {
             assert!(accepts(tag, &[]));
@@ -1660,6 +1704,8 @@ mod tests {
     #[test]
     fn complete_frames_precede_eof_even_when_the_worker_has_already_exited() {
         use std::{io::Write as _, os::unix::net::UnixStream};
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = shared.local();
         let (reader, mut writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let mut worker = ConfinedWorker {
@@ -1667,21 +1713,23 @@ mod tests {
             child: None,
             raw_stdout: None,
             raw_stderr: None,
-            incoming: Vec::new(),
+            incoming: shared_guard(blaze_own::cap::Vec::new(), shared),
         };
         let tag = WorkerTag::ReadyErr.byte();
-        writer.write_all(&encode_frame(tag, b"first").unwrap()).unwrap();
-        writer.write_all(&encode_frame(tag, b"last").unwrap()).unwrap();
+        writer.write_all(&encode_frame(tag, b"first", alloc).unwrap()).unwrap();
+        writer.write_all(&encode_frame(tag, b"last", alloc).unwrap()).unwrap();
         drop(writer);
-        let mut read = || worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut Vec::new());
-        assert_eq!(read().unwrap(), (tag, b"first".to_vec()));
-        assert_eq!(read().unwrap(), (tag, b"last".to_vec()));
-        assert!(read().is_err());
+        let mut tail = GuardedVec::new_in(alloc);
+        for expected in [b"first".as_slice(), b"last".as_slice()] {
+            let (actual, bytes) = worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut tail).unwrap();
+            assert_eq!((actual, bytes.as_slice()), (tag, expected));
+        }
+        assert!(worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut tail).is_err());
     }
 
     #[test]
     fn frame_codec_round_trips_and_rejects_oversized_or_zero_frames() {
-        let encoded = encode_frame(HostTag::Expand.byte(), b"hello").expect("encodes");
+        let encoded = encode_frame(HostTag::Expand.byte(), b"hello", blaze_own::testing::heap().alloc()).expect("encodes");
         assert_eq!(try_split_frame(&encoded[..3]).expect("partial hdr"), None);
         assert_eq!(try_split_frame(&encoded[..6]).expect("partial body"), None);
         let (tag, payload, consumed) = try_split_frame(&encoded).expect("valid").expect("complete");

@@ -322,6 +322,8 @@ pub enum ColumnError {
     Mark { mark: u32 },
     /// A row names a mark past the table.
     MarkIndex { row: u32, index: u32 },
+    /// A mark collected from a row is missing from the sorted mark table.
+    MissingMark { row: usize, insertion: usize },
 }
 
 impl core::fmt::Display for ColumnError {
@@ -339,6 +341,7 @@ impl core::fmt::Display for ColumnError {
             ColumnError::Tag { row, tag } => write!(f, "an expansion's origin row {row} has tag {tag}, no origin (rule: blaze-expand origin_column.rs)"),
             ColumnError::Mark { mark } => write!(f, "an expansion's mark {mark} does not read, or the marks are not sorted each once (rule: blaze-expand origin_column.rs)"),
             ColumnError::MarkIndex { row, index } => write!(f, "an expansion's origin row {row} names mark {index}, past the table (rule: blaze-expand origin_column.rs)"),
+            ColumnError::MissingMark { row, insertion } => write!(f, "origin row {row}'s mark is missing at sorted position {insertion}"),
         }
     }
 }
@@ -444,11 +447,12 @@ impl<'a> OriginColumn<'a> {
         for mark in marks.iter() {
             put(mark);
         }
-        for row in self.rows() {
+        for (position, row) in self.rows().iter().enumerate() {
             let (tag, value) = row.origin.tag();
             let index = match row.mark {
                 // Every row's mark was put in the table above: a miss is this writer's bug, named.
-                Some(mark) => place32(marks.binary_search(&mark.to_bytes()).map_err(|_| ColumnError::Mark { mark: NO_MARK })?)?,
+                Some(mark) => place32(marks.binary_search(&mark.to_bytes())
+                    .map_err(|insertion| ColumnError::MissingMark { row: position, insertion })?)?,
                 None => NO_MARK,
             };
             for word in [row.start, row.end, tag, value, index] {

@@ -176,14 +176,14 @@ impl fmt::Display for ExpandError {
             ExpandError::MacrosForbiddenInBlazeEdition { edition, kind } => {
                 let construct = match kind {
                     ForbiddenMacroKind::MacroRules => "`macro_rules!`",
-                    ForbiddenMacroKind::Macro2 => "`macro`",
+                    ForbiddenMacroKind::Macro2 => "a `macro` definition (macros 2.0)",
                     ForbiddenMacroKind::ProcMacro(ProcKind::Derive) => "a `#[derive(...)]` proc macro",
                     ForbiddenMacroKind::ProcMacro(ProcKind::Attr) => "a proc-macro attribute",
                     ForbiddenMacroKind::ProcMacro(ProcKind::FnLike) => "a function-like proc macro",
                 };
                 write!(
                     f,
-                    "{edition} forbids {construct}. Use `#[blaze::reflect]` with `inline for` or `comptime fn(...) -> type`."
+                    "{edition} forbids {construct}. Use `#[blaze::reflect]` with `inline for` to iterate over fields or variants, or use `comptime fn(...) -> type` to generate a type."
                 )
             }
             ExpandError::NotBuilt { what: Unbuilt::BuiltinFn(it) } => {

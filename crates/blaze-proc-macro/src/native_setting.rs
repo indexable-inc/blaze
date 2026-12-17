@@ -1633,7 +1633,11 @@ fn native_setting_with_validated_shelf<'a>(
                 Ok(bytes) => bytes,
                 Err(error) => return Err(NativeSettingError::NoSdk { path: GuardedString::from_str_in(settings_path, alloc), error }),
             };
-            let Some(version) = core::str::from_utf8(&settings).ok().and_then(sdk_version) else {
+            let settings = core::str::from_utf8(&settings).map_err(|error| NativeSettingError::NoSdk {
+                path: GuardedString::from_str_in(settings_path, alloc),
+                error: io::Error::new(io::ErrorKind::InvalidData, error),
+            })?;
+            let Some(version) = sdk_version(settings) else {
                 return Err(NativeSettingError::SdkVersion { path: GuardedString::from_str_in(settings_path, alloc) });
             };
             NativeSdk::Single { sdk, sdk_version: GuardedString::from_str_in(version, alloc) }

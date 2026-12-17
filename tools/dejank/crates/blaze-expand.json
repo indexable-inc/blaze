@@ -249,9 +249,42 @@
         "crates/blaze-expand/src/tokens.rs",
         "crates/blaze-expand/src/writes.rs"
       ]
+    },
+    {
+      "lane": "H416",
+      "severity": "P1",
+      "summary": "Clarify Rust macro refusals and preserve expansion and record errors",
+      "mechanism": "Use the shared blaze-2026.11+ diagnostic for macro_rules!, macros 2.0 and derive, attribute and function-like procedural macros, including definitions introduced by include! and prepared dispatch. Recommend #[blaze::reflect] with inline for or comptime fn(...) -> type. Preserve typed causes for lexing, expansion, names, origins, UTF-8, LEB128, allocation, alignment, streams and kept records. Static source review with rg only. No builds, compiler checks or tests ran.",
+      "files": [
+        "crates/blaze-expand/src/atoms.rs",
+        "crates/blaze-expand/src/attr_value.rs",
+        "crates/blaze-expand/src/def.rs",
+        "crates/blaze-expand/src/error.rs",
+        "crates/blaze-expand/src/kept.rs",
+        "crates/blaze-expand/src/kept_set.rs",
+        "crates/blaze-expand/src/origin_column.rs",
+        "crates/blaze-expand/src/record.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H416 found nine external production impl ExpandCx sites that need blaze_edition() wired to the calling crate. Wrappers should forward the inner context’s edition.",
+      "files": [
+        "crates/blaze-bootstrap/src/lower.rs:2188 (TypeHost)",
+        "crates/blaze-bootstrap/src/scope.rs:385 (BodyHost)",
+        "crates/blaze-build-script/src/cx.rs:21 (ScriptCx — wrapper forwarding inner)",
+        "crates/blaze-ladder/src/front2/body.rs:533 (NoHost)",
+        "crates/blaze-ladder/src/front2/body_host.rs:477 (BodyHost)",
+        "crates/blaze-scope/src/refused.rs:88 (Watched — wrapper forwarding inner)",
+        "crates/blaze-scope/src/resolve.rs:5192 (ParHost)",
+        "crates/blaze-scope/src/resolve.rs:6174 (Host)",
+        "crates/blaze-zir/src/body/by_name.rs:1036 (BodyCx — wrapper forwarding inner)"
+      ],
+      "blocked_by": "These implementations are outside H416 file ownership. The default returns None and leaves Rust macros enabled."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],

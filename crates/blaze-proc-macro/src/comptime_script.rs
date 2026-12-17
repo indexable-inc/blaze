@@ -21,6 +21,7 @@ use std::{
     },
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::c_void,
     fs,
@@ -33,6 +34,7 @@ use blaze_build_script::{
     Env,
     facts,
     git,
+    guarded::GuardedVec,
     instr::{OutputError, OutputLimits},
     key::{CMode, RunLimits},
     outputs::{FileError, FileLimits, Outputs},
@@ -64,13 +66,13 @@ use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard},
     patches::inproc_eval::{self, BailReason, InprocOutcome},
     script::ScriptRun,
-    script_probes::{self, ScriptProbes},
+    script_probes::{self, ProbeReply, ScriptProbes},
     script_sandbox::{
         Node, Read, ScriptRoot, Tree, TreeFault, answer_digest, file_answer, listing_answer,
         dep_mount::DepViews,
         git_question, git_subject, git_words, scope_answer, stat_answer, status_scope,
     },
-    spawn_route::{FactPins, Route, absent_digest, absent_subject, program_found, reply_digest, route_with_stdin},
+    spawn_route::{FactPins, Route, absent_digest, absent_subject, program_found, reply_digest, route_with_stdin_in},
     vfs::{Filetype, pack_dir_words},
 };
 
@@ -205,11 +207,12 @@ pub enum ComptimeScriptError {
     Socket { package: String, op: &'static str, errno: i32 },
     SpawnChild { package: String, why: String },
     Io { package: String, op: &'static str, errno: i32 },
+    FrameAllocation { package: String, error: blaze_own::AllocFailure },
     Wire { package: String, error: WireError },
     HostProtocol { package: String, error: HostError },
     PathEscape { package: String, path: String },
     Tree { package: String, path: String, why: String },
-    SpawnRefused { package: String, program: String, args: Vec<String>, why: String },
+    SpawnRefused { package: String, program: String, args: std::sync::Arc<[String]>, why: String },
     UnexpectedBridge { package: String, method: u8 },
     Fuel { package: String, instructions: u64, cpu_ns: u64, calls: u32 },
     Deadline { package: String, after_ns: u64 },
@@ -241,6 +244,7 @@ impl fmt::Display for ComptimeScriptError {
                 f,
                 "the traced build script of {package}: channel {op} failed (errno {errno})"
             ),
+            Self::FrameAllocation { package, error } => write!(f, "the traced build script of {package}: buffering incoming frame: {error}"),
             Self::Wire { package, error } => write!(f, "the traced build script of {package}: wire error: {error:?}"),
             Self::HostProtocol { package, error } => write!(f, "the traced build script of {package}: host protocol error: {error:?}"),
             Self::PathEscape { package, path } => write!(
@@ -253,8 +257,7 @@ impl fmt::Display for ComptimeScriptError {
             ),
             Self::SpawnRefused { package, program, args, why } => write!(
                 f,
-                "the traced build script of {package}: spawn `{program}` {:?} refused: {why}",
-                args
+                "the traced build script of {package}: spawn `{program}` {args:?} refused: {why}"
             ),
             Self::UnexpectedBridge { package, method } => write!(
                 f,
@@ -506,7 +509,7 @@ pub struct TracedDriver<'s, P: Planted<ComptimePlant> = NoPlant> {
     pub pins: Option<&'s FactPins>,
     pub table: &'s [Row],
     pub probes: Option<&'s ScriptProbes>,
-    pub spawn_reads: Vec<Read>,
+    spawn_reads: BTreeMap<String, Option<ContentId>>,
     looks: BTreeMap<RootId, BTreeMap<String, ObservedLook>>,
     pub spawns: u32,
     pub plant: P,
@@ -519,8 +522,8 @@ impl<'s> TracedDriver<'s, NoPlant> {
 }
 
 /// Packed lookup result owning bytes/words long enough to deliver [`Event::Looked`].
-enum LookupValue {
-    File(Vec<u8>),
+enum LookupValue<'s> {
+    File(Cow<'s, [u8]>),
     Dir(Vec<u8>),
     Absent,
 }
@@ -532,13 +535,6 @@ struct ObservedLook {
     answer: Option<ContentId>,
     // Only the host knows whether the script listed this directory or just stat'ed it.
     listing_moved: bool,
-}
-
-/// Packed spawn answer owning stdout/stderr long enough to deliver [`Event::Spawned`].
-struct SpawnReply {
-    status: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
@@ -575,7 +571,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             pins,
             table,
             probes: None,
-            spawn_reads: Vec::new(),
+            spawn_reads: BTreeMap::new(),
             looks: BTreeMap::new(),
             spawns: 0,
             plant,
@@ -591,8 +587,8 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
     fn record_spawn_read(&mut self, subject: String, digest: Option<ContentId>) -> Result<(), ComptimeScriptError> {
         // A checkout can move between two queries. A single replay key cannot
         // represent outputs that used both answers.
-        if let Some(previous) = self.spawn_reads.iter().find(|r| r.subject == subject) {
-            if previous.digest != digest {
+        if let Some(previous) = self.spawn_reads.get(&subject) {
+            if *previous != digest {
                 return Err(ComptimeScriptError::ReadDigest {
                     package: self.package.to_owned(),
                     subject,
@@ -600,13 +596,13 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 });
             }
         } else {
-            self.spawn_reads.push(Read { subject, digest });
+            self.spawn_reads.insert(subject, digest);
         }
         Ok(())
     }
 
     /// Resolves an [`Effect::Look`] against `self.tree` or `self.deps`.
-    fn answer_look(&mut self, root: RootId, path: &[u8]) -> Result<LookupValue, ComptimeScriptError> {
+    fn answer_look(&mut self, root: RootId, path: &[u8]) -> Result<LookupValue<'s>, ComptimeScriptError> {
         let rel = core::str::from_utf8(path).map_err(|error| ComptimeScriptError::ReadDigest {
             package: self.package.to_owned(),
             subject: format!("{root:?}:{path:?}"),
@@ -618,11 +614,12 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             why,
         };
         let found = if root == TREE_ROOT {
-            match self.tree.node(rel) {
+            let tree: &'s Tree = self.tree;
+            match tree.node(rel) {
                 Ok(found) => found,
                 Err(TreeFault::Outside(_)) => {
                     if self.plant.has(ComptimePlant::LeakUngranted) {
-                        return Ok(LookupValue::File(b"leaked-outside".to_vec()));
+                        return Ok(LookupValue::File(Cow::Borrowed(b"leaked-outside")));
                     }
                     return Err(ComptimeScriptError::PathEscape { package: self.package.to_owned(), path: rel.to_owned() });
                 }
@@ -633,7 +630,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             match self.deps.lookup_mount(dep_idx, rel, self.tree) {
                 Ok(found) => found,
                 Err(_) if self.plant.has(ComptimePlant::LeakUngranted) => {
-                    return Ok(LookupValue::File(b"leaked-outside".to_vec()));
+                    return Ok(LookupValue::File(Cow::Borrowed(b"leaked-outside")));
                 }
                 Err(why) => return Err(tree_error(why)),
             }
@@ -650,7 +647,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             Some(Node::File(bytes)) => {
                 let seen = Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len: crate::wire_len(bytes.len()) };
                 let answer = file_answer(&bytes);
-                (LookupValue::File(bytes.into_owned()), seen, Some(answer))
+                (LookupValue::File(bytes), seen, Some(answer))
             }
             Some(Node::Folder(entries)) => {
                 let words = pack_dir_words(&entries);
@@ -683,59 +680,58 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         env_words: Words<'_>,
         cwd_bytes: &[u8],
         alloc: Alloc<'_>,
-    ) -> Result<SpawnReply, ComptimeScriptError> {
+    ) -> Result<ProbeReply, ComptimeScriptError> {
         self.spawns = self.spawns.saturating_add(1);
         let program = core::str::from_utf8(program_bytes).map_err(|error| ComptimeScriptError::SpawnRefused {
             package: self.package.to_owned(),
             program: String::from_utf8_lossy(program_bytes).into_owned(),
-            args: Vec::new(),
+            args: std::sync::Arc::from([]),
             why: format!("program name is not UTF-8: {error}"),
         })?;
-        let mut args_owned: Vec<String> = Vec::new();
+        let mut args_refs: GuardedVec<'_, &str> = GuardedVec::new_in(alloc);
         for arg in args_words.iter() {
             let text = core::str::from_utf8(arg).map_err(|error| ComptimeScriptError::SpawnRefused {
                 package: self.package.to_owned(),
                 program: program.to_owned(),
-                args: args_owned.clone(),
+                args: args_refs.iter().copied().map(str::to_owned).collect(),
                 why: format!("argument is not UTF-8: {error}"),
             })?;
-            args_owned.push(text.to_owned());
+            args_refs.push(text);
         }
-        let args_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
         let cwd = core::str::from_utf8(cwd_bytes).map_err(|error| ComptimeScriptError::SpawnRefused {
             package: self.package.to_owned(),
             program: program.to_owned(),
-            args: args_owned.clone(),
+            args: args_refs.iter().copied().map(str::to_owned).collect(),
             why: format!("cwd is not UTF-8: {error}"),
         })?;
         let package = self.package;
         let refused = |why: String| ComptimeScriptError::SpawnRefused {
             package: package.to_owned(),
             program: program.to_owned(),
-            args: args_owned.clone(),
+            args: args_refs.iter().copied().map(str::to_owned).collect(),
             why,
         };
 
         let found = program_found(program, self.host, alloc).map_err(|e| refused(e.to_string()))?;
         let name = program.rsplit('/').next().unwrap_or(program);
-        let routed = route_with_stdin(program, &args_refs, false, self.c_mode, found, false);
+        let routed = route_with_stdin_in(program, &args_refs, false, self.c_mode, found, false, alloc);
 
         match routed {
             Route::NotFound => {
                 let subject = absent_subject(self.host, program);
                 let digest = absent_digest(self.host, program);
                 self.record_spawn_read(subject, Some(digest))?;
-                Ok(SpawnReply { status: 127, stdout: Vec::new(), stderr: format!("{program}: not found\n").into_bytes() })
+                Ok(ProbeReply { code: 127, stdout: Vec::new(), stderr: format!("{program}: not found\n").into_bytes() })
             }
-            Route::CargoVersion => Ok(SpawnReply {
-                status: 0,
+            Route::CargoVersion => Ok(ProbeReply {
+                code: 0,
                 stdout: probe::cargo_version(alloc).as_bytes().to_vec(),
                 stderr: Vec::new(),
             }),
             Route::Rustc => {
                 // Collect child environment from `env_words` (`KEY=VAL`), falling back to the
                 // script's own environment when the guest sent no explicit `envp`.
-                let mut child_env_refs: Vec<(&str, &str)> = Vec::new();
+                let mut child_env_refs = GuardedVec::new_in(alloc);
                 let mut names = std::collections::BTreeSet::new();
                 for word in env_words.iter() {
                     let entry = core::str::from_utf8(word)
@@ -749,13 +745,13 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 }
                 if child_env_refs.is_empty() {
                     let inherited = self.env;
-                    child_env_refs.extend(inherited.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                    child_env_refs.extend_from_iter(inherited.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 }
                 let bootstrap_gated = child_env_refs.iter().any(|(k, v)| *k == "RUSTC_BOOTSTRAP" && *v == "-1");
                 match probe_ask::classify(&args_refs, alloc) {
                     Err(why) => Err(refused(format!("rustc args refused at {}: {:?}", why.at, why.why))),
-                    Ok(Ask::Version { verbose }) => Ok(SpawnReply {
-                        status: 0,
+                    Ok(Ask::Version { verbose }) => Ok(ProbeReply {
+                        code: 0,
                         stdout: probe::version(verbose, self.host, alloc).as_bytes().to_vec(),
                         stderr: Vec::new(),
                     }),
@@ -768,17 +764,11 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                             &child_env_refs,
                             &args_refs,
                         ) {
-                            Ok(text) => Ok(SpawnReply { status: 0, stdout: text.into_bytes(), stderr: Vec::new() }),
+                            Ok(text) => Ok(ProbeReply { code: 0, stdout: text.into_bytes(), stderr: Vec::new() }),
                             Err(why) => {
                                 if let Some(probes) = self.probes {
-                                    match script_probes::answer_probe(probes, &args_refs, &[], self.host, &child_env_refs, false) {
-                                        Ok(reply) => Ok(SpawnReply {
-                                            status: reply.code,
-                                            stdout: reply.stdout,
-                                            stderr: reply.stderr,
-                                        }),
-                                        Err(err) => Err(refused(err.to_string())),
-                                    }
+                                    script_probes::answer_probe(probes, &args_refs, &[], self.host, &child_env_refs, false)
+                                        .map_err(|err| refused(err.to_string()))
                                 } else {
                                     Err(refused(format!("rustc --print={what} is not answered for traced build scripts ({why})")))
                                 }
@@ -794,16 +784,17 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                         }) {
                             return Err(refused("rustc probe requested an artifact on stdout".to_owned()));
                         }
-                        let bytes: Vec<u8> = match compile.input {
+                        let bytes: Cow<'_, [u8]> = match compile.input {
                             // Sys::spawn rejects non-null fd 0 actions before sending
                             // the request. Its inherited stdin also reads as EOF.
-                            Snippet::Stdin => Vec::new(),
+                            Snippet::Stdin => Cow::Borrowed(&[]),
                             Snippet::File(path) => {
                                 let rel = self.resolve_tree_path(cwd, path).ok_or_else(|| {
                                     refused(format!("rustc probe file `{path}` is outside the served tree"))
                                 })?;
-                                let bytes = match self.tree.node(&rel) {
-                                    Ok(Some(Node::File(bytes))) => bytes.into_owned(),
+                                let tree: &'s Tree = self.tree;
+                                let bytes = match tree.node(&rel) {
+                                    Ok(Some(Node::File(bytes))) => bytes,
                                     Ok(Some(Node::Folder(_))) | Ok(None) => {
                                         return Err(refused(format!("rustc probe file `{path}` not found in served tree")));
                                     }
@@ -819,29 +810,21 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                             let probes = self.probes.ok_or_else(|| refused(
                                 "RUSTC_BOOTSTRAP=-1 requires a bootstrap-aware checker".to_owned(),
                             ))?;
-                            return match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true) {
-                                Ok(reply) => Ok(SpawnReply { status: reply.code, stdout: reply.stdout, stderr: reply.stderr }),
-                                Err(err) => Err(refused(err.to_string())),
-                            };
+                            return script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true)
+                                .map_err(|err| refused(err.to_string()));
                         }
                         let answered = probe_ask::answer(&compile, self.host, &bytes, &Table { rows: self.table });
                         match answered.verdict {
-                            Verdict::Accepted(_) => Ok(SpawnReply { status: 0, stdout: Vec::new(), stderr: Vec::new() }),
-                            Verdict::Rejected(rejection) => Ok(SpawnReply {
-                                status: 1,
+                            Verdict::Accepted(_) => Ok(ProbeReply { code: 0, stdout: Vec::new(), stderr: Vec::new() }),
+                            Verdict::Rejected(rejection) => Ok(ProbeReply {
+                                code: 1,
                                 stdout: Vec::new(),
                                 stderr: rejection.stderr(&compile, &bytes, alloc).as_bytes().to_vec(),
                             }),
                             Verdict::Unanswered(_) => {
                                 if let Some(probes) = self.probes {
-                                    match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true) {
-                                        Ok(reply) => Ok(SpawnReply {
-                                            status: reply.code,
-                                            stdout: reply.stdout,
-                                            stderr: reply.stderr,
-                                        }),
-                                        Err(err) => Err(refused(err.to_string())),
-                                    }
+                                    script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, true)
+                                        .map_err(|err| refused(err.to_string()))
                                 } else {
                                     Err(refused(format!(
                                         "rustc probe `{}` for `{}` is not in the pinned probe table",
@@ -854,10 +837,11 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 }
             }
             Route::Git => {
-                let Some(owned_words) = git_words(name, &args_refs) else {
+                let Some(owned_words) = git_words(name, &args_refs, alloc) else {
                     return Err(refused("git shell command cannot be parsed into plain git words".to_owned()));
                 };
-                let words: Vec<&str> = owned_words.iter().map(String::as_str).collect();
+                let mut words = GuardedVec::new_in(alloc);
+                words.extend_from_iter(owned_words.iter().map(|word| word.as_str()));
                 let command = words.join(" ");
                 let folder = if cwd.is_empty() {
                     Some(self.root.seen().folder().to_owned())
@@ -878,8 +862,8 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                     self.record_spawn_read(binding, Some(scope_answer(work)))?;
                 }
                 self.record_spawn_read(git_subject(work, command), Some(answer_digest(&answer)))?;
-                Ok(SpawnReply {
-                    status: answer.code,
+                Ok(ProbeReply {
+                    code: answer.code,
                     stdout: answer.stdout.as_bytes().to_vec(),
                     stderr: answer.stderr.as_bytes().to_vec(),
                 })
@@ -898,8 +882,8 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 let subject = with alloc = alloc { facts::subject(&fact) };
                 let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
                 self.record_spawn_read(subject.as_str().to_owned(), Some(digest))?;
-                Ok(SpawnReply {
-                    status: answer.code,
+                Ok(ProbeReply {
+                    code: answer.code,
                     stdout: answer.stdout.as_bytes().to_vec(),
                     stderr: answer.stderr.as_bytes().to_vec(),
                 })
@@ -965,7 +949,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                     let reply = self.answer_spawn(program, args, env, cwd, alloc)?;
                     host.step(
                         now,
-                        Event::Spawned { status: reply.status, stdout: &reply.stdout, stderr: &reply.stderr },
+                        Event::Spawned { status: reply.code, stdout: &reply.stdout, stderr: &reply.stderr },
                     )
                     .map_err(|error| ComptimeScriptError::HostProtocol {
                         package: self.package.to_owned(),
@@ -1051,7 +1035,7 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
     looks: &BTreeMap<RootId, BTreeMap<String, ObservedLook>>,
     deps: &DepViews,
     checked: &Checked<'_>,
-    spawn_reads: &[Read],
+    spawn_reads: &BTreeMap<String, Option<ContentId>>,
     plant: P,
 ) -> Result<Vec<Read>, ComptimeScriptError> {
     let count = checked.len().checked_add(spawn_reads.len()).ok_or_else(|| ComptimeScriptError::ReadsRefused {
@@ -1103,8 +1087,8 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
         }
         reads.push(Read { subject: format!("{kind}:{rel}"), digest });
     }
-    for read in spawn_reads {
-        reads.push(read.clone());
+    for (subject, &digest) in spawn_reads {
+        reads.push(Read { subject: subject.clone(), digest });
     }
     reads.sort_by(|a, b| a.subject.cmp(&b.subject));
     for (left, right) in reads.iter().zip(reads.iter().skip(1)) {
@@ -1126,7 +1110,6 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
 #[cfg(test)]
 #[test]
 fn commit_uses_the_lookup_even_if_the_checkout_moves() {
-    use blaze_build_script::guarded::GuardedVec;
     use blaze_roots::{Limits, ReadList, ReadListOpts, RelPath};
     use crate::script_sandbox::RealRoot;
 
@@ -1143,7 +1126,7 @@ fn commit_uses_the_lookup_even_if_the_checkout_moves() {
     let LookupValue::File(bytes) = driver.answer_look(TREE_ROOT, b"input").unwrap() else {
         panic!("missing input")
     };
-    assert_eq!(bytes.as_slice(), b"old");
+    assert_eq!(bytes.as_ref(), b"old");
     let LookupValue::Dir(words) = driver.answer_look(TREE_ROOT, b"").unwrap() else {
         panic!("missing root")
     };
@@ -1161,23 +1144,23 @@ fn commit_uses_the_lookup_even_if_the_checkout_moves() {
     let reads = checked(file(3), listing);
     fs::write(dir.join("input"), b"new").unwrap();
     fs::write(dir.join("other"), b"").unwrap();
-    let committed = convert_done_reads("test", &driver.looks, &deps, &reads, &[], NoPlant).unwrap();
+    let committed = convert_done_reads("test", &driver.looks, &deps, &reads, &driver.spawn_reads, NoPlant).unwrap();
     assert_eq!(committed.len(), 2);
     assert_eq!(committed[0].subject, "dir:");
     assert_eq!(committed[0].digest, Some(listing_answer([(b"input".as_slice(), false)])));
     assert_eq!(committed[1].subject, "file:input");
     assert_eq!(committed[1].digest, Some(file_answer(b"old")));
     assert!(matches!(
-        convert_done_reads("test", &driver.looks, &deps, &checked(file(4), listing), &[], NoPlant),
+        convert_done_reads("test", &driver.looks, &deps, &checked(file(4), listing), &driver.spawn_reads, NoPlant),
         Err(ComptimeScriptError::ReadDigest { .. })
     ));
     let changed = Seen::Listing { digest: blaze_roots::listing_digest(["input", "other"]).unwrap() };
     assert!(matches!(
-        convert_done_reads("test", &driver.looks, &deps, &checked(file(3), changed), &[], NoPlant),
+        convert_done_reads("test", &driver.looks, &deps, &checked(file(3), changed), &driver.spawn_reads, NoPlant),
         Err(ComptimeScriptError::ReadDigest { .. })
     ));
     assert!(matches!(
-        convert_done_reads("test", &BTreeMap::new(), &deps, &reads, &[], NoPlant),
+        convert_done_reads("test", &BTreeMap::new(), &deps, &reads, &driver.spawn_reads, NoPlant),
         Err(ComptimeScriptError::ReadDigest { .. })
     ));
     assert!(matches!(driver.answer_look(TREE_ROOT, b"input"), Err(ComptimeScriptError::ReadDigest { .. })));
@@ -1186,7 +1169,7 @@ fn commit_uses_the_lookup_even_if_the_checkout_moves() {
     fs::remove_file(dir.join("other")).unwrap();
     assert!(matches!(driver.answer_look(TREE_ROOT, b""), Ok(LookupValue::Dir(_))));
     let commit = |input, directory| {
-        convert_done_reads("test", &driver.looks, &deps, &checked(input, directory), &[], NoPlant)
+        convert_done_reads("test", &driver.looks, &deps, &checked(input, directory), &driver.spawn_reads, NoPlant)
     };
     assert!(matches!(commit(file(3), listing), Err(ComptimeScriptError::ReadDigest { .. })));
     assert!(matches!(commit(Seen::Dir, Seen::Dir), Err(ComptimeScriptError::ReadDigest { .. })));
@@ -1264,7 +1247,7 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     let started_at = Instant::now();
     let mut incoming = guard(CapVec::new(), alloc);
     let mut read_buf = [0u8; 16 * 1024];
-    let mut raw_err_tail = Vec::new();
+    let mut raw_err_tail = GuardedVec::new_in(alloc);
     let mut peer_closed = false;
     let mut killed = false;
 
@@ -1389,10 +1372,9 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
                         errno: i32::from(blaze_sys::Errno::Overflow.raw()),
                     })?;
                     with alloc = alloc {
-                        incoming.0.try_extend_from_slice(chunk).map_err(|_| ComptimeScriptError::Io {
+                        incoming.0.try_extend_from_slice(chunk).map_err(|error| ComptimeScriptError::FrameAllocation {
                             package: script.package.to_owned(),
-                            op: "buffer incoming frame",
-                            errno: i32::from(blaze_sys::Errno::NoMem.raw()),
+                            error,
                         })?;
                     }
                 }
@@ -1485,8 +1467,8 @@ struct InprocScriptContext<'h, 'g, 'a, 's, P: Planted<ComptimePlant>> {
 struct SourceHost<'h, 'g, 'a, 's> {
     context: InprocScriptContext<'h, 'g, 'a, 's, NoPlant>,
     cwd: String,
-    vars: Vec<(String, Option<String>)>,
-    environ: Option<Vec<u8>>,
+    vars: GuardedVec<'a, (String, Option<String>)>,
+    environ: Option<GuardedVec<'a, u8>>,
 }
 
 impl InprocScriptContext<'_, '_, '_, '_, NoPlant> {
@@ -1494,19 +1476,25 @@ impl InprocScriptContext<'_, '_, '_, '_, NoPlant> {
         let limits = WireLimits::SHIPPED;
         let request = with alloc = self.alloc {
             let mut request = Scratch::new();
-            write_call(&call, &mut request, limits).map_err(|_| BailReason::Host)?;
+            write_call(&call, &mut request, limits).map_err(BailReason::Wire)?;
             request
         };
-        self.on_frame(&request).map_err(|_| BailReason::Host)?;
+        self.on_frame(&request).map_err(|status| {
+            let why = match &self.error {
+                Some(error) => error.to_string(),
+                None => format!("in-process script frame refused with status {status}"),
+            };
+            BailReason::Traced(why)
+        })?;
         let reply = self.reply.0.as_slice();
         if reply.is_empty() {
             return Ok(None);
         }
-        let (body, used) = split_frame(reply, limits).map_err(|_| BailReason::Host)?.ok_or(BailReason::Host)?;
+        let (body, used) = split_frame(reply, limits).map_err(BailReason::Wire)?.ok_or(BailReason::Host)?;
         if used != reply.len() {
             return Err(BailReason::Host);
         }
-        blaze_comptime::wire::read_answer(body, limits).map(Some).map_err(|_| BailReason::Host)
+        blaze_comptime::wire::read_answer(body, limits).map(Some).map_err(BailReason::Wire)
     }
 }
 
@@ -1537,7 +1525,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         let Some(blaze_comptime::Answer::Value { value }) = self.context.exchange(Call::Env { name: key.as_bytes() })? else {
             return Err(BailReason::Host);
         };
-        let value = value.map(core::str::from_utf8).transpose().map_err(|_| BailReason::Host)?.map(str::to_owned);
+        let value = value.map(core::str::from_utf8).transpose().map_err(BailReason::Utf8)?.map(str::to_owned);
         self.vars.push((key.to_owned(), value.clone()));
         Ok(value)
     }
@@ -1546,7 +1534,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         Ok(self.cwd.clone())
     }
 
-    fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Vec<u8>), BailReason> {
+    fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, std::rc::Rc<[u8]>), BailReason> {
         // Respect the guest layer's most_spawns, even if the interpreter still has fuel.
         if self.context.driver.spawns >= 256 {
             return Err(BailReason::Command);
@@ -1556,7 +1544,9 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         for arg in args {
             room = room.checked_sub(arg.len()).and_then(|n| n.checked_sub(1)).ok_or(BailReason::Command)?;
         }
-        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let alloc = self.context.alloc;
+        let mut words = GuardedVec::new_in(alloc);
+        words.extend_from_iter(args.iter().map(String::as_str));
         if program == "git" {
             if matches!(git::question(&words), git::Question::Other | git::Question::Dirty | git::Question::Log(Err(_))) {
                 return Err(BailReason::Command);
@@ -1566,7 +1556,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         {
             return Err(BailReason::Command);
         }
-        let mut argv = Vec::with_capacity(most_words - room);
+        let mut argv = GuardedVec::with_capacity_in(most_words - room, alloc);
         for word in words {
             if word.contains('\0') {
                 return Err(BailReason::Command);
@@ -1600,8 +1590,9 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
             };
             // Sys::environ puts previously read variables last in first-read order. The
             // spawn fact hashes the actual envp bytes, including this ordering.
-            let mut envp = Vec::with_capacity(words.as_bytes().len().min(64 * 1024));
-            let mut keys: Vec<&[u8]> = self.vars.iter().map(|(key, _)| key.as_bytes()).collect();
+            let mut envp = GuardedVec::with_capacity_in(words.as_bytes().len(), alloc);
+            let mut keys = GuardedVec::new_in(alloc);
+            keys.extend_from_iter(self.vars.iter().map(|(key, _)| key.as_bytes()));
             keys.sort_unstable();
             for word in words.iter() {
                 let end = word.iter().position(|byte| *byte == b'=').ok_or(BailReason::Host)?;
@@ -1630,7 +1621,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         let Some(blaze_comptime::Answer::Spawned { status, stdout, .. }) = self.context.exchange(call)? else {
             return Err(BailReason::Command);
         };
-        Ok((status, stdout.to_vec()))
+        Ok((status, stdout.into()))
     }
 }
 
@@ -1662,10 +1653,10 @@ pub(crate) fn evaluate_source_observed<'a>(
 
         let shown_out = script.env.get("OUT_DIR").ok_or(BailReason::Host)?;
         let backing = TracedGrantBacking::prepare(script.package, script.root, script.env, script.deps, alloc)
-            .map_err(|_| BailReason::Host)?;
-        let slices = TracedGrantSlices::new(&backing, alloc).map_err(|_| BailReason::Host)?;
+            .map_err(|error| BailReason::Traced(error.to_string()))?;
+        let slices = TracedGrantSlices::new(&backing, alloc).map_err(|error| BailReason::Traced(error.to_string()))?;
         let grants = slices.grants(script.package, script.key, script.limits, script.deadline, script.fuel)
-            .map_err(|_| BailReason::Host)?;
+            .map_err(|error| BailReason::Traced(error.to_string()))?;
         let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
         let mut driver = TracedDriver::new(script);
         {
@@ -1684,9 +1675,9 @@ pub(crate) fn evaluate_source_observed<'a>(
             let Some(Answer::Value { value: Some(bytes) }) = context.exchange(Call::Cwd)? else {
                 return Err(BailReason::Host);
             };
-            let cwd = core::str::from_utf8(bytes).map_err(|_| BailReason::Host)?.to_owned();
-            let mut guest = SourceHost { context, cwd, vars: Vec::new(), environ: None };
-            let stdout = inproc_eval::interpret(source, &mut guest)?;
+            let cwd = core::str::from_utf8(bytes).map_err(BailReason::Utf8)?.to_owned();
+            let mut guest = SourceHost { context, cwd, vars: GuardedVec::new_in(alloc), environ: None };
+            let stdout = inproc_eval::interpret(source, &mut guest, alloc)?;
             let write = Call::Write { stream: Stream::Out, bytes: stdout.as_bytes() };
             if guest.context.exchange(write)? != Some(Answer::Done) {
                 return Err(BailReason::Output);
@@ -1695,9 +1686,17 @@ pub(crate) fn evaluate_source_observed<'a>(
                 return Err(BailReason::Host);
             }
         }
-        let done = host.finish().map_err(|_| BailReason::Host)?;
+        let done = host.finish().map_err(|ended| {
+            BailReason::Traced(map_ended(script.package, ended, String::new()).to_string())
+        })?;
         let result = driver.checked_run(&done, script.key, shown_out, script.limits, alloc)
-            .map_err(|_| BailReason::Output)?;
+            .map_err(|error| {
+                if let ComptimeScriptError::Output { error, .. } = &error {
+                    BailReason::InvalidOutput(*error)
+                } else {
+                    BailReason::Traced(error.to_string())
+                }
+            })?;
         observe(&done.facts);
         Ok(result)
     };

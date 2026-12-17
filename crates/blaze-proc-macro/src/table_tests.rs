@@ -79,7 +79,7 @@ fn rows_are_kept_rows(table: &Table) {
         let k = (0..KEYS).find(|k| key(*k).0[..] == *row.key);
         let Some(k) = k else { panic!("table oracle: row {at} has a key no command kept") };
         assert!(table.list(row.list) == list(k), "table oracle: key {k} read back with another read list");
-        assert!(table.loose_answer(at) == Ok(answer(k)), "table oracle: key {k} read back as other bytes ({} for {})", row.answer.len(), answer(k).len());
+        assert!(table.loose_answer(at, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer(k).as_slice()), "table oracle: key {k} read back as other bytes ({} for {})", row.answer.len(), answer(k).len());
     }
 }
 
@@ -183,8 +183,9 @@ fn body(order: &[u32]) -> Vec<u8> {
     let owned: Vec<(ContentId, Vec<u8>, Vec<u8>)> = order.iter().map(|k| (key(*k), list(*k), answer(*k))).collect();
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned.iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
     let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-    file.truncate(file.len() - SEAL_LEN);
-    file
+    let len = file.len() - SEAL_LEN;
+    file.truncate(len);
+    file.as_slice().to_vec()
 }
 
 /// A fresh folder under the system's temporary one and the store over it.
@@ -217,7 +218,7 @@ fn large_table(name: &str, plant: RecordPlant) -> Result<(usize, usize), RecordE
         for k in 0..LARGE_ROWS {
             let found = again.table().rows_of(&key(k));
             assert_eq!(found.len(), 1, "row {k} of the large table");
-            assert!(again.table().loose_answer(found.start) == Ok(large_answer(k)), "row {k} of the large table read back as other bytes");
+            assert!(again.table().loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(large_answer(k).as_slice()), "row {k} of the large table read back as other bytes");
         }
         Ok((bytes, again.table().len()))
     };
@@ -260,7 +261,7 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
         let found = table.rows_of(&key(k));
         assert_eq!(found.len(), 1, "key {k}");
         let row = table.row(found.start);
-        assert!(table.loose_answer(found.start) == Ok(answer(k)) && table.list(row.list) == list(k), "key {k} found as another row");
+        assert!(table.loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer(k).as_slice()) && table.list(row.list) == list(k), "key {k} found as another row");
     }
     assert!(table.rows_of(&key(KEYS)).is_empty(), "a key never kept was found");
     std::println!("table: {} rows, {} lists, {} bytes; each key found by a binary search", table.len(), table.lists, bytes.len());
@@ -308,8 +309,9 @@ fn a_dense_answer_read_back_is_the_answer_that_was_run() {
     let all_run = |upto: usize| {
         let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned[..upto].iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
         let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-        file.truncate(file.len() - SEAL_LEN);
-        file
+        let len = file.len() - SEAL_LEN;
+        file.truncate(len);
+        file.as_slice().to_vec()
     };
     let both = all_run(2);
     let table = Table::of(Whole { body: both.clone() }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
@@ -322,14 +324,15 @@ fn a_dense_answer_read_back_is_the_answer_that_was_run() {
         let mut back = Vec::new();
         super::answer_into(&mut back, &produced);
         assert!(back == *answer, "a kept answer read back is not the answer that was run");
-        assert!(table.loose_answer(found.start).as_ref() == Ok(answer), "a kept answer loosened is not the answer that was run");
+        assert!(table.loose_answer(found.start, blaze_own::testing::heap().alloc()).as_ref().map(|bytes| bytes.as_slice()) == Ok(answer.as_slice()), "a kept answer loosened is not the answer that was run");
     }
     // The first row found in a table of its own, the second run now: the same table.
     let first = Table::of(Whole { body: all_run(1) }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> =
         vec![(&owned[1].0.0[..], &owned[1].1[..], super::Answer::Loose(&owned[1].2[..])), (first.row(0).key, first.list(first.row(0).list), super::Answer::Kept(first.row(0).answer))];
     let mut mixed = file_of(&krate(), Some(&first.atoms()), &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
-    mixed.truncate(mixed.len() - SEAL_LEN);
-    assert!(mixed == both, "found and run rows wrote another table than the same rows all run");
+    let len = mixed.len() - SEAL_LEN;
+    mixed.truncate(len);
+    assert!(mixed.as_slice() == both.as_slice(), "found and run rows wrote another table than the same rows all run");
     std::println!("table: 2 answers of 3 distinct forms read back; found and run rows wrote one table");
 }

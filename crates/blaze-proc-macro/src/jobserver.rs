@@ -87,7 +87,14 @@ impl core::fmt::Display for JobserverError {
     }
 }
 
-impl core::error::Error for JobserverError {}
+impl core::error::Error for JobserverError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::NotFifo { .. } | Self::Ended { .. } | Self::Busy { .. } => None,
+        }
+    }
+}
 
 struct State {
     /// The command's descriptor: read and write, non-blocking. `None` once ended.
@@ -185,7 +192,9 @@ impl Jobserver {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(io(&fifo, "removing a dead command's fifo")(error)),
             }
-            let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
+            let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|error| {
+                io(&fifo, "encoding the fifo path")(IoError::new(ErrorKind::InvalidInput, error))
+            })?;
             blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
                 .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
             // Read and write: an open of a fifo for one side alone waits for the other.

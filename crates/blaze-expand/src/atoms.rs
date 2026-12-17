@@ -76,7 +76,7 @@ pub enum AtomsError {
     /// The atom table is `len` bytes: not a whole number of atoms.
     CutAtom { len: usize },
     /// The atoms' text is not UTF-8.
-    TextNotUtf8,
+    TextNotUtf8(core::str::Utf8Error),
     /// Atom `atom`'s text ends before the atom before it does, past the text, or inside a
     /// character.
     TextEnd { atom: usize },
@@ -106,7 +106,7 @@ impl fmt::Display for AtomsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             AtomsError::CutAtom { len } => write!(f, "an atom table of {len} bytes is not a whole number of {ATOM}-byte atoms"),
-            AtomsError::TextNotUtf8 => write!(f, "an atom table's text is not UTF-8"),
+            AtomsError::TextNotUtf8(error) => write!(f, "an atom table's text is not UTF-8: {error}"),
             AtomsError::TextEnd { atom } => write!(f, "atom {atom}'s text ends before the atom before it, past the text, or inside a character"),
             AtomsError::TextLeft { end, len } => write!(f, "an atom table's last atom ends at byte {end} of a text of {len} bytes"),
             AtomsError::Word { atom, word } => write!(f, "atom {atom}'s word {word:#x} is no token kind's"),
@@ -170,7 +170,7 @@ impl<'t> Atoms<'t> {
         if u32::try_from(atoms.len() / ATOM).is_err() || u32::try_from(text.len()).is_err() {
             return Err(AtomsError::TooLarge);
         }
-        let whole = core::str::from_utf8(text).map_err(|_| AtomsError::TextNotUtf8)?;
+        let whole = core::str::from_utf8(text).map_err(AtomsError::TextNotUtf8)?;
         let mut start = 0usize;
         for (atom, row) in atoms.chunks_exact(ATOM).enumerate() {
             let cut = AtomsError::CutAtom { len: atoms.len() };
@@ -746,7 +746,8 @@ mod tests {
         assert_eq!(atoms.atom(built.ids[0]), Some((TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}")));
         assert_eq!(atoms.atom(2), None);
         assert_eq!(Atoms::of(&built.atoms[..built.atoms.len() - 1], &built.text).err(), Some(AtomsError::CutAtom { len: 23 }));
-        assert_eq!(Atoms::of(&built.atoms, &built.text[..built.text.len() - 1]).err(), Some(AtomsError::TextNotUtf8));
+        let cut = &built.text[..built.text.len() - 1];
+        assert!(matches!(Atoms::of(&built.atoms, cut), Err(AtomsError::TextNotUtf8(error)) if error.error_len().is_none()));
         let copy = |bytes: &[u8]| with alloc = alloc { guard(CapVec::from_slice(bytes), alloc) };
         let mut longer = copy(&built.text);
         with alloc = alloc {

@@ -95,25 +95,23 @@ impl ReadSet {
 
     /// BZIR01, count, then (scope, length, path, present, optional SHA-256).
     /// Counts and lengths are little-endian u32. Both tags are single bytes.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MAGIC.len() + 4 + self.payload);
-        out.extend_from_slice(MAGIC);
-        put_size(&mut out, self.entries.len());
+    pub fn encode(&self, mut write: impl FnMut(&[u8])) {
+        write(MAGIC);
+        write(&size_bytes(self.entries.len()));
         for ((scope, path), digest) in &self.entries {
-            out.push(match scope {
+            write(&[match scope {
                 Scope::Package => 0,
                 Scope::Workspace => 1,
                 Scope::External => 2,
                 Scope::Pack => 3,
-            });
-            put_size(&mut out, path.len());
-            out.extend_from_slice(path.as_bytes());
-            out.push(u8::from(digest.is_some()));
+            }]);
+            write(&size_bytes(path.len()));
+            write(path.as_bytes());
+            write(&[u8::from(digest.is_some())]);
             if let Some(hash) = digest {
-                out.extend_from_slice(hash);
+                write(hash);
             }
         }
-        out
     }
 
     pub fn decode(mut bytes: &[u8]) -> io::Result<Self> {
@@ -150,7 +148,10 @@ impl ReadSet {
     }
 
     pub fn digest(&self) -> [u8; 32] {
-        hash(b"blaze compile-time include reads 1\0", &self.encode())
+        let mut hasher = blaze_sha256::Sha256::new();
+        hasher.update(b"blaze compile-time include reads 1\0");
+        self.encode(|part| { hasher.update(part); });
+        hasher.finish()
     }
 
     /// Fold the portable read set into an existing module or script SHA-256 key.
@@ -197,10 +198,11 @@ impl ReadSet {
     /// Encode for an existing atomic directory publisher. Each used scope has one
     /// canonical local root, in scope order. Pack inputs need a materialized tree here.
     pub fn sidecar_bytes(&self, mut root: impl FnMut(Scope) -> io::Result<PathBuf>) -> io::Result<Vec<u8>> {
-        let mut out = LOCAL.to_vec();
-        let portable = self.encode();
-        put_size(&mut out, portable.len());
-        out.extend_from_slice(&portable);
+        let portable_len = MAGIC.len() + 4 + self.payload;
+        let mut out = Vec::with_capacity(LOCAL.len() + 4 + portable_len + 32);
+        out.extend_from_slice(LOCAL);
+        out.extend_from_slice(&size_bytes(portable_len));
+        self.encode(|part| out.extend_from_slice(part));
         for scope in self.scopes() {
             let dir = root(scope)?.canonicalize()?;
             let path = dir.to_str().ok_or_else(|| invalid("non-UTF-8 include root"))?;
@@ -209,7 +211,7 @@ impl ReadSet {
             #[cfg(windows)]
             let path = normalized.as_str();
             validate_root(path)?;
-            put_size(&mut out, path.len());
+            out.extend_from_slice(&size_bytes(path.len()));
             out.extend_from_slice(path.as_bytes());
         }
         let seal = hash(LOCAL, &out);
@@ -248,10 +250,10 @@ fn hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
     hasher.finish()
 }
 
-fn put_size(out: &mut Vec<u8>, n: usize) {
+fn size_bytes(n: usize) -> [u8; 4] {
     // All lengths are bounded by MAX_LOCAL before encoding. Saturation
     // produces an invalid field (above every decoder limit) if a bound changes.
-    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+    u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes()
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
@@ -264,9 +266,7 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
 }
 
 fn array<const N: usize>(bytes: &mut &[u8]) -> io::Result<[u8; N]> {
-    let (value, rest) = bytes.split_first_chunk::<N>().ok_or_else(|| invalid("truncated include manifest"))?;
-    *bytes = rest;
-    Ok(*value)
+    take(bytes, N)?.try_into().map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
 fn byte(bytes: &mut &[u8]) -> io::Result<u8> {
@@ -275,7 +275,8 @@ fn byte(bytes: &mut &[u8]) -> io::Result<u8> {
 }
 
 fn size(bytes: &mut &[u8], limit: usize) -> io::Result<usize> {
-    let n = usize::try_from(u32::from_le_bytes(array(bytes)?)).map_err(|_| invalid("oversized include field"))?;
+    let n = usize::try_from(u32::from_le_bytes(array(bytes)?))
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     if n > limit {
         return Err(invalid("oversized include field"));
     }
@@ -514,7 +515,9 @@ fn child(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File
     use blaze_sys::windows::{Handle, fs as win, open_beneath};
     let kind = if directory { win::FILE_DIRECTORY_FILE } else { win::FILE_NON_DIRECTORY_FILE };
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<_> = name.encode_wide().collect();
+    let storage = blaze_own::Erased::new(std::alloc::Global);
+    let mut wide = blaze_build_script::guarded::GuardedVec::new_in(storage.handle());
+    wide.extend_from_iter(name.encode_wide());
     let handle = open_beneath(
         Handle::from_raw(dir.as_raw_handle()), &wide,
         win::FILE_READ_DATA | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,
@@ -568,7 +571,9 @@ mod publication {
         } else {
             (win::FILE_NON_DIRECTORY_FILE, win::FILE_WRITE_DATA | win::DELETE, win::FILE_CREATE, 0)
         };
-        let wide: Vec<_> = name.encode_utf16().collect();
+        let storage = blaze_own::Erased::new(std::alloc::Global);
+        let mut wide = blaze_build_script::guarded::GuardedVec::new_in(storage.handle());
+        wide.extend_from_iter(name.encode_utf16());
         let opened = open_beneath(
             handle(dir), &wide, access | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE, share, disposition,
             win::FILE_SYNCHRONOUS_IO_NONALERT | win::FILE_OPEN_REPARSE_POINT | kind,

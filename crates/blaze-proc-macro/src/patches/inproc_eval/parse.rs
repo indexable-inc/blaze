@@ -1,26 +1,26 @@
 //! Parse the entire file before allowing host queries, including untaken arms.
 //! Only names on the import list below can denote library operations.
 
-use super::{BailReason, Expr, Function, Pattern, Program};
+use super::{Alloc, BailReason, Expr, Function, GuardedVec, Pattern, Program};
 use BailReason::{Limit, Syntax, Unsupported};
 
 type Parsed<T> = Result<T, BailReason>;
 
-struct Parser<'a> {
+struct Parser<'a, 'm> {
     rest: &'a [&'a str],
-    functions: Vec<&'a str>,
-    constants: Vec<&'a str>,
-    imports: Vec<(&'a str, String)>,
+    functions: GuardedVec<'m, &'a str>,
+    constants: GuardedVec<'m, &'a str>,
+    imports: GuardedVec<'m, (&'a str, String)>,
     depth: usize,
     // Iterative postfix and infix parsing adds AST depth without parser recursion.
     links: usize,
     checks: usize,
 }
 
-pub(super) fn parse(tokens: &[&str]) -> Parsed<Program> {
+pub(super) fn parse<'m>(tokens: &[&str]) -> Parsed<Program<'m>> using alloc: Alloc<'m> {
     let mut p = Parser {
-        rest: tokens, functions: Vec::new(), constants: Vec::new(),
-        imports: Vec::new(), depth: 0, links: 0, checks: 0,
+        rest: tokens, functions: GuardedVec::new(), constants: GuardedVec::new(),
+        imports: GuardedVec::new(), depth: 0, links: 0, checks: 0,
     };
     // Functions can call later definitions. Also exclude constant patterns from
     // the set of names that can be parsed as fresh bindings.
@@ -41,7 +41,7 @@ pub(super) fn parse(tokens: &[&str]) -> Parsed<Program> {
     if p.constants.iter().any(|name| p.functions.contains(name)) {
         return Err(Unsupported);
     }
-    let mut program = Program { functions: Vec::new(), globals: Vec::new(), checks: 0 };
+    let mut program = Program { functions: GuardedVec::new(), globals: GuardedVec::new(), checks: 0 };
     while !p.rest.is_empty() {
         if p.eat("use") {
             p.import("")?;
@@ -49,7 +49,7 @@ pub(super) fn parse(tokens: &[&str]) -> Parsed<Program> {
         } else if p.eat("fn") {
             let name = p.ident()?.to_owned();
             p.require_token("(")?;
-            let mut params = Vec::new();
+            let mut params = GuardedVec::new();
             while !p.eat(")") {
                 let param = p.binding()?;
                 p.require_token(":")?;
@@ -80,7 +80,7 @@ fn literal(s: &str) -> bool {
         || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'm> Parser<'a, 'm> {
     fn peek(&self) -> Parsed<&'a str> {
         self.rest.first().copied().ok_or(Syntax)
     }
@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
             self.ty(depth + 1)?;
             if self.eat(";") {
                 let count = self.peek()?;
-                count.parse::<usize>().map_err(|_| Syntax)?;
+                count.parse::<usize>().map_err(BailReason::Integer)?;
                 self.require_token(count)?;
             }
             return self.require_token("]");
@@ -229,7 +229,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn constant(&mut self) -> Parsed<(String, Expr)> {
+    fn constant(&mut self) -> Parsed<(String, Expr<'m>)> using alloc: Alloc<'m> {
         let name = self.ident()?;
         self.require_token(":")?;
         self.ty(0)?;
@@ -269,11 +269,11 @@ impl<'a> Parser<'a> {
         Ok(Pattern::Bind(name))
     }
 
-    fn block(&mut self) -> Parsed<Expr> {
+    fn block(&mut self) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         self.require_token("{")?;
         let scope = self.imports.len();
-        let mut body = Vec::new();
-        let mut constants = Vec::new();
+        let mut body = GuardedVec::new();
+        let mut constants = GuardedVec::new();
         while !self.eat("}") {
             if self.eat("use") {
                 self.import("")?;
@@ -293,7 +293,9 @@ impl<'a> Parser<'a> {
                 self.require_token("=")?;
                 let mut value = self.expr(0)?;
                 if path_buf && matches!(&value, Expr::Method(_, method, _) if method == "into") {
-                    value = Expr::Call("std::path::PathBuf::from".to_owned(), vec![value]);
+                    let mut args = GuardedVec::new();
+                    args.push(value);
+                    value = Expr::Call("std::path::PathBuf::from".to_owned(), args);
                 }
                 let other = if self.eat("else") { Some(Box::new(self.block()?)) } else { None };
                 self.require_token(";")?;
@@ -313,7 +315,7 @@ impl<'a> Parser<'a> {
         }
         self.imports.truncate(scope);
         if constants.is_empty() { return Ok(Expr::Block(body)); }
-        constants.extend(body);
+        constants.extend_from_iter(body);
         Ok(Expr::Block(constants))
     }
 
@@ -322,7 +324,7 @@ impl<'a> Parser<'a> {
         if self.links > 96 { Err(Limit) } else { Ok(()) }
     }
 
-    fn expr(&mut self, min: u8) -> Parsed<Expr> {
+    fn expr(&mut self, min: u8) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         self.depth += 1;
         if self.depth > 40 {
             return Err(Limit);
@@ -332,7 +334,7 @@ impl<'a> Parser<'a> {
             self.link()?;
             let name = self.ident()?;
             let args = match name {
-                "stdout" | "status" => Vec::new(),
+                "stdout" | "status" => GuardedVec::new(),
                 "is_empty" | "trim" | "to_string" | "to_str" | "as_str" | "as_bytes"
                 | "contains" | "starts_with" | "ends_with" | "to_lowercase" | "unwrap_or"
                 | "unwrap_or_default" | "ok" | "is_ok" | "is_err" | "is_some" | "is_none"
@@ -364,8 +366,8 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn args(&mut self, end: &str) -> Parsed<Vec<Expr>> {
-        let mut args = Vec::new();
+    fn args(&mut self, end: &str) -> Parsed<GuardedVec<'m, Expr<'m>>> using alloc: Alloc<'m> {
+        let mut args = GuardedVec::new();
         while !self.eat(end) {
             args.push(self.expr(0)?);
             if !self.eat(",") {
@@ -378,13 +380,13 @@ impl<'a> Parser<'a> {
 
     // A skipped command or computed key cannot be validated by the host. Require
     // every such site to finish at least once before accepting the transcript.
-    fn checked(&mut self, expr: Expr) -> Expr {
+    fn checked(&mut self, expr: Expr<'m>) -> Expr<'m> {
         let index = self.checks;
         self.checks += 1;
         Expr::Checked(index, Box::new(expr))
     }
 
-    fn command(&mut self, mut receiver: Expr) -> Parsed<Expr> {
+    fn command(&mut self, mut receiver: Expr<'m>) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         loop {
             self.link()?;
             self.require_token(".")?;
@@ -401,7 +403,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn primary(&mut self) -> Parsed<Expr> {
+    fn primary(&mut self) -> Parsed<Expr<'m>> using alloc: Alloc<'m> {
         let token = self.peek()?;
         if literal(token) {
             self.require_token(token)?;
@@ -477,7 +479,7 @@ impl<'a> Parser<'a> {
         if self.eat("match") {
             let value = self.expr(0)?;
             self.require_token("{")?;
-            let mut arms = Vec::new();
+            let mut arms = GuardedVec::new();
             while !self.eat("}") {
                 let pattern = self.pattern()?;
                 self.require_token("=>")?;

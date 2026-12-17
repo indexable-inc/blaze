@@ -418,7 +418,8 @@ pub fn run_tasks<'a, 'b>(
         for (state, (folder, &wanted)) in (0..outputs.c_state_count()).zip(folders.iter().zip(wanted.iter())) {
             let mut laid = Scratch::new();
             if wanted {
-                laid.try_reserve_exact(sources.len() + 1).map_err(|_| no_worker("cannot allocate C request state roots"))?;
+                laid.try_reserve_exact(sources.len() + 1)
+                    .map_err(|cause| no_worker(&format!("cannot allocate C request state roots: {cause:?}")))?;
                 let mut digest = blaze_ids::Hasher::new("c_tasks laid state");
                 digest.update(&outputs.crate_digest().0).update(&state.to_le_bytes());
                 let seen = Laid { guest: roots.out, host: folder.0.as_str(), digest: digest.finish().0, name: "OUT_DIR as the request saw it" };
@@ -678,7 +679,7 @@ fn compile_all<'b>(
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let done = std::thread::scope(|scope| {
-        let mut handles = std::vec::Vec::with_capacity(workers.min(256));
+        let mut handles = GuardedVec::with_capacity_in(workers, shared.local());
         for n in 0..workers {
             let (next, stop) = (&next, &stop);
             let handle = std::thread::Builder::new().spawn_scoped(scope, move || worker(setting, sources, roots, jobs, n, next, stop));
@@ -689,10 +690,15 @@ fn compile_all<'b>(
                 break;
             }
         }
-        let mut all = std::vec::Vec::with_capacity(workers.min(256));
+        let mut all = GuardedVec::with_capacity_in(workers, shared.local());
         for handle in handles {
             all.push(handle.map_err(|e| format!("starting a compile worker: {e}"))
-                .and_then(|handle| handle.join().map_err(|_| "a compile worker panicked".to_owned())).and_then(|it| it));
+                .and_then(|handle| handle.join().map_err(|cause| {
+                    let reason = cause.downcast_ref::<&str>().copied()
+                        .or_else(|| cause.downcast_ref::<std::string::String>().map(|s| s.as_str()))
+                        .unwrap_or("non-string panic payload");
+                    format!("a compile worker panicked: {reason}")
+                })).and_then(|it| it));
         }
         all
     });
@@ -1318,7 +1324,7 @@ impl TreeRunner for ShelfTree<'_> {
         };
         let folder_dir = subdir_for_abs(setting.fs_root, folder)
             .map_err(|e| fail(&["the tree's folder: ", crate::record::home_why_str(&e.why)]))?;
-        let files = OutDir { root: output, folder, dir: folder_dir, package_root: None };
+        let files = OutDir { alloc, root: output, folder, dir: folder_dir, package_root: None };
 
         // 5. The world, its clock and the hermetic capability: one deadline for every step.
         let world = setting.fs_root.world();
@@ -1472,7 +1478,7 @@ impl TreeRunner for ShelfTree<'_> {
             })
             .map_err(|error| refused(alloc, &["the process tree's spec was refused: ", &format!("{:?} ({:?})", error.fault, error.rule)]))?;
             let ran = match hermetic.run(&cx, &spec, &files, alloc) {
-                Ok(ran) => ran,
+                Ok(ran) => guard(ran, alloc),
                 Err(error) => {
                     return match error.fault {
                         Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: GuardedString::new_in(alloc) }),
@@ -1481,12 +1487,12 @@ impl TreeRunner for ShelfTree<'_> {
                     };
                 }
             };
-            let exit = match ran.exit {
+            let exit = match ran.0.exit {
                 Exit::Exited(0) => continue,
                 Exit::Exited(code) => TreeExit::Code(code),
                 Exit::Signaled(signal) => TreeExit::Signal(signal),
             };
-            let lines = with alloc = alloc { c_tasks_tree::last_lines(&ran.stderr, TREE_LINES) };
+            let lines = with alloc = alloc { c_tasks_tree::last_lines(&ran.0.stderr, TREE_LINES) };
             let last_lines = with alloc = alloc { to_guest(lines.as_str(), &shown) };
             return Ok(TreeRan::Failed { request, exit, last_lines: GuardedString::from_str_in(last_lines.0.as_str(), alloc) });
         }
@@ -1497,11 +1503,11 @@ impl TreeRunner for ShelfTree<'_> {
         // or one the link asks for, is refused naming the file and the folder it holds.
         let out_dir_cap = subdir_for_abs(setting.fs_root, out)
             .map_err(|e| fail(&["the tree's OUT_DIR: ", crate::record::home_why_str(&e.why)]))?;
-        let listed = list_files(&out_dir_cap, out, false, |_| true)
+        let listed = list_files(&out_dir_cap, out, false, alloc, |_| true)
             .map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
         let demand = self.demand;
         let demanded = |name: &str| demand.iter().any(|asked| *asked == name);
-        let mut kept: std::vec::Vec<crate::native_script::Listed> = std::vec::Vec::with_capacity(listed.len().min(c_tasks_tree::MOST_TREE_FILES));
+        let mut kept = GuardedVec::with_capacity_in(listed.len().min(c_tasks_tree::MOST_TREE_FILES), alloc);
         let mut left_out = 0u32;
         for entry in listed {
             let name = entry.name.as_str();

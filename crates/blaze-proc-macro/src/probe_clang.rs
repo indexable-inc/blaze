@@ -1194,21 +1194,35 @@ impl TaskDirGuard<'_> {
 #[cfg(any(target_os = "linux", test))]
 impl Drop for TaskDirGuard<'_> {
     fn drop(&mut self) {
+        use crate::native_unit::UnitIgnore::WorkCleanup;
+        use bstd::error::ignored;
+
         if self.cleaned {
             return;
         }
-        let Ok(cx) = self.io.cx(Duration::from_secs(5), bstd::mem::TASK_FRAME) else {
-            return;
+        let cx = match self.io.cx(Duration::from_secs(5), bstd::mem::TASK_FRAME) {
+            Ok(cx) => cx,
+            Err(error) => return ignored(error, WorkCleanup),
         };
         let task_dir = self.work_root.subdir(&self.task_rel);
-        if let Ok(entries) = task_dir.own_entries(&cx) {
-            for i in 0..entries.len() {
-                if let Ok(p) = entries.path(i) {
-                    let _ = task_dir.remove(&cx, &p, bstd::fs::Durable::No);
+        match task_dir.own_entries(&cx) {
+            Ok(entries) => {
+                for i in 0..entries.len() {
+                    match entries.path(i) {
+                        Ok(path) => {
+                            if let Err(error) = task_dir.remove(&cx, &path, bstd::fs::Durable::No) {
+                                ignored(error, WorkCleanup);
+                            }
+                        }
+                        Err(error) => ignored(error, WorkCleanup),
+                    }
                 }
             }
+            Err(error) => ignored(error, WorkCleanup),
         }
-        let _ = self.work_root.remove_dir(&cx, &self.task_rel, bstd::fs::Durable::No);
+        if let Err(error) = self.work_root.remove_dir(&cx, &self.task_rel, bstd::fs::Durable::No) {
+            ignored(error, WorkCleanup);
+        }
     }
 }
 
@@ -1425,7 +1439,7 @@ impl HermeticClangProbe {
         let cleanup_res = match cleanup_rem {
             Some(rem) => match self.io.cx(rem, bstd::mem::TASK_FRAME) {
                 Ok(cleanup_cx) => guard.cleanup(&cleanup_cx, alloc),
-                Err(_) => Err(GuardedString::from_str_in("c-probe cleanup context stopped", alloc)),
+                Err(error) => Err(own_fmt(format_args!("c-probe cleanup context stopped: {error}"), alloc)),
             },
             None => Err(GuardedString::from_str_in("c-probe deadline exhausted before cleanup", alloc)),
         };

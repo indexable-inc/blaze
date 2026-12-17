@@ -27,10 +27,10 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 
 use crate::builtin::stringified;
-use crate::error::{ExpandError, StreamError};
+use crate::error::{ExpandError, LexError};
 use crate::extent::{Prefix, Words};
 use crate::guarded::guard;
-use crate::literal::{Buf, LitError, concat_piece, string_value};
+use crate::literal::{Buf, concat_piece, string_value};
 use crate::tokens::{Edition, LitKind, TokenKind, TokenStream, lex};
 
 /// The most nested `concat!`/`stringify!` calls one attribute value is read through.
@@ -40,7 +40,9 @@ pub const MOST_ATTR_VALUE_DEPTH: u32 = 64;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttrLiteralError<'a> {
     /// The value's text did not lex in the crate's edition.
-    Lex,
+    Lex(LexError),
+    /// Expanding the value failed at the given input token.
+    Expansion { index: u32, error: ExpandError },
     /// A call of `mac!`, which needs a file, the environment or name resolution to give its
     /// literal (`include_str!`, `env!`, any macro not built in): not evaluated where
     /// attributes are read.
@@ -60,7 +62,8 @@ pub enum AttrLiteralError<'a> {
 impl core::fmt::Display for AttrLiteralError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            AttrLiteralError::Lex => f.write_str("the value does not lex"),
+            AttrLiteralError::Lex(error) => write!(f, "lexing the attribute value: {error}"),
+            AttrLiteralError::Expansion { index, error } => write!(f, "expanding the attribute value at token {index}: {error}"),
             AttrLiteralError::NeedsContext { mac } => write!(
                 f,
                 "`{mac}!` needs a file, the environment or name resolution to give its literal; only `stringify!` and `concat!` are read where attributes are read"
@@ -89,7 +92,7 @@ struct Piece {
 /// `concat!("a", stringify!(b))`, `"plain"`) expands to, lexed in `edition`, in `bump`.
 pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<&'a str, AttrLiteralError<'a>> {
     let alloc = bump.alloc();
-    let stream = lex(expr, edition, alloc).map_err(|_| AttrLiteralError::Lex)?;
+    let stream = lex(expr, edition, alloc).map_err(AttrLiteralError::Lex)?;
     let mut value = Buf::new_in(alloc);
     // All nested calls share one parser word table for the original stream.
     let mut words = None;
@@ -147,7 +150,7 @@ fn read_piece<'s, 'a>(
                     return Err(AttrLiteralError::NotALiteral { index: at(lit_at) });
                 }
                 return value.push_output(text)
-                    .map_err(|_| AttrLiteralError::Literal { message: LitError::OutputTooLarge.message() });
+                    .map_err(|error| AttrLiteralError::Expansion { index: at(lit_at), error: error.into() });
             }
             TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
                 return Err(AttrLiteralError::NotALiteral { index: at(lit_at) });
@@ -168,14 +171,9 @@ fn read_piece<'s, 'a>(
     match name {
         _ if !built_in => Err(AttrLiteralError::NeedsContext { mac: bump.alloc_str(name) }),
         "stringify" => {
-            let input = stream.copy_in(inner, alloc).map_err(|_| AttrLiteralError::Malformed { index: at(open) })?;
-            stringified(&input, alloc, value).map_err(|error| {
-                if matches!(error, ExpandError::Stream { error: StreamError::TooLarge { .. }, .. }) {
-                    AttrLiteralError::Literal { message: LitError::OutputTooLarge.message() }
-                } else {
-                    AttrLiteralError::Malformed { index: at(open) }
-                }
-            })
+            let failed = |error| AttrLiteralError::Expansion { index: at(open), error };
+            let input = stream.copy_in(inner, alloc).map_err(|error| failed(error.into()))?;
+            stringified(&input, alloc, value).map_err(failed)
         }
         "concat" => {
             // The arguments, each an expression: the parser's list (a trailing comma taken), so

@@ -298,8 +298,8 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, plant);
     let alloc = blaze_own::testing::heap().alloc();
-    let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).map_err(|_| {
-        FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(0)) }
+    let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).map_err(|cause| {
+        FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(0)), cause: super::RecordStop::Task(cause) }
     })?;
     let fs_root = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let mut value = [0u8; LONGEST];
@@ -320,7 +320,7 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
     for k in 0..4u32 {
         let want = payload(k, &mut value);
         let name = DirStore::named(b"c-probe/", &key(k));
-        let rel = bstd::path::Path::new(name.as_str()).map_err(|_| FilesError::Name { name })?;
+        let rel = bstd::path::Path::new(name.as_str()).map_err(|cause| FilesError::Name { name, cause })?;
         // If absent, seed a torn/corrupted record so `put_c_probe` enters the repair-lock path
         // (`Effect::Lock` -> bounded re-read -> `publish` -> `Effect::Unlock`) under fault injection.
         if store.get_c_probe(&key(k), alloc)?.is_none() {
@@ -576,10 +576,10 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
         let peer_b = io.peer_world_for_test(nonce_b).ok_or(FilesError::NoTree)?;
         let cx_a = peer_a
             .cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME)
-            .map_err(|_| FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(k)) })?;
+            .map_err(|cause| FilesError::Stopped { name, cause: super::RecordStop::Task(cause) })?;
         let cx_b = peer_b
             .cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME)
-            .map_err(|_| FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(k)) })?;
+            .map_err(|cause| FilesError::Stopped { name, cause: super::RecordStop::Task(cause) })?;
         let dir_a = peer_a.need_fs().map_err(|_| FilesError::NoTree)?.root();
         let dir_b = peer_b.need_fs().map_err(|_| FilesError::NoTree)?.root();
 
@@ -673,7 +673,7 @@ fn c_probe_repair_preserves_both_op_and_unlock_errors() {
     let lock_name = super::RecordName::from_ascii(b"c-probe/.repair.lock");
     let combined = super::combine_repair_and_unlock(
         Err(FilesError::OtherBytes { name }),
-        Err(FilesError::Stopped { name: lock_name }),
+        Err(FilesError::Stopped { name: lock_name, cause: super::RecordStop::Limit }),
     )
     .expect_err("combined repair + unlock error");
     assert!(matches!(combined, FilesError::RepairAndUnlock { .. }));
@@ -684,7 +684,7 @@ fn c_probe_repair_preserves_both_op_and_unlock_errors() {
     );
     assert!(super::combine_repair_and_unlock(Ok(()), Ok(())).is_ok());
     assert!(matches!(
-        super::combine_repair_and_unlock(Ok(()), Err(FilesError::Stopped { name: lock_name })),
+        super::combine_repair_and_unlock(Ok(()), Err(FilesError::Stopped { name: lock_name, cause: super::RecordStop::Limit })),
         Err(FilesError::Stopped { .. })
     ));
 }
@@ -866,7 +866,7 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
         f.close(&cx, Durable::No).expect("close gen.h");
 
         // 2. `native_script::listed_under` + `walk_tree` + `store_out_dir` reuse Sim Dir.
-        let listed = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed_under on Sim");
+        let listed = crate::native_script::listed_under(&out_dir, "/work/out/k1", alloc).expect("listed_under on Sim");
         bstd::test::assert_eq!(listed.len(), 1);
         bstd::test::assert_eq!(listed[0].name.as_str(), "gen.h");
 
@@ -890,13 +890,19 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
 
         // 3. Drop `RunWorkGuard`: cleans up `/work/out/k1` purely through Sim Dir (zero native_world).
         drop(guard);
-        let after_drop = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed after drop");
+        let after_drop = crate::native_script::listed_under(&out_dir, "/work/out/k1", alloc).expect("listed after drop");
         bstd::test::assert_eq!(after_drop.len(), 0);
     }
 }
 
 mod include_reads {
     use crate::include_reads::{ReadSet, Scope};
+
+    fn encoded(reads: &ReadSet) -> blaze_build_script::guarded::GuardedVec<'static, u8> {
+        let mut wire = blaze_build_script::guarded::GuardedVec::new_in(blaze_own::testing::heap().alloc());
+        reads.encode(|part| wire.extend_from_slice(part));
+        wire
+    }
 
     #[test]
     fn capture_and_replay_use_the_compilers_bytes_and_propagate_errors() {
@@ -938,8 +944,8 @@ mod include_reads {
             reversed.record(Scope::Package, "src/a", None).expect("same miss");
             reversed.record(Scope::Package, "src/z", Some(b"\xff")).expect("same bytes");
         }
-        let wire = reads.encode();
-        assert_eq!(wire, reversed.encode());
+        let wire = encoded(&reads);
+        assert_eq!(wire, encoded(&reversed));
         assert_eq!(reads.digest(), reversed.digest());
         assert_ne!(reads.digest(), blaze_sha256::digest(&wire));
         assert_eq!(ReadSet::decode(&wire).expect("canonical manifest"), reads);
@@ -967,7 +973,7 @@ mod include_reads {
             assert!(reads.record(Scope::Package, invalid, None).is_err(), "{invalid:?}");
         }
         reads.record(Scope::Package, "data", Some(b"bytes")).expect("valid path");
-        let wire = reads.encode();
+        let wire = encoded(&reads);
         assert_eq!(&wire[..6], b"BZIR01");
         for end in 0..wire.len() {
             assert!(ReadSet::decode(&wire[..end]).is_err(), "prefix of length {end}");

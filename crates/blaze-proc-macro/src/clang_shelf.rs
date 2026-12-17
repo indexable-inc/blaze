@@ -30,9 +30,10 @@ use std::sync::OnceLock;
 use blaze_build_script::shelf_pins;
 use blaze_build_script::toolchain::{self, ClangPin, Sysroot};
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
-use blaze_own::Heap;
+use blaze_own::{Alloc, Heap};
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
 
+use crate::guarded::Scratch;
 use crate::native_setting::SHELF_DIR;
 
 /// Per-process monotonic sequence so concurrent downloads/unpacks in the same process never
@@ -58,7 +59,7 @@ const UNPACK_POLL_STEP: Duration = Duration::from_millis(50);
 const TAR_PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Maximum stderr/stdout bytes kept from a `tar --version` probe (rule 18).
-const MAX_TAR_STDERR_BYTES: u64 = 8 * 1024;
+const MAX_TAR_STDERR_BYTES: usize = 8 * 1024;
 
 /// Maximum symlink resolution hops allowed when extracting dangling symlink targets from a
 /// verified LLVM archive (rule 18).
@@ -340,7 +341,7 @@ fn verify_shelf(
         if !member.starts_with(&root) {
             return Err(failed(io::Error::new(io::ErrorKind::InvalidData, "member leaves shelf")));
         }
-        let (_, got_sha) = hash_file(&member).map_err(failed)?;
+        let (_, got_sha) = hash_file(&member, heap.alloc()).map_err(failed)?;
         let _proof = shelf_pins::check_member(paths.pin.target, row, got_sha).map_err(|err| {
             ClangShelfError::MemberPin { member: cat_str(&[row.member]), detail: err.to_string() }
         })?;
@@ -384,7 +385,7 @@ fn verify_shelf(
                 return Err(error(io::Error::new(io::ErrorKind::InvalidData, "alias leaves shelf")));
             }
             if resolved != member {
-                let (_, digest) = hash_file(&resolved).map_err(error)?;
+                let (_, digest) = hash_file(&resolved, heap.alloc()).map_err(error)?;
                 shelf_pins::check_member(paths.pin.target, row, digest).map_err(|err| {
                     ClangShelfError::MemberPin { member: alias.to_owned(), detail: err.to_string() }
                 })?;
@@ -432,66 +433,80 @@ enum TarFlavor {
 
 static TAR_FLAVOR: OnceLock<TarFlavor> = OnceLock::new();
 
-fn detect_tar_flavor(tar_bin: &str) -> TarFlavor {
-    *TAR_FLAVOR.get_or_init(|| probe_tar_flavor(tar_bin))
+fn wait_tar(
+    child: &mut std::process::Child,
+    what: &'static str,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, OwnedStr> {
+    let clock = Monotonic::new();
+    let deadline = Deadline::after(clock.now(), timeout);
+    let mut failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = clock.now();
+                if deadline.passed(now) {
+                    break std::format!("{what} exceeded its {}s deadline", timeout.as_secs());
+                }
+                let next_step = Deadline::after(now, UNPACK_POLL_STEP).min(deadline);
+                if let Err(err) = sleep_until(what, next_step, &clock) {
+                    break std::format!("sleeping during {what} failed: {err}");
+                }
+            }
+            Err(err) => break std::format!("waiting on {what} failed: {err}"),
+        }
+    };
+    if let Err(err) = child.kill() {
+        failure.push_str(&std::format!("; killing child failed: {err}"));
+    }
+    if let Err(err) = child.wait() {
+        failure.push_str(&std::format!("; reaping child failed: {err}"));
+    }
+    Err(failure)
 }
 
-fn probe_tar_flavor(tar_bin: &str) -> TarFlavor {
+fn detect_tar_flavor(tar_bin: &str) -> Result<TarFlavor, OwnedStr> {
+    if let Some(flavor) = TAR_FLAVOR.get() {
+        return Ok(*flavor);
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "one-time bounded `tar --version` probe detects GNU vs BSD tar wildcard support"
     )]
-    let Ok(mut child) = std::process::Command::new(tar_bin)
+    let mut child = std::process::Command::new(tar_bin)
         .env_remove("TAR_OPTIONS")
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    else {
-        return TarFlavor::Unknown;
-    };
-
-    let clock = Monotonic::new();
-    let deadline = Deadline::after(clock.now(), TAR_PROBE_DEADLINE);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = clock.now();
-                if deadline.passed(now) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return TarFlavor::Unknown;
-                }
-                let next_step = Deadline::after(now, UNPACK_POLL_STEP).min(deadline);
-                let _ = sleep_until("clang_shelf.tar_probe", next_step, &clock);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return TarFlavor::Unknown;
-            }
-        }
-    };
+        .map_err(|err| std::format!("starting {tar_bin} --version: {err}"))?;
+    let status = wait_tar(&mut child, "clang_shelf.tar_probe", TAR_PROBE_DEADLINE)?;
+    // Some tar implementations lack --version but accept exact member names.
     if !status.success() {
-        return TarFlavor::Unknown;
+        return Ok(TarFlavor::Unknown);
     }
-    let mut out = std::vec::Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.by_ref().take(MAX_TAR_STDERR_BYTES).read_to_end(&mut out);
+    let mut out = [0u8; MAX_TAR_STDERR_BYTES * 2];
+    let limit = u64::try_from(MAX_TAR_STDERR_BYTES)
+        .map_err(|err| std::format!("tar output limit: {err}"))?;
+    let mut tail = out.as_mut_slice();
+    if let Some(stdout) = child.stdout.take() {
+        io::copy(&mut stdout.take(limit), &mut tail)
+            .map_err(|err| std::format!("reading {tar_bin} --version stdout: {err}"))?;
     }
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.by_ref().take(MAX_TAR_STDERR_BYTES).read_to_end(&mut out);
+    if let Some(stderr) = child.stderr.take() {
+        io::copy(&mut stderr.take(limit), &mut tail)
+            .map_err(|err| std::format!("reading {tar_bin} --version stderr: {err}"))?;
     }
+    // The unused suffix is zeroed and cannot match a flavor name.
     let text = std::string::String::from_utf8_lossy(&out);
-    if text.contains("GNU tar") {
+    Ok(*TAR_FLAVOR.get_or_init(|| if text.contains("GNU tar") {
         TarFlavor::Gnu
     } else if text.contains("bsdtar") || text.contains("libarchive") {
         TarFlavor::Bsd
     } else {
         TarFlavor::Unknown
-    }
+    }))
 }
 
 /// Default unpacker invoking the host's `tar -xJf` under [`UNPACK_DEADLINE`].
@@ -516,24 +531,10 @@ impl ArchiveUnpacker for TarXzUnpacker {
         if members.len() > MAX_SHELF_ENTRIES {
             return Err(std::format!("tar member count exceeds {MAX_SHELF_ENTRIES}"));
         }
-        let flavor = detect_tar_flavor(tar_bin);
-        let mut effective_members = std::vec::Vec::with_capacity(members.len().min(4096));
-        let mut used_wildcard = false;
-        for member in members {
-            // Linux LLVM archives store `lib/libclang.so` as a versioned symlink chain
-            // (`libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4`). Expanding `.so`
-            // members to `.so*` when `tar` supports wildcards extracts the entire chain in one
-            // decompression pass; `resolve_dangling_symlinks` still catches any remaining hops.
-            if matches!(flavor, TarFlavor::Gnu | TarFlavor::Bsd)
-                && member.ends_with(".so")
-                && !member.contains(['*', '?', '['])
-            {
-                effective_members.push(std::format!("{member}*"));
-                used_wildcard = true;
-            } else {
-                effective_members.push(member.clone());
-            }
-        }
+        let flavor = detect_tar_flavor(tar_bin)?;
+        // Extract versioned Linux .so symlink chains in a single pass when supported.
+        let expand = |member: &OwnedStr| matches!(flavor, TarFlavor::Gnu | TarFlavor::Bsd)
+            && member.ends_with(".so") && !member.contains(['*', '?', '[']);
 
         #[expect(
             clippy::disallowed_methods,
@@ -549,15 +550,21 @@ impl ArchiveUnpacker for TarXzUnpacker {
         if flavor == TarFlavor::Gnu {
             cmd.arg("--force-local");
         }
-        if flavor == TarFlavor::Gnu && used_wildcard {
+        if flavor == TarFlavor::Gnu && members.iter().any(expand) {
             cmd.arg("--wildcards");
         }
         cmd.arg("-xJf")
             .arg(archive)
             .arg("--strip-components=1")
-            .arg("--")
-            .args(&effective_members)
-            .stdin(Stdio::null())
+            .arg("--");
+        for member in members {
+            if expand(member) {
+                cmd.arg(std::format!("{member}*"));
+            } else {
+                cmd.arg(member);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             // Waiting before draining piped diagnostics can block tar on a full pipe.
             .stderr(Stdio::inherit());
@@ -566,32 +573,7 @@ impl ArchiveUnpacker for TarXzUnpacker {
             .spawn()
             .map_err(|err| std::format!("failed to start `{tar_bin}`: {err}"))?;
 
-        let clock = Monotonic::new();
-        let deadline = Deadline::after(clock.now(), UNPACK_DEADLINE);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    let now = clock.now();
-                    if deadline.passed(now) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(std::format!(
-                            "`{tar_bin} -xJf` exceeded its {}s deadline",
-                            UNPACK_DEADLINE.as_secs()
-                        ));
-                    }
-                    let next_step = Deadline::after(now, UNPACK_POLL_STEP).min(deadline);
-                    let _ = sleep_until("clang_shelf.tar_unpack", next_step, &clock);
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(std::format!("waiting on `{tar_bin}` failed: {err}"));
-                }
-            }
-        };
-
+        let status = wait_tar(&mut child, "clang_shelf.tar_unpack", UNPACK_DEADLINE)?;
         if status.success() {
             return Ok(());
         }
@@ -686,7 +668,9 @@ struct RemoveFileOnDrop(PathBuf);
 
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Err(err) = fs::remove_file(&self.0) {
+            report_cleanup(&self.0, err);
+        }
     }
 }
 
@@ -709,8 +693,17 @@ impl RemoveDirOnDrop {
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir_all(path);
+            if let Err(err) = fs::remove_dir_all(&path) {
+                report_cleanup(&path, err);
+            }
         }
+    }
+}
+
+// Drop cannot propagate an error or panic if stderr itself is closed.
+fn report_cleanup(path: &Path, err: io::Error) {
+    if err.kind() != io::ErrorKind::NotFound {
+        let _ = writeln!(io::stderr(), "removing temporary clang shelf path {}: {err}", path.display());
     }
 }
 
@@ -1049,7 +1042,7 @@ pub fn ensure_shelf_with(
     let incoming_dir = shelf_root.join("incoming");
     let pre_staged = shelf_root.join(cat_str(&[&paths.digest, ".tar.xz"]));
     let (_part_guard, archive_path, archive_bytes) = if path_exists_no_follow(&pre_staged) {
-        let (got_size, got_sha) = hash_file(&pre_staged).map_err(|err| ClangShelfError::Io {
+        let (got_size, got_sha) = hash_file(&pre_staged, heap.alloc()).map_err(|err| ClangShelfError::Io {
             path: pre_staged.display().to_string(),
             detail: std::format!("reading pre-staged archive: {err}"),
         })?;
@@ -1082,14 +1075,21 @@ pub fn ensure_shelf_with(
     let (stage_path, stage_guard) = create_stage_dir(shelf_root, &paths.digest)?;
 
     let required_members = toolchain::shelf_members_for(paths.sysroot);
-    let mut archive_members: std::vec::Vec<OwnedStr> =
-        std::vec::Vec::with_capacity(required_members.len().min(4096));
-    for member in required_members {
-        archive_members.push(cat_str(&[&paths.archive_top, "/", member]));
-    }
+    let alloc = heap.alloc();
+    let archive_members = with alloc = alloc {
+        let mut members = Scratch::new();
+        for member in required_members {
+            members.try_push(cat_str(&[&paths.archive_top, "/", member]))
+                .map_err(|err| ClangShelfError::Unpack {
+                    archive: archive_path.display().to_string(),
+                    detail: std::format!("allocating archive member list: {}", err.why),
+                })?;
+        }
+        members
+    };
 
     unpacker
-        .unpack(&archive_path, &stage_path, &archive_members)
+        .unpack(&archive_path, &stage_path, archive_members.as_slice())
         .map_err(|detail| ClangShelfError::Unpack {
             archive: archive_path.display().to_string(),
             detail,
@@ -1099,7 +1099,9 @@ pub fn ensure_shelf_with(
     //     `lib/libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4` when an unpacker did not
     //     expand wildcards or a symlink targets a different name), refusing escaping targets or
     //     cycles loudly so no extracted symlink in the published shelf is ever dangling.
-    resolve_dangling_symlinks(&archive_path, &stage_path, &paths.archive_top, unpacker).map_err(
+    (with alloc = alloc {
+        resolve_dangling_symlinks(&archive_path, &stage_path, &paths.archive_top, unpacker)
+    }).map_err(
         |detail| ClangShelfError::Unpack {
             archive: archive_path.display().to_string(),
             detail,
@@ -1151,7 +1153,7 @@ pub fn ensure_shelf_with(
 fn resolve_stage_symlink_target(
     link_rel: &Path,
     target: &Path,
-) -> Result<std::string::String, std::string::String> {
+) -> Result<OwnedStr, OwnedStr> using alloc: Alloc<'_> {
     if target.is_absolute() {
         return Err(std::format!(
             "extracted symlink `{}` points to absolute target `{}` outside the archive",
@@ -1159,14 +1161,14 @@ fn resolve_stage_symlink_target(
             target.display()
         ));
     }
-    let mut parts: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    let mut parts = Scratch::new();
     if let Some(parent) = link_rel.parent() {
         for comp in parent.components() {
             if let Component::Normal(seg) = comp {
                 let s = seg.to_str().ok_or_else(|| {
                     std::format!("non-UTF-8 directory component in symlink `{}`", link_rel.display())
                 })?;
-                parts.push(s.to_owned());
+                parts.try_push(s).map_err(|err| std::format!("allocating symlink components: {}", err.why))?;
             }
         }
     }
@@ -1181,7 +1183,7 @@ fn resolve_stage_symlink_target(
                         target.display()
                     )
                 })?;
-                parts.push(s.to_owned());
+                parts.try_push(s).map_err(|err| std::format!("allocating symlink components: {}", err.why))?;
             }
             Component::ParentDir => {
                 if parts.pop().is_none() {
@@ -1208,19 +1210,21 @@ fn resolve_stage_symlink_target(
             target.display()
         ));
     }
-    Ok(parts.join("/"))
+    Ok(parts.as_slice().join("/"))
 }
 
 /// Walks `stage_dir` deterministically (without following symlinked directories) and returns
-/// `(link_rel, resolved_target_rel)` for every extracted symlink whose target cannot currently be
-/// reached (`fs::metadata` fails).
-fn collect_dangling_symlinks(
+/// `(link_rel, resolved_target_rel)` for every symlink missing its target.
+/// Other resolution failures cannot be repaired by extracting more members.
+fn collect_dangling_symlinks<'a>(
     stage_dir: &Path,
-) -> Result<std::vec::Vec<(std::string::String, std::string::String)>, std::string::String> {
+) -> Result<Scratch<'a, (OwnedStr, OwnedStr)>, OwnedStr> using alloc: Alloc<'a> {
     let root = fs::canonicalize(stage_dir)
         .map_err(|err| std::format!("resolving {}: {err}", stage_dir.display()))?;
-    let mut dangling = std::vec::Vec::new();
-    let mut dirs = std::vec![PathBuf::new()];
+    let mut dangling = Scratch::new();
+    let mut dirs = Scratch::new();
+    let dir_error = |err: blaze_own::Refused<PathBuf>| std::format!("allocating directory stack: {}", err.why);
+    dirs.try_push(PathBuf::new()).map_err(dir_error)?;
     let mut entries_left = MAX_SHELF_ENTRIES;
     let mut bytes_left = MAX_SHELF_PATH_BYTES;
     let path_limit = || std::format!("staged clang paths exceed {MAX_SHELF_PATH_BYTES} bytes");
@@ -1233,7 +1237,7 @@ fn collect_dangling_symlinks(
         let read_dir = fs::read_dir(&abs_dir).map_err(|err| {
             std::format!("scanning staged directory `{}` for symlinks: {err}", abs_dir.display())
         })?;
-        let mut names: std::vec::Vec<std::ffi::OsString> = std::vec::Vec::new();
+        let mut names = Scratch::new();
         for entry in read_dir {
             let entry = entry.map_err(|err| {
                 std::format!("reading staged directory `{}`: {err}", abs_dir.display())
@@ -1244,14 +1248,14 @@ fn collect_dangling_symlinks(
             bytes_left = bytes_left.checked_sub(rel_dir.as_os_str().len())
                 .and_then(|left| left.checked_sub(name.len() + 1))
                 .ok_or_else(path_limit)?;
-            names.push(name);
+            names.try_push(name).map_err(|err| std::format!("allocating directory entries: {}", err.why))?;
         }
-        names.sort_unstable();
-        for name in names {
+        names.as_mut_slice().sort_unstable();
+        for name in names.as_slice() {
             let rel_path = if rel_dir.as_os_str().is_empty() {
-                PathBuf::from(&name)
+                PathBuf::from(name.as_os_str())
             } else {
-                rel_dir.join(&name)
+                rel_dir.join(name)
             };
             let abs_path = stage_dir.join(&rel_path);
             let sym_meta = fs::symlink_metadata(&abs_path).map_err(|err| {
@@ -1268,10 +1272,16 @@ fn collect_dangling_symlinks(
                     Ok(path) => return Err(std::format!(
                         "symlink `{}` escapes the shelf root via `{}`", rel_path.display(), path.display()
                     )),
-                    Err(_) => dangling.push((rel_path.to_string_lossy().into_owned(), target_rel)),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        dangling.try_push((rel_path.to_string_lossy().into_owned(), target_rel))
+                            .map_err(|err| std::format!("allocating dangling symlinks: {}", err.why))?;
+                    }
+                    Err(err) => return Err(std::format!(
+                        "resolving symlink `{}` (possible cycle): {err}", rel_path.display()
+                    )),
                 }
             } else if sym_meta.file_type().is_dir() {
-                dirs.push(rel_path);
+                dirs.try_push(rel_path).map_err(dir_error)?;
             }
         }
     }
@@ -1285,7 +1295,7 @@ fn resolve_dangling_symlinks(
     stage_path: &Path,
     archive_top: &str,
     unpacker: &mut dyn ArchiveUnpacker,
-) -> Result<(), std::string::String> {
+) -> Result<(), OwnedStr> using alloc: Alloc<'_> {
     let mut requested: BTreeSet<std::string::String> = BTreeSet::new();
     for _hop in 0..MAX_SYMLINK_HOPS {
         let dangling = collect_dangling_symlinks(stage_path)?;
@@ -1293,23 +1303,19 @@ fn resolve_dangling_symlinks(
             return Ok(());
         }
         let mut missing: BTreeSet<std::string::String> = BTreeSet::new();
-        for (_, target_rel) in &dangling {
+        for (_, target_rel) in dangling.as_slice() {
             if !path_exists_no_follow(&stage_path.join(target_rel)) {
                 missing.insert(target_rel.clone());
             }
         }
         if missing.is_empty() {
-            let pairs: std::vec::Vec<std::string::String> = dangling
-                .iter()
-                .map(|(link, target)| std::format!("`{link}` -> `{target}`"))
-                .collect();
             return Err(std::format!(
                 "dangling symlink cycle in staged clang shelf: {}",
-                pairs.join(", ")
+                symlink_pairs(dangling.as_slice())
             ));
         }
         let mut bytes_left = MAX_SHELF_PATH_BYTES;
-        let mut archive_targets = std::vec::Vec::with_capacity(missing.len().min(4096));
+        let mut archive_targets = Scratch::new();
         for target_rel in missing {
             bytes_left = bytes_left.checked_sub(archive_top.len())
                 .and_then(|left| left.checked_sub(target_rel.len() + 1))
@@ -1319,23 +1325,31 @@ fn resolve_dangling_symlinks(
                     "symlink target `{target_rel}` remained missing after extraction from archive"
                 ));
             }
-            archive_targets.push(std::format!("{archive_top}/{target_rel}"));
+            archive_targets.try_push(std::format!("{archive_top}/{target_rel}"))
+                .map_err(|err| std::format!("allocating archive targets: {}", err.why))?;
         }
-        unpacker.unpack(archive_path, stage_path, &archive_targets)?;
+        unpacker.unpack(archive_path, stage_path, archive_targets.as_slice())?;
     }
 
     let remaining = collect_dangling_symlinks(stage_path)?;
     if remaining.is_empty() {
         return Ok(());
     }
-    let pairs: std::vec::Vec<std::string::String> = remaining
-        .iter()
-        .map(|(link, target)| std::format!("`{link}` -> `{target}`"))
-        .collect();
     Err(std::format!(
         "dangling symlinks remained after {MAX_SYMLINK_HOPS} resolution hops: {}",
-        pairs.join(", ")
+        symlink_pairs(remaining.as_slice())
     ))
+}
+
+fn symlink_pairs(pairs: &[(OwnedStr, OwnedStr)]) -> OwnedStr {
+    let mut out = OwnedStr::new();
+    for (link, target) in pairs {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&std::format!("`{link}` -> `{target}`"));
+    }
+    out
 }
 
 /// Stamp file written inside a Blaze-managed unpacked cross-compilation sysroot directory
@@ -1475,10 +1489,8 @@ fn sysroot_stamp(path: &Path) -> io::Result<Option<[u8; 32]>> {
     }
     let bytes = crate::include_reads::read_bytes(file, &meta)?;
     let hex = if archive { bytes.strip_suffix(b"\n").ok_or_else(invalid)? } else { bytes.as_slice() };
-    if !hex.iter().all(|b| b.is_ascii_digit() || matches!(*b, b'a'..=b'f')) {
-        return Err(invalid());
-    }
-    blaze_hex::decode_array::<32>(hex).map(Some).map_err(|_| invalid())
+    blaze_hex::decode_lower_array::<32>(hex).map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// The pin table authenticates the archive, not an unpacked-tree hash. Record
@@ -1707,16 +1719,20 @@ pub fn ensure_cross_sysroot_with(
 }
 
 /// Streams a regular file and computes `(byte_len, sha256)`.
-fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
+fn hash_file(path: &Path, alloc: Alloc<'_>) -> io::Result<(u64, [u8; 32])> {
     let (file, meta) = crate::include_reads::open_artifact(path)?;
     if meta.len() > MAX_SHA256_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds SHA-256 length limit"));
     }
     let mut file = file.take(meta.len() + 1);
     let mut sha = blaze_sha256::Sha256::new();
-    let mut buf = std::vec![0u8; HASH_BUF_BYTES];
+    let mut buf = with alloc = alloc {
+        let mut buf = Scratch::new();
+        buf.try_resize(HASH_BUF_BYTES, 0u8).map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        buf
+    };
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf.as_mut_slice())?;
         if n == 0 {
             break;
         }

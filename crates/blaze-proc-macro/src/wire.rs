@@ -8,7 +8,8 @@
 
 use core::ops::Bound;
 
-use blaze_format::cursor::{self, Put as _};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_format::cursor;
 
 /// A request outside the bridge protocol supported by this server.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,6 +18,10 @@ pub enum Malformed {
     ForcedKeyword,
     /// Cut short in the named value.
     Short(&'static str),
+    /// A malformed field, retaining its exact offset within the request.
+    Field { what: &'static str, cause: cursor::Error },
+    /// A count was not reserved in the reply at this offset.
+    CountOffset { at: usize, len: usize },
     /// A tag the server cannot decode or represent.
     Tag(&'static str, u8),
     /// The handle 0, which no handle is.
@@ -29,6 +34,8 @@ impl core::fmt::Display for Malformed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Malformed::Short(what) => write!(f, "a request cut short in {what}, which the pinned bridge never sends"),
+            Malformed::Field { what, cause } => write!(f, "{what} {cause}"),
+            Malformed::CountOffset { at, len } => write!(f, "no eight-byte count at byte {at} in a {len}-byte reply"),
             Malformed::Tag(what, value) => write!(f, "{what} {value}, which the server does not support"),
             Malformed::ForcedKeyword => f.write_str("a forced keyword in a macro identifier"),
             Malformed::ZeroHandle => f.write_str("the handle 0, which no handle is"),
@@ -52,7 +59,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, Malformed> {
-        self.bytes.u8().map_err(|_| Malformed::Short("a byte"))
+        self.bytes.u8().map_err(|cause| Malformed::Field { what: "a byte", cause })
     }
 
     fn flag(&mut self, what: &'static str) -> Result<bool, Malformed> {
@@ -68,11 +75,11 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32, Malformed> {
-        self.bytes.u32().map_err(|_| Malformed::Short("a u32"))
+        self.bytes.u32().map_err(|cause| Malformed::Field { what: "a u32", cause })
     }
 
     pub(crate) fn usize(&mut self) -> Result<u64, Malformed> {
-        self.bytes.u64().map_err(|_| Malformed::Short("a usize"))
+        self.bytes.u64().map_err(|cause| Malformed::Field { what: "a usize", cause })
     }
 
     pub(crate) fn handle(&mut self) -> Result<u32, Malformed> {
@@ -83,14 +90,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn str(&mut self) -> Result<&'a str, Malformed> {
-        self.bytes.str_u64().map_err(|err| match err.wanted {
-            cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8,
-            cursor::Wanted::Bytes { .. }
-            | cursor::Wanted::Leb(_)
-            | cursor::Wanted::Nul { .. }
-            | cursor::Wanted::Count { .. }
-            | cursor::Wanted::End { .. } => Malformed::Short("a string"),
-        })
+        self.bytes.str_u64().map_err(|cause| Malformed::Field { what: "a string", cause })
     }
 
     /// The tag of an `Option`: whether it is `Some`.
@@ -110,38 +110,42 @@ impl<'a> Reader<'a> {
     /// The length of a `Vec`.
     pub(crate) fn count(&mut self) -> Result<usize, Malformed> {
         // Each element is at least a byte: a length past the bytes left is no request.
-        self.bytes.count_u64(1).map_err(|_| Malformed::Short("a list"))
+        self.bytes.count_u64(1).map_err(|cause| Malformed::Field { what: "a list", cause })
     }
 }
 
 /// A reply, written into a buffer the server reuses.
-pub(crate) struct Writer<'a> {
-    pub(crate) out: &'a mut Vec<u8>,
+pub(crate) struct Writer<'s, 'a> {
+    pub(crate) out: &'s mut GuardedVec<'a, u8>,
 }
 
-impl Writer<'_> {
+impl Writer<'_, '_> {
     /// Writes `value` over the `usize` written at `at`: a count known only once what it
     /// counts is written.
-    pub(crate) fn set_usize(&mut self, at: usize, value: u64) {
-        self.out.patch_u64(at, value);
+    pub(crate) fn set_usize(&mut self, at: usize, value: u64) -> Result<(), Malformed> {
+        let len = self.out.len();
+        let slot = self.out.get_mut(at..).and_then(|tail| tail.get_mut(..8))
+            .ok_or(Malformed::CountOffset { at, len })?;
+        slot.copy_from_slice(&value.to_le_bytes());
+        Ok(())
     }
 
     pub(crate) fn u8(&mut self, value: u8) {
-        self.out.put_u8(value);
+        self.out.push(value);
     }
 
     pub(crate) fn bool(&mut self, value: bool) {
-        self.out.put_u8(u8::from(value));
+        self.u8(u8::from(value));
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.out.put_u32(value);
+        self.out.extend_from_slice(&value.to_le_bytes());
     }
 
     /// `value` in eight bytes; a wasm32 client reads the low four, and the server never writes
     /// it a length past them (each is of what the client sent or a stream in its memory).
     pub(crate) fn usize(&mut self, value: u64) {
-        self.out.put_u64(value);
+        self.out.extend_from_slice(&value.to_le_bytes());
     }
 
     pub(crate) fn handle(&mut self, handle: u32) {
@@ -149,7 +153,8 @@ impl Writer<'_> {
     }
 
     pub(crate) fn str(&mut self, value: &str) {
-        self.out.put_bytes_u64(value.as_bytes());
+        self.usize(crate::wire_len(value.len()));
+        self.out.extend_from_slice(value.as_bytes());
     }
 
     pub(crate) fn some(&mut self, some: bool) {
@@ -167,7 +172,7 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_back_in_the_bridges_encoding() {
-        let mut out = Vec::new();
+        let mut out = GuardedVec::new_in(blaze_own::Alloc::global());
         let mut w = Writer { out: &mut out };
         w.u8(7);
         w.bool(true);
@@ -221,12 +226,12 @@ mod tests {
     /// `TokenStream::from_str("42")` shows.
     #[test]
     fn a_usize_is_eight_bytes_from_every_client_and_a_count_is_patched_in_place() {
-        let mut out = Vec::new();
+        let mut out = GuardedVec::new_in(blaze_own::Alloc::global());
         let mut w = Writer { out: &mut out };
         w.usize(0);
         w.str("42");
-        w.set_usize(0, 9);
-        assert_eq!(out, [9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'4', b'2']);
+        assert_eq!(w.set_usize(0, 9), Ok(()));
+        assert_eq!(out.as_slice(), &[9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'4', b'2']);
         let mut r = Reader::new(&[2, 0, 0, 0, 0, 0, 0, 0, 0x34, 0x32]);
         assert_eq!(r.str().unwrap(), "42");
         assert!(r.is_empty());

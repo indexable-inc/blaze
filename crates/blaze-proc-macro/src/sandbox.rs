@@ -493,18 +493,25 @@ impl Package {
         self.files.seen().to_string()
     }
 
-    fn env_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.env.vars().map(|(name, _)| name.to_owned()).collect();
-        names.extend(seen_env::ROW_VARS.iter().map(|name| (*name).to_owned()));
-        names.sort_unstable();
-        names.dedup();
-        names
+    /// Merge the sorted package variables and row names, emitting shared names once.
+    pub(crate) fn env_names(&self) -> impl Iterator<Item = &str> {
+        let mut vars = self.env.vars().map(|(name, _)| name).peekable();
+        let mut rows = seen_env::ROW_VARS.into_iter().peekable();
+        core::iter::from_fn(move || {
+            let Some(&row) = rows.peek() else { return vars.next() };
+            let Some(&var) = vars.peek() else { return rows.next() };
+            match var.cmp(row) {
+                core::cmp::Ordering::Less => vars.next(),
+                core::cmp::Ordering::Greater => rows.next(),
+                core::cmp::Ordering::Equal => rows.next().and(vars.next()),
+            }
+        })
     }
 }
 
-fn env_names_digest(names: &[String]) -> ContentId {
+fn env_names_digest(package: &Package) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
-    for name in names {
+    for name in package.env_names() {
         hasher.update(&crate::wire_len(name.len()).to_le_bytes()).update(name.as_bytes());
     }
     hasher.finish()
@@ -664,24 +671,23 @@ pub fn call_file_digest(shown: &str) -> ContentId {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct UnknownSubject(pub String);
 
-fn decode_hex_path(hex: &str) -> Option<PathBuf> {
-    if hex.len() % 2 != 0 {
-        return None;
-    }
-    let mut bytes = [0u8; 0].to_vec();
-    for i in (0..hex.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?);
-    }
+fn decode_hex_path(hex: &str) -> Result<PathBuf, UnknownSubject> {
+    // Transfer the decoded storage directly to the platform path.
+    let mut bytes = Vec::new();
+    let len = hex.len() / 2;
+    bytes.try_reserve_exact(len).map_err(|error| UnknownSubject(format!("allocating {len} path bytes: {error}")))?;
+    bytes.resize(len, 0);
+    blaze_hex::decode_into(hex.as_bytes(), &mut bytes)
+        .map_err(|error| UnknownSubject(format!("invalid hex path {hex:?}: {error}")))?;
     #[cfg(unix)]
     {
-        Some(PathBuf::from(OsStr::from_bytes(&bytes)))
+        use std::os::unix::ffi::OsStringExt as _;
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
     }
     #[cfg(not(unix))]
     {
-        match core::str::from_utf8(&bytes) {
-            Ok(s) => Some(PathBuf::from(s)),
-            Err(_err) => None,
-        }
+        String::from_utf8(bytes).map(PathBuf::from)
+            .map_err(|error| UnknownSubject(format!("invalid UTF-8 in hex path {hex:?}: {error}")))
     }
 }
 
@@ -694,18 +700,16 @@ fn normalize_link_target(top: &Path, target: &Path) -> Option<(bool, PathBuf)> {
         return Some((false, target.to_path_buf()));
     }
     let mut comps = target.components();
-    let mut tail = [Component::CurDir; 0].to_vec();
     let canon = loop {
         if let Ok(canon) = fs::canonicalize(comps.as_path()) {
             break canon;
         }
-        let comp = comps.next_back()?;
-        tail.push(comp);
+        comps.next_back()?;
     };
     let base = canon.strip_prefix(top).ok()?;
     let mut out = base.to_path_buf();
     let mut depth = base.components().count();
-    for comp in tail.into_iter().rev() {
+    for comp in target.strip_prefix(comps.as_path()).ok()?.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -740,7 +744,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
     let (raw_kind, rest) = subject.split_once(':').ok_or_else(unknown)?;
     let files = &package.files;
     if subject == "env-names:" {
-        return Ok(Some(env_names_digest(&package.env_names())));
+        return Ok(Some(env_names_digest(package)));
     }
     if raw_kind == "env" {
         return Ok(if let Some(row) = package.row_var(rest) {
@@ -756,7 +760,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
     let (kind, decoded);
     let path = if let Some(base) = raw_kind.strip_suffix("-hex") {
         kind = base;
-        decoded = decode_hex_path(rest).ok_or_else(unknown)?;
+        decoded = decode_hex_path(rest)?;
         decoded.as_path()
     } else {
         kind = raw_kind;
@@ -829,23 +833,17 @@ impl Sandbox {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn track_env_names(&mut self) -> Vec<String> {
-        let names = self.package.env_names();
-        self.record("env-names:".to_owned(), Some(env_names_digest(&names)));
-        names
+    pub(crate) fn track_env_names(&mut self) -> Arc<Package> {
+        self.record("env-names:".to_owned(), Some(env_names_digest(&self.package)));
+        // Callers record individual reads while iterating the same package.
+        Arc::clone(&self.package)
     }
 
     /// Formats a path read subject (`kind:rel`, or `kind-hex:<hex>` when `rel` is not UTF-8).
     fn subject(kind: &str, rel: &Path) -> String {
         match rel.to_str() {
             Some(s) => format!("{kind}:{s}"),
-            None => {
-                let mut out = format!("{kind}-hex:");
-                for &b in os_bytes(rel.as_os_str()) {
-                    let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
-                }
-                out
-            }
+            None => format!("{kind}-hex:{}", blaze_hex::Hex(os_bytes(rel.as_os_str()))),
         }
     }
 
@@ -913,9 +911,9 @@ impl Sandbox {
     /// exact `file:`, `stat:`, or `dir:` read matching [`answer_now`].
     #[cfg(feature = "runtime")]
     pub(crate) fn comptime_look(&mut self, path: &[u8], want: ComptimeWant) -> Result<ComptimeFound, Stop> {
-        let Ok(raw) = core::str::from_utf8(path) else {
-            return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
-        };
+        let raw = core::str::from_utf8(path).map_err(|error| {
+            self.refuse(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path)))
+        })?;
         let Ok((rel, _)) = self.resolve_guest_path(raw)? else {
             return Ok(ComptimeFound::NotFound);
         };
@@ -998,9 +996,9 @@ impl Sandbox {
         let mut pending = [OsString::new(); 0].to_vec();
         let has_trailing_slash = path.ends_with(b"/");
         let (parent_inheriting, from_dir_fd, raw_shown) = if at == ROOT_FD {
-            let Ok(text) = core::str::from_utf8(path) else {
-                return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
-            };
+            let text = core::str::from_utf8(path).map_err(|error| {
+                self.refuse(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path)))
+            })?;
             for part in text.split('/').rev() {
                 if !part.is_empty() {
                     pending.push(OsString::from(part));
@@ -1158,7 +1156,9 @@ impl System for Sandbox {
         Ok((&[], 0))
     }
 
-    vfs::sandbox_methods!(files);
+    fn close(&mut self, fd: u32) -> Answer<()> {
+        vfs::close(&mut self.files, fd)
+    }
 
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize> {
         match fd {
@@ -1321,7 +1321,7 @@ mod seen_tests {
     fn enumeration_and_relative_lookup_invalidate_when_the_package_changes() {
         let package = Package::new(Files::Listed(Arc::from([])), PackageEnv::default()).expect("package");
         let mut sandbox = wrap(package.clone());
-        assert_eq!(sandbox.track_env_names(), ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"]);
+        assert!(sandbox.track_env_names().env_names().eq(["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"]));
         assert!(matches!(sandbox.comptime_look(b"later", super::ComptimeWant::Read), Ok(super::ComptimeFound::NotFound)));
         assert!(matches!(sandbox.comptime_look(b"other", super::ComptimeWant::List), Ok(super::ComptimeFound::NotFound)));
         let changed = Package::new(
