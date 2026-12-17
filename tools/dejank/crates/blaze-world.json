@@ -1,0 +1,59 @@
+{
+  "crate": "blaze-world",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4014,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P0",
+      "summary": "Verify stored-file SHA-256 and exact read lengths before publication and harden crate keys, checkout, script cfg, and proc-macro seams across 19 files",
+      "mechanism": "Verified SHA-256 before publication and exact length on every read in stored_files.rs; added short-read accumulation + EOF confirmation in machine.rs, pinned checkout outcomes, complete framed crate keys (target, env, implicit settings, cfg, deps, resolved script subject), validated lazy tree origins and fetched env facts, served-owner cfg priority in script_world, deterministic multi-commit git folder aliasing, sparse dependency closures, iterative traversal, and explicit panic-strategy refusals.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/check_scope_macro_tests.rs",
+        "crates/blaze-world/src/checkout.rs",
+        "crates/blaze-world/src/crate_list.rs",
+        "crates/blaze-world/src/fixture.rs",
+        "crates/blaze-world/src/lib.rs",
+        "crates/blaze-world/src/lib_features_record.rs",
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/list_tests.rs",
+        "crates/blaze-world/src/machine.rs",
+        "crates/blaze-world/src/panic.rs",
+        "crates/blaze-world/src/panic_tests.rs",
+        "crates/blaze-world/src/procs.rs",
+        "crates/blaze-world/src/procs/files.rs",
+        "crates/blaze-world/src/script_setting.rs",
+        "crates/blaze-world/src/script_setting_tests.rs",
+        "crates/blaze-world/src/stored_files.rs",
+        "crates/blaze-world/src/tests.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
+    },
+    {
+      "pr": 4014,
+      "lane": "H114",
+      "severity": "P1",
+      "summary": "Migrate list.rs binary lookups to indexed UnitCrates::package_bins and bind pack replay/opening to both digest and pack kind on a single slice borrow",
+      "mechanism": "Removed duplicate per-world binary scanning/joining in list.rs in favor of blaze-scope's indexed UnitCrates::package_bins (closing #3928 H55 follow-up); reused blaze_toolchain::record::source_pack_kind in toolchain.rs and list.rs, bound replay validation to both pack digest and kind, and verified manifest footers on the exact slice passed to PackView::open.",
+      "files": [
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/list_tests.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+  },
+  "conclusions": [
+    "Stored-file SHA-256 verification, short-read accumulation, framed crate keys, and checkout/script/panic-strategy hardening landed in H36 (#3950).",
+    "list.rs uses indexed UnitCrates::package_bins directly and toolchain pack replay/opening binds both pack digest and kind to the opened slice (#4014).",
+    "Cross-crate seam audit across (blaze-build, blaze-world, blaze-units, blaze-roots, blaze-lock, blaze-pins, blaze-toolchain) confirmed zero remaining split-brain invariants (#4014)."
+  ]
+}

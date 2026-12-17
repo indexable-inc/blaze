@@ -77,6 +77,25 @@ fn an_array_of_a_tagged_enum_reads_tags_and_payloads() {
     assert_eq!(got, [3, 9, 7, 10], "tags 3, 9 (then B's 7), 10");
 }
 
+#[test]
+fn high_tag_word_selects_the_payload() {
+    let mut w = World::default();
+    let mut g = G::new();
+    let repr = ReprAttrs { int: Some(IntRepr::Unsigned(UintTy::U128)), ..ReprAttrs::RUST };
+    let e = w.def(AdtKind::Enum, 0, &[&[], &[F::Leaf(PNode::Uint(UintTy::U8))]], repr);
+    w.def_mut(e).discrs = vec![Some(0), Some(i128::MIN)];
+    let ty = g.adt(e, &[]);
+    let mut ls = Layouts::new_in(Global);
+    let id = lay(&w, &mut g, &mut ls, ty).unwrap();
+    let mut bytes = vec![0u8; ls.get(id).size as usize];
+    bytes[..16].copy_from_slice(&i128::MIN.to_le_bytes());
+    let payload = ls.field_offset(ls.variant(id, 1).unwrap(), 0).unwrap();
+    put(&mut bytes, payload, 7, 1);
+    let rec = record(vec![(bytes, ls.get(id).align, vec![])]);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    assert_eq!(read_back(ty, &rec, &mut ls, &mut cx).unwrap(), [0, 1u64 << 63, 7]);
+}
+
 /// `&(u16, &[u8])` = `&(5, &[1, 2, 3])`: two relocations and a wide pointer.
 #[test]
 fn references_and_a_slice_are_followed() {

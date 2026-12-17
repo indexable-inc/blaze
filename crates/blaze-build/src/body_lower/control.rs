@@ -1216,21 +1216,10 @@ using alloc: Alloc<'a> {
                 })?;
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                 if adt.kind == AdtKind::Enum {
-                    let facts = self.adts.facts();
-                    let mut discr = 0i128;
-                    for i in 0..=variant {
-                        if let Some(explicit) = facts
-                            .discriminant(item, i)
-                            .map_err(|m| BuildError::MissingRecord { item: m.item })?
-                        {
-                            discr = explicit;
-                        } else if i > 0 {
-                            discr = discr.wrapping_add(1);
-                        }
-                    }
+                    let discr = self.variant_discriminant(item, variant)?;
                     let tag = self.enum_discriminant(expr, source, item)?;
                     let ty = self.operand_type(tag);
-                    let bits = self.constant(ty, ConstKind::Scalar { bits: discr as u128 })?;
+                    let bits = self.constant(ty, ConstKind::Scalar { bits: discr })?;
                     let cond = self.test_value(expr, BinOp::Eq, tag, bits)?;
                     self.test_switch(cond, 0, fail, span)?;
                 }
@@ -1437,13 +1426,15 @@ using alloc: Alloc<'a> {
                         let cond = self.test_value(expr, BinOp::Eq, left_tag, right_tag)?;
                         self.test_switch(cond, 0, fail, span)?;
                         let done = self.block(BlockKind::Normal)?;
-                        let mut discr = 0i128;
+                        let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
+                        let repr = self.adts.facts().repr(item).map_err(missing)?;
+                        let mut prev = None;
                         for (i, variant) in adt.variants.iter().enumerate() {
                             let i = ix(i)?;
-                            discr = self.adts.facts().discriminant(item, i)
-                                .map_err(|missing| BuildError::MissingRecord { item: missing.item })?
-                                .unwrap_or_else(|| if i == 0 { 0 } else { discr.wrapping_add(1) });
-                            let bits = self.constant(self.operand_type(left_tag), ConstKind::Scalar { bits: discr as u128 })?;
+                            let written = self.adts.facts().discriminant(item, i).map_err(missing)?;
+                            let discr = repr.next_discriminant(prev, written).map_err(malformed)?;
+                            prev = Some(discr);
+                            let bits = self.constant(self.operand_type(left_tag), ConstKind::Scalar { bits: discr.cast_unsigned() })?;
                             let next = self.block(BlockKind::Normal)?;
                             let cond = self.test_value(expr, BinOp::Eq, left_tag, bits)?;
                             self.test_switch(cond, 0, next, span)?;

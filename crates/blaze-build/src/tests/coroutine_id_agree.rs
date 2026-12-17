@@ -12,7 +12,27 @@
 use std::vec::Vec;
 
 use blaze_typeck::fixture::{Bb, Fx};
-use blaze_typeck::{BodyView, ExprId, InferCtx, Needs, Outcome};
+use blaze_typeck::{BodyView, CheckedExecBody, ExprId, InferCtx, Needs, Outcome};
+
+fn assert_agreement(exec: &CheckedExecBody<'_>) {
+    use blaze_typeck::coroutine_id::{CLOSURE_BASE, coroutine_ordinal};
+
+    let runtime = exec.body();
+    let expected: Vec<_> = (0u32..).zip(runtime.exprs.iter())
+        .filter_map(|(i, _)| {
+            let e = ExprId(i);
+            coroutine_ordinal(&runtime, e).map(|o| (o, e))
+        })
+        .collect();
+    assert_eq!(crate::coroutines_in(exec).collect::<Vec<_>>(), expected);
+    for &(ordinal, e) in &expected {
+        assert_eq!(crate::coroutine::coroutine_expr(exec, ordinal), Some(e));
+    }
+    for ordinal in [0, 1, 2, CLOSURE_BASE - 1, CLOSURE_BASE, CLOSURE_BASE + 1, CLOSURE_BASE + 2, u32::MAX] {
+        let found = expected.iter().find(|&&(o, _)| o == ordinal).map(|&(_, e)| e);
+        assert_eq!(crate::coroutine::coroutine_expr(exec, ordinal), found);
+    }
+}
 
 fn checked_ordinals<'a>(
     b: &'a Bb,
@@ -33,6 +53,7 @@ fn checked_ordinals<'a>(
         panic!("unexpected facts requested for coroutine fixture");
     };
     let exec = crate::exec_body(&body, &checked, alloc).unwrap();
+    assert_agreement(&exec);
     let runtime = exec.body();
     let ordinals: Vec<(u32, ExprId)> = crate::coroutines_in(&exec)
         .map(|(ordinal, id)| (ordinal, runtime.source_expr(id)))
@@ -106,4 +127,136 @@ fn erased_future_does_not_consume_a_runtime_ordinal() {
     let blocks = [ghost];
     let (_, ordinals) = checked_ordinals(&b, root, &blocks);
     assert_eq!(ordinals, std::vec![(0, runtime)]);
+}
+
+#[test]
+fn many_synchronous_expressions_have_no_coroutines() {
+    let mut b = Bb::new();
+    let mut stmts = Vec::new();
+    for _ in 0..1024 {
+        let value = b.int(None);
+        stmts.push(b.semi(value));
+    }
+    let root = b.block(&stmts, None);
+    assert!(checked_ordinals(&b, root, &[]).1.is_empty());
+}
+
+#[test]
+fn unreachable_futures_still_count_in_expression_order() {
+    let mut b = Bb::new();
+    let ret = b.ret(None);
+    let value = b.int(None);
+    let closure = b.async_closure(&[], value);
+    let value = b.int(None);
+    let block = b.async_block(value, blaze_typeck::Capture::Move);
+    let stmts = [b.semi(ret), b.semi(closure), b.semi(block)];
+    let root = b.block(&stmts, None);
+    let (_, ids) = checked_ordinals(&b, root, &[]);
+    assert_eq!(ids, std::vec![(blaze_typeck::coroutine_id::CLOSURE_BASE, closure), (0, block)]);
+}
+
+#[test]
+fn malformed_rows_cannot_renumber_coroutines() {
+    let mut b = Bb::new();
+    let value = b.int(None);
+    let first = b.async_block(value, blaze_typeck::Capture::Ref);
+    let value = b.int(None);
+    let sync = b.closure(&[], value);
+    let value = b.int(None);
+    let closure = b.async_closure(&[], value);
+    let value = b.int(None);
+    let last = b.async_block(value, blaze_typeck::Capture::Move);
+    let stmts = [b.semi(first), b.semi(sync), b.semi(closure), b.semi(last)];
+    let root = b.block(&stmts, None);
+    let mut world = Fx::new();
+    let unit = world.unit();
+    let owner = world.func("malformed_rows", 0, &[], unit, Default::default());
+    world.finish();
+    let body = b.view(owner, root);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(mut checked) =
+        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+    else {
+        panic!("unexpected facts requested for coroutine fixture");
+    };
+    let verify = |rows: &blaze_typeck::Checked<'_>| {
+        let exec = crate::exec_body(&body, rows, alloc).unwrap();
+        assert_agreement(&exec);
+    };
+    verify(&checked);
+    // The closure column alone authorizes the async closure. The remaining
+    // witness rows must still number the two blocks independently.
+    checked.coroutine_witnesses.retain(|row| row.0 != closure);
+    assert_eq!(checked.coroutine_witnesses.len(), 2);
+    verify(&checked);
+    // blaze-typeck populates coroutine_witnesses for every checked
+    // Expr::AsyncBlock. Keep that coverage when restoring the valid column.
+    assert_eq!(checked.coroutine_witnesses[0].0, first);
+    assert_eq!(checked.coroutine_witnesses[1].0, last);
+    let invalid = ExprId(u32::MAX);
+    for ids in [[last, first], [last, last], [sync, last], [first, invalid]] {
+        checked.coroutine_witnesses[0].0 = ids[0];
+        checked.coroutine_witnesses[1].0 = ids[1];
+        verify(&checked);
+    }
+    checked.coroutine_witnesses[0].0 = first;
+    checked.coroutine_witnesses[1].0 = last;
+    for ids in [[closure, sync], [closure, closure], [first, closure], [sync, invalid]] {
+        checked.closures.column_mut::<0>().copy_from_slice(&ids);
+        verify(&checked);
+    }
+}
+
+#[test]
+fn facts_and_build_lookup_skip_async_closure_witnesses() {
+    use blaze_typeck::coroutine_id::CLOSURE_BASE;
+
+    let mut b = Bb::new();
+    let value = b.int(None);
+    let sync = b.closure(&[], value);
+    let value = b.int(None);
+    let second_sync = b.closure(&[], value);
+    let value = b.int(None);
+    let closure = b.async_closure(&[], value);
+    let value = b.int(None);
+    let block = b.async_block(value, blaze_typeck::Capture::Move);
+    let stmts = [b.semi(sync), b.semi(second_sync), b.semi(closure), b.semi(block)];
+    let root = b.block(&stmts, None);
+    let mut world = Fx::new();
+    let unit = world.unit();
+    let owner = world.func("lookup", 0, &[], unit, Default::default());
+    world.finish();
+    let body = b.view(owner, root);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) =
+        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+    else {
+        panic!("unexpected facts requested for coroutine fixture");
+    };
+    let exec = crate::exec_body(&body, &checked, alloc).unwrap();
+    let mut ground = blaze_typeck::PortableTys::new_in(alloc);
+    for ordinal in [0, CLOSURE_BASE + 2] {
+        crate::coroutine_facts(&exec, ordinal, 0, &mut ground, alloc).unwrap();
+    }
+    for ordinal in [1, CLOSURE_BASE, CLOSURE_BASE + 1, CLOSURE_BASE + 3] {
+        assert!(matches!(
+            crate::coroutine_facts(&exec, ordinal, 0, &mut ground, alloc),
+            Err(crate::BuildError::Malformed { .. })
+        ));
+    }
+
+    // This fixture provides no Poll/Pin items. The error names the exact
+    // expression selected by build_coroutine before lowering starts.
+    let adts = super::TestAdts { world: &super::TestWorld::new(), body: &super::BodyBuf::new() };
+    let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
+    assert!(matches!(
+        crate::build_coroutine(&body, &checked, 0, &mut subst, &adts, None, std::alloc::Global),
+        Err(crate::BuildError::NoLangFn { expr: Some(e), .. }) if e == block
+    ));
+    assert!(matches!(
+        crate::build_coroutine(&body, &checked, CLOSURE_BASE + 2, &mut subst, &adts, None, std::alloc::Global),
+        Err(crate::BuildError::Unsupported { expr, .. }) if expr == closure
+    ));
 }

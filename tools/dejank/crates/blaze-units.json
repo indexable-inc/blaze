@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-units",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3950,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P1",
+      "summary": "Enforce exact single-rounding binary arithmetic, reject nonfinite/zero divisors, and preserve small nonzero magnitudes in display",
+      "mechanism": "Hardened exact.rs canonical keys and endpoints with exact single-rounding binary arithmetic, rejected NaN/Inf and zero divisors in float.rs, and preserved small nonzero magnitudes in show.rs with regression tests.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/float.rs",
+        "crates/blaze-units/src/show.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained physical quantities and telemetry units crate; verified zero cross-crate seam drift in H114 (#4014)."
+  },
+  "conclusions": [
+    "Exact single-rounding binary arithmetic, nonfinite/zero divisor rejection, and small nonzero display preservation landed in H36 (#3950).",
+    "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants or open P0/P1 findings."
+  ]
+}

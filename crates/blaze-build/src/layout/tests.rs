@@ -382,6 +382,11 @@ fn tbi_nonnull_box_option_niche_and_exclusions() {
     let fn_args = g.t.intern_list(&[unit]).unwrap();
     let fn_ptr = g.n(PNode::FnPtr(fn_args, blaze_typeck::FnPtrHeader::RUST));
     let fn_wrapper = g.tuple(&[unit, fn_ptr]);
+    let nullable = g.adt(option, &[fn_wrapper]);
+    for ty in [fn_ptr, fn_wrapper, nullable] {
+        let id = lay(&w, &mut g, &mut arm, ty).unwrap();
+        assert!(arm.get(id).fn_ptr);
+    }
     let c = g.adt(result_c, &[a, b]);
     let fn_result = g.adt(result, &[a, fn_wrapper]);
     let over_limit = g.adt(too_many, &[a, b]);
@@ -573,6 +578,13 @@ fn dyn_tails_keep_the_prefix_end_unrounded(w: &mut World, g: &mut G, ls: &mut La
         [DynPrefix { tail_at: 1, align: 0 }, DynPrefix { tail_at: 1, align: 0 }],
         "Outer<dyn Tr>: its S at 1 (S's static alignment 1), then S's own level"
     );
+    // The variant records its nested dyn tail before packed placement refuses it.
+    let bad = w.def(AdtKind::Enum, 1, &[&[F::P(0)], &[]], ReprAttrs { packed: Some(0), ..ReprAttrs::RUST });
+    let t = g.adt(bad, &[ends_in_dyn]);
+    let before = ls.mark();
+    let refused = lay(w, g, ls, t).unwrap_err();
+    assert!(matches!(refused.why, Refusal::Unsupported(what) if what.contains("packed")), "{refused:?}");
+    assert!(ls.mark() == before);
     let packed = w.strukt(1, &[F::Leaf(U8), F::P(0)], ReprAttrs { packed: Some(0), ..ReprAttrs::RUST });
     let t = g.adt(packed, &[dyn_tr]);
     let refused = lay(w, g, ls, t).unwrap_err();
@@ -1044,6 +1056,113 @@ mod adt {
 #[test]
 fn every_layout_keeps_fields_apart_aligned_and_sized() {
     blaze_sim::check(Config::cases(400), random_types);
+}
+
+#[test]
+fn unsigned_discriminants_cross_the_sign_bit_and_round_trip() {
+    let mut w = World::default();
+    let repr = ReprAttrs { int: Some(IntRepr::Unsigned(UintTy::U128)), ..ReprAttrs::RUST };
+    let e = w.def(AdtKind::Enum, 0, &[&[], &[], &[]], repr);
+    w.def_mut(e).discrs = vec![Some(i128::MAX), None, Some(-1)];
+    let mut g = G::new();
+    let ty = g.adt(e, &[]);
+    let mut ls = Layouts::new_in(Global);
+    let id = lay(&w, &mut g, &mut ls, ty).unwrap();
+    let (_, tag) = ls.read_tag(id).unwrap();
+    let low = i128::MAX.cast_unsigned();
+    assert_eq!(tag.prim, Prim::Int { bytes: 16, signed: false });
+    assert_eq!(tag.valid, super::WrappingRange { start: low, end: u128::MAX });
+    for (v, bits) in [(0, low), (1, low + 1), (2, u128::MAX)] {
+        assert!(super::fits(IntRepr::Unsigned(UintTy::U128), 64, bits.cast_signed()));
+        assert_eq!(ls.discriminant(id, v), Some(bits.cast_signed()));
+        let write = ls.tag_write(id, v).unwrap();
+        assert_eq!(write.value, bits);
+        assert_eq!(ls.variant_of_tag(id, write.value), Some(v));
+    }
+    assert_eq!(ls.variant_of_tag(id, 0), None);
+}
+
+#[test]
+fn discriminants_use_declared_bits_even_in_sixteen_byte_storage() {
+    let u65 = IntRepr::Unsigned(UintTy::bits(65).unwrap());
+    let i65 = IntRepr::Signed(IntTy::bits(65).unwrap());
+    for (int, value, accepted) in [
+        (u65, ((1u128 << 65) - 1).cast_signed(), true),
+        (u65, (1u128 << 65).cast_signed(), false),
+        (i65, -(1i128 << 64), true),
+        (i65, -(1i128 << 64) - 1, false),
+        (i65, (1i128 << 64) - 1, true),
+        (i65, 1i128 << 64, false),
+    ] {
+        let mut w = World::default();
+        let e = w.def(AdtKind::Enum, 0, &[&[], &[]], ReprAttrs { int: Some(int), ..ReprAttrs::RUST });
+        w.def_mut(e).discrs = vec![Some(0), Some(value)];
+        let mut g = G::new();
+        let ty = g.adt(e, &[]);
+        let mut ls = Layouts::new_in(Global);
+        let result = lay(&w, &mut g, &mut ls, ty);
+        if accepted {
+            assert_eq!(ls.discriminant(result.unwrap(), 1), Some(value));
+        } else {
+            assert!(matches!(result.unwrap_err().why, Refusal::Malformed("a discriminant past its `repr` integer")));
+        }
+    }
+}
+
+#[test]
+fn only_repr_u128_treats_negative_unsigned_discriminants_as_raw_bits() {
+    for width in 65..128 {
+        let mut w = World::default();
+        let int = IntRepr::Unsigned(UintTy::bits(width).unwrap());
+        let e = w.def(AdtKind::Enum, 0, &[&[], &[]], ReprAttrs { int: Some(int), ..ReprAttrs::RUST });
+        w.def_mut(e).discrs = vec![Some(-1), Some(0)];
+        let mut g = G::new();
+        let ty = g.adt(e, &[]);
+        let mut ls = Layouts::new_in(Global);
+        let err = lay(&w, &mut g, &mut ls, ty).unwrap_err();
+        assert!(matches!(err.why, Refusal::Malformed("a discriminant past its `repr` integer")), "u{width}: {err}");
+    }
+}
+
+#[test]
+fn implicit_discriminants_cannot_overflow_their_representation() {
+    for (int, first, why) in [
+        (Some(IntRepr::Unsigned(UintTy::U128)), -1, "a discriminant past u128"),
+        (Some(IntRepr::Signed(IntTy::I128)), i128::MAX, "a discriminant past i128"),
+        (Some(IntRepr::Unsigned(UintTy::U64)), i128::from(u64::MAX), "a discriminant past its `repr` integer"),
+        (None, i128::from(i32::MAX), "a `repr(C)` enum whose discriminant does not fit C's `int`"),
+    ] {
+        let mut w = World::default();
+        let repr = ReprAttrs { int, c: int.is_none(), ..ReprAttrs::RUST };
+        let e = w.def(AdtKind::Enum, 0, &[&[], &[]], repr);
+        w.def_mut(e).discrs = vec![Some(first), None];
+        let mut g = G::new();
+        let ty = g.adt(e, &[]);
+        let mut ls = Layouts::new_in(Global);
+        let err = lay(&w, &mut g, &mut ls, ty).unwrap_err();
+        assert!(ls.discrs.is_empty(), "failed layout retained discriminants for {repr:?}");
+        if repr.c {
+            assert!(matches!(err.why, Refusal::Unsupported(reason) if reason == why), "{err}");
+        } else {
+            assert!(matches!(err.why, Refusal::Malformed(reason) if reason == why), "{err}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_transparent_enum_preserves_only_prior_discriminants() {
+    let mut w = World::default();
+    let good = w.def(AdtKind::Enum, 0, &[&[], &[]], ReprAttrs::RUST);
+    let bad = w.def(AdtKind::Enum, 0, &[&[], &[]], ReprAttrs { transparent: true, ..ReprAttrs::RUST });
+    let mut g = G::new();
+    let good_ty = g.adt(good, &[]);
+    let bad_ty = g.adt(bad, &[]);
+    let mut ls = Layouts::new_in(Global);
+    let id = lay(&w, &mut g, &mut ls, good_ty).unwrap();
+    let err = lay(&w, &mut g, &mut ls, bad_ty).unwrap_err();
+    assert!(matches!(err.why, Refusal::Malformed("a transparent enum without exactly one variant")));
+    assert_eq!(ls.discrs.len(), 2);
+    assert_eq!(ls.discriminant(id, 1), Some(1));
 }
 
 /// A discriminant whose record is not made refuses with `Missing` and caches nothing: the same

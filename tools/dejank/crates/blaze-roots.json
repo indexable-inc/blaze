@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-roots",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3950,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P1",
+      "summary": "Harden mount duplicate/cwd validation, token-aware glob validation, budget enforcement, and stored-range comparisons",
+      "mechanism": "Replaced duplicate detection with bounded-scratch sorted checks and validated empty-mount cwd in mounts.rs; added token-aware glob validation and an anchored suffix fast path in glob.rs; enforced budgets with text compaction on reopen in list.rs and stored-range comparisons in roots.rs/path.rs.",
+      "files": [
+        "crates/blaze-roots/src/glob.rs",
+        "crates/blaze-roots/src/list.rs",
+        "crates/blaze-roots/src/mounts.rs",
+        "crates/blaze-roots/src/path.rs",
+        "crates/blaze-roots/src/roots.rs",
+        "crates/blaze-roots/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained root, mount, and path-glob validation crate; verified zero cross-crate seam drift in H114 (#4014)."
+  },
+  "conclusions": [
+    "Bounded-scratch mount duplicate checks, empty-mount cwd validation, token-aware globs, budget enforcement, and text compaction landed in H36 (#3950).",
+    "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants or open P0/P1 findings."
+  ]
+}

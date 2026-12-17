@@ -1,8 +1,8 @@
 {
   "crate": "blaze-build",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3865,
+  "wave": 3,
+  "last_pr": 4014,
   "fixed": [
     {
       "pr": 3865,
@@ -13,15 +13,86 @@
       "files": [
         "crates/blaze-build/src/lower_lir.rs"
       ]
+    },
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P0",
+      "summary": "Harden trait-object projection keys, read-back bounds/unsized-tail checks, cache keys, determinism, and concurrency across 68 files",
+      "mechanism": "Separated trait-object projection trait key and associated name encodings in instance.rs with cycle/forward-edge validation; required allocation-relative validated spans, packed alignment, and unsized-tail rejection in read_back.rs; added bounded traversal budgets, structural hot-schema validation, indexed symbol/field/shard/supertrait lookup, validated relocation/TLS/bitfield/HFA bounds, exact signed-shift width reduction, open-record row-tail chasing, shared cleanup blocks, and exhaustive finite-enum matches.",
+      "files": [
+        "crates/blaze-build/src/abi.rs",
+        "crates/blaze-build/src/asm_discard.rs",
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_lower.rs",
+        "crates/blaze-build/src/body_lower/asm.rs",
+        "crates/blaze-build/src/body_lower/control.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/body_lower/fmt.rs",
+        "crates/blaze-build/src/body_lower/types.rs",
+        "crates/blaze-build/src/cabi.rs",
+        "crates/blaze-build/src/code_hash.rs",
+        "crates/blaze-build/src/compiled_world/scheduler.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
+        "crates/blaze-build/src/compiled_world/soa.rs",
+        "crates/blaze-build/src/coroutine.rs",
+        "crates/blaze-build/src/coroutine_state.rs",
+        "crates/blaze-build/src/data.rs",
+        "crates/blaze-build/src/drop_facts.rs",
+        "crates/blaze-build/src/drop_lower.rs",
+        "crates/blaze-build/src/hot_schema.rs",
+        "crates/blaze-build/src/hot_sig.rs",
+        "crates/blaze-build/src/imports.rs",
+        "crates/blaze-build/src/instance.rs",
+        "crates/blaze-build/src/intrinsics.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/machine_lower.rs",
+        "crates/blaze-build/src/normalize.rs",
+        "crates/blaze-build/src/object_reads.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/schema_hash.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/tls/index.rs",
+        "crates/blaze-build/src/type_name.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
+    },
+    {
+      "pr": 4014,
+      "lane": "H114",
+      "severity": "P1",
+      "summary": "Support u128 discriminants > i128::MAX, eliminate coroutines_in linear scan, and add canonical VerifiedAbiProjection (Tuple #1) and SealedShardView<'a, DependencyHeads> (Tuple #4)",
+      "mechanism": "Added unsigned 128-bit discriminant bounds, checked implicit increments across i128::MAX -> i128::MAX + 1, declared bit-width checks for u65..u127/i65..i127, checked discriminant-column bounds with full 6-column transactional rollback, representation-aware lowering advancement, and full 128-bit tag decoding in read_back.rs; replaced O(|exprs|) coroutines_in scan with O(W + C) column validation over coroutine_witnesses/closures, O(1) empty/closure lookup, unified coroutine_expr, and malformed-column fallback; added canonical VerifiedAbiProjection bound to (TargetAbi, LayoutId, &Layouts) with arch/width validation, Layout.fn_ptr provenance, exact narrow-ext/niche/variant sealing, and NarrowZeroExtProof; generalized SealedShardView<'a, K = RawShard> with private ShardKind, DependencyHeadsCandidate -> verify_with -> SealedShardView<'a, DependencyHeads> typestate, Option foreign-row payload_range, and expect-free row iteration.",
+      "files": [
+        "crates/blaze-build/src/body_lower/control.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
+        "crates/blaze-build/src/compiled_world/tests/shards.rs",
+        "crates/blaze-build/src/coroutine.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/layout/tests.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/read_back/tests.rs",
+        "crates/blaze-build/src/shape_mono.rs",
+        "crates/blaze-build/src/tests/coroutine_id_agree.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
-    "optimal": true,
-    "split_candidates": [],
-    "notes": "Pending dedicated Wave-2 de-jank audit."
+    "optimal": false,
+    "split_candidates": [
+      "crates/blaze-air-lower (7,319 LOC: crates/blaze-build/src/lower_lir.rs)"
+    ],
+    "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950) and H114 (#4014). Status remains dirty solely because placement.optimal is false pending extraction of crates/blaze-air-lower (7,319 LOC, Split #4 in tools/dejank/architecture.json) once crates/blaze-air lands."
   },
   "conclusions": [
-    "Volatile memory operations are never lowered to libc bulk routines in lower_lir.rs (#3865)."
+    "Volatile memory operations are never lowered to libc bulk routines in lower_lir.rs (#3865).",
+    "Wave-2/3 cache keys, trait-object projection encoding, read-back bounds/unsized-tail checks, determinism, and concurrency hardening landed in H36 (#3950).",
+    "u128 discriminants > i128::MAX, O(W + C) indexed coroutines_in/coroutine_expr, VerifiedAbiProjection (Tuple #1), and SealedShardView<'a, DependencyHeads> (Tuple #4) landed in H114 (#4014) with zero open in-crate P0/P1 findings.",
+    "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can now adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs."
   ]
 }

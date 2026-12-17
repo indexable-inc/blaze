@@ -1,0 +1,44 @@
+{
+  "crate": "blaze-toolchain",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4014,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P1",
+      "summary": "Enforce structural manifest validation, canonical unique target/sysroot indexing, pack-kind checks, and bounded implied-cfg traversal",
+      "mechanism": "Added checked writer/reader structural validation, canonical sorted unique target triples with binary lookup, unique sysroot roles, and pack-kind validation in record.rs and shelf.rs; hardened macro/raw-ident/disabled-module #[cfg] and #[path] handling with depth/closure bounds in implied.rs.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/shelf.rs",
+        "crates/blaze-toolchain/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4014,
+      "lane": "H114",
+      "severity": "P1",
+      "summary": "Centralize canonical source pack-kind decoding for blaze-world and shelf consumers",
+      "mechanism": "Exposed canonical record::source_pack_kind decoding in blaze-toolchain so shelf.rs and blaze-world share one pack-kind contract without duplicate tag decoding, and updated stale manifest doc comments.",
+      "files": [
+        "crates/blaze-toolchain/src/lib.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/shelf.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+  },
+  "conclusions": [
+    "Checked manifest structural validation, canonical sorted target lookup, unique sysroot roles, and bounded implied-cfg resolution landed in H36 (#3950).",
+    "Canonical source pack-kind decoding is centralized in record::source_pack_kind and shared with blaze-world (#4014).",
+    "Cross-crate seam audit across (blaze-build, blaze-world, blaze-units, blaze-roots, blaze-lock, blaze-pins, blaze-toolchain) confirmed zero remaining split-brain invariants (#4014)."
+  ]
+}

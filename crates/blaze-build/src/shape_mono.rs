@@ -103,6 +103,193 @@ pub enum AbiClass<'a> {
 // Bootstrap projects an individual argument through this public name.
 pub use AbiClass as Layout;
 
+/// Exact Rust calling convention for a sized value. Equality alone says
+/// nothing about field accesses, enum encodings, drop glue or body identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAbiProjection {
+    target: TargetAbi,
+    abi: RustAbi,
+}
+
+// The legacy ground classifier has no target argument. Share the verification
+// there without inventing a target or exposing a target-independent key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RustAbi {
+    pass: crate::abi::Pass,
+    size: u64,
+    align: u64,
+    tail: crate::layout::Tail,
+    uninhabited: bool,
+    niche: Option<crate::layout::Niche>,
+    niche_scalar: bool,
+    variants: crate::layout::Variants,
+    scalar: Option<crate::layout::Scalar>,
+    pair: Option<(crate::layout::Scalar, crate::layout::Scalar)>,
+    class: Option<AbiClass<'static>>,
+    metadata: Option<Metadata>,
+}
+
+/// Equality of these proofs authorizes reuse only for the masked observation
+/// in the proof. It cannot authorize replacing a call signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NarrowZeroExtProof {
+    observed_bits: u128,
+    normalized: VerifiedAbiProjection,
+}
+
+impl VerifiedAbiProjection {
+    pub fn of<A: Allocator + Copy>(
+        target: TargetAbi,
+        id: crate::layout::LayoutId,
+        layouts: &crate::layout::Layouts<A>,
+        ground: blaze_typeck::PTys<'_>,
+    ) -> Result<Option<Self>, crate::BuildError> {
+        let layout = layouts.try_get(id).ok_or(crate::BuildError::Malformed {
+            what: "ABI projection layout ID past the layout table",
+        })?;
+        use crate::layout::LayoutArch;
+        let (arch, ptr_bytes) = match target {
+            TargetAbi::AppleArm64 | TargetAbi::Aapcs64 => (LayoutArch::Aarch64, 8),
+            TargetAbi::SysV64 => (LayoutArch::X86_64, 8),
+        };
+        if layouts.arch() != arch || layouts.ptr_bytes() != ptr_bytes {
+            return Ok(None);
+        }
+        let base = ground.node(layout.call_ty).map_err(|_| crate::BuildError::Malformed {
+            what: "ABI projection call type past the ground table",
+        })?;
+        if !layouts.matches_call_type(layout, base) {
+            return Err(crate::BuildError::Malformed { what: "ABI projection call type disagrees with layout" });
+        }
+        Ok(Self::verify(layout, ground, base)?.map(|abi| Self { target, abi }))
+    }
+
+    // Only compare rows within this table. The target tag never escapes
+    // this comparison. A generic table cannot establish a target ABI.
+    fn local<A: Allocator + Copy>(
+        id: crate::layout::LayoutId,
+        layouts: &crate::layout::Layouts<A>,
+        ground: blaze_typeck::PTys<'_>,
+    ) -> Result<Option<Self>, crate::BuildError> {
+        use crate::layout::LayoutArch;
+        let target = match layouts.arch() {
+            LayoutArch::Aarch64 => TargetAbi::Aapcs64,
+            LayoutArch::X86_64 => TargetAbi::SysV64,
+            LayoutArch::Other => return Ok(None),
+        };
+        Self::of(target, id, layouts, ground)
+    }
+
+    fn verify(
+        layout: &crate::layout::Layout,
+        ground: blaze_typeck::PTys<'_>,
+        base: blaze_typeck::PNode,
+    ) -> Result<Option<RustAbi>, crate::BuildError> {
+        use crate::abi::Pass;
+        use crate::layout::{LayoutError, Prim, Tail, Variants};
+        let invalid = || crate::BuildError::Malformed { what: "invalid layout in ABI projection" };
+        let align = 1u64.checked_shl(u32::from(layout.align)).ok_or_else(invalid)?;
+        if layout.tail != Tail::Sized {
+            return Ok(None);
+        }
+        if layout.size % align != 0 {
+            return Err(invalid());
+        }
+        if let Some(niche) = layout.niche {
+            let width = niche.scalar.prim.size();
+            if !matches!(width, 1 | 2 | 4 | 8 | 16)
+                || niche.offset.checked_add(width).ok_or_else(invalid)? > layout.size || niche.available() == 0
+            {
+                return Err(invalid());
+            }
+        }
+        let pass = layout.rust_pass(ground)
+            .map_err(|why| crate::shims::layout_error(LayoutError { ty: layout.ty, why }))?;
+        // The arena offset is not encoding identity. A transparent wrapper
+        // inheriting a niche scalar lacks the inner tag map, so decline it.
+        let variants = match layout.variants {
+            Variants::Single { .. } if layout.niche_scalar => return Ok(None),
+            Variants::Single { index } => Variants::Single { index },
+            Variants::Multiple { tag, tag_offset, encoding, count, .. } =>
+                Variants::Multiple { tag, tag_offset, encoding, count, first: 0 },
+        };
+        let (class, metadata) = match pass {
+            Pass::Ignore => (Some(AbiClass::Zst { align }), None),
+            Pass::Ref => (None, None),
+            Pass::Scalar { ty, .. } => {
+                let scalar = layout.scalar.ok_or_else(invalid)?;
+                if scalar.prim.size() != layout.size || !matches!(layout.size, 1 | 2 | 4 | 8 | 16)
+                    || (scalar.prim == Prim::Ptr && ty != blaze_lir::Ty::PTR)
+                {
+                    return Ok(None);
+                }
+                // Only single-field niche payloads inherit a call type. Ground
+                // IDs are table-local, so read provenance from the row itself.
+                let metadata = if scalar.prim != Prim::Ptr {
+                    None
+                } else if layout.niche_scalar && layout.call_ty == layout.ty {
+                    return Ok(None);
+                } else if layout.fn_ptr {
+                    Some(Metadata::Function)
+                } else {
+                    Some(Metadata::Thin)
+                };
+                (AbiClass::scalar_class(scalar, metadata, base), metadata)
+            }
+            Pass::Wide { .. } => {
+                let (data, meta) = layout.pair.ok_or_else(invalid)?;
+                if layout.size != 16 || data.prim != Prim::Ptr || align != 8
+                    || meta.valid != crate::layout::WrappingRange::full(64)
+                {
+                    return Ok(None);
+                }
+                let metadata = match meta.prim {
+                    Prim::Ptr => Metadata::Vtable,
+                    Prim::Int { bytes: 8, signed: false } => Metadata::Length,
+                    Prim::Int { .. } | Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128 => return Ok(None),
+                };
+                (AbiClass::scalar_class(data, Some(metadata), base), Some(metadata))
+            }
+            Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => return Ok(None),
+        };
+        Ok(Some(RustAbi {
+            pass, size: layout.size, align, tail: layout.tail, uninhabited: layout.uninhabited,
+            niche: layout.niche, niche_scalar: layout.niche_scalar, variants,
+            scalar: layout.scalar, pair: layout.pair, class, metadata,
+        }))
+    }
+
+    pub fn target(&self) -> TargetAbi { self.target }
+    pub fn pass(&self) -> crate::abi::Pass { self.abi.pass }
+    pub fn class(&self) -> Option<AbiClass<'static>> { self.abi.class }
+    pub fn metadata(&self) -> Option<Metadata> { self.abi.metadata }
+    pub fn size(&self) -> u64 { self.abi.size }
+    pub fn align(&self) -> u64 { self.abi.align }
+    pub fn tail(&self) -> crate::layout::Tail { self.abi.tail }
+    pub fn uninhabited(&self) -> bool { self.abi.uninhabited }
+    pub fn niche(&self) -> Option<crate::layout::Niche> { self.abi.niche }
+    pub fn niche_scalar(&self) -> bool { self.abi.niche_scalar }
+
+    /// None and Zext agree precisely on the low bits of an unsigned narrow
+    /// register. Bind both the observation and the source ABI to the proof.
+    pub fn narrow_zero_ext(&self, observed_bits: u128) -> Option<NarrowZeroExtProof> {
+        use crate::abi::Pass;
+        use blaze_lir::{Ty, func::Ext};
+        let Pass::Scalar { ty, ext: Ext::None | Ext::Zext, agg: false } = self.pass() else {
+            return None;
+        };
+        if !matches!(ty, Ty::I8 | Ty::I16) || self.niche_scalar() || self.uninhabited()
+            || !matches!(self.class(), Some(AbiClass::Scalar(Scalar::Integer { signed: false, .. })))
+            || observed_bits > crate::layout::mask(self.abi.scalar?.prim.bits())
+        {
+            return None;
+        }
+        let mut normalized = *self;
+        normalized.abi.pass = Pass::Scalar { ty, ext: Ext::Zext, agg: false };
+        Some(NarrowZeroExtProof { observed_bits, normalized })
+    }
+}
+
 impl AbiClass<'_> {
     /// Keep the aggregate constructor (hence its repr and field declarations)
     /// intact. Only replace direct data-pointer arguments. A projection can
@@ -157,7 +344,7 @@ impl AbiClass<'_> {
                 continue;
             }
             let id = layouts.of(*part, cx).map_err(crate::shims::layout_error)?;
-            if !matches!(Self::from_ground(layouts.get(id), cx.ground.view()),
+            if !matches!(Self::local_class(id, layouts, cx.ground.view())?,
                 Some(Self::Pointer { metadata: Metadata::Thin, .. }))
             {
                 return Ok(None);
@@ -179,9 +366,9 @@ impl AbiClass<'_> {
         let rep = cx.ground.intern(normalized).map_err(|_| invalid())?;
         let a = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
         let b = layouts.of(rep, cx).map_err(crate::shims::layout_error)?;
-        let pass = |id| layouts.get(id).rust_pass(cx.ground.view());
-        let (Ok(left_pass), Ok(right_pass)) = (pass(a), pass(b)) else { return Ok(None) };
-        if left_pass != right_pass || !same_layout(layouts, a, b) {
+        let project = |id| VerifiedAbiProjection::local(id, layouts, cx.ground.view());
+        let (Some(left), Some(right)) = (project(a)?, project(b)?) else { return Ok(None) };
+        if left != right || !same_layout(layouts, a, b) {
             return Ok(None);
         }
         // Layouts::field_types appends to the allocator-parametric alloc Vec.
@@ -227,62 +414,47 @@ impl AbiClass<'_> {
         layout: &crate::layout::Layout,
         ground: blaze_typeck::PTys<'_>,
     ) -> Option<Self> {
-        use crate::abi::Pass;
-        use crate::layout::{Prim, Variants, WrappingRange};
-        if layout.uninhabited || layout.niche_scalar
-            || !matches!(layout.variants, Variants::Single { .. })
+        // This public compatibility signature can only decline malformed
+        // input. All table-backed consumers propagate the original error.
+        let Ok(base) = ground.node(layout.call_ty) else { return None };
+        let Ok(Some(abi)) = VerifiedAbiProjection::verify(layout, ground, base) else { return None };
+        Self::ground_class(abi)
+    }
+
+    fn ground_class(abi: RustAbi) -> Option<Self> {
+        if abi.uninhabited || abi.niche_scalar
+            || !matches!(abi.variants, crate::layout::Variants::Single { .. })
         {
             return None;
         }
-        let pass = layout.rust_pass(ground).ok()?;
-        if pass == Pass::Ignore {
-            return Some(Self::Zst { align: layout.align_bytes() });
+        if abi.scalar.is_some() && abi.size != abi.align {
+            return None;
         }
-        let (scalar, metadata) = match pass {
-            Pass::Scalar { ty, .. } => {
-                let scalar = layout.scalar?;
-                let bytes = scalar.prim.size();
-                if layout.size != bytes || layout.align_bytes() != bytes {
-                    return None;
-                }
-                if scalar.prim == Prim::Ptr && ty != blaze_lir::Ty::PTR {
-                    return None;
-                }
-                let metadata = if matches!(ground.node(layout.call_ty).ok()?, blaze_typeck::PNode::FnPtr(..)) {
-                    Metadata::Function
-                } else {
-                    Metadata::Thin
-                };
-                (scalar, metadata)
-            }
-            Pass::Wide { .. } => {
-                let (data, meta) = layout.pair?;
-                if layout.size != 16 || data.prim != Prim::Ptr || layout.align_bytes() != 8
-                    || meta.valid != WrappingRange::full(64)
-                {
-                    return None;
-                }
-                let metadata = if meta.prim == Prim::Ptr {
-                    Metadata::Vtable
-                } else if meta.prim == (Prim::Int { bytes: 8, signed: false }) {
-                    Metadata::Length
-                } else {
-                    return None;
-                };
-                (data, metadata)
-            }
-            Pass::Ignore | Pass::Ref | Pass::Memory { .. } | Pass::Words { .. }
-            | Pass::Hfa { .. } => return None,
-        };
+        abi.class
+    }
+
+    fn local_class<A: Allocator + Copy>(
+        id: crate::layout::LayoutId,
+        layouts: &crate::layout::Layouts<A>,
+        ground: blaze_typeck::PTys<'_>,
+    ) -> Result<Option<Self>, crate::BuildError> {
+        Ok(VerifiedAbiProjection::local(id, layouts, ground)?.and_then(|p| Self::ground_class(p.abi)))
+    }
+
+    fn scalar_class(
+        scalar: crate::layout::Scalar,
+        metadata: Option<Metadata>,
+        base: blaze_typeck::PNode,
+    ) -> Option<Self> {
+        use crate::layout::{Prim, WrappingRange};
         let bytes = scalar.prim.size();
-        let full = WrappingRange::full((bytes * 8) as u32);
+        let full = WrappingRange::full(scalar.prim.bits());
         if scalar.prim == Prim::Ptr {
             if scalar.valid.end != full.end || scalar.valid.start > 1 {
                 return None;
             }
-            return Some(Self::Pointer { nonnull: scalar.valid.start == 1, metadata });
+            return Some(Self::Pointer { nonnull: scalar.valid.start == 1, metadata: metadata? });
         }
-        let base = ground.node(layout.call_ty).ok()?;
         if matches!(base, blaze_typeck::PNode::Bool) {
             return (scalar.valid == WrappingRange { start: 0, end: 1 }).then_some(Self::Scalar(Scalar::Bool));
         }
@@ -294,7 +466,7 @@ impl AbiClass<'_> {
         }
         match scalar.prim {
             Prim::Int { bytes, signed } => Some(Self::Scalar(Scalar::Integer { bytes, signed })),
-            Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128 => Some(Self::Scalar(Scalar::Float(bytes as u8))),
+            Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128 => Some(Self::Scalar(Scalar::Float(u8::try_from(bytes).ok()?))),
             Prim::Ptr => None,
         }
     }
@@ -414,7 +586,7 @@ fn pointer_wrapper<A: Allocator + Copy>(
             let PNode::ConstValue { ty, bits } = adt.types.node(bound).map_err(|_| invalid())? else {
                 return Ok(None);
             };
-            if bits != expected || !matches!(adt.types.node(ty), Ok(PNode::Uint(blaze_typeck::UintTy::Usize))) {
+            if bits != expected || !matches!(adt.types.node(ty).map_err(|_| invalid())?, PNode::Uint(blaze_typeck::UintTy::Usize)) {
                 return Ok(None);
             }
         }
@@ -425,7 +597,7 @@ fn pointer_wrapper<A: Allocator + Copy>(
         return Ok(None);
     }
     let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
-    if !matches!(AbiClass::from_ground(layouts.get(id), cx.ground.view()),
+    if !matches!(AbiClass::local_class(id, layouts, cx.ground.view())?,
         Some(AbiClass::Pointer { nonnull: true, metadata: Metadata::Thin }))
     {
         return Ok(None);
@@ -446,7 +618,7 @@ fn same_pointer_wrapper<A: Allocator + Copy>(
     let mut rows = [crate::layout::LayoutId(0); 2];
     for (slot, ty) in rows.iter_mut().zip([x, y]) {
         let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
-        let class = AbiClass::from_ground(layouts.get(id), cx.ground.view());
+        let class = AbiClass::local_class(id, layouts, cx.ground.view())?;
         if !matches!(class, Some(AbiClass::Pointer { nonnull: true, metadata: Metadata::Thin })) {
             return Ok(false);
         }
@@ -462,10 +634,11 @@ fn same_pointer_wrapper<A: Allocator + Copy>(
     let l = layouts.of(left, cx).map_err(crate::shims::layout_error)?;
     let r = layouts.of(right, cx).map_err(crate::shims::layout_error)?;
     let types = cx.ground.view();
+    let left = AbiClass::local_class(l, layouts, types)?;
+    let right = AbiClass::local_class(r, layouts, types)?;
     Ok(same_layout(layouts, a, b) && same_layout(layouts, l, r)
-        && matches!(AbiClass::from_ground(layouts.get(l), types),
-            Some(AbiClass::Pointer { metadata: Metadata::Thin, .. }))
-        && AbiClass::from_ground(layouts.get(l), types) == AbiClass::from_ground(layouts.get(r), types))
+        && matches!(left, Some(AbiClass::Pointer { metadata: Metadata::Thin, .. }))
+        && left == right)
 }
 
 /// Physical row equality independent of offsets into the layout arena.
@@ -805,7 +978,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
 mod tests {
     use super::*;
     use crate::layout::tests::{F, G, World, lay};
-    use crate::layout::{LayoutCx, Layouts, ReprAttrs};
+    use crate::layout::{LayoutArch, LayoutCx, Layouts, ReprAttrs};
     use blaze_own::HeapArena;
     use blaze_typeck::{Mutbl, PNode, UintTy};
 
@@ -814,6 +987,242 @@ mod tests {
     };
     const ARM: TargetAbi = TargetAbi::Aapcs64;
     const X86: TargetAbi = TargetAbi::SysV64;
+
+    #[test]
+    fn ignored_arguments_keep_inhabitance_and_indirect_arguments_keep_alignment() {
+        use crate::abi::Pass;
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+        let mut g = G::new();
+        let unit = g.n(PNode::Tuple(blaze_typeck::List::EMPTY));
+        let never = g.n(PNode::Never);
+        let byte = g.n(PNode::Uint(UintTy::U8));
+        let word = g.n(PNode::Uint(UintTy::U32));
+        let bytes = g.array(byte, 4);
+        let words = g.array(word, 1);
+        let [zst, empty, a, b] = [unit, never, bytes, words].map(|ty| {
+            let id = lay(&World::default(), &mut g, &mut layouts, ty).unwrap();
+            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+        });
+        assert_eq!(zst.pass(), Pass::Ignore);
+        assert_eq!(empty.pass(), Pass::Ignore);
+        assert!(empty.uninhabited());
+        assert!(zst != empty);
+        assert_eq!(a.pass(), Pass::Ref);
+        assert_eq!(b.pass(), Pass::Ref);
+        assert_eq!(a.size(), b.size());
+        assert_ne!(a.align(), b.align());
+        assert!(a != b);
+    }
+
+    #[test]
+    fn narrow_extension_proof_covers_only_the_observed_low_bits() {
+        use crate::abi::Pass;
+        use blaze_lir::{Ty, func::Ext};
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+        let mut x86 = Layouts::with_target_in(8, LayoutArch::X86_64, arena.alloc());
+        let mut g = G::new();
+        for (uint, ty, mask) in [(UintTy::U8, Ty::I8, 255), (UintTy::U16, Ty::I16, 65535)] {
+            let arg = g.n(PNode::Uint(uint));
+            let id = lay(&World::default(), &mut g, &mut layouts, arg).unwrap();
+            let x86_id = lay(&World::default(), &mut g, &mut x86, arg).unwrap();
+            let sysv = VerifiedAbiProjection::of(X86, x86_id, &x86, g.t.view()).unwrap().unwrap();
+            let project = |target| VerifiedAbiProjection::of(target, id, &layouts, g.t.view()).unwrap().unwrap();
+            let zero = project(ARM);
+            assert!(zero == project(ARM));
+            assert!(zero != sysv);
+            assert!(zero != project(TargetAbi::AppleArm64));
+            assert_eq!(zero.pass(), Pass::Scalar { ty, ext: Ext::Zext, agg: false });
+            // Rust currently always extends narrow integers. Isolate the
+            // extension bit so signedness cannot make this test pass by itself.
+            let with_ext = |ext| {
+                let mut other = zero;
+                other.abi.pass = Pass::Scalar { ty, ext, agg: false };
+                other
+            };
+            let none = with_ext(Ext::None);
+            let sign = with_ext(Ext::Sext);
+            assert!(none != zero);
+            assert!(sign != zero);
+            assert!(sign != none);
+            let proof = zero.narrow_zero_ext(mask).unwrap();
+            assert!(Some(proof) == none.narrow_zero_ext(mask));
+            assert!(Some(proof) != none.narrow_zero_ext(mask - 1));
+            assert!(Some(proof) != sysv.narrow_zero_ext(mask));
+            assert!(none.narrow_zero_ext(mask + 1).is_none());
+            assert!(sign.narrow_zero_ext(mask).is_none());
+        }
+    }
+
+    #[test]
+    fn projection_keeps_pointer_metadata_and_niche_scalar_state() {
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+        let mut world = World::default();
+        let option = world.option();
+        let mut g = G::new();
+        let byte = g.n(PNode::Uint(UintTy::U8));
+        let thin = g.r(byte);
+        let sig = g.t.intern_list(&[byte]).unwrap();
+        let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
+        let slice = g.n(PNode::Slice(byte));
+        let principal = g.n(PNode::ExTrait(ItemKey(0x77), blaze_typeck::List::EMPTY));
+        let predicates = g.t.intern_list(&[principal]).unwrap();
+        let object = g.n(PNode::Dynamic(predicates));
+        let pointers = [thin, code, g.r(slice), g.r(object)];
+        let [data, function, length, vtable] = pointers.map(|ty| {
+            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+        });
+        assert_eq!(data.metadata(), Some(Metadata::Thin));
+        assert_eq!(function.metadata(), Some(Metadata::Function));
+        assert_eq!(length.metadata(), Some(Metadata::Length));
+        assert_eq!(vtable.metadata(), Some(Metadata::Vtable));
+        assert_eq!(data.pass(), function.pass());
+        assert_eq!(data.niche(), function.niche());
+        assert!(data.niche().is_some());
+        assert!(data != function);
+        assert!(length != vtable);
+        let opt = g.adt(option, &[thin]);
+        let id = lay(&world, &mut g, &mut layouts, opt).unwrap();
+        let row = layouts.get(id);
+        let nullable = VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap();
+        assert!(nullable.niche_scalar());
+        assert_eq!(nullable.niche(), row.niche);
+        assert_eq!(AbiClass::from_ground(row, g.t.view()), None);
+        let raw = g.n(PNode::Ptr(Mutbl::Not, byte));
+        let raw_id = lay(&world, &mut g, &mut layouts, raw).unwrap();
+        let pointer = VerifiedAbiProjection::of(ARM, raw_id, &layouts, g.t.view()).unwrap().unwrap();
+        assert!(!pointer.niche_scalar());
+        assert!(pointer != nullable);
+        let id = lay(&world, &mut g, &mut layouts, slice).unwrap();
+        assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_none());
+    }
+
+    #[test]
+    fn foreign_ground_cannot_reclassify_code_pointers() {
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+        let mut world = World::default();
+        let wrapper = world.strukt(1, &[F::P(0)], ReprAttrs { transparent: true, ..ReprAttrs::RUST });
+        let option = world.option();
+        let mut g = G::new();
+        let byte = g.n(PNode::Uint(UintTy::U8));
+        let sig = g.t.intern_list(&[byte]).unwrap();
+        let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
+        let mut foreign = G::new();
+        let other = foreign.n(PNode::Uint(UintTy::U8));
+        assert_eq!(code, foreign.r(other));
+        let wrapped = g.adt(wrapper, &[code]);
+        let nullable = g.adt(option, &[wrapped]);
+        for ty in [code, wrapped, nullable] {
+            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+            let abi = VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap();
+            assert_eq!(abi.metadata(), Some(Metadata::Function));
+            assert!(matches!(
+                VerifiedAbiProjection::of(ARM, id, &layouts, foreign.t.view()),
+                Err(crate::BuildError::Malformed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn projection_rejects_foreign_scalar_categories_at_the_same_index() {
+        use blaze_typeck::{FloatTy, FnPtrHeader, IntTy};
+        let arena = HeapArena::new();
+        let mut template = G::new();
+        let unit = template.tuple(&[]);
+        let sig = template.t.intern_list(&[unit]).unwrap();
+        let nodes = [
+            PNode::Bool, PNode::Uint(UintTy::U8), PNode::Char, PNode::Uint(UintTy::U32),
+            PNode::Int(IntTy::I64), PNode::Uint(UintTy::U64), PNode::Float(FloatTy::F64),
+            PNode::Float(FloatTy::F32), PNode::Ptr(Mutbl::Not, unit), PNode::FnPtr(sig, FnPtrHeader::RUST),
+            PNode::Uint(UintTy::bits(65).unwrap()), PNode::Uint(UintTy::bits(66).unwrap()),
+        ];
+        let ground = |node| {
+            let mut g = G::new();
+            assert_eq!(g.tuple(&[]), unit);
+            assert_eq!(g.t.intern_list(&[unit]).unwrap(), sig);
+            let ty = g.n(node);
+            (g, ty)
+        };
+        for node in nodes {
+            let (mut g, ty) = ground(node);
+            let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+            let id = lay(&World::default(), &mut g, &mut layouts, ty).unwrap();
+            assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_some());
+            for other in nodes {
+                if other != node {
+                    let (foreign, alias) = ground(other);
+                    assert_eq!(alias, ty);
+                    assert!(matches!(
+                        VerifiedAbiProjection::of(ARM, id, &layouts, foreign.t.view()),
+                        Err(crate::BuildError::Malformed { .. })
+                    ), "{node:?} vs {other:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projection_requires_a_canonical_row_and_matching_target() {
+        let arena = HeapArena::new();
+        let mut g = G::new();
+        let byte = g.n(PNode::Uint(UintTy::U8));
+        for (width, arch) in [
+            (4, LayoutArch::Aarch64), (8, LayoutArch::Aarch64),
+            (4, LayoutArch::X86_64), (8, LayoutArch::X86_64), (8, LayoutArch::Other),
+        ] {
+            let mut layouts = Layouts::with_target_in(width, arch, arena.alloc());
+            let id = lay(&World::default(), &mut g, &mut layouts, byte).unwrap();
+            for (target, required) in [
+                (ARM, LayoutArch::Aarch64), (TargetAbi::AppleArm64, LayoutArch::Aarch64),
+                (X86, LayoutArch::X86_64),
+            ] {
+                let projected = VerifiedAbiProjection::of(target, id, &layouts, g.t.view()).unwrap();
+                assert_eq!(projected.is_some(), width == 8 && arch == required);
+            }
+            assert!(matches!(
+                VerifiedAbiProjection::of(ARM, crate::layout::LayoutId(u32::MAX), &layouts, g.t.view()),
+                Err(crate::BuildError::Malformed { .. })
+            ));
+            if width == 8 && arch == LayoutArch::Aarch64 {
+                let empty = G::new();
+                assert!(matches!(
+                    VerifiedAbiProjection::of(ARM, id, &layouts, empty.t.view()),
+                    Err(crate::BuildError::Malformed { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn niche_projection_keeps_payload_position_and_requires_pointer_provenance() {
+        use blaze_typeck::AdtKind;
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
+        let mut world = World::default();
+        let option = world.option();
+        let reversed = world.def(AdtKind::Enum, 1, &[&[F::P(0)], &[]], ReprAttrs::RUST);
+        let multi = world.def(AdtKind::Enum, 2, &[&[], &[F::P(0), F::P(1)]], ReprAttrs::RUST);
+        let mut g = G::new();
+        let unit = g.n(PNode::Tuple(blaze_typeck::List::EMPTY));
+        let sig = g.t.intern_list(&[unit]).unwrap();
+        let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
+        let [a, b] = [option, reversed].map(|key| {
+            let ty = g.adt(key, &[code]);
+            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+        });
+        assert_eq!(a.metadata(), Some(Metadata::Function));
+        assert_eq!(a.metadata(), b.metadata());
+        assert!(a != b);
+        let ty = g.adt(multi, &[unit, code]);
+        let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+        assert!(layouts.get(id).niche_scalar);
+        assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_none());
+    }
 
     // Use actual ground argument layouts. The observer receives T, the
     // generic argument of Vec<T> or Option<T>, not the outer ADT.
@@ -899,7 +1308,7 @@ mod tests {
 
     #[test]
     fn aggregate_keys_keep_the_constructor_and_erase_only_pointer_payloads() {
-        use crate::layout::{LayoutArch, LayoutFacts, Missing, ValidRange};
+        use crate::layout::{LayoutFacts, Missing, ValidRange};
         use blaze_typeck::AdtKind;
         struct WithNonNull(World, ItemKey, G, [blaze_typeck::Field; 1]);
         impl LayoutFacts for WithNonNull {
@@ -964,7 +1373,7 @@ mod tests {
     #[test]
     fn pointer_projection_keeps_nested_constants_and_wide_metadata_nominal() {
         let arena = HeapArena::new();
-        let mut layouts = Layouts::new_in(arena.alloc());
+        let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
         let mut world = World::default();
         let option = world.option();
         let mut g = G::new();

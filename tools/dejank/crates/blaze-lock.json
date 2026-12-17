@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-lock",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3950,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P0",
+      "summary": "Replace borrowed lock-graph owner pointers with registry-owned records and fix raw condvar/writer-cancellation/wait-error concurrency races",
+      "mechanism": "Replaced borrowed owner pointers with registry-owned holder records and stable indices in graph.rs; restored condvar wait ownership across unwinds, tracked queued writer cancellation on timeout/unwind, and surfaced unsupported timed-wait and clock/wake errors in raw.rs; enforced unregister-before-stamp ordering, unwind-safe probe cleanup, Signal::park release-probe disarming, memoized stall traversal, and checked page-vector bounds across lib.rs, stall.rs, and pool.rs.",
+      "files": [
+        "crates/blaze-lock/src/graph.rs",
+        "crates/blaze-lock/src/lib.rs",
+        "crates/blaze-lock/src/pool.rs",
+        "crates/blaze-lock/src/raw.rs",
+        "crates/blaze-lock/src/raw/tests.rs",
+        "crates/blaze-lock/src/stall.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical synchronization and deadlock/stall-graph primitives crate; verified zero cross-crate seam drift in H114 (#4014)."
+  },
+  "conclusions": [
+    "Registry-owned lock-graph holder records, unwind-safe condvar/writer cancellation, and bounded stall-graph/pool invariants landed in H36 (#3950).",
+    "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants or open P0/P1 findings."
+  ]
+}

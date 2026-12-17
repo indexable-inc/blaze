@@ -2302,15 +2302,19 @@ using alloc: Alloc<'a> {
         self.new_type(ty)
     }
 
-    fn variant_discriminant(&self, item: ItemKey, variant: u32) -> Result<u128, BuildError> {
+    pub(super) fn variant_discriminant(&self, item: ItemKey, variant: u32) -> Result<u128, BuildError> {
         let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
-        let value = self
-            .adts
-            .facts()
-            .discriminant(item, variant)
-            .map_err(missing)?
-            .unwrap_or(i128::from(variant));
-        Ok(value as u128)
+        let facts = self.adts.facts();
+        if let Some(value) = facts.discriminant(item, variant).map_err(missing)? {
+            return Ok(value.cast_unsigned());
+        }
+        let repr = facts.repr(item).map_err(missing)?;
+        let mut prev = None;
+        for i in 0..variant {
+            let written = facts.discriminant(item, i).map_err(missing)?;
+            prev = Some(repr.next_discriminant(prev, written).map_err(malformed)?);
+        }
+        Ok(repr.next_discriminant(prev, None).map_err(malformed)?.cast_unsigned())
     }
 
     fn lower_await(

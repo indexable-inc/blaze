@@ -859,6 +859,30 @@ fn cfg_absence_never_aliases_a_string() {
 }
 
 #[test]
+fn macro_pack_must_still_match_the_manifest_when_borrowed() {
+    let lock = lock();
+    let graph = graph(lock);
+    let dep = crate::fixture::registry_pack(&[("src/lib.rs", "pub struct Expr;\n")], a());
+    let mut places = Places { lock, dep: StdBox::leak(dep.into_boxed_slice()) };
+    let (id, mut shelf) = shelf(true);
+    for copy_footer in [false, true] {
+        let mut listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).expect("eager");
+        // Model a second AsRef borrow yielding another valid pack, or that
+        // same replacement with the expected footer copied onto it.
+        let row = &mut listed.side_packs[0];
+        let mut other = places.dep.to_vec();
+        if copy_footer {
+            let at = other.len() - row.digest.len();
+            other[at..].copy_from_slice(&row.digest);
+        }
+        row.bytes = Some(other);
+        let listed = StdBox::leak(StdBox::new(listed));
+        assert!(matches!(world(graph, lock, listed, &mut places, &NoFiles, b()), Err(WorldError::Pack { .. })));
+        assert!(matches!(super::script_world(graph, listed, &NoFiles, b()), Err(WorldError::Pack { .. })));
+    }
+}
+
+#[test]
 fn replaced_toolchain_and_stale_shelf_digest_are_refused() {
     use crate::crate_list::{CrateGraph as _, CrateList, HEADER_LEN, ROW, encode};
     let lock = lock();
@@ -874,8 +898,17 @@ fn replaced_toolchain_and_stale_shelf_digest_are_refused() {
     let mut bytes = encode(&made(true), &|_| None, a()).expect("standing list").to_vec();
     let valid = CrateList::open(StdBox::leak(bytes.to_vec().into_boxed_slice())).expect("list");
     super::world_from_list(graph, lock, listed, &valid, &mut places, &NoFiles, b()).expect("matching manifest");
-    let first_digest = HEADER_LEN + valid.len() * ROW + bytes_of_deps(&valid) + 4;
-    bytes[first_digest] ^= 1;
+    let first_tree = HEADER_LEN + valid.len() * ROW + bytes_of_deps(&valid);
+    // Keep the shelf digest intact but relabel the fixture's tree as a registry crate.
+    let mut relabeled = bytes.to_vec();
+    assert_eq!(relabeled[first_tree + 1], 3);
+    relabeled[first_tree + 1] = 1;
+    let wrong_kind = CrateList::open(StdBox::leak(relabeled.into_boxed_slice())).expect("well-formed list");
+    assert!(matches!(
+        super::world_from_list(graph, lock, listed, &wrong_kind, &mut places, &NoFiles, b()),
+        Err(WorldError::ToolchainCrateNotOpened { .. })
+    ));
+    bytes[first_tree + 4] ^= 1;
     let stale = CrateList::open(StdBox::leak(bytes.into_boxed_slice())).expect("well-formed list");
     assert!(matches!(
         super::world_from_list(graph, lock, listed, &stale, &mut places, &NoFiles, b()),
@@ -1027,27 +1060,67 @@ fn shared_script_uses_the_owner_cfg_even_when_the_harness_cfg_is_shorter() {
     assert!(!cfg.contains(&("test", None)));
 }
 
+fn binary_world(bin: &str) -> Result<World<'static>, WorldError<'static>> {
+    let lock = lock();
+    let lib = unit(lock, "app", UnitKind::Lib, false, &[]);
+    let extra = |name: &str| blaze_unit_graph::ExtraUnit {
+        name: t(name), harness: false, test: true, required_features: lib.features.clone(),
+    };
+    let first = UnitKind::IntegrationTest(extra("first_test"));
+    let second = UnitKind::IntegrationTest(extra("second_test"));
+    let bench = UnitKind::Bench(extra("bench"));
+    let graph = fixture_graph([
+        lib,
+        unit(lock, "app", first, false, &[]),
+        unit(lock, "app", second, false, &[]),
+        unit(lock, "app", bench, false, &[]),
+        unit(lock, "app", UnitKind::Bin(t("z")), false, &[]),
+        unit(lock, "app", UnitKind::Bin(t(bin)), false, &[]),
+        unit(lock, "app", UnitKind::Bin(t("z")), false, &[]),
+        unit(lock, "app", UnitKind::Bin(t("host")), true, &[]),
+    ]);
+    let mut places = Places { lock, dep: &[] };
+    let (id, mut shelf) = shelf(false);
+    let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b())?;
+    world(graph, lock, StdBox::leak(StdBox::new(listed)), &mut places, &NoFiles, b())
+}
+
+#[test]
+fn tests_and_bench_share_sorted_distinct_target_binaries() {
+    let w = binary_world("a").expect("world");
+    for i in [1usize, 2, 3] {
+        let at = w.crate_of_unit[i].expect("test or bench") as usize;
+        let env = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("crate environment");
+        assert_eq!(env.facts().bin_exes.joined(), "a\nz");
+        assert_eq!(env.get("CARGO_BIN_EXE_a"), Ok(Some("/target/debug/bin/app/a")));
+        assert_eq!(env.get("CARGO_BIN_EXE_z"), Ok(Some("/target/debug/bin/app/z")));
+        assert_eq!(env.get("CARGO_BIN_EXE_host"), Ok(None));
+    }
+    let at = w.crate_of_unit[0].expect("library") as usize;
+    let lib = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("crate environment");
+    assert_eq!(lib.get("CARGO_BIN_EXE_a"), Ok(None));
+}
+
+#[test]
+fn malformed_package_binaries_name_the_reader() {
+    use blaze_scope::crate_env::CrateEnvError;
+    for bin in ["", "bad\nname"] {
+        assert!(matches!(binary_world(bin), Err(WorldError::Env(CrateEnvError::BinName { krate: "app", name })) if name == bin));
+    }
+}
+
 #[test]
 fn integration_test_keys_cover_their_packages_binary_environment() {
-    let lock = lock();
     let keys = |bin: &str| {
-        let lib = unit(lock, "app", UnitKind::Lib, false, &[]);
-        let extra = blaze_unit_graph::ExtraUnit { name: t("integration"), harness: false, test: true, required_features: lib.features.clone() };
-        let graph = fixture_graph([
-            lib,
-            unit(lock, "app", UnitKind::IntegrationTest(extra), false, &[]),
-            unit(lock, "app", UnitKind::Bin(t(bin)), false, &[]),
-        ]);
-        let mut places = Places { lock, dep: &[] };
-        let (id, mut shelf) = shelf(false);
-        let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).expect("list");
-        let w = world(graph, lock, StdBox::leak(StdBox::new(listed)), &mut places, &NoFiles, b()).expect("world");
-        [0usize, 1].map(|i| w.crates[w.crate_of_unit[i].expect("crate") as usize].input.key)
+        let w = binary_world(bin).expect("world");
+        [0usize, 1, 2, 3].map(|i| w.crates[w.crate_of_unit[i].expect("crate") as usize].input.key)
     };
     let before = keys("first");
     let after = keys("second");
     assert_eq!(before[0], after[0]);
     assert_ne!(before[1], after[1]);
+    assert_ne!(before[2], after[2]);
+    assert_ne!(before[3], after[3]);
 }
 
 #[test]

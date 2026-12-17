@@ -1752,8 +1752,8 @@ fn exec_body<'a>(
     }
 }
 
-/// Builds coroutine `ordinal` of `body` (the owner's, checked once as `checked`: the
-/// `ordinal`-th `async` block in expression order, [`coroutines_in`]) at the owner's instance
+/// Builds coroutine `ordinal` of `body` (an async block or async closure in the
+/// executable projection of `checked`, see [`coroutines_in`]) at the owner's instance
 /// `subst` names (coroutine.rs, "THE EMIT POINTS"): its entry, its resume fn, its drop and its
 /// state's shape. The caller finds the owner, its arguments and the ordinal from the
 /// coroutine's ground type ([`coroutine_of`]), for an instance of `Adts::future_poll`, of
@@ -1774,12 +1774,9 @@ pub fn build_coroutine<A: Allocator + Copy>(
 ) -> Result<BuiltCoroutine<A>, BuildError> {
     exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
     let exec = crate::exec_body(body, checked, subst.scratch)?;
-    let expr = coroutines_in(&exec)
-        .find(|&(index, _)| index == ordinal)
-        .map(|(_, expr)| expr)
-        .ok_or(BuildError::Malformed {
-            what: "a coroutine ordinal past its owner body's async blocks",
-        })?;
+    let expr = coroutine::coroutine_expr(&exec, ordinal).ok_or(BuildError::Malformed {
+        what: "a coroutine ordinal missing from its owner body",
+    })?;
     coroutine::build_ready(&exec, expr, ordinal, subst, adts, plan, alloc, coroutine::Stage::Direct)
 }
 
