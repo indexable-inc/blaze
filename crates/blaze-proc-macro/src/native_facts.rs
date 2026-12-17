@@ -208,7 +208,7 @@ pub struct ShimRun {
     pub log_dir: std::string::String,
     /// Each `bin/<program>` link: granted execute as well as the shim it resolves to, so the
     /// grant holds whether the sandbox checks the path started or the resolved one.
-    pub links: std::vec::Vec<std::string::String>,
+    pub links: [std::string::String; PROGRAMS.len()],
     _lease: Arc<std::fs::File>,
 }
 
@@ -275,12 +275,12 @@ pub fn prepare_with_probes(
     std::fs::create_dir_all(&log_dir).map_err(files(&log_dir))?;
     let log = format_scratch(alloc, format_args!("{log_dir}/{LOG_FILE}"));
     std::fs::File::create_new(log.0.as_str()).map_err(files(log.0.as_str()))?;
-    for program in PROGRAMS {
-        let link = format!("{bin}/{program}");
+    let links = PROGRAMS.map(|program| format!("{bin}/{program}"));
+    for link in &links {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(snapshot.0.as_str(), &link).map_err(files(&link))?;
+        std::os::unix::fs::symlink(snapshot.0.as_str(), link).map_err(files(link))?;
         #[cfg(not(unix))]
-        std::fs::hard_link(snapshot.0.as_str(), &link).map_err(files(&link))?;
+        std::fs::hard_link(snapshot.0.as_str(), link).map_err(files(link))?;
     }
     let mut text = GuardedString::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
@@ -291,7 +291,6 @@ pub fn prepare_with_probes(
     fact_shim::encode_probes(host, table, &mut probes_bytes);
     let probes_path = with alloc = alloc { join_parts(&[folder.as_str(), "/", PROBES_FILE]) };
     write_file(probes_path.0.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.0.as_str()))?;
-    let links = PROGRAMS.iter().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
     Ok(ShimRun { shim: snapshot.0.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
 
@@ -398,6 +397,7 @@ fn handle_one_probe_rpc(
     host: &str,
     probes: &ScriptProbes,
     report: &mut ProbeRpcReport,
+    refusal_alloc: Alloc<'_>,
 ) -> Result<(), NativeFactsError> {
     let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Other) else {
         let err_msg = format!("{SHIM_NAME}: probe RPC failed: unable to reserve scratch frame\n");
@@ -405,7 +405,7 @@ fn handle_one_probe_rpc(
             subject: "rustc\n<probe-rpc>".to_owned(),
             why: "unable to reserve scratch frame".to_owned(),
         });
-        return refuse_rpc(rpc_dir, id, &err_msg, Heap::process().alloc());
+        return refuse_rpc(rpc_dir, id, &err_msg, refusal_alloc);
     };
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
@@ -415,15 +415,14 @@ fn handle_one_probe_rpc(
         refuse_rpc(rpc_dir, id, &stderr, alloc)
     };
     let req_path = format!("{rpc_dir}/q-{id}.req");
-    let raw = match read_child_file(&req_path, MAX_RPC_REQ_BYTES) {
-        Ok(bytes) => {
-            let _ = std::fs::remove_file(&req_path);
-            bytes
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&req_path);
-            return refuse_request(format!("reading probe RPC request `{req_path}`: {e}"));
-        }
+    let read = read_child_file(&req_path, MAX_RPC_REQ_BYTES);
+    let raw = match (read, std::fs::remove_file(&req_path)) {
+        (Ok(bytes), Ok(())) => bytes,
+        (Ok(_), Err(e)) => return refuse_request(format!("removing probe RPC request `{req_path}`: {e}")),
+        (Err(e), Ok(())) => return refuse_request(format!("reading probe RPC request `{req_path}`: {e}")),
+        (Err(read), Err(remove)) => return refuse_request(format!(
+            "reading probe RPC request `{req_path}`: {read}; removing request: {remove}"
+        )),
     };
     let req = match fact_shim::decode_probe_rpc_request(raw.as_slice(), alloc) {
         Ok(req) if &req.token == expected_token => req,
@@ -495,6 +494,7 @@ impl ProbeRpcServer {
         let rpc_dir_thread = rpc_dir.clone();
         let server_budget = deadline.saturating_add(Duration::from_secs(5));
 
+        let heap = Heap::process();
         let handle = std::thread::Builder::new()
             .name("blaze-probe-rpc".to_owned())
             .spawn(move || -> Result<ProbeRpcReport, NativeFactsError> {
@@ -509,7 +509,7 @@ impl ProbeRpcServer {
                     Ok(())
                 };
                 let mut report = ProbeRpcReport::default();
-                let mut pending: std::vec::Vec<u8> = std::vec::Vec::new();
+                let mut pending = GuardedVec::new_in(heap.alloc());
                 let mut read_buf = [0u8; 4096];
                 let mut req_file = req_read;
                 let mut handled = 0usize;
@@ -549,20 +549,22 @@ impl ProbeRpcServer {
                             Err(error) => return Err(files(&rpc_dir_thread)(error)),
                         }
                     }
+                    let mut remaining = pending.as_slice();
                     loop {
-                        match fact_shim::decode_rpc_doorbell(&pending) {
+                        match fact_shim::decode_rpc_doorbell(remaining) {
                             Ok(None) => break,
                             Ok(Some((RpcDoorbell::Quit, consumed))) => {
-                                pending.drain(..consumed);
-                                if !shutdown_thread.load(Ordering::Acquire) || !pending.is_empty() {
+                                if !shutdown_thread.load(Ordering::Acquire) || consumed != remaining.len() {
                                     return Err(NativeFactsError::Files { path: rpc_dir_thread.clone(), why: "unexpected probe shutdown frame".to_owned() });
                                 }
+                                pending.clear();
                                 break 'outer;
                             }
                             Ok(Some((RpcDoorbell::Probe { token: msg_token, id }, consumed))) => {
                                 check_deadline()?;
-                                let id_owned = id.to_owned();
-                                pending.drain(..consumed);
+                                remaining = remaining.get(consumed..).ok_or_else(|| NativeFactsError::Files {
+                                    path: rpc_dir_thread.clone(), why: "invalid probe doorbell length".to_owned(),
+                                })?;
                                 if msg_token != token {
                                     report.refused.push(ProbeRpcRefusal {
                                         subject: "rustc\n<probe-rpc>".to_owned(),
@@ -578,16 +580,17 @@ impl ProbeRpcServer {
                                         subject: "rustc\n<probe-rpc>".to_owned(),
                                         why,
                                     });
-                                    refuse_rpc(&rpc_dir_thread, &id_owned, &stderr, Heap::process().alloc())?;
+                                    refuse_rpc(&rpc_dir_thread, id, &stderr, heap.alloc())?;
                                     break 'outer;
                                 }
                                 handle_one_probe_rpc(
                                     &rpc_dir_thread,
-                                    &id_owned,
+                                    id,
                                     &token,
                                     &host_owned,
                                     &probes,
                                     &mut report,
+                                    heap.alloc(),
                                 )?;
                             }
                             Err(e) => {
@@ -599,6 +602,10 @@ impl ProbeRpcServer {
                             }
                         }
                     }
+                    let keep = remaining.len();
+                    let consumed = pending.len() - keep;
+                    pending.copy_within(consumed.., 0);
+                    pending.truncate(keep);
                     if shutdown_thread.load(Ordering::Acquire) {
                         break 'outer;
                     }
@@ -613,7 +620,6 @@ impl ProbeRpcServer {
         // Own the join handle before the first fallible publication step.
         let server = ProbeRpcServer { req_fifo_path, req_wake, shutdown, handle: Some(handle) };
         // Publish `rpc/ready` ONLY after `req.fifo` is open `O_RDWR` and the server thread is running.
-        let heap = Heap::process();
         let mut ready_bytes = GuardedVec::new_in(heap.alloc());
         fact_shim::encode_rpc_ready(&RpcReady { token, timeout_ms }, &mut ready_bytes);
         let ready_tmp = format!("{rpc_dir}/{RPC_READY_FILE}.tmp");
@@ -625,33 +631,48 @@ impl ProbeRpcServer {
         Ok(server)
     }
 
-    fn signal_shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let _ = self.req_wake.write(&[DOORBELL_QUIT]);
-    }
-
-    /// Signals the server thread to stop, joins it, and returns its authoritative probe ledger.
-    pub fn finish(mut self) -> Result<ProbeRpcReport, NativeFactsError> {
-        self.signal_shutdown();
+    fn stop_and_join(&mut self) -> Result<ProbeRpcReport, NativeFactsError> {
         let Some(handle) = self.handle.take() else {
             return Ok(ProbeRpcReport::default());
         };
-        match handle.join() {
+        self.shutdown.store(true, Ordering::Release);
+        // A full nonblocking FIFO is already readable. Even after a failed wake,
+        // join the server, which also observes shutdown on its next poll slice.
+        let wake = match self.req_wake.write_all(&[DOORBELL_QUIT]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result,
+        };
+        let joined = match handle.join() {
             Ok(res) => res,
             Err(_) => Err(NativeFactsError::Files {
                 path: self.req_fifo_path.clone(),
                 why: "probe RPC server thread panicked".to_owned(),
             }),
+        };
+        match (wake, joined) {
+            (Ok(()), result) => result,
+            (Err(wake), Ok(_)) => Err(files(&self.req_fifo_path)(wake)),
+            (Err(wake), Err(server)) => Err(NativeFactsError::Files {
+                path: self.req_fifo_path.clone(),
+                why: format!("probe shutdown wake failed: {wake}; server failed: {server}"),
+            }),
         }
+    }
+
+    /// Signals the server thread to stop, joins it, and returns its authoritative probe ledger.
+    pub fn finish(mut self) -> Result<ProbeRpcReport, NativeFactsError> {
+        self.stop_and_join()
     }
 }
 
 #[cfg(unix)]
 impl Drop for ProbeRpcServer {
     fn drop(&mut self) {
-        self.signal_shutdown();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Err(error) = self.stop_and_join() {
+            if writeln!(io::stderr(), "probe RPC teardown failed: {error}").is_err() {
+                // Drop cannot return a second error if stderr has also closed.
+                return;
+            }
         }
     }
 }

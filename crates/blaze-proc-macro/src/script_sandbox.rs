@@ -38,6 +38,7 @@ use std::{
 
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
 use blaze_expand::seen::RepoDirError;
@@ -494,12 +495,6 @@ impl Tree {
         }
     }
 
-    /// The bytes of the file `rel` of the tree; `None` when it is absent, a folder or a link
-    /// out of the tree.
-    pub fn file(&self, rel: &str) -> Option<Vec<u8>> {
-        self.file_bytes(rel).ok().flatten().map(Cow::into_owned)
-    }
-
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
         let Tree::Mem { submodules, .. } = self else { return None };
         for (sub, commit) in submodules.iter() {
@@ -663,7 +658,7 @@ impl ScriptRoot {
             &joined
         };
         let rel = seen.in_tree(absolute)?;
-        Some(parts(rel)?.join("/"))
+        normalized_path(rel)
     }
 }
 
@@ -713,57 +708,56 @@ pub enum SpawnRefusal {
     /// A try-compile no row of the table answers: its key, arguments and snippet, so the row
     /// can be written (with its reason) from this, and the target its key was made for (a
     /// macro-side run asks for wasm32-wasip1: a row of another target never answers it).
-    CannotAnswerYet { key: ContentId, args: Vec<String>, snippet: String, target: String },
+    CannotAnswerYet { key: ContentId, args: Arc<[String]>, snippet: String, target: String },
     /// `rustc` asked something that is neither a version nor a compile (`--print`), or a
     /// compile whose input file is not in the script's view.
-    RustcArgs { args: Vec<String> },
+    RustcArgs { args: Arc<[String]> },
     /// `rustc` with a line blaze's reader of a probe refuses (`probe_ask::classify`): the
     /// argument at `at` (the line's end for a missing input) and why.
-    RustcLine { args: Vec<String>, at: usize, why: probe_ask::Why },
+    RustcLine { args: Arc<[String]>, at: usize, why: probe_ask::Why },
     /// With the probe checker on (script_probes.rs): a `rustc` line blaze's checker does not
     /// take (`probe_check::read_line`, `probe_check::probe`): the argument at `at` and why.
-    ProbeLine { args: Vec<String>, at: usize, why: blaze_build_script::probe_check::Why },
+    ProbeLine { args: Arc<[String]>, at: usize, why: blaze_build_script::probe_check::Why },
     /// With the probe checker on: the checker cannot say (D193 point 5: a body not taken to its
     /// end, a sysroot it lacks, ...): the question's key and the stop's words. Never an exit.
-    ProbeUnknown { key: ContentId, args: Vec<String>, why: String },
+    ProbeUnknown { key: ContentId, args: Arc<[String]>, why: String },
     /// With the probe checker on: the probe records refused a read or a write, or a record
     /// under the key is not an answer: the key and the stop's words.
-    ProbeRecords { key: ContentId, args: Vec<String>, why: String },
+    ProbeRecords { key: ContentId, args: Arc<[String]>, why: String },
     /// A program the sandbox does not run (a shell command, a tool in a build, ...).
-    Program { program: String, args: Vec<String> },
+    Program { program: String, args: Arc<[String]> },
     /// A `git` question blaze does not answer from the checkout (D53): the command after `git`.
     Git { command: String, why: git::Refused },
     /// The spawn request is not the shim's encoding.
     Malformed(Malformed),
     /// A program that runs only in the deterministic sandbox, which is off here (D92, D94).
-    NoSandbox { program: String, args: Vec<String>, why: blaze_spawn::NoSandbox },
+    NoSandbox { program: String, args: Arc<[String]>, why: blaze_spawn::NoSandbox },
     /// The executor refused the spawn: its refusal's Display.
     Executor(String),
     /// A derived fact (pkg-config, `sw_vers`, a compiler's identity) not answered: why.
-    Fact { program: String, args: Vec<String>, why: String },
+    Fact { program: String, args: Arc<[String]>, why: String },
     /// A spawn for the executor from a script whose workspace is a folder on disk, whose
     /// digest the request's read grant needs and the router does not compute.
-    TreeOnDisk { program: String, args: Vec<String> },
+    TreeOnDisk { program: String, args: Arc<[String]> },
     /// A child's output sent somewhere the router does not take (a file, mode 3).
     Mode { program: String, stream: &'static str, mode: u8 },
     /// A spawn of a program the machine does not have (spawn_route.rs `program_found`, D192)
     /// that arrived without the shim's `found` question: the module was built with a process
     /// shim that cannot return `NotFound`, so it is not given an answer it would misread.
-    NotFoundUnasked { program: String, args: Vec<String> },
+    NotFoundUnasked { program: String, args: Arc<[String]> },
     /// The host has no pinned base tool set to look a spawned program up in.
     NoToolSet(crate::spawn_route::NoToolSet),
-    /// The memory frame one spawn's answer is made in could not be had (`blaze_mem::Frame::new`):
-    /// the program and the frame's error.
-    NoFrame { program: String, why: String },
+    /// The frame for decoding the request and preparing its answer was unavailable.
+    NoFrame(String),
 }
 
 /// How a spawn request is not the shim's encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Malformed {
-    /// It ends at this byte inside a field.
-    EndsAt(usize),
-    /// This field is not UTF-8.
-    NotUtf8(&'static str),
+    /// Preserve both the field and the cursor's byte offset and cause.
+    Field { name: &'static str, error: blaze_format::cursor::Error },
+    /// The standalone program lookup has no request frame.
+    ProgramUtf8(core::str::Utf8Error),
     /// The named field has no such encoding.
     Invalid(&'static str),
     /// More arguments than the shim ever sends.
@@ -775,8 +769,8 @@ pub enum Malformed {
 impl core::fmt::Display for Malformed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Malformed::EndsAt(at) => write!(f, "it ends at byte {at}"),
-            Malformed::NotUtf8(what) => write!(f, "{what} is not UTF-8"),
+            Malformed::Field { name, error } => write!(f, "{name}: {error}"),
+            Malformed::ProgramUtf8(error) => write!(f, "the program is not UTF-8: {error}"),
             Malformed::Invalid(field) => write!(f, "invalid {field}"),
             Malformed::Arguments(n) => write!(f, "{n} arguments"),
             Malformed::NoProgram => f.write_str("no program"),
@@ -829,7 +823,7 @@ impl core::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::NoToolSet(why) => write!(f, "{why}"),
-            SpawnRefusal::NoFrame { program, why } => write!(f, "spawned `{program}`: no memory frame for its answer: {why}"),
+            SpawnRefusal::NoFrame(why) => write!(f, "no memory frame for the spawn request: {why}"),
         }
     }
 }
@@ -881,7 +875,7 @@ impl core::ops::Deref for OutDir {
 
 /// One `OUT_DIR` state a deferred request saw: each entry's name and, for a file, its digest
 /// (blaze-build-script outputs.rs `snap_digest`).
-pub(crate) type OutState = Vec<(String, Option<[u8; 32]>)>;
+pub(crate) type OutState = GuardedVec<'static, (String, Option<[u8; 32]>)>;
 
 /// One run's sandbox.
 pub struct ScriptSandbox {
@@ -900,14 +894,14 @@ pub struct ScriptSandbox {
     pub(crate) exit: Option<u32>,
     /// The C requests deferred, each argv joined by NUL, with the `OUT_DIR` state it saw (an
     /// index of `c_states`).
-    pub(crate) c_requests: Vec<(String, u32)>,
+    pub(crate) c_requests: GuardedVec<'static, (String, u32)>,
     /// Each deferred process-tree request (c_tasks.rs `is_tree`: `sh configure`, `make`): its
     /// index in `c_requests`, the guest folder it was spawned in, and the environment the
     /// child was given (spawn_route.rs `child_env`, sorted by name, each name once).
-    pub(crate) c_trees: Vec<(u32, String, Vec<(String, String)>)>,
+    pub(crate) c_trees: GuardedVec<'static, (u32, String, GuardedVec<'static, (String, String)>)>,
     /// The `OUT_DIR` states the deferred requests saw, and the bytes of their files by digest
     /// (blaze-build-script outputs.rs, THE C INPUTS).
-    pub(crate) c_states: Vec<OutState>,
+    pub(crate) c_states: crate::guarded::Guarded<'static, blaze_own::cap::Vec<OutState>>,
     pub(crate) c_held: BTreeMap<[u8; 32], Vec<u8>>,
     c_held_bytes: u64,
     /// `OUT_DIR`'s edit count when the last state was taken, and that state.
@@ -966,12 +960,17 @@ pub struct UnknownSubject(pub String);
 pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, UnknownSubject> {
     let unknown = || UnknownSubject(subject.to_owned());
     let (kind, rel) = subject.split_once(':').ok_or_else(unknown)?;
+    let scratch = || blaze_mem::Frame::new(blaze_mem::Tag::Other)
+        .map_err(|error| UnknownSubject(format!("{subject}: cannot allocate read scratch: {error}")));
     if kind == "direct" {
         let Tree::Dir(root) = tree else { return Err(unknown()) };
-        let source = crate::include_reads::open_root(root.path()).map_err(|_| unknown())?;
-        return crate::script::direct_answer(root, &source, rel, READS_CAP, |_| {})
+        let source = crate::include_reads::open_root(root.path())
+            .map_err(|error| UnknownSubject(format!("{subject}: cannot open {}: {error}", root.path().display())))?;
+        let frame = scratch()?;
+        let erased = blaze_own::Erased::new(&frame);
+        return crate::script::direct_answer(root, &source, rel, READS_CAP, erased.handle(), |_| {})
             .map(|(digest, _)| Some(digest))
-            .map_err(|_| unknown());
+            .map_err(|why| UnknownSubject(format!("{subject}: {why:?}")));
     }
     if matches!(kind, "git" | "git-scope") {
         let (folder, command) = match kind {
@@ -981,11 +980,16 @@ pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, Unkno
             }
             _ => (rel, None),
         };
-        let words: Vec<&str> = command.into_iter().flat_map(|words| words.split(' ')).collect();
-        let scratch = blaze_own::Erased::new(words.allocator());
+        let frame = scratch()?;
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut words = GuardedVec::new_in(alloc);
+        words.extend_from_iter(command.into_iter().flat_map(|words| words.split(' ')));
         return Ok(match command {
-            Some(_) => git_answer(tree, folder, &words, scratch.handle()).ok(),
-            None => Some(scope_answer(status_scope(tree, folder, scratch.handle()))),
+            // A previously answered Git question can become unanswerable (e.g. HEAD
+            // disappeared). Absence invalidates the cached answer and reruns the script.
+            Some(_) => git_answer(tree, folder, &words, alloc).ok(),
+            None => Some(scope_answer(status_scope(tree, folder, alloc))),
         });
     }
     let op = match kind {
@@ -1013,22 +1017,29 @@ enum Place {
 }
 
 /// `a/./b/../c` from `/`, as parts; `None` when it climbs above `/`.
-fn parts(path: &str) -> Option<Vec<&str>> {
-    let mut parts: Vec<&str> = Vec::new();
+fn normalized_path(path: &str) -> Option<String> {
+    let mut normalized = String::new();
     for part in path.split('/') {
         match part {
             "" | "." => {}
+            ".." if normalized.is_empty() => return None,
             ".." => {
-                parts.pop()?;
+                normalized.truncate(normalized.rfind('/').unwrap_or(0));
             }
-            part => parts.push(part),
+            part => {
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(part);
+            }
         }
     }
-    Some(parts)
+    Some(normalized)
 }
 
 impl ScriptSandbox {
     pub fn new(script: Arc<Script>) -> ScriptSandbox {
+        let alloc = Alloc::global();
         let mut environ = Vec::new();
         for (name, value) in &script.env {
             environ.extend_from_slice(name.as_bytes());
@@ -1049,9 +1060,9 @@ impl ScriptSandbox {
             read_index: BTreeMap::new(),
             refused: None,
             exit: None,
-            c_requests: Vec::new(),
-            c_trees: Vec::new(),
-            c_states: Vec::new(),
+            c_requests: GuardedVec::new_in(alloc),
+            c_trees: GuardedVec::new_in(alloc),
+            c_states: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             c_held: BTreeMap::new(),
             c_held_bytes: 0,
             c_snapped: None,
@@ -1082,7 +1093,7 @@ impl ScriptSandbox {
             }
         }
         let limit = self.script.limits.out_dir_bytes;
-        let mut entries: OutState = Vec::with_capacity(self.out.len().min(4096));
+        let mut entries = GuardedVec::with_capacity_in(self.out.len(), self.c_states.1);
         let mut over = None;
         for (name, bytes) in self.out.iter() {
             if name.is_empty() {
@@ -1093,11 +1104,11 @@ impl ScriptSandbox {
                 Some(bytes) => {
                     let digest = blaze_build_script::outputs::snap_digest(bytes);
                     if !self.c_held.contains_key(&digest) {
-                        self.c_held_bytes += crate::wire_len(bytes.len());
-                        if self.c_held_bytes > limit {
+                        let Some(next) = self.c_held_bytes.checked_add(crate::wire_len(bytes.len())).filter(|n| *n <= limit) else {
                             over = Some(name.as_str());
                             break;
-                        }
+                        };
+                        self.c_held_bytes = next;
                         self.c_held.insert(digest, bytes.clone());
                     }
                     entries.push((name.clone(), Some(digest)));
@@ -1110,11 +1121,12 @@ impl ScriptSandbox {
             );
             return Err(self.refuse(Refusal::OutDir(msg)));
         }
-        let state = match self.c_states.last() {
-            Some(last) if *last == entries => self.c_states.len() - 1,
+        let state = match self.c_states.0.last() {
+            Some(last) if *last == entries => self.c_states.0.len() - 1,
             Some(_) | None => {
-                self.c_states.push(entries);
-                self.c_states.len() - 1
+                let state = self.c_states.0.len();
+                with alloc = self.c_states.1 { self.c_states.0.push(entries); }
+                state
             }
         };
         let state = u32::try_from(state).map_err(|_| self.refuse(Refusal::OutDir("too many deferred OUT_DIR snapshots".into())))?;
@@ -1162,12 +1174,14 @@ impl ScriptSandbox {
 
     /// Where `path` (from `/`, as wasi-libc passes it to the root's descriptor) is.
     fn place(&mut self, path: &[u8]) -> Result<Place, Stop> {
-        let Ok(text) = core::str::from_utf8(path) else {
-            return Err(self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path)))));
-        };
-        let Some(parts) = parts(text) else {
+        let text = core::str::from_utf8(path).map_err(|error| {
+            self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path))))
+        })?;
+        let Some(normalized) = normalized_path(text) else {
             return Err(self.refuse(Refusal::Path(format!("named /{text}, which climbs above the root"))));
         };
+        let mut parts = GuardedVec::new_in(self.c_states.1);
+        parts.extend_from_iter(normalized.split('/').filter(|part| !part.is_empty()));
         let mount = self.script.root.seen().mount();
         if let Some((first, rest)) = parts.split_first() {
             if mount.strip_prefix('/') == Some(*first) {
@@ -1175,7 +1189,8 @@ impl ScriptSandbox {
             }
         }
         let out_dir = self.script.out_dir().to_owned();
-        let out: Vec<&str> = out_dir.split('/').filter(|it| !it.is_empty()).collect();
+        let mut out = GuardedVec::new_in(self.c_states.1);
+        out.extend_from_iter(out_dir.split('/').filter(|it| !it.is_empty()));
         if let Some(rest) = parts.strip_prefix(out.as_slice()) {
             return Ok(Place::Out(rest.join("/")));
         }
@@ -1452,9 +1467,8 @@ impl ScriptSandbox {
     /// recorded with its answer, so a later list that holds the program reruns the script
     /// (rule 21; fact_pins.rs `fact_now` answers it again).
     pub fn found(&mut self, program: &[u8]) -> Result<bool, Stop> {
-        let Ok(program) = core::str::from_utf8(program) else {
-            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NotUtf8("the program")))));
-        };
+        let program = core::str::from_utf8(program)
+            .map_err(|error| self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::ProgramUtf8(error)))))?;
         let found = self.look_up(program)?;
         if !found {
             let subject = crate::spawn_route::absent_subject(&self.script.host, program);
@@ -1468,70 +1482,64 @@ impl ScriptSandbox {
     /// exit code and the two outputs, or the stop of the script.
     pub fn spawn(&mut self, request: &[u8]) -> Result<(), Stop> {
         self.spawns += 1;
-        let spawned = match crate::spawn_route::decode_full(request) {
-            Ok(spawned) => spawned,
-            Err(why) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(why)))),
-        };
-        let Some((program, args)) = spawned.argv.split_first() else {
-            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NoProgram))));
-        };
-        let args_text: Vec<&str> = args.iter().map(String::as_str).collect();
-        let owned = || args.to_vec();
-        // An answer's text (a version line, a rejection's stderr) is made in a frame of this
-        // spawn and copied into the reply before it ends.
-        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
-            Ok(frame) => frame,
-            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame { program: program.clone(), why: format!("{e}") }))),
-        };
+        // The request lends its text and stdin. Only the argument and environment
+        // tables and the answer need storage for the duration of this spawn.
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
+            .map_err(|error| self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame(error.to_string()))))?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
+        let spawned = crate::spawn_route::decode_full(request, alloc)
+            .map_err(|why| self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(why))))?;
+        let Some((&program, args)) = spawned.argv.split_first() else {
+            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Malformed(Malformed::NoProgram))));
+        };
         let name = program.rsplit('/').next().unwrap_or(program);
         let found = self.look_up(program)?;
-        let routed = crate::spawn_route::route_with_stdin(
+        let routed = crate::spawn_route::route_with_stdin_in(
             program,
-            &args_text,
+            args,
             !spawned.stdin.is_empty(),
             self.script.c_mode,
             found,
             self.script.spawner.is_some(),
+            alloc,
         );
         let (code, stdout, stderr): (i32, Vec<u8>, Vec<u8>) = match routed {
             crate::spawn_route::Route::NotFound => {
-                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.clone(), args: owned() })));
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.to_owned(), args: spawned.refused_args() })));
             }
             crate::spawn_route::Route::Rustc => {
-                let env = crate::spawn_route::child_env(&self.script.env, &spawned);
-                let bootstrap_gated = env.iter().any(|(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
+                let script = Arc::clone(&self.script);
+                let env = crate::spawn_route::child_env(&script.env, &spawned, alloc);
+                let bootstrap_gated = env.iter().any(|&(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
                 if let Some(probes) = self.script.probes.as_ref().filter(|_| bootstrap_gated).map(blaze_own::Share::share) {
-                    self.checked_probe(&probes, &args_text, &spawned, args)?
+                    self.checked_probe(&probes, args, &spawned, &env)?
                 } else {
-                    match probe_ask::classify(&args_text, alloc) {
-                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
+                    match probe_ask::classify(args, alloc) {
+                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: spawned.refused_args(), at: refused.at, why: refused.why }))),
                         Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
                         Ok(Ask::Print { what, target }) => {
-                            let env_refs: Vec<(&str, &str)> =
-                                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                             match crate::script::answer_rustc_print(
                                 what,
                                 target,
                                 &self.script.host,
                                 &self.script.target,
-                                &env_refs,
-                                &args_text,
+                                &env,
+                                args,
                             ) {
                                 Ok(text) => (0, text.into_bytes(), Vec::new()),
                                 Err(_) => {
                                     if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
-                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                        self.checked_probe(&probes, args, &spawned, &env)?
                                     } else {
-                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() })));
                                     }
                                 }
                             }
                         }
                         Ok(Ask::Compile(compile)) => {
                             let script_cwd;
-                            let cwd = match spawned.cwd.as_deref() {
+                            let cwd = match spawned.cwd {
                                 Some(cwd) => cwd,
                                 None => {
                                     script_cwd = self.script.cwd();
@@ -1540,14 +1548,14 @@ impl ScriptSandbox {
                             };
                             let owned_bytes;
                             let bytes: Option<&[u8]> = match compile.input {
-                                Snippet::Stdin => Some(spawned.stdin.as_slice()),
+                                Snippet::Stdin => Some(spawned.stdin),
                                 Snippet::File(path) => {
                                     owned_bytes = self.snippet_file(cwd, path)?;
                                     owned_bytes.as_deref()
                                 }
                             };
                             let Some(bytes) = bytes else {
-                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() })));
                             };
                             // Static fast table first (pinned TEMPO + trivial inner-attribute
                             // decider); any unanswered probe falls through to Blaze's front-end
@@ -1558,11 +1566,11 @@ impl ScriptSandbox {
                                 Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
                                 Verdict::Unanswered(_) => {
                                     if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
-                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                        self.checked_probe(&probes, args, &spawned, &env)?
                                     } else {
                                         let snippet = String::from_utf8_lossy(bytes).into_owned();
                                         let (key, target) = (answered.key, answered.target.to_owned());
-                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: spawned.refused_args(), snippet, target })));
                                     }
                                 }
                             }
@@ -1572,15 +1580,16 @@ impl ScriptSandbox {
             }
             crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
-                let Some(owned_words) = git_words(name, &args_text) else {
+                let Some(owned_words) = git_words(name, args, alloc) else {
                     // A shell's `-c "git ..."` with quoting, a format or a glob (`log -1
                     // --pretty=format:'%cI'`, `describe --match "v*"`): no row reads it yet.
-                    let rest = args_text.get(1).and_then(|command| command.strip_prefix("git ")).unwrap_or("");
+                    let rest = args.get(1).and_then(|command| command.strip_prefix("git ")).unwrap_or("");
                     return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Git { command: rest.to_owned(), why: git::Refused::CannotAnswerYet })));
                 };
-                let words: Vec<&str> = owned_words.iter().map(String::as_str).collect();
+                let mut words = GuardedVec::with_capacity_in(owned_words.len(), alloc);
+                words.extend_from_iter(owned_words.iter().map(|word| word.as_str()));
                 let command = words.join(" ");
-                let folder = match &spawned.cwd {
+                let folder = match spawned.cwd {
                     None => Some(self.script.root.seen().folder().to_owned()),
                     Some(cwd) => self.script.root.git_folder(cwd),
                 };
@@ -1608,11 +1617,11 @@ impl ScriptSandbox {
                 }
             }
             crate::spawn_route::Route::Fact(fact) => return self.spawn_fact(&fact, program, args, &spawned),
-            crate::spawn_route::Route::Deferred => return self.spawn_deferred(program, &spawned),
+            crate::spawn_route::Route::Deferred => return self.spawn_deferred(program, &spawned, alloc),
             crate::spawn_route::Route::Executor => return self.spawn_executor(program, args, &spawned),
             crate::spawn_route::Route::Refused => {
                 let why = self.script.spawn_setting.no_sandbox();
-                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.clone(), args: owned(), why })));
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.to_owned(), args: spawned.refused_args(), why })));
             }
         };
         self.deliver(program, spawned.modes, code, &stdout, &stderr)
@@ -1620,19 +1629,18 @@ impl ScriptSandbox {
 
     /// Records a deferred C/native compile request (`CMode::Deferred`) and replies exit 0 with
     /// empty streams. Shared by `Route::Deferred` and oversized-probe fallthrough.
-    pub(crate) fn spawn_deferred(&mut self, program: &str, spawned: &crate::spawn_route::Decoded) -> Result<(), Stop> {
+    pub(crate) fn spawn_deferred(&mut self, program: &str, spawned: &crate::spawn_route::Decoded<'_>, alloc: Alloc<'_>) -> Result<(), Stop> {
         // Its inputs the script made are captured now, by content: the script may remove or
         // rewrite them before the request runs (outputs.rs, THE C INPUTS).
         let state = self.snap_out()?;
         // Its relative paths made the guest paths they meant in the spawn's folder
         // (c_tasks.rs `rooted`): the request runs later, elsewhere.
         let script_cwd = self.script.cwd();
-        let cwd = match spawned.cwd.as_deref() {
+        let cwd = match spawned.cwd {
             None => script_cwd,
             Some(cwd) if cwd.starts_with('/') => cwd.to_owned(),
             Some(cwd) => format!("{script_cwd}/{cwd}"),
         };
-        let argv: Vec<&str> = spawned.argv.iter().map(String::as_str).collect();
         let mut text = String::new();
         // Each relative argument can repeat the entire working directory.
         struct Request<'a>(&'a mut String, u64);
@@ -1645,12 +1653,14 @@ impl ScriptSandbox {
             }
         }
         let limit = self.script.limits.memory;
-        blaze_build_script::c_tasks::rooted(&argv, &cwd, &mut Request(&mut text, limit))
+        blaze_build_script::c_tasks::rooted(&spawned.argv, &cwd, &mut Request(&mut text, limit))
             .map_err(|_| self.refuse(Refusal::Output(format!("cannot store a deferred command within {limit} bytes"))))?;
         // A process tree runs later with the folder and environment it was spawned with
         // (outputs.rs `CTree`): `configure` reads CC, CFLAGS and the rest.
         if blaze_build_script::c_tasks::is_tree(program) {
-            let env = crate::spawn_route::child_env(&self.script.env, spawned);
+            let mut env = GuardedVec::new_in(self.c_states.1);
+            env.extend_from_iter(crate::spawn_route::child_env(&self.script.env, spawned, alloc)
+                .into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())));
             let index = u32::try_from(self.c_requests.len())
                 .map_err(|_| self.refuse(Refusal::Output("too many deferred commands".into())))?;
             self.c_trees.push((index, cwd, env));
@@ -1662,14 +1672,14 @@ impl ScriptSandbox {
 
 /// `git`'s arguments when the spawn is `git ...` or a shell's `-c "git ..."` (how smolgen and
 /// vergen call it) with one plain git command; `None` for anything else.
-pub(crate) fn git_words(name: &str, args: &[&str]) -> Option<Vec<String>> {
-    if name == "git" {
-        return Some(args.iter().map(|arg| (*arg).to_owned()).collect());
-    }
-    match args {
-        ["-c", command] if matches!(name, "sh" | "bash") => {
-            git::shell_git(command, Alloc::global()).map(|words| words.iter().map(|word| word.as_str().to_owned()).collect())
+pub(crate) fn git_words<'a>(name: &str, args: &[&str], alloc: Alloc<'a>) -> Option<GuardedVec<'a, blaze_build_script::guarded::GuardedString<'a>>> {
+    match (name, args) {
+        ("git", args) => {
+            let mut words = GuardedVec::with_capacity_in(args.len(), alloc);
+            words.extend_from_iter(args.iter().map(|arg| blaze_build_script::guarded::GuardedString::from_str_in(arg, alloc)));
+            Some(words)
         }
+        ("sh" | "bash", ["-c", command]) => git::shell_git(command, alloc),
         _ => None,
     }
 }
@@ -2048,9 +2058,21 @@ impl GitFiles for GitView<'_> {
                 true
             }
             Tree::Mem { .. } => {
-                let Some(bytes) = self.tree.file(rel) else { return false };
-                let Some(range) = usize::try_from(at).ok().and_then(|at| bytes.get(at..at.checked_add(len)?)) else { return false };
-                into.extend_from_slice(range);
+                let bytes = match tree.file_bytes(rel) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return false,
+                    Err(_) => {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return false;
+                    }
+                };
+                let Ok(start) = usize::try_from(at) else { return false };
+                let Some(end) = start.checked_add(len) else { return false };
+                let Some(range) = bytes.get(start..end) else { return false };
+                if into.try_extend_from_slice(range).is_err() {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return false;
+                }
                 true
             }
         }
@@ -2238,7 +2260,9 @@ impl System for ScriptSandbox {
         Ok((&self.environ, self.script.env.len()))
     }
 
-    vfs::sandbox_methods!(opened);
+    fn close(&mut self, fd: u32) -> Answer<()> {
+        vfs::close(&mut self.opened, fd)
+    }
 
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize> {
         match fd {

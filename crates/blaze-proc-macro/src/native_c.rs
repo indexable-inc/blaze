@@ -147,9 +147,10 @@ impl<'a> DiskFacts<'a> {
         DiskFacts { fs_root, memo: Lock::new("native_c.facts", guard(CapVec::new(), alloc)) }
     }
 
-    fn held(&self, key: ContentId) -> Result<Option<Fact>, u16> {
+    fn held(&self, key: ContentId) -> Result<(Option<Fact>, Alloc<'a>), u16> {
         let memo = self.memo.try_lock_for(LOCK_MOST).ok_or(BUSY)?;
-        Ok(memo.0.binary_search_by(|(k, _)| k.0.cmp(&key.0)).ok().and_then(|at| memo.0.get(at)).map(|entry| entry.1))
+        let found = memo.0.binary_search_by(|(k, _)| k.0.cmp(&key.0)).ok().and_then(|at| memo.0.get(at)).map(|entry| entry.1);
+        Ok((found, memo.1))
     }
 
     fn keep(&self, key: ContentId, fact: Fact) -> Result<(), u16> {
@@ -171,7 +172,7 @@ fn os_code(error: &std::io::Error) -> u16 {
 impl HostFacts for DiskFacts<'_> {
     fn file(&self, host: &str) -> Result<Option<(Digest, u64)>, u16> {
         let key = ContentId::of("native_c host file", host.as_bytes());
-        if let Some(Fact::File(fact)) = self.held(key)? {
+        if let (Some(Fact::File(fact)), _) = self.held(key)? {
             return Ok(fact);
         }
         let fact = match open_artifact(host.as_ref()) {
@@ -198,7 +199,8 @@ impl HostFacts for DiskFacts<'_> {
 
     fn listing(&self, host: &str) -> Result<Option<Digest>, u16> {
         let key = ContentId::of("native_c host listing", host.as_bytes());
-        if let Some(Fact::Listing(fact)) = self.held(key)? {
+        let (held, alloc) = self.held(key)?;
+        if let Some(Fact::Listing(fact)) = held {
             return Ok(fact);
         }
         let fact = match std::fs::symlink_metadata(host) {
@@ -211,7 +213,7 @@ impl HostFacts for DiskFacts<'_> {
                 // Clang can probe any subtree, including target/ and hidden directories.
                 // A directory becoming a header changes search even if its name stays put.
                 use bstd::fs::EntryKind;
-                let listed = list_files(&host_dir, host, true, |_| true).map_err(|_| INCOMPLETE)?;
+                let listed = list_files(&host_dir, host, true, alloc, |_| true).map_err(|_| INCOMPLETE)?;
                 let mut hash = blaze_ids::Hasher::new("native_c search tree 2");
                 let mut previous = None;
                 for entry in &listed {
@@ -797,8 +799,8 @@ impl ShelfClang<'_> {
 
         let task_out_dir = subdir_for_abs(self.fs_root, self.task_out)
             .map_err(|e| refused(alloc, &["the task folder is invalid: ", crate::record::home_why_str(&e.why)]))?;
-        let files = CFiles { folders: &folders, out: OutDir { root: output, folder: self.task_out, dir: blaze_own::Share::share(&task_out_dir), package_root: None }, facts: self.facts };
-        files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
+        let files = CFiles { folders: &folders, out: OutDir { alloc, root: output, folder: self.task_out, dir: blaze_own::Share::share(&task_out_dir), package_root: None }, facts: self.facts };
+        files.clear_output().map_err(|fault| refused(alloc, &["the task folder could not be emptied: ", self.task_out, ": ", &format!("{fault:?}")]))?;
         let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|e| refused(alloc, &["the depfile's name: ", &format!("{e:?}")]))?;
         // The first run's depfile is the compile's read list (the preprocessor's, when two).
         let reads = match self.run_clang(&first, roots, &mounts, &files, ReportSpec::Program { file: report, parser: &Depfile })? {
@@ -819,7 +821,7 @@ impl ShelfClang<'_> {
         }
         // The depfile was the report; the object alone goes to the file area, renamed in.
         std::fs::remove_file(depfile.0.as_str()).map_err(|e| refused(alloc, &["the depfile could not be removed: ", depfile.0.as_str(), ": ", &e.to_string()]))?;
-        let mut listed = list_files(&task_out_dir, self.task_out, false, |_| true)
+        let mut listed = list_files(&task_out_dir, self.task_out, false, alloc, |_| true)
             .map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
         // The object alone: the preprocessed text (`-save-temps=obj`'s, or the first of two
         // runs') is the compile's own step.
@@ -870,12 +872,14 @@ impl ShelfClang<'_> {
             _ = core::fmt::Write::write_fmt(&mut words, format_args!("{:?} ({:?})", error.fault, error.rule));
             Refused { words }
         })?;
+        let held = guard(ran, alloc);
+        let ran = &held.0;
         if ran.exit != Exit::Exited(0) {
             let status = match ran.exit {
                 Exit::Exited(code) => code,
                 Exit::Signaled(signal) => -signal,
             };
-            let stderr = core::str::from_utf8(&ran.stderr).unwrap_or("(standard error is not UTF-8)");
+            let stderr = std::string::String::from_utf8_lossy(&ran.stderr);
             let mut first_lines = GuardedString::new();
             for line in stderr.lines().take(ERROR_LINES) {
                 let shown = self.shown(line);

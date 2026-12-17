@@ -175,7 +175,7 @@ pub fn lay_with_area<'a>(
         return Ok(Laid { values: resolved.values, folders: GuardedVec::new_in(alloc), shown: GuardedVec::new_in(alloc) });
     }
 
-    empty(work_dir, rel, &root)?;
+    empty(work_dir, rel, &root, alloc)?;
     let io = work_dir.world();
     let world = work_dir;
     let mut folders: GuardedVec<'a, GuardedString<'a>> = GuardedVec::with_capacity_in(places.len().min(4096), alloc);
@@ -341,11 +341,11 @@ mod tests {
 }
 
 /// `root` holding nothing: what an earlier run of the same key left there is removed.
-fn empty(work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>, rel: &str, root: &str) -> Result<(), LayError> {
+fn empty(work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>, rel: &str, root: &str, alloc: Alloc<'_>) -> Result<(), LayError> {
     let failed = |why: String| LayError::Files { folder: root.to_owned(), why };
     let rel_path = bstd::path::Path::new(rel).map_err(|e| failed(e.to_string()))?;
     let sub_dir = work_dir.subdir(&rel_path);
-    for left in listed_under(&sub_dir, root).map_err(|e| failed(e.to_string()))? {
+    for left in listed_under(&sub_dir, root, alloc).map_err(|e| failed(e.to_string()))? {
         remove(&sub_dir, root, &left.name).map_err(|e| failed(e.to_string()))?;
     }
     Ok(())

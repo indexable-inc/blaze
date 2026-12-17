@@ -24,10 +24,9 @@ use blaze_build_script::probe_ask::Snippet;
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_own::Alloc;
 
-use crate::guarded::Scratch;
 use crate::record::{DirStore, FilesError};
 use crate::script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal};
-use crate::spawn_route::{Decoded, child_env};
+use crate::spawn_route::Decoded;
 use crate::vfs::Stop;
 
 /// What answers a run's `rustc` probes when the command's setting turns the checker on.
@@ -239,26 +238,26 @@ pub fn answer_probe(
 }
 
 impl ScriptSandbox {
-    /// The spawn of `rustc` with `args` (`args_text` the same words) answered through
+    /// The spawn of `rustc` with the same arguments and environment answered through
     /// `probes`: the child's exit code and its two outputs, or the script stopped by name.
-    pub(crate) fn checked_probe(&mut self, probes: &ScriptProbes, args_text: &[&str], spawned: &Decoded, args: &[String]) -> Result<(i32, Vec<u8>, Vec<u8>), Stop> {
+    pub(crate) fn checked_probe(&mut self, probes: &ScriptProbes, args_text: &[&str], spawned: &Decoded<'_>, env: &[(&str, &str)]) -> Result<(i32, Vec<u8>, Vec<u8>), Stop> {
         let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
             Ok(frame) => frame,
-            Err(error) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why: format!("no frame for the probe's answer: {error}") }))),
+            Err(error) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: spawned.refused_args(), why: format!("no frame for the probe's answer: {error}") }))),
         };
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let line = match probe_check::read_line(args_text, alloc) {
             Ok(line) => line,
-            Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at: refused.at, why: refused.why }))),
+            Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: spawned.refused_args(), at: refused.at, why: refused.why }))),
         };
         let owned_source;
         let source: &[u8] = match &line {
             Line::Compile(compile) => match compile.input {
-                Snippet::Stdin => spawned.stdin.as_slice(),
+                Snippet::Stdin => spawned.stdin,
                 Snippet::File(path) => {
                     let script_cwd;
-                    let cwd = match spawned.cwd.as_deref() {
+                    let cwd = match spawned.cwd {
                         Some(cwd) => cwd,
                         None => {
                             script_cwd = self.script.cwd();
@@ -271,32 +270,27 @@ impl ScriptSandbox {
                             &owned_source
                         }
                         // Not in the script's view: as the table's arm refuses it.
-                        None => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: args.to_vec() }))),
+                        None => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: spawned.refused_args() }))),
                     }
                 }
             },
             Line::Version { .. } | Line::Print { .. } => &[],
         };
-        let env = child_env(&self.script.env, spawned);
-        let reply = with alloc = alloc {
-            let mut env_refs = Scratch::with_capacity(env.len());
-            env_refs.extend_from_iter(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
-            // Mode 2: the child's standard output is piped to the script, which can read it.
-            answer_probe(probes, args_text, source, &self.script.host, env_refs.as_slice(), matches!(spawned.modes, [2, _]))
-        };
+        // Mode 2 pipes standard output back to the script.
+        let reply = answer_probe(probes, args_text, source, &self.script.host, env, matches!(spawned.modes, [2, _]));
         match reply {
             Ok(reply) => Ok((reply.code, reply.stdout, reply.stderr)),
             Err(ProbeRunError::NoFrame(why)) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: spawned.refused_args(), why })))
             }
             Err(ProbeRunError::Line { at, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at, why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: spawned.refused_args(), at, why })))
             }
             Err(ProbeRunError::Unknown { key, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeUnknown { key, args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeUnknown { key, args: spawned.refused_args(), why })))
             }
             Err(ProbeRunError::Records { key, why }) => {
-                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeRecords { key, args: args.to_vec(), why })))
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeRecords { key, args: spawned.refused_args(), why })))
             }
         }
     }

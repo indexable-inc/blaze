@@ -192,7 +192,7 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
 
         // Run a0's `list_output` must still see its file cleanly (never ENOENT from a1/b0).
         let out_a0_dir = crate::record::subdir_for_abs(&fs_root, &out_a0).expect("out a0 dir");
-        let out = crate::native_script::OutDir { root: blaze_roots::RootId(7), folder: &out_a0, dir: out_a0_dir, package_root: None };
+        let out = crate::native_script::OutDir { alloc, root: blaze_roots::RootId(7), folder: &out_a0, dir: out_a0_dir, package_root: None };
         let mut count = 0usize;
         out.list_output(&mut |_path, _digest, len| {
             assert_eq!(len, 10);

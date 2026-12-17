@@ -21,8 +21,9 @@
 //! (opaque). `resolved_at` keeps the location of one span and the hygiene of the other, and the
 //! hygiene is what the origin follows.
 
-use std::{alloc::Global, fmt::Write as _};
+use std::fmt::Write as _;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_expand::{
     CallPath, Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
     Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, lex,
@@ -66,9 +67,9 @@ pub enum ServerError {
     NoSuchMethod(u8),
     /// A handle the server never gave, or gave and took back.
     NoSuchStream { method: Method, handle: u32 },
-    NoSuchSpan { method: Method, handle: u32 },
+    NoSuchSpan { method: Method, handle: u64 },
     /// A `Punct` whose character is not one rustc's lexer makes.
-    BadPunct(u8),
+    BadPunct(char),
     /// An input group's delimiters do not pair.
     UnbalancedGroup { at: usize },
     /// A limit of [`ServerLimits`].
@@ -110,7 +111,7 @@ impl std::fmt::Display for ServerError {
             ServerError::NoSuchSpan { method, handle } => {
                 write!(f, "passed `{}` the span {handle}, which the server never gave", method.name())
             }
-            ServerError::BadPunct(ch) => write!(f, "made a `Punct` of the byte {ch}, which is no punctuation"),
+            ServerError::BadPunct(ch) => write!(f, "made a `Punct` from {ch:?}, which is not punctuation"),
             ServerError::UnbalancedGroup { at } => write!(f, "received an unmatched delimiter at token {at}"),
             ServerError::Limit(limit) => write!(f, "went past its {limit:?} limit"),
             ServerError::Trailing { method } => write!(f, "sent `{}` bytes after its last argument", method.name()),
@@ -238,19 +239,19 @@ pub struct Server {
     edition: Edition,
     limits: ServerLimits,
     /// Streams by handle - 1; `None` once taken back.
-    streams: Vec<Option<Vec<Tok, Global>>, Global>,
+    streams: GuardedVec<'static, Option<GuardedVec<'static, Tok>>>,
     live: usize,
     tokens: usize,
     /// Spans by handle - 1.
-    spans: Vec<SpanData, Global>,
-    text: Vec<u8, Global>,
+    spans: GuardedVec<'static, SpanData>,
+    text: GuardedVec<'static, u8>,
     /// Original spellings for source_text, independent of normalized bridge handles.
-    input: Vec<Tok, Global>,
-    attr: Vec<Tok, Global>,
-    diags: Vec<Diag, Global>,
-    diag_text: Vec<u8, Global>,
+    input: GuardedVec<'static, Tok>,
+    attr: GuardedVec<'static, Tok>,
+    diags: GuardedVec<'static, Diag>,
+    diag_text: GuardedVec<'static, u8>,
     tracked_bytes: usize,
-    pub(crate) tracked: Vec<Tracked, Global>,
+    tracked: GuardedVec<'static, Tracked>,
     /// The call's file as the host shows it ([`ProcCall::file`]), a range of `text`, or why
     /// the host does not answer it.
     file: Result<Sym, HostError>,
@@ -268,7 +269,7 @@ pub struct Server {
     pub(crate) asked_file: bool,
     /// Requests answered: the expansion's span says how many.
     pub requests: u64,
-    /// The allocator `ts_from_str` lexes in: the runner's scratch.
+    /// The runner's scratch for the bridge tables and `ts_from_str` lexer.
     scratch: Alloc<'static>,
 }
 
@@ -281,7 +282,7 @@ fn origin_byte(origin: TokenOrigin) -> u8 {
     }
 }
 
-fn lit_write(w: &mut Writer<'_>, kind: LitKind) {
+fn lit_write(w: &mut Writer<'_, '_>, kind: LitKind) {
     // DocStrRaw is record-only. The bridge sees the equivalent raw string.
     let kind = kind.without_doc_provenance();
     let [tag, hashes] = record::lit_bytes(kind);
@@ -388,7 +389,7 @@ fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> 
     })
 }
 
-fn balanced_source(text: &str, edition: Edition) -> bool {
+fn balanced_source(text: &str, edition: Edition, scratch: Alloc<'_>) -> bool {
     // A bracket after trivia starts an inner attribute, not a shebang.
     let text = match text.strip_prefix("#!") {
         Some(rest) if source_tokens_in(rest, edition).next() != Some("[") => {
@@ -396,7 +397,7 @@ fn balanced_source(text: &str, edition: Edition) -> bool {
         }
         Some(_) | None => text,
     };
-    let mut expected = Vec::<char>::new();
+    let mut expected = GuardedVec::new_in(scratch);
     for token in source_tokens_in(text, edition) {
         match token {
             "(" => expected.push(')'),
@@ -470,11 +471,12 @@ fn literal_parts(text: &str, suffix_len: u32) -> Result<(&str, &str), ServerErro
 
 /// Imported and newly constructed names share the bridge's symbol spelling.
 /// Literal bodies and source paths are never identifiers.
-fn symbol_name(text: &str, limit: usize) -> Result<std::borrow::Cow<'_, str>, ServerError> {
+fn symbol_name<'s>(text: &'s str, limit: usize, scratch: Alloc<'_>) -> Result<std::borrow::Cow<'s, str>, ServerError> {
     if text.is_ascii() {
         return Ok(std::borrow::Cow::Borrowed(text));
     }
-    let mut parts: Vec<char> = bstd::unicode::nfd_chars(text).collect();
+    let mut parts = GuardedVec::new_in(scratch);
+    parts.extend_from_iter(bstd::unicode::nfd_chars(text));
     let mut normalized = String::new();
     for &ch in bstd::unicode::compose_nfd(&mut parts) {
         if ch.len_utf8() > limit - normalized.len() {
@@ -495,7 +497,7 @@ impl Server {
     /// follow the call's kind: an attribute macro always gets two, `(arguments, item)`, as
     /// rustc passes them, so `#[m]` gets empty arguments, never none (its client reads a
     /// handle for each); a derive or a fn-like macro gets its one input.
-    pub fn new(edition: Edition, limits: ServerLimits, call: &ProcCall<'_>, scratch: Alloc<'static>, run_input: &mut Vec<u8>) -> Result<Server, ServerError> {
+    pub fn new(edition: Edition, limits: ServerLimits, call: &ProcCall<'_>, scratch: Alloc<'static>, run_input: &mut GuardedVec<'_, u8>) -> Result<Server, ServerError> {
         // The bridge and the produced text tables can represent only u32 offsets.
         let limits = ServerLimits {
             text: limits.text.min(crate::wide(u32::MAX)),
@@ -517,7 +519,7 @@ impl Server {
         };
         // The call's file is the text's first symbol: a path past the text limit stops the
         // expansion as any symbol past it does.
-        let mut text = Vec::new_in(Global);
+        let mut text = GuardedVec::new_in(scratch);
         let file = match call.file {
             Ok(file) if file.len() > limits.text => return Err(ServerError::Limit(ProcLimit::Output)),
             Ok(file) => {
@@ -544,17 +546,17 @@ impl Server {
         let mut server = Server {
             edition,
             limits,
-            streams: Vec::new_in(Global),
+            streams: GuardedVec::new_in(scratch),
             live: 0,
             tokens: 0,
-            spans: Vec::new_in(Global),
+            spans: GuardedVec::new_in(scratch),
             text,
-            input: Vec::new_in(Global),
-            attr: Vec::new_in(Global),
-            diags: Vec::new_in(Global),
-            diag_text: Vec::new_in(Global),
+            input: GuardedVec::new_in(scratch),
+            attr: GuardedVec::new_in(scratch),
+            diags: GuardedVec::new_in(scratch),
+            diag_text: GuardedVec::new_in(scratch),
             tracked_bytes: 0,
-            tracked: Vec::new_in(Global),
+            tracked: GuardedVec::new_in(scratch),
             file,
             written_input,
             written_attr,
@@ -564,7 +566,7 @@ impl Server {
             scratch,
         };
         let site = |source, t| SpanData { place: Place::token(source, 0), hygiene: TokenOrigin::Made(t) };
-        server.spans.extend([
+        server.spans.extend_from_slice(&[
             site(Source::DefSite, Transparency::Opaque),
             site(Source::CallSite, Transparency::Transparent),
             site(Source::CallSite, Transparency::SemiOpaque),
@@ -595,6 +597,10 @@ impl Server {
         Ok(server)
     }
 
+    pub(crate) fn take_tracked(&mut self) -> GuardedVec<'static, Tracked> {
+        core::mem::replace(&mut self.tracked, GuardedVec::new_in(self.scratch))
+    }
+
     fn span(&mut self, data: SpanData) -> Result<SpanId, ServerError> {
         if self.spans.len() >= self.limits.spans {
             return Err(ServerError::Limit(ProcLimit::Output));
@@ -607,7 +613,7 @@ impl Server {
         handle
             .checked_sub(1)
             .and_then(|at| self.spans.get(crate::wide(at)).copied())
-            .ok_or(ServerError::NoSuchSpan { method, handle })
+            .ok_or(ServerError::NoSuchSpan { method, handle: u64::from(handle) })
     }
 
     /// What `span_file` answers for `span`: the file holding the call, for a span whose first
@@ -651,15 +657,16 @@ impl Server {
 
     /// `stream`'s tokens as server tokens, the span of the token at `i` made by `span_of(i)`
     /// (whole groups get a span from their opening to their closing token).
-    fn import(&mut self, stream: &TokenStream<'_>, span_of: impl Fn(u32) -> SpanData) -> Result<Vec<Tok, Global>, ServerError> {
+    fn import(&mut self, stream: &TokenStream<'_>, span_of: impl Fn(u32) -> SpanData) -> Result<GuardedVec<'static, Tok>, ServerError> {
         let tokens = stream.tokens();
         if tokens.len() > self.limits.tokens - self.tokens {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         // Pair each opener once, including invisible groups. Searching forward
         // independently at every opener visits inner tokens once per ancestor.
-        let mut closes = vec![0u32; tokens.len()];
-        let mut stack = Vec::new();
+        let mut closes = GuardedVec::new_in(self.scratch);
+        closes.resize(tokens.len(), 0u32);
+        let mut stack = GuardedVec::new_in(self.scratch);
         for (at, token) in tokens.iter().enumerate() {
             match token.kind {
                 TokenKind::Open(delim) => stack.push((at, delim)),
@@ -676,7 +683,7 @@ impl Server {
         if let Some((at, _)) = stack.pop() {
             return Err(ServerError::UnbalancedGroup { at });
         }
-        let mut out = Vec::with_capacity_in(tokens.len(), Global);
+        let mut out = GuardedVec::with_capacity_in(tokens.len(), self.scratch);
         for (at, token) in tokens.iter().enumerate() {
             let i = output_offset(at)?;
             let text = stream.text_of(token);
@@ -695,9 +702,9 @@ impl Server {
                     Tok::Ident { sym: self.sym(text)?, raw: raw == Raw::Yes, span: self.span(span_of(i))? }
                 }
                 TokenKind::Punct { char, spacing } => {
-                    let ch = u8::try_from(char).map_err(|_| ServerError::BadPunct(0))?;
+                    let ch = u8::try_from(char).map_err(|_| ServerError::BadPunct(char))?;
                     if !is_punct(ch) {
-                        return Err(ServerError::BadPunct(ch));
+                        return Err(ServerError::BadPunct(char));
                     }
                     Tok::Punct { ch, joint: spacing == Spacing::Joint, span: self.span(span_of(i))? }
                 }
@@ -740,7 +747,7 @@ impl Server {
                 Tok::Open { .. } | Tok::Close { .. } | Tok::Punct { .. } | Tok::Literal { suffix: None, .. } => continue,
             };
             let spelling = self.sym_text(*name);
-            if let std::borrow::Cow::Owned(normalized) = symbol_name(spelling, self.limits.text)? {
+            if let std::borrow::Cow::Owned(normalized) = symbol_name(spelling, self.limits.text, self.scratch)? {
                 if normalized != spelling {
                     *name = self.sym(&normalized)?;
                 }
@@ -750,7 +757,7 @@ impl Server {
     }
 
     /// A handle for `toks`.
-    fn hold(&mut self, toks: Vec<Tok, Global>) -> Result<u32, ServerError> {
+    fn hold(&mut self, toks: GuardedVec<'static, Tok>) -> Result<u32, ServerError> {
         if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles || self.streams.len() >= crate::wide(u32::MAX) {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
@@ -760,7 +767,7 @@ impl Server {
         output_offset(self.streams.len())
     }
 
-    fn take(&mut self, method: Method, handle: u32) -> Result<Vec<Tok, Global>, ServerError> {
+    fn take(&mut self, method: Method, handle: u32) -> Result<GuardedVec<'static, Tok>, ServerError> {
         let slot = handle.checked_sub(1).and_then(|at| self.streams.get_mut(crate::wide(at)));
         let toks = slot.and_then(Option::take).ok_or(ServerError::NoSuchStream { method, handle })?;
         self.live -= 1;
@@ -786,7 +793,7 @@ impl Server {
     }
 
     /// Answers `request` into `reply` (cleared first).
-    pub fn dispatch(&mut self, request: &[u8], reply: &mut Vec<u8>) -> Result<(), ServerError> {
+    pub fn dispatch(&mut self, request: &[u8], reply: &mut GuardedVec<'_, u8>) -> Result<(), ServerError> {
         self.requests = self.requests.checked_add(1).ok_or(ServerError::Limit(ProcLimit::Output))?;
         reply.clear();
         let mut r = Reader::new(request);
@@ -845,7 +852,7 @@ impl Server {
                 if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles {
                     return Err(ServerError::Limit(ProcLimit::Output));
                 }
-                let copy = toks.to_vec();
+                let copy = GuardedVec::from_slice_in(toks, self.scratch);
                 let held = self.hold(copy)?;
                 w.handle(held);
             }
@@ -880,7 +887,7 @@ impl Server {
                 w.str(&text);
             }
             Method::TsFromTokenTree => {
-                let mut toks = Vec::new_in(Global);
+                let mut toks = GuardedVec::new_in(self.scratch);
                 self.read_tree(&mut r, method, &mut toks)?;
                 let held = self.hold(toks)?;
                 w.handle(held);
@@ -899,7 +906,7 @@ impl Server {
                 let count = r.count().map_err(bad)?;
                 for _ in 0..count {
                     let handle = r.handle().map_err(bad)?;
-                    toks.extend(self.take(method, handle)?);
+                    toks.extend_from_slice(&self.take(method, handle)?);
                 }
                 let held = self.hold(toks)?;
                 w.handle(held);
@@ -998,7 +1005,7 @@ impl Server {
                     Source::CallSite | Source::DefSite => None,
                 };
                 if let Some(toks) = source {
-                    let invalid = ServerError::NoSuchSpan { method, handle };
+                    let invalid = ServerError::NoSuchSpan { method, handle: u64::from(handle) };
                     let offset = |(token, side): (u32, Side)| {
                         crate::wide(token).checked_add(usize::from(side == Side::After)).ok_or(invalid)
                     };
@@ -1017,7 +1024,7 @@ impl Server {
             }
             Method::SpanRecoverProcMacroSpan => {
                 let id = r.usize().map_err(bad)?;
-                let handle = u32::try_from(id).map_err(|_| ServerError::NoSuchSpan { method, handle: 0 })?;
+                let handle = u32::try_from(id).map_err(|_| ServerError::NoSuchSpan { method, handle: id })?;
                 self.span_data(method, handle)?;
                 w.handle(handle);
             }
@@ -1028,7 +1035,7 @@ impl Server {
                     && chars.all(bstd::unicode::is_xid_continue)
                 {
                     w.ok(true);
-                    w.str(&symbol_name(text, self.limits.text)?);
+                    w.str(&symbol_name(text, self.limits.text, self.scratch)?);
                 } else {
                     w.ok(false);
                 }
@@ -1041,18 +1048,18 @@ impl Server {
     }
 
     /// `Option<TokenStream>`: the base's tokens, taken, or none.
-    fn read_base(&mut self, r: &mut Reader<'_>, method: Method) -> Result<Vec<Tok, Global>, ServerError> {
+    fn read_base(&mut self, r: &mut Reader<'_>, method: Method) -> Result<GuardedVec<'static, Tok>, ServerError> {
         let bad = |what| ServerError::Malformed { method: Some(method), what };
         if r.some().map_err(bad)? {
             let handle = r.handle().map_err(bad)?;
             self.take(method, handle)
         } else {
-            Ok(Vec::new_in(Global))
+            Ok(GuardedVec::new_in(self.scratch))
         }
     }
 
     /// One `TokenTree`, its group's stream taken, appended to `out` flat.
-    fn read_tree(&mut self, r: &mut Reader<'_>, method: Method, out: &mut Vec<Tok, Global>) -> Result<(), ServerError> {
+    fn read_tree(&mut self, r: &mut Reader<'_>, method: Method, out: &mut GuardedVec<'static, Tok>) -> Result<(), ServerError> {
         let bad = |what| ServerError::Malformed { method: Some(method), what };
         let tag = r.u8().map_err(bad)?;
         // Moving a held group into this stream leaves the inner token count
@@ -1073,7 +1080,7 @@ impl Server {
                     self.span_data(method, span)?;
                 }
                 out.push(Tok::Open { delim, open, close, entire });
-                out.extend(inner);
+                out.extend_from_slice(&inner);
                 out.push(Tok::Close { delim });
             }
             1 => {
@@ -1082,7 +1089,7 @@ impl Server {
                 let span = r.handle().map_err(bad)?;
                 self.span_data(method, span)?;
                 if !is_punct(ch) {
-                    return Err(ServerError::BadPunct(ch));
+                    return Err(ServerError::BadPunct(char::from(ch)));
                 }
                 out.push(Tok::Punct { ch, joint, span });
             }
@@ -1091,7 +1098,7 @@ impl Server {
                 if text.starts_with("k#") {
                     return Err(bad(Malformed::ForcedKeyword));
                 }
-                let sym = self.sym(&symbol_name(text, self.limits.text)?)?;
+                let sym = self.sym(&symbol_name(text, self.limits.text, self.scratch)?)?;
                 let raw = match r.u8().map_err(bad)? {
                     0 => false,
                     1 => true,
@@ -1109,7 +1116,7 @@ impl Server {
                 let sym = self.sym(text)?;
                 let suffix = if r.some().map_err(bad)? {
                     let text = self.read_text(r, method)?;
-                    Some(self.sym(&symbol_name(text, self.limits.text)?)?)
+                    Some(self.sym(&symbol_name(text, self.limits.text, self.scratch)?)?)
                 } else {
                     None
                 };
@@ -1136,7 +1143,7 @@ impl Server {
     }
 
     /// `Vec<TokenTree>` of `toks`' top level, each group's inside a new handle.
-    fn write_trees(&mut self, toks: &[Tok], out: &mut Vec<u8>) -> Result<(), ServerError> {
+    fn write_trees(&mut self, toks: &[Tok], out: &mut GuardedVec<'_, u8>) -> Result<(), ServerError> {
         let mut left = self.limits.text;
         let count_at = out.len();
         Writer { out }.usize(0);
@@ -1156,8 +1163,7 @@ impl Server {
                     if inner.is_empty() {
                         w.some(false);
                     } else {
-                        let mut copy = Vec::with_capacity_in(inner.len(), Global);
-                        copy.extend_from_slice(inner);
+                        let copy = GuardedVec::from_slice_in(inner, self.scratch);
                         let held = self.hold(copy)?;
                         let mut w = Writer { out };
                         w.some(true);
@@ -1199,14 +1205,15 @@ impl Server {
             }
             i += 1;
         }
-        Writer { out }.set_usize(count_at, count);
+        Writer { out }.set_usize(count_at, count)
+            .map_err(|what| ServerError::Malformed { method: Some(Method::TsIntoTrees), what })?;
         Ok(())
     }
 
     /// `text` lexed as the edition's tokens, each spanned `call_site`; `None` when it is not
     /// tokens.
-    fn from_str(&mut self, text: &str) -> Result<Option<Vec<Tok, Global>>, ServerError> {
-        if !balanced_source(text, self.edition) {
+    fn from_str(&mut self, text: &str) -> Result<Option<GuardedVec<'static, Tok>>, ServerError> {
+        if !balanced_source(text, self.edition, self.scratch) {
             return Ok(None);
         }
         let Ok(stream) = lex(text, self.edition, self.scratch) else { return Ok(None) };
@@ -1254,7 +1261,7 @@ impl Server {
         let suffix = if suffix.is_empty() {
             None
         } else {
-            Some(symbol_name(suffix, self.limits.text)?.into_owned())
+            Some(symbol_name(suffix, self.limits.text, self.scratch)?.into_owned())
         };
         Ok(Some((kind, format!("{minus}{body}"), suffix)))
     }
@@ -1309,7 +1316,7 @@ impl Server {
     fn emit(&mut self, r: &mut Reader<'_>, method: Method) -> Result<(), ServerError> {
         let bad = |what| ServerError::Malformed { method: Some(method), what };
         // Diagnostics left to read at each depth: the walk of the tree, without recursion.
-        let mut left: Vec<usize, Global> = Vec::new_in(Global);
+        let mut left = GuardedVec::new_in(self.scratch);
         left.push(1);
         while let Some(top) = left.last_mut() {
             if *top == 0 {
@@ -1367,7 +1374,7 @@ impl Server {
     pub fn produce<'a>(&mut self, handle: Option<u32>, panicked: Option<&str>, reads: Reads<'a>, alloc: Alloc<'a>) -> Result<Produced<'a>, ProduceError> {
         let toks = match handle {
             Some(handle) => self.take(Method::TsDrop, handle).map_err(ProduceError::Server)?,
-            None => Vec::new_in(Global),
+            None => GuardedVec::new_in(self.scratch),
         };
         toks.iter().try_fold(self.limits.text, Self::bound_text).map_err(ProduceError::Server)?;
         let mut out = with alloc = alloc { record::new_produced(TokenStream::new_in(alloc), reads) };
@@ -1455,13 +1462,13 @@ mod tests {
     use blaze_expand::{lex, CallPath, Edition, LitKind, ProcCall, ProcKind, Reads, TokenKind};
     use blaze_own::Alloc;
 
-    use super::{Server, ServerLimits, SpanId, Tok};
+    use super::{GuardedVec, Server, ServerLimits, SpanId, Tok};
 
     fn start_server(src: &str, kind: ProcKind) -> (Server, Alloc<'static>) {
         let alloc = Alloc::global();
         let input = lex(src, Edition::E2021, alloc).expect("the test input lexes");
         let call = ProcCall { kind, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: CallPath::Written };
-        let mut run_input = Vec::new();
+        let mut run_input = GuardedVec::new_in(Alloc::global());
         let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
         (server, alloc)
     }
@@ -1479,18 +1486,18 @@ mod tests {
         assert_eq!(server.sym_text(sym), "e\u{301}");
         assert_eq!(server.sym_text(suffix), "é");
         for (span, expected) in [(ident, "r#cafe\u{301}"), (literal, "\"e\u{301}\"e\u{301}")] {
-            let mut request = vec![Method::SpanSourceText as u8];
+            let mut request = GuardedVec::from_slice_in(&[Method::SpanSourceText as u8], Alloc::global());
             Writer { out: &mut request }.handle(span);
-            let mut reply = Vec::new();
+            let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
             let mut r = Reader::new(&reply);
             assert_eq!(r.u8().unwrap(), 0);
             assert!(r.some().unwrap());
             assert_eq!(r.str().unwrap(), expected);
         }
-        let mut request = vec![Method::LiteralFromStr as u8];
+        let mut request = GuardedVec::from_slice_in(&[Method::LiteralFromStr as u8], Alloc::global());
         Writer { out: &mut request }.str("\"e\u{301}\"e\u{301}");
-        let mut reply = Vec::new();
+        let mut reply = GuardedVec::new_in(Alloc::global());
         server.dispatch(&request, &mut reply).unwrap();
         let mut r = Reader::new(&reply);
         assert_eq!(r.u8().unwrap(), 0);
@@ -1508,9 +1515,9 @@ mod tests {
 
         let (mut server, _) = start_server("", ProcKind::FnLike);
         for (src, expected) in [("cafe\u{301}", "café"), ("각", "각"), ("a\u{305}\u{301}", "a\u{305}\u{301}")] {
-            let mut request = vec![Method::SymbolNormalizeAndValidateIdent as u8];
+            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent as u8], Alloc::global());
             Writer { out: &mut request }.str(src);
-            let mut reply = Vec::new();
+            let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
             let mut r = Reader::new(&reply);
             assert_eq!(r.u8().unwrap(), 0);
@@ -1519,11 +1526,11 @@ mod tests {
             assert!(r.is_empty());
         }
         for invalid in ["", "\u{301}e", "a b", "r#é", "x🦀"] {
-            let mut request = vec![Method::SymbolNormalizeAndValidateIdent as u8];
+            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent as u8], Alloc::global());
             Writer { out: &mut request }.str(invalid);
-            let mut reply = Vec::new();
+            let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
-            assert_eq!(reply, [0, 1]);
+            assert_eq!(reply.as_slice(), &[0, 1]);
         }
     }
 
@@ -1533,25 +1540,25 @@ mod tests {
         use crate::wire::{Malformed, Writer};
 
         let (mut server, _) = start_server("", ProcKind::FnLike);
-        let mut request = vec![Method::TsFromTokenTree as u8];
+        let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree as u8], Alloc::global());
         let mut w = Writer { out: &mut request };
         w.u8(2);
         w.str("gen");
         w.u8(2);
         w.handle(super::CALL_SITE);
         assert!(matches!(
-            server.dispatch(&request, &mut Vec::new()),
+            server.dispatch(&request, &mut GuardedVec::new_in(Alloc::global())),
             Err(super::ServerError::Malformed { method: Some(Method::TsFromTokenTree), what: Malformed::Tag(_, 2) })
         ));
         for tag in [0, 1] {
-            let mut request = vec![Method::TsFromTokenTree as u8];
+            let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree as u8], Alloc::global());
             let mut w = Writer { out: &mut request };
             w.u8(2);
             w.str("k#gen");
             w.u8(tag);
             w.handle(super::CALL_SITE);
             assert!(matches!(
-                server.dispatch(&request, &mut Vec::new()),
+                server.dispatch(&request, &mut GuardedVec::new_in(Alloc::global())),
                 Err(super::ServerError::Malformed { what: Malformed::ForcedKeyword, .. })
             ));
         }
@@ -1576,9 +1583,9 @@ mod tests {
         let copy = server.input.clone();
         assert!(server.hold(copy).is_err());
         assert_eq!(server.tokens, 1);
-        let mut request = vec![Method::TsExpandExpr as u8];
+        let mut request = GuardedVec::from_slice_in(&[Method::TsExpandExpr as u8], Alloc::global());
         crate::wire::Writer { out: &mut request }.handle(2);
-        assert!(matches!(server.dispatch(&request, &mut Vec::new()), Err(super::ServerError::NoSuchStream { handle: 2, .. })));
+        assert!(matches!(server.dispatch(&request, &mut GuardedVec::new_in(Alloc::global())), Err(super::ServerError::NoSuchStream { handle: 2, .. })));
     }
 
     #[test]
@@ -1590,7 +1597,7 @@ mod tests {
 
     #[test]
     fn balance_respects_shebangs_and_edition_specific_prefixes() {
-        use super::balanced_source;
+        let balanced_source = |text: &str, edition| super::balanced_source(text, edition, Alloc::global());
 
         assert!(balanced_source("#!/bin/tool (\nfn f() {}", Edition::E2021));
         assert!(!balanced_source("#! [cfg(]", Edition::E2021));
@@ -1647,12 +1654,12 @@ mod tests {
         use crate::protocol::Method;
         use crate::wire::{Reader, Writer};
 
-        fn ask(server: &mut Server, method: Method, spans: &[SpanId]) -> Vec<u8> {
-            let mut request = vec![method as u8];
+        fn ask(server: &mut Server, method: Method, spans: &[SpanId]) -> GuardedVec<'static, u8> {
+            let mut request = GuardedVec::from_slice_in(&[method as u8], Alloc::global());
             for &span in spans {
                 Writer { out: &mut request }.handle(span);
             }
-            let mut reply = Vec::new();
+            let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).expect("valid span request");
             assert_eq!(reply[0], 0);
             reply
@@ -1697,7 +1704,8 @@ mod tests {
         let (mut server, alloc) = start_server("input", ProcKind::FnLike);
         let sym = server.sym(text).expect("the literal text fits");
         let span = server.spans.len() as SpanId;
-        let handle = server.hold(vec![Tok::Literal { kind, sym, suffix: None, span }]).expect("the output stream is held");
+        let stream = GuardedVec::from_slice_in(&[Tok::Literal { kind, sym, suffix: None, span }], alloc);
+        let handle = server.hold(stream).expect("the output stream is held");
         server.produce(Some(handle), None, Reads::new_in(alloc), alloc).expect("the output is produced").tokens
     }
 
@@ -1723,11 +1731,11 @@ mod tests {
         pick: impl Fn(&Server) -> SpanId,
     ) -> (Result<String, super::ServerError>, bool) {
         let call = ProcCall { kind, input, attr_args: None, file, call_path };
-        let mut run_input = Vec::new();
+        let mut run_input = GuardedVec::new_in(Alloc::global());
         let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("the server starts");
-        let mut request = vec![method as u8];
+        let mut request = GuardedVec::from_slice_in(&[method as u8], Alloc::global());
         crate::wire::Writer { out: &mut request }.handle(pick(&server));
-        let mut reply = Vec::new();
+        let mut reply = GuardedVec::new_in(Alloc::global());
         let answered = server.dispatch(&request, &mut reply).map(|()| {
             let mut r = crate::wire::Reader::new(&reply);
             assert_eq!(r.u8().expect("the reply's tag"), 0, "an `Ok` reply");

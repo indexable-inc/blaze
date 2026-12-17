@@ -20,10 +20,11 @@
 
 #![blaze::host_glue]
 
-use std::fs::{File, read, read_dir};
+use std::fs::{File, read_dir};
 use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::served::{InPackage, in_package};
 use blaze_expand::ProcKind;
 use blaze_manifest::lock::{Checksum, Lock, LockSource};
@@ -356,11 +357,11 @@ impl FilesHasher {
 /// package by the one package rule (blaze-build-script `served::in_package`); the builder and
 /// blaze walk it alike (`examples/tempo_derives.rs` computes it from the checkout and finds the
 /// builder's module by it).
-pub fn files_digest(files: &mut [(String, Vec<u8>)]) -> String {
+pub fn files_digest<B: core::ops::Deref<Target = [u8]>>(files: &mut [(String, B)]) -> String {
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut hasher = FilesHasher::new();
     for (path, bytes) in files.iter() {
-        hasher.update_file(path.as_str(), bytes.as_slice());
+        hasher.update_file(path.as_str(), bytes);
     }
     blaze_hex::Hex(&hasher.finish()).to_string()
 }
@@ -417,6 +418,15 @@ fn stream_file_into_hasher(
     chunk: &mut [u8],
 ) -> Result<(), IoError> {
     hasher.begin_file(rel_bytes, expected_len);
+    stream_package_file(reader, expected_len, chunk, |bytes| hasher.update_chunk(bytes))
+}
+
+fn stream_package_file(
+    reader: &mut impl Read,
+    expected_len: u64,
+    chunk: &mut [u8],
+    mut consume: impl FnMut(&[u8]),
+) -> Result<(), IoError> {
     let mut total: u64 = 0;
     loop {
         match reader.read(chunk) {
@@ -429,10 +439,10 @@ fn stream_file_into_hasher(
                 if total > expected_len {
                     return Err(IoError::new(
                         ErrorKind::InvalidData,
-                        "file grew while streaming package files digest",
+                        "file grew while reading package contents",
                     ));
                 }
-                hasher.update_chunk(slice);
+                consume(slice);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -441,7 +451,7 @@ fn stream_file_into_hasher(
     if total != expected_len {
         return Err(IoError::new(
             ErrorKind::UnexpectedEof,
-            "file shrank while streaming package files digest",
+            "file shrank while reading package contents",
         ));
     }
     Ok(())
@@ -454,7 +464,7 @@ fn stream_file_into_hasher(
 /// returned 64-byte hex digest in `alloc` with zero per-file heap or frame buffering.
 pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) -> Result<blaze_own::String<A>, ModuleError> {
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files_digest_in frame")))?;
+        .map_err(|error| io_err(dir, IoError::new(ErrorKind::OutOfMemory, error)))?;
     let scratch = blaze_own::Erased::new(&frame);
     let files = with alloc = scratch.handle() { walk_package_entries(dir)? };
     let mut hasher = FilesHasher::new();
@@ -472,17 +482,20 @@ pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) 
 /// to it (`/`-separated): each entry `served::in_package` takes. Fails cleanly on non-UTF-8
 /// filenames instead of corrupting them lossily; callers computing a package's digest should use
 /// [`package_files_digest_in`] directly.
-pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> {
-    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files frame")))?;
-    let scratch = blaze_own::Erased::new(&frame);
-    let files = with alloc = scratch.handle() { walk_package_entries(dir)? };
-    let mut out = Vec::with_capacity(files.len().min(4096));
+pub fn package_files<'a>(dir: &Path) -> Result<GuardedVec<'a, (String, GuardedVec<'a, u8>)>, ModuleError> using alloc: Alloc<'a> {
+    let files = walk_package_entries(dir)?;
+    let mut out = GuardedVec::with_capacity(files.len());
+    let mut chunk = [0u8; 64 * 1024];
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
             .map(str::to_owned)
             .map_err(|error| io_err(path, IoError::new(ErrorKind::InvalidData, format!("non-UTF-8 path in package_files; use package_files_digest_in: {error}"))))?;
-        out.push((at, read(path).map_err(|e| io_err(path, e))?));
+        let mut file = File::open(path).map_err(|e| io_err(path, e))?;
+        let len = file.metadata().map_err(|e| io_err(path, e))?.len();
+        let mut bytes = GuardedVec::new();
+        stream_package_file(&mut file, len, &mut chunk, |part| bytes.extend_from_slice(part))
+            .map_err(|e| io_err(path, e))?;
+        out.push((at, bytes));
     }
     Ok(out)
 }
@@ -793,7 +806,8 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
 
 /// The crate's identity as text: what the module key is the digest of.
 pub fn identity(id: &CrateId<'_>) -> String {
-    let mut features: Vec<&str> = id.features.to_vec();
+    let storage = blaze_own::Erased::new(std::alloc::Global);
+    let mut features = GuardedVec::from_slice_in(id.features, storage.handle());
     features.sort_unstable();
     features.dedup();
     let source = match id.source {
@@ -811,7 +825,7 @@ pub fn identity(id: &CrateId<'_>) -> String {
         id.name,
         id.version,
         id.deps,
-        features.join(","),
+        features.as_slice().join(","),
         // The pinned nightly: the bridge's sources and the std a module is built with.
         blaze_pins::TOOLCHAIN,
         id.compiler,
@@ -834,19 +848,14 @@ pub struct Exported {
     pub helpers: Vec<String>,
 }
 
-/// A module record: its key, its macros and the digest its `wasm-sha256` states. The module's
-/// wasm is NOT held: it is read only by a compile ([`ModuleRecord::wasm`]), on the one load
-/// whose compiled record is missing (host.rs `load_now`), checked against the digest there,
-/// and dropped with the compile. A load from a compiled record (every command after the
-/// first) reads no wasm at all: the record's seal names the digest it was compiled from.
-/// (Before, every command read and hashed every macro crate's wasm and kept it to the end:
-/// 114 MB in 79 blocks on tempo's 2026-11-18 heap log.)
+/// A module's identity, exports and digest. [`ModuleRecord::module_bytes`] reads and
+/// verifies the native library on demand.
 #[derive(Debug)]
 pub struct ModuleRecord {
     pub key: String,
     pub name: String,
     pub version: String,
-    /// The digest of `module.wasm` as `wasm-sha256` states it; [`ModuleRecord::wasm`]
+    /// The digest of the native library. [`ModuleRecord::module_bytes`]
     /// checks the bytes against it when it reads them.
     pub wasm_sha256: String,
     pub macros: Vec<Exported>,
@@ -947,11 +956,6 @@ impl ModuleRecord {
         }
         Ok(bytes)
     }
-
-    /// Alias for [`Self::module_bytes`] preserved for callers using the legacy name.
-    pub fn wasm(&self) -> Result<Vec<u8>, ModuleError> {
-        self.module_bytes()
-    }
 }
 
 /// Why a module could not be had.
@@ -964,7 +968,7 @@ pub enum ModuleError {
     /// The record's wasm is not the bytes its digest names.
     Digest { key: String, held: String, found: String },
     /// A line of `macros` that is not one.
-    Macros { key: String, line: String },
+    Macros { key: String, line: String, index_error: Option<core::num::ParseIntError> },
 }
 
 impl core::fmt::Display for ModuleError {
@@ -978,12 +982,23 @@ impl core::fmt::Display for ModuleError {
             ModuleError::Digest { key, held, found } => {
                 write!(f, "module {key}: its recorded digest says {held}, its {} is {found}", NATIVE_MODULE_FILE)
             }
-            ModuleError::Macros { key, line } => write!(f, "module {key}: `macros` has the line {line:?}, which lists no macro"),
+            ModuleError::Macros { key, line, index_error: Some(error) } => {
+                write!(f, "module {key}: invalid macro index in {line:?}: {error}")
+            }
+            ModuleError::Macros { key, line, index_error: None } => write!(f, "module {key}: `macros` has the line {line:?}, which lists no macro"),
         }
     }
 }
 
-impl core::error::Error for ModuleError {}
+impl core::error::Error for ModuleError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::Macros { index_error: Some(error), .. } => Some(error),
+            Self::Macros { index_error: None, .. } | Self::Missing { .. } | Self::Digest { .. } => None,
+        }
+    }
+}
 
 pub(crate) fn verify_includes(dir: &Path) -> Result<(), ModuleError> {
     crate::include_reads::verify_sidecar(dir).map_err(|error| ModuleError::Io {
@@ -1062,9 +1077,10 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     // Bound both the serialized catalog and the number of owned names it expands into.
     let mut names_left = 65_536usize;
     for line in text("macros", 8 * 1024 * 1024)?.lines() {
-        let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
+        let invalid = |index_error| ModuleError::Macros { key: key.clone(), line: line.to_owned(), index_error };
+        let bad = || invalid(None);
         let mut parts = line.split(' ');
-        let index = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let index = parts.next().ok_or_else(bad)?.parse().map_err(|error| invalid(Some(error)))?;
         let kind = match parts.next() {
             Some("derive") => ProcKind::Derive,
             Some("attr") => ProcKind::Attr,
@@ -1603,8 +1619,8 @@ mod header_tests {
         assert_eq!(files_digest(&mut unsorted), oracle);
 
         // `package_files` + `files_digest` must match oracle.
-        let mut collected = package_files(&dir).expect("package_files");
-        assert_eq!(files_digest(&mut collected), oracle);
+        let mut collected = with alloc = alloc { package_files(&dir).expect("package_files") };
+        assert_eq!(files_digest(collected.as_mut_slice()), oracle);
 
         // `FilesHasher::finish_hex_in` and `package_files_digest_in` must match oracle as well.
         let mut hasher = FilesHasher::new();
@@ -1646,8 +1662,8 @@ mod header_tests {
             oracle,
             "package_files_digest_in must sort and hash colliding non-UTF-8 names by raw relative bytes"
         );
-        // Legacy UTF-8 `package_files` refuses non-UTF-8 names loudly instead of corrupting them lossily.
-        assert!(package_files(&dir).is_err(), "package_files must refuse non-UTF-8 paths instead of lossy replacement");
+        let files = with alloc = alloc { package_files(&dir) };
+        assert!(files.is_err(), "package_files must refuse non-UTF-8 paths instead of lossy replacement");
         let _ = fs::remove_dir_all(&dir);
     }
 

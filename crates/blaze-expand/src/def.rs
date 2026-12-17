@@ -135,6 +135,8 @@ pub struct DefinitionRecords<'a> {
 pub enum DefinitionError {
     /// A token stream's record does not read.
     Stream(RecordError),
+    /// The definition's procedural macro name or helper names could not be stored.
+    Names { item: ItemKey, error: StreamError },
     /// The records disagree: `what` says how (a stream given that the head does not name, or
     /// one whose digest is not the head's, a content hash that is not of what was read).
     Mismatch { item: ItemKey, what: &'static str },
@@ -144,6 +146,7 @@ impl fmt::Display for DefinitionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DefinitionError::Stream(error) => write!(f, "a macro's token stream record: {error}"),
+            DefinitionError::Names { item, error } => write!(f, "storing names of macro {:x}: {error}", item.0),
             DefinitionError::Mismatch { item, what } => {
                 write!(f, "the records of macro {:x} are not one definition: {what}", item.0)
             }
@@ -324,7 +327,7 @@ impl<'a> MacroDefinition<'a> {
             at,
             alloc,
         )
-        .map_err(|_| mismatch("macro names exceed the name table limit"))?
+        .map_err(|error| DefinitionError::Names { item: head.item, error })?
         .with_dollar_crate(head.dollar_crate);
         if def.transparency != head.transparency {
             return Err(mismatch("a transparency that is not the written one or the kind's"));

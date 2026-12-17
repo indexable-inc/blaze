@@ -198,12 +198,22 @@ pub type Answer<T> = Result<Result<T, Errno>, Stop>;
 pub trait System {
     fn args(&mut self) -> Result<(&[u8], usize), Stop>;
     fn environ(&mut self) -> Result<(&[u8], usize), Stop>;
-    fn clock_res(&mut self, id: u32) -> Answer<u64>;
-    fn clock_time(&mut self, id: u32, fuel_left: Option<u64>) -> Answer<u64>;
-    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop>;
+    // Both sandboxes expose deterministic clocks and entropy.
+    fn clock_res(&mut self, _id: u32) -> Answer<u64> {
+        Ok(Ok(1))
+    }
+    fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
+        Ok(Ok(0))
+    }
+    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
+        into.fill(0);
+        Ok(())
+    }
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize>;
     fn read(&mut self, fd: u32, into: &mut [u8]) -> Answer<usize>;
-    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype>;
+    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
+        Ok(self.fd_stat(fd)?.map(|stat| stat.filetype))
+    }
     fn fd_fdstat(&mut self, fd: u32) -> Answer<Fdstat> {
         Ok(self.fd_filetype(fd)?.map(|filetype| Fdstat {
             filetype,
@@ -211,13 +221,17 @@ pub trait System {
             rights_inheriting: u64::MAX,
         }))
     }
-    fn set_fd_flags(&mut self, fd: u32, flags: u32) -> Answer<()>;
+    fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
+        Ok(Ok(()))
+    }
     fn close(&mut self, fd: u32) -> Answer<()>;
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Answer<u64>;
     fn fd_stat(&mut self, fd: u32) -> Answer<Filestat>;
     fn open(&mut self, at: u32, path: &[u8], how: Open) -> Answer<u32>;
     fn path_stat(&mut self, at: u32, path: &[u8], follow: bool) -> Answer<Filestat>;
-    fn readlink(&mut self, at: u32, path: &[u8]) -> Answer<Vec<u8>>;
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
+        Ok(Err(Errno::INVAL))
+    }
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>>;
     fn poll_oneoff(&mut self) -> Stop;
     fn exit(&mut self, code: u32) -> Stop;
@@ -275,42 +289,9 @@ pub(crate) fn seek(pos: &mut u64, size: u64, offset: i64, whence: u32) -> Answer
     Ok(Ok(*pos))
 }
 
-/// Both sandboxes expose deterministic clocks and entropy and hide link targets.
-/// Keep these policies local to their implementations of System.
-macro_rules! sandbox_methods {
-    ($slots:ident) => {
-        fn clock_res(&mut self, _id: u32) -> Answer<u64> {
-            Ok(Ok(1))
-        }
-
-        fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
-            Ok(Ok(0))
-        }
-
-        fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
-            into.fill(0);
-            Ok(())
-        }
-
-        fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
-            Ok(self.fd_stat(fd)?.map(|stat| stat.filetype))
-        }
-
-        fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
-            Ok(Ok(()))
-        }
-
-        fn close(&mut self, fd: u32) -> Answer<()> {
-            let slot = $crate::vfs::slot_mut(&mut self.$slots, fd);
-            Ok(slot.and_then(Option::take).map(|_| ()).ok_or(Errno::BADF))
-        }
-
-        fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
-            Ok(Err(Errno::INVAL))
-        }
-    };
+pub(crate) fn close<T>(slots: &mut [Option<T>], fd: u32) -> Answer<()> {
+    Ok(slot_mut(slots, fd).and_then(Option::take).map(|_| ()).ok_or(Errno::BADF))
 }
-pub(crate) use sandbox_methods;
 
 /// NUL-terminated UTF-8 names accepted by the comptime directory protocol.
 #[cfg(feature = "runtime")]

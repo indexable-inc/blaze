@@ -18,8 +18,8 @@ enum Derive {
     Unaligned,
 }
 
-pub(crate) struct ZerocopyPlan {
-    adt: ParsedAdt,
+pub(crate) struct ZerocopyPlan<'a> {
+    adt: ParsedAdt<'a>,
     derive: Derive,
     patch: u32,
     packed_one: bool,
@@ -52,11 +52,11 @@ fn sized_tail(stream: &TokenStream<'_>, start: usize, end: usize, ty: &str) -> b
     }
 }
 
-pub(crate) fn plan_zerocopy(
-    stream: &TokenStream<'_>,
+pub(crate) fn plan_zerocopy<'a>(
+    stream: &TokenStream<'a>,
     macro_name: &str,
     version: Option<&str>,
-) -> Result<ZerocopyPlan, Declined> {
+) -> Result<ZerocopyPlan<'a>, Declined> {
     let derive = match macro_name {
         "FromBytes" => Derive::FromBytes,
         "IntoBytes" => Derive::IntoBytes,
@@ -80,7 +80,7 @@ pub(crate) fn plan_zerocopy(
     {
         return Err(Declined::Attribute);
     }
-    if adt.variants.iter().flat_map(|variant| &variant.fields).any(|field| {
+    if adt.variants.iter().flat_map(|variant| variant.fields.iter()).any(|field| {
         (field.ty_range.0..field.ty_range.1).any(|at| {
             is_ident(stream, at, "Self") || is_punct(stream, at, '!') || is_punct(stream, at, '#')
         })
@@ -136,7 +136,7 @@ pub(crate) fn plan_zerocopy(
     Ok(ZerocopyPlan { adt, derive, patch, packed_one, needs_padding_check, known_layout_repr_c })
 }
 
-pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
+pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan<'_>) -> String {
     let ZerocopyPlan { adt, derive, patch, packed_one, needs_padding_check, known_layout_repr_c } = plan;
     let name = &adt.name;
     let impl_generics = adt.impl_generics(None);
@@ -148,7 +148,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         Derive::KnownLayout => None,
         Derive::Unaligned => (!*packed_one).then_some("Unaligned"),
     };
-    let fields = || adt.variants.iter().flat_map(|variant| &variant.fields);
+    let fields = || adt.variants.iter().flat_map(|variant| variant.fields.iter());
     let mut bounds = adt.where_predicates.clone();
     if let Some(field_trait) = field_trait {
         for field in fields() {

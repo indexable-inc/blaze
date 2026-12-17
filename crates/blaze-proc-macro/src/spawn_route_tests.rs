@@ -221,15 +221,13 @@ fn a_missing_program_is_not_found_and_its_absence_is_read() {
     assert!(stop.0.contains("rebuild the module"), "{}", stop.0);
 }
 
-fn decoded(env_clear: bool, env_ops: &[(bool, &str, &str)]) -> Decoded {
-    Decoded {
-        argv: vec!["perl".to_owned()],
-        env_clear,
-        env_ops: env_ops.iter().map(|(set, name, value)| (*set, (*name).to_owned(), (*value).to_owned())).collect(),
-        cwd: None,
-        stdin: Vec::new(),
-        modes: [2, 2],
-    }
+fn decoded<'w>(env_clear: bool, env_ops: &[(bool, &'w str, &'w str)]) -> Decoded<'w> {
+    let alloc = blaze_own::Alloc::global();
+    let mut argv = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+    argv.push("perl");
+    let mut operations = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+    operations.extend_from_iter(env_ops.iter().copied());
+    Decoded { argv, env_clear, env_ops: operations, cwd: None, stdin: &[], modes: [2, 2] }
 }
 
 fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -240,20 +238,21 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 /// order; the result sorted by name.
 #[test]
 fn child_env_follows_command_semantics() {
+    let alloc = blaze_own::Alloc::global();
     let parent = pairs(&[("B", "2"), ("A", "1")]);
     assert_eq!(
-        child_env(&pairs(&[("A", "first"), ("B", "old"), ("A", "last")]), &decoded(false, &[(false, "B", ""), (true, "B", "new")])),
-        pairs(&[("A", "last"), ("B", "new")]),
+        child_env(&pairs(&[("A", "first"), ("B", "old"), ("A", "last")]), &decoded(false, &[(false, "B", ""), (true, "B", "new")]), alloc).as_slice(),
+        &[("A", "last"), ("B", "new")],
     );
-    assert_eq!(child_env(&parent, &decoded(false, &[])), pairs(&[("A", "1"), ("B", "2")]), "inherited, sorted");
+    assert_eq!(child_env(&parent, &decoded(false, &[]), alloc).as_slice(), &[("A", "1"), ("B", "2")], "inherited, sorted");
     assert_eq!(
-        child_env(&parent, &decoded(false, &[(true, "C", "3"), (true, "A", "9"), (false, "B", "")])),
-        pairs(&[("A", "9"), ("C", "3")]),
+        child_env(&parent, &decoded(false, &[(true, "C", "3"), (true, "A", "9"), (false, "B", "")]), alloc).as_slice(),
+        &[("A", "9"), ("C", "3")],
         "set inserts, set replaces, unset removes"
     );
-    assert_eq!(child_env(&parent, &decoded(true, &[(true, "Z", "1"), (false, "Z", ""), (true, "Y", "2")])), pairs(&[("Y", "2")]), "cleared first, then in order");
-    assert_eq!(child_env(&parent, &decoded(false, &[(true, "X", "1"), (true, "X", "2")])), pairs(&[("A", "1"), ("B", "2"), ("X", "2")]), "the later set wins");
-    assert_eq!(child_env(&parent, &decoded(false, &[(false, "Q", "")])), pairs(&[("A", "1"), ("B", "2")]), "unsetting an absent name is nothing");
+    assert_eq!(child_env(&parent, &decoded(true, &[(true, "Z", "1"), (false, "Z", ""), (true, "Y", "2")]), alloc).as_slice(), &[("Y", "2")], "cleared first, then in order");
+    assert_eq!(child_env(&parent, &decoded(false, &[(true, "X", "1"), (true, "X", "2")]), alloc).as_slice(), &[("A", "1"), ("B", "2"), ("X", "2")], "the later set wins");
+    assert_eq!(child_env(&parent, &decoded(false, &[(false, "Q", "")]), alloc).as_slice(), &[("A", "1"), ("B", "2")], "unsetting an absent name is nothing");
 }
 
 #[test]
@@ -266,10 +265,10 @@ fn cargo_version_respects_inherited_output_and_consumes_exactly_one_request() {
     assert!(sandbox.stdout.starts_with(b"cargo "));
     assert_eq!(sandbox.reply.as_slice(), &[0u8; 12]);
     request.push(1);
-    assert!(crate::spawn_route::decode_full(&request).is_err());
+    assert!(crate::spawn_route::decode_full(&request, blaze_own::Alloc::global()).is_err());
     let mut invalid = shim(&["cargo"], false, &[], None, b"", [2, 2]);
     invalid[4 + 4 + "cargo".len()] = 2;
-    assert!(crate::spawn_route::decode_full(&invalid).is_err());
+    assert!(crate::spawn_route::decode_full(&invalid, blaze_own::Alloc::global()).is_err());
 }
 
 /// The oracle: `perl` in a build with no executor is refused, never deferred (a deferred

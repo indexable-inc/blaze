@@ -258,18 +258,18 @@ const AUDITED_SOURCES: &[(&str, &str, &str)] = &[
 /// Apply a patch to an opened package under the same default-environment and
 /// pinned-compiler conditions as the archive path. Read includes and compiler
 /// probe sources from that same verified package snapshot.
-pub fn try_patch_source(
+pub fn try_patch_source<'snapshot>(
     input: &BuildScriptPatchInput<'_>,
     source: &[u8],
-    sibling: impl Fn(&str) -> Option<Vec<u8>>,
+    sibling: impl Fn(&str) -> Option<&'snapshot [u8]>,
 ) -> Option<BuildScriptPatchOutput> {
     try_patch_digest(input, &blaze_sha256::digest(source), sibling)
 }
 
-pub(crate) fn try_patch_digest(
+pub(crate) fn try_patch_digest<'snapshot>(
     input: &BuildScriptPatchInput<'_>,
     digest: &[u8; 32],
-    sibling: impl Fn(&str) -> Option<Vec<u8>>,
+    sibling: impl Fn(&str) -> Option<&'snapshot [u8]>,
 ) -> Option<BuildScriptPatchOutput> {
     let name = input.crate_name;
     let &(_, _, recipe) = AUDITED_SOURCES.iter().find(|&&(krate, hash, _)| {
@@ -282,7 +282,7 @@ pub(crate) fn try_patch_digest(
     // A known build.rs can still compile arbitrary code through include! or
     // change a probe's outcome if its sibling was replaced.
     let verified = |path: &str, hashes: &[&str]| {
-        let digest = blaze_sha256::digest(&sibling(path)?);
+        let digest = blaze_sha256::digest(sibling(path)?);
         hashes.iter().any(|hash| blaze_hex::is_encoding(hash, &digest)).then_some(())
     };
     if name == "crossbeam-utils" {

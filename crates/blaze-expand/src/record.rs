@@ -141,6 +141,10 @@ pub const EXPANSION_SCHEMA: SchemaHash = blaze_format::schema_of(&[
 pub enum RecordError {
     /// Could not allocate aligned storage for a kept entry's embedded token record.
     AlignmentCopy(blaze_own::AllocFailure),
+    /// A column could not be reconstructed in the caller's allocation.
+    Allocation { column: RecordColumn, at: usize, error: blaze_own::AllocFailure },
+    /// The set did not supply the requested entry's column.
+    Kept { column: RecordColumn, index: usize, error: crate::kept::KeptError },
     /// Not a buffer of [`EXPANSION_SCHEMA`], or its root does not check.
     Format(FormatError),
     /// The entry at byte `at` of `column` is not one this crate writes: `what` says why.
@@ -167,6 +171,8 @@ impl fmt::Display for RecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RecordError::AlignmentCopy(error) => write!(f, "aligning a kept expansion's token record: {error}"),
+            RecordError::Allocation { column, at, error } => write!(f, "allocating {column:?} at byte {at}: {error}"),
+            RecordError::Kept { column, index, error } => write!(f, "reading {column:?} for kept entry {index}: {error}"),
             RecordError::Format(error) => write!(f, "an expansion record: {error}"),
             RecordError::Invalid { column, at, what } => {
                 write!(f, "an expansion record's {column:?} column, at byte {at}: {what}")
@@ -1009,7 +1015,9 @@ fn read_tokens_in<'a>(
                 what: "a context the table already holds",
             });
         }
-        nodes.try_push(ctx).map_err(|_| contexts.bad("context table allocation failed"))?;
+        nodes.try_push(ctx).map_err(|failure| RecordError::Allocation {
+            column: RecordColumn::Contexts, at, error: failure.why,
+        })?;
     }
     for word in words.chunks_exact(4) {
         let entries = r.col(RecordColumn::Tokens);

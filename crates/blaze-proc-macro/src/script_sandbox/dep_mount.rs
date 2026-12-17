@@ -429,6 +429,10 @@ pub enum DepViewError {
     Climbs { links: String, key: String, path: String },
     /// A member producer's workspace, for a reader not served that same workspace folder.
     OtherWorkspace { links: String },
+    /// A member tree could not be captured for an external reader.
+    Snapshot { links: String, path: String, why: String },
+    /// A directory entry cannot be represented in a script path.
+    EntryName { links: String, directory: String, error: core::str::Utf8Error },
     /// A path under the producer's `OUT_DIR`, whose files include one its record names and does
     /// not hold (a native script's, in the home's file area): serving that folder from the
     /// file area is not built, and it is never served without the file (rule 3).
@@ -458,6 +462,8 @@ impl fmt::Display for DepViewError {
                 f,
                 "the `links = \"{links}\"` package is a workspace member whose paths name its workspace, and this script is not served that workspace (decision D96 (5))"
             ),
+            DepViewError::Snapshot { links, path, why } => write!(f, "cannot snapshot `{path}` for `links = \"{links}\"`: {why}"),
+            DepViewError::EntryName { links, directory, error } => write!(f, "invalid entry name under `{directory}` for `links = \"{links}\"`: {error}"),
             DepViewError::StoredOut { links, file } => write!(
                 f,
                 "a `links = \"{links}\"` path names that package's OUT_DIR, whose file `{file}` is a stored file of its record (in the home's file area, not held in the record): serving a stored file to a dependent's build script is not built, so it is refused (rule 3)"
@@ -539,7 +545,9 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
     let mut values = GuardedVec::with_capacity(deps.len().min(4096));
     let mut serve = Scratch::new();
     for dep in deps {
-        let direct = find(producers, dep.links).map_err(|_| DepViewError::NoProducer { links: dep.links.to_owned(), key: dep.key.to_owned() })?;
+        let direct = producers.iter().find(|(name, _)| *name == dep.links)
+            .map(|(_, producer)| *producer)
+            .ok_or_else(|| DepViewError::NoProducer { links: dep.links.to_owned(), key: dep.key.to_owned() })?;
         // The direct producer first, then each script upstream of it in `links` order (brief
         // S1b: a producer may forward an upstream script's paths): the first whose `OUT_DIR`
         // or tree holds the value serves it. Under none: `Outside`, naming this pair.
@@ -581,7 +589,12 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
     if dir.is_empty() {
         return Err(other());
     }
-    let base = RealRoot::resolve(&root.path().join(dir)).map_err(|_| other())?;
+    let snapshot = |rel: &str, why: String| DepViewError::Snapshot {
+        links: links.to_owned(),
+        path: if rel.is_empty() { dir.to_owned() } else { format!("{dir}/{rel}") },
+        why,
+    };
+    let base = RealRoot::resolve(&root.path().join(dir)).map_err(|error| snapshot("", error.to_string()))?;
     if !base.path().starts_with(root.path()) || base.path() == root.path() {
         return Err(other());
     }
@@ -591,21 +604,23 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
     let mut total_bytes: usize = 0;
     let mut stack = Scratch::new();
     stack.push(guard(CapString::new(), alloc));
-    let outside = |rel: &str| DepViewError::Outside {
-        links: links.to_owned(),
-        key: "tree".into(),
-        path: format!("{dir}/{rel}"),
+    let fault = |rel: &str, why: super::TreeFault| match why {
+        super::TreeFault::Outside(_) => DepViewError::Outside {
+            links: links.to_owned(),
+            key: "tree".into(),
+            path: format!("{dir}/{rel}"),
+        },
+        super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => snapshot(rel, why.to_string()),
     };
     while let Some(rel_dir) = stack.pop() {
-        let Some(Node::Folder(entries)) = tree.node(rel_dir.0.as_str()).map_err(|why| match why {
-            super::TreeFault::Outside(_) => outside(rel_dir.0.as_str()),
-            super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
-        })?
-        else {
-            return Err(other());
+        let parent = rel_dir.0.as_str();
+        let Some(Node::Folder(entries)) = tree.node(parent).map_err(|why| fault(parent, why))? else {
+            return Err(snapshot(parent, "expected a directory".into()));
         };
         for (raw_name, kind) in entries {
-            let name = core::str::from_utf8(&raw_name).map_err(|_| other())?;
+            let name = core::str::from_utf8(&raw_name).map_err(|error| DepViewError::EntryName {
+                links: links.to_owned(), directory: format!("{dir}/{parent}"), error,
+            })?;
             if name == ".git" || name == "target" {
                 continue;
             }
@@ -618,25 +633,25 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
             if kind == Filetype::Directory {
                 // Directory symlinks can lead back to an ancestor even in an empty tree.
                 if directories >= MAX_MEMBER_MOUNT_FILES {
-                    return Err(other());
+                    return Err(snapshot(rel.0.as_str(), format!("directory limit {MAX_MEMBER_MOUNT_FILES} exceeded")));
                 }
                 directories += 1;
                 stack.push(rel);
             } else if kind == Filetype::RegularFile {
                 if files.len() >= MAX_MEMBER_MOUNT_FILES {
-                    return Err(other());
+                    return Err(snapshot(rel.0.as_str(), format!("file limit {MAX_MEMBER_MOUNT_FILES} exceeded")));
                 }
-                let (path, _) = super::disk_node(&base, rel.0.as_str(), blaze_own::planted::NoPlant).map_err(|why| match why {
-                    super::TreeFault::Outside(_) => outside(rel.0.as_str()),
-                    super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
-                })?.ok_or_else(other)?;
-                let (file, meta) = crate::include_reads::open_artifact(&path).map_err(|_| other())?;
-                let size = usize::try_from(meta.len()).map_err(|_| other())?;
+                let name = rel.0.as_str();
+                let (path, _) = super::disk_node(&base, name, blaze_own::planted::NoPlant)
+                    .map_err(|why| fault(name, why))?
+                    .ok_or_else(|| snapshot(name, "file disappeared".into()))?;
+                let (file, meta) = crate::include_reads::open_artifact(&path).map_err(|error| snapshot(name, format!("open: {error}")))?;
+                let size = usize::try_from(meta.len()).map_err(|error| snapshot(name, format!("length {}: {error}", meta.len())))?;
                 if size > MAX_MEMBER_MOUNT_BYTES - total_bytes {
-                    return Err(other());
+                    return Err(snapshot(name, format!("byte limit {MAX_MEMBER_MOUNT_BYTES} exceeded")));
                 }
                 total_bytes += size;
-                let bytes = crate::include_reads::read_bytes(file, &meta).map_err(|_| other())?;
+                let bytes = crate::include_reads::read_bytes(file, &meta).map_err(|error| snapshot(name, format!("read: {error}")))?;
                 let mut full = guard(CapString::new(), alloc);
                 full.0.push_str(dir);
                 full.0.push('/');
@@ -676,10 +691,6 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
     };
     let parts = at.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
     Ok(Mounted { parts, links: links.to_owned(), served })
-}
-
-fn find<'p>(producers: &[(&str, &'p DepProducer)], links: &str) -> Result<&'p DepProducer, DepViewError> {
-    producers.iter().find(|(name, _)| *name == links).map(|(_, producer)| *producer).ok_or_else(|| DepViewError::NoProducer { links: links.to_owned(), key: String::new() })
 }
 
 /// The digest of what `mounts` serve: each mount's place and, when keyed, every file's path

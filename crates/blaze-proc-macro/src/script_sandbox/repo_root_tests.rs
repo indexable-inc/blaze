@@ -167,8 +167,8 @@ fn a_git_dependency_s_tree_is_its_repository_with_each_submodule_at_its_gitlink(
 
     let (tree, root) = fetched_tree(&view, "crates/flecs-c", commit, &[flecs], alloc).expect("the repository's tree");
     assert_eq!(root.seen().to_string(), "/repo/crates/flecs-c");
-    assert_eq!(tree.file("vendor/flecs/distr/flecs.c").as_deref(), Some(FLECS_C));
-    assert_eq!(tree.file("crates/flecs-c/build.rs").as_deref(), Some(b"fn main() {}\n".as_slice()));
+    assert_eq!(tree.file_bytes("vendor/flecs/distr/flecs.c").expect("vendor source").as_deref(), Some(FLECS_C));
+    assert_eq!(tree.file_bytes("crates/flecs-c/build.rs").expect("member script").as_deref(), Some(b"fn main() {}\n".as_slice()));
 
     let other = Populated { path: "vendor/flecs", view: PackView::open(&other_bytes).expect("another record") };
     let refused = fetched_tree(&view, "crates/flecs-c", commit, &[other], alloc).err().expect("another commit's record");
@@ -185,5 +185,5 @@ fn a_git_dependency_s_tree_is_its_repository_with_each_submodule_at_its_gitlink(
 
     let (crate_tree, crate_root) = fetched_tree(&view, "", None, &[], alloc).expect("a crate's tree");
     assert_eq!(crate_root, ScriptRoot::package());
-    assert!(crate_tree.file("crates/flecs-c/build.rs").is_some());
+    assert!(crate_tree.file_bytes("crates/flecs-c/build.rs").expect("crate script").is_some());
 }

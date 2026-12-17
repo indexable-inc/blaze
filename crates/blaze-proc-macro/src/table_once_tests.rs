@@ -83,7 +83,7 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
 
     // Oracle: the pending row's bytes are the one encoding's, and decode back to the run.
     let pending = results.pending(&store).unwrap_or_else(|error| panic!("pending: {error}"));
-    let row = pending.rows.iter().find(|row| row.key == base).expect("the row is pending");
+    let row = pending.rows.0.iter().find(|row| row.key == base).expect("the row is pending");
     let whole = row_bytes(&produced).expect("keepable");
     let (list, answer) = whole.split_at(row.list.0.len());
     assert!(list == row.list.0.as_slice() && answer == row.answer.0.as_slice(), "the row's bytes are not row_bytes'");

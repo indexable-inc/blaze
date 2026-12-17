@@ -556,12 +556,14 @@ fn multiversion_is_total_and_preserves_input_origins() {
     assert!(!total_macro_archive("multiversion_no_op", "1.0.0", "changed"));
     let label = "multiversion_no_op 1.0.0";
     assert!(!super::supports_proc_macro_version("multiversion_no_op", "1.0.0"));
-    assert!(patched_module_exports("multiversion_no_op").is_none());
-    let exports = patched_module_exports(label).expect("synthetic exports");
+    let shared = heap().shared();
+    assert!(patched_module_exports("multiversion_no_op", shared).is_none());
+    let exports = patched_module_exports(label, shared).expect("synthetic exports");
+    let exports = exports.0.as_slice();
     assert_eq!(exports.len(), 1);
     assert_eq!(exports[0].name, "multiversion");
     assert_eq!(exports[0].kind, ProcKind::Attr);
-    assert!(patched_module_exports("multiversion_no_op 1.0.1").is_none());
+    assert!(patched_module_exports("multiversion_no_op 1.0.1", shared).is_none());
     let alloc = heap().alloc();
     // Consumer spelling cannot prove which package implements the attribute.
     for source in [
