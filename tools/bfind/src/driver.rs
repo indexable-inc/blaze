@@ -13,7 +13,6 @@
 //! - **Bounded progress** (rule 18): hard caps on `max_dirs`, `max_files`, `max_depth`,
 //!   `max_file_size`, and wall-clock `timeout_ms`.
 
-use core::fmt::Write as _;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs;
@@ -29,11 +28,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bfind_extract::{
-    CodeLang, DEFAULT_MAX_SYMBOLS, PdfLimits, extract_code_symbols, extract_image_metadata,
+    CodeLang, DEFAULT_MAX_SYMBOLS, MediaError, PdfLimits, extract_code_symbols, extract_image_metadata,
     extract_pdf, extract_video_metadata, format_timestamp_ms, parse_subtitles,
 };
+use bfind_expr::GuardedVec;
 use blaze_own::cap::BrandedVec;
-use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString};
 use blaze_sys::posix::io::{
     CWD, LockOp, OpenFlags, OwnedFd, close, flock, openat, pread, pwrite,
 };
@@ -45,6 +45,7 @@ use bfind::expr_bridge::{
     CompiledQuery, DocEvalContext, eval_query_on_doc, extract_source_line, find_matching_symbols,
     is_image_ext, is_pdf_ext, is_subtitle_ext, is_video_ext,
 };
+use bfind::format::Output;
 use bfind::gpu_search::{
     extract_visual_descriptor, rank_similar_via_gpu, screen_trigram_bloom_via_gpu,
 };
@@ -290,7 +291,7 @@ pub fn parallel_walk(
     compiled: &CompiledQuery<'static>,
     cfg: WalkConfig,
     alloc: SharedAlloc<'static>,
-) -> Result<(OwnVec<Candidate<'static>, SharedAlloc<'static>>, CorpusStats), String> {
+) -> Result<(GuardedVec<'static, Candidate<'static>>, CorpusStats), String> {
     let root_cstr = path_to_cstring(root)?;
     let root_owned = open_dir_fd(CWD, &root_cstr)
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
@@ -376,7 +377,7 @@ pub fn parallel_walk(
 
         close(root_owned).map_err(|e| format!("{}: cannot close search root: {e}", root.display()))?;
 
-        let mut merged_cands = OwnVec::new_in(alloc);
+        let mut merged_cands = GuardedVec::new_in(alloc);
         let mut merged_stats = CorpusStats::default();
         let batches = worker_results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         let total_cap: usize = batches.iter().map(|(v, _)| v.len()).sum();
@@ -447,7 +448,7 @@ fn read_and_extract_snippets(
     read_buf: &mut Vec<u8>,
     pbuf: &mut [u8; 4096],
     alloc: SharedAlloc<'static>,
-) -> Option<OwnVec<bfind::simd_scan::Snippet<'static>, SharedAlloc<'static>>> {
+) -> Option<GuardedVec<'static, bfind::simd_scan::Snippet<'static>>> {
     let want = usize::try_from(file_size.min(max_file_size)).ok()?;
     let filled = read_file_at_fd_into(root_fd, rel_path, ReadSize::Prefix(want), read_buf, pbuf)?;
     let data = read_buf.get(..filled)?;
@@ -465,7 +466,7 @@ fn scan_with_snippets<'a>(
     query: &Query<'_>,
     alloc: SharedAlloc<'a>,
 ) -> Option<ContentScan<'a>> {
-    let scan = scan_content(bytes, query, 2, alloc)?;
+    let scan = rich_output(rel_path, scan_content(bytes, query, 2, alloc))??;
     if let Some(error) = scan.snippet_error {
         crate::report(format_args!("warning: {rel_path}: incomplete match snippets: {error}"));
     }
@@ -479,10 +480,10 @@ fn claim_visit(visited: &AtomicU64, limit: u64) -> bool {
     }).is_ok()
 }
 
-// Ranking and incremental indexing consume allocator-owning vectors. Drain
+// Ranking and incremental indexing take guarded output vectors. Drain
 // scoped worker buffers in insertion order without cloning the records.
 fn merge_records<T>(
-    target: &mut OwnVec<T, SharedAlloc<'static>>,
+    target: &mut GuardedVec<'static, T>,
     source: &mut BrandedVec<'_, T>,
 ) -> Result<(), blaze_own::AllocFailure> {
     target.try_reserve(source.len())?;
@@ -605,7 +606,7 @@ fn process_directory<'id>(
                     content: None,
                     extra_score,
                     extra_boost: 1.0,
-                    meta_snippets: OwnVec::new_in(alloc),
+                    meta_snippets: GuardedVec::new_in(alloc),
                 }).is_err() {
                     shared.record_limit("cannot allocate directory candidate");
                     return;
@@ -779,7 +780,13 @@ fn load_ignores(
     if !has_gitignore && !has_dot_ignore {
         return Ok(inherited);
     }
-    let mut stack = inherited;
+    let mut stack = match Arc::try_unwrap(inherited) {
+        Ok(stack) => stack,
+        Err(shared) => shared.try_clone_in(alloc).map_err(|error| {
+            crate::report(format_args!("{prefix}: cannot clone ignore rules: {error}"));
+            "cannot clone ignore rules"
+        })?,
+    };
     let files: [(bool, &[u8]); 2] = [(has_gitignore, b".gitignore\0"), (has_dot_ignore, b".ignore\0")];
     for (present, name) in files {
         if present {
@@ -789,12 +796,12 @@ fn load_ignores(
             if bytes.len() > MAX_GITIGNORE_BYTES {
                 return Err("ignore file exceeds 128 KiB");
             }
-            if !Arc::make_mut(&mut stack).push_gitignore_bytes(prefix, &bytes, alloc) {
+            if !stack.push_gitignore_bytes(prefix, &bytes, alloc) {
                 return Err("cannot allocate ignore rules");
             }
         }
     }
-    Ok(stack)
+    Ok(Arc::new(stack))
 }
 
 fn read_small_file_at(dir_fd: Fd, sys_path: SysPath<'_>, cap: usize) -> Option<Vec<u8>> {
@@ -1649,7 +1656,7 @@ struct WorkerFile {
 struct BuildBatch<'id> {
     dirs: Vec<WorkerDir>,
     files: Vec<WorkerFile>,
-    trigrams: OwnVec<u16, SharedAlloc<'static>>,
+    trigrams: GuardedVec<'static, u16>,
     cands: BrandedVec<'id, Candidate<'static>>,
     stats: CorpusStats,
     files_read: u64,
@@ -1691,7 +1698,7 @@ pub fn parallel_walk_and_build_index(
     cfg: WalkConfig,
     index_path: &Path,
     alloc: SharedAlloc<'static>,
-) -> Result<(OwnVec<Candidate<'static>, SharedAlloc<'static>>, CorpusStats, IndexBuildStats), String> {
+) -> Result<(GuardedVec<'static, Candidate<'static>>, CorpusStats, IndexBuildStats), String> {
     let root_cstr = path_to_cstring(root)?;
     let root_owned = open_dir_fd(CWD, &root_cstr)
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
@@ -1742,7 +1749,7 @@ pub fn parallel_walk_and_build_index(
                     let batch = BuildBatch {
                         dirs: Vec::with_capacity(1024),
                         files: Vec::with_capacity(4096),
-                        trigrams: OwnVec::new_in(alloc),
+                        trigrams: GuardedVec::new_in(alloc),
                         cands: BrandedVec::new(),
                         stats: CorpusStats::default(),
                         files_read: 0,
@@ -1791,7 +1798,7 @@ pub fn parallel_walk_and_build_index(
         let mut builder = IndexBuilder::new(root_hash, idx_cfg, walk_started_secs, alloc);
         builder.reserve_hint(total_dirs, total_files, total_tris);
 
-        let mut merged_cands = OwnVec::new_in(alloc);
+        let mut merged_cands = GuardedVec::new_in(alloc);
         merged_cands.try_reserve(total_cands).map_err(|e| format!("cannot allocate index candidates: {e}"))?;
         let mut merged_stats = CorpusStats::default();
         let mut total_files_read = 0u64;
@@ -1986,7 +1993,7 @@ fn process_directory_for_build<'id>(
                         content: None,
                         extra_score,
                         extra_boost: 1.0,
-                        meta_snippets: OwnVec::new_in(alloc),
+                        meta_snippets: GuardedVec::new_in(alloc),
                     }).is_err() {
                         shared.record_limit("cannot allocate directory candidate");
                         return;
@@ -2273,7 +2280,7 @@ pub fn incremental_refresh_index(
     cfg: WalkConfig,
     index_path: &Path,
     alloc: SharedAlloc<'static>,
-) -> Result<(OwnVec<u8, SharedAlloc<'static>>, IndexBuildStats), String> {
+) -> Result<(GuardedVec<'static, u8>, IndexBuildStats), String> {
     let root_cstr = path_to_cstring(root)?;
     let root_owned = open_dir_fd(CWD, &root_cstr)
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
@@ -2361,11 +2368,11 @@ pub fn incremental_refresh_index(
         let total_kept: usize = batches.iter().map(|b| b.kept.len()).sum();
         let total_changed: usize = batches.iter().map(|b| b.changed.len()).sum();
 
-        let mut all_dirs = OwnVec::new_in(alloc);
+        let mut all_dirs = GuardedVec::new_in(alloc);
         all_dirs.try_reserve(total_dirs).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
-        let mut all_kept = OwnVec::new_in(alloc);
+        let mut all_kept = GuardedVec::new_in(alloc);
         all_kept.try_reserve(total_kept).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
-        let mut all_changed = OwnVec::new_in(alloc);
+        let mut all_changed = GuardedVec::new_in(alloc);
         all_changed.try_reserve(total_changed).map_err(|e| format!("cannot allocate refresh records: {e}"))?;
 
         let mut files_read = 0u64;
@@ -2616,7 +2623,7 @@ fn process_directory_for_refresh<'id>(
         let mut doc_len_approx = 0u32;
         let mut always_scan = false;
         let mut content_indexed = false;
-        let mut trigrams = OwnVec::new_in(alloc);
+        let mut trigrams = GuardedVec::new_in(alloc);
 
         let skip_huge_lock = file_class == FileClass::LockOrGenerated && ent.size > (256 << 10);
         let is_pdf = is_pdf_ext(file_extension(name));
@@ -2715,7 +2722,7 @@ pub fn search_with_index(
     cfg: WalkConfig,
     max_content_candidates: usize,
     alloc: SharedAlloc<'static>,
-) -> Result<(OwnVec<Candidate<'static>, SharedAlloc<'static>>, CorpusStats, SearchPhaseTimings), String> {
+) -> Result<(GuardedVec<'static, Candidate<'static>>, CorpusStats, SearchPhaseTimings), String> {
     let query = &compiled.legacy;
     let now_secs = now_unix_secs();
     let mut timings = SearchPhaseTimings {
@@ -2821,7 +2828,7 @@ pub fn search_with_index(
                             content: None,
                             extra_score,
                             extra_boost: 1.0,
-                            meta_snippets: OwnVec::new_in(alloc),
+                            meta_snippets: GuardedVec::new_in(alloc),
                         }).map_err(|e| format!("cannot allocate directory candidate: {}", e.why))?;
                     }
                 }
@@ -2931,7 +2938,7 @@ pub fn search_with_index(
             vec![score_chunk(0, d_total, 0, f_total)?]
         };
 
-        let mut merged_cands = OwnVec::new_in(alloc);
+        let mut merged_cands = GuardedVec::new_in(alloc);
         let mut path_hits: Vec<(u32, PathMatchSummary)> = Vec::new();
         let mut excluded_ids: Vec<u32> = Vec::new();
         let mut extra_scan_ids: Vec<u32> = Vec::new();
@@ -3257,7 +3264,7 @@ pub fn search_with_index(
                 if cfg.content_only || need_rich_scan {
                     continue;
                 }
-                (pid, pm, None, 0.0, 1.0, OwnVec::new_in(alloc))
+                (pid, pm, None, 0.0, 1.0, GuardedVec::new_in(alloc))
             }
             (Some(_), Some(_)) | (None, Some(_)) => {
                 let (cid, r) = rich_iter.next().ok_or("missing content hit")?;
@@ -3268,7 +3275,7 @@ pub fn search_with_index(
                 if cfg.content_only || need_rich_scan {
                     continue;
                 }
-                (pid, pm, None, 0.0, 1.0, OwnVec::new_in(alloc))
+                (pid, pm, None, 0.0, 1.0, GuardedVec::new_in(alloc))
             }
             (None, None) => break,
         };
@@ -3534,7 +3541,7 @@ struct RichEvalResult<'a> {
     content: Option<ContentScan<'a>>,
     extra_score: f32,
     extra_boost: f32,
-    meta_snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    meta_snippets: GuardedVec<'a, Snippet<'a>>,
 }
 
 fn evaluate_file_rich(
@@ -3692,7 +3699,7 @@ fn evaluate_file_rich_with_bytes(
     let is_sub = is_subtitle_ext(ext);
     let (parent, _) = split_path(rel_path);
 
-    let mut meta_snippets: OwnVec<Snippet<'static>, SharedAlloc<'static>> = OwnVec::new_in(alloc);
+    let mut meta_snippets: GuardedVec<'static, Snippet<'static>> = GuardedVec::new_in(alloc);
     let mut extra_score = 0.0f32;
     let mut extra_boost = 1.0f32;
 
@@ -3705,7 +3712,16 @@ fn evaluate_file_rich_with_bytes(
 
     // 2. Image metadata extraction (`bfind-extract::extract_image_metadata`)!
     let image_meta = if is_image && compiled.needs_image_meta {
-        preloaded_bytes.and_then(|b| extract_image_metadata(b, alloc).ok())
+        match preloaded_bytes.map(|bytes| extract_image_metadata(bytes, alloc)).transpose() {
+            Ok(image) => image,
+            Err(MediaError::AllocationFailed(error)) => {
+                crate::report(format_args!("{rel_path}: cannot allocate image metadata: {error}"));
+                return None;
+            }
+            // A malformed or unsupported image can still match a path-only branch.
+            Err(MediaError::TooShort | MediaError::InvalidSignature | MediaError::MalformedHeader
+                | MediaError::BoxLimitExceeded | MediaError::DecompressFailed | MediaError::InvalidDimensions) => None,
+        }
     } else {
         None
     };
@@ -3736,7 +3752,7 @@ fn evaluate_file_rich_with_bytes(
             if is_pdf {
                 scan_with_snippets(rel_path, bytes, query, alloc)
             } else {
-                scan_content(bytes, query, 0, alloc)
+                rich_output(rel_path, scan_content(bytes, query, 0, alloc))?
             }
         }
         Some(_) | None => None,
@@ -3786,7 +3802,7 @@ fn evaluate_file_rich_with_bytes(
             code_symbols: code_syms.as_ref().map(|v| v.as_slice()),
             pdf: pdf_doc.as_ref(),
             video: None,
-            image: image_meta.as_ref(),
+            image: image_meta.as_deref(),
             subtitle_text: if sub_concat.is_empty() {
                 None
             } else {
@@ -3827,7 +3843,7 @@ fn evaluate_file_rich_with_bytes(
         if meta_snippets.is_empty()
             && content_scan.as_ref().map_or(true, |c| c.snippets.is_empty() && c.snippet_error.is_none())
         {
-            let mut s = OwnString::new_in(alloc);
+            let mut s = Output(OwnString::new_in(alloc));
             rich_output(rel_path, write!(s, "[pdf: {} pages", pdf.page_count))?;
             if let Some(ref t) = pdf.title {
                 rich_output(rel_path, write!(s, " · \"{}\"", t.as_str()))?;
@@ -3835,10 +3851,10 @@ fn evaluate_file_rich_with_bytes(
             if let Some(ref a) = pdf.author {
                 rich_output(rel_path, write!(s, " · {}", a.as_str()))?;
             }
-            rich_output(rel_path, s.try_push(']'))?;
+            rich_output(rel_path, s.0.try_push(']'))?;
             rich_output(rel_path, meta_snippets.try_push(Snippet {
                 line_no: 1,
-                text: s,
+                text: s.0,
                 distinct_clauses: 1,
                 has_phrase: false,
             }).map_err(|e| e.why))?;
@@ -3850,11 +3866,11 @@ fn evaluate_file_rich_with_bytes(
 
     // Emit crisp Image metadata snippet!
     if let Some(ref img) = image_meta {
-        let mut s = OwnString::new_in(alloc);
+        let mut s = Output(OwnString::new_in(alloc));
         rich_output(rel_path, write!(s, "[image: {}x{}]", img.width, img.height))?;
         rich_output(rel_path, meta_snippets.try_push(Snippet {
             line_no: 1,
-            text: s,
+            text: s.0,
             distinct_clauses: 1,
             has_phrase: false,
         }).map_err(|e| e.why))?;
@@ -3966,11 +3982,11 @@ fn evaluate_video_file(
                             })
                         {
                             let ts = rich_output(rel_path, format_timestamp_ms(cue.start_ms))?;
-                            let mut snip = OwnString::new_in(alloc);
+                            let mut snip = Output(OwnString::new_in(alloc));
                             rich_output(rel_path, write!(snip, "[{}] {}", ts.as_str(), cue.text.as_str()))?;
                             matched_cue_snippet = Some(Snippet {
                                 line_no: 1,
-                                text: snip,
+                                text: snip.0,
                                 distinct_clauses: 1,
                                 has_phrase: false,
                             });
@@ -4013,7 +4029,7 @@ fn evaluate_video_file(
         }
 
         let content_scan = if !sub_concat.is_empty() && !compiled.legacy.terms.is_empty() && !cfg.names_only {
-            scan_content(sub_concat.as_slice(), &compiled.legacy, 0, alloc)
+            rich_output(rel_path, scan_content(sub_concat.as_slice(), &compiled.legacy, 0, alloc))?
         } else {
             None
         };
@@ -4021,13 +4037,13 @@ fn evaluate_video_file(
         Some((matched_cue_snippet, content_scan))
     })?;
 
-    let mut meta_snippets = OwnVec::new_in(alloc);
+    let mut meta_snippets = GuardedVec::new_in(alloc);
     if let Some(cue_snip) = matched_cue_snippet {
         rich_output(rel_path, meta_snippets.try_push(cue_snip).map_err(|e| e.why))?;
     }
     if let Some(ref vm) = video_meta {
-        let mut s = OwnString::new_in(alloc);
-        rich_output(rel_path, s.try_push_str("[video:"))?;
+        let mut s = Output(OwnString::new_in(alloc));
+        rich_output(rel_path, s.0.try_push_str("[video:"))?;
         if let (Some(w), Some(h)) = (vm.width, vm.height) {
             rich_output(rel_path, write!(s, " {w}x{h}"))?;
         }
@@ -4041,10 +4057,10 @@ fn evaluate_video_file(
         if let Some(ac) = vm.audio_codec {
             rich_output(rel_path, write!(s, "/{ac}"))?;
         }
-        rich_output(rel_path, s.try_push(']'))?;
+        rich_output(rel_path, s.0.try_push(']'))?;
         rich_output(rel_path, meta_snippets.try_push(Snippet {
             line_no: 1,
-            text: s,
+            text: s.0,
             distinct_clauses: 1,
             has_phrase: false,
         }).map_err(|e| e.why))?;
@@ -4191,7 +4207,7 @@ pub fn search_similar_images(
     view: Option<&IndexView<'_>>,
     cfg: WalkConfig,
     alloc: SharedAlloc<'static>,
-) -> Result<(OwnVec<Candidate<'static>, SharedAlloc<'static>>, CorpusStats), String> {
+) -> Result<(GuardedVec<'static, Candidate<'static>>, CorpusStats), String> {
     let root_cstr = path_to_cstring(root)?;
     let root_owned = open_dir_fd(CWD, &root_cstr)
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
@@ -4320,19 +4336,19 @@ pub fn search_similar_images(
     let scores = rank_similar_via_gpu(&query_desc, &descs, alloc)
         .map_err(|e| format!("bfind-gpu cosine dispatch failed: {e}"))?;
 
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     for (ent, &sim) in img_entries.into_iter().zip(scores.iter()) {
         if sim <= 0.05 {
             continue;
         }
         let (rp, pb) = candidate_paths(&ent.rel_path, &ent.project_bucket, alloc)?;
-        let mut snip_text = OwnString::new_in(alloc);
+        let mut snip_text = Output(OwnString::new_in(alloc));
         write!(snip_text, "[similar: {:.3} · bfind-gpu:cosine_similarity_64]", sim)
             .map_err(|e| format!("cannot format similarity snippet: {e}"))?;
-        let mut meta_snippets = OwnVec::new_in(alloc);
+        let mut meta_snippets = GuardedVec::new_in(alloc);
         meta_snippets.try_push(Snippet {
             line_no: 1,
-            text: snip_text,
+            text: snip_text.0,
             distinct_clauses: 1,
             has_phrase: false,
         }).map_err(|e| format!("cannot allocate image snippet: {}", e.why))?;
@@ -4514,7 +4530,7 @@ pub fn inject_navboost_candidates(
     compiled: &CompiledQuery<'static>,
     view: Option<&IndexView<'_>>,
     cfg: WalkConfig,
-    candidates: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
+    candidates: &mut GuardedVec<'static, Candidate<'static>>,
     alloc: SharedAlloc<'static>,
 ) -> Result<(), String> {
     if navboost_doc_ids.is_empty() {
@@ -4672,7 +4688,7 @@ pub fn inject_navboost_candidates(
 }
 
 fn push_navboost_candidate(
-    candidates: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
+    candidates: &mut GuardedVec<'static, Candidate<'static>>,
     kind: EntryKind,
     rel_path: &str,
     project_bucket: &str,
@@ -4697,7 +4713,7 @@ fn push_navboost_candidate(
         content: None,
         extra_score: 0.0,
         extra_boost: 1.0,
-        meta_snippets: OwnVec::new_in(alloc),
+        meta_snippets: GuardedVec::new_in(alloc),
     }).map_err(|e| format!("cannot allocate voted candidate: {}", e.why))
 }
 
@@ -4759,7 +4775,7 @@ mod driver_tests {
     fn worker_batches_preserve_record_order() {
         let alloc = process_alloc();
         BrandedAlloc::scope(alloc, |cx| {
-            let mut records = OwnVec::new_in(alloc);
+            let mut records = GuardedVec::new_in(alloc);
             let mut batch = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
             for group in [[3, 1, 2].as_slice(), &[], &[5, 4]] {
                 batch.try_extend_from_slice(cx, group).expect("stage worker records");

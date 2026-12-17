@@ -17,7 +17,8 @@
 use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, Why, unzlib};
 use blaze_int::Int;
 use blaze_memchr::{memchr, memmem};
-use blaze_own::{FixedString, FixedVec, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard, SharedAlloc, String as OwnString};
 
 /// Maximum container nesting depth when walking ISO BMFF / EBML trees.
 const MAX_BOX_DEPTH: usize = 16;
@@ -92,11 +93,19 @@ pub struct TextEntry<'a> {
 }
 
 /// Extracted metadata from a PNG or JPEG image.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+#[blaze::linear]
 pub struct ImageMetadata<'a> {
     pub width: u32,
     pub height: u32,
-    pub text_entries: OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
+    pub text_entries: Vec<TextEntry<'a>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for ImageMetadata<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.text_entries.drop_with(alloc);
+    }
 }
 
 /// A single timed subtitle / transcript cue from SRT or WebVTT.
@@ -127,14 +136,19 @@ pub fn extract_video_metadata<'a>(
 pub fn extract_image_metadata<'a>(
     data: &[u8],
     alloc: SharedAlloc<'a>,
-) -> Result<ImageMetadata<'a>, MediaError> {
-    if data.starts_with(&PNG_SIGNATURE) {
-        extract_png_metadata(data, alloc)
-    } else if data.starts_with(&[0xFF, 0xD8]) {
-        extract_jpeg_metadata(data, alloc)
+) -> Result<LinearGuard<ImageMetadata<'a>, impl FnOnce(ImageMetadata<'a>) + use<'a>>, MediaError> {
+    let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc.local()));
+    let (width, height) = if let Some(rest) = data.strip_prefix(&PNG_SIGNATURE) {
+        extract_png_metadata(rest, &mut entries, alloc)?
+    } else if let Some(rest) = data.strip_prefix(&[0xFF, 0xD8]) {
+        extract_jpeg_metadata(rest, &mut entries, alloc)?
     } else {
-        Err(MediaError::InvalidSignature)
-    }
+        return Err(MediaError::InvalidSignature);
+    };
+    let width = width.filter(|&w| w > 0).ok_or(MediaError::MalformedHeader)?;
+    let height = height.filter(|&h| h > 0).ok_or(MediaError::MalformedHeader)?;
+    let image = ImageMetadata { width, height, text_entries: LinearGuard::dismiss(entries) };
+    Ok(LinearGuard::new(image, move |img| img.drop_with(alloc.local())))
 }
 
 // ============================================================================
@@ -601,19 +615,15 @@ fn parse_ebml_float(bytes: &[u8]) -> Option<f64> {
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 /// Extract dimensions and text metadata (`tEXt`, `iTXt`, `zTXt`) from a PNG byte slice.
-pub fn extract_png_metadata<'a>(
-    data: &[u8],
+fn extract_png_metadata<'a>(
+    mut rest: &[u8],
+    text_entries: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
-) -> Result<ImageMetadata<'a>, MediaError> {
-    let mut rest = data
-        .strip_prefix(&PNG_SIGNATURE)
-        .ok_or(MediaError::InvalidSignature)?;
-
+) -> Result<(Option<u32>, Option<u32>), MediaError> {
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
-    let mut text_entries = OwnVec::new_in(alloc);
     // blaze_deflate::unzlib requires a stored-allocator output vector.
-    let mut inflated = OwnVec::<u8, SharedAlloc<'a>>::new_in(alloc);
+    let mut inflated = blaze_own::Vec::new_in(alloc);
 
     for _ in 0..MAX_IMAGE_CHUNKS {
         let (Some(length), Some(chunk_type), Some(after_hdr)) =
@@ -662,24 +672,14 @@ pub fn extract_png_metadata<'a>(
                 } else {
                     value
                 };
-                push_text_entry(&mut text_entries, kw, text, alloc)?;
+                push_text_entry(text_entries, kw, text, alloc)?;
             }
             b"IEND" => break,
             _ => {}
         }
     }
 
-    image_metadata(width, height, text_entries)
-}
-
-fn image_metadata<'a>(
-    width: Option<u32>,
-    height: Option<u32>,
-    text_entries: OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
-) -> Result<ImageMetadata<'a>, MediaError> {
-    let width = width.filter(|&w| w > 0).ok_or(MediaError::MalformedHeader)?;
-    let height = height.filter(|&h| h > 0).ok_or(MediaError::MalformedHeader)?;
-    Ok(ImageMetadata { width, height, text_entries })
+    Ok((width, height))
 }
 
 fn png_text(kind: [u8; 4], payload: &[u8]) -> Option<(&[u8], bool, &[u8])> {
@@ -710,17 +710,13 @@ fn png_text(kind: [u8; 4], payload: &[u8]) -> Option<(&[u8], bool, &[u8])> {
 const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
 /// Extract dimensions (`SOF0`/`SOF2`), comments (`COM`), and XMP (`APP1`) metadata from JPEG bytes.
-pub fn extract_jpeg_metadata<'a>(
-    data: &[u8],
+fn extract_jpeg_metadata<'a>(
+    mut rest: &[u8],
+    text_entries: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
-) -> Result<ImageMetadata<'a>, MediaError> {
-    let mut rest = data
-        .strip_prefix(&[0xFF, 0xD8])
-        .ok_or(MediaError::InvalidSignature)?;
-
+) -> Result<(Option<u32>, Option<u32>), MediaError> {
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
-    let mut text_entries = OwnVec::new_in(alloc);
 
     for _ in 0..MAX_IMAGE_CHUNKS {
         // Skip until 0xFF marker prefix.
@@ -767,24 +763,24 @@ pub fn extract_jpeg_metadata<'a>(
             }
             // COM (comment)
             0xFE if text_entries.len() < MAX_TEXT_ENTRIES => {
-                push_text_entry(&mut text_entries, b"comment", payload, alloc)?;
+                push_text_entry(text_entries, b"comment", payload, alloc)?;
             }
             // APP1 (check for XMP packet)
             0xE1 if text_entries.len() < MAX_TEXT_ENTRIES => {
                 if let Some(xmp) = payload.strip_prefix(XMP_HEADER) {
-                    extract_xmp_text(xmp, &mut text_entries, alloc)?;
+                    extract_xmp_text(xmp, text_entries, alloc)?;
                 }
             }
             _ => {}
         }
     }
 
-    image_metadata(width, height, text_entries)
+    Ok((width, height))
 }
 
 fn extract_xmp_text<'a>(
     xmp: &[u8],
-    out: &mut OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
+    out: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(), MediaError> {
     let initial_len = out.len();
@@ -814,7 +810,7 @@ fn extract_xmp_text<'a>(
 fn push_xml_items<'a>(
     xml: &[u8],
     keyword: &[u8],
-    out: &mut OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
+    out: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(), MediaError> {
     for body in xml_tag_values(xml, b"<rdf:li", b"</rdf:li").take(32) {
@@ -842,7 +838,7 @@ fn xml_tag_values<'d>(
 }
 
 fn push_xml_decoded_entry<'a>(
-    out: &mut OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
+    out: &mut Vec<TextEntry<'a>>,
     keyword: &[u8],
     raw: &[u8],
     alloc: SharedAlloc<'a>,
@@ -856,8 +852,10 @@ fn push_xml_decoded_entry<'a>(
     let mut text = OwnString::new_in(alloc);
     decode_xml_entities_bounded(trimmed, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
-        out.try_push(TextEntry { keyword: kw, text })
-            .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+        with alloc = alloc.local() {
+            out.try_push(TextEntry { keyword: kw, text })
+                .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+        }
     }
     Ok(())
 }
@@ -897,7 +895,7 @@ fn decode_xml_entities_bounded(
 }
 
 fn push_text_entry<'a>(
-    out: &mut OwnVec<TextEntry<'a>, SharedAlloc<'a>>,
+    out: &mut Vec<TextEntry<'a>>,
     keyword: &[u8],
     value: &[u8],
     alloc: SharedAlloc<'a>,
@@ -912,8 +910,10 @@ fn push_text_entry<'a>(
     let mut text = OwnString::new_in(alloc);
     append_lossy_utf8_bounded(val_trim, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
-        out.try_push(TextEntry { keyword: kw, text })
-            .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+        with alloc = alloc.local() {
+            out.try_push(TextEntry { keyword: kw, text })
+                .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
+        }
     }
     Ok(())
 }
@@ -928,8 +928,8 @@ pub fn parse_subtitles<'a>(
     input: &[u8],
     max_cues: usize,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<Cue<'a>, SharedAlloc<'a>> {
-    let mut cues = OwnVec::new_in(alloc);
+) -> LinearGuard<Vec<Cue<'a>>, impl FnOnce(Vec<Cue<'a>>) + use<'a>> {
+    let mut cues = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc.local()));
     if max_cues == 0 || input.is_empty() {
         return cues;
     }
@@ -996,7 +996,8 @@ pub fn parse_subtitles<'a>(
             }
             normalized
         };
-        if cues.try_push(Cue { start_ms, end_ms, text }).is_err() {
+        let pushed = with alloc = alloc.local() { cues.try_push(Cue { start_ms, end_ms, text }) };
+        if pushed.is_err() {
             break;
         }
     }

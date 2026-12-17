@@ -11,6 +11,7 @@
 use core::fmt::{self, Write as _};
 use core::hash::{Hash, Hasher};
 
+use bfind_expr::GuardedVec;
 use blaze_data::{Int, Map as DataMap, Value};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{
@@ -551,9 +552,9 @@ impl From<fmt::Error> for RenderError<'_> {
 pub type Rendered<'a> = Result<OwnString<SharedAlloc<'a>>, RenderError<'a>>;
 type RenderValue<'a> = Result<Value<SharedAlloc<'a>>, RenderError<'a>>;
 
-// OwnString's fmt::Write impl grows infallibly. Use fallible growth even
-// for writes from nested Display implementations.
-pub(crate) struct Output<'a>(pub(crate) OwnString<SharedAlloc<'a>>);
+/// Fallible formatting for renderers and driver snippets. Retains the allocation
+/// error even when a nested Display implementation only returns fmt::Error.
+pub struct Output<'a>(pub OwnString<SharedAlloc<'a>>);
 
 impl<'a> Output<'a> {
     pub(crate) fn write_str(&mut self, text: &str) -> Result<(), AllocFailure> {
@@ -564,7 +565,7 @@ impl<'a> Output<'a> {
         self.0.try_push(ch)
     }
 
-    pub(crate) fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), RenderError<'a>> {
+    pub fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), RenderError<'a>> {
         self.write_with(|sink| fmt::write(sink, args))
     }
 
@@ -974,9 +975,9 @@ pub fn collect_highlight_spans<'a>(
     terms: &[&str],
     case_sensitive: bool,
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<(usize, usize), SharedAlloc<'a>>, AllocFailure> {
+) -> Result<GuardedVec<'a, (usize, usize)>, AllocFailure> {
     const MAX_SPANS: usize = 256;
-    let mut spans: OwnVec<(usize, usize), SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut spans: GuardedVec<'a, (usize, usize)> = GuardedVec::new_in(alloc);
     if text.is_empty() || terms.is_empty() {
         return Ok(spans);
     }

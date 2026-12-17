@@ -18,8 +18,8 @@ use bfind_gpu::{
     pack_embedding_64, pack_trigram_bloom_256,
 };
 use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib};
-use blaze_own::cap::BrandedVec;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{BrandedVec, Vec};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, SharedAlloc, String as OwnString};
 use gpu::compute::{Grid, LaunchError};
 use gpu::emit::StackWriter;
 
@@ -107,7 +107,7 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
             most_header: 0,
         };
         // blaze_deflate::unzlib requires an owning Vec as its output sink.
-        let mut raw = OwnVec::try_with_capacity_in(raw_len, alloc).ok()?;
+        let mut raw = blaze_own::Vec::try_with_capacity_in(raw_len, alloc).ok()?;
         unzlib(idat.as_slice(), limits, alloc, &mut raw).ok()?;
         if raw.len() != raw_len {
             return None;
@@ -191,10 +191,7 @@ pub fn rank_similar_via_gpu<'a>(
     query_desc: &[f32; COSINE_DIMS],
     doc_descs: &[[f32; COSINE_DIMS]],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<f32, SharedAlloc<'a>>, DispatchError> {
-    if doc_descs.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
-    }
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let query_packed = pack_embedding_64(query_desc);
     BrandedAlloc::scope(alloc, |cx| {
         let mut docs_packed = LinearGuard::new(
@@ -205,7 +202,7 @@ pub fn rank_similar_via_gpu<'a>(
             let packed = pack_embedding_64(desc);
             docs_packed.try_extend_from_slice(cx, &packed)?;
         }
-        dispatch_cosine_batch_in(&query_packed, docs_packed.as_slice(), alloc)
+        dispatch_cosine_batch_in(&query_packed, docs_packed.as_slice(), alloc.local())
     })
 }
 
@@ -217,15 +214,15 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
     doc_texts: &[&[u8]],
     clauses_terms: &[&[&[u8]]],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<u32, SharedAlloc<'a>>, DispatchError> {
+) -> Result<LinearGuard<Vec<u32>, impl FnOnce(Vec<u32>) + use<'a>>, DispatchError> {
     if !matches!(u32::try_from(clauses_terms.len()), Ok(count) if count <= MAX_BLOOM_CLAUSES) {
         return Err(DispatchError::TooManyClauses {
             got: clauses_terms.len(),
             max: MAX_BLOOM_CLAUSES,
         });
     }
-    if doc_texts.is_empty() || clauses_terms.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
+    if doc_texts.is_empty() {
+        return dispatch_trigram_filter_in(&[], &[], alloc.local());
     }
     BrandedAlloc::scope(alloc, |cx| {
         let mut doc_blooms = LinearGuard::new(
@@ -246,7 +243,7 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
             clause_masks.try_extend_from_slice(cx, &[w0, w1])?;
         }
 
-        dispatch_trigram_filter_in(doc_blooms.as_slice(), clause_masks.as_slice(), alloc)
+        dispatch_trigram_filter_in(doc_blooms.as_slice(), clause_masks.as_slice(), alloc.local())
     })
 }
 
@@ -258,10 +255,7 @@ pub fn score_bm25_batch_via_gpu<'a>(
     k1: f32,
     docs_stats: &[(f32, f32, f32, f32)],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<f32, SharedAlloc<'a>>, DispatchError> {
-    if docs_stats.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
-    }
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let params = pack_bm25_query_params(idf_exact, idf_prefix, k1, 0.0);
     BrandedAlloc::scope(alloc, |cx| {
         let mut packed = LinearGuard::new(
@@ -271,7 +265,7 @@ pub fn score_bm25_batch_via_gpu<'a>(
         for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
             packed.try_extend_from_slice(cx, &[pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior)])?;
         }
-        dispatch_bm25_batch_in(&params, packed.as_slice(), alloc)
+        dispatch_bm25_batch_in(&params, packed.as_slice(), alloc.local())
     })
 }
 

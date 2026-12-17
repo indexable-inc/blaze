@@ -377,29 +377,6 @@ fn detect_terminal<'a>(var: impl Fn(&str) -> Option<&'a str>, tty: bool, cols: u
     terminal::detect(&cfg, |k| var(k).map(Into::into), true, Some(cols))
 }
 
-/// RAII guard restoring alternate screen & cursor visibility on exit or unwind.
-#[cfg(unix)]
-struct AltScreenGuard {
-    fd: Fd,
-}
-
-#[cfg(unix)]
-impl AltScreenGuard {
-    fn enter(cx: &Cx, out: &Out, fd: Fd) -> Result<AltScreenGuard, CliError> {
-        let guard = AltScreenGuard { fd };
-        out.write_all(cx, ENTER_TOP_ALT)?;
-        out.flush(cx)?;
-        Ok(guard)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for AltScreenGuard {
-    fn drop(&mut self) {
-        blaze_tool_rt::monitor::write_all_fd(self.fd, LEAVE_TOP_ALT);
-    }
-}
-
 fn run_interactive_tui(
     cx: &Cx,
     terminal: Terminal,
@@ -429,7 +406,12 @@ fn run_interactive_tui(
             .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
                 &format_args!("`blaze top` interactive mode requires a TTY on stdin; pass `--once`: {err:?}"),
             )))?;
-        let _alt_guard = AltScreenGuard::enter(cx, out, stdout_fd)?;
+        // Arm restoration before even a partial write can change the terminal.
+        let _alt_guard = bstd::safety::ScopeGuard::new(stdout_fd, |fd| {
+            blaze_tool_rt::monitor::write_all_fd(fd, LEAVE_TOP_ALT);
+        });
+        out.write_all(cx, ENTER_TOP_ALT)?;
+        out.flush(cx)?;
 
         let mut view = TopView::new(TopViewOpts {
             theme,

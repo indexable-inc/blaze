@@ -1220,13 +1220,10 @@ fn push_truncated_str(dst: &mut Guarded<'_, Text>, text: &str, max_bytes: usize)
         with alloc = dst.1 { dst.0.push_str(text); }
         return;
     }
-    let Some(mut take) = max_bytes.checked_sub('…'.len_utf8()) else { return };
-    while take > 0 && !text.is_char_boundary(take) {
-        take -= 1;
-    }
-    if let Some(prefix) = text.get(..take) {
-        with alloc = dst.1 { dst.0.push_str(prefix); }
-        with alloc = dst.1 { dst.0.push('…'); }
+    let Some(budget) = max_bytes.checked_sub('…'.len_utf8()) else { return };
+    with alloc = dst.1 {
+        dst.0.push_str(bstd::safety::truncate_utf8(text, budget));
+        dst.0.push('…');
     }
 }
 
@@ -1249,6 +1246,11 @@ fn completion_words_and_description_bounds() {
     assert_eq!(desc.as_str(), "é…");
     push_truncated_str(&mut desc, "abc", 2);
     assert_eq!(desc.as_str(), "é…");
+    let mut short = guard(Text::new(), blaze_own::testing::heap().alloc());
+    push_truncated_str(&mut short, "\u{10000}a", 4);
+    assert_eq!(short.as_str(), "…");
+    push_truncated_str(&mut short, "é", 2);
+    assert_eq!(short.as_str(), "…é");
 }
 
 // ---------------------------------------------------------------------------

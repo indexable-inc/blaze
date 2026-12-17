@@ -29,7 +29,7 @@ fn test_alloc() -> SharedAlloc<'static> {
 fn human_implicit_and_and_ergonomics() {
     let alloc = test_alloc();
     let expr = parse_query_str("insta story", alloc).expect("parse implicit AND");
-    let explained = explain_ast(&expr, alloc);
+    let explained = explain_ast(&expr, alloc).expect("explain");
     assert_eq!(explained.as_str(), "(AND insta story)");
 
     // Rarest byte anchor for "story": 'y' (rarity 220) is at index 4!
@@ -59,13 +59,13 @@ fn boolean_precedence_or_pipe_and_not() {
 
     // Tight pipe OR
     let e1 = parse_query_str("insta|story", alloc).expect("tight pipe OR");
-    assert_eq!(explain_ast(&e1, alloc).as_str(), "(OR insta story)");
+    assert_eq!(explain_ast(&e1, alloc).expect("explain").as_str(), "(OR insta story)");
 
     // Full boolean precedence: OR < AND < NOT < parens
     let e2 = parse_query_str("(insta OR instagram) AND story !install", alloc)
         .expect("complex boolean");
     assert_eq!(
-        explain_ast(&e2, alloc).as_str(),
+        explain_ast(&e2, alloc).expect("explain").as_str(),
         "(AND (OR insta instagram) story (NOT install))"
     );
 
@@ -73,19 +73,19 @@ fn boolean_precedence_or_pipe_and_not() {
     let neg_bang = parse_query_str("!install", alloc).expect("!install");
     let neg_dash = parse_query_str("-install", alloc).expect("-install");
     let neg_word = parse_query_str("NOT install", alloc).expect("NOT install");
-    assert_eq!(explain_ast(&neg_bang, alloc), explain_ast(&neg_dash, alloc));
-    assert_eq!(explain_ast(&neg_dash, alloc), explain_ast(&neg_word, alloc));
-    assert_eq!(explain_ast(&neg_bang, alloc).as_str(), "(NOT install)");
+    assert_eq!(explain_ast(&neg_bang, alloc).expect("explain"), explain_ast(&neg_dash, alloc).expect("explain"));
+    assert_eq!(explain_ast(&neg_dash, alloc).expect("explain"), explain_ast(&neg_word, alloc).expect("explain"));
+    assert_eq!(explain_ast(&neg_bang, alloc).expect("explain").as_str(), "(NOT install)");
 
     // AND binds tighter than OR: `a b OR c d` == `(a AND b) OR (c AND d)`
     let e3 = parse_query_str("a b OR c d", alloc).expect("AND tighter than OR");
-    assert_eq!(explain_ast(&e3, alloc).as_str(), "(OR (AND a b) (AND c d))");
+    assert_eq!(explain_ast(&e3, alloc).expect("explain").as_str(), "(OR (AND a b) (AND c d))");
 
     // Hyphenated identifiers & Rust `::` paths stay intact as single terms
     let e4 = parse_query_str("insta-story std::io::Error println!", alloc).expect("identifiers");
     assert_eq!(
-        explain_ast(&e4, alloc).as_str(),
-        "(AND insta-story std::io::error println!)"
+        explain_ast(&e4, alloc).expect("explain").as_str(),
+        "(AND insta-story std::io::Error println!)"
     );
 }
 
@@ -93,9 +93,26 @@ fn boolean_precedence_or_pipe_and_not() {
 fn quoted_phrases_slop_and_near() {
     let alloc = test_alloc();
 
+    let mixed = parse_query_str(r#"Start NEAR "Foo Bar" NEAR End"#, alloc).expect("mixed NEAR");
+    let copied = mixed.try_clone_in(alloc).expect("clone mixed NEAR");
+    assert!(matches!(
+        &copied,
+        QueryExpr::Phrase { raw, raw_lower, .. }
+            if raw.as_str() == "Start Foo Bar End" && raw_lower.as_str() == "start foo bar end"
+    ));
+    assert_eq!(
+        explain_ast(&copied, alloc).expect("mixed explanation").as_str(),
+        r#""Start Foo Bar End"~5"#
+    );
+    let folded = parse_query_str(r#""start foo bar end"~5"#, alloc).expect("folded phrase");
+    assert_ne!(
+        copied.fingerprint(alloc).expect("mixed fingerprint"),
+        folded.fingerprint(alloc).expect("folded fingerprint")
+    );
+
     let exact = parse_query_str(r#""instagram story""#, alloc).expect("exact phrase");
     match &exact {
-        QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+        QueryExpr::Phrase { words, raw_lower, max_slop, boost, .. } => {
             assert_eq!(words.len(), 2);
             assert_eq!(words[0].as_str(), "instagram");
             assert_eq!(words[1].as_str(), "story");
@@ -108,7 +125,7 @@ fn quoted_phrases_slop_and_near() {
 
     let sloppy = parse_query_str(r#""instagram story"~5"#, alloc).expect("sloppy phrase");
     match &sloppy {
-        QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+        QueryExpr::Phrase { words, raw_lower, max_slop, boost, .. } => {
             assert_eq!(words.len(), 2);
             assert_eq!(raw_lower.as_str(), "instagram story");
             assert_eq!(*max_slop, 5);
@@ -116,7 +133,7 @@ fn quoted_phrases_slop_and_near() {
         }
         other => panic!("expected Phrase, got {other:?}"),
     }
-    assert_eq!(explain_ast(&sloppy, alloc).as_str(), r#""instagram story"~5"#);
+    assert_eq!(explain_ast(&sloppy, alloc).expect("explain").as_str(), r#""instagram story"~5"#);
 
     let boosted_sloppy = parse_query_str(r#""instagram story"~5^2.5"#, alloc).expect("sloppy boosted");
     match &boosted_sloppy {
@@ -144,7 +161,7 @@ fn quoted_phrases_slop_and_near() {
     let chained = parse_query_str("post NEAR/2 instagram NEAR/5 story !draft", alloc)
         .expect("chained NEAR");
     assert_eq!(
-        explain_ast(&chained, alloc).as_str(),
+        explain_ast(&chained, alloc).expect("explain").as_str(),
         r#"(AND "post instagram story"~5 (NOT draft))"#
     );
 }
@@ -173,14 +190,14 @@ fn fuzzy_regex_and_boost_operators() {
         }
         other => panic!("expected Term, got {other:?}"),
     }
-    assert_eq!(explain_ast(&f2, alloc).as_str(), "instagram~2^3");
+    assert_eq!(explain_ast(&f2, alloc).expect("explain").as_str(), "instagram~2^3");
 
     // Boost alone (`story^3`) and grouped boost (`(insta OR story)^2.5`)
     let b1 = parse_query_str("story^3", alloc).expect("story^3");
-    assert_eq!(explain_ast(&b1, alloc).as_str(), "story^3");
+    assert_eq!(explain_ast(&b1, alloc).expect("explain").as_str(), "story^3");
 
     let b2 = parse_query_str("(insta OR story)^2.5", alloc).expect("grouped boost");
-    assert_eq!(explain_ast(&b2, alloc).as_str(), "(OR insta^2.5 story^2.5)");
+    assert_eq!(explain_ast(&b2, alloc).expect("explain").as_str(), "(OR insta^2.5 story^2.5)");
 
     // Regex literal `/post.*story/i` and escaped slash `/foo\/bar/`
     let r1 = parse_query_str("/post.*story/i", alloc).expect("regex /i");
@@ -191,7 +208,7 @@ fn fuzzy_regex_and_boost_operators() {
         }
         other => panic!("expected Regex, got {other:?}"),
     }
-    assert_eq!(explain_ast(&r1, alloc).as_str(), "/post.*story/i");
+    assert_eq!(explain_ast(&r1, alloc).expect("explain").as_str(), "/post.*story/i");
 
     let r2 = parse_query_str(r"/foo\/bar/", alloc).expect("escaped slash regex");
     match &r2 {
@@ -201,7 +218,7 @@ fn fuzzy_regex_and_boost_operators() {
         }
         other => panic!("expected Regex, got {other:?}"),
     }
-    assert_eq!(explain_ast(&r2, alloc).as_str(), r"/foo\/bar/");
+    assert_eq!(explain_ast(&r2, alloc).expect("explain").as_str(), r"/foo\/bar/");
 }
 
 #[test]
@@ -245,14 +262,14 @@ fn all_field_prefixes_and_file_kinds() {
 
     let kd = parse_query_str("type:folder", alloc).expect("type:folder");
     assert_eq!(kd.as_file_kind(), Some(FileKind::Dir));
-    assert_eq!(explain_ast(&kd, alloc).as_str(), "kind:dir");
+    assert_eq!(explain_ast(&kd, alloc).expect("explain").as_str(), "kind:dir");
 
     // CSV and grouped field values
     let multi_ext = parse_query_str("ext:.rs,ts,mjs", alloc).expect("csv ext");
-    assert_eq!(explain_ast(&multi_ext, alloc).as_str(), "ext:(OR rs ts mjs)");
+    assert_eq!(explain_ast(&multi_ext, alloc).expect("explain").as_str(), "ext:(OR rs ts mjs)");
 
     let grouped_fn = parse_query_str("fn:(walk OR scan)", alloc).expect("grouped fn");
-    assert_eq!(explain_ast(&grouped_fn, alloc).as_str(), "fn:(OR walk scan)");
+    assert_eq!(explain_ast(&grouped_fn, alloc).expect("explain").as_str(), "fn:(OR walk scan)");
 
     // Invalid FileKind is loudly rejected with exact offset
     let bad_kind = parse_query_str("kind:spreadsheet", alloc).unwrap_err();
@@ -410,9 +427,9 @@ fn llm_schema_tab_and_json_produce_identical_ast_and_hints() {
     assert!((from_tab.hints.boost.name - BoostWeights::DEFAULT.name).abs() < 1e-6);
 
     // Deterministic BLAKE3 fingerprint matches between TAB and JSON decodes!
-    assert_eq!(from_tab.expr.fingerprint(alloc), from_json.expr.fingerprint(alloc));
+    assert_eq!(from_tab.expr.fingerprint(alloc).expect("fingerprint"), from_json.expr.fingerprint(alloc).expect("fingerprint"));
 
-    let explained = explain_ast(&from_tab.expr, alloc);
+    let explained = explain_ast(&from_tab.expr, alloc).expect("explain");
     assert_eq!(
         explained.as_str(),
         r#"(AND instagram fn:walk (OR story^3 reel) (NOT install) "instagram story"~5 kind:(OR video image) ext:(OR mp4 mov) sym:upload_story size:>1048576B mtime:<604800s duration:10s..120s res:>=1080p similar:"frame.png")"#
@@ -441,7 +458,7 @@ fn llm_schema_tab_and_json_produce_identical_ast_and_hints() {
     let rich = parse_query_json(rich_json, alloc).expect("rich json");
     assert!(rich.hints.case_sensitive);
     assert_eq!(
-        explain_ast(&rich.expr, alloc).as_str(),
+        explain_ast(&rich.expr, alloc).expect("explain").as_str(),
         r#"(AND "post an instagram story"~4^2 /post.*story/i)"#
     );
 }
@@ -460,7 +477,7 @@ fn depth_limit_and_byte_offset_errors() {
         assert!(ok_input.try_push(')').is_ok());
     }
     let ok_expr = parse_query_str(ok_input.as_str(), alloc).expect("depth == MAX_PARSE_DEPTH");
-    assert_eq!(explain_ast(&ok_expr, alloc).as_str(), "story");
+    assert_eq!(explain_ast(&ok_expr, alloc).expect("explain").as_str(), "story");
 
     let mut deep_input = FixedString::<{ 2 * (MAX_PARSE_DEPTH + 1) + 5 }>::new();
     for _ in 0..=MAX_PARSE_DEPTH {
@@ -574,7 +591,7 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     )
     .expect("parse for extraction");
 
-    let extracted = extract_positive_terms(&expr, alloc);
+    let extracted = extract_positive_terms(&expr, alloc).expect("positive terms");
 
     // Positive literals include insta, instagram, post, story, fuzzy — NEVER install!
     let lit_names: std::vec::Vec<&str> =
@@ -610,7 +627,7 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
     // Double negation restores positive polarity (`!!insta` -> positive `insta`),
     // De Morgan `!(a AND !b)` -> `!a OR b` (`b` is positive non-required, `a` is negative).
     let demorgan = parse_query_str("!(alpha AND !beta)", alloc).expect("De Morgan");
-    let dm_pos = extract_positive_terms(&demorgan, alloc);
+    let dm_pos = extract_positive_terms(&demorgan, alloc).expect("positive terms");
     assert_eq!(dm_pos.literals.len(), 1);
     assert_eq!(dm_pos.literals[0].lower.as_str(), "beta");
     assert!(!dm_pos.literals[0].required);
@@ -621,7 +638,7 @@ fn extract_positive_terms_trigrams_demorgan_and_bounded_dnf() {
         alloc,
     )
     .expect("wide CNF");
-    let wide_ext = extract_positive_terms(&wide, alloc);
+    let wide_ext = extract_positive_terms(&wide, alloc).expect("positive terms");
     assert_eq!(wide_ext.literals.len(), 16);
     assert!(wide_ext.dnf_clauses.is_none(), "expected bounded DNF cap > {MAX_DNF_CLAUSES}");
 
@@ -641,13 +658,13 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
 
     // Bare NEAR, NEAR/0, reversed boost+fuzzy/slop order, half-open ranges, resolutions
     let e_near = parse_query_str("alpha NEAR beta", alloc).expect("bare NEAR");
-    assert_eq!(explain_ast(&e_near, alloc).as_str(), r#""alpha beta"~5"#);
+    assert_eq!(explain_ast(&e_near, alloc).expect("explain").as_str(), r#""alpha beta"~5"#);
 
     let e_near0 = parse_query_str("alpha NEAR/0 beta", alloc).expect("NEAR/0");
-    assert_eq!(explain_ast(&e_near0, alloc).as_str(), r#""alpha beta""#);
+    assert_eq!(explain_ast(&e_near0, alloc).expect("explain").as_str(), r#""alpha beta""#);
 
     let e_rev = parse_query_str(r#""insta story"^2~4 foo^3~2"#, alloc).expect("boost before tilde");
-    assert_eq!(explain_ast(&e_rev, alloc).as_str(), r#"(AND "insta story"~4^2 foo~2^3)"#);
+    assert_eq!(explain_ast(&e_rev, alloc).expect("explain").as_str(), r#"(AND "insta story"~4^2 foo~2^3)"#);
 
     // Half-open and inclusive ranges + resolution aliases
     assert_eq!(
@@ -684,13 +701,13 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
     )
     .expect("rich field combos");
     assert_eq!(
-        explain_ast(&e_fields, alloc).as_str(),
+        explain_ast(&e_fields, alloc).expect("explain").as_str(),
         r#"(AND transcript:"launch day"~3 fn:/walk_.*/i sym:query~1 (NOT ext:lock))"#
     );
 
     // UTF-8 multi-byte characters parse cleanly without panics
     let e_utf8 = parse_query_str(r#"café "naïve résumé""#, alloc).expect("unicode");
-    assert_eq!(explain_ast(&e_utf8, alloc).as_str(), r#"(AND café "naïve résumé")"#);
+    assert_eq!(explain_ast(&e_utf8, alloc).expect("explain").as_str(), r#"(AND café "naïve résumé")"#);
 
     // Multi-branch cross-language RRF decoding via both blaze-tab and JSON!
     let tab_multi = r#"{branches: [{terms: "instagram story", lang: "en", weight: 1.0}, {terms: "インスタ ストーリー", lang: "ja", weight: 0.9}]}"#;
@@ -713,7 +730,7 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
     let json_excl = r#"{"branches":[{"terms":"needle"}],"must_not":["secret"]}"#;
     let parsed_excl = parse_query_json(json_excl.as_bytes(), alloc).expect("branch with must_not");
     assert_eq!(parsed_excl.branches.len(), 1);
-    let b_ast = explain_ast(&parsed_excl.branches[0].expr, alloc);
+    let b_ast = explain_ast(&parsed_excl.branches[0].expr, alloc).expect("explain");
     assert!(
         b_ast.as_str().contains("(NOT secret)"),
         "expected top-level must_not conjoined onto branch AST, got: {}",
@@ -725,7 +742,7 @@ fn edge_cases_near_modifiers_unicode_and_field_nesting() {
 fn unicode_escapes_and_oversized_operands() {
     let alloc = test_alloc();
     let expr = parse_query_str(r#"similar:"界\"面" /文\/字/i "α\"β""#, alloc).expect("escapes");
-    assert_eq!(explain_ast(&expr, alloc).as_str(), r#"(AND similar:"界\"面" /文\/字/i "α\"β")"#);
+    assert_eq!(explain_ast(&expr, alloc).expect("explain").as_str(), r#"(AND similar:"界\"面" /文\/字/i "α\"β")"#);
     assert_eq!(
         parse_query_str("界 NEAR/65536 β", alloc),
         Err(ParseError::InvalidNearSlop { offset: "界 NEAR/".len() }),
@@ -803,20 +820,20 @@ fn positive_extraction_demorgan_and_field_dedup() {
 
     // `!(a OR b)` -> both negated -> zero positive literals
     let none_pos = parse_query_str("!(alpha OR beta)", alloc).expect("!(a OR b)");
-    let ext0 = extract_positive_terms(&none_pos, alloc);
+    let ext0 = extract_positive_terms(&none_pos, alloc).expect("positive terms");
     assert!(ext0.literals.is_empty());
     assert!(ext0.trigrams.is_empty());
 
     // `!!insta` -> restored positive & required
     let dbl_neg = parse_query_str("!!insta", alloc).expect("!!insta");
-    let ext1 = extract_positive_terms(&dbl_neg, alloc);
+    let ext1 = extract_positive_terms(&dbl_neg, alloc).expect("positive terms");
     assert_eq!(ext1.literals.len(), 1);
     assert_eq!(ext1.literals[0].lower.as_str(), "insta");
     assert!(ext1.literals[0].required);
 
     // Same literal in OR branch and required branch deduplicates with max boost and required=true
     let dup = parse_query_str("(story^1.5 OR reel) AND story^4 AND fn:walk", alloc).expect("dup");
-    let ext2 = extract_positive_terms(&dup, alloc);
+    let ext2 = extract_positive_terms(&dup, alloc).expect("positive terms");
     let story = ext2.literals.iter().find(|l| l.lower.as_str() == "story" && l.field.is_none()).unwrap();
     assert!(story.required);
     assert!((story.boost - 4.0).abs() < 1e-6);
@@ -845,4 +862,47 @@ fn escaped_literal_and_schema_clause_preserve_allocation_refusals() {
         crate::schema::parse_query_value_in(&value, alloc, clauses.shared()),
         Err(SchemaError::Allocation(AllocFailure::Refused { .. }))
     ));
+}
+
+#[test]
+fn query_outputs_propagate_refused_allocations() {
+    use blaze_own::{AllocFailure, Erased, testing::FailAt};
+
+    let expr = parse_query_str("story", test_alloc()).expect("parse");
+    let storage = Erased::new(FailAt::at(test_alloc(), 0));
+    assert!(matches!(
+        extract_positive_terms(&expr, storage.shared()),
+        Err(AllocFailure::Refused { .. })
+    ));
+    let output = Erased::new(FailAt::at(test_alloc(), 0));
+    assert!(matches!(
+        expr.fingerprint(output.shared()),
+        Err(crate::explain::ExplainError::Allocation(AllocFailure::Refused { .. }))
+    ));
+}
+
+#[test]
+fn guarded_vec_drops_unvisited_items_on_early_exit() {
+    use core::cell::Cell;
+
+    #[derive(Debug)]
+    struct Item<'a>(usize, &'a Cell<usize>);
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    let drops = Cell::new(0);
+    let mut values = crate::GuardedVec::new_in(test_alloc());
+    for index in 0..3 {
+        values.try_push(Item(index, &drops)).expect("insert");
+    }
+    let mut iter = values.into_iter();
+    let first = iter.next().expect("first");
+    assert_eq!(first.0, 0);
+    drop(iter);
+    assert_eq!(drops.get(), 2);
+    drop(first);
+    assert_eq!(drops.get(), 3);
 }

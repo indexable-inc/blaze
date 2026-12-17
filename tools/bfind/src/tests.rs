@@ -8,8 +8,9 @@
 //! 5. NEON/SSE2 SIMD scanner correctness, binary NUL rejection, exact line numbers, phrases
 //! 6. `.gitignore` rules, `blaze-tab` & `blaze-json` serialization, spill-file banner.
 
+use bfind_expr::GuardedVec;
 use blaze_own::cap::BrandedVec;
-use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString};
 
 use crate::cli_spec::{CliOutcome, parse_args};
 use crate::expr_bridge::{
@@ -80,7 +81,7 @@ fn make_file_cand(
         stats.total_files_read += 1;
         stats.total_bytes_read += body.len() as u64;
         stats.total_doc_len_sum += ((body.len() / 5).max(1)) as u64;
-        scan_content(body, query, 2, alloc)
+        scan_content(body, query, 2, alloc).expect("test allocation")
     } else {
         None
     };
@@ -115,7 +116,7 @@ fn make_file_cand(
         content,
         extra_score: 0.0,
         extra_boost: 1.0,
-        meta_snippets: OwnVec::new_in(alloc),
+        meta_snippets: GuardedVec::new_in(alloc),
     })
 }
 
@@ -155,13 +156,13 @@ fn make_dir_cand(
         content: None,
         extra_score: 0.0,
         extra_boost: 1.0,
-        meta_snippets: OwnVec::new_in(alloc),
+        meta_snippets: GuardedVec::new_in(alloc),
     })
 }
 
 #[test]
 fn tokenizer_splits_identifiers_and_classifies_boundaries() {
-    let folded = crate::tokenize::to_ascii_lowercase_in("CAFÉ東京", test_alloc());
+    let folded = crate::tokenize::to_ascii_lowercase_in("CAFÉ東京", test_alloc()).expect("test allocation");
     assert_eq!(folded.as_str(), "cafÉ東京");
     let toks: std::vec::Vec<&str> = TokenIter::new(b"instaStory_HTTPServer/install.sh")
         .map(|sp| core::str::from_utf8(sp.slice(b"instaStory_HTTPServer/install.sh")).unwrap())
@@ -184,8 +185,8 @@ fn tokenizer_splits_identifiers_and_classifies_boundaries() {
     let alloc = test_alloc();
     let mut stem1 = OwnString::new_in(alloc);
     let mut stem2 = OwnString::new_in(alloc);
-    canonical_stem_into("install.sh", &mut stem1);
-    canonical_stem_into("install-mac.sh", &mut stem2);
+    canonical_stem_into("install.sh", &mut stem1).expect("test allocation");
+    canonical_stem_into("install-mac.sh", &mut stem2).expect("test allocation");
     assert_eq!(stem1.as_str(), "install");
     assert_eq!(stem2.as_str(), "install");
 }
@@ -193,9 +194,9 @@ fn tokenizer_splits_identifiers_and_classifies_boundaries() {
 #[test]
 fn insta_query_beats_25_install_files_and_folds_them() {
     let alloc = test_alloc();
-    let query = Query::parse("insta", false, alloc);
+    let query = Query::parse("insta", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
 
     // 25 `install*` files across many repos (the exact `fd 'insta' | head -20` failure!).
     for i in 0..25 {
@@ -210,13 +211,13 @@ fn insta_query_beats_25_install_files_and_folds_them() {
             &mut stats,
             alloc,
         ) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
 
     // The actual target directory and file!
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        cands.push(d);
+        cands.try_push(d).map_err(|e| e.why).expect("test allocation");
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -227,7 +228,7 @@ fn insta_query_beats_25_install_files_and_folds_them() {
         &mut stats,
         alloc,
     ) {
-        cands.push(f);
+        cands.try_push(f).map_err(|e| e.why).expect("test allocation");
     }
 
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
@@ -257,19 +258,19 @@ fn insta_query_beats_25_install_files_and_folds_them() {
 #[test]
 fn or_query_insta_story_stories_ranks_insta_story_first() {
     let alloc = test_alloc();
-    let query = Query::parse("insta|story|stories", false, alloc);
+    let query = Query::parse("insta|story|stories", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
 
     for i in 0..20 {
         let p = std::format!("proj{i}/install.md");
         let proj = std::format!("proj{i}");
         if let Some(c) = make_file_cand(&p, &proj, 2, b"# Installation guide\n", &query, &mut stats, alloc) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        cands.push(d);
+        cands.try_push(d).map_err(|e| e.why).expect("test allocation");
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -280,7 +281,7 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
         &mut stats,
         alloc,
     ) {
-        cands.push(f);
+        cands.try_push(f).map_err(|e| e.why).expect("test allocation");
     }
 
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
@@ -291,16 +292,16 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
 #[test]
 fn post_instagram_story_not_buried_by_25_os_files() {
     let alloc = test_alloc();
-    let query = Query::parse("post instagram story", false, alloc);
+    let query = Query::parse("post instagram story", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
 
     // 25 files inside `os/` matching `post` and `story` (reproducing the `rg | head -20` all-os/ bug!).
     for i in 0..25 {
         let p = std::format!("os/src/module_{i}.ts");
         let body = b"export function handlePost() { /* post social story note */ }\n";
         if let Some(c) = make_file_cand(&p, "os", 3, body, &query, &mut stats, alloc) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
 
@@ -314,7 +315,7 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         &mut stats,
         alloc,
     ) {
-        cands.push(f);
+        cands.try_push(f).map_err(|e| e.why).expect("test allocation");
     }
 
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
@@ -356,21 +357,21 @@ fn simd_scanner_handles_binary_exclusions_phrases_and_lines() {
     assert!(is_likely_binary(b"PNG\x00\x01\x02hello"));
     assert!(!is_likely_binary(b"hello world\nsecond line\n"));
 
-    let q = Query::parse("\"instagram story\" -deprecated", false, alloc);
+    let q = Query::parse("\"instagram story\" -deprecated", false, alloc).expect("test allocation");
     let good = b"line 1\nline 2\n// Post an Instagram story from the Mac\nline 4\n";
-    let scan = scan_content(good, &q, 2, alloc).expect("should match phrase");
+    let scan = scan_content(good, &q, 2, alloc).expect("test allocation").expect("should match phrase");
     assert_eq!(scan.phrase_hits, 1);
     assert_eq!(scan.snippets[0].line_no, 3);
     assert!(scan.snippets[0].has_phrase);
 
     let excluded = b"// Post an Instagram story (deprecated)\n";
-    assert!(scan_content(excluded, &q, 2, alloc).is_none());
+    assert!(scan_content(excluded, &q, 2, alloc).expect("test allocation").is_none());
 }
 
 #[test]
 fn ranking_is_100_percent_deterministic_under_reversed_input_order() {
     let alloc = test_alloc();
-    let query = Query::parse("alpha beta", false, alloc);
+    let query = Query::parse("alpha beta", false, alloc).expect("test allocation");
     let paths = [
         ("p1/alpha.rs", "p1", b"alpha beta\n".as_slice()),
         ("p2/beta.rs", "p2", b"alpha beta\n".as_slice()),
@@ -380,11 +381,11 @@ fn ranking_is_100_percent_deterministic_under_reversed_input_order() {
 
     let run = |rev: bool| -> std::vec::Vec<std::string::String> {
         let mut stats = CorpusStats::default();
-        let mut cands = OwnVec::new_in(alloc);
+        let mut cands = GuardedVec::new_in(alloc);
         let iter: std::vec::Vec<_> = if rev { paths.iter().rev().collect() } else { paths.iter().collect() };
         for (p, proj, body) in iter {
             if let Some(c) = make_file_cand(p, proj, 2, body, &query, &mut stats, alloc) {
-                cands.push(c);
+                cands.try_push(c).map_err(|e| e.why).expect("test allocation");
             }
         }
         let out = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
@@ -415,6 +416,11 @@ fn ignore_rules_and_file_classifier() {
     assert!(!stack.is_ignored("important.log", "important.log", false, alloc));
     assert!(stack.is_ignored("build", "build", true, alloc));
     assert!(!stack.is_ignored("build", "build", false, alloc));
+    let mut child = stack.try_clone_in(alloc).expect("copy inherited rules");
+    assert!(child.push_gitignore_bytes("src", b"*.tmp\n", alloc));
+    assert!(child.is_ignored("src/app.log", "app.log", false, alloc));
+    assert!(child.is_ignored("src/app.tmp", "app.tmp", false, alloc));
+    assert!(!stack.is_ignored("src/app.tmp", "app.tmp", false, alloc));
 
     let mut anchored = IgnoreStack::new(alloc);
     assert!(anchored.push_gitignore_bytes("", b"/*.log\n\xff\n**/a?c\n", alloc));
@@ -435,19 +441,21 @@ fn structured_tab_json_and_cli_parsing() {
     assert!(sf.as_str().starts_with("bfind-post-instagram-story-"));
     assert!(sf.as_str().ends_with(".txt"));
 
-    match parse_args(&["post", "instagram", "story", "/Volumes/Projects", "-n", "15", "-f", "tab"], alloc).unwrap() {
+    let args = ["post", "instagram", "story", "/Volumes/Projects", "-n", "15", "-f", "tab", "-e", ".JS, ,TS", "--ext=mjs"];
+    match parse_args(&args, alloc).unwrap() {
         CliOutcome::Run(a) => {
             assert_eq!(a.query.as_str(), "post instagram story");
             assert_eq!(a.root.as_ref().unwrap().as_str(), "/Volumes/Projects");
             assert_eq!(a.limit, 15);
             assert_eq!(a.format, OutputFormat::Tab);
+            assert!(a.extra_exts.iter().map(|ext| ext.as_str()).eq(["js", "ts", "mjs"]));
         }
         other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
             panic!("expected Run, got {other:?}")
         }
     }
 
-    assert!(parse_args(&["--nonexistent-flag", "foo"], alloc).is_err());
+    assert!(parse_args(&["--ext=rs", "--nonexistent-flag", "foo"], alloc).is_err());
     for (flag, value) in [("--limit", "x"), ("--max-depth", "4294967296"), ("--max-files", "")] {
         let error = parse_args(&[flag, value, "foo"], alloc).unwrap_err();
         let cause = value.parse::<u32>().unwrap_err();
@@ -455,11 +463,11 @@ fn structured_tab_json_and_cli_parsing() {
     }
 
     // Verify both TAB and JSON rendering produce non-empty valid output.
-    let q = Query::parse("story", false, alloc);
+    let q = Query::parse("story", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     if let Some(c) = make_file_cand("insta-story/story.mjs", "insta-story", 2, b"story\n", &q, &mut stats, alloc) {
-        cands.push(c);
+        cands.try_push(c).map_err(|e| e.why).expect("test allocation");
     }
     let out = rank_and_diversify(cands, &stats, &q, RankConfig::default(), alloc).expect("rank search results");
     let meta = RenderMeta {
@@ -514,7 +522,7 @@ fn index_roundtrip_determinism_and_always_scan_overflow() {
         }
     }
 
-    let build = |reverse: bool| -> OwnVec<u8, SharedAlloc<'static>> {
+    let build = |reverse: bool| -> GuardedVec<'static, u8> {
         let mut builder = IndexBuilder::new(root_hash, default_test_index_cfg(), 1_750_000_123, alloc);
         let mut extractor = TrigramExtractor::new();
 
@@ -840,11 +848,11 @@ fn trigram_candidate_set_is_100_percent_superset_of_brute_force() {
     ];
 
     for q_str in queries {
-        let query = Query::parse(q_str, false, alloc);
+        let query = Query::parse(q_str, false, alloc).expect("test allocation");
         let plan = query_candidates(&view, &query, usize::MAX, &[], alloc).unwrap();
 
         for &(path, body) in corpus.iter() {
-            let brute_hit = scan_content(body, &query, 0, alloc).is_some();
+            let brute_hit = scan_content(body, &query, 0, alloc).expect("test allocation").is_some();
             if brute_hit {
                 let rec = view.find_file_by_path(path).unwrap();
                 assert!(
@@ -857,7 +865,7 @@ fn trigram_candidate_set_is_100_percent_superset_of_brute_force() {
     }
 
     // Also verify high selectivity on a specific term: "instagram" must NOT return `b/install.sh` or `d/post.rs`!
-    let q_ig = Query::parse("instagram", false, alloc);
+    let q_ig = Query::parse("instagram", false, alloc).expect("test allocation");
     let plan_ig = query_candidates(&view, &q_ig, usize::MAX, &[], alloc).unwrap();
     let install_id = view.find_file_by_path("b/install.sh").unwrap().file_id;
     let post_id = view.find_file_by_path("d/post.rs").unwrap().file_id;
@@ -898,18 +906,18 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     // - KEEP `src/keep.rs` (ZERO disk read!)
     // - MODIFY `src/modify.rs` -> `fn brand_new_beta() {}`
     // - ADD `src/added.rs` -> `fn added_gamma() {}`
-    let mut new_dirs = OwnVec::new_in(alloc);
-    new_dirs.push(DirInput {
+    let mut new_dirs = GuardedVec::new_in(alloc);
+    new_dirs.try_push(DirInput {
         rel_path: s("src", alloc),
         project_bucket: s("demo", alloc),
         depth: 1,
         is_project_root: true,
         dir_mtime_secs: 2000,
-    });
+    }).map_err(|e| e.why).expect("test allocation");
 
     let keep_old = view1.find_file_by_path("src/keep.rs").unwrap();
-    let mut kept = OwnVec::new_in(alloc);
-    kept.push(KeptFileInput {
+    let mut kept = GuardedVec::new_in(alloc);
+    kept.try_push(KeptFileInput {
         old_file_id: keep_old.file_id,
         rel_path: s(keep_old.rel_path, alloc),
         project_bucket: s(keep_old.project_bucket, alloc),
@@ -920,18 +928,18 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
         doc_len_approx: keep_old.doc_len_approx,
         always_scan: keep_old.always_scan,
         content_indexed: keep_old.content_indexed,
-    });
+    }).map_err(|e| e.why).expect("test allocation");
 
     let mod_body = b"fn brand_new_beta() {}";
-    let mut mod_tris = OwnVec::new_in(alloc);
+    let mut mod_tris = GuardedVec::new_in(alloc);
     assert!(matches!(extractor.extract_into(mod_body, &mut mod_tris), ExtractOutcome::Indexed(_)));
 
     let add_body = b"fn added_gamma() {}";
-    let mut add_tris = OwnVec::new_in(alloc);
+    let mut add_tris = GuardedVec::new_in(alloc);
     assert!(matches!(extractor.extract_into(add_body, &mut add_tris), ExtractOutcome::Indexed(_)));
 
-    let mut changed = OwnVec::new_in(alloc);
-    changed.push(ChangedFileInput {
+    let mut changed = GuardedVec::new_in(alloc);
+    changed.try_push(ChangedFileInput {
         rel_path: s("src/modify.rs", alloc),
         project_bucket: s("demo", alloc),
         depth: 2,
@@ -942,8 +950,8 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
         always_scan: false,
         content_indexed: true,
         trigrams: mod_tris,
-    });
-    changed.push(ChangedFileInput {
+    }).map_err(|e| e.why).expect("test allocation");
+    changed.try_push(ChangedFileInput {
         rel_path: s("src/added.rs", alloc),
         project_bucket: s("demo", alloc),
         depth: 2,
@@ -954,30 +962,30 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
         always_scan: false,
         content_indexed: true,
         trigrams: add_tris,
-    });
+    }).map_err(|e| e.why).expect("test allocation");
 
     let (incr_bytes, _) = update_index_incremental(&view1, 2000, new_dirs, kept, changed, alloc).unwrap();
     let view2 = IndexView::open(incr_bytes.as_slice(), Some(root_hash)).unwrap();
 
     // 1. Deleted file is gone and its unique token no longer matches!
     assert!(view2.find_file_by_path("src/delete.rs").is_none());
-    let q_del = Query::parse("vanished_token", false, alloc);
+    let q_del = Query::parse("vanished_token", false, alloc).expect("test allocation");
     assert!(query_candidates(&view2, &q_del, usize::MAX, &[], alloc).unwrap().file_ids.is_empty());
 
     // 2. Modified file's OLD token is gone and NEW token matches!
-    let q_old = Query::parse("old_version", false, alloc);
+    let q_old = Query::parse("old_version", false, alloc).expect("test allocation");
     assert!(query_candidates(&view2, &q_old, usize::MAX, &[], alloc).unwrap().file_ids.is_empty());
-    let q_new = Query::parse("brand_new_beta", false, alloc);
+    let q_new = Query::parse("brand_new_beta", false, alloc).expect("test allocation");
     let mod_id = view2.find_file_by_path("src/modify.rs").unwrap().file_id;
     assert_eq!(query_candidates(&view2, &q_new, usize::MAX, &[], alloc).unwrap().file_ids.as_slice(), [mod_id]);
 
     // 3. Added file matches!
-    let q_add = Query::parse("added_gamma", false, alloc);
+    let q_add = Query::parse("added_gamma", false, alloc).expect("test allocation");
     let add_id = view2.find_file_by_path("src/added.rs").unwrap().file_id;
     assert_eq!(query_candidates(&view2, &q_add, usize::MAX, &[], alloc).unwrap().file_ids.as_slice(), [add_id]);
 
     // 4. Unchanged kept file STILL matches without ever being re-read!
-    let q_keep = Query::parse("unchanged_alpha", false, alloc);
+    let q_keep = Query::parse("unchanged_alpha", false, alloc).expect("test allocation");
     let keep_id = view2.find_file_by_path("src/keep.rs").unwrap().file_id;
     assert_eq!(query_candidates(&view2, &q_keep, usize::MAX, &[], alloc).unwrap().file_ids.as_slice(), [keep_id]);
 
@@ -1209,7 +1217,7 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
 
     // 2. Compressed PDF extraction (`blaze-deflate` /FlateDecode) + `kind:pdf pages:>=1`!
     let stream_body = b"BT /F1 12 Tf (Attention Is All You Need) Tj ET";
-    let mut compressed = OwnVec::new_in(alloc);
+    let mut compressed = blaze_own::Vec::new_in(alloc);
     blaze_deflate::zlib(stream_body, blaze_deflate::Level::Default, alloc, &mut compressed).unwrap();
     let mut pdf_bytes = std::vec::Vec::new();
     pdf_bytes.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Title (Attention Paper) >> endobj\n3 0 obj << /Filter /FlateDecode /Length ");
@@ -1327,6 +1335,8 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     let masks = screen_trigram_bloom_via_gpu(&docs, &clauses, alloc).expect("gpu bloom dispatch");
     assert_eq!(masks[0] & 1, 1);
     assert_eq!(masks[1] & 1, 0);
+    let no_clauses = screen_trigram_bloom_via_gpu(&docs, &[], alloc).expect("empty clauses");
+    assert_eq!(no_clauses.as_slice(), &[0, 0]);
 
     // 3. GPU `bm25_batch_score` compute dispatch!
     let bm25_scores = score_bm25_batch_via_gpu(5.0, 2.0, 1.2, &[(4.0, 0.0, 1.0, 2.0), (0.0, 1.0, 1.0, 0.0)], alloc)
@@ -1345,16 +1355,16 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
 #[test]
 fn llm_facets_emitted_in_tab_and_json_formats() {
     let alloc = test_alloc();
-    let query = Query::parse("story", false, alloc);
+    let query = Query::parse("story", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     for (p, proj) in [
         ("proj_a/story.mjs", "proj_a"),
         ("proj_a/story.rs", "proj_a"),
         ("proj_b/story.rs", "proj_b"),
     ] {
         if let Some(c) = make_file_cand(p, proj, 2, b"story\n", &query, &mut stats, alloc) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
@@ -1402,7 +1412,7 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
             }
         }
     }
-    let mut shared_tris = OwnVec::new_in(alloc);
+    let mut shared_tris = GuardedVec::new_in(alloc);
     assert!(matches!(extractor.extract_into(&seed_text, &mut shared_tris), ExtractOutcome::Indexed(_)));
     let num_files = 480usize;
     builder.reserve_hint(1, num_files + 2, num_files * shared_tris.len() + 64);
@@ -1443,7 +1453,7 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
     assert!(!view.is_fully_verified());
 
     // 2. Querying `zzzrare_hi_token` verifies ONLY the touched chunk(s) on demand!
-    let q_hi = Query::parse("zzzrare_hi_token", false, alloc);
+    let q_hi = Query::parse("zzzrare_hi_token", false, alloc).expect("test allocation");
     let plan = query_candidates(&view, &q_hi, usize::MAX, &[], alloc).expect("query_candidates");
     assert_eq!(plan.file_ids.len(), 1);
     assert!(plan.chunks_verified_on_demand >= 1);
@@ -1618,7 +1628,7 @@ fn multi_term_candidate_cap_prioritizes_full_quorum() {
 
     let (bytes, _) = builder.finish_to_bytes().unwrap();
     let view = IndexView::open(bytes.as_slice(), Some(root_hash)).unwrap();
-    let query = Query::parse("post instagram story", false, alloc);
+    let query = Query::parse("post instagram story", false, alloc).expect("test allocation");
     let plan = query_candidates(&view, &query, 450, &[], alloc).unwrap();
 
     // Smart multi-term cap keeps ALL 20 full-quorum hits + small margin, NOT all 420 files!
@@ -1663,11 +1673,11 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
 
     // 3. Render Pretty with `ColorSupport::TrueColor`: DIRS paths, RESULTS paths, stem prefix
     //    (`insta` for `instagram`), and snippet lines wrap peak-heat matches in bold crimson (`ANSI_MATCH_RED`)!
-    let query = Query::parse("post instagram story", false, alloc);
+    let query = Query::parse("post instagram story", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        cands.push(d);
+        cands.try_push(d).map_err(|e| e.why).expect("test allocation");
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -1678,7 +1688,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         &mut stats,
         alloc,
     ) {
-        cands.push(f);
+        cands.try_push(f).map_err(|e| e.why).expect("test allocation");
     }
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     let meta = RenderMeta {
@@ -1747,9 +1757,9 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
     );
 
     // 2. Real ranked outcome spanning high-score exact phrase+name hit vs low-score single content tail hit.
-    let query = Query::parse("alpha beta", false, alloc);
+    let query = Query::parse("alpha beta", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     if let Some(hot) = make_file_cand(
         "core/alpha_beta.rs",
         "core",
@@ -1759,7 +1769,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         &mut stats,
         alloc,
     ) {
-        cands.push(hot);
+        cands.try_push(hot).map_err(|e| e.why).expect("test allocation");
     }
     if let Some(cold) = make_file_cand(
         "archive/deep/legacy/notes/misc_99.txt",
@@ -1770,7 +1780,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         &mut stats,
         alloc,
     ) {
-        cands.push(cold);
+        cands.try_push(cold).map_err(|e| e.why).expect("test allocation");
     }
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     assert_eq!(outcome.top_results.len(), 2);
@@ -1827,9 +1837,9 @@ fn color_support_detects_truecolor_ansi16_and_none() {
 #[test]
 fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
     let alloc = test_alloc();
-    let query = Query::parse("post instagram story", false, alloc);
+    let query = Query::parse("post instagram story", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
         "andrewgazelka/insta-story",
@@ -1839,7 +1849,7 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         &mut stats,
         alloc,
     ) {
-        cands.push(f);
+        cands.try_push(f).map_err(|e| e.why).expect("test allocation");
     }
     let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
 
@@ -1885,14 +1895,14 @@ fn cross_script_folding_diacritics_kana_and_cjk_bigrams() {
     let alloc = test_alloc();
 
     // 1. Diacritic folding BOTH directions: `café` matches `cafe` AND `cafe` matches `café`!
-    let q_accent = Query::parse("café", false, alloc);
+    let q_accent = Query::parse("café", false, alloc).expect("test allocation");
     assert_eq!(q_accent.terms[0].lower.as_str(), "cafe");
-    let scan1 = scan_content(b"Best cafe espresso in town\n", &q_accent, 1, alloc)
+    let scan1 = scan_content(b"Best cafe espresso in town\n", &q_accent, 1, alloc).expect("test allocation")
         .expect("query `café` must match ASCII `cafe`");
     assert_eq!(scan1.term_hits[0].exact_word, 1);
 
-    let q_plain = Query::parse("cafe", false, alloc);
-    let scan2 = scan_content("Best café espresso in town\n".as_bytes(), &q_plain, 1, alloc)
+    let q_plain = Query::parse("cafe", false, alloc).expect("test allocation");
+    let scan2 = scan_content("Best café espresso in town\n".as_bytes(), &q_plain, 1, alloc).expect("test allocation")
         .expect("query `cafe` must match accented `café`");
     assert_eq!(scan2.term_hits[0].exact_word, 1);
 
@@ -1900,23 +1910,23 @@ fn cross_script_folding_diacritics_kana_and_cjk_bigrams() {
     assert!(pm_accent.any_hit(), "path `notes/café_menu.md` must match query `cafe`");
 
     // 2. Katakana <-> Hiragana folding: `インスタ` matches `いんすた`!
-    let q_kata = Query::parse("インスタ", false, alloc);
-    let scan_kana = scan_content("いんすた ストーリー 投稿ガイド\n".as_bytes(), &q_kata, 1, alloc)
+    let q_kata = Query::parse("インスタ", false, alloc).expect("test allocation");
+    let scan_kana = scan_content("いんすた ストーリー 投稿ガイド\n".as_bytes(), &q_kata, 1, alloc).expect("test allocation")
         .expect("Katakana `インスタ` must match Hiragana `いんすた`");
     assert!(scan_kana.term_hits[0].exact_word >= 1);
     assert_eq!(scan_kana.script, blaze_search::normalize::ScriptKind::Kana);
 
     // 3. Traditional -> Simplified Hanzi + CJK bigram matching inside contiguous Han run!
-    let q_han = Query::parse("數據", false, alloc);
+    let q_han = Query::parse("數據", false, alloc).expect("test allocation");
     assert_eq!(q_han.terms[0].lower.as_str(), "数据");
-    let scan_han = scan_content("快速数据检索系统\n".as_bytes(), &q_han, 1, alloc)
+    let scan_han = scan_content("快速数据检索系统\n".as_bytes(), &q_han, 1, alloc).expect("test allocation")
         .expect("Traditional `數據` must match Simplified bigram `数据` in contiguous Han text");
     assert!(scan_han.term_hits[0].exact_word >= 1);
     assert_eq!(scan_han.script, blaze_search::normalize::ScriptKind::Han);
 
     // 4. `TrigramExtractor` indexes folded ASCII trigrams for accented Latin words (`café` -> `caf`, `afe`)!
     let mut ext = TrigramExtractor::new();
-    let mut tris = OwnVec::new_in(alloc);
+    let mut tris = GuardedVec::new_in(alloc);
     let out = ext.extract_into("café".as_bytes(), &mut tris);
     assert!(matches!(out, ExtractOutcome::Indexed(n) if n >= 2));
 }
@@ -1958,13 +1968,13 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
 
     // Now search for `"xyzzynova"`: `other/xyzzynova_mention.txt` matches lexically, while
     // `projects/secret_launch.md` is a ZERO-lexical-overlap OOV codename doc lifted by Navboost!
-    let query = Query::parse("xyzzynova", false, alloc);
+    let query = Query::parse("xyzzynova", false, alloc).expect("test allocation");
     let q_sigs = [query_signature("xyzzynova")];
-    let nav_docs = collect_positive_navboost_docs(&restored, &q_sigs, now_ms, alloc);
+    let nav_docs = collect_positive_navboost_docs(&restored, &q_sigs, now_ms, alloc).expect("test allocation");
     assert_eq!(nav_docs.as_slice(), &[oov_doc_id]);
 
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     if let Some(c) = make_file_cand(
         "other/xyzzynova_mention.txt",
         "other",
@@ -1974,11 +1984,11 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
         &mut stats,
         alloc,
     ) {
-        cands.push(c);
+        cands.try_push(c).map_err(|e| e.why).expect("test allocation");
     }
     // OOV codename doc has empty `path_match` and `content: None` (zero lexical hits!).
     stats.total_files_scanned += 1;
-    cands.push(Candidate {
+    cands.try_push(Candidate {
         kind: EntryKind::File,
         rel_path: s("projects/secret_launch.md", alloc),
         project_bucket: s("projects", alloc),
@@ -1991,8 +2001,8 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
         content: None,
         extra_score: 0.0,
         extra_boost: 1.0,
-        meta_snippets: OwnVec::new_in(alloc),
-    });
+        meta_snippets: GuardedVec::new_in(alloc),
+    }).map_err(|e| e.why).expect("test allocation");
 
     let signals = RankSignals {
         ledger: Some(&restored),
@@ -2042,12 +2052,12 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
     let mut total_stats = CorpusStats::default();
     for branch in cq.branches.iter() {
         let mut st = CorpusStats::default();
-        let mut cands = OwnVec::new_in(alloc);
+        let mut cands = GuardedVec::new_in(alloc);
         for &(path, proj, body) in &corpus {
             if let Some(c) =
                 make_file_cand(path, proj, 2, body, &branch.compiled.legacy, &mut st, alloc)
             {
-                cands.push(c);
+                cands.try_push(c).map_err(|e| e.why).expect("test allocation");
             }
         }
         total_stats.total_files_scanned = total_stats.total_files_scanned.max(st.total_files_scanned);
@@ -2105,9 +2115,9 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
     let alloc = test_alloc();
 
     // 1. `EntityGraph` co-change authority lifts a central hub doc over an unlinked twin!
-    let query = Query::parse("scheduler", false, alloc);
+    let query = Query::parse("scheduler", false, alloc).expect("test allocation");
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
     for (p, body) in [
         ("core/scheduler.rs", b"fn scheduler() {}\n".as_slice()),
         ("core/queue.rs", b"fn scheduler_queue() {}\n".as_slice()),
@@ -2115,7 +2125,7 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
         ("misc/scheduler.rs", b"fn scheduler() {}\n".as_slice()),
     ] {
         if let Some(c) = make_file_cand(p, p.split('/').next().unwrap(), 2, body, &query, &mut stats, alloc) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
     let g1 = [
@@ -2200,7 +2210,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
     let alloc = test_alloc();
 
     // 1. Case-sensitive path scoring: `--case-sensitive Foo` must NOT match `foo.txt`, MUST match `Foo.txt`.
-    let q_cs = Query::parse("Foo", true, alloc);
+    let q_cs = Query::parse("Foo", true, alloc).expect("test allocation");
     assert!(!score_path_against_query("dir/foo.txt", &q_cs, false).any_hit());
     assert!(score_path_against_query("dir/Foo.txt", &q_cs, false).any_hit());
 
@@ -2273,7 +2283,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
     // 5. Fuzzy indexed candidate selection (`message~1` must recall a file containing `mesage`!).
     let mut builder = IndexBuilder::new([7u8; 32], default_test_index_cfg(), 1000, alloc);
     let mut ext = TrigramExtractor::new();
-    let mut tris = OwnVec::new_in(alloc);
+    let mut tris = GuardedVec::new_in(alloc);
     assert!(matches!(
         ext.extract_into(b"this file contains mesage typo", &mut tris),
         ExtractOutcome::Indexed(_)
@@ -2305,6 +2315,25 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
 }
 
 #[test]
+fn quoted_phrases_preserve_case_in_content_and_paths() {
+    let alloc = test_alloc();
+    let input = r#""Foo bar""#;
+    let parsed = Query::parse(input, true, alloc).expect("parse phrase");
+    let compiled = CompiledQuery::from_cli_str(input, true, &[], alloc).expect("compile phrase");
+    for query in [&parsed, &compiled.legacy] {
+        // Both inputs match the second word. Only the first matches the entire phrase.
+        for (text, expected) in [("Foo bar", 1), ("foo bar", 0)] {
+            let scan = scan_content(text.as_bytes(), query, 0, alloc)
+                .expect("scan allocation")
+                .expect("bar matches");
+            assert_eq!(scan.phrase_hits, expected, "content {text}");
+            let path = score_path_against_query(text, query, false);
+            assert_eq!(path.phrase_hits, expected, "path {text}");
+        }
+    }
+}
+
+#[test]
 fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     let alloc = test_alloc();
     let cq_phrase = CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc).unwrap();
@@ -2322,10 +2351,10 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     ];
 
     let mut stats = CorpusStats::default();
-    let mut cands = OwnVec::new_in(alloc);
+    let mut cands = GuardedVec::new_in(alloc);
 
     for (path, body) in styles {
-        let scan = scan_content(body, q_phrase, 2, alloc)
+        let scan = scan_content(body, q_phrase, 2, alloc).expect("test allocation")
             .unwrap_or_else(|| panic!("expected content hit for {path}"));
         assert_eq!(scan.phrase_hits, 1, "expected phrase hit for {path}");
         for (ti, h) in scan.term_hits.iter().enumerate() {
@@ -2336,23 +2365,23 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
             );
         }
         if let Some(c) = make_file_cand(path, "demo", 2, body, q_phrase, &mut stats, alloc) {
-            cands.push(c);
+            cands.try_push(c).map_err(|e| e.why).expect("test allocation");
         }
     }
 
     // Negative controls: scattered words & cross-statement newlines must NOT trigger phrase_hits!
     let scattered = b"let this = 1;\nlet is = 2;\nlet cool = 3;\n";
-    let scan_scattered = scan_content(scattered, q_phrase, 2, alloc).unwrap();
+    let scan_scattered = scan_content(scattered, q_phrase, 2, alloc).expect("test allocation").unwrap();
     assert_eq!(scan_scattered.phrase_hits, 0, "scattered lines must not match phrase");
     let semi_nl = b"this;\nis;\ncool;\n";
-    let scan_semi = scan_content(semi_nl, q_phrase, 2, alloc).unwrap();
+    let scan_semi = scan_content(semi_nl, q_phrase, 2, alloc).expect("test allocation").unwrap();
     assert_eq!(scan_semi.phrase_hits, 0, "newline/semicolon separation must not match phrase");
 
     if let Some(c) = make_file_cand("src/noise_cool.rs", "demo", 2, b"let cool = 42;\n", q_phrase, &mut stats, alloc) {
-        cands.push(c);
+        cands.try_push(c).map_err(|e| e.why).expect("test allocation");
     }
     if let Some(c) = make_file_cand("src/noise_scattered.rs", "demo", 2, scattered, q_phrase, &mut stats, alloc) {
-        cands.push(c);
+        cands.try_push(c).map_err(|e| e.why).expect("test allocation");
     }
 
     let outcome = rank_and_diversify(
@@ -2385,14 +2414,14 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     }
 
     // 3. Acronym & digit-upper CamelCase boundaries (`HTTPServer`, `v2Api`)!
-    let q_http = Query::parse("\"http server\"", false, alloc);
-    let scan_http = scan_content(b"struct HTTPServer {}\n", &q_http, 1, alloc).unwrap();
+    let q_http = Query::parse("\"http server\"", false, alloc).expect("test allocation");
+    let scan_http = scan_content(b"struct HTTPServer {}\n", &q_http, 1, alloc).expect("test allocation").unwrap();
     assert_eq!(scan_http.phrase_hits, 1);
     assert_eq!(scan_http.term_hits[0].exact_word, 1);
     assert_eq!(scan_http.term_hits[1].exact_word, 1);
 
-    let q_v2 = Query::parse("\"v2 api\"", false, alloc);
-    let scan_v2 = scan_content(b"fn call_v2Api() {}\n", &q_v2, 1, alloc).unwrap();
+    let q_v2 = Query::parse("\"v2 api\"", false, alloc).expect("test allocation");
+    let scan_v2 = scan_content(b"fn call_v2Api() {}\n", &q_v2, 1, alloc).expect("test allocation").unwrap();
     assert_eq!(scan_v2.phrase_hits, 1);
     assert_eq!(scan_v2.term_hits[0].exact_word, 1);
     assert_eq!(scan_v2.term_hits[1].exact_word, 1);
@@ -2441,7 +2470,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
         let cq = CompiledQuery::from_cli_str(q_str, false, &[], alloc).unwrap();
         let plan = query_candidates(&view, &cq.legacy, usize::MAX, &[], alloc).unwrap();
         for &(path, body) in corpus.iter() {
-            if scan_content(body, &cq.legacy, 0, alloc).is_some() {
+            if scan_content(body, &cq.legacy, 0, alloc).expect("test allocation").is_some() {
                 let rec = view.find_file_by_path(path).unwrap();
                 assert!(
                     plan.file_ids.as_slice().binary_search(&rec.file_id).is_ok(),
@@ -2459,11 +2488,11 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
         ("THIS_IS_COOL", 2usize),
         ("this-is-cool", 3usize),
     ] {
-        let q = Query::parse(q_str, false, alloc);
+        let q = Query::parse(q_str, false, alloc).expect("test allocation");
         let mut exact_tf = 0u32;
         let mut cross_tf = u32::MAX;
         for (idx, &(path, body)) in corpus[..6].iter().enumerate() {
-            let scan = scan_content(body, &q, 1, alloc)
+            let scan = scan_content(body, &q, 1, alloc).expect("test allocation")
                 .unwrap_or_else(|| panic!("query `{q_str}` must match `{path}`"));
             assert!(scan.term_hits[0].exact_word >= 1, "query `{q_str}` exact_word on `{path}`");
             if idx == exact_idx {
@@ -2477,7 +2506,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
             "query `{q_str}` exact literal spelling (tf={exact_tf}) should outrank cross-style (tf={cross_tf})"
         );
         assert!(
-            scan_content(corpus[7].1, &q, 1, alloc).is_none(),
+            scan_content(corpus[7].1, &q, 1, alloc).expect("test allocation").is_none(),
             "compound query `{q_str}` must NOT match scattered `this` / `cool` lines"
         );
         // Path matching across styles achieves ExactName on stem!
@@ -2492,11 +2521,11 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
     }
 
     // 3. `--case-sensitive` stays strictly literal!
-    let q_cs = Query::parse("ThisIsCool", true, alloc);
-    assert!(scan_content(corpus[0].1, &q_cs, 1, alloc).is_some());
-    assert!(scan_content(corpus[1].1, &q_cs, 1, alloc).is_none());
-    assert!(scan_content(corpus[2].1, &q_cs, 1, alloc).is_none());
-    assert!(scan_content(corpus[3].1, &q_cs, 1, alloc).is_none());
+    let q_cs = Query::parse("ThisIsCool", true, alloc).expect("test allocation");
+    assert!(scan_content(corpus[0].1, &q_cs, 1, alloc).expect("test allocation").is_some());
+    assert!(scan_content(corpus[1].1, &q_cs, 1, alloc).expect("test allocation").is_none());
+    assert!(scan_content(corpus[2].1, &q_cs, 1, alloc).expect("test allocation").is_none());
+    assert!(scan_content(corpus[3].1, &q_cs, 1, alloc).expect("test allocation").is_none());
     assert!(score_path_against_query("a/ThisIsCool.rs", &q_cs, false).any_hit());
     assert!(!score_path_against_query("b/this_is_cool.rs", &q_cs, false).any_hit());
 

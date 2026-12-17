@@ -225,9 +225,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let voted = ledger_opt.as_ref().map(|ledger| {
+    let voted = match ledger_opt.as_ref().map(|ledger| {
         collect_positive_navboost_docs(ledger, query_sigs.as_slice(), now_ms, alloc)
-    });
+    }).transpose() {
+        Ok(docs) => docs,
+        Err(error) => {
+            report(format_args!("cannot collect voted documents: {error}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let navboost_doc_ids = voted.as_ref().map(|docs| docs.as_slice()).unwrap_or_default();
 
     let query = &compiled.legacy;

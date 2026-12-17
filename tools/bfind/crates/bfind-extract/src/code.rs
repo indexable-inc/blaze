@@ -13,7 +13,8 @@
 
 use blaze_int::Int;
 use blaze_memchr::{memchr, memchr_iter, memchr2, memchr3, memmem};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, String as OwnString};
 
 /// Default upper bound on extracted symbols per file.
 pub const DEFAULT_MAX_SYMBOLS: usize = 2_048;
@@ -109,7 +110,7 @@ pub fn extract_code_symbols<'a>(
     lang: CodeLang,
     max_symbols: usize,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<CodeSymbol<'a>, SharedAlloc<'a>> {
+) -> LinearGuard<Vec<CodeSymbol<'a>>, impl FnOnce(Vec<CodeSymbol<'a>>) + use<'a>> {
     extract_code_symbols_with_config(
         source,
         lang,
@@ -125,8 +126,8 @@ pub fn extract_code_symbols_with_config<'a>(
     lang: CodeLang,
     config: CodeExtractConfig,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<CodeSymbol<'a>, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
+) -> LinearGuard<Vec<CodeSymbol<'a>>, impl FnOnce(Vec<CodeSymbol<'a>>) + use<'a>> {
+    let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc.local()));
     if config.max_symbols == 0 || source.is_empty() {
         return out;
     }
@@ -147,7 +148,7 @@ pub fn extract_code_symbols_with_config<'a>(
 }
 
 struct Emitter<'a, 'out> {
-    out: &'out mut OwnVec<CodeSymbol<'a>, SharedAlloc<'a>>,
+    out: &'out mut Vec<CodeSymbol<'a>>,
     max: usize,
     alloc: SharedAlloc<'a>,
 }
@@ -171,9 +172,14 @@ impl<'a> Emitter<'a, '_> {
             return;
         };
         let mut owned = OwnString::new_in(self.alloc);
-        if owned.try_push_str(text).is_err()
-            || self.out.try_push(CodeSymbol { kind, name: owned, line_no }).is_err()
-        {
+        if owned.try_push_str(text).is_err() {
+            self.max = self.out.len();
+            return;
+        }
+        let pushed = with alloc = self.alloc.local() {
+            self.out.try_push(CodeSymbol { kind, name: owned, line_no })
+        };
+        if pushed.is_err() {
             self.max = self.out.len();
         }
     }

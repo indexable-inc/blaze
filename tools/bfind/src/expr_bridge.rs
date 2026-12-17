@@ -11,7 +11,8 @@ use bfind_expr::{
     extract_positive_terms, parse_query_json, parse_query_str, parse_query_tab,
 };
 use bfind_extract::{CodeLang, CodeSymbol, ImageMetadata, MediaMetadata, PdfDoc, SymbolKind};
-use blaze_own::{AllocFailure, SharedAlloc, String as OwnString, Vec as OwnVec};
+use bfind_expr::GuardedVec;
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::signals::query_signature;
 
 use crate::format::{Output, RenderError};
@@ -118,7 +119,7 @@ pub struct CompiledQuery<'a> {
     /// Bridged `bfind::query::Query` feeding BM25F, trigram lookup, and NEON/SSE2 SIMD scan.
     pub legacy: Query<'a>,
     /// Optional weighted cross-language RRF branches decoded from `--query-tab` / `--query-json`.
-    pub branches: OwnVec<CompiledBranch<'a>, SharedAlloc<'a>>,
+    pub branches: GuardedVec<'a, CompiledBranch<'a>>,
     /// Reciprocal Rank Fusion smoothing constant `k` (default `60.0`).
     pub rrf_k: f32,
     /// True if every candidate must strictly satisfy `eval_bool_expr(&self.expr, ...)`.
@@ -145,7 +146,7 @@ pub struct CompiledQuery<'a> {
     /// Top-level ANDed depth range filter.
     pub depth_filter: Option<NumRange<u32>>,
     /// Top-level ANDed `lang:` filters (lowercased).
-    pub lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    pub lang_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     /// True if the query has any predicate that can match a file purely by metadata/range/kind
     /// even when `legacy.terms` is empty (e.g. `kind:video duration:10s..2m`, `size:>1mb`, `similar:a.png`).
     pub allows_termless_match: bool,
@@ -229,7 +230,7 @@ impl<'a> CompiledQuery<'a> {
         } else {
             DEFAULT_RRF_K
         };
-        let positive = extract_positive_terms(&parsed.expr, alloc);
+        let positive = extract_positive_terms(&parsed.expr, alloc).map_err(allocation_error)?;
 
         let (display_query, force_strict) = match raw_input {
             Some(input) => {
@@ -246,7 +247,7 @@ impl<'a> CompiledQuery<'a> {
         };
         let raw = OwnString::try_from_str_in(display_query.as_str(), alloc)
             .map_err(allocation_error)?;
-        let mut acc = BridgeAcc::new(alloc);
+        let mut acc = BridgeAcc::new(alloc, case_sensitive);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
             s.try_push_str(ext.as_str()).map_err(allocation_error)?;
@@ -256,7 +257,7 @@ impl<'a> CompiledQuery<'a> {
         acc.scan_ast(&parsed.expr, None, false, true).map_err(allocation_error)?;
 
         // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
-        let mut compiled_branches = OwnVec::new_in(alloc);
+        let mut compiled_branches = GuardedVec::new_in(alloc);
         for QueryBranch { terms, expr, lang, weight } in parsed.branches.into_iter() {
             let mut b_compiled = Self::from_parsed(
                 Some(terms.as_str()),
@@ -361,8 +362,8 @@ impl<'a> CompiledQuery<'a> {
     pub fn try_query_signatures(
         &self,
         alloc: SharedAlloc<'a>,
-    ) -> Result<OwnVec<u64, SharedAlloc<'a>>, AllocFailure> {
-        let mut sigs = OwnVec::new_in(alloc);
+    ) -> Result<GuardedVec<'a, u64>, AllocFailure> {
+        let mut sigs = GuardedVec::new_in(alloc);
         let main_sig = query_signature(self.display_query.as_str());
         if main_sig != 0 {
             sigs.try_push(main_sig).map_err(|err| err.why)?;
@@ -610,12 +611,13 @@ fn raw_uses_strict_boolean_syntax(input: &str) -> bool {
 }
 
 struct BridgeAcc<'a> {
-    terms: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    case_sensitive: bool,
+    terms: GuardedVec<'a, QueryTerm<'a>>,
     clause_count: u16,
-    phrases: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
-    excludes: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
-    ext_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
-    path_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    phrases: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+    excludes: GuardedVec<'a, QueryTerm<'a>>,
+    ext_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+    path_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     type_filter: TypeFilter,
     inline_max_depth: Option<u32>,
     requires_strict_eval: bool,
@@ -629,13 +631,13 @@ struct BridgeAcc<'a> {
     size_filter: Option<NumRange<u64>>,
     mtime_filter: Option<TimeRange>,
     depth_filter: Option<NumRange<u32>>,
-    lang_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    lang_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     has_metadata_or_range_filter: bool,
     alloc: SharedAlloc<'a>,
 }
 
 fn push_filter<'a>(
-    filters: &mut OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    filters: &mut GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     text: &str,
     alloc: SharedAlloc<'a>,
 ) -> Result<(), AllocFailure> {
@@ -645,14 +647,15 @@ fn push_filter<'a>(
 }
 
 impl<'a> BridgeAcc<'a> {
-    fn new(alloc: SharedAlloc<'a>) -> Self {
+    fn new(alloc: SharedAlloc<'a>, case_sensitive: bool) -> Self {
         Self {
-            terms: OwnVec::new_in(alloc),
+            case_sensitive,
+            terms: GuardedVec::new_in(alloc),
             clause_count: 0,
-            phrases: OwnVec::new_in(alloc),
-            excludes: OwnVec::new_in(alloc),
-            ext_filters: OwnVec::new_in(alloc),
-            path_filters: OwnVec::new_in(alloc),
+            phrases: GuardedVec::new_in(alloc),
+            excludes: GuardedVec::new_in(alloc),
+            ext_filters: GuardedVec::new_in(alloc),
+            path_filters: GuardedVec::new_in(alloc),
             type_filter: TypeFilter::Any,
             inline_max_depth: None,
             requires_strict_eval: false,
@@ -666,7 +669,7 @@ impl<'a> BridgeAcc<'a> {
             size_filter: None,
             mtime_filter: None,
             depth_filter: None,
-            lang_filters: OwnVec::new_in(alloc),
+            lang_filters: GuardedVec::new_in(alloc),
             has_metadata_or_range_filter: false,
             alloc,
         }
@@ -683,7 +686,7 @@ impl<'a> BridgeAcc<'a> {
             return Ok(false);
         }
         if let Some(qt) =
-            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)
+            QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)?
         {
             self.terms.try_push(qt).map_err(|err| err.why)?;
             return Ok(true);
@@ -785,7 +788,7 @@ impl<'a> BridgeAcc<'a> {
             QueryExpr::Not(inner) => {
                 if !negated && on_top_and && field.is_none() {
                     if let QueryExpr::Term { raw, fuzzy_max_dist: 0, .. } = inner.as_ref() {
-                        if let Some(qt) = QueryTerm::new(raw.as_str(), 0, self.alloc) {
+                        if let Some(qt) = QueryTerm::new(raw.as_str(), 0, self.alloc)? {
                             self.excludes.try_push(qt).map_err(|err| err.why)?;
                         }
                         return Ok(());
@@ -925,18 +928,18 @@ impl<'a> BridgeAcc<'a> {
                     }
                 }
             }
-            QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
+            QueryExpr::Phrase { raw, raw_lower, max_slop, boost, .. } => {
                 if negated {
                     return Ok(());
                 }
+                let text = if self.case_sensitive { raw } else { raw_lower };
                 if *max_slop > 0 {
                     self.requires_strict_eval = true;
-                } else if !raw_lower.is_empty() {
-                    let mut p = OwnString::new_in(self.alloc);
-                    p.try_push_str(raw_lower.as_str())?;
+                } else if !text.is_empty() {
+                    let p = text.try_clone_in(self.alloc)?;
                     self.phrases.try_push(p).map_err(|err| err.why)?;
                 }
-                for w in words.iter() {
+                for w in text.as_str().split_ascii_whitespace() {
                     for span in TokenIter::new(w.as_bytes()) {
                         if let Ok(tok_str) = core::str::from_utf8(span.slice(w.as_bytes())) {
                             let cid = self.clause_count;
@@ -1251,8 +1254,9 @@ fn eval_leaf(leaf: &LeafPred<'_, '_>, ctx: &DocEvalContext<'_, '_>) -> bool {
         LeafPred::Term { field, raw, lower, fuzzy_max_dist, .. } => {
             eval_term_leaf(*field, raw, lower, *fuzzy_max_dist, ctx)
         }
-        LeafPred::Phrase { field, words, raw_lower, max_slop, .. } => {
-            eval_phrase_leaf(*field, words, raw_lower, *max_slop, ctx)
+        LeafPred::Phrase { field, raw, raw_lower, max_slop, .. } => {
+            let text = if ctx.case_sensitive { *raw } else { *raw_lower };
+            eval_phrase_leaf(*field, text, *max_slop, ctx)
         }
         LeafPred::Regex { field, pattern, case_insensitive } => {
             eval_regex_leaf(*field, pattern, *case_insensitive, ctx)
@@ -1390,19 +1394,18 @@ fn eval_term_leaf(
 
 fn eval_phrase_leaf(
     field: Option<FieldKind>,
-    words: &[OwnString<SharedAlloc<'_>>],
-    raw_lower: &str,
+    text: &str,
     max_slop: u16,
     ctx: &DocEvalContext<'_, '_>,
 ) -> bool {
     let check_hay = |hay: &[u8]| -> bool {
         if max_slop == 0 {
-            contains_ignore_ascii_case(hay, raw_lower.as_bytes())
+            find_literal(hay, text.as_bytes(), ctx.case_sensitive).is_some()
                 || (!ctx.case_sensitive
-                    && (find_token_sequence_span(hay, raw_lower.as_bytes()).is_some()
-                        || phrase_words_within_slop(hay, words, 0)))
+                    && (find_token_sequence_span(hay, text.as_bytes()).is_some()
+                        || phrase_words_within_slop(hay, text, 0, false)))
         } else {
-            phrase_words_within_slop(hay, words, usize::from(max_slop))
+            phrase_words_within_slop(hay, text, usize::from(max_slop), ctx.case_sensitive)
         }
     };
     match field {
@@ -1558,8 +1561,8 @@ pub fn find_matching_symbols<'s, 'a>(
     symbols: &'s [CodeSymbol<'a>],
     max_out: usize,
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>>, AllocFailure> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<GuardedVec<'a, &'s CodeSymbol<'a>>, AllocFailure> {
+    let mut out = GuardedVec::new_in(alloc);
     if max_out == 0 || symbols.is_empty() {
         return Ok(out);
     }
@@ -1582,7 +1585,7 @@ fn collect_matching_symbols_from_expr<'s, 'a>(
     case_sensitive: bool,
     symbols: &'s [CodeSymbol<'a>],
     max_out: usize,
-    out: &mut OwnVec<&'s CodeSymbol<'a>, SharedAlloc<'a>>,
+    out: &mut GuardedVec<'a, &'s CodeSymbol<'a>>,
 ) -> Result<(), AllocFailure> {
     if out.len() >= max_out {
         return Ok(());
@@ -1743,15 +1746,16 @@ fn levenshtein_ascii_ci(a: &[u8], b: &[u8], max_dist: usize) -> usize {
     last
 }
 
-/// Checks if all phrase `words` appear in `haystack` within `max_slop` intervening words (in order).
+/// Checks if all words in `text` appear in `haystack` within `max_slop` intervening words (in order).
 fn phrase_words_within_slop(
     haystack: &[u8],
-    words: &[OwnString<SharedAlloc<'_>>],
+    text: &str,
     max_slop: usize,
+    case_sensitive: bool,
 ) -> bool {
     let mut flat: [&[u8]; 16] = [&[]; 16];
     let mut count = 0;
-    for word in words {
+    for word in text.split_ascii_whitespace() {
         let bytes = word.as_bytes();
         let mut tokens = TokenIter::new(bytes).peekable();
         if tokens.peek().is_none() && !bytes.is_empty() {
@@ -1768,7 +1772,7 @@ fn phrase_words_within_slop(
     let Some(phrase) = flat.get(..count) else { return false };
     match phrase {
         [] => return true,
-        [word] => return contains_ignore_ascii_case(haystack, word),
+        [word] => return find_literal(haystack, word, case_sensitive).is_some(),
         [_, _, ..] => {}
     }
     // Carry the old prefix position forward so a token cannot satisfy two words.
@@ -1781,8 +1785,9 @@ fn phrase_words_within_slop(
                 index.checked_sub(prev).is_some_and(|distance| distance > 0 && distance - 1 <= max_slop)
             });
             preceding = *slot;
-            if adjacent && (eq_ignore_ascii_case(token, wanted)
-                || (wanted.len() >= 3 && contains_ignore_ascii_case(token, wanted)))
+            let equal = if case_sensitive { token == wanted } else { eq_ignore_ascii_case(token, wanted) };
+            if adjacent && (equal
+                || (wanted.len() >= 3 && find_literal(token, wanted, case_sensitive).is_some()))
             {
                 if i + 1 == count {
                     return true;

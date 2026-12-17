@@ -79,6 +79,7 @@
     "H252 reviewed sibling pipes, workspace globbing, session ownership and locked publication against current APIs. No signature mismatches or listed Stage-0 issues found by inspection.",
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 3 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
-    "H360 P2 (src/host.rs, src/repl_command.rs, src/repl_driver.rs). Use guarded session paths, markers and diagnostics. Report worker, socket, frame and decoding failures and distinguish a connection failure before request delivery."
+    "H360 P2 (src/host.rs, src/repl_command.rs, src/repl_driver.rs). Use guarded session paths, markers and diagnostics. Report worker, socket, frame and decoding failures and distinguish a connection failure before request delivery.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
   ]
 }

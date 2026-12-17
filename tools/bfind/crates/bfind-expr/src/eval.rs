@@ -2,7 +2,9 @@
 //! extractor (`extract_positive_terms`) for SIMD & trigram index prefilters.
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
+
+use crate::GuardedVec;
 
 use crate::ast::{FieldKind, FileKind, QueryExpr, pick_rarest_byte_index};
 use crate::range::RangeFilter;
@@ -29,6 +31,7 @@ pub enum LeafPred<'q, 'a> {
     Phrase {
         field: Option<FieldKind>,
         words: &'q [OwnString<SharedAlloc<'a>>],
+        raw: &'q str,
         raw_lower: &'q str,
         max_slop: u16,
         boost: f32,
@@ -104,9 +107,10 @@ where
             fuzzy_max_dist: *fuzzy_max_dist,
             boost: *boost,
         }),
-        QueryExpr::Phrase { words, raw_lower, max_slop, boost } => predicate(&LeafPred::Phrase {
+        QueryExpr::Phrase { words, raw, raw_lower, max_slop, boost } => predicate(&LeafPred::Phrase {
             field: active_field,
             words: words.as_slice(),
+            raw: raw.as_str(),
             raw_lower: raw_lower.as_str(),
             max_slop: *max_slop,
             boost: *boost,
@@ -147,15 +151,15 @@ impl PositiveLiteral<'_> {
 }
 
 /// Positive literals, sorted unique 3-byte trigrams, and bounded DNF clauses extracted from a [`QueryExpr`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct PositiveTerms<'a> {
     /// Positive literals (from positive-polarity `Term`s and `Phrase` words), deduplicated in deterministic order.
-    pub literals: OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
+    pub literals: GuardedVec<'a, PositiveLiteral<'a>>,
     /// Sorted, deduplicated 3-byte ASCII lowercase trigrams from exact (`fuzzy_max_dist == 0`) positive literals.
-    pub trigrams: OwnVec<[u8; 3], SharedAlloc<'a>>,
-    /// Bounded DNF expansion (`None` if clause count or allocation capacity is exceeded):
+    pub trigrams: GuardedVec<'a, [u8; 3]>,
+    /// Bounded DNF expansion (`None` if clause count exceeds the bound):
     /// each clause is a sorted deduplicated list of indices into `literals` forming one positive conjunction.
-    pub dnf_clauses: Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>>,
+    pub dnf_clauses: Option<GuardedVec<'a, GuardedVec<'a, usize>>>,
 }
 
 /// Extracts all positive-polarity literals, exact 3-byte trigrams, and bounded DNF clauses from `expr`.
@@ -168,10 +172,10 @@ pub struct PositiveTerms<'a> {
 pub fn extract_positive_terms<'a>(
     expr: &QueryExpr<'_>,
     alloc: SharedAlloc<'a>,
-) -> PositiveTerms<'a> {
-    let mut literals: OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+) -> Result<PositiveTerms<'a>, AllocFailure> {
+    let mut literals: GuardedVec<'a, PositiveLiteral<'a>> = GuardedVec::new_in(alloc);
     let mut trigram_set: Set<[u8; 3], FixedState, SharedAlloc<'a>> =
-        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
 
     let dnf_clauses = collect_positive(
         expr,
@@ -181,21 +185,18 @@ pub fn extract_positive_terms<'a>(
         alloc,
         &mut literals,
         &mut trigram_set,
-    );
+    )?;
 
-    let mut trigrams = OwnVec::new_in(alloc);
+    let mut trigrams = GuardedVec::try_with_capacity_in(trigram_set.len(), alloc)?;
     for tri in trigram_set.iter() {
-        // A partial list is not a valid prefilter. Disable it as a whole
-        // on exhaustion and retain the independently computed literals.
-        if trigrams.try_push(*tri).is_err() {
-            trigrams.clear();
-            break;
-        }
+        trigrams.try_push(*tri).map_err(|err| err.why)?;
     }
     trigrams.sort_unstable();
 
-    PositiveTerms { literals, trigrams, dnf_clauses }
+    Ok(PositiveTerms { literals, trigrams, dnf_clauses })
 }
+
+type Dnf<'a> = GuardedVec<'a, GuardedVec<'a, usize>>;
 
 /// Recursively collects positive literals/trigrams and builds bounded DNF clauses (`None` if overflowed).
 fn collect_positive<'a>(
@@ -204,9 +205,9 @@ fn collect_positive<'a>(
     negated: bool,
     on_required_spine: bool,
     alloc: SharedAlloc<'a>,
-    literals: &mut OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
+    literals: &mut GuardedVec<'a, PositiveLiteral<'a>>,
     trigram_set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
     match expr {
         QueryExpr::Not(inner) => collect_positive(
             inner,
@@ -248,7 +249,7 @@ fn collect_positive<'a>(
             if negated {
                 return trivial_true_dnf(alloc);
             }
-            let Ok(copy) = lower.try_clone_in(alloc) else { return None };
+            let copy = lower.try_clone_in(alloc)?;
             let lit_idx = intern_literal(
                 literals,
                 PositiveLiteral {
@@ -263,7 +264,7 @@ fn collect_positive<'a>(
                 },
             )?;
             if *fuzzy_max_dist == 0 {
-                add_trigrams(lower.as_bytes(), trigram_set);
+                add_trigrams(lower.as_bytes(), trigram_set)?;
             }
             single_literal_dnf(lit_idx, alloc)
         }
@@ -271,9 +272,9 @@ fn collect_positive<'a>(
             if negated {
                 return trivial_true_dnf(alloc);
             }
-            let mut clause = Some(OwnVec::new_in(alloc));
+            let mut clause = GuardedVec::new_in(alloc);
             for w in words.iter() {
-                let Ok(lower) = w.try_clone_in(alloc) else { return None };
+                let lower = w.try_clone_in(alloc)?;
                 let bytes = w.as_bytes();
                 let anchor_idx = pick_rarest_byte_index(bytes);
                 let anchor_lo = bytes.get(anchor_idx).copied().unwrap_or(0);
@@ -291,19 +292,13 @@ fn collect_positive<'a>(
                         required: on_required_spine,
                     },
                 )?;
-                // Only the DNF depends on successful clause construction.
-                clause = clause.and_then(|mut indices| {
-                    push_unique_sorted(&mut indices, lit_idx)?;
-                    Some(indices)
-                });
-                add_trigrams(bytes, trigram_set);
+                push_unique_sorted(&mut clause, lit_idx)?;
+                add_trigrams(bytes, trigram_set)?;
             }
-            add_trigrams(raw_lower.as_bytes(), trigram_set);
-            let mut dnf = OwnVec::new_in(alloc);
-            if dnf.try_push(clause?).is_err() {
-                return None;
-            }
-            Some(dnf)
+            add_trigrams(raw_lower.as_bytes(), trigram_set)?;
+            let mut dnf = GuardedVec::new_in(alloc);
+            dnf.try_push(clause).map_err(|err| err.why)?;
+            Ok(Some(dnf))
         }
         QueryExpr::Regex { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
             trivial_true_dnf(alloc)
@@ -317,11 +312,10 @@ fn collect_conjunction<'a>(
     negated: bool,
     on_required_spine: bool,
     alloc: SharedAlloc<'a>,
-    literals: &mut OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
+    literals: &mut GuardedVec<'a, PositiveLiteral<'a>>,
     trigram_set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
-    let mut acc: Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> =
-        trivial_true_dnf(alloc);
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
+    let mut acc = trivial_true_dnf(alloc)?;
 
     for item in items {
         let child_dnf = collect_positive(
@@ -332,14 +326,14 @@ fn collect_conjunction<'a>(
             alloc,
             literals,
             trigram_set,
-        );
+        )?;
         acc = match (acc, child_dnf) {
-            (Some(lhs), Some(rhs)) => cross_conjunction(&lhs, &rhs, alloc),
+            (Some(lhs), Some(rhs)) => cross_conjunction(&lhs, &rhs, alloc)?,
             (None, _) | (Some(_), None) => None,
         };
     }
 
-    acc
+    Ok(acc)
 }
 
 fn collect_disjunction<'a>(
@@ -347,11 +341,10 @@ fn collect_disjunction<'a>(
     active_field: Option<FieldKind>,
     negated: bool,
     alloc: SharedAlloc<'a>,
-    literals: &mut OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
+    literals: &mut GuardedVec<'a, PositiveLiteral<'a>>,
     trigram_set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
-    let mut acc: Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> =
-        Some(OwnVec::new_in(alloc));
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
+    let mut acc = Some(GuardedVec::new_in(alloc));
 
     for item in items {
         let child_dnf = collect_positive(
@@ -362,83 +355,72 @@ fn collect_disjunction<'a>(
             alloc,
             literals,
             trigram_set,
-        );
+        )?;
         acc = match (acc, child_dnf) {
-            (Some(lhs), Some(rhs)) => {
+            (Some(mut lhs), Some(rhs)) => {
                 if lhs.len().saturating_add(rhs.len()) > MAX_DNF_CLAUSES {
                     None
                 } else {
-                    rhs.into_iter().try_fold(lhs, |mut clauses, clause| {
-                        if clauses.try_push(clause).is_err() {
-                            return None;
-                        }
-                        Some(clauses)
-                    })
+                    for clause in rhs {
+                        lhs.try_push(clause).map_err(|err| err.why)?;
+                    }
+                    Some(lhs)
                 }
             }
             (None, _) | (Some(_), None) => None,
         };
     }
 
-    acc
+    Ok(acc)
 }
 
 fn trivial_true_dnf<'a>(
     alloc: SharedAlloc<'a>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
-    let mut dnf = OwnVec::new_in(alloc);
-    if dnf.try_push(OwnVec::new_in(alloc)).is_err() {
-        return None;
-    }
-    Some(dnf)
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
+    let mut dnf = GuardedVec::new_in(alloc);
+    dnf.try_push(GuardedVec::new_in(alloc)).map_err(|err| err.why)?;
+    Ok(Some(dnf))
 }
 
 fn single_literal_dnf<'a>(
     lit_idx: usize,
     alloc: SharedAlloc<'a>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
-    let mut clause = OwnVec::new_in(alloc);
-    if clause.try_push(lit_idx).is_err() {
-        return None;
-    }
-    let mut dnf = OwnVec::new_in(alloc);
-    if dnf.try_push(clause).is_err() {
-        return None;
-    }
-    Some(dnf)
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
+    let mut clause = GuardedVec::new_in(alloc);
+    clause.try_push(lit_idx).map_err(|err| err.why)?;
+    let mut dnf = GuardedVec::new_in(alloc);
+    dnf.try_push(clause).map_err(|err| err.why)?;
+    Ok(Some(dnf))
 }
 
 fn cross_conjunction<'a>(
-    lhs: &[OwnVec<usize, SharedAlloc<'a>>],
-    rhs: &[OwnVec<usize, SharedAlloc<'a>>],
+    lhs: &[GuardedVec<'a, usize>],
+    rhs: &[GuardedVec<'a, usize>],
     alloc: SharedAlloc<'a>,
-) -> Option<OwnVec<OwnVec<usize, SharedAlloc<'a>>, SharedAlloc<'a>>> {
-    let product = lhs.len().checked_mul(rhs.len())?;
-    if product > MAX_DNF_CLAUSES {
-        return None;
+) -> Result<Option<Dnf<'a>>, AllocFailure> {
+    if lhs.len().saturating_mul(rhs.len()) > MAX_DNF_CLAUSES {
+        return Ok(None);
     }
-    let mut out = OwnVec::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     for lc in lhs {
         for rc in rhs {
-            let mut merged = OwnVec::new_in(alloc);
+            let mut merged = GuardedVec::new_in(alloc);
             for &id in lc.iter() {
                 push_unique_sorted(&mut merged, id)?;
             }
             for &id in rc.iter() {
                 push_unique_sorted(&mut merged, id)?;
             }
-            if out.try_push(merged).is_err() {
-                return None;
-            }
+            out.try_push(merged).map_err(|err| err.why)?;
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn intern_literal<'a>(
-    literals: &mut OwnVec<PositiveLiteral<'a>, SharedAlloc<'a>>,
+    literals: &mut GuardedVec<'a, PositiveLiteral<'a>>,
     candidate: PositiveLiteral<'a>,
-) -> Option<usize> {
+) -> Result<usize, AllocFailure> {
     if let Some((idx, existing)) = literals.iter_mut().enumerate().find(|(_, item)| {
         item.field == candidate.field
             && item.lower.as_str() == candidate.lower.as_str()
@@ -448,32 +430,32 @@ fn intern_literal<'a>(
         if candidate.boost > existing.boost {
             existing.boost = candidate.boost;
         }
-        return Some(idx);
+        return Ok(idx);
     }
     let idx = literals.len();
-    if literals.try_push(candidate).is_err() {
-        return None;
-    }
-    Some(idx)
+    literals.try_push(candidate).map_err(|err| err.why)?;
+    Ok(idx)
 }
 
-fn push_unique_sorted<'a>(vec: &mut OwnVec<usize, SharedAlloc<'a>>, val: usize) -> Option<()> {
+fn push_unique_sorted<'a>(vec: &mut GuardedVec<'a, usize>, val: usize) -> Result<(), AllocFailure> {
     if let Err(pos) = vec.binary_search(&val) {
         // binary_search returns an insertion position in 0..=len.
-        if vec.try_insert_slice_shift(pos, &[val]).is_err() {
-            return None;
+        vec.try_push(val).map_err(|err| err.why)?;
+        if let Some(tail) = vec.get_mut(pos..) {
+            tail.rotate_right(1);
         }
     }
-    Some(())
+    Ok(())
 }
 
 fn add_trigrams<'a>(
     bytes: &[u8],
     set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
-) {
+) -> Result<(), AllocFailure> {
     for window in bytes.windows(3) {
         if let Ok(tri) = <[u8; 3]>::try_from(window) {
-            set.insert(tri);
+            set.try_get_or_insert_with(&tri, |key| *key)?;
         }
     }
+    Ok(())
 }

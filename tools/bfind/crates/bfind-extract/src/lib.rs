@@ -38,7 +38,7 @@ pub use code::{
 };
 pub use media::{
     Cue, ImageMetadata, MediaError, MediaMetadata, TextEntry, cosine_similarity,
-    extract_image_metadata, extract_jpeg_metadata, extract_mp4_metadata, extract_png_metadata,
+    extract_image_metadata, extract_mp4_metadata,
     extract_video_metadata, extract_webm_metadata, format_timestamp_ms, parse_subtitles,
     visual_descriptor_rgba,
 };

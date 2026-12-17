@@ -1,10 +1,11 @@
 //! Unified query AST (`QueryExpr`), field/kind enums, ranking hints (`QueryHints`), and
 //! SIMD anchor helpers shared across human and LLM query modes.
 
-use blaze_own::{AllocFailure, Box as OwnBox, SharedAlloc, String as OwnString, Vec as OwnVec};
+use crate::GuardedVec;
+use blaze_own::{AllocFailure, Box as OwnBox, SharedAlloc, String as OwnString};
 use blaze_search::engine::DEFAULT_RRF_K;
 
-use crate::explain::explain_ast;
+use crate::explain::{ExplainError, explain_ast};
 use crate::range::RangeFilter;
 
 /// Default Levenshtein edit distance for fuzzy terms (`~term` or `term~`).
@@ -174,9 +175,9 @@ impl FileKind {
 #[derive(Debug, PartialEq)]
 pub enum QueryExpr<'a> {
     /// Conjunction (`a b`, `a AND b`).
-    And(OwnVec<QueryExpr<'a>, SharedAlloc<'a>>),
+    And(GuardedVec<'a, QueryExpr<'a>>),
     /// Disjunction (`a | b`, `a OR b`).
-    Or(OwnVec<QueryExpr<'a>, SharedAlloc<'a>>),
+    Or(GuardedVec<'a, QueryExpr<'a>>),
     /// Logical negation (`!a`, `-a`, `NOT a`).
     Not(OwnBox<QueryExpr<'a>, SharedAlloc<'a>>),
     /// Single term with precomputed SIMD anchor byte, optional fuzzy distance, and ranking boost.
@@ -191,7 +192,8 @@ pub enum QueryExpr<'a> {
     },
     /// Exact or sloppy proximity phrase (`"instagram story"`, `"instagram story"~5`, `insta NEAR/5 story`).
     Phrase {
-        words: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+        words: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
+        raw: OwnString<SharedAlloc<'a>>,
         raw_lower: OwnString<SharedAlloc<'a>>,
         max_slop: u16,
         boost: f32,
@@ -222,13 +224,7 @@ enum Join {
 
 impl<'a> QueryExpr<'a> {
     /// Constructs a [`QueryExpr::Term`] with precomputed ASCII lowercase text and rarest-byte SIMD anchor.
-    pub fn term(raw_str: &str, fuzzy_max_dist: u8, boost: f32, alloc: SharedAlloc<'a>) -> Self {
-        let raw = string_from_str(raw_str, alloc);
-        let lower = to_ascii_lowercase_in(raw_str, alloc);
-        Self::anchored_term(raw, lower, fuzzy_max_dist, boost)
-    }
-
-    pub(crate) fn try_term(
+    pub fn try_term(
         raw_str: &str,
         fuzzy_max_dist: u8,
         boost: f32,
@@ -254,49 +250,33 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Constructs a [`QueryExpr::Phrase`] from phrase text, splitting on ASCII whitespace into lowercase words.
-    pub fn phrase(raw_text: &str, max_slop: u16, boost: f32, alloc: SharedAlloc<'a>) -> Self {
-        let raw_lower = to_ascii_lowercase_in(raw_text.trim(), alloc);
-        let mut words = OwnVec::new_in(alloc);
-        for word in raw_lower.as_str().split_ascii_whitespace() {
-            words.push(string_from_str(word, alloc));
-        }
-        Self::Phrase { words, raw_lower, max_slop, boost }
-    }
-
-    pub(crate) fn try_phrase(
+    pub fn try_phrase(
         raw_text: &str,
         max_slop: u16,
         boost: f32,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
         let trimmed = raw_text.trim();
-        let mut raw_lower = OwnString::try_from_str_in(trimmed, alloc)?;
+        let raw = OwnString::try_from_str_in(trimmed, alloc)?;
+        let mut raw_lower = raw.try_clone_in(alloc)?;
         raw_lower.as_mut_str().make_ascii_lowercase();
-        let mut words = OwnVec::new_in(alloc);
+        let mut words = GuardedVec::new_in(alloc);
         for word in raw_lower.as_str().split_ascii_whitespace() {
             let lower = OwnString::try_from_str_in(word, alloc)?;
             words.try_push(lower).map_err(|err| err.why)?;
         }
-        Ok(Self::Phrase { words, raw_lower, max_slop, boost })
+        Ok(Self::Phrase { words, raw, raw_lower, max_slop, boost })
     }
 
     /// Constructs a flattened conjunction, unwrapping single-element groups.
-    pub fn and(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
-        let mut flat = OwnVec::new_in(alloc);
-        for child in Self::flattened(items, Join::And) {
-            flat.push(child);
-        }
-        Self::group(flat, Self::And)
-    }
-
-    pub(crate) fn try_and(
-        items: OwnVec<Self, SharedAlloc<'a>>,
+    pub fn try_and(
+        items: GuardedVec<'a, Self>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
         if !items.iter().any(|item| matches!(item, Self::And(_))) {
             return Ok(Self::group(items, Self::And));
         }
-        let mut flat = OwnVec::new_in(alloc);
+        let mut flat = GuardedVec::new_in(alloc);
         for child in Self::flattened(items, Join::And) {
             flat.try_push(child).map_err(|err| err.why)?;
         }
@@ -304,22 +284,14 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Constructs a flattened disjunction, unwrapping single-element groups.
-    pub fn or(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
-        let mut flat = OwnVec::new_in(alloc);
-        for child in Self::flattened(items, Join::Or) {
-            flat.push(child);
-        }
-        Self::group(flat, Self::Or)
-    }
-
-    pub(crate) fn try_or(
-        items: OwnVec<Self, SharedAlloc<'a>>,
+    pub fn try_or(
+        items: GuardedVec<'a, Self>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
         if !items.iter().any(|item| matches!(item, Self::Or(_))) {
             return Ok(Self::group(items, Self::Or));
         }
-        let mut flat = OwnVec::new_in(alloc);
+        let mut flat = GuardedVec::new_in(alloc);
         for child in Self::flattened(items, Join::Or) {
             flat.try_push(child).map_err(|err| err.why)?;
         }
@@ -327,7 +299,7 @@ impl<'a> QueryExpr<'a> {
     }
 
     fn flattened(
-        items: OwnVec<Self, SharedAlloc<'a>>,
+        items: GuardedVec<'a, Self>,
         join: Join,
     ) -> impl Iterator<Item = Self> {
         items.into_iter().flat_map(move |item| {
@@ -346,8 +318,8 @@ impl<'a> QueryExpr<'a> {
     }
 
     fn group(
-        mut items: OwnVec<Self, SharedAlloc<'a>>,
-        wrap: fn(OwnVec<Self, SharedAlloc<'a>>) -> Self,
+        mut items: GuardedVec<'a, Self>,
+        wrap: fn(GuardedVec<'a, Self>) -> Self,
     ) -> Self {
         if items.len() == 1 {
             if let Some(only) = items.pop() {
@@ -357,38 +329,28 @@ impl<'a> QueryExpr<'a> {
         wrap(items)
     }
 
-    /// Wraps `inner` in [`QueryExpr::Not`].
-    pub fn not(inner: QueryExpr<'a>, alloc: SharedAlloc<'a>) -> Self {
-        Self::Not(OwnBox::new_in(inner, alloc))
-    }
-
-    /// Wraps `inner` in [`QueryExpr::Field`].
-    pub fn field(field: FieldKind, inner: QueryExpr<'a>, alloc: SharedAlloc<'a>) -> Self {
-        Self::Field { field, inner: OwnBox::new_in(inner, alloc) }
-    }
-
     /// Deep-clones this AST into `alloc`.
-    pub fn clone_in(&self, alloc: SharedAlloc<'a>) -> Self {
-        match self {
+    pub fn try_clone_in(&self, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        Ok(match self {
             Self::And(items) => {
-                let mut out = OwnVec::with_capacity_in(items.len().min(4096), alloc);
+                let mut out = GuardedVec::try_with_capacity_in(items.len().min(4096), alloc)?;
                 for item in items.iter() {
-                    out.push(item.clone_in(alloc));
+                    out.try_push(item.try_clone_in(alloc)?).map_err(|err| err.why)?;
                 }
                 Self::And(out)
             }
             Self::Or(items) => {
-                let mut out = OwnVec::with_capacity_in(items.len().min(4096), alloc);
+                let mut out = GuardedVec::try_with_capacity_in(items.len().min(4096), alloc)?;
                 for item in items.iter() {
-                    out.push(item.clone_in(alloc));
+                    out.try_push(item.try_clone_in(alloc)?).map_err(|err| err.why)?;
                 }
                 Self::Or(out)
             }
-            Self::Not(inner) => Self::Not(OwnBox::new_in(inner.clone_in(alloc), alloc)),
+            Self::Not(inner) => Self::Not(OwnBox::try_new_in(inner.try_clone_in(alloc)?, alloc).map_err(|err| err.why)?),
             Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => {
                 Self::Term {
-                    raw: string_from_str(raw.as_str(), alloc),
-                    lower: string_from_str(lower.as_str(), alloc),
+                    raw: raw.try_clone_in(alloc)?,
+                    lower: lower.try_clone_in(alloc)?,
                     anchor_idx: *anchor_idx,
                     anchor_lo: *anchor_lo,
                     anchor_hi: *anchor_hi,
@@ -396,29 +358,30 @@ impl<'a> QueryExpr<'a> {
                     boost: *boost,
                 }
             }
-            Self::Phrase { words, raw_lower, max_slop, boost } => {
-                let mut w_out = OwnVec::with_capacity_in(words.len().min(4096), alloc);
+            Self::Phrase { words, raw, raw_lower, max_slop, boost } => {
+                let mut w_out = GuardedVec::try_with_capacity_in(words.len().min(4096), alloc)?;
                 for w in words.iter() {
-                    w_out.push(string_from_str(w.as_str(), alloc));
+                    w_out.try_push(w.try_clone_in(alloc)?).map_err(|err| err.why)?;
                 }
                 Self::Phrase {
                     words: w_out,
-                    raw_lower: string_from_str(raw_lower.as_str(), alloc),
+                    raw: raw.try_clone_in(alloc)?,
+                    raw_lower: raw_lower.try_clone_in(alloc)?,
                     max_slop: *max_slop,
                     boost: *boost,
                 }
             }
             Self::Regex { pattern, case_insensitive } => Self::Regex {
-                pattern: string_from_str(pattern.as_str(), alloc),
+                pattern: pattern.try_clone_in(alloc)?,
                 case_insensitive: *case_insensitive,
             },
             Self::Field { field, inner } => Self::Field {
                 field: *field,
-                inner: OwnBox::new_in(inner.clone_in(alloc), alloc),
+                inner: OwnBox::try_new_in(inner.try_clone_in(alloc)?, alloc).map_err(|err| err.why)?,
             },
             Self::Range(rf) => Self::Range(*rf),
-            Self::SimilarTo { path } => Self::SimilarTo { path: string_from_str(path.as_str(), alloc) },
-        }
+            Self::SimilarTo { path } => Self::SimilarTo { path: path.try_clone_in(alloc)? },
+        })
     }
 
     /// Multiplies the ranking boost of every [`QueryExpr::Term`] and [`QueryExpr::Phrase`] inside `self`.
@@ -447,9 +410,9 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Deterministic BLAKE3 content fingerprint of this AST's canonical explanation form.
-    pub fn fingerprint(&self, alloc: SharedAlloc<'a>) -> [u8; blaze_blake3::OUT_LEN] {
-        let canonical = explain_ast(self, alloc);
-        blaze_blake3::hash(canonical.as_bytes())
+    pub fn fingerprint(&self, alloc: SharedAlloc<'_>) -> Result<[u8; blaze_blake3::OUT_LEN], ExplainError> {
+        let canonical = explain_ast(self, alloc)?;
+        Ok(blaze_blake3::hash(canonical.as_bytes()))
     }
 }
 
@@ -513,14 +476,14 @@ pub struct QueryBranch<'a> {
 pub struct ParsedQuery<'a> {
     pub expr: QueryExpr<'a>,
     pub hints: QueryHints,
-    pub branches: OwnVec<QueryBranch<'a>, SharedAlloc<'a>>,
+    pub branches: GuardedVec<'a, QueryBranch<'a>>,
     pub rrf_k: f32,
 }
 
 impl<'a> ParsedQuery<'a> {
     /// Constructs a single-expression [`ParsedQuery`] with no RRF branches.
     pub fn single(expr: QueryExpr<'a>, hints: QueryHints, alloc: SharedAlloc<'a>) -> Self {
-        Self { expr, hints, branches: OwnVec::new_in(alloc), rrf_k: DEFAULT_RRF_K }
+        Self { expr, hints, branches: GuardedVec::new_in(alloc), rrf_k: DEFAULT_RRF_K }
     }
 }
 
@@ -530,16 +493,11 @@ pub const fn fold_ascii(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' { b + 32 } else { b }
 }
 
-/// Copies `text` into an allocator-backed [`OwnString`].
-pub fn string_from_str<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    OwnString::from_str_in(text, alloc)
-}
-
 /// Lowers `text` into an allocator-backed ASCII-folded [`OwnString`] (preserving valid non-ASCII UTF-8).
-pub fn to_ascii_lowercase_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = string_from_str(text, alloc);
+pub fn to_ascii_lowercase_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
+    let mut out = OwnString::try_from_str_in(text, alloc)?;
     out.as_mut_str().make_ascii_lowercase();
-    out
+    Ok(out)
 }
 
 /// Approximate rarity rank of ASCII lowercase bytes in English + source code.

@@ -533,16 +533,17 @@ fn read_complete(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
 ) -> Result<usize, Errno> {
     let mut len = 0usize;
-    let mut interrupts = 0;
-    while len < buf.len() {
-        match read(buf.get_mut(len..).ok_or(Errno::Overflow)?) {
-            Ok(0) => return Ok(len),
-            Ok(n) => len = len.checked_add(n).ok_or(Errno::Overflow)?,
-            Err(Errno::Intr) if interrupts < 16 => interrupts += 1,
-            Err(err) => return Err(err),
+    // Keep the offset and the 16-retry budget across all short reads.
+    bstd::safety::eintr_retry(17, || {
+        while len < buf.len() {
+            let n = read(buf.get_mut(len..).ok_or(Errno::Overflow)?)?;
+            if n == 0 {
+                return Ok(len);
+            }
+            len = len.checked_add(n).ok_or(Errno::Overflow)?;
         }
-    }
-    Err(Errno::FBig)
+        Err(Errno::FBig)
+    }, |err| matches!(err, Errno::Intr))
 }
 
 /// Bounded write-all helper over `blaze_sys::posix::io::write` (Rule 18, zero `std::io` panic).
@@ -586,5 +587,23 @@ mod tests {
         assert_eq!(result, Ok(32));
         assert_eq!(read_complete(&mut buf, |out| Ok(out.len())), Err(Errno::FBig));
         assert_eq!(read_complete(&mut buf, |_| Err(Errno::Intr)), Err(Errno::Intr));
+    }
+
+    #[test]
+    fn short_reads_preserve_progress_and_share_the_interrupt_budget() {
+        let mut buf = [0u8; 32];
+        let mut calls = 0;
+        let result = read_complete(&mut buf, |out| {
+            calls += 1;
+            if calls % 2 == 1 {
+                return Err(Errno::Intr);
+            }
+            let byte = out.first_mut().ok_or(Errno::Overflow)?;
+            *byte = b'x';
+            Ok(1)
+        });
+        assert_eq!(result, Err(Errno::Intr));
+        assert_eq!(calls, 33);
+        assert_eq!(buf.iter().take_while(|&&byte| byte == b'x').count(), 16);
     }
 }

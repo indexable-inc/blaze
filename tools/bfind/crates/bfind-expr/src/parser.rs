@@ -12,8 +12,9 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, zero manual indexed slice loops,
 //! bounded recursion depth ([`MAX_PARSE_DEPTH`]).
 
+use crate::GuardedVec;
 use blaze_own::cap::BrandedVec;
-use blaze_own::{Box as OwnBox, BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Box as OwnBox, BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString};
 
 use crate::ast::{
     DEFAULT_FUZZY_DIST, DEFAULT_NEAR_SLOP, FieldKind, FileKind, QueryExpr,
@@ -219,7 +220,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_or(&mut self, depth: usize) -> Result<QueryExpr<'a>, ParseError> {
         let offset = self.offset();
         let first = self.parse_and(depth)?;
-        let mut branches = OwnVec::new_in(self.alloc);
+        let mut branches = GuardedVec::new_in(self.alloc);
         branches.try_push(first).map_err(|err| ParseError::AllocationFailed { offset, source: err.why })?;
 
         loop {
@@ -243,7 +244,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_and(&mut self, depth: usize) -> Result<QueryExpr<'a>, ParseError> {
         let offset = self.offset();
         let first = self.parse_near(depth)?;
-        let mut items = OwnVec::new_in(self.alloc);
+        let mut items = GuardedVec::new_in(self.alloc);
         items.try_push(first).map_err(|err| ParseError::AllocationFailed { offset, source: err.why })?;
 
         loop {
@@ -569,7 +570,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         field: FieldKind,
         val_offset: usize,
     ) -> Result<QueryExpr<'a>, ParseError> {
-        let mut alts = OwnVec::new_in(self.alloc);
+        let mut alts = GuardedVec::new_in(self.alloc);
         loop {
             let item_offset = self.offset();
             let raw_word = self.take_while(is_field_value_char);
@@ -715,15 +716,15 @@ fn merge_near_operands<'a>(
 ) -> Result<QueryExpr<'a>, ParseError> {
     let allocation_failed = |source| ParseError::AllocationFailed { offset, source };
     // Reuse the accumulated phrase so a long NEAR chain doesn't copy its prefix on each step.
-    let (mut words, mut raw_lower, mut combined_slop, mut boost) = match lhs {
-        QueryExpr::Phrase { words, raw_lower, max_slop, boost } => {
-            (words, raw_lower, max_slop.max(slop), boost)
+    let (mut words, mut raw, mut raw_lower, mut combined_slop, mut boost) = match lhs {
+        QueryExpr::Phrase { words, raw, raw_lower, max_slop, boost } => {
+            (words, raw, raw_lower, max_slop.max(slop), boost)
         }
-        QueryExpr::Term { lower, boost, .. } => {
-            let mut words = OwnVec::new_in(alloc);
+        QueryExpr::Term { raw, lower, boost, .. } => {
+            let mut words = GuardedVec::new_in(alloc);
             let raw_lower = lower.try_clone_in(alloc).map_err(allocation_failed)?;
             words.try_push(lower).map_err(|err| allocation_failed(err.why))?;
-            (words, raw_lower, slop, boost)
+            (words, raw, raw_lower, slop, boost)
         }
         QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_) | QueryExpr::Regex { .. }
         | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
@@ -731,15 +732,18 @@ fn merge_near_operands<'a>(
         }
     };
     if !raw_lower.is_empty() {
+        raw.try_push(' ').map_err(allocation_failed)?;
         raw_lower.try_push(' ').map_err(allocation_failed)?;
     }
     match rhs {
-        QueryExpr::Term { lower, boost: weight, .. } => {
+        QueryExpr::Term { raw: text, lower, boost: weight, .. } => {
+            raw.try_push_str(text.as_str()).map_err(allocation_failed)?;
             raw_lower.try_push_str(lower.as_str()).map_err(allocation_failed)?;
             words.try_push(lower).map_err(|err| allocation_failed(err.why))?;
             boost *= weight;
         }
-        QueryExpr::Phrase { words: more, raw_lower: text, max_slop, boost: weight } => {
+        QueryExpr::Phrase { words: more, raw: original, raw_lower: text, max_slop, boost: weight } => {
+            raw.try_push_str(original.as_str()).map_err(allocation_failed)?;
             raw_lower.try_push_str(text.as_str()).map_err(allocation_failed)?;
             for word in more {
                 words.try_push(word).map_err(|err| allocation_failed(err.why))?;
@@ -752,7 +756,7 @@ fn merge_near_operands<'a>(
             return Err(ParseError::ExpectedTermAfterNear { offset });
         }
     }
-    Ok(QueryExpr::Phrase { words, raw_lower, max_slop: combined_slop, boost })
+    Ok(QueryExpr::Phrase { words, raw, raw_lower, max_slop: combined_slop, boost })
 }
 
 fn validate_and_normalize_kind_expr<'a>(
@@ -768,7 +772,7 @@ fn validate_and_normalize_kind_expr<'a>(
                 .map_err(allocation_failed)
         }
         QueryExpr::And(items) => {
-            let mut out = OwnVec::new_in(alloc);
+            let mut out = GuardedVec::new_in(alloc);
             for item in items {
                 let item = validate_and_normalize_kind_expr(item, offset, alloc)?;
                 out.try_push(item).map_err(|err| allocation_failed(err.why))?;
@@ -776,7 +780,7 @@ fn validate_and_normalize_kind_expr<'a>(
             QueryExpr::try_and(out, alloc).map_err(allocation_failed)
         }
         QueryExpr::Or(items) => {
-            let mut out = OwnVec::new_in(alloc);
+            let mut out = GuardedVec::new_in(alloc);
             for item in items {
                 let item = validate_and_normalize_kind_expr(item, offset, alloc)?;
                 out.try_push(item).map_err(|err| allocation_failed(err.why))?;
