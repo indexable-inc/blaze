@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `toolchain_cut <json>`: cuts the toolchain from a blaze tree (docs/plan/design/toolchain.md).
 //! A script, not library code: it runs once at install, so it lives here with the repository's
 //! other tools, beside the reader it writes for (crates/blaze-toolchain, which opens no file).
@@ -32,6 +34,8 @@
 #![feature(allocator_api)]
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -41,7 +45,7 @@ use blaze_fetch::unpack::{self, Limits as UnpackLimits};
 use blaze_fetch::{Blake3, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, Vec as AVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec as AVec};
 use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
@@ -93,6 +97,9 @@ impl Input for Args {
         let macro_side = f.bool("macro_side", Some(true))?;
         let write_pin = f.bool("write_pin", Some(false))?;
         let check = f.bool("check", Some(false))?;
+        if check && write_pin {
+            return Err(InputError("check and write_pin are mutually exclusive".to_string()));
+        }
         let canonical_targets = targets.len() == CANONICAL_RELEASE_TARGETS.len()
             && targets.iter().all(|target| CANONICAL_RELEASE_TARGETS.contains(&target.as_str()));
         if (write_pin || check) && (!macro_side || !canonical_targets) {
@@ -120,10 +127,47 @@ struct RegistrySource<'a> {
     registry: Option<&'a Path>,
     sources: Option<&'a Path>,
     fetch: bool,
+    cache_downloads: bool,
 }
 
 fn fail(message: &str) -> ! {
     blaze_script::fail(SCRIPT, message)
+}
+
+/// Only a missing file or directory is an absent input.
+fn optional<T>(path: &Path, result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => fail(&format!("{}: {e}", path.display())),
+    }
+}
+
+/// Manifest and source paths are slash-separated relative names. Never follow a
+/// symlink on the way to a file we will include in a pack or overwrite.
+fn under(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    if relative.is_empty() {
+        return path;
+    }
+    for part in relative.split('/') {
+        if matches!(part, "" | "." | "..") || part.contains(['\\', ':', '\0']) {
+            fail(&format!("{}: invalid relative path {relative:?}", root.display()));
+        }
+        path.push(part);
+        if let Some(meta) = optional(&path, fs::symlink_metadata(&path)) {
+            if !meta.is_file() && !meta.is_dir() {
+                fail(&format!("{}: unexpected symlink or special file", path.display()));
+            }
+        }
+    }
+    path
+}
+
+fn entry_info(entry: &fs::DirEntry) -> (String, fs::FileType) {
+    let name = entry.file_name().into_string().unwrap_or_else(|_| fail(&format!("non-UTF-8 path: {:?}", entry.path())));
+    let kind = entry.file_type().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
+    (name, kind)
 }
 
 /// Where a package's files are read from while its manifest is resolved.
@@ -136,23 +180,31 @@ enum Files<'p> {
 impl Files<'_> {
     fn read(&self, path: &str) -> Option<String> {
         match self {
-            Files::Disk(anchor) => std::fs::read_to_string(anchor.join(path)).ok(),
-            Files::Pack(view) => view
-                .read(path, std::alloc::Global)
-                .ok()
-                .flatten()
-                .and_then(|f| String::from_utf8(f.bytes.as_slice().to_vec()).ok()),
+            Files::Disk(anchor) => {
+                let file = under(anchor, path);
+                optional(&file, fs::read_to_string(&file))
+            }
+            Files::Pack(view) => {
+                let file = view.read(path, std::alloc::Global)
+                    .unwrap_or_else(|e| fail(&format!("{path}: {}", blaze_text::Shown(&e))))?;
+                Some(String::from_utf8(file.bytes.as_slice().to_vec()).unwrap_or_else(|e| fail(&format!("{path}: {e}"))))
+            }
         }
     }
 
     /// `dir`'s entries, sorted: (name, is a directory).
     fn list(&self, dir: &str) -> Option<Vec<(String, bool)>> {
         let mut out = match self {
-            Files::Disk(anchor) => std::fs::read_dir(anchor.join(dir))
-                .ok()?
-                .flatten()
-                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
-                .collect::<Vec<_>>(),
+            Files::Disk(anchor) => {
+                let path = under(anchor, dir);
+                optional(&path, fs::read_dir(&path))?
+                    .map(|entry| {
+                        let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+                        let (name, kind) = entry_info(&entry);
+                        (name, kind.is_dir())
+                    })
+                    .collect::<Vec<_>>()
+            }
             Files::Pack(view) => {
                 let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
                 let mut seen = BTreeMap::new();
@@ -205,7 +257,7 @@ fn layout(files: &Files<'_>, start: &str, alloc: Alloc<'static>) -> Result<Units
 fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<'static>, Vec<(String, Option<String>)>) {
     let mut found = None;
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
-        let path = tree.join(rel);
+        let path = under(tree, rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
@@ -221,7 +273,12 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
         ))
     };
     let strs = |key: &str| -> Vec<String> {
-        target.get(key).and_then(|v| v.as_list()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        if key == "nightly_cfg" && target.get(key).is_none() {
+            return Vec::new();
+        }
+        let invalid = || -> ! { fail(&format!("{}: {triple} {key} must be a list of strings", path.display())) };
+        let entries = target.get(key).and_then(|v| v.as_list()).unwrap_or_else(|| invalid());
+        entries.iter().map(|s| s.as_str().unwrap_or_else(|| invalid()).to_string()).collect()
     };
     let Some(panic) = target.get("panic").and_then(|p| p.as_str()) else { fail(&format!("{}: `{triple}` has no `panic`", path.display())) };
     let mut lines = strs("cfg");
@@ -253,7 +310,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
 fn recorded_targets(tree: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
-        let path = tree.join(rel);
+        let path = under(tree, rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let Some(targets) = data.get("targets").and_then(|t| t.as_map()) else {
@@ -286,7 +343,7 @@ struct Side {
 }
 
 fn side(origin: Origin, dir: &Path, alloc: Alloc<'static>) -> Side {
-    let path = dir.join("Cargo.lock");
+    let path = under(dir, "Cargo.lock");
     let bytes: &'static [u8] = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))).leak();
     let lock: &'static Lock<'static> = match Lock::read(bytes, alloc) {
         Ok(lock) => Box::leak(Box::new(lock)),
@@ -296,31 +353,38 @@ fn side(origin: Origin, dir: &Path, alloc: Alloc<'static>) -> Side {
     Side { origin, dir: dir.to_path_buf(), lock, units, packs: BTreeMap::new(), folders: BTreeMap::new() }
 }
 
-/// Downloads `<name>-<version>.crate` from static.crates.io into `registry`, verifies its
-/// SHA-256 against `sha256` before renaming into place, and returns the verified bytes.
-fn fetch_crate(what: &str, name: &str, version: &str, sha256: [u8; 32], registry: &Path) -> Vec<u8> {
-    std::fs::create_dir_all(registry).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", registry.display())));
-    let file = registry.join(format!("{name}-{version}.crate"));
-    let temporary = registry.join(format!(".{name}-{version}.crate.{}", std::process::id()));
+/// The name and version each occupy a single unescaped URL and filesystem component.
+fn registry_components(name: &str, version: &str) -> bool {
+    let ordinary = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    !name.is_empty() && name.bytes().all(ordinary)
+        && !version.is_empty() && version.bytes().all(|b| ordinary(b) || matches!(b, b'.' | b'+'))
+}
+
+/// Keep curl away from the filesystem. A failed attempt cannot leave a partial
+/// cache file. Only publish the SHA-256 checked archive in `answer`.
+fn fetch_crate(what: &str, name: &str, version: &str) -> Vec<u8> {
     let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
-    let status = std::process::Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "--max-time", "60", "-o"])
-        .arg(&temporary)
-        .arg(&url)
-        .status()
+    let limit = blaze_fetch::Limits::REAL.crate_most.to_string();
+    let mut output = std::process::Command::new("curl")
+        .args(["-q", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+               "-fsSL", "--retry", "3", "--max-time", "60", "--max-filesize", &limit,
+               "--write-out", "%{http_code}", "--", &url])
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap_or_else(|e| fail(&format!("{what}: running curl for {url}: {e}")));
-    if !status.success() {
-        let _ = std::fs::remove_file(&temporary);
-        fail(&format!("{what}: curl {url} exited with {status}"));
+    if !output.status.success() {
+        fail(&format!("{what}: curl {url} exited with {}", output.status));
     }
-    let archive = std::fs::read(&temporary).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", temporary.display())));
-    let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &archive);
-    if found.bytes() != sha256 {
-        let _ = std::fs::remove_file(&temporary);
-        fail(&format!("{what}: {url} is not the `.crate` the lock pins (its SHA-256 is {})", found.hex()));
-    }
-    std::fs::rename(&temporary, &file).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", file.display())));
-    archive
+    // curl --fail still accepts a redirect without a Location. A complete
+    // static.crates.io archive request must end in HTTP 200.
+    let Some(archive) = output.stdout.strip_suffix(b"200") else {
+        let digits = output.stdout.last_chunk::<3>().unwrap_or_else(|| fail(&format!("{what}: curl returned no HTTP status")));
+        let status = std::str::from_utf8(digits).unwrap_or_else(|e| fail(&format!("{what}: invalid HTTP status: {e}")));
+        fail(&format!("{what}: curl {url}: HTTP {status}"));
+    };
+    let length = archive.len();
+    output.stdout.truncate(length);
+    output.stdout
 }
 
 /// The package a need names: a vendored copy under `library/vendor`, or a registry crate's
@@ -329,9 +393,12 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
     let p = side.lock.package(id);
     let (name, version) = (p.name.as_str(), p.version.to_string());
     let what = format!("{name} {version} ({})", side.dir.join("Cargo.lock").display());
+    if matches!(p.source, LockSource::Registry { .. }) && !registry_components(name, &version) {
+        fail(&format!("{what}: invalid registry crate name or version"));
+    }
     match (&p.source, side.origin) {
         (LockSource::Registry { .. }, Origin::Library) => {
-            let dir = side.dir.join("vendor").join(format!("{name}-{version}"));
+            let dir = under(&side.dir, &format!("vendor/{name}-{version}"));
             let units = layout(&Files::Disk(dir.clone()), "", alloc).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", dir.display())));
             member_named(&units, name, alloc).unwrap_or_else(|| fail(&format!("{what}: {} holds no package `{name}`", dir.display())))
         }
@@ -339,29 +406,36 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
             let Checksum::Sha256(hex) = &p.checksum else { fail(&format!("{what}: the lock has no checksum")) };
             let Ok(sha256) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
             let source_id = SourceId::Crate { name, version: &version, sha256 };
-            let (pack, view): (&'static [u8], PackView<'static>) = if let Some(sources) = source.sources
-                && let Ok(bytes) = std::fs::read(sources.join(source_id.key().to_string()))
-            {
+            let cached = source.sources.and_then(|sources| {
+                let path = under(sources, &format!("{:x}", source_id.key()));
+                optional(&path, fs::read(&path)).map(|bytes| (path, bytes))
+            });
+            let (pack, view): (&'static [u8], PackView<'static>) = if let Some((path, bytes)) = cached {
                 let pack: &'static [u8] = bytes.leak();
                 let view = PackView::open_source(&source_id, pack)
-                    .unwrap_or_else(|e| fail(&format!("{what}: source pack in {}: {}", sources.display(), blaze_text::Shown(&e))));
+                    .unwrap_or_else(|e| fail(&format!("{what}: source pack {}: {}", path.display(), blaze_text::Shown(&e))));
                 (pack, view)
             } else {
                 let Some(registry) = source.registry else {
                     fail(&format!("{what}: not found in `sources` and `registry` was not provided"));
                 };
-                let file = registry.join(format!("{name}-{version}.crate"));
-                let archive = match std::fs::read(&file) {
-                    Ok(bytes) => {
-                        let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &bytes);
-                        if found.bytes() != sha256 {
-                            fail(&format!("{what}: {} is not the `.crate` the lock pins (its SHA-256 is {})", file.display(), found.hex()));
-                        }
-                        bytes
-                    }
-                    Err(_) if source.fetch => fetch_crate(&what, name, &version, sha256, registry),
-                    Err(e) => fail(&format!("{what}: {}: {e}", file.display())),
+                let file = under(registry, &format!("{name}-{version}.crate"));
+                let cached = optional(&file, fs::read(&file));
+                let publish = cached.is_none() && source.cache_downloads;
+                let archive = match cached {
+                    Some(bytes) => bytes,
+                    None if source.fetch && p.source.is_crates_io() => fetch_crate(&what, name, &version),
+                    None if source.fetch => fail(&format!("{what}: cannot download an alternate registry crate from crates.io")),
+                    None => fail(&format!("{what}: {} not found and fetch disabled", file.display())),
                 };
+                let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &archive);
+                if found.bytes() != sha256 {
+                    fail(&format!("{what}: {} does not match Cargo.lock (SHA-256 {})", file.display(), found.hex()));
+                }
+                if publish {
+                    fs::create_dir_all(registry).unwrap_or_else(|e| fail(&format!("{}: {e}", registry.display())));
+                    publish_file(&file, &archive, false);
+                }
                 let (pack, _) = unpack::crate_record(name, &version, sha256, &archive, &UnpackLimits::REAL, alloc)
                     .unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
                 let pack: &'static [u8] = pack.leak_static();
@@ -372,15 +446,15 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
             side.packs.insert(id, pack);
             member_named(&units, name, alloc).unwrap_or_else(|| fail(&format!("{what}: its `.crate` holds no package `{name}`")))
         }
-        (LockSource::Git { .. }, _) => fail(&format!("{what}: a git package beneath the toolchain; the toolchain takes registry and path packages only")),
-        (LockSource::Path, _) => {
+        (LockSource::Git { .. }, Origin::Library | Origin::Workspace) => fail(&format!("{what}: a git package beneath the toolchain; the toolchain takes registry and path packages only")),
+        (LockSource::Path, Origin::Library | Origin::Workspace) => {
             // A path package that is no member (a `[patch]`, or a path dependency of one): the
             // one folder under the tree whose manifest is that package.
             let Some(dir) = patched(&side.dir, name, alloc).or_else(|| package_folder(&side.dir, name, alloc)) else {
                 fail(&format!("{what}: a path package outside its workspace's layout, its `[patch]` tables and its folders"))
             };
             // Read anchored at its own folder: a patch is no member of the root's workspace.
-            let units = layout(&Files::Disk(side.dir.join(&dir)), "", alloc).unwrap_or_else(|e| fail(&format!("{what}: {dir}: {e}")));
+            let units = layout(&Files::Disk(under(&side.dir, &dir)), "", alloc).unwrap_or_else(|e| fail(&format!("{what}: {dir}: {e}")));
             side.folders.insert(id, dir.clone());
             member_named(&units, name, alloc).unwrap_or_else(|| fail(&format!("{what}: {dir} holds no package `{name}`")))
         }
@@ -394,18 +468,19 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
         let at = root.join(&dir);
-        let manifest = at.join("Cargo.toml");
-        if let Ok(text) = std::fs::read_to_string(&manifest)
+        let manifest = under(&at, "Cargo.toml");
+        if let Some(text) = optional(&manifest, fs::read_to_string(&manifest))
             && blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
                 doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) == Some(name)
-            }) == Ok(true)
+            }).unwrap_or_else(|e| fail(&format!("{}: {}", manifest.display(), e.display(&text))))
         {
             found.push(dir.clone());
         }
-        let Ok(listed) = std::fs::read_dir(&at) else { continue };
-        for entry in listed.flatten() {
-            let n = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) && !n.starts_with('.') && n != "target" && !(dir.is_empty() && n == "vendor") {
+        let listed = fs::read_dir(&at).unwrap_or_else(|e| fail(&format!("{}: {e}", at.display())));
+        for entry in listed {
+            let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", at.display())));
+            let (n, kind) = entry_info(&entry);
+            if kind.is_dir() && !n.starts_with('.') && n != "target" && !(dir.is_empty() && n == "vendor") {
                 stack.push(if dir.is_empty() { n } else { format!("{dir}/{n}") });
             }
         }
@@ -420,14 +495,14 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
 
 /// The folder (relative to `root`) a `[patch.<source>]` table of `root/Cargo.toml` gives `name`.
 fn patched(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
-    let path = root.join("Cargo.toml");
+    let path = under(root, "Cargo.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     let found = blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
         let patches = doc.root().get("patch")?;
         patches.children().find_map(|source| source.get(name)?.get("path")?.as_str().map(str::to_string))
     })
     .unwrap_or_else(|e| fail(&format!("{}: {}", path.display(), e.display(&text))));
-    found.map(|dir| dir.trim_start_matches("./").trim_end_matches('/').to_string())
+    found.map(|dir| join("", &dir).unwrap_or_else(|| fail(&format!("{}: invalid patch path {dir:?}", path.display()))))
 }
 
 fn member_named(units: &Units<'static>, name: &str, alloc: Alloc<'static>) -> Option<Package<'static>> {
@@ -450,7 +525,7 @@ fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static Targ
     let written = side.units.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, side.units.root_edition).unwrap_or_else(|_| fail(&format!("{}: an unknown resolver {written:?}", side.dir.display())));
     let lock = side.lock;
-    let mut roots = AVec::new_in(alloc);
+    let mut roots = blaze_unit_graph::scratch(alloc);
     let mut members = Vec::new();
     for m in side.units.members.iter() {
         let Some(id) = lock.named(&m.name).find(|id| matches!(lock.package(*id).source, LockSource::Path)) else { continue };
@@ -462,7 +537,7 @@ fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static Targ
     if roots.is_empty() {
         fail(&format!("{}: no member `{root}` in its lock", side.dir.display()));
     }
-    let mut asked = AVec::new_in(alloc);
+    let mut asked = blaze_unit_graph::scratch(alloc);
     for f in features {
         asked.push(blaze_own::String::from_str_in(f, alloc));
     }
@@ -477,7 +552,8 @@ fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static Targ
             // A package the graph reaches has no manifest: the cut cannot be made (the graph
             // offers no units then; blaze-unit-graph `PartialGraph`).
             Pass::Partial(partial) => {
-                let p = lock.package(partial.missing()[0]);
+                let id = partial.missing().first().unwrap_or_else(|| fail("partial graph lists no missing package"));
+                let p = lock.package(*id);
                 fail(&format!("{}: no manifest for {} {} ({} package(s) missing in all)", side.dir.display(), p.name, p.version, partial.missing().len()));
             }
             Pass::Need(needs) => {
@@ -506,17 +582,33 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Marks a placed helper binary executable (`0o755`) on Unix; no-op on non-Unix hosts.
-fn set_executable(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+/// Publish complete bytes in a single same-directory rename. Exclusive creation
+/// refuses even a dangling symlink at the temporary name. Clean up before fail()
+/// because script failures exit the process without running destructors.
+fn publish_file(path: &Path, bytes: &[u8], executable: bool) {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|e| fail(&format!("{}: temporary file timestamp: {e}", path.display())));
+    let temporary = path.with_file_name(format!(".toolchain-cut.{}.{}.tmp", std::process::id(), stamp.as_nanos()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
+        .unwrap_or_else(|e| fail(&format!("creating {} for {}: {e}", temporary.display(), path.display())));
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if let Err(e) = result {
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            fail(&format!("publishing {}: {e}; removing {}: {cleanup}", path.display(), temporary.display()));
+        }
+        fail(&format!("publishing {}: {e}", path.display()));
     }
 }
 
@@ -527,13 +619,13 @@ fn strip_pin_newline(bytes: &[u8]) -> &[u8] {
 
 /// Every file under `dir` (relative to `top`), skipping dot folders and `target`: (path, bytes, mode).
 fn walk(top: &Path, dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
-    let at = top.join(dir);
-    let mut listed: Vec<_> = std::fs::read_dir(&at).unwrap_or_else(|e| fail(&format!("{}: {e}", at.display()))).flatten().collect();
-    listed.sort_by_key(|e| e.file_name());
+    let at = under(top, dir);
+    let listed = fs::read_dir(&at).unwrap_or_else(|e| fail(&format!("{}: {e}", at.display())));
+    // crate_files orders the collected paths in a BTreeMap.
     for entry in listed {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", at.display())));
+        let (name, kind) = entry_info(&entry);
         let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-        let kind = entry.file_type().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
         if kind.is_dir() {
             if name.starts_with('.') || name == "target" {
                 continue;
@@ -541,12 +633,15 @@ fn walk(top: &Path, dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
             walk(top, &path, out);
         } else if kind.is_symlink() {
             let target = std::fs::read_link(entry.path()).unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
-            out.push((path, target.to_string_lossy().into_owned().into_bytes(), Mode::Link));
-        } else {
+            let target = target.to_str().unwrap_or_else(|| fail(&format!("{path}: non-UTF-8 symlink target")));
+            out.push((path, target.as_bytes().to_vec(), Mode::Link));
+        } else if kind.is_file() {
             let bytes = std::fs::read(entry.path()).unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
             let meta = entry.metadata().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
             let exec = is_executable(&meta);
             out.push((path, bytes, if exec { Mode::Exec } else { Mode::File }));
+        } else {
+            fail(&format!("{path}: unsupported file type"));
         }
     }
 }
@@ -579,14 +674,16 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
             if files.contains_key(&single) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(top.join(&single)) else { continue };
+            // Textual matches include examples and cfg-disabled includes.
+            let path = under(top, &single);
+            let Some(bytes) = optional(&path, fs::read(&path)) else { continue };
             files.insert(single.clone(), (bytes, Mode::File));
             fresh.push(single);
         }
         for path in fresh.iter().filter(|p| p.ends_with(".rs")) {
-            let text = String::from_utf8_lossy(&files[path].0).into_owned();
+            let text = std::str::from_utf8(&files[path].0).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
             let here = path.rsplit_once('/').map_or("", |(d, _)| d);
-            for (attr, target) in reaches(&text) {
+            for (attr, target) in reaches(text) {
                 let Some(joined) = join(here, target) else { continue };
                 if done_folders.iter().any(|done| within(&joined, done)) {
                     continue;
@@ -609,8 +706,16 @@ fn within(path: &str, folder: &str) -> bool {
     folder.is_empty() || path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Unlike explicit source includes, unit roots must be covered by the package walk.
+fn unit_path(dir: &str, root: &str) -> Option<String> {
+    join(dir, root).filter(|path| path != dir && within(path, dir))
+}
+
 /// `here/target` with `.` and `..` resolved; `None` above the top.
 fn join(here: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') || target.contains(['\\', ':', '\0']) {
+        return None;
+    }
     let mut parts: Vec<&str> = here.split('/').filter(|p| !p.is_empty()).collect();
     for part in target.split('/') {
         match part {
@@ -628,7 +733,8 @@ fn join(here: &str, target: &str) -> Option<String> {
 fn package_of(top: &Path, path: &str) -> Option<String> {
     let mut at = path.rsplit_once('/').map(|(d, _)| d.to_string());
     while let Some(dir) = at {
-        if top.join(&dir).join("Cargo.toml").is_file() {
+        let manifest = under(top, &format!("{dir}/Cargo.toml"));
+        if optional(&manifest, fs::metadata(&manifest)).is_some_and(|meta| meta.is_file()) {
             return Some(dir);
         }
         at = dir.rsplit_once('/').map(|(d, _)| d.to_string());
@@ -654,10 +760,11 @@ fn reaches(text: &str) -> Vec<(bool, &str)> {
 /// A kind-3 pack of `files`: its source digest is its own listing's BLAKE3.
 fn tree_pack(what: &str, files: &[(String, Vec<u8>, Mode)], alloc: Alloc<'static>) -> &'static [u8] {
     let mut entries: Vec<TreeEntry> =
-        files.iter().map(|(path, bytes, mode)| TreeEntry { path: path.clone(), kind: *mode, blake3: Blake3::of(bytes), len: bytes.len() as u64 }).collect();
+        files.iter().map(|(path, bytes, mode)| TreeEntry { path: path.clone(), kind: *mode, blake3: Blake3::of(bytes), len: u64::try_from(bytes.len()).unwrap_or_else(|e| fail(&format!("{path}: {e}"))) }).collect();
     let listing = tree::listing(&mut entries).unwrap_or_else(|e| fail(&format!("{what}: {e:?}")));
     let source = Blake3::of(&listing).0;
-    let data: u64 = files.iter().map(|(_, b, _)| b.len() as u64).sum();
+    let data = entries.iter().map(|entry| entry.len).try_fold(0u64, u64::checked_add)
+        .unwrap_or_else(|| fail(&format!("{what}: tree data exceeds u64")));
     let limits = PackLimits { most_files: 200_000, most_bytes: 1 << 30, most_path: 4096 };
     let mut builder = Builder::new(Kind::Tree, source, limits, data, alloc).unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
     for (path, bytes, mode) in files {
@@ -670,15 +777,20 @@ fn tree_pack(what: &str, files: &[(String, Vec<u8>, Mode)], alloc: Alloc<'static
 type CrateKey = (Origin, LockId);
 
 fn role_of(origin: Origin, name: &str, source: &LockSource<'_>) -> Role {
-    match (origin, name, source) {
-        (Origin::Library, "core", _) => Role::Core,
-        (Origin::Library, "alloc", _) => Role::Alloc,
-        (Origin::Library, "std", _) => Role::Std,
-        (Origin::Library, "proc_macro", _) => Role::ProcMacro,
-        (Origin::Library, _, _) => Role::Library,
-        (Origin::Workspace, "blaze-std", _) => Role::Bstd,
-        (Origin::Workspace, _, LockSource::Registry { .. }) => Role::Registry,
-        (Origin::Workspace, _, _) => Role::Blaze,
+    match origin {
+        Origin::Library => match name {
+            "core" => Role::Core,
+            "alloc" => Role::Alloc,
+            "std" => Role::Std,
+            "proc_macro" => Role::ProcMacro,
+            _ => Role::Library,
+        },
+        Origin::Workspace if name == "blaze-std" => Role::Bstd,
+        Origin::Workspace => match source {
+            LockSource::Registry { .. } => Role::Registry,
+            LockSource::Path => Role::Blaze,
+            LockSource::Git { .. } => fail(&format!("{name}: unsupported git source")),
+        },
     }
 }
 
@@ -718,14 +830,13 @@ struct CutUnit {
 fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTreeMap<CrateKey, (String, String, String, String, String, String)>) -> Vec<CutUnit> {
     let mut out = Vec::new();
     for (origin, graph, side) in graphs {
-        let base = out.len() as u32;
+        let mut next = u32::try_from(out.len()).unwrap_or_else(|e| fail(&format!("unit count: {e}")));
         // Old unit id -> new index, for the units kept.
         let mut index = vec![None; graph.units.len()];
-        let mut kept = 0u32;
         for (at, u) in graph.units.iter().enumerate() {
             if kind_of(&u.kind).is_some() {
-                index[at] = Some(base + kept);
-                kept += 1;
+                index[at] = Some(next);
+                next = next.checked_add(1).unwrap_or_else(|| fail("unit count exceeds u32"));
             }
         }
         for u in graph.units.iter() {
@@ -736,7 +847,8 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
             let dir = match (origin, &p.source) {
                 (Origin::Library, LockSource::Registry { .. }) => format!("vendor/{}-{}", p.name, p.version),
                 (Origin::Workspace, LockSource::Registry { .. }) => String::new(),
-                _ => member.map(|m| m.dir.as_str().to_string()).or_else(|| side.folders.get(&u.package).cloned()).unwrap_or_else(|| fail(&format!("{} {}: a path package with no folder", p.name, p.version))),
+                (Origin::Library | Origin::Workspace, LockSource::Git { .. }) => fail(&format!("{}: unsupported git source", p.name)),
+                (Origin::Library | Origin::Workspace, LockSource::Path) => member.map(|m| m.dir.as_str().to_string()).or_else(|| side.folders.get(&u.package).cloned()).unwrap_or_else(|| fail(&format!("{} {}: a path package with no folder", p.name, p.version))),
             };
             if kind == UnitKind::Lib || kind == UnitKind::ProcMacro {
                 facts.insert(key, (u.name.to_string(), u.version.to_string(), edition_text(u.edition), u.crate_name.to_string(), u.root.to_string(), dir));
@@ -746,7 +858,7 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
             let deps = u
                 .deps
                 .iter()
-                .map(|d| (d.name.to_string(), index[d.unit.index()].unwrap_or_else(|| fail(&format!("{}: a dependency on a unit that is no library", u.name)))))
+                .map(|d| (d.name.to_string(), index.get(d.unit.index()).copied().flatten().unwrap_or_else(|| fail(&format!("{}: a dependency on a unit that is no library", u.name)))))
                 .collect();
             out.push(CutUnit {
                 krate: key,
@@ -766,16 +878,14 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
 /// file of that name is there, read and compared.
 fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
     let name = blaze_hex::Hex(digest);
-    let path = shelf.join(name.to_string());
-    if let Ok(there) = std::fs::read(&path) {
+    let path = under(shelf, &name.to_string());
+    if let Some(there) = optional(&path, fs::read(&path)) {
         if there != bytes {
             fail(&format!("{}: a file under this digest holds other bytes; remove it", path.display()));
         }
         return false;
     }
-    let temporary = shelf.join(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&temporary, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", temporary.display())));
-    std::fs::rename(&temporary, &path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    publish_file(&path, bytes, false);
     true
 }
 
@@ -788,12 +898,12 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
     };
-    let marker = prefix.join("blaze-llvm.json");
+    let marker = under(prefix, "blaze-llvm.json");
     let built = json(&marker);
     let Some(target) = built.get("target").and_then(blaze_script::Value::as_str) else {
         fail(&format!("{}: no `target`: not a blaze LLVM prefix", marker.display()))
     };
-    let pin_path = tree.join("pins/cfront.json");
+    let pin_path = under(tree, "pins/cfront.json");
     let pin = json(&pin_path);
     let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
     let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
@@ -802,31 +912,40 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
             pin_path.display()
         ))
     };
-    let from = prefix.join(member);
+    let from = under(prefix, member);
     let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
     let got = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     if got.as_str() != want {
         fail(&format!("{}: sha256 {got}, {} pins {want} for {target}", from.display(), pin_path.display()));
     }
-    let dir = shelf.join("cfront").join(want);
+    let dir = under(shelf, &format!("cfront/{want}"));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
-    let path = dir.join("blaze-cfront");
-    if let Ok(there) = std::fs::read(&path) {
+    let path = under(&dir, "blaze-cfront");
+    if let Some(there) = optional(&path, fs::read(&path)) {
         if there != bytes {
             fail(&format!("{}: a helper under this digest holds other bytes; remove it", path.display()));
         }
-        println!("cfront        {} (already there)", path.display());
-        return;
+        #[cfg(unix)]
+        let usable = is_executable(&fs::metadata(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))));
+        #[cfg(not(unix))]
+        let usable = true;
+        if usable {
+            println!("cfront        {} (already there)", path.display());
+            return;
+        }
     }
-    let temporary = dir.join(format!(".blaze-cfront.{}", std::process::id()));
-    std::fs::write(&temporary, &bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", temporary.display())));
-    set_executable(&temporary);
-    std::fs::rename(&temporary, &path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    publish_file(&path, &bytes, true);
     println!("cfront        {}", path.display());
 }
 
+fn pack_footer(pack: &[u8]) -> Option<[u8; 32]> {
+    pack.last_chunk::<{ blaze_fetch::pack::FOOTER }>().copied()
+}
+
 fn main() {
-    let argument = std::env::args().nth(1).unwrap_or_else(|| fail("usage: toolchain_cut <json>"));
+    let mut arguments = std::env::args_os().skip(1);
+    let (Some(argument), None) = (arguments.next(), arguments.next()) else { fail("usage: toolchain_cut <json>") };
+    let argument = argument.into_string().unwrap_or_else(|_| fail("expected UTF-8 input argument"));
     let args: Args = input::parse(&argument, SCRIPT);
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here, kept for the process's life since the graphs below are
@@ -843,8 +962,9 @@ fn main() {
         registry: registry_buf.as_deref(),
         sources: sources_buf.as_deref(),
         fetch: args.fetch,
+        cache_downloads: !args.check,
     };
-    let mut library = side(Origin::Library, &tree.join("library"), alloc);
+    let mut library = side(Origin::Library, &under(&tree, "library"), alloc);
     let mut workspace = side(Origin::Workspace, &tree, alloc);
 
     // Per target: the two graphs, cut into one list of units.
@@ -855,7 +975,8 @@ fn main() {
     let recorded: Vec<&str> = recorded.iter().map(String::as_str).collect();
     let asked: Vec<SideTriple<'_, TargetSide>> = args.targets.iter().map(|t| SideTriple::target(t.as_str())).collect();
     let triples = cut_triples(&asked, args.macro_side.then(SideTriple::macros), &recorded, alloc).unwrap_or_else(|e| fail(&e.to_string()));
-    for triple in triples.iter().copied() {
+    let triples = LinearGuard::new(triples, move |v| v.drop_with(alloc));
+    for triple in triples.as_slice().iter().copied() {
         let (desc, atoms) = target_desc(&tree, triple, alloc);
         target_cfgs.push(atoms);
         let target: &'static TargetDesc<'static> = Box::leak(Box::new(desc));
@@ -910,12 +1031,16 @@ fn main() {
         }
         match (key.0, workspace.packs.get(&key.1)) {
             (Origin::Workspace, Some(pack)) => (pack, 1),
-            _ => (tree_packs[key], 3),
+            (Origin::Library, Some(_) | None) | (Origin::Workspace, None) => {
+                let pack = tree_packs.get(key).unwrap_or_else(|| fail(&format!("{key:?}: no tree pack")));
+                (*pack, 3)
+            }
         }
     };
 
     // The crates, in key order; then each target's units by crate index.
     let keys: Vec<CrateKey> = facts.keys().copied().collect();
+    let mut packs: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
     let crates: Vec<CrateIn<'_>> = facts
         .iter()
         .map(|(key, (name, version, edition, lib, root, dir))| {
@@ -924,6 +1049,8 @@ fn main() {
                 Origin::Library => &library.lock.package(key.1).source,
                 Origin::Workspace => &workspace.lock.package(key.1).source,
             };
+            let digest = pack_footer(pack).unwrap_or_else(|| fail(&format!("{name} {version}: truncated pack footer")));
+            packs.insert(digest, pack);
             CrateIn {
                 name,
                 version,
@@ -933,18 +1060,19 @@ fn main() {
                 dir,
                 role: role_of(key.0, name, source),
                 pack_kind,
-                pack_len: pack.len() as u64,
-                pack: pack[pack.len() - 32..].try_into().expect("a pack's footer"),
+                pack_len: u64::try_from(pack.len()).unwrap_or_else(|e| fail(&format!("{name} {version}: pack size: {e}"))),
+                pack: digest,
             }
         })
         .collect();
-    let index_of = |key: &CrateKey| keys.binary_search(key).expect("every unit's crate has facts") as u32;
+    let index_of = |key: &CrateKey| keys.binary_search(key).unwrap_or_else(|_| fail(&format!("{key:?}: missing crate facts")));
     // The implicit sysroot, a fact of each unit's root text (blaze_toolchain::implied): its
     // value on the unit's row, and the sysroot crates a target-side library names as real
     // edges, so a reader opens Rust's std exactly when a crate of its closure names it.
     let mut opened: BTreeMap<CrateKey, PackView<'static>> = BTreeMap::new();
     for (t, (triple, units)) in cut.iter_mut().enumerate() {
-        let role_at = |role: Role| units.iter().position(|u| u.kind == UnitKind::Lib && !u.for_host && crates[index_of(&u.krate) as usize].role == role).map(|at| at as u32);
+        let role_at = |role: Role| units.iter().position(|u| u.kind == UnitKind::Lib && !u.for_host && crates[index_of(&u.krate)].role == role)
+            .map(|at| u32::try_from(at).unwrap_or_else(|e| fail(&format!("{triple}: unit index: {e}"))));
         let (Some(core), Some(alloc_unit), Some(std_unit)) = (role_at(Role::Core), role_at(Role::Alloc), role_at(Role::Std)) else {
             fail(&format!("{triple}: its sysroot graph has no core, alloc or std library unit"));
         };
@@ -956,12 +1084,14 @@ fn main() {
                 let (pack, _) = pack_of(&key);
                 PackView::open_verified(pack).unwrap_or_else(|e| fail(&format!("{name} {version}: {}", blaze_text::Shown(&e))))
             });
-            let path = if dir.is_empty() || u.root.starts_with(dir.as_str()) { u.root.clone() } else { format!("{dir}/{}", u.root) };
+            let path = unit_path(dir, &u.root)
+                .unwrap_or_else(|| fail(&format!("{name} {version}: unit root {:?} is invalid or outside package {dir:?}", u.root)));
             let mut cfg: Vec<(&str, Option<&str>)> = target_cfgs[t].iter().map(|(n, v)| (n.as_str(), v.as_deref())).collect();
             cfg.extend(u.features.iter().map(|f| ("feature", Some(f.as_str()))));
             // Every module file of the crate, from its root (an `extern crate` asks for its
             // crate in any module: bstd's `extern crate std;` is in `mod rt`).
-            let file = |p: &str| view.read_str_slice(p, frame).ok().flatten();
+            let file = |p: &str| view.read_str_slice(p, frame)
+                .unwrap_or_else(|e| fail(&format!("{triple}: {name} {version}: {p}: {}", blaze_text::Shown(&e))));
             let read = crate_facts(&path, file, &cfg, alloc).unwrap_or_else(|e| fail(&format!("{triple}: {name} {version} (root {path}): {e}")));
             u.sysroot = Some(read.sysroot);
             if u.kind == UnitKind::Lib && !u.for_host {
@@ -996,13 +1126,13 @@ fn main() {
                 .iter()
                 .enumerate()
                 .map(|(at, u)| UnitIn {
-                    krate: index_of(&u.krate),
+                    krate: u32::try_from(index_of(&u.krate)).unwrap_or_else(|e| fail(&format!("crate index: {e}"))),
                     kind: u.kind,
                     for_host: u.for_host,
                     root: &u.root,
                     features: &features[at],
                     deps: &deps[at],
-                    sysroot: u.sysroot.expect("read for every unit above"),
+                    sysroot: u.sysroot.unwrap_or_else(|| fail(&format!("{}: missing sysroot facts", u.root))),
                 })
                 .collect()
         })
@@ -1011,21 +1141,16 @@ fn main() {
         target_cfgs.iter().map(|atoms| atoms.iter().map(|(name, value)| (name.as_str(), value.as_deref())).collect()).collect();
     let targets: Vec<TargetIn<'_>> =
         cut.iter().zip(&targets_units).zip(&cfg_rows).map(|(((triple, _), units), cfg)| TargetIn { triple, units, cfg }).collect();
-    let manifest = record::write(&crates, &targets, alloc).unwrap_or_else(|e| fail(&e.to_string()));
-    let id = ToolchainView::id_of_bytes(&manifest);
-    ToolchainView::open(&manifest, id).unwrap_or_else(|e| fail(&format!("the manifest just written: {e}")));
-
-    // Every distinct pack, once.
-    let mut packs: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
-    for key in &keys {
-        let (pack, _) = pack_of(key);
-        packs.insert(pack[pack.len() - 32..].try_into().expect("a pack's footer"), pack);
-    }
-    let pack_bytes: usize = packs.values().map(|p| p.len()).sum();
+    let record = record::write(&crates, &targets, alloc).unwrap_or_else(|e| fail(&e.to_string()));
+    let record = LinearGuard::new(record, move |v| v.drop_with(alloc));
+    let manifest = record.as_slice();
+    let id = ToolchainView::id_of_bytes(manifest);
+    let view = ToolchainView::open(manifest, id).unwrap_or_else(|e| fail(&format!("the manifest just written: {e}")));
+    let pack_bytes = packs.values().map(|p| p.len()).try_fold(0usize, usize::checked_add)
+        .unwrap_or_else(|| fail("sum of pack lengths exceeds usize"));
     println!("toolchain     {id}");
     println!("crates        {} ({} from library/, {} from the workspace)", crates.len(), keys.iter().filter(|k| k.0 == Origin::Library).count(), keys.iter().filter(|k| k.0 == Origin::Workspace).count());
     // Read back from the record as written: what a reader of it sees.
-    let view = ToolchainView::open(&manifest, id).unwrap_or_else(|e| fail(&format!("the manifest just written: {e}")));
     for triple in view.triples() {
         let units = view.units(triple).map_or(0, Iterator::count);
         let cfg: Vec<String> = view
@@ -1040,7 +1165,7 @@ fn main() {
     println!("packs         {} ({:.1} MiB), manifest {} bytes", packs.len(), pack_bytes as f64 / 1048576.0, manifest.len());
     println!("time          {:.0} ms resolving, {:.0} ms in all", resolved.as_secs_f64() * 1e3, started.elapsed().as_secs_f64() * 1e3);
 
-    let pinned_path = tree.join("crates/blaze-toolchain/PINNED");
+    let pinned_path = under(&tree, "crates/blaze-toolchain/PINNED");
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
         // The pin file is the 64 digits and an optional LF or CRLF newline.
@@ -1056,13 +1181,13 @@ fn main() {
     for (digest, pack) in &packs {
         written += usize::from(place(&shelf, digest, pack));
     }
-    written += usize::from(place(&shelf, &id.0, &manifest));
+    written += usize::from(place(&shelf, &id.0, manifest));
     println!("shelf         {}: {written} files written, {} already there", shelf.display(), packs.len() + 1 - written);
     if !args.cfront.is_empty() {
         place_cfront(&tree, &shelf, Path::new(&args.cfront));
     }
     if args.write_pin {
-        std::fs::write(&pinned_path, format!("{id}\n")).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
+        publish_file(&pinned_path, format!("{id}\n").as_bytes(), false);
         println!("pinned        {}", pinned_path.display());
     }
 }
@@ -1070,6 +1195,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cfront_republishes_matching_bytes_without_execute_bits() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = blaze_script::TempDir::new("toolchain-cut-cfront-")?;
+        let tree = temp.path();
+        fs::create_dir(tree.join("pins"))?;
+        let bytes = b"helper";
+        let digest = blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string();
+        fs::write(tree.join("helper"), bytes)?;
+        fs::write(tree.join("blaze-llvm.json"), r#"{"target":"test"}"#)?;
+        fs::write(tree.join("pins/cfront.json"), format!(r#"{{"member":"helper","targets":{{"test":{{"sha256":"{digest}"}}}}}}"#))?;
+        let cached = tree.join("cfront").join(digest).join("blaze-cfront");
+        place_cfront(tree, tree, tree);
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o644))?;
+        place_cfront(tree, tree, tree);
+        assert!(is_executable(&fs::metadata(&cached)?));
+        assert_eq!(fs::read(cached)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn short_packs_and_unsafe_paths_are_refused() {
+        assert_eq!(pack_footer(&[]), None);
+        assert_eq!(pack_footer(&[0; 31]), None);
+        assert_eq!(pack_footer(&[1; 32]), Some([1; 32]));
+        assert!(registry_components("a_b-c", "1.2.3-rc.1+meta"));
+        assert!(!registry_components("../x", "1.0.0"));
+        assert!(!registry_components("x", "1.0.0?query"));
+        assert_eq!(join("a", "../b"), Some("b".to_owned()));
+        assert_eq!(unit_path("a", "../ab/lib.rs"), None);
+        assert_eq!(unit_path("a", "src/../../b.rs"), None);
+        assert_eq!(unit_path("a", "src/../lib.rs").as_deref(), Some("a/lib.rs"));
+        assert_eq!(unit_path("", "src/lib.rs").as_deref(), Some("src/lib.rs"));
+        for target in ["/etc/passwd", "../../x", "C:/x", "..\\x"] {
+            assert_eq!(join("a", target), None);
+        }
+        assert_eq!(join("core", "core/lib.rs").as_deref(), Some("core/core/lib.rs"));
+    }
 
     /// An input field the cut does not take is refused by its name, before anything is read.
     #[test]
@@ -1081,6 +1247,8 @@ mod tests {
 
     #[test]
     fn pin_operations_require_the_canonical_cut() {
+        let conflict = blaze_script::json!({"tree": ".", "shelf": "s", "write_pin": true, "check": true});
+        assert!(input::of::<Args>(&conflict, "").is_err());
         for operation in ["write_pin", "check"] {
             for (overrides, accepted) in [
                 ("", true),
@@ -1110,7 +1278,7 @@ mod tests {
         let (desc, _) = target_desc(tree, triple, alloc);
         let target: &'static TargetDesc<'static> = Box::leak(Box::new(desc));
         // The library side reads its registry crates from `library/vendor`, never the registry.
-        let unused = RegistrySource { registry: None, sources: None, fetch: false };
+        let unused = RegistrySource { registry: None, sources: None, fetch: false, cache_downloads: false };
         let graph = resolve(&mut library, "sysroot", features, target, &unused, alloc);
         let std = graph
             .units
@@ -1158,6 +1326,7 @@ mod tests {
             assert!(recorded_refs.contains(&triple), "recorded targets missing `{triple}`");
             let cut = cut_triples(&[SideTriple::target(triple)], Some(SideTriple::macros()), &recorded_refs, alloc)
                 .unwrap_or_else(|e| panic!("{triple}: cut_triples failed: {e}"));
+            let cut = LinearGuard::new(cut, move |v| v.drop_with(alloc));
             assert!(cut.as_slice().contains(&triple), "{triple} missing from cut_triples: {:?}", cut.as_slice());
 
             let (deps, names) = std_deps(SYSROOT_FEATURES, triple);

@@ -435,7 +435,7 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
                     const MbToken *n = p_peek(p, i + 2u);
                     if (p_peek(p, i + 1u)->kind != MB_TOK_LPAREN || n->kind != MB_TOK_INT ||
                         n->int_suffix.len != 0u || n->int_val_hi != 0u || n->int_val == 0u ||
-                        n->int_val > (1u << 29) || (n->int_val & (n->int_val - 1u)) != 0u ||
+                        n->int_val > (UINT32_C(1) << 29) || (n->int_val & (n->int_val - 1u)) != 0u ||
                         p_peek(p, i + 3u)->kind != MB_TOK_RPAREN) {
                         p_error(p, n->span, "repr(align) requires a power of two from 1 to 2^29");
                         return false;
@@ -451,7 +451,7 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
                            !mb_str_eq_cstr(name, "blaze_record")) {
                     char msg[MB_DIAG_MSG_CAP];
                     (void)snprintf(msg, sizeof(msg), "unsupported representation in repr: %.*s",
-                                   (int)(name.len < 64u ? name.len : 64u), name.ptr);
+                                   (int)(name.len < 64u ? name.len : 64u), name.ptr != NULL ? name.ptr : "");
                     p_error(p, p_peek(p, i)->span, msg);
                     return false;
                 }
@@ -639,7 +639,7 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
             if (p_at_ident_or_using(p) && p_peek(p, 1u)->kind == MB_TOK_LT) {
                 /* Look ahead past balanced `<...>` to see if followed by `=` or `:` */
                 size_t scan = 1u;
-                int depth = 0;
+                size_t depth = 0u;
                 bool is_gat_binding = false;
                 while (p->pos + scan < p->token_count) {
                     MbTokKind sk = p_peek(p, scan)->kind;
@@ -647,15 +647,14 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
                     if (sk == MB_TOK_LT) { depth += 1; }
                     else if (sk == MB_TOK_SHL) { depth += 2; }
                     else if (sk == MB_TOK_GT) { depth -= 1; }
-                    else if (sk == MB_TOK_SHR) { depth -= 2; }
+                    else if (sk == MB_TOK_SHR) {
+                        if (depth < 2u) { break; }
+                        depth -= 2u;
+                    }
                     scan += 1u;
-                    if (depth <= 0) {
-                        if (depth == 0) {
-                            MbTokKind after = p_peek(p, scan)->kind;
-                            if (after == MB_TOK_EQ || after == MB_TOK_COLON) {
-                                is_gat_binding = true;
-                            }
-                        }
+                    if (depth == 0u) {
+                        MbTokKind after = p_peek(p, scan)->kind;
+                        is_gat_binding = after == MB_TOK_EQ || after == MB_TOK_COLON;
                         break;
                     }
                 }
@@ -1828,11 +1827,14 @@ static MbPat *parse_single_pattern(MbParser *p) {
                         p_error(p, pat->span, "out of memory");
                         return NULL;
                     }
-                    if (sub->kind == MB_PAT_IDENT && !sub->is_ref) {
-                        (void)vec_push(&binds, &sub->name);
-                    } else if (sub->kind == MB_PAT_WILDCARD) {
-                        MbStr u = mb_str_from_cstr("_");
-                        (void)vec_push(&binds, &u);
+                    if ((sub->kind == MB_PAT_IDENT && !sub->is_ref) || sub->kind == MB_PAT_WILDCARD) {
+                        MbStr bind = sub->kind == MB_PAT_IDENT ? sub->name : mb_str_from_cstr("_");
+                        if (all_simple && !vec_push(&binds, &bind)) {
+                            vec_free(&subs);
+                            vec_free(&binds);
+                            p_error(p, pat->span, "out of memory");
+                            return NULL;
+                        }
                     } else {
                         all_simple = false;
                     }
@@ -2171,6 +2173,49 @@ static MbExpr *parse_if_expr(MbParser *p) {
     return NULL;
 }
 
+/* The lexer can combine the two indices in t.0.1 into one float token. */
+static MbExpr *parse_tuple_postfix(MbParser *p, MbExpr *lhs) {
+    const MbToken *tok = p_cur(p);
+    MbStr text = tok->text;
+    size_t count = tok->kind == MB_TOK_FLOAT ? 2u : 1u;
+    size_t pos = 0u;
+    size_t i;
+    uint32_t indices[2];
+
+    if (count == 1u && (tok->int_val_hi != 0u || tok->int_val > UINT32_MAX)) {
+        p_error(p, tok->span, "tuple index too large");
+        return NULL;
+    }
+    for (i = 0u; i < count; ++i) {
+        size_t start = pos;
+        uint32_t value = 0u;
+        while (text.ptr != NULL && pos < text.len && text.ptr[pos] >= '0' && text.ptr[pos] <= '9') {
+            uint32_t digit = (uint32_t)(text.ptr[pos++] - '0');
+            if (value > (UINT32_MAX - digit) / 10u) {
+                p_error(p, tok->span, "tuple index too large");
+                return NULL;
+            }
+            value = value * 10u + digit;
+        }
+        if (pos == start || (pos - start > 1u && text.ptr[start] == '0') ||
+            (i + 1u < count ? (pos == text.len || text.ptr[pos] != '.') : pos != text.len)) {
+            p_error(p, tok->span, "expected decimal tuple index");
+            return NULL;
+        }
+        /* Synthetic integers can have placeholder text. */
+        indices[i] = count == 1u ? (uint32_t)tok->int_val : value;
+        if (i + 1u < count) { ++pos; }
+    }
+    (void)p_advance(p);
+    for (i = 0u; i < count; ++i) {
+        MbExpr *index = alloc_expr(p, MB_EXPR_TUPLE_INDEX, tok->span);
+        index->lhs = lhs;
+        index->tuple_idx = indices[i];
+        lhs = index;
+    }
+    return lhs;
+}
+
 static MbExpr *parse_match_expr(MbParser *p) {
     MbSpan sp = p_cur(p)->span;
     MbExpr *scrut;
@@ -2249,7 +2294,7 @@ static MbExpr *parse_match_expr(MbParser *p) {
                     if (k2 == MB_TOK_LPAREN || k2 == MB_TOK_LBRACE) {
                         MbTokKind open_k = k2;
                         MbTokKind close_k = (k2 == MB_TOK_LPAREN) ? MB_TOK_RPAREN : MB_TOK_RBRACE;
-                        int d = 1;
+                        size_t d = 1u;
                         la += 1u;
                         while (d > 0 && p->pos + la < p->token_count) {
                             MbTokKind lk = p_peek(p, la)->kind;
@@ -2269,17 +2314,8 @@ static MbExpr *parse_match_expr(MbParser *p) {
                     te->lhs = arm.body;
                     arm.body = te;
                 } else if (p_eat(p, MB_TOK_DOT)) {
-                    if (p_at(p, MB_TOK_INT)) {
-                        MbSpan isp = p_cur(p)->span;
-                        MbExpr *ti = alloc_expr(p, MB_EXPR_TUPLE_INDEX, isp);
-                        if (p_cur(p)->int_val_hi != 0u || p_cur(p)->int_val > UINT32_MAX) {
-                            p_error(p, isp, "tuple index too large");
-                            arm.body = NULL;
-                            break;
-                        }
-                        ti->lhs = arm.body;
-                        ti->tuple_idx = (uint32_t)p_advance(p)->int_val;
-                        arm.body = ti;
+                    if (p_at(p, MB_TOK_INT) || p_at(p, MB_TOK_FLOAT)) {
+                        arm.body = parse_tuple_postfix(p, arm.body);
                     } else {
                         MbStr member;
                         MbSpan mspan;
@@ -3567,56 +3603,10 @@ static MbExpr *parse_postfix_rest(MbParser *p, MbExpr *expr, bool statement) {
         }
         expr = lower_qtype_value_expr(p, expr);
         if (p_eat(p, MB_TOK_DOT)) {
-            if (p_at(p, MB_TOK_INT)) {
-                MbSpan isp = p_cur(p)->span;
-                uint64_t iv = p_cur(p)->int_val;
-                MbExpr *ti;
-                if (p_cur(p)->int_val_hi != 0u || iv > UINT32_MAX) {
-                    p_error(p, isp, "tuple index too large");
-                    return NULL;
-                }
-                (void)p_advance(p);
-                ti = alloc_expr(p, MB_EXPR_TUPLE_INDEX, isp);
-                ti->lhs = expr;
-                ti->tuple_idx = (uint32_t)iv;
-                expr = ti;
+            if (p_at(p, MB_TOK_INT) || p_at(p, MB_TOK_FLOAT)) {
+                expr = parse_tuple_postfix(p, expr);
+                if (expr == NULL) { return NULL; }
                 continue;
-            }
-            if (p_at(p, MB_TOK_FLOAT)) {
-                /* Nested tuple index `t.0.1` lexed as `.` + float `0.1`: split into `.0` then `.1` */
-                MbSpan fsp = p_cur(p)->span;
-                MbStr ftxt = p_cur(p)->text;
-                size_t k = 0u;
-                uint64_t a = 0u;
-                uint64_t b = 0u;
-                bool ok_a = false;
-                bool ok_b = false;
-                while (k < ftxt.len && ftxt.ptr[k] >= '0' && ftxt.ptr[k] <= '9') {
-                    a = a * 10u + (uint64_t)(unsigned char)(ftxt.ptr[k] - '0');
-                    ok_a = true;
-                    k += 1u;
-                }
-                if (ok_a && k < ftxt.len && ftxt.ptr[k] == '.') {
-                    k += 1u;
-                    while (k < ftxt.len && ftxt.ptr[k] >= '0' && ftxt.ptr[k] <= '9') {
-                        b = b * 10u + (uint64_t)(unsigned char)(ftxt.ptr[k] - '0');
-                        ok_b = true;
-                        k += 1u;
-                    }
-                }
-                if (ok_a && ok_b && k == ftxt.len && a <= UINT32_MAX && b <= UINT32_MAX) {
-                    MbExpr *ti1;
-                    MbExpr *ti2;
-                    (void)p_advance(p);
-                    ti1 = alloc_expr(p, MB_EXPR_TUPLE_INDEX, fsp);
-                    ti1->lhs = expr;
-                    ti1->tuple_idx = (uint32_t)a;
-                    ti2 = alloc_expr(p, MB_EXPR_TUPLE_INDEX, fsp);
-                    ti2->lhs = ti1;
-                    ti2->tuple_idx = (uint32_t)b;
-                    expr = ti2;
-                    continue;
-                }
             }
             {
                 MbStr member;
@@ -5303,7 +5293,7 @@ static bool load_file_to_arena(MbArena *arena, const char *path, char **out_buf,
         return false;
     }
     len = (size_t)sz;
-    if (len == SIZE_MAX) {
+    if (len == SIZE_MAX || (long)len != sz) {
         (void)fclose(f);
         return false;
     }
@@ -5459,10 +5449,16 @@ static bool load_external_mod(
 static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr custom_path) {
     MbSpan sp = p_cur(p)->span;
     size_t errors_before = p->err_count;
+    bool has_path = !skip_cfg_test && custom_path.len != 0u;
     MbStr name;
     MbItem *item;
 
     if (!p_expect(p, MB_TOK_KW_MOD) || !p_expect_ident(p, &name, NULL)) {
+        return NULL;
+    }
+    if (has_path &&
+        (custom_path.ptr == NULL || memchr(custom_path.ptr, '\0', custom_path.len) != NULL)) {
+        p_error(p, sp, "invalid module path in #[path]");
         return NULL;
     }
 
@@ -5487,11 +5483,11 @@ static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr cus
     }
     {
         MbStr parent = p->inline_dir;
-        MbStr component = custom_path.len != 0u ? custom_path : name;
+        MbStr component = has_path ? custom_path : name;
         MbStrBuf path;
         bool parsed;
         mb_strbuf_init(&path);
-        if (custom_path.len == 0u || custom_path.ptr[0] != '/') {
+        if (!has_path || custom_path.ptr[0] != '/') {
             mb_strbuf_push_str(&path, parent.len != 0u ? parent : p->mod_dir);
         }
         mb_strbuf_push_str(&path, component);
@@ -5816,7 +5812,8 @@ bool mb_parse_module(
     MbParser p;
 
     if (arena == NULL || tokens == NULL || out_mod == NULL ||
-        tokens->items == NULL || tokens->len == 0u) {
+        tokens->items == NULL || tokens->len == 0u ||
+        tokens->items[tokens->len - 1u].kind != MB_TOK_EOF) {
         return false;
     }
 

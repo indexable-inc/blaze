@@ -1,13 +1,8 @@
-//! Plan release, native, or channel objects for R2. Upload only with `run: true`.
+#![forbid(unsafe_code)]
 
-#![allow(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "the script reports its plan and upload progress"
-)]
+//! Plan release, native, sysroot, or channel objects for R2. Upload only with `run: true`.
 
 use std::{
-    fmt::Write as _,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -16,6 +11,10 @@ use std::{
 };
 
 use blaze_hex::Hex;
+use blaze_remote::store_bundle::{
+    BUNDLE_HEADER_LEN, StoreBundleLimits, bundle_prefix_len, inspect_store_bundle,
+    parse_bundle_prefix_checked, validate_bundle_header,
+};
 use blaze_script::{
     TempDir, expect, fail, fan_out,
     input::{self, Fields, Input, InputError},
@@ -59,6 +58,7 @@ struct Put {
     cache: &'static str,
     content_type: &'static str,
     size: u64,
+    validated_hash: Option<String>,
 }
 
 fn content_type(name: &str) -> &'static str {
@@ -90,12 +90,24 @@ fn tag(text: &str) -> bool {
 }
 
 fn requires_b3sums(tag: &str) -> bool {
-    if let Some((date, _)) = tag.strip_prefix("v0.").and_then(|rest| rest.split_once('.'))
-        && date.len() == 8
-    {
-        return date.parse::<u32>().is_ok_and(|date| date >= B3SUMS_SINCE);
+    // Keep the numeric version grammar. Only real dated canaries get the legacy exception.
+    let Some((date, _)) = tag.strip_prefix("v0.").and_then(|rest| rest.split_once('.')) else {
+        return true;
+    };
+    if date.len() != 8 || !digits(date) {
+        return true;
     }
-    true
+    let Ok(date) = date.parse::<u32>() else { return true };
+    let year = date / 10_000;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match date / 100 % 100 {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return true,
+    };
+    date >= B3SUMS_SINCE || year == 0 || !(1..=days).contains(&(date % 100))
 }
 
 fn lower_hex(text: &str, len: usize) -> bool {
@@ -109,8 +121,7 @@ fn valid_triple(triple: &str) -> bool {
     let part_byte = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
     !arch.is_empty()
         && arch.bytes().all(part_byte)
-        && !platform.is_empty()
-        && platform.bytes().all(|b| part_byte(b) || b == b'-')
+        && platform.split('-').all(|part| !part.is_empty() && part.bytes().all(part_byte))
 }
 
 /// Splits a versioned release asset filename into `(prefix, tag, triple)` when it matches one of
@@ -180,6 +191,12 @@ fn files(root: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            if entry.file_name().to_str().is_none() || (!kind.is_file() && !kind.is_dir()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected a regular file or directory with UTF-8 name: {:?}", entry.path()),
+                ));
+            }
             if kind.is_file() {
                 found.push(entry.path());
             } else if recursive && kind.is_dir() {
@@ -191,16 +208,44 @@ fn files(root: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn verify_bzex01_header(path: &Path, expected_pin: &str, expected_target: &str) -> Result<(), String> {
+fn verify_wire_size(path: &Path, total_wire_bytes: u64, size: u64) -> Result<(), String> {
+    if total_wire_bytes != size {
+        return Err(format!("{path:?}: BZEX01 requires {total_wire_bytes} wire bytes, file has {size}"));
+    }
+    Ok(())
+}
+
+fn verify_bzex01(
+    path: &Path,
+    expected_pin: Option<&str>,
+    expected_target: &str,
+) -> Result<(u64, String), String> {
     let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut hdr = [0u8; blaze_remote::store_bundle::BUNDLE_HEADER_LEN];
-    file.read_exact(&mut hdr)
+    let mut bytes = vec![0; BUNDLE_HEADER_LEN];
+    file.read_exact(&mut bytes)
         .map_err(|e| format!("reading BZEX01 header of {}: {e}", path.display()))?;
-    let header = blaze_remote::inspect_store_bundle(&hdr)
+    let header = inspect_store_bundle(&bytes)
         .map_err(|e| format!("{}: invalid BZEX01 sysroot header: {e}", path.display()))?;
+    let limits = StoreBundleLimits::DEFAULT;
+    validate_bundle_header(&header, None, limits)
+        .map_err(|e| format!("{path:?}: invalid BZEX01 limits: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("reading metadata for {path:?}: {e}"))?.len();
+    let prefix = bundle_prefix_len(&header)
+        .map_err(|e| format!("{path:?}: invalid BZEX01 prefix length: {e}"))?;
+    if prefix > size {
+        return Err(format!("{path:?}: BZEX01 prefix needs {prefix} bytes, file has {size}"));
+    }
+    bytes.resize(usize::try_from(prefix).map_err(|e| format!("{path:?}: prefix length: {e}"))?, 0);
+    file.read_exact(&mut bytes[BUNDLE_HEADER_LEN..])
+        .map_err(|e| format!("reading BZEX01 directory of {path:?}: {e}"))?;
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
+        .map_err(|e| format!("{path:?}: allocating BZEX01 directory: {e:?}"))?;
+    let bundle = parse_bundle_prefix_checked(&bytes, None, limits, &frame)
+        .map_err(|e| format!("{path:?}: invalid BZEX01 prefix: {e}"))?;
+    verify_wire_size(path, bundle.total_wire_bytes, size)?;
     let tc = header.toolchain.as_str();
     let target = header.target.as_str();
-    if tc != expected_pin {
+    if let Some(expected_pin) = expected_pin && tc != expected_pin {
         return Err(format!(
             "{}: BZEX01 header toolchain {tc} disagrees with requested pin {expected_pin}",
             path.display()
@@ -212,13 +257,17 @@ fn verify_bzex01_header(path: &Path, expected_pin: &str, expected_target: &str) 
             path.display()
         ));
     }
-    Ok(())
+    // Hash exactly the prefix we parsed and the remaining bytes from the same open file.
+    let hash = sha256_hex(&bytes, file).map_err(|e| format!("hashing {path:?}: {e}"))?;
+    Ok((size, hash))
 }
 
 fn planned(args: &Args) -> Result<Vec<Put>, String> {
-    let root = Path::new(&args.dir);
-    if !root.is_dir() {
-        return Err(format!("{} is no directory", root.display()));
+    let root = fs::canonicalize(&args.dir)
+        .map_err(|e| format!("resolving upload directory {:?}: {e}", args.dir))?;
+    let root = root.as_path();
+    if !fs::symlink_metadata(root).map_err(|e| format!("reading {root:?}: {e}"))?.is_dir() {
+        return Err(format!("{root:?} is not a regular directory"));
     }
     let (prefix, cache, paths) = match args.kind.as_str() {
         "release" => {
@@ -239,8 +288,9 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 }
             }
             for path in &assets {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if let Some((_, asset_tag, _)) = split_tagged_asset(&name)
+                let name = path.file_name().and_then(|n| n.to_str())
+                    .ok_or_else(|| format!("invalid filename: {path:?}"))?;
+                if let Some((_, asset_tag, _)) = split_tagged_asset(name)
                     && asset_tag != args.tag
                 {
                     return Err(format!(
@@ -277,21 +327,7 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
         "channels" => {
             let channels: &[&str] =
                 if args.canary_only { &["canary"] } else { &["stable", "canary"] };
-            let mut paths = Vec::new();
-            for channel in channels {
-                let path = root.join(channel);
-                let meta = fs::symlink_metadata(&path)
-                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
-                if !meta.is_file() {
-                    return Err(format!("{} is no regular file", path.display()));
-                }
-                let text = fs::read_to_string(&path)
-                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
-                if !text.strip_suffix('\n').is_some_and(version) {
-                    return Err(format!("{} must contain a version and a newline", path.display()));
-                }
-                paths.push(path);
-            }
+            let paths = channels.iter().map(|channel| root.join(channel)).collect();
             ("channels", FRESH, paths)
         }
         "sysroot" => {
@@ -307,9 +343,8 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
             let found = files(root, false).map_err(|e| format!("reading {}: {e}", root.display()))?;
             let mut puts = Vec::new();
             for path in found {
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
+                let name = path.file_name().and_then(|n| n.to_str())
+                    .ok_or_else(|| format!("invalid filename: {path:?}"))?;
                 if name.ends_with(".sha256") {
                     continue;
                 }
@@ -319,11 +354,8 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 if prefix != "sysroot-" || asset_tag != args.tag {
                     continue;
                 }
-                verify_bzex01_header(&path, &args.pin, triple)?;
+                let (size, hash) = verify_bzex01(&path, Some(&args.pin), triple)?;
                 let key = format!("sysroot/{}/sysroot-{triple}.bzex01", args.pin);
-                let size = fs::metadata(&path)
-                    .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?
-                    .len();
                 puts.push(Put {
                     key,
                     path,
@@ -332,6 +364,7 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                     cache: FRESH,
                     content_type: "application/octet-stream",
                     size,
+                    validated_hash: Some(hash),
                 });
             }
             if puts.is_empty() {
@@ -358,10 +391,27 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
             .ok_or_else(|| format!("invalid filename: {}", path.display()))?;
         let key = format!("{prefix}/{name}");
         let content_type = content_type(name);
-        let size = fs::metadata(&path)
-            .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?
-            .len();
-        puts.push(Put { key, path, cache, content_type, size });
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{path:?} is not a regular file"));
+        }
+        let validated_hash = if prefix == "channels" {
+            let text = fs::read_to_string(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+            if !text.strip_suffix('\n').is_some_and(version) {
+                return Err(format!("{path:?} must contain a version and a newline"));
+            }
+            // Bind the signature to the version validated here, even if the file is replaced.
+            Some(Hex(&digest(text.as_bytes())).to_string())
+        } else if name.ends_with(".bzex01") {
+            let (_, _, triple) = split_tagged_asset(name)
+                .ok_or_else(|| format!("invalid sysroot filename: {path:?}"))?;
+            let (_, hash) = verify_bzex01(&path, None, triple)?;
+            Some(hash)
+        } else {
+            None
+        };
+        puts.push(Put { key, path, cache, content_type, size: meta.len(), validated_hash });
     }
     puts.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     if let Some(pair) = puts.windows(2).find(|pair| pair[0].key == pair[1].key) {
@@ -379,40 +429,54 @@ struct Config {
 
 impl Config {
     fn from_env() -> Result<Self, String> {
-        let [endpoint, access_key_id, secret_access_key] =
-            ["R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"].map(|name| {
-                std::env::var(name).map_or_else(|_| String::new(), |value| value.trim().to_owned())
-            });
-        for (name, value) in [
-            ("R2_ENDPOINT", &endpoint),
-            ("R2_ACCESS_KEY_ID", &access_key_id),
-            ("R2_SECRET_ACCESS_KEY", &secret_access_key),
-        ] {
-            if value.is_empty() {
-                return Err(format!("missing environment variable {name}"));
+        let read = |name: &str| {
+            let value = std::env::var(name).map_err(|e| match e {
+                std::env::VarError::NotPresent => format!("missing environment variable {name}"),
+                std::env::VarError::NotUnicode(_) => format!("{name} is not UTF-8"),
+            })?;
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(format!("{name} must contain only visible ASCII without spaces"));
             }
-            if value.chars().any(char::is_control) {
-                return Err(format!("{name} contains a control character"));
-            }
+            Ok(value)
+        };
+        let endpoint = read("R2_ENDPOINT")?;
+        let access_key_id = read("R2_ACCESS_KEY_ID")?;
+        let secret_access_key = read("R2_SECRET_ACCESS_KEY")?;
+        if access_key_id.len() > 128
+            || !access_key_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid R2_ACCESS_KEY_ID".to_owned());
         }
         let endpoint = endpoint.trim_end_matches('/').to_owned();
         let host = endpoint
             .strip_prefix("https://")
-            .filter(|host| {
-                !host.is_empty()
-                    && host.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-                    })
-            })
+            .filter(|host| valid_host(host))
             .ok_or_else(|| "R2_ENDPOINT must be https://host[:port]".to_owned())?
             .to_owned();
         Ok(Self { endpoint, host, access_key_id, secret_access_key })
     }
 }
 
-fn file_sha256_hex(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+fn valid_host(host: &str) -> bool {
+    let valid_port = |p: &str| digits(p) && p.parse::<u16>().is_ok_and(|n| n != 0);
+    if let Some(ip) = host.strip_prefix('[') {
+        let Some((address, suffix)) = ip.split_once(']') else { return false };
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port));
+    }
+    let (name, port) = host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)));
+    port.is_none_or(valid_port)
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63 && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn sha256_hex(prefix: &[u8], mut file: fs::File) -> io::Result<String> {
     let mut hash = Sha256::new();
+    hash.update(prefix);
     let mut buf = [0; 64 * 1024];
     loop {
         let count = file.read(&mut buf)?;
@@ -423,9 +487,12 @@ fn file_sha256_hex(path: &Path) -> io::Result<String> {
     }
 }
 
-fn amz_timestamp(seconds: u64) -> String {
+fn amz_timestamp(seconds: u64) -> Result<String, String> {
+    if seconds > 253_402_300_799 {
+        return Err("UTC clock exceeds SigV4 year 9999".to_owned());
+    }
     // utc_of uses Howard Hinnant's civil_from_days.
-    blaze_script::utc_of(seconds).replace(['-', ':'], "")
+    Ok(blaze_script::utc_of(seconds).replace(['-', ':'], ""))
 }
 
 fn encode_key(key: &str) -> String {
@@ -434,7 +501,7 @@ fn encode_key(key: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-' | b'/') {
             encoded.push(char::from(byte));
         } else {
-            let _ = write!(encoded, "%{byte:02X}");
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
     encoded
@@ -468,51 +535,50 @@ fn authorization(access_key: &str, scope: &str, signed_headers: &str, signature:
     )
 }
 
-fn header_line(config: &mut String, name: &str, value: &str) {
+fn header_line(config: &mut String, name: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("control character in {name} header"));
+    }
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    let _ = writeln!(config, "header = \"{name}: {escaped}\"");
+    config.push_str(&format!("header = \"{name}: {escaped}\"\n"));
+    Ok(())
 }
 
-fn error_tail(bytes: &[u8], cfg: &Config, signature: &str) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut clean = String::new();
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if [
-            "authorization",
-            "aws4-hmac-sha256",
-            "credential=",
-            "signature=",
-            "canonicalrequestbytes",
-            "stringtosignbytes",
-        ]
-        .into_iter()
-        .any(|token| lower.contains(token))
-        {
-            continue;
-        }
-        clean.extend(line.chars().filter(|ch| !ch.is_control()));
-        // Keep remote diagnostics on the script's error line in Actions logs.
-        clean.push(' ');
+// Only curl's numeric write-out fields are safe to report. A server can echo signed headers.
+fn upload_result(bytes: &[u8], expected: u64) -> Result<(), String> {
+    let fields = std::str::from_utf8(bytes).map_err(|_| "invalid curl status".to_owned())?;
+    let (status, size) = fields.split_once(' ')
+        .filter(|(code, size)| code.len() == 3 && digits(code) && digits(size))
+        .ok_or_else(|| "invalid curl status".to_owned())?;
+    if status != "200" || size.parse::<u64>() != Ok(expected) {
+        return Err(format!("HTTP {status}, uploaded {size} of {expected} bytes"));
     }
-    let clean = clean
-        .replace(cfg.secret_access_key.as_str(), "[redacted]")
-        .replace(cfg.access_key_id.as_str(), "[redacted]")
-        .replace(signature, "[redacted]");
-    let tail = clean.trim_end();
-    let start = tail.char_indices().rev().nth(1999).map_or(0, |(at, _)| at);
-    tail[start..].to_owned()
+    Ok(())
+}
+
+fn upload_hash(put: &Put) -> Result<String, String> {
+    let meta = fs::symlink_metadata(&put.path)
+        .map_err(|e| format!("reading metadata for {}: {e}", put.path.display()))?;
+    if !meta.is_file() || meta.len() != put.size {
+        return Err(format!("file type or size changed: {:?}", put.path));
+    }
+    let payload_hash = fs::File::open(&put.path).and_then(|file| sha256_hex(&[], file))
+        .map_err(|e| format!("hashing {}: {e}", put.path.display()))?;
+    if put.validated_hash.as_ref().is_some_and(|hash| *hash != payload_hash) {
+        return Err(format!("file changed since validation: {:?}", put.path));
+    }
+    Ok(payload_hash)
 }
 
 fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
-    println!("{SCRIPT}: {} ({} bytes)", put.key, put.size);
-    let payload_hash =
-        file_sha256_hex(&put.path).map_err(|e| format!("hashing {}: {e}", put.path.display()))?;
+    writeln!(io::stdout(), "{SCRIPT}: {} ({} bytes)", put.key, put.size)
+        .map_err(|e| format!("reporting upload: {e}"))?;
+    let payload_hash = upload_hash(put)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("reading UTC clock: {e}"))?;
-    let amz_date = amz_timestamp(now.as_secs());
-    let date_stamp = &amz_date[..8];
+    let amz_date = amz_timestamp(now.as_secs())?;
+    let date_stamp = amz_date.get(..8).ok_or_else(|| "invalid SigV4 timestamp".to_owned())?;
     let uri = format!("/{BUCKET}/{}", encode_key(&put.key));
     let headers = format!(
         "cache-control:{}\ncontent-type:{}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
@@ -531,7 +597,7 @@ fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
         ("x-amz-date", amz_date.as_str()),
         ("Authorization", authorization.as_str()),
     ] {
-        header_line(&mut config, name, value);
+        header_line(&mut config, name, value)?;
     }
     let url = format!("{}{uri}", cfg.endpoint);
     let path = std::path::absolute(&put.path)
@@ -546,8 +612,12 @@ fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
             "--proto",
             "=https",
             "--tlsv1.2",
-            "-sS",
-            "--fail-with-body",
+            "--silent",
+            "--fail",
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "--write-out",
+            "%{http_code} %{size_upload}",
             "--retry",
             "3",
             "--retry-delay",
@@ -561,12 +631,16 @@ fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
             "--upload-file",
         ])
         .arg(path)
-        .args(["--config", "-", url.as_str()])
+        .args(["--config", "-", "--", url.as_str()])
+        .env_remove("SSLKEYLOGFILE")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("R2_ENDPOINT")
         .env_remove("R2_ACCESS_KEY_ID")
         .env_remove("R2_SECRET_ACCESS_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("starting curl: {e}"))?;
     let written = child.stdin.take().ok_or_else(|| "curl has no config pipe".to_owned()).and_then(
@@ -575,49 +649,55 @@ fn upload(put: &Put, cfg: &Config) -> Result<(), String> {
         },
     );
     let output = child.wait_with_output().map_err(|e| format!("waiting for curl: {e}"))?;
+    written?;
+    let result = upload_result(&output.stdout, put.size);
     if !output.status.success() {
-        let mut diagnostics = output.stderr;
-        diagnostics.push(b'\n');
-        diagnostics.extend_from_slice(&output.stdout);
-        let tail = error_tail(&diagnostics, cfg, &signature);
         let code = blaze_script::exit_code(output.status);
-        return Err(format!("curl exited {code}: {tail}"));
+        return Err(match result {
+            Err(reason) => format!("curl exited {code}: {reason}"),
+            Ok(()) => format!("curl exited {code} after upload"),
+        });
     }
-    written
+    result
 }
 
 fn run(args: &Args) -> Result<(), String> {
     let puts = planned(args)?;
     if !args.run {
         for put in &puts {
-            println!(
+            writeln!(
+                io::stdout(),
                 "PUT {BUCKET}/{} <- {} ({} bytes, {}, {})",
                 put.key,
                 put.path.display(),
                 put.size,
                 put.content_type,
                 put.cache,
-            );
+            ).map_err(|e| format!("reporting plan: {e}"))?;
         }
         return Ok(());
     }
     let cfg = Config::from_env()?;
-    let mut errors = Vec::new();
-    fan_out(
-        4,
-        &puts,
-        |put| upload(put, &cfg).map_err(|e| format!("putting {}: {e}", put.key)),
-        |result| {
+    let send = |put: &Put| upload(put, &cfg).map_err(|e| format!("putting {}: {e}", put.key));
+    if args.kind == "channels" {
+        // release-publish.sh waits for release and sysroot first. R2 commits one key at a
+        // time, so finish canary successfully before allowing stable to move.
+        for put in &puts {
+            send(put)?;
+        }
+    } else {
+        let mut errors = Vec::new();
+        fan_out(4, &puts, send, |result| {
             if let Err(e) = result {
                 errors.push(e);
             }
-        },
-    );
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
+        });
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
     }
-    println!("{SCRIPT}: put {} objects into {BUCKET}", puts.len());
-    Ok(())
+    writeln!(io::stdout(), "{SCRIPT}: put {} objects into {BUCKET}", puts.len())
+        .map_err(|e| format!("reporting completed uploads: {e}"))
 }
 
 fn selftest() -> Result<(), String> {
@@ -626,8 +706,15 @@ fn selftest() -> Result<(), String> {
         (1_709_251_199, "20240229T235959Z"),
         (1_796_646_896, "20261207T123456Z"),
     ] {
-        expect(SCRIPT, amz_timestamp(seconds) == want, want);
+        expect(SCRIPT, amz_timestamp(seconds)? == want, want);
     }
+    expect(SCRIPT, amz_timestamp(253_402_300_800).is_err(), "reject a five-digit year");
+    expect(
+        SCRIPT,
+        !requires_b3sums("v0.20000229.0") && requires_b3sums("v0.19000229.0"),
+        "legacy checksum exception only for real leap days",
+    );
+    expect(SCRIPT, !version("1.2/..") && !version("1.2.3.4"), "reject malformed versions");
 
     // AWS S3 Developer Guide, sig-v4-header-based-auth, "Example: PUT Object".
     let payload = b"Welcome to Amazon S3.";
@@ -713,14 +800,19 @@ fn selftest() -> Result<(), String> {
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz", payload)?;
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz.sha256", b"")?;
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.sha256", b"")?;
-    let mut fake_bzex01 = [0u8; blaze_remote::store_bundle::BUNDLE_HEADER_LEN];
-    fake_bzex01[..8].copy_from_slice(b"BZEX01\x02\x02"); // Inline stream, store bundle.
-    fake_bzex01[16..24].copy_from_slice(&220u64.to_le_bytes()); // Fixed contract, no segments.
-    fake_bzex01[76..140].copy_from_slice(digest.as_bytes());
-    let triple_bytes = b"aarch64-apple-darwin";
-    fake_bzex01[140..140 + triple_bytes.len()].copy_from_slice(triple_bytes);
-    fake_bzex01[204..211].copy_from_slice(b"release");
-    write("sysroot-v0.2-aarch64-apple-darwin.bzex01", &fake_bzex01)?;
+    let sysroot = "sysroot-v0.2-aarch64-apple-darwin.bzex01";
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other)
+        .map_err(|e| format!("allocating selftest frame: {e:?}"))?;
+    let mut bundle = blaze_own::Vec::new_in(&frame);
+    let meta = blaze_remote::StoreBundleMeta {
+        namespace: blaze_remote::read::Namespace::PUBLIC,
+        toolchain: &digest,
+        target: "aarch64-apple-darwin",
+        cfg: "release",
+    };
+    blaze_remote::pack_store_bundle(meta, &[], &mut bundle, &frame)
+        .map_err(|e| format!("packing selftest sysroot: {e}"))?;
+    write(sysroot, bundle.as_slice())?;
     write("unrelated.tar.gz", b"")?;
     let release = planned(&args)?;
     expect(
@@ -752,10 +844,10 @@ fn selftest() -> Result<(), String> {
     );
     expect(
         SCRIPT,
-        file_sha256_hex(&release[2].path).map_err(|e| e.to_string())? == payload_hash,
+        upload_hash(&release[2])? == payload_hash,
         "streaming file digest matches the AWS example payload",
     );
-    // Verify `kind: "sysroot"` publishes immutable `sysroot/<pin>/sysroot-<target>.bzex01`.
+    // Verify `kind: "sysroot"` publishes the short-lived alias under the pin.
     let sysroot_args = Args {
         kind: "sysroot".to_owned(),
         dir: path.display().to_string(),
@@ -772,11 +864,53 @@ fn selftest() -> Result<(), String> {
             && sysroot_puts[0].content_type == "application/octet-stream",
         "pinned sysroot R2 object key, header verification, and cache policy",
     );
+    expect(
+        SCRIPT,
+        upload_hash(&release[10])? == upload_hash(&sysroot_puts[0])?,
+        "both sysroot keys sign the validated file",
+    );
+    let mut fake_bzex01 = bundle.as_slice().to_vec();
+    fake_bzex01[24] ^= 1; // Corrupt the manifest root without changing the file size.
+    write(sysroot, &fake_bzex01)?;
+    for put in [&release[10], &sysroot_puts[0]] {
+        expect(SCRIPT, upload_hash(put).is_err(), "reject a same-size sysroot replacement");
+    }
+    for mode in [&args, &sysroot_args] {
+        expect(
+            SCRIPT,
+            planned(mode).is_err_and(|e| e.contains("invalid BZEX01 prefix")),
+            "reject a corrupt manifest root",
+        );
+    }
+    fake_bzex01[24] ^= 1;
+    fake_bzex01.push(0);
+    write(sysroot, &fake_bzex01)?;
+    for mode in [&args, &sysroot_args] {
+        expect(
+            SCRIPT,
+            planned(mode).is_err_and(|e| e.contains("wire bytes")),
+            "reject a sysroot with trailing bytes",
+        );
+    }
+    expect(
+        SCRIPT,
+        verify_wire_size(&path.join(sysroot), 1024, 1023).is_err(),
+        "reject a truncated segment payload",
+    );
+    write(sysroot, bundle.as_slice())?;
     let wrong_pin_args = Args { pin: "b".repeat(64), ..sysroot_args };
     expect(
         SCRIPT,
         planned(&wrong_pin_args).is_err_and(|e| e.contains("disagrees with requested pin")),
         "refuse uploading sysroot bundle whose BZEX01 header pin disagrees",
+    );
+    fake_bzex01[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fake_bzex01[16..24].copy_from_slice(&264u64.to_le_bytes()); // Fixed contract plus one row.
+    write(sysroot, &fake_bzex01[..BUNDLE_HEADER_LEN])?;
+    expect(
+        SCRIPT,
+        planned(&Args { pin: digest, ..wrong_pin_args }).is_err_and(|e| e.contains("prefix needs")),
+        "refuse a sysroot missing its segment directory",
     );
     write("blaze-v1.0-aarch64-apple-darwin.tar.xz", b"")?;
     expect(
@@ -802,6 +936,20 @@ fn selftest() -> Result<(), String> {
         keys(&puts) == ["native/SDK_1.2-0123456789abcdef.tar.xz"] && puts[0].cache == IMMUTABLE,
         "recursive native lookup and immutable key",
     );
+    args.dir = native.join("nested/..").display().to_string();
+    expect(SCRIPT, keys(&planned(&args)?) == keys(&puts), "allow parent components in root");
+    #[cfg(unix)]
+    {
+        let alias = path.join("alias");
+        std::os::unix::fs::symlink("native", &alias).map_err(|e| e.to_string())?;
+        args.dir = alias.display().to_string();
+        expect(SCRIPT, keys(&planned(&args)?) == keys(&puts), "allow symlinked root");
+        let inner = native.join("link");
+        std::os::unix::fs::symlink("nested", &inner).map_err(|e| e.to_string())?;
+        expect(SCRIPT, planned(&args).is_err(), "refuse symlink inside root");
+        fs::remove_file(inner).map_err(|e| e.to_string())?;
+    }
+    args.dir = native.display().to_string();
     write(&format!("native/{archive_name}"), b"")?;
     expect(
         SCRIPT,
@@ -827,6 +975,8 @@ fn selftest() -> Result<(), String> {
             && channels.iter().all(|put| put.cache == FRESH && put.content_type == "text/plain"),
         "sorted channel keys with a short cache lifetime",
     );
+    write("stable", b"0.3\n")?;
+    expect(SCRIPT, upload_hash(&channels[1]).is_err(), "reject a same-size channel replacement");
     fs::remove_file(path.join("stable")).map_err(|e| e.to_string())?;
     args.canary_only = true;
     expect(SCRIPT, keys(&planned(&args)?) == ["channels/canary"], "canary-only without stable");
@@ -842,30 +992,41 @@ fn selftest() -> Result<(), String> {
     let bad = input::read(r#"{"kind":"channels","dir":".","s3":true}"#)
         .and_then(|v| input::of::<Args>(&v, ""));
     expect(SCRIPT, bad.is_err_and(|e| e.0.starts_with("no field s3")), "refuse an unknown field");
-    let cfg = Config {
-        endpoint: String::new(),
-        host: String::new(),
-        access_key_id: "example-access".to_owned(),
-        secret_access_key: "example-secret".to_owned(),
-    };
     expect(
         SCRIPT,
-        error_tail(
-            b"Authorization: AWS4-HMAC-SHA256 Credential=example-access\nexample-access example-secret example-signature\n",
-            &cfg,
-            "example-signature",
-        ) == "[redacted] [redacted] [redacted]",
-        "strip authorization and credentials from curl errors",
+        valid_host("bucket.example:443") && valid_host("[::1]")
+            && !valid_host("user@host") && !valid_host("host:65536")
+            && !valid_host("host\r\nheader"),
+        "validate HTTPS authority",
+    );
+    let mut config = String::new();
+    header_line(&mut config, "Test", "a\"b\\c")?;
+    expect(
+        SCRIPT,
+        config == "header = \"Test: a\\\"b\\\\c\"\n"
+            && header_line(&mut config, "Test", "a\r\nb").is_err(),
+        "escape curl headers and refuse control characters",
+    );
+    expect(
+        SCRIPT,
+        upload_result(b"200 42", 42).is_ok()
+            && upload_result(b"301 42", 42).is_err()
+            && upload_result(b"200 41", 42).is_err()
+            && upload_result(b"403 secret", 42).is_err_and(|e| !e.contains("secret")),
+        "reject redirects, incomplete PUTs and untrusted diagnostics",
     );
     Ok(())
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string().unwrap_or_else(|_| fail(SCRIPT, "argument is not UTF-8"))
+    }).collect();
     match args.as_slice() {
         [one] if one == "selftest" => {
             selftest().unwrap_or_else(|e| fail(SCRIPT, &e));
-            println!("{SCRIPT} selftest: ok");
+            writeln!(io::stdout(), "{SCRIPT} selftest: ok")
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("reporting selftest: {e}")));
         }
         [one] => run(&input::parse(one, SCRIPT)).unwrap_or_else(|e| fail(SCRIPT, &e)),
         _ => fail(SCRIPT, "usage: r2_put '<json>' | selftest"),

@@ -57,6 +57,8 @@ static bool lex_eof(const MbLexer *lx) {
     return lx->pos >= lx->len;
 }
 
+static void lex_error(MbLexer *lx, uint32_t line, uint32_t col, const char *msg);
+
 static unsigned char lex_advance(MbLexer *lx) {
     unsigned char c;
     if (lx->pos >= lx->len) {
@@ -64,7 +66,11 @@ static unsigned char lex_advance(MbLexer *lx) {
     }
     c = (unsigned char)lx->src[lx->pos];
     lx->pos += 1u;
-    if (c == (unsigned char)'\n') {
+    if ((c == (unsigned char)'\n' ? lx->line : lx->col) == UINT32_MAX) {
+        if (!lx->had_error) {
+            lex_error(lx, lx->line, lx->col, "source position exceeds 32-bit span");
+        }
+    } else if (c == (unsigned char)'\n') {
         lx->line += 1u;
         lx->col = 1u;
     } else {
@@ -279,14 +285,13 @@ static bool lex_escape_cp(MbLexer *lx, uint32_t line, uint32_t col, uint32_t *ou
 }
 
 static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos) {
-    MbToken tok;
+    MbToken tok = {0};
     uint64_t base = 10u;
     uint64_t lo = 0u;
     uint64_t hi = 0u;
     size_t digits = 0u;
     bool overflow = false;
 
-    memset(&tok, 0, sizeof(tok));
     tok.span.line = start_line;
     tok.span.col = start_col;
     tok.span.offset = start_pos;
@@ -460,10 +465,9 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
 }
 
 static MbToken lex_string_kind(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos, MbTokKind kind) {
-    MbToken tok;
+    MbToken tok = {0};
     MbStrBuf sb;
 
-    memset(&tok, 0, sizeof(tok));
     tok.span.line = start_line;
     tok.span.col = start_col;
     tok.span.offset = start_pos;
@@ -523,11 +527,10 @@ static MbToken lex_string_kind(MbLexer *lx, uint32_t start_line, uint32_t start_
 }
 
 static MbToken lex_raw_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos, MbTokKind kind) {
-    MbToken tok;
+    MbToken tok = {0};
     MbStrBuf sb;
     size_t hashes = 0u;
 
-    memset(&tok, 0, sizeof(tok));
     tok.span.line = start_line;
     tok.span.col = start_col;
     tok.span.offset = start_pos;
@@ -577,17 +580,16 @@ static MbToken lex_raw_string(MbLexer *lx, uint32_t start_line, uint32_t start_c
     return tok;
 }
 
-static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos) {
-    MbToken tok;
+static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos, bool is_byte) {
+    MbToken tok = {0};
     uint32_t ch = 0u;
 
-    memset(&tok, 0, sizeof(tok));
     tok.span.line = start_line;
     tok.span.col = start_col;
     tok.span.offset = start_pos;
 
     /* Distinguish lifetimes ('a, 'static, '_) from char literals ('a', '\n') */
-    if (mb_is_ident_start(lex_peek(lx, 1u)) && lex_peek(lx, 2u) != (unsigned char)'\'') {
+    if (!is_byte && mb_is_ident_start(lex_peek(lx, 1u)) && lex_peek(lx, 2u) != (unsigned char)'\'') {
         (void)lex_advance(lx); /* '\'' */
         while (!lex_eof(lx) && mb_is_ident_cont(lex_peek(lx, 0u))) {
             (void)lex_advance(lx);
@@ -616,10 +618,20 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
             tok.kind = MB_TOK_ERROR;
             return tok;
         }
+        if ((is_byte && is_uni) || (!is_byte && !is_uni && ch > 0x7Fu)) {
+            lex_error(lx, eline, ecol, is_byte ? "unicode escape in byte literal"
+                                              : "non-ASCII hex escape in char literal");
+            tok.kind = MB_TOK_ERROR;
+            return tok;
+        }
     } else {
         unsigned char b0 = lex_advance(lx);
         if ((b0 & 0x80u) == 0u) {
             ch = (uint32_t)b0;
+        } else if (is_byte) {
+            lex_error(lx, start_line, start_col, "non-ASCII character in byte literal");
+            tok.kind = MB_TOK_ERROR;
+            return tok;
         } else {
             unsigned int remaining;
             uint32_t minimum;
@@ -655,7 +667,17 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
     }
     (void)lex_advance(lx); /* closing '\'' */
 
-    tok.kind = MB_TOK_CHAR;
+    if (is_byte) {
+        tok.kind = MB_TOK_INT;
+        tok.int_suffix = mb_str_from_cstr("u8");
+    } else {
+        MbStrBuf sb;
+        mb_strbuf_init(&sb);
+        push_utf8_cp(&sb, ch);
+        tok.str_val = mb_arena_copy_str(lx->arena, mb_strbuf_as_str(&sb));
+        mb_strbuf_free(&sb);
+        tok.kind = MB_TOK_CHAR;
+    }
     tok.span.len = lx->pos - start_pos;
     tok.text.ptr = lx->src + start_pos;
     tok.text.len = tok.span.len;
@@ -664,13 +686,12 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
 }
 
 static MbToken lex_next(MbLexer *lx) {
-    MbToken tok;
+    MbToken tok = {0};
     uint32_t start_line;
     uint32_t start_col;
     size_t start_pos;
     unsigned char c;
 
-    memset(&tok, 0, sizeof(tok));
     if (!lex_skip_ws_and_comments(lx)) {
         tok.kind = MB_TOK_ERROR;
         tok.span.line = lx->line;
@@ -695,14 +716,8 @@ static MbToken lex_next(MbLexer *lx) {
 
     /* Byte char literal b'x', byte string b"...", raw byte string br"...", raw string r"..." / r#"..."# */
     if (c == (unsigned char)'b' && lex_peek(lx, 1u) == (unsigned char)'\'') {
-        MbToken ch_tok;
         (void)lex_advance(lx); /* 'b' */
-        ch_tok = lex_char(lx, start_line, start_col, start_pos);
-        if (ch_tok.kind == MB_TOK_CHAR) {
-            ch_tok.kind = MB_TOK_INT;
-            ch_tok.int_suffix = mb_str_from_cstr("u8");
-        }
-        return ch_tok;
+        return lex_char(lx, start_line, start_col, start_pos, true);
     }
     if (c == (unsigned char)'b' && lex_peek(lx, 1u) == (unsigned char)'"') {
         (void)lex_advance(lx); /* 'b' */
@@ -759,7 +774,7 @@ static MbToken lex_next(MbLexer *lx) {
     }
 
     if (c == (unsigned char)'\'') {
-        return lex_char(lx, start_line, start_col, start_pos);
+        return lex_char(lx, start_line, start_col, start_pos, false);
     }
 
     (void)lex_advance(lx);
@@ -1073,7 +1088,7 @@ bool mb_lex_all(
 
     for (;;) {
         MbToken tok = lex_next(&lx);
-        if (tok.kind == MB_TOK_ERROR) {
+        if (tok.kind == MB_TOK_ERROR || lx.had_error) {
             free(buf);
             out->items = NULL;
             out->len = 0u;
@@ -1115,5 +1130,5 @@ bool mb_lex_all(
     }
     out->len = len;
     free(buf);
-    return !lx.had_error;
+    return true;
 }
