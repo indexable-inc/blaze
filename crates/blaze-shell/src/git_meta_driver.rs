@@ -185,7 +185,7 @@ pub fn github_repo_for_dir(dir: &Path) -> Option<(String, String)> {
         let alloc = Alloc::global();
         let repo = with alloc = alloc { parse_github_remote(&url)? };
         let repo = Scoped::new(repo, alloc);
-        Some((repo.owner.as_str().to_owned(), repo.repo.as_str().to_owned()))
+        Some((repo.inner().owner.as_str().to_owned(), repo.inner().repo.as_str().to_owned()))
     });
     if let Ok(mut guard) = cache.lock() {
         if guard.len() > 128 {
@@ -440,7 +440,7 @@ fn fetch_avatar_bg(
     let alloc = Alloc::global();
     let source = with alloc = alloc { Scoped::new(resolve_avatar_source(email), alloc) };
     let (mut login, mut avatar_url): (String, Option<String>) =
-        match &*source {
+        match source.inner() {
             AvatarSource::GitHubUserId { id, login } => (
                 login.as_str().to_owned(),
                 Some(format!("https://avatars.githubusercontent.com/u/{id}?s=64&v=4")),

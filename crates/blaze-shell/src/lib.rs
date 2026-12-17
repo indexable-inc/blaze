@@ -728,8 +728,8 @@ mod tests {
                 Some(Err(e)) => panic!("vendored svg `{name}` does not parse: {}", blaze_text::Shown(e)),
                 None => panic!("missing vendored svg `{name}`"),
             };
-            assert!(art.view[2] > 0.0 && art.view[3] > 0.0, "empty viewBox for `{name}`");
-            assert!(!art.layers.is_empty(), "no vector layers parsed for `{name}`");
+            assert!(art.inner().view[2] > 0.0 && art.inner().view[3] > 0.0, "empty viewBox for `{name}`");
+            assert!(!art.inner().layers.is_empty(), "no vector layers parsed for `{name}`");
         }
         assert_eq!(icon_name_for_file("crates", Some("dir")), "folder_macos");
         assert_eq!(icon_name_for_file("target", Some("dir")), "folder_target");

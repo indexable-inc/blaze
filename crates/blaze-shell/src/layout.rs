@@ -2202,7 +2202,7 @@ fn layout_highlighted_source(
     }
     let mut byte_colors: Vec<[f32; 4]> = vec![theme::INK_1; source.len()];
     let spans = highlight(source, Alloc::global());
-    for sp in spans.iter() {
+    for sp in &spans {
         let s = clamp_char_boundary(source, usize::try_from(sp.span.start).unwrap_or(source.len()));
         let e = clamp_char_boundary(source, usize::try_from(sp.span.end).unwrap_or(source.len())).max(s);
         let col = if sp.kind == blaze_sh::lex::HighlightKind::Command && s < e {
@@ -2295,7 +2295,7 @@ fn layout_highlighted_source(
     }
     let alloc = Alloc::global();
     let cmd_tokens = Scoped::new(blaze_cli_spec::explain::tokenize_command_spans(source, alloc), alloc);
-    if !cmd_tokens.is_empty() {
+    if !cmd_tokens.as_slice().is_empty() {
         // Compute (line_y, col) for every byte index in `source` matching the wrap layout above.
         let mut byte_pos_xy: Vec<Option<(f32, f32)>> = vec![None; source.len()];
         let mut ly = y0;
@@ -2317,7 +2317,7 @@ fn layout_highlighted_source(
         }
         // Each hover owns the entire source. Bound the aggregate copied bytes per command.
         let max_hovers = (4 * 1024 * 1024 / source.len()).min(4096);
-        for tok in cmd_tokens.iter().take(max_hovers) {
+        for tok in cmd_tokens.as_slice().iter().take(max_hovers) {
             if tok.start >= tok.end || tok.end > source.len() {
                 continue;
             }
@@ -2440,13 +2440,13 @@ fn with_cached_open_preview<R>(
         };
         // A nested preview may run while the outer callback still holds the cache.
         let Ok(mut map) = cell.try_borrow_mut() else {
-            return f(&build());
+            return f(build().inner());
         };
         let key = (block_id, fname.to_owned(), bytes.len());
         if map.len() >= 32 && !map.contains_key(&key) {
             map.clear();
         }
-        f(map.entry(key).or_insert_with(build))
+        f(map.entry(key).or_insert_with(build).inner())
     })
 }
 
@@ -3062,10 +3062,10 @@ fn layout_table(
         Some(_) | None => None,
     };
     // Rows drawn: the table's rows, or the tree's directory and entry rows.
-    let disp_rows = git_tree.as_ref().map_or(total_rows, |t| t.rows.len());
+    let disp_rows = git_tree.as_ref().map_or(total_rows, |t| t.rows.as_slice().len());
     let disp_table_row = |disp_idx: usize| -> Option<usize> {
         match git_tree.as_ref() {
-            Some(tree) => match &tree.rows.get(disp_idx)?.kind {
+            Some(tree) => match &tree.rows.as_slice().get(disp_idx)?.kind {
                 GitTreeRowKind::Entry { row, .. } => Some(*row),
                 GitTreeRowKind::Dir { .. } => None,
             },
@@ -3588,7 +3588,7 @@ fn layout_table(
             let (r, tree_entry): (usize, Option<(usize, &str, &str)>) = if let Some(tree) =
                 git_tree.as_ref()
             {
-                let Some(tree_row) = tree.rows.get(disp_idx) else { break };
+                let Some(tree_row) = tree.rows.as_slice().get(disp_idx) else { break };
                 match &tree_row.kind {
                     GitTreeRowKind::Dir { label, path } => {
                         let name_col = tree.name_col;

@@ -712,11 +712,11 @@ fn profile_value_series<'a>(
         // Track distinct formatted values (for non-list / non-record values)
         if !matches!(v, Value::List(_) | Value::Record(_) | Value::Table(_)) {
             let mut key = Scoped::new(String::new(), alloc);
-            format_compact_value(v, 48, &mut key);
+            format_compact_value(v, 48, key.inner_mut());
             if let Some(count) = counts.get_mut(&key) {
                 *count = count.saturating_add(1);
             } else if counts.len() < MAX_DISTINCT_TRACK {
-                let _ = counts.insert(key, 1);
+                let _previous_count = counts.insert(key, 1);
             } else {
                 distinct_overflow = true;
             }

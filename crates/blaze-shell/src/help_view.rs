@@ -271,7 +271,7 @@ pub fn layout_help_doc(
             );
             let spans = highlight(&cmd_shown, Alloc::global());
             let mut prev_b = 0usize;
-            for sp in spans.iter() {
+            for sp in &spans {
                 let (Ok(s), Ok(e)) = (usize::try_from(sp.span.start), usize::try_from(sp.span.end)) else {
                     break;
                 };

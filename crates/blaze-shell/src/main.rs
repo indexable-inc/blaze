@@ -417,7 +417,7 @@ mod macos_app {
             return None;
         }
         let mut words = Vec::new();
-        for arg in call.args.iter() {
+        for arg in &call.args {
             match arg {
                 CallArg::Positional(value) => {
                     let ExprKind::String(text) = &value.kind else { return None };
@@ -956,15 +956,15 @@ mod macos_app {
                 ExprKind::Var(name) => self.capture(state, name.as_ref()),
                 ExprKind::DotSubject => self.capture(state, "_"),
                 ExprKind::CellPath { base, .. } | ExprKind::Flatten { base }
-                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base, child),
+                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base.inner(), child),
                 ExprKind::Binary { left, right, .. } | ExprKind::IndexSlice { base: left, index: right } =>
-                    self.capture_expr(state, left, child) && self.capture_expr(state, right, child),
-                ExprKind::Interpolated(parts) => parts.iter().all(|part| match part {
+                    self.capture_expr(state, left.inner(), child) && self.capture_expr(state, right.inner(), child),
+                ExprKind::Interpolated(parts) => parts.as_slice().iter().all(|part| match part {
                     InterpPart::Literal(_) => true,
                     InterpPart::Expr(expr) => self.capture_expr(state, expr, child),
                 }),
-                ExprKind::List(items) => items.iter().all(|item| self.capture_expr(state, item, child)),
-                ExprKind::Record(fields) => fields.iter().all(|(_, v)| self.capture_expr(state, v, child)),
+                ExprKind::List(items) => items.as_slice().iter().all(|item| self.capture_expr(state, item, child)),
+                ExprKind::Record(fields) => fields.as_slice().iter().all(|(_, v)| self.capture_expr(state, v, child)),
                 ExprKind::Table { .. } | ExprKind::Closure { .. } | ExprKind::Filter { .. }
                 | ExprKind::Project { .. } | ExprKind::BarePath(_) | ExprKind::Range { .. }
                 | ExprKind::Pipeline(_) | ExprKind::Call(_) | ExprKind::If { .. }
@@ -986,7 +986,7 @@ mod macos_app {
         let Ok(block) = blaze_sh::parse(trimmed, state.alloc()) else {
             return None;
         };
-        let multiple = block.stmts.len() > 1;
+        let multiple = block.stmts.as_slice().len() > 1;
         if !multiple && is_interactive_tty_cmd(trimmed) {
             return None;
         }
@@ -1051,7 +1051,7 @@ mod macos_app {
                     }
                     continue;
                 };
-                for arg in call.args.iter() {
+                for arg in &call.args {
                     let value = match arg {
                         CallArg::Positional(value) | CallArg::Flag { value: Some(value), .. } => value,
                         CallArg::Flag { value: None, .. } => continue,
@@ -1330,7 +1330,7 @@ mod macos_app {
         use blaze_cli_spec::explain::TokenRole;
         let alloc = Alloc::global();
         let tokens = blaze_sh::Scoped::new(blaze_cli_spec::explain::tokenize_command_spans(source, alloc), alloc);
-        let tok = tokens
+        let tok = tokens.as_slice()
             .iter()
             .find(|t| t.start == token_start && t.end == token_end)?;
         let cmd = tok.cmd_base.as_str();

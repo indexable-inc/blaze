@@ -1,5 +1,6 @@
 {
   "crate": "blaze-shell",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 3989,
@@ -450,6 +451,25 @@
         "crates/blaze-shell/src/main.rs",
         "crates/blaze-shell/src/rust_cell.rs"
       ]
+    },
+    {
+      "lane": "H444",
+      "severity": "P2",
+      "summary": "Migrate host uses of blaze-sh Scoped to explicit borrows.",
+      "mechanism": "Read shell protocol values, diagnostics and editor data through borrowed strings, slices and inner values while retaining ownership in the guard.",
+      "files": [
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/help_view.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/image_atlas.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/lib.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/remote_driver.rs",
+        "crates/blaze-shell/src/svg_icons.rs",
+        "crates/blaze-shell/src/yazi.rs"
+      ]
     }
   ],
   "open": [],
@@ -470,6 +490,7 @@
     "H342 static audit found no remaining stored-allocator vector or string constructors. Public APIs and wire values are unchanged.",
     "H361 static audit. Kept four private macros. content_actions and non_shortcut_keys supply exhaustive match patterns, styled_text generates eight public methods and intellij_dark builds literal paths for include_str!. No allow attributes. Remaining discards include diagnostic writes, formatting, prefetch, teardown and UI return values.",
     "H392 static audit found no outside callers for the changed PTY and render errors. Updated the shell for fallible config parsing. No legacy blaze-own containers found. Kept host std buffers and four syntax-generating macros. No blaze-std dependency.",
-    "H413 Non-finite numeric results now surface a JSON encoding error instead of silently becoming null. The shell host remains on Rust 2024 without adding a blaze-std dependency."
+    "H413 Non-finite numeric results now surface a JSON encoding error instead of silently becoming null. The shell host remains on Rust 2024 without adding a blaze-std dependency.",
+    "H444 Static review. The apps workspace supplies Rust 2024. main.rs and pty.rs require Rust std for host I/O, processes and threads. AppKit and Metal use unsafe objc2 bindings. Four macro_rules! definitions remain across main.rs, view.rs and svg_icons.rs. #4277 generated cells have their own edition and the host owns the result before clearing input. No direct blaze-std dependency."
   ]
 }

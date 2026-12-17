@@ -376,9 +376,9 @@ fn handle_request(
                 }
                 let spawn = InteractiveSpawn {
                     program: program.as_str().to_owned(),
-                    args: args.iter().map(|a| a.as_str().to_owned()).collect(),
+                    args: args.as_slice().iter().map(|a| a.as_str().to_owned()).collect(),
                     cwd: cwd.as_str().to_owned(),
-                    env: env
+                    env: env.as_slice()
                         .iter()
                         .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
                         .collect(),
@@ -429,7 +429,7 @@ fn handle_request(
             }
         }
         Request::EvalRust { prior_cells, code, input_json, cwd } => {
-            let prior_refs: Vec<&str> = prior_cells.iter().map(|c| c.as_ref()).collect();
+            let prior_refs: Vec<&str> = prior_cells.as_slice().iter().map(|c| c.as_ref()).collect();
             let res = rust_cell::eval_rust_cell(
                 &prior_refs,
                 code.as_str(),
@@ -558,10 +558,10 @@ fn read_dir_entries(
             Ok(m) => m,
             Err(_) => continue,
         };
-        if rows.len() == MAX_DIR_ENTRIES {
+        if rows.as_slice().len() == MAX_DIR_ENTRIES {
             return Err(format!("ls `{}`: more than {MAX_DIR_ENTRIES} entries", path.display()));
         }
-        rows.push(dir_entry(&ent_path, &name, &meta, tz));
+        rows.inner_mut().push(dir_entry(&ent_path, &name, &meta, tz));
     }
     // Deterministic ordering by name (rule 25).
     crate::sort_owned_rows(rows.as_mut_slice(), |a, b| a.name.as_str().cmp(b.name.as_str()));
@@ -920,7 +920,7 @@ using alloc: Alloc<'static> {
         let ppid = ppid_s.parse::<u32>().unwrap_or(0);
         let cpu_pct = cpu_s.parse::<f64>().unwrap_or(0.0);
         let rss_kb = rss_s.parse::<i64>().unwrap_or(0);
-        out.push(ProcEntry {
+        out.inner_mut().push(ProcEntry {
             pid,
             ppid,
             name: Scoped::new(CapString::from_str(&name), alloc),
@@ -1044,10 +1044,10 @@ fn run_external_captured(
     let mut chunks = Scoped::new(CapVec::with_capacity(run.chunks.len().min(4096)), alloc);
     for chunk in &run.chunks {
         match chunk.stream {
-            OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
-            OutputStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+            OutputStream::Stdout => stdout.inner_mut().extend_from_slice(&chunk.bytes),
+            OutputStream::Stderr => stderr.inner_mut().extend_from_slice(&chunk.bytes),
         }
-        chunks.push(OutputChunk {
+        chunks.inner_mut().push(OutputChunk {
             at: Nanos(chunk.at_ns),
             stream: chunk.stream,
             bytes: Rc::from_slice_in(&chunk.bytes, alloc),
@@ -1960,7 +1960,7 @@ fn try_run_in_process_bgit(
         let message = format!("blaze-shell: {prog_base}: the fsmonitor of {cwd} did not start: {error}\n");
         let stderr = Scoped::new(CapVec::from_slice(message.as_bytes()), alloc);
         let mut chunks = Scoped::new(CapVec::new(), alloc);
-        chunks.push(OutputChunk {
+        chunks.inner_mut().push(OutputChunk {
             at: Nanos(0),
             stream: OutputStream::Stderr,
             bytes: Rc::from_slice_in(message.as_bytes(), alloc),
@@ -1990,14 +1990,14 @@ fn try_run_in_process_bgit(
     let stderr = Scoped::new(CapVec::from_slice(&exec.stderr), alloc);
     let mut chunks = Scoped::new(CapVec::new(), alloc);
     if !exec.stdout.is_empty() {
-        chunks.push(OutputChunk {
+        chunks.inner_mut().push(OutputChunk {
             at: Nanos(duration_ns),
             stream: OutputStream::Stdout,
             bytes: Rc::from_slice_in(&exec.stdout, alloc),
         });
     }
     if !exec.stderr.is_empty() {
-        chunks.push(OutputChunk {
+        chunks.inner_mut().push(OutputChunk {
             at: Nanos(duration_ns),
             stream: OutputStream::Stderr,
             bytes: Rc::from_slice_in(&exec.stderr, alloc),

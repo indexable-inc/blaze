@@ -15,10 +15,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 use core::fmt;
-use core::ops::{Deref, DerefMut};
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{Box, String, Vec};
@@ -85,31 +84,41 @@ impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
     pub fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
         Self { owner: LinearGuard::new((value, alloc), Release) }
     }
-}
 
-impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
+    pub fn inner(&self) -> &T {
         &self.owner.0
+    }
+
+    pub fn inner_mut(&mut self) -> &mut T {
+        &mut self.owner.0
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.owner.0
+impl<T> Scoped<'_, Vec<T>> {
+    pub fn as_slice(&self) -> &[T] {
+        self.inner().as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.inner_mut().as_mut_slice()
+    }
+}
+
+impl Scoped<'_, String> {
+    pub fn as_str(&self) -> &str {
+        self.inner().as_str()
     }
 }
 
 impl<T: Clone> Clone for Scoped<'_, Vec<T>> {
     fn clone(&self) -> Self {
-        with alloc = self.owner.1 { Self::new(self.clone_in(), self.owner.1) }
+        with alloc = self.owner.1 { Self::new(self.inner().clone_in(), self.owner.1) }
     }
 }
 
 impl<T: Clone> Clone for Scoped<'_, Box<T>> {
     fn clone(&self) -> Self {
-        with alloc = self.owner.1 { Self::new(Box::new((**self).deref().clone()), self.owner.1) }
+        with alloc = self.owner.1 { Self::new(Box::new((**self.inner()).clone()), self.owner.1) }
     }
 }
 
@@ -121,7 +130,7 @@ impl Clone for Scoped<'_, String> {
 
 impl<T: fmt::Debug> fmt::Debug for Scoped<'_, Box<T>> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&***self, f)
+        fmt::Debug::fmt(&**self.inner(), f)
     }
 }
 
@@ -145,7 +154,7 @@ impl fmt::Display for Scoped<'_, String> {
 
 impl<'a, T: DropWith<Alloc<'a>> + PartialEq> PartialEq for Scoped<'a, T> {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.inner() == other.inner()
     }
 }
 
@@ -168,7 +177,7 @@ impl<'s, T> IntoIterator for &'s Scoped<'_, Vec<T>> {
     type IntoIter = core::slice::Iter<'s, T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.as_slice().iter()
     }
 }
 
@@ -177,7 +186,7 @@ impl<'s, T> IntoIterator for &'s mut Scoped<'_, Vec<T>> {
     type IntoIter = core::slice::IterMut<'s, T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter_mut()
+        self.as_mut_slice().iter_mut()
     }
 }
 
@@ -193,7 +202,7 @@ impl fmt::Write for Writer<'_, '_> {
 impl fmt::Write for Scoped<'_, String> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let alloc = self.owner.1;
-        Writer(self, alloc).write_str(text)
+        Writer(self.inner_mut(), alloc).write_str(text)
     }
 }
 

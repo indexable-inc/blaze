@@ -671,13 +671,13 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                         continue;
                     }
                     let mut amap = HashMap::new();
-                    for a in attrs.iter() {
+                    for a in &attrs {
                         amap.insert(a.name.to_ascii_lowercase(), a.value.to_owned());
                     }
                     match tag.as_str() {
                         "text" => {
                             in_text = Some(amap);
-                            text_buf.clear();
+                            text_buf.inner_mut().clear();
                         }
                         "rect" => {
                             let rx = amap.get("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -779,7 +779,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 blaze_html::Token::Text(t) => {
                     if in_text.is_some() && !skip_style {
                         with alloc = alloc {
-                            blaze_html::entities::decode_entities_into(t, &mut text_buf);
+                            blaze_html::entities::decode_entities_into(t, text_buf.inner_mut());
                         }
                     }
                 }
@@ -791,7 +791,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                     }
                     if tag == "text" {
                         let Some(amap) = in_text.take() else { continue };
-                        let label = text_buf.trim();
+                        let label = text_buf.as_str().trim();
                         if !label.is_empty() {
                             let tx = amap.get("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             let ty = amap.get("y").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -817,7 +817,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 &anchor,
                             );
                         }
-                        text_buf.clear();
+                        text_buf.inner_mut().clear();
                     }
                 }
                 blaze_html::Token::Comment(_) | blaze_html::Token::Doctype(_) => {}

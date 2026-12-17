@@ -158,7 +158,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
                     if *h != hash {
                         return None;
                     }
-                    for (k, v) in entries.iter() {
+                    for (k, v) in entries.as_slice().iter() {
                         if k.borrow() == key {
                             return Some(v);
                         }
@@ -171,7 +171,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
                         return None;
                     }
                     let idx = child_index(*bitmap, bit);
-                    node = children.get(idx)?.as_ref();
+                    node = children.as_slice().get(idx)?.as_ref();
                     shift += BITS;
                 }
             }
@@ -247,12 +247,12 @@ fn visit_map_node<'a, K, V>(node: &MapNode<'a, K, V>, f: &mut impl FnMut(&K, &V)
     match node {
         MapNode::Leaf { key, val, .. } => f(key, val),
         MapNode::Collision { entries, .. } => {
-            for (k, v) in entries.iter() {
+            for (k, v) in entries.as_slice().iter() {
                 f(k, v);
             }
         }
         MapNode::Branch { children, .. } => {
-            for c in children.iter() {
+            for c in children.as_slice().iter() {
                 visit_map_node(c, f);
             }
         }
@@ -291,8 +291,8 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
             // Only equal full hashes can reach a leaf beyond that branch.
             if *eh == hash {
                 let mut entries = Scoped::new(Vec::with_capacity(2), alloc);
-                entries.push((ek.clone(), ev.clone()));
-                entries.push((key, val));
+                entries.inner_mut().push((ek.clone(), ev.clone()));
+                entries.inner_mut().push((key, val));
                 *node = MapNode::Collision { hash, entries };
                 return None;
             }
@@ -307,12 +307,12 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
         }
         MapNode::Collision { hash: eh, entries } => {
             if *eh == hash {
-                for (k, v) in entries.iter_mut() {
+                for (k, v) in entries.as_mut_slice().iter_mut() {
                     if *k == key {
                         return Some(core::mem::replace(v, val));
                     }
                 }
-                entries.push((key, val));
+                entries.inner_mut().push((key, val));
                 None
             } else {
                 let old_hash = *eh;
@@ -332,7 +332,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                 insert_node(children.as_mut_slice().get_mut(idx)?, hash, shift + BITS, key, val)
             } else {
                 let leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
-                children.insert_shift(idx, leaf);
+                children.inner_mut().insert_shift(idx, leaf);
                 *bitmap |= bit;
                 None
             }
@@ -352,17 +352,17 @@ fn merge_two_leaves<'a, K: Clone, V: Clone>(
     if b1 != b2 {
         let mut children = Scoped::new(Vec::with_capacity(2), alloc);
         if b1 < b2 {
-            children.push(n1);
-            children.push(n2);
+            children.inner_mut().push(n1);
+            children.inner_mut().push(n2);
         } else {
-            children.push(n2);
-            children.push(n1);
+            children.inner_mut().push(n2);
+            children.inner_mut().push(n1);
         }
         MapNode::Branch { bitmap: b1 | b2, children }
     } else {
         let sub = merge_two_leaves(h1, n1, h2, n2, shift + BITS);
         let mut children = Scoped::new(Vec::with_capacity(1), alloc);
-        children.push(Rc::new_in(sub, alloc));
+        children.inner_mut().push(Rc::new_in(sub, alloc));
         MapNode::Branch { bitmap: b1, children }
     }
 }
@@ -396,18 +396,18 @@ where
             if *eh != hash {
                 return (None, None);
             }
-            let pos = entries.iter().position(|(k, _)| k.borrow() == key);
+            let pos = entries.as_slice().iter().position(|(k, _)| k.borrow() == key);
             let Some(pos) = pos else {
                 return (None, None);
             };
             let node = Rc::make_mut(slot);
             if let MapNode::Collision { hash: ch, entries } = node {
-                let (_, v) = entries.remove_shift(pos);
-                if entries.is_empty() {
+                let (_, v) = entries.inner_mut().remove_shift(pos);
+                if entries.as_slice().is_empty() {
                     return (Some(v), Some(RemoveState::Empty));
                 }
-                if entries.len() == 1 {
-                    if let Some((lk, lv)) = entries.pop() {
+                if entries.as_slice().len() == 1 {
+                    if let Some((lk, lv)) = entries.inner_mut().pop() {
                         let leaf = Rc::new_in(MapNode::Leaf { hash: *ch, key: lk, val: lv }, alloc);
                         return (Some(v), Some(RemoveState::Replaced(leaf)));
                     }
@@ -424,7 +424,7 @@ where
             }
             let idx = child_index(*bitmap, bit);
             // Quick existence check before calling make_mut on the branch.
-            if !children.get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key)) {
+            if !children.as_slice().get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key)) {
                 return (None, None);
             }
             let node = Rc::make_mut(slot);
@@ -436,7 +436,7 @@ where
                 if let Some(st) = state {
                     match st {
                         RemoveState::Empty => {
-                            children.remove_shift(idx);
+                            children.inner_mut().remove_shift(idx);
                             *bitmap &= !bit;
                         }
                         RemoveState::Replaced(rep) => {
@@ -444,7 +444,7 @@ where
                         }
                     }
                 }
-                if children.is_empty() {
+                if children.as_slice().is_empty() {
                     return (val, Some(RemoveState::Empty));
                 }
                 if let [only] = children.as_slice() {
@@ -468,7 +468,7 @@ where
     match node {
         MapNode::Leaf { hash: eh, key: ek, .. } => *eh == hash && ek.borrow() == key,
         MapNode::Collision { hash: eh, entries } => {
-            *eh == hash && entries.iter().any(|(k, _)| k.borrow() == key)
+            *eh == hash && entries.as_slice().iter().any(|(k, _)| k.borrow() == key)
         }
         MapNode::Branch { bitmap, children } => {
             let bit = branch_bit(hash, shift);
@@ -476,7 +476,7 @@ where
                 return false;
             }
             let idx = child_index(*bitmap, bit);
-            children.get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key))
+            children.as_slice().get(idx).is_some_and(|child| exists_in_node(child, hash, shift + BITS, key))
         }
     }
 }
@@ -586,7 +586,7 @@ impl<'a, T> PVec<'a, T> {
         }
         let tail_off = self.tail_offset();
         if index >= tail_off {
-            return self.tail.get(index - tail_off);
+            return self.tail.as_slice().get(index - tail_off);
         }
         let mut node = self.root.as_ref()?.as_ref();
         let mut level = self.shift;
@@ -594,14 +594,14 @@ impl<'a, T> PVec<'a, T> {
             match node {
                 VecNode::Internal(children) => {
                     let sub = (index >> level) & MASK;
-                    node = children.get(sub)?.as_ref();
+                    node = children.as_slice().get(sub)?.as_ref();
                     level -= BITS;
                 }
                 VecNode::Leaf(_) => return None,
             }
         }
         match node {
-            VecNode::Leaf(items) => items.get(index & MASK),
+            VecNode::Leaf(items) => items.as_slice().get(index & MASK),
             VecNode::Internal(_) => None,
         }
     }
@@ -635,28 +635,28 @@ impl<'a, T: Clone> PVec<'a, T> {
         let alloc = self.alloc;
         with alloc = alloc {
             if self.len - self.tail_offset() < WIDTH {
-                Rc::make_mut(&mut self.tail).push(val);
+                Rc::make_mut(&mut self.tail).inner_mut().push(val);
                 self.len += 1;
                 return;
             }
             // Tail is full (WIDTH elements): flush it into the trie.
             let tail_leaf = Rc::new_in(VecNode::Leaf((*self.tail).clone()), alloc);
             let mut new_tail = Scoped::new(Vec::with_capacity(1), alloc);
-            new_tail.push(val);
+            new_tail.inner_mut().push(val);
             self.tail = Rc::new_in(new_tail, alloc);
 
             self.root = Some(match self.root.take() {
                 None => {
                     let mut children = Scoped::new(Vec::with_capacity(2), alloc);
-                    children.push(tail_leaf);
+                    children.inner_mut().push(tail_leaf);
                     self.shift = BITS;
                     Rc::new_in(VecNode::Internal(children), alloc)
                 }
                 Some(old_root) if (self.len >> BITS) > (1usize << self.shift) => {
                     let path = new_path(self.shift, tail_leaf);
                     let mut children = Scoped::new(Vec::with_capacity(2), alloc);
-                    children.push(old_root);
-                    children.push(path);
+                    children.inner_mut().push(old_root);
+                    children.inner_mut().push(path);
                     self.shift += BITS;
                     Rc::new_in(VecNode::Internal(children), alloc)
                 }
@@ -689,20 +689,20 @@ impl<'a, T: Clone> PVec<'a, T> {
             return None;
         }
         if self.len == 1 {
-            let item = Rc::make_mut(&mut self.tail).pop();
+            let item = Rc::make_mut(&mut self.tail).inner_mut().pop();
             self.len = 0;
             self.root = None;
             self.shift = BITS;
             return item;
         }
         if self.len - self.tail_offset() > 1 {
-            let item = Rc::make_mut(&mut self.tail).pop();
+            let item = Rc::make_mut(&mut self.tail).inner_mut().pop();
             self.len -= 1;
             return item;
         }
         // Tail has exactly 1 element; pop it and pull the rightmost leaf from trie as new tail.
         let new_tail_items = rightmost_leaf(self.root.as_ref()?)?.clone();
-        let popped = Rc::make_mut(&mut self.tail).pop();
+        let popped = Rc::make_mut(&mut self.tail).inner_mut().pop();
         self.tail = Rc::new_in(new_tail_items, self.alloc);
         let new_root = if let Some(mut r) = self.root.take() {
             pop_tail(self.shift, &mut r, self.len - 2)
@@ -716,8 +716,8 @@ impl<'a, T: Clone> PVec<'a, T> {
                 self.shift = BITS;
             }
             Some(r) => match r.as_ref() {
-                VecNode::Internal(children) if self.shift > BITS && children.len() == 1 => {
-                    self.root = Some(children.first()?.share());
+                VecNode::Internal(children) if self.shift > BITS && children.as_slice().len() == 1 => {
+                    self.root = Some(children.as_slice().first()?.share());
                     self.shift -= BITS;
                 }
                 VecNode::Internal(_) | VecNode::Leaf(_) => self.root = Some(r),
@@ -730,7 +730,7 @@ impl<'a, T: Clone> PVec<'a, T> {
         let alloc = self.alloc;
         with alloc = alloc {
             let mut out = Scoped::new(Vec::with_capacity(self.len.min(crate::MAX_ITEMS)), alloc);
-            out.extend_from_iter(self.iter().cloned());
+            out.inner_mut().extend_from_iter(self.iter().cloned());
             out
         }
     }
@@ -743,7 +743,7 @@ using alloc: Alloc<'a> {
     } else {
         let child = new_path(level - BITS, node);
         let mut children = Scoped::new(Vec::with_capacity(1), alloc);
-        children.push(child);
+        children.inner_mut().push(child);
         Rc::new_in(VecNode::Internal(children), alloc)
     }
 }
@@ -762,12 +762,12 @@ fn push_tail<'a, T: Clone>(
         if let Some(child) = children.as_mut_slice().get_mut(sub) {
             *child = tail;
         } else {
-            children.push(tail);
+            children.inner_mut().push(tail);
         }
     } else if let Some(child) = children.as_mut_slice().get_mut(sub) {
         push_tail(level - BITS, child, len, tail);
     } else {
-        children.push(new_path(level - BITS, tail));
+        children.inner_mut().push(new_path(level - BITS, tail));
     }
 }
 
@@ -790,7 +790,7 @@ fn rightmost_leaf<'a, 'b, T>(node: &'b VecNode<'a, T>) -> Option<&'b Scoped<'a, 
     let mut cur = node;
     loop {
         match cur {
-            VecNode::Internal(children) => cur = children.last()?.as_ref(),
+            VecNode::Internal(children) => cur = children.as_slice().last()?.as_ref(),
             VecNode::Leaf(items) => return Some(items),
         }
     }
@@ -814,8 +814,8 @@ fn pop_tail<'a, T: Clone>(
         };
         match child_new {
             None => {
-                children.pop();
-                if children.is_empty() { None } else { Some(parent.share()) }
+                children.inner_mut().pop()?;
+                if children.as_slice().is_empty() { None } else { Some(parent.share()) }
             }
             Some(c) => {
                 *children.as_mut_slice().get_mut(sub)? = c;
@@ -826,8 +826,8 @@ fn pop_tail<'a, T: Clone>(
         let VecNode::Internal(children) = Rc::make_mut(parent) else {
             return None;
         };
-        children.pop();
-        if children.is_empty() { None } else { Some(parent.share()) }
+        children.inner_mut().pop()?;
+        if children.as_slice().is_empty() { None } else { Some(parent.share()) }
     }
 }
 

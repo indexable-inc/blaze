@@ -406,7 +406,7 @@ impl<'a> Table<'a> {
             // up each new key in the growing header is quadratic for wide rows.
             let mut missing = rec.index.share();
             for key in self.columns.iter() {
-                let _ = missing.remove(key.as_ref());
+                let _removed_column = missing.remove(key.as_ref());
             }
             if missing.len() > max_cols - self.ncols() {
                 return false;
@@ -660,7 +660,7 @@ impl<'a> CommandOutput<'a> {
         with alloc = alloc {
             for ch in self.chunks.iter() {
                 if ch.stream == stream {
-                    out.extend_from_slice(ch.bytes.as_ref());
+                    out.inner_mut().extend_from_slice(ch.bytes.as_ref());
                 }
             }
         }
@@ -682,7 +682,7 @@ impl<'a> CommandOutput<'a> {
         let raw = self.stream_bytes(stream, alloc);
         match core::str::from_utf8(raw.as_slice()) {
             Ok(s) => out.write_str(s),
-            Err(_) => write!(out, "<binary {} B>", raw.len()),
+            Err(_) => write!(out, "<binary {} B>", raw.as_slice().len()),
         }
     }
 
@@ -1205,7 +1205,7 @@ impl<'a> Value<'a> {
         self.write_cell(&mut text).map_err(|fmt::Error| {
             ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc)
         })?;
-        if text.len() > MAX_BYTES {
+        if text.as_str().len() > MAX_BYTES {
             return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
         }
         Ok(text)
@@ -1317,7 +1317,7 @@ impl<'a> Value<'a> {
                         return Some(left);
                     }
                     let child = depth.checked_sub(1)?;
-                    let _ = seen.insert(id, depth);
+                    let _previous_depth = seen.insert(id, depth);
                     let mut remaining = Some(left);
                     closure.captured.for_each(&mut |_, value| {
                         remaining = remaining.and_then(|n| value.measure(child, n, captures));
@@ -1339,7 +1339,7 @@ impl<'a> Value<'a> {
             }
             Value::Error(error) => {
                 depth.checked_sub(1)?;
-                left = left.checked_sub(error.message.len())?;
+                left = left.checked_sub(error.message.as_str().len())?;
             }
             Value::CellPath(path) => {
                 if path.len() > MAX_ITEMS {

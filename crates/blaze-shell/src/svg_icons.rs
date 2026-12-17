@@ -1152,7 +1152,7 @@ impl IconAtlas {
             crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => {
                 let parsed = with alloc = self.alloc { parse_svg(markup) };
                 match parsed {
-                    Ok(art) => rasterize_svg_art_rgba(&art, w_px, h_px, *monochrome),
+                    Ok(art) => rasterize_svg_art_rgba(art.inner(), w_px, h_px, *monochrome),
                     Err(e) => {
                         eprintln!("blaze-shell: SVG symbol `{}` failed to parse: {}", sym.name, blaze_text::Shown(e));
                         None
@@ -1238,7 +1238,7 @@ impl IconAtlas {
             }
         };
         let sz = self.cell_px;
-        let buf = rasterize_svg_art_rgba(&art, sz, sz, false)?;
+        let buf = rasterize_svg_art_rgba(art.inner(), sz, sz, false)?;
         self.enqueue(sz, sz, buf)
     }
 }
@@ -1355,7 +1355,7 @@ mod tests {
             let parsed = with alloc = erased.handle() { parse_svg(svg) };
             match parsed {
                 Ok(art) => {
-                    assert_eq!(art.layers.len(), 2);
+                    assert_eq!(art.inner().layers.len(), 2);
                     Ok(())
                 }
                 Err(SvgError::Alloc(why)) => Err(why),
@@ -1408,10 +1408,10 @@ mod tests {
             Ok(art) => art,
             Err(e) => panic!("{}", blaze_text::Shown(e)),
         };
-        assert_eq!(art.layers.len(), 2);
+        assert_eq!(art.inner().layers.len(), 2);
         // A half turn is two or three cubics (rounding at the quarter-turn split) between the
         // move and the close.
-        let mut layers = art.layers.iter();
+        let mut layers = art.inner().layers.iter();
         let arc = &layers.next().expect("arc layer").segs;
         assert!(arc.len() == 4 || arc.len() == 5, "{} segments", arc.len());
         let mut segments = arc.iter();

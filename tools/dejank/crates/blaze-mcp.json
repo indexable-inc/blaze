@@ -1,5 +1,6 @@
 {
   "crate": "blaze-mcp",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3989,
@@ -123,6 +124,7 @@
     "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged.",
     "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API.",
     "H392 Removed unused RequestId::clone_in, updated the Target constructor caller and retained the writer failure category. DataVec and DataString serve blaze-data and blaze-json. Kept externally used stdio APIs. No blaze-std dependency.",
-    "H413 An explicit 2024 selection wins. Later omitted editions preserve the session setting. Structured tool errors retain diagnostics and partial values."
+    "H413 An explicit 2024 selection wins. Later omitted editions preserve the session setting. Structured tool errors retain diagnostics and partial values.",
+    "H444 Static review. Reviewed #4277 step and evaluation responses through blaze-tool-mcp. The driver forwards the optional edition and releases the response after borrowing it. Partial output and failure diagnostics remain distinct. No source fix or edition regression identified. No direct blaze-std dependency."
   ]
 }

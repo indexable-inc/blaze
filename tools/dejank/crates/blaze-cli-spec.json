@@ -1,5 +1,6 @@
 {
   "crate": "blaze-cli-spec",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 3898,
@@ -97,6 +98,15 @@
       "files": [
         "crates/blaze-cli-spec/src/blaze_app.rs"
       ]
+    },
+    {
+      "lane": "H444",
+      "severity": "P2",
+      "summary": "Remove the unused Rust standard library from CLI spec tests.",
+      "mechanism": "Delete the test-only extern crate std. Retain the 2024 bstd paths for cli, safety, ansi and test. No Pack 3–4 replacement fits. Help needs tabs, newlines and overstrikes, provider controls become spaces, and provider names are not extraction paths.",
+      "files": [
+        "crates/blaze-cli-spec/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -116,6 +126,7 @@
     "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found.",
     "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment.",
     "H392 Man summaries use bstd truncation. Kept the help parser's tab, newline and backspace handling because terminal sanitization removes them. Containers already use cap. CLI and tool callers retain their public signatures.",
-    "H413 The default applies per invocation, including named sessions. No Pack 3–4 helper fits this no_std parser with default features disabled. The help parser needs tabs, newlines and overstrike handling that terminal sanitization would remove."
+    "H413 The default applies per invocation, including named sessions. No Pack 3–4 helper fits this no_std parser with default features disabled. The help parser needs tabs, newlines and overstrike handling that terminal sanitization would remove.",
+    "H444 Static review. The 2024 dependency exports bstd. The CLI, tools, shell and scripts consume the same blaze_app CommandSpec and BLAZE_APP. H426 must change edition, delete the blaze-std dependency (Cli 9) and change executable bstd:: paths to std:: (Cli 8) together in blaze_app.rs, man_parser.rs and remote.rs. With #![no_std], explicitly bind the edition library via extern crate std in lib.rs. Preserve diagnostic string literals. The mixed paths in blaze-site-gen do not establish a second extern name. #4277 defaults and overrides use the existing parse_in signature."
   ]
 }

@@ -19,9 +19,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod blaze_app;
 pub mod codec;
 pub mod explain;

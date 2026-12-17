@@ -1760,7 +1760,7 @@ impl Editor {
     }
 
     pub fn highlight_spans(&self) -> Vec<HighlightSpan> {
-        highlight(&self.text, Alloc::global()).iter().cloned().collect()
+        highlight(&self.text, Alloc::global()).as_slice().to_vec()
     }
 
     pub fn cursor_line_col(&self) -> (usize, usize) {
@@ -6051,8 +6051,11 @@ mod tests {
         ] {
             let src = shell_quote_if_needed(raw);
             let tokens = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()).unwrap();
-            assert_eq!(tokens.len(), 2);
-            assert!(matches!(&tokens[0].kind, blaze_sh::lex::TokKind::Str(s) if s.as_ref() == raw));
+            assert_eq!(tokens.as_slice().len(), 2);
+            assert!(matches!(
+                tokens.as_slice().first().map(|token| &token.kind),
+                Some(blaze_sh::lex::TokKind::Str(s)) if s.as_ref() == raw
+            ));
         }
     }
 
@@ -6596,11 +6599,14 @@ mod tests {
         // 2. Lexer highlights bare `Cargo.lock.package` as String + Punct + Var (never Command/red!).
         let spans = blaze_sh::lex::highlight("Cargo.lock.package", alloc);
         assert!(
-            spans.iter().all(|s| s.kind != blaze_sh::lex::HighlightKind::Command),
+            spans.as_slice().iter().all(|s| s.kind != blaze_sh::lex::HighlightKind::Command),
             "bare data file must never highlight as Command, got {:?}",
             spans.as_slice()
         );
-        assert_eq!(spans[0].kind, blaze_sh::lex::HighlightKind::String);
+        assert!(matches!(
+            spans.as_slice().first(),
+            Some(HighlightSpan { kind: blaze_sh::lex::HighlightKind::String, .. })
+        ));
 
         // 3. `Cargo.lock.package | sort ` and `sort -` auto-open live table columns!
         ed.set_text_initial("Cargo.lock.package | sort ".to_owned());
