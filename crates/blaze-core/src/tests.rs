@@ -2139,7 +2139,7 @@ fn a_copied_mapping_reads_as_the_file_mapped() {
         let file = crate::fs::map(&path).unwrap();
         let copied = crate::Mapping::copy(&bytes);
         assert_eq!((file.bytes(), copied.bytes()), (&bytes[..], &bytes[..]), "{len} bytes");
-        assert!((copied.bytes().as_ptr() as usize).is_multiple_of(16), "{len} bytes");
+        assert!((copied.bytes().as_ptr() as usize) % 16 == 0, "{len} bytes");
         assert_eq!(file, copied, "{len} bytes");
         assert!(!file.same(&copied) && file.same(&file.clone()) && copied.same(&copied.clone()));
         assert!(!copied.same(&crate::Mapping::copy(&bytes)));

@@ -324,7 +324,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
                 };
                 let mut over = None;
                 if let Capture::Keep { most } = capture {
-                    if buffer.len().checked_add(bytes.len()).is_none_or(|len| len > most as usize) {
+                    if buffer.len().checked_add(bytes.len()).map_or(true, |len| len > most as usize) {
                         over = Some(Stop::Stream { stream, most });
                     } else {
                         buffer.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;

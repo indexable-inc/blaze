@@ -93,9 +93,10 @@ impl Shared {
         if meta.len() != want {
             return Err(error(SharedWhy::Length { bytes: meta.len(), want }));
         }
-        let words = map(&file, layout).map_err(io("mmap"))?;
         // alloc: the path the file's errors name, once it is opened
-        let shared = Shared { words, layout, path: path.to_path_buf() };
+        let owned_path = path.to_path_buf();
+        let words = map(&file, layout).map_err(io("mmap"))?;
+        let shared = Shared { words, layout, path: owned_path };
         for (word, &want) in initial.iter().enumerate().take(identity) {
             let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
             if found != want {

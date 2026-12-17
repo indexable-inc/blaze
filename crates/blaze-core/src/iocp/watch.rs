@@ -202,17 +202,15 @@ fn is_dir(paths: &mut Paths, name: &FileName) -> bool {
 fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bool {
     let mut rest = bytes;
     loop {
-        let Some((header, payload)) = rest.split_first_chunk::<12>() else {
+        let field = |at| super::word::<4>(rest, at).map(u32::from_ne_bytes);
+        let (Some(next), Some(action), Some(len)) = (field(0), field(4), field(8)) else {
             return true;
         };
-        let ([next, action, len], []) = header.as_chunks::<4>() else { return true };
-        let next = u32::from_ne_bytes(*next) as usize;
-        let action = u32::from_ne_bytes(*action);
-        let len = u32::from_ne_bytes(*len) as usize;
-        let Some(wide) = payload.get(..len) else {
+        let (next, len) = (next as usize, len as usize);
+        let Some(wide) = rest[12..].get(..len) else {
             return true;
         };
-        if len % 2 != 0 || (next != 0 && next < header.len() + len) {
+        if len % 2 != 0 || (next != 0 && (next < 12 || len > next - 12)) {
             return true;
         }
         name.clear();

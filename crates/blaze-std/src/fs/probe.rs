@@ -68,7 +68,7 @@ pub fn probe_fd_caps(fd: blaze_sys::Fd) -> Result<FsCaps, FsProbeError> {
     #[cfg(target_os = "linux")]
     {
         let st = blaze_sys::linux::fstatfs(fd).map_err(map_errno)?;
-        let magic = st.kind.cast_unsigned();
+        let magic = u64::from_ne_bytes(st.kind.to_ne_bytes());
         let block_size = u32::try_from(st.block_size).unwrap_or(0);
         Ok(FsCaps::from_statfs_magic(magic, block_size))
     }

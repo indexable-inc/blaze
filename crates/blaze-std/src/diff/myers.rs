@@ -40,7 +40,7 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
         } else if new_inner_len == 0 {
             push_op(&mut ops, Op::Delete { old_start: prefix, len: old_inner_len })?;
         } else {
-            let max_d = (old_inner_len.saturating_add(new_inner_len)).div_ceil(2);
+            let max_d = crate::chunks_for(old_inner_len.saturating_add(new_inner_len), 2);
             let scratch_len = max_d
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(3))

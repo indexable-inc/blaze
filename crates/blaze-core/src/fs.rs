@@ -72,7 +72,7 @@ fn temporary_into(path: &Path, into: &mut PathBuf) {
 /// What tells this process's temporary names from every other's: its id.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn writer() -> u32 {
-    blaze_sys::posix::thread::getpid().cast_unsigned()
+    blaze_sys::posix::thread::getpid() as u32
 }
 
 /// What tells this process's temporary names from every other's on Windows: its id (no
@@ -761,7 +761,7 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     }
     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
     // alloc: a byte a page of the file, once a prewarm (10 KiB for 158 MB of 16 KiB pages)
-    let mut held = vec![0u8; len.div_ceil(page)];
+    let mut held = vec![0u8; crate::chunks_for(len, page)];
     // SAFETY: the whole mapping is live and `held` has one writable byte per page.
     let asked = unsafe { sys_io::mincore(at, len, &mut held) }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
@@ -776,7 +776,7 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     // zeros, holes on the disk. Bounded: one turn a page of the data, and one an extent.
     let mut bytes = 0u64;
     data_extents(&like, len as u64, |data, hole| {
-        let (mut next, end) = ((data as usize) / page, (hole as usize).div_ceil(page).min(held.len()));
+        let (mut next, end) = ((data as usize) / page, crate::chunks_for(hole as usize, page).min(held.len()));
         while next < end && bytes < most {
             if held[next] & 1 == 0 {
                 next += 1;
@@ -2018,7 +2018,7 @@ const SWEEP_CHUNK: usize = 256;
 /// spawns costing back much of the split, for about three times the CPU.
 #[cfg(unix)]
 fn sweepers(names: usize, cores: usize) -> usize {
-    names.div_ceil(SWEEP_CHUNK).clamp(1, cores.max(1))
+    crate::chunks_for(names, SWEEP_CHUNK).clamp(1, cores.max(1))
 }
 
 /// Every name's stamp, in order: [`crate::Effect::Stamp`] where the system has no batched
@@ -2039,7 +2039,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
         }
         return Ok(out);
     }
-    let each = names.len().div_ceil(threads);
+    let each = crate::chunks_for(names.len(), threads);
     std::thread::scope(|scope| {
         for (n, stamps) in out.chunks_mut(each).enumerate() {
             scope.spawn(move || {
@@ -2365,12 +2365,12 @@ mod tests {
         assert_eq!(sweepers(SWEEP_CHUNK, 16), 1);
         assert_eq!(sweepers(SWEEP_CHUNK + 1, 16), 2);
         assert_eq!(sweepers(50_000, 16), 16);
-        assert_eq!(sweepers(50_000, 256), 50_000usize.div_ceil(SWEEP_CHUNK));
+        assert_eq!(sweepers(50_000, 256), crate::chunks_for(50_000usize, SWEEP_CHUNK));
         assert_eq!(sweepers(50_000, 0), 1);
         for names in [1, SWEEP_CHUNK, SWEEP_CHUNK + 1, 50_000, 1 << 20] {
             for cores in [1, 3, 8, 16, 64, 256] {
                 let threads = sweepers(names, cores);
-                let each = names.div_ceil(threads);
+                let each = crate::chunks_for(names, threads);
                 assert!(threads <= cores.max(1) && (threads - 1) * each < names, "{names} {cores}");
             }
         }

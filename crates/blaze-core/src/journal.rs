@@ -71,7 +71,7 @@ impl Names {
     pub fn from_checked(bytes: &[u8], starts: Vec<u32>) -> Names {
         debug_assert!(
             starts.is_empty() == bytes.is_empty()
-                && starts.first().is_none_or(|it| *it == 0)
+                && starts.first().map_or(true, |it| *it == 0)
                 && starts.iter().enumerate().all(|(at, &start)| {
                     let end = starts.get(at + 1).map_or(bytes.len(), |&it| it as usize);
                     let name = bytes.get(start as usize..end).unwrap_or_default();
@@ -266,7 +266,7 @@ impl Stamp {
             mtime_ns: u64::from_le_bytes(*mtime),
             ctime_ns: u64::from_le_bytes(*ctime),
             dev: u64::from_le_bytes(*dev),
-            mode: u32::from_le_bytes(*rest.first_chunk::<4>()?),
+            mode: u32::from_le_bytes(*rest.split_first_chunk::<4>()?.0),
         })
     }
 }
@@ -328,7 +328,7 @@ impl Cursor {
     pub fn decode(bytes: &[u8]) -> Option<Cursor> {
         let (&kind, rest) = bytes.split_first()?;
         let (first, rest) = rest.split_first_chunk::<8>()?;
-        let tail = rest.first_chunk::<16>()?;
+        let tail = rest.split_first_chunk::<16>()?.0;
         let (second, last) = tail.split_first_chunk::<8>()?;
         let first = u64::from_le_bytes(*first);
         let second = u64::from_le_bytes(*second);
@@ -338,7 +338,7 @@ impl Cursor {
             2 => Cursor::Usn {
                 volume: first,
                 journal: second,
-                next: i64::from_le_bytes(*last.first_chunk::<8>()?),
+                next: i64::from_le_bytes(*last.split_first_chunk::<8>()?.0),
             },
             3 => Cursor::Sim { journal: first, next: second },
             _ => return None,

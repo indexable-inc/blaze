@@ -239,7 +239,7 @@ fn asked(
             }
         }
     };
-    let allowed = plan.only.is_none_or(|only| only == ask.origin);
+    let allowed = plan.only.map_or(true, |only| only == ask.origin);
     match (&fake, &real) {
         (Ok(fake), Ok(real)) if allowed && fake == real && faked.as_slice() == made.as_slice() => Ok(()),
         (Err(fake), Err(real)) if !allowed && fake == real && fake.kind == HttpKind::NotAllowed => Ok(()),

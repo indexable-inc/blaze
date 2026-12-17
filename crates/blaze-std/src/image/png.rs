@@ -371,7 +371,7 @@ pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc
         .map_err(ImageError::Deflate)?;
     drop(raw);
 
-    let idats = z.len().div_ceil(IDAT_MOST).max(1);
+    let idats = crate::chunks_for(z.len(), IDAT_MOST).max(1);
     let most = 8 + 25 + z.len() + 12 * idats + 12;
     let mut out = Vec::new_in(alloc);
     out.try_reserve_exact(most).map_err(|_| ImageError::OutOfMemory { what: "the PNG", asked: most })?;

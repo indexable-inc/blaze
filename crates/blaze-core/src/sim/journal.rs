@@ -406,7 +406,7 @@ impl Disk {
             Journal::FsEvents => usize::try_from(parts).unwrap_or(usize::MAX).clamp(1, entries.len().max(1)),
             Journal::None | Journal::Usn => 1,
         };
-        let each = entries.len().div_ceil(parts).max(1);
+        let each = crate::chunks_for(entries.len(), parts).max(1);
         // alloc: the batches' payload.
         let mut out = Vec::new();
         let mut at = next;

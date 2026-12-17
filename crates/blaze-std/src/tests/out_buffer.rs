@@ -35,7 +35,7 @@ fn lines_to_a_pipe_are_written_a_buffer_at_a_time() {
     let (bytes, writes) = handed(&io);
     println!("1000 lines, {} bytes, to a pipe: {writes} writes", bytes.len());
     assert_eq!(bytes, expected, "exactly the lines, in order");
-    assert!(writes <= expected.len().div_ceil(BUFFER) as u64, "{writes} writes");
+    assert!(writes <= crate::chunks_for(expected.len(), BUFFER) as u64, "{writes} writes");
     assert_eq!(writes, 2);
 }
 

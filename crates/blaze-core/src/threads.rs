@@ -536,33 +536,12 @@ impl Threads {
         });
         // alloc: once per driver, shared with each spawn's errand.
         let spawn_dirs: Arc<Path> = Arc::from(shared.root.as_path());
-        // Grow only as workers start. On failure, release any workers already
-        // waiting and report the cause on file requests through the driver.
-        let workers = (|| {
-            let mut workers = Vec::<JoinHandle<()>>::new();
-            for n in 0..threads.max(1) {
-                let worker = Arc::clone(&shared); // clone: once per worker
-                match std::thread::Builder::new()
-                    // alloc: once per worker, its name.
-                    .name(format!("blaze-io-{n}"))
-                    .spawn(move || work_on(&worker))
-                {
-                    Ok(handle) => workers.push(handle),
-                    Err(error) => {
-                        shared.files.close();
-                        for worker in workers {
-                            _ = worker.join();
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(workers)
-        })();
         // clone: a count of the state the host's threads tell through; alloc: once per driver.
         #[cfg(unix)]
         let host = crate::host::Host::new(Arc::new(HostSink(Arc::clone(&shared))));
-        Threads {
+        // Construct the queue owner before starting workers. If slab reservation
+        // panics, no detached thread can be left waiting on its own Arc forever.
+        let mut driver = Threads {
             start: Instant::now(),
             boot: crate::boot::system(),
             shared,
@@ -571,7 +550,7 @@ impl Threads {
             // alloc: once per driver.
             ready: Vec::with_capacity(RESERVE),
             ready_ends: 0,
-            workers,
+            workers: Ok(Vec::new()),
             timers: Wheel::new(),
             watches: Tagged::new(RESERVE),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -602,7 +581,29 @@ impl Threads {
                 Err(error) => panic!("{error}"),
             },
             in_flight: 0,
+        };
+        // Grow only as workers start. On failure, release any workers already
+        // waiting and report the cause on file requests through the driver.
+        let workers = driver.workers.as_mut().expect("new worker pool");
+        for n in 0..threads.max(1) {
+            let worker = Arc::clone(&driver.shared); // clone: once per worker
+            match std::thread::Builder::new()
+                // alloc: once per worker, its name.
+                .name(format!("blaze-io-{n}"))
+                .spawn(move || work_on(&worker))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    driver.shared.files.close();
+                    for worker in workers.drain(..) {
+                        _ = worker.join();
+                    }
+                    driver.workers = Err(error);
+                    break;
+                }
+            }
         }
+        driver
     }
 
     /// How many files the threads opened for reads into memory, and closed.

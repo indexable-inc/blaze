@@ -516,7 +516,7 @@ struct Core {
 const HEADER: usize = round_up(size_of::<Core>(), LINE);
 
 const fn round_up(bytes: usize, to: usize) -> usize {
-    bytes.div_ceil(to) * to
+    crate::chunks_for(bytes, to) * to
 }
 
 const _: () = assert!(align_of::<Core>() <= LINE && align_of::<OwnCell>() <= LINE);

@@ -30,7 +30,7 @@ impl Aligned {
     /// `bytes` copied, starting on a sixteen-byte boundary.
     pub(crate) fn copy(bytes: &[u8]) -> Aligned {
         // alloc: the copy, once per mapping made from bytes
-        let mut blocks = vec![Block([0; 16]); bytes.len().div_ceil(16)].into_boxed_slice();
+        let mut blocks = vec![Block([0; 16]); crate::chunks_for(bytes.len(), 16)].into_boxed_slice();
         for (block, chunk) in blocks.iter_mut().zip(bytes.chunks(16)) {
             block.0[..chunk.len()].copy_from_slice(chunk);
         }

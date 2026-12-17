@@ -819,19 +819,19 @@ fn inode_coords(id: InodeId) -> Result<(usize, usize), FsError> {
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let &arr = bytes.get(off..)?.first_chunk::<2>()?;
+    let Ok(arr) = bytes.get(off..)?.get(..2)?.try_into() else { return None };
     Some(u16::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let &arr = bytes.get(off..)?.first_chunk::<4>()?;
+    let Ok(arr) = bytes.get(off..)?.get(..4)?.try_into() else { return None };
     Some(u32::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let &arr = bytes.get(off..)?.first_chunk::<8>()?;
+    let Ok(arr) = bytes.get(off..)?.get(..8)?.try_into() else { return None };
     Some(u64::from_le_bytes(arr))
 }
 
@@ -1256,7 +1256,8 @@ impl FsTx {
             return Err(FsError::FileTooLarge);
         }
         if new_size < inode.size_bytes {
-            let keep_blocks = new_size.div_ceil(BLOCK_PAYLOAD_U64);
+            let keep_blocks = new_size / BLOCK_PAYLOAD_U64
+                + u64::from(new_size % BLOCK_PAYLOAD_U64 != 0);
             let tail_rem =
                 usize::try_from(new_size % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
             if tail_rem > 0 && keep_blocks > 0 {
@@ -1959,7 +1960,8 @@ impl<D: BlockDriver> BlockFs<D> {
                 }
             };
 
-            let keep_blocks = inode.size_bytes.div_ceil(BLOCK_PAYLOAD_U64);
+            let keep_blocks = inode.size_bytes / BLOCK_PAYLOAD_U64
+                + u64::from(inode.size_bytes % BLOCK_PAYLOAD_U64 != 0);
             let direct_u64 = DIRECT_PTRS.widen_to::<u64>();
             let ind_u64 = INDIRECT_PTRS.widen_to::<u64>();
 

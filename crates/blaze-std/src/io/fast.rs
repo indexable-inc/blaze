@@ -118,6 +118,8 @@ pub(super) struct PollWake {
     pub(super) poll_waiters: AtomicU32,
     /// Whether a thread is currently inside `driver.poll`.
     pub(super) polling: AtomicBool,
+    /// A queued poller might already have a completion behind the world lock.
+    pub(super) buffered: AtomicBool,
     /// Current poller's deadline in nanoseconds (`u64::MAX` for `Deadline::NEVER`).
     pub(super) poll_until_ns: AtomicU64,
     /// Earliest deadline (nanos) of any waiting poller, reset when a poller enters `driver.poll`.
@@ -137,6 +139,7 @@ impl PollWake {
             urgent_waiters: AtomicU32::new(0),
             poll_waiters: AtomicU32::new(0),
             polling: AtomicBool::new(false),
+            buffered: AtomicBool::new(false),
             poll_until_ns: AtomicU64::new(u64::MAX),
             min_waiter_ns: AtomicU64::new(u64::MAX),
             acquires: AtomicU64::new(0),
@@ -146,9 +149,9 @@ impl PollWake {
 
     #[inline]
     pub(super) fn note_acquire(&self) {
-        self.acquires.fetch_add(1, Ordering::Release);
+        self.acquires.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if self.handoff_waiters.load(Ordering::Acquire) > 0 {
+        if self.handoff_waiters.load(Ordering::SeqCst) > 0 {
             blaze_core::wait::wake_shared(&self.acquires);
         }
     }

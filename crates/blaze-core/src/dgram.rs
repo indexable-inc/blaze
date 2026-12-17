@@ -133,7 +133,7 @@ impl Head {
     pub fn datagrams(&self) -> usize {
         match self.segment {
             0 => 0,
-            segment => (self.len as usize).div_ceil(segment as usize),
+            segment => crate::chunks_for(self.len as usize, segment as usize),
         }
     }
 }

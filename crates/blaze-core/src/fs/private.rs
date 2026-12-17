@@ -270,7 +270,7 @@ mod os {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "TokenUser probe returned no user"));
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.cast_signed()) {
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(error);
         }
         let room = len;
@@ -279,7 +279,7 @@ mod os {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short TOKEN_USER buffer"));
         }
         // alloc: once per check, the token's user
-        let words = bytes.div_ceil(size_of::<u64>());
+        let words = crate::chunks_for(bytes, size_of::<u64>());
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(words).map_err(io::Error::other)?;
         buffer.resize(words, 0u64);

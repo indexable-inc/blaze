@@ -1185,7 +1185,7 @@ impl Inotify {
     fn events(&mut self, bytes: &[u8], rel: &mut String, lost: &mut bool) {
         let mut remaining = bytes;
         while !remaining.is_empty() {
-            let Some(head) = remaining.first_chunk::<HEAD>() else {
+            let Some(head) = remaining.get(..HEAD) else {
                 *lost = true;
                 return;
             };

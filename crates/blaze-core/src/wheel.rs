@@ -228,26 +228,24 @@ impl<T> Wheel<T> {
                 break;
             }
             self.now = start;
+            if level == 0 {
+                // Remove just the timer being delivered. If fire unwinds, every
+                // other timer at this tick must still be reachable and cancellable.
+                while self.slots[slot].head != NONE {
+                    let handle = Handle(self.slots[slot].head);
+                    let value = self.cancel(handle).expect("a linked timer is in the wheel");
+                    fire(start, value);
+                }
+                continue;
+            }
+            // Every level below is empty, so each goes to the tail of an empty
+            // list in the order it was inserted.
             let list = core::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
             self.occupied[level] &= !(1 << slot);
             let mut at = list.head;
             while at != NONE {
                 let next = self.linked(at).next;
-                match level {
-                    0 => {
-                        let timer = self
-                            .timers
-                            .remove(Id::from_bits(at))
-                            .expect("a linked timer is in the wheel");
-                        if self.soonest.is_some_and(|it| it <= timer.deadline) {
-                            self.soonest = None;
-                        }
-                        fire(timer.deadline, timer.value);
-                    }
-                    // Every level below is empty, so each goes to the tail of an empty list in
-                    // the order it was inserted.
-                    _ => self.place(Id::from_bits(at)),
-                }
+                self.place(Id::from_bits(at));
                 at = next;
             }
         }

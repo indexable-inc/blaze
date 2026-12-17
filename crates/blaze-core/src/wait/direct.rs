@@ -505,7 +505,7 @@ mod tests {
         let mut action = linux::signal::SigAction::DEFAULT;
         action.sa_sigaction = nothing as extern "C" fn(c_int) as usize;
         // SAFETY: nothing is a static one-argument handler, has no effects and needs no alternate stack.
-        unsafe { linux::signal::set_action(SIGUSR2.cast_unsigned(), &action) }.expect("install SIGUSR2 handler");
+        unsafe { linux::signal::set_action(SIGUSR2 as u32, &action) }.expect("install SIGUSR2 handler");
         let me = linux::sample::gettid();
         let process = linux::getpid();
         let parked = Arc::new(AtomicU32::new(0));
@@ -517,7 +517,7 @@ mod tests {
                         return;
                     }
                     nap(ms(5));
-                    _ = linux::signal::tgkill(process, me, SIGUSR2.cast_unsigned());
+                    _ = linux::signal::tgkill(process, me, SIGUSR2 as u32);
                 }
             })
         };

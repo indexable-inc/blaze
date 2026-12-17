@@ -311,7 +311,7 @@ pub fn for_each_dynamic<T: Sync>(
         cx.check().map_err(ParError::Stopped)?;
         return Ok(());
     }
-    let workers = usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(len.div_ceil(min_grain.get()));
+    let workers = usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(crate::chunks_for(len, min_grain.get()));
     let next = AtomicUsize::new(0);
     let min_g = min_grain.get();
     let run_worker = |wcx: &Cx| -> Result<(), ParError> {
@@ -446,7 +446,7 @@ where
     J: Fn(R, R) -> R + Sync,
 {
     let items = ops.grain.items.get();
-    let chunks = len.div_ceil(items);
+    let chunks = crate::chunks_for(len, items);
     if chunks <= 1 {
         cx.check().map_err(ParError::Stopped)?;
         return Ok((ops.fold)((ops.identity)(), data));
@@ -492,7 +492,7 @@ where
 pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usize {
     let w = usize::try_from(workers.get()).unwrap_or(1).max(1);
     let target_leaves = w.saturating_mul(4).min(512).max(1);
-    len.div_ceil(target_leaves).max(min_grain.max(1))
+    crate::chunks_for(len, target_leaves).max(min_grain.max(1))
 }
 
 /// Shared immutable dispatch parameters for statically unrolled binary-tree mutable-slice
@@ -746,7 +746,7 @@ where
     }
     let min_g = min_grain.max(1);
     let max_w = usize::try_from(workers.get()).unwrap_or(1).max(1);
-    let effective_workers = max_w.min(len.div_ceil(min_g)).max(1);
+    let effective_workers = max_w.min(crate::chunks_for(len, min_g)).max(1);
     if effective_workers <= 1 || len <= min_g {
         let mut state = init()?;
         return work(cx, 0..len, &mut state);

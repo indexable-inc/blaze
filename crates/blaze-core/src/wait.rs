@@ -546,6 +546,11 @@ pub fn block_on<F: core::future::Future>(
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return Ok(output);
         }
+        // A future can wake itself on every poll. Its token would let park
+        // return Ready indefinitely without consulting the deadline.
+        if deadline.is_some_and(|at| at.passed(Clock::now(&clock))) {
+            return Err(Unfinished::TimedOut { what, within: within.unwrap_or(Duration::MAX) });
+        }
         match parker.park(what, deadline, &clock) {
             Ok(Waited::Ready(())) => {}
             Ok(Waited::Deadline) => {

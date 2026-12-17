@@ -289,7 +289,7 @@ impl DirectIo {
         atomic_bounds: Option<(u32, u32)>,
         device: DirName,
     ) -> Result<Self, BlockError> {
-        if !facts.bytes().is_multiple_of(PAGE_BYTES as u64) || facts.bytes() < 2 * PAGE_BYTES as u64 {
+        if facts.bytes() % PAGE_BYTES as u64 != 0 || facts.bytes() < 2 * PAGE_BYTES as u64 {
             return Err(BlockError {
                 device,
                 range: None,

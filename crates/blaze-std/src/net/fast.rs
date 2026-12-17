@@ -453,7 +453,7 @@ pub struct ProbeInputs {
     pub io_uring_present: bool,
     /// Whether `IORING_OP_SEND_ZC` (`47`) is supported.
     pub io_uring_send_zc: bool,
-    /// Whether `IORING_OP_RECV_ZC` (`57`, Linux 6.15+) is supported.
+    /// Whether `IORING_OP_RECV_ZC` (Linux 6.15+) is supported.
     pub io_uring_recv_zc: bool,
     /// Whether `IORING_OP_RECVMSG` multishot (`10` + `IORING_RECV_MULTISHOT`) is supported.
     pub io_uring_recvmsg_multishot: bool,
@@ -505,7 +505,7 @@ pub struct FastDatapathCap {
     pub udp_gro: bool,
     /// Whether `IORING_SETUP_SQPOLL` is permitted.
     pub sq_poll: bool,
-    /// Whether Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) / `IORING_REGISTER_ZCRX_IFQ` (`32`) is supported.
+    /// Whether Linux 6.15+ `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` (`32`) is supported.
     pub zc_rx: bool,
     /// Whether `IORING_OP_RECVMSG` multishot is supported.
     pub recvmsg_multishot: bool,
@@ -1513,7 +1513,7 @@ impl IoUringUdpConfig {
     }
 
     /// Selected RX `(opcode, ioprio)` pair:
-    /// - `(IORING_OP_RECV_ZC = 57, 0)` when `zc_rx.is_some()`
+    /// - `(IORING_OP_RECV_ZC, 0)` when `zc_rx.is_some()`
     /// - `(OP_RECVMSG_MULTISHOT = 10, IORING_RECV_MULTISHOT = 2)` when `recvmsg_multishot`
     /// - `(OP_RECVMSG = 10, 0)` otherwise
     #[inline]
@@ -1601,9 +1601,9 @@ pub enum IoUringTxMode {
 pub enum IoUringRxMode {
     /// Multishot `IORING_OP_RECVMSG` (`10` + `IORING_RECV_MULTISHOT`) over provided buffer ring.
     MultishotRecvMsg,
-    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) multishot (`1 KiB .. 13 KiB`).
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` multishot (`1 KiB .. 13 KiB`).
     ZcrxMultishot,
-    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) single-shot (`>= 13 KiB`, 3.5× fewer cycles/byte).
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` single-shot (`>= 13 KiB`, 3.5× fewer cycles/byte).
     ZcrxSingleShot,
     /// Single-shot `IORING_OP_RECVMSG` (`10`) when kernel lacks both `zcrx` and multishot.
     SingleShotRecvMsg,

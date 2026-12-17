@@ -18,7 +18,7 @@ fn ms(left: Option<Duration>) -> u32 {
     match left {
         None => INFINITE,
         Some(left) => {
-            let ms = u32::try_from(left.as_nanos().div_ceil(1_000_000));
+            let ms = u32::try_from(left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0));
             ms.map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
         }
     }
@@ -141,7 +141,7 @@ pub(crate) fn wait_shared(
         match blaze_sys::windows::park(low, expected, ms(left)) {
             Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
             Ok(blaze_sys::windows::ParkOutcome::TimedOut) => Ok(Once::TimedOut),
-            Err(win) => Err(io::Error::from_raw_os_error(win.code().cast_signed())),
+            Err(win) => Err(io::Error::from_raw_os_error(win.code() as i32)),
         }
     })
 }

@@ -66,7 +66,7 @@ impl MappedFileIo {
         let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
             errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
         })?;
-        if !current_bytes.is_multiple_of(PAGE_BYTES as u64) {
+        if current_bytes % PAGE_BYTES as u64 != 0 {
             return Err(errno_err(
                 &DirName::Root,
                 BlockOp::Open,
@@ -104,10 +104,15 @@ impl MappedFileIo {
     /// Grows the backing container file to at least `new_total_blocks` 4 KiB pages, preallocates
     /// the added range, syncs, and refreshes the read-only `mmap` window.
     pub fn grow(&mut self, new_total_blocks: Blocks) -> Result<(), BlockError> {
+        let old_bytes = self.total_pages.0 * PAGE_BYTES as u64;
         if new_total_blocks.0 <= self.total_pages.0 {
+            // A previous extension may have synced successfully but failed to map.
+            // Retry just the mapping, without allocating the same space again.
+            if self.map_ptr.is_none() {
+                return self.remap_read_only(old_bytes, BlockOp::Write);
+            }
             return Ok(());
         }
-        let old_bytes = self.total_pages.0 * PAGE_BYTES as u64;
         let new_bytes = new_total_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
             errno_err(
                 &self.device,
@@ -117,7 +122,6 @@ impl MappedFileIo {
             )
         })?;
 
-        self.unmap();
         preallocate_and_extend(self.fd.fd(), old_bytes, new_bytes, &self.device, BlockOp::Write)?;
         sync_fd(self.fd.fd(), &self.device, BlockOp::Write)?;
         self.total_pages = new_total_blocks;

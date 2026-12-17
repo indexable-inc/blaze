@@ -515,7 +515,8 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
         let most = (u64::from(u32::MAX) / cluster) * cluster;
         let mut at = 0;
         while at < len {
-            let count = (len - at).min(most).div_ceil(cluster) * cluster;
+            let span = (len - at).min(most);
+            let count = (span / cluster + u64::from(span % cluster != 0)) * cluster;
             let offset = i64::try_from(at).map_err(io::Error::other)?;
             let extents = DUPLICATE_EXTENTS_DATA {
                 FileHandle: sys::handle_of(&source),

@@ -1149,7 +1149,7 @@ impl<'a> HermeticSpec<'a> {
             return refuse(Fault::CwdUnmounted);
         }
         for (at, folder) in opts.helper_folders.iter().enumerate() {
-            if mount_under(opts.mounts, folder.as_bytes()).is_none_or(|(root, _)| root != output) {
+            if mount_under(opts.mounts, folder.as_bytes()).map_or(true, |(root, _)| root != output) {
                 return refuse(Fault::HelperFolderOutside { at: u32::try_from(at).unwrap_or(u32::MAX) });
             }
         }
@@ -1278,7 +1278,7 @@ pub(crate) fn mount_under<'p>(mounts: &[Mount<'_>], path: &'p [u8]) -> Option<(R
     for mount in mounts {
         let spelling = mount.spelling;
         let under = path.starts_with(spelling) && (path.len() == spelling.len() || path[spelling.len()] == b'/' || spelling == b"/");
-        if under && best.is_none_or(|(len, _)| spelling.len() > len) {
+        if under && best.map_or(true, |(len, _)| spelling.len() > len) {
             best = Some((spelling.len(), mount.root));
         }
     }

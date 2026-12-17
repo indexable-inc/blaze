@@ -1703,7 +1703,8 @@ impl<A: Allocator> RenderTarget<A> {
             .checked_add(x as usize)?
             .checked_mul(4)?;
         let end = idx.checked_add(4)?;
-        self.pixels.as_slice().get(idx..end)?.first_chunk::<4>().copied()
+        let Ok(pixel) = self.pixels.as_slice().get(idx..end)?.try_into() else { return None };
+        Some(pixel)
     }
 
     /// Evaluates `shader(x, y)` deterministically over every pixel in row-major order, checking
@@ -4120,10 +4121,10 @@ impl GpuBackend for SimGpuBackend {
 impl Handler<GpuDispatchNeed> for SimGpuBackend {
     type Error = GpuError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: GpuDispatchNeed,
-        deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
     ) -> Result<Out, Self::Error> {
         let outcome = self.execute_need(request)?;
         Ok(deliver(Perform::Answered(outcome)))

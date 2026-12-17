@@ -221,7 +221,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         mut on_record: impl FnMut(u64, &[u8]),
     ) -> Result<Self, BlockError> {
         let ring_bytes = config.validate(BlockOp::Open)?;
-        if watermark.head_seq == 0 || !watermark.head_offset.is_multiple_of(8) {
+        if watermark.head_seq == 0 || watermark.head_offset % 8 != 0 {
             return Err(core_error(
                 BlockOp::Open,
                 None,
@@ -229,7 +229,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             ));
         }
         if watermark.valid_bytes > ring_bytes
-            || !watermark.valid_bytes.is_multiple_of(8)
+            || watermark.valid_bytes % 8 != 0
             || watermark.head_offset.checked_add(watermark.valid_bytes).is_none()
         {
             return Err(core_error(
@@ -461,7 +461,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             self.write_stream_chunk(io, &mut cursor, &pad[..pad_len])?;
         }
         // Flush the active partial tail page so it reaches the block device's write path.
-        if !cursor.is_multiple_of(PAGE_BYTES as u64) && self.tail_loaded {
+        if cursor % PAGE_BYTES as u64 != 0 && self.tail_loaded {
             let lba = Lba(self.config.base_lba.0 + self.tail_ring_page);
             io.write_blocks(lba, self.tail_page.as_aligned())?;
         }

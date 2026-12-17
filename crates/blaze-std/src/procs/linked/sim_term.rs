@@ -87,9 +87,10 @@ impl<'s> TermChild<'s> {
         if into.is_empty() {
             return Ok(Message::Closed);
         }
-        let want = match into.first_chunk::<PREFIX>() {
-            Some(prefix) => PREFIX.saturating_add(u32::from_be_bytes(*prefix) as usize),
-            None => PREFIX,
+        let want = if let [a, b, c, d, ..] = into {
+            PREFIX.saturating_add(u32::from_be_bytes([*a, *b, *c, *d]) as usize)
+        } else {
+            PREFIX
         };
         Err(RunError { step: RunStep::Recv, proc: Some(self.id), fault: RunFault::Channel(ChannelError::Torn { have: into.len(), want }) })
     }

@@ -1076,7 +1076,7 @@ impl<'a> ValidationCtx<'a> {
         len: usize,
         align: usize,
     ) -> Result<(), ArchiveError> {
-        if align == 0 || !align.is_power_of_two() || !start.is_multiple_of(align) {
+        if align == 0 || !align.is_power_of_two() || start % align != 0 {
             return Err(ArchiveError::MisalignedTarget { offset: start, align });
         }
         self.check_in_bounds(start, len)?;
@@ -1479,7 +1479,7 @@ pub fn verify_archive<'a, T: ArchiveValidate>(
 
     if T::WIRE_ALIGN == 0
         || !T::WIRE_ALIGN.is_power_of_two()
-        || !root_offset.is_multiple_of(T::WIRE_ALIGN)
+        || root_offset % T::WIRE_ALIGN != 0
     {
         return Err(ArchiveError::MisalignedTarget { offset: root_offset, align: T::WIRE_ALIGN });
     }
@@ -1609,7 +1609,7 @@ impl ArchiveWriter {
             return Err(ArchiveError::MisalignedTarget { offset: self.bytes.len(), align });
         }
         let len = self.bytes.len();
-        if !len.is_multiple_of(align) {
+        if len % align != 0 {
             let pad = align - (len % align);
             let new_len = len.checked_add(pad).ok_or(ArchiveError::OffsetOverflow)?;
             self.bytes.try_resize(new_len, 0u8)?;

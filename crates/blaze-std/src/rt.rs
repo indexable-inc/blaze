@@ -701,7 +701,7 @@ mod machine {
             };
             let level: u32 = level.trim().parse().map_err(|error| failed("a cache's level", error))?;
             let shared = std::fs::read_to_string(format!("{dir}/shared_cpu_list")).map_err(|error| failed("a cache's shared_cpu_list", error))?;
-            if best.as_ref().is_none_or(|(kept, _)| level > *kept) {
+            if best.as_ref().map_or(true, |(kept, _)| level > *kept) {
                 best = Some((level, shared));
             }
         }
@@ -1096,7 +1096,7 @@ pub(crate) fn process_id() -> u32 {
     #[cfg(unix)]
     {
         // A process id is never negative (`getpid` cannot fail): the bits as they are.
-        blaze_sys::posix::thread::getpid().cast_unsigned()
+        blaze_sys::posix::thread::getpid() as u32
     }
     #[cfg(windows)]
     {

@@ -105,6 +105,8 @@ impl Disk {
 
     /// The dirty bytes of `file`, which it no longer has.
     fn take_dirty(&mut self, file: &FileName) -> u64 {
+        // No outstanding flush of these bytes can cover a later write at this name.
+        self.flushing.retain(|(_, name, _)| name != file);
         match self.dirty.iter().position(|(it, _)| it == file) {
             Some(at) => self.dirty.swap_remove(at).1,
             None => 0,
@@ -123,12 +125,12 @@ impl Disk {
     /// `from` renamed over `to`: a file's unflushed bytes go where it goes, and what `to`
     /// held unflushed is gone with it.
     fn moved(&mut self, from: &FileName, to: &FileName) {
-        let moved = self.take_dirty(from);
-        self.take_dirty(to);
-        if moved > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((to.clone(), moved));
+        if from == to {
+            return;
         }
+        self.take_dirty(to);
+        // With the destination cleared, swapping moves the source and its pending flushes.
+        self.swapped(from, to);
     }
 
     /// `a` and `b` atomically exchanged: each file's unflushed bytes move with its inode.
@@ -136,15 +138,14 @@ impl Disk {
         if a == b {
             return;
         }
-        let dirty_a = self.take_dirty(a);
-        let dirty_b = self.take_dirty(b);
-        if dirty_a > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((b.clone(), dirty_a));
-        }
-        if dirty_b > 0 {
-            // clone: the ledger's name of the file, a refcount.
-            self.dirty.push((a.clone(), dirty_b));
+        let dirty = self.dirty.iter_mut().map(|(name, _)| name);
+        let flushing = self.flushing.iter_mut().map(|(_, name, _)| name);
+        for name in dirty.chain(flushing) {
+            if *name == *a {
+                *name = b.clone();
+            } else if *name == *b {
+                *name = a.clone();
+            }
         }
     }
 
@@ -235,6 +236,13 @@ impl Disk {
                 if let Some((_, dirty)) = self.dirty.iter_mut().find(|(it, _)| *it == file) {
                     // What was written after the flush was asked is still unflushed.
                     *dirty = dirty.saturating_sub(covered);
+                }
+                // Concurrent flushes cover overlapping prefixes. Even an abandoned
+                // flush can complete later, so debit this prefix only once.
+                for (_, name, remaining) in &mut self.flushing {
+                    if *name == file {
+                        *remaining = remaining.saturating_sub(covered);
+                    }
                 }
                 self.dirty.retain(|(_, dirty)| *dirty > 0);
             }

@@ -462,7 +462,7 @@ impl Attributes {
             return Err(io::Error::last_os_error());
         }
         // alloc: per process, made once as it starts (CreateProcessW costs a thousand times more).
-        let words = size.div_ceil(size_of::<usize>());
+        let words = crate::chunks_for(size, size_of::<usize>());
         let mut memory = Vec::new();
         memory.try_reserve_exact(words).map_err(io::Error::other)?;
         memory.resize(words, 0usize);

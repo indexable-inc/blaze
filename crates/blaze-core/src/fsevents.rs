@@ -520,7 +520,7 @@ const COOKIE_AREA: &str = blaze_paths::checkout::FSEVENTS;
 fn cookies(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let number = WATCHES.fetch_add(1, Ordering::Relaxed);
     let area = root.join(COOKIE_AREA); // alloc: setup, once per watch.
-    let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
+    let pid = blaze_sys::posix::thread::getpid() as u32;
     let start = match started(pid) {
         Started::At(start) => start,
         Started::NoProcess | Started::Unknown(_) => {
@@ -1656,7 +1656,7 @@ mod tests {
     fn a_dead_owners_cookie_folder_is_swept_and_a_live_ones_kept() {
         let root = root("sweep");
         let area = root.join(COOKIE_AREA);
-        let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
+        let pid = blaze_sys::posix::thread::getpid() as u32;
         let Started::At(start) = started(pid) else { panic!("this process has no start") };
         let names = [
             (format!("{pid}-{start}-0"), true),

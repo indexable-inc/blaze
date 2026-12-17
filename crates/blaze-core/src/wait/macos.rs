@@ -137,7 +137,9 @@ pub(crate) fn process_age() -> io::Result<Duration> {
 /// clock's end where that is past it.
 fn mach_after(left: Duration) -> io::Result<u64> {
     let (numer, denom) = timebase()?;
-    let ticks = left.as_nanos().saturating_mul(u128::from(denom)).div_ceil(u128::from(numer));
+    let scaled = left.as_nanos().saturating_mul(u128::from(denom));
+    let unit = u128::from(numer);
+    let ticks = scaled / unit + u128::from(scaled % unit != 0);
     // SAFETY: a read of Mach's clock.
     let now = unsafe { mach_absolute_time() };
     Ok(now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)))

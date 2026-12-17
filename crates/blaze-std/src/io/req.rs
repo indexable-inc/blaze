@@ -221,10 +221,10 @@ impl<'a> SimStdioHandler<'a> {
 impl Handler<ReadStdinReq> for SimStdioHandler<'_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: ReadStdinReq,
-        deliver: impl FnOnce(Perform<Result<&'_ [u8], StdioError>>) -> Out,
+        #[blaze::consumes] request: ReadStdinReq,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<&'_ [u8], StdioError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.read_stdin(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -234,10 +234,10 @@ impl Handler<ReadStdinReq> for SimStdioHandler<'_> {
 impl Handler<WriteStdoutReq<'_>> for SimStdioHandler<'_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: WriteStdoutReq<'_>,
-        deliver: impl FnOnce(Perform<Result<usize, StdioError>>) -> Out,
+        #[blaze::consumes] request: WriteStdoutReq<'_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<usize, StdioError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.write_stdout(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -247,10 +247,10 @@ impl Handler<WriteStdoutReq<'_>> for SimStdioHandler<'_> {
 impl Handler<WriteStderrReq<'_>> for SimStdioHandler<'_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: WriteStderrReq<'_>,
-        deliver: impl FnOnce(Perform<Result<usize, StdioError>>) -> Out,
+        #[blaze::consumes] request: WriteStderrReq<'_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<usize, StdioError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.write_stderr(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -260,10 +260,10 @@ impl Handler<WriteStderrReq<'_>> for SimStdioHandler<'_> {
 impl Handler<StdioReq<'_>> for SimStdioHandler<'_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: StdioReq<'_>,
-        deliver: impl FnOnce(Perform<StdioAns<'_>>) -> Out,
+        #[blaze::consumes] request: StdioReq<'_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<StdioAns<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = match request {
             StdioReq::ReadStdin(req) => StdioAns::Stdin(self.read_stdin(req)),

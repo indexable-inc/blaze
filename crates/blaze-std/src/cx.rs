@@ -1235,6 +1235,7 @@ impl Cx {
     {
         let child = self.span(span_name);
         if let Err(stopped) = child.stopped(child.io()) {
+            handler.discard(request).map_err(RunError::Handler)?;
             return Err(RunError::Stopped(stopped_to_machine(
                 stopped,
                 blaze_machine::GraceBudget::NONE,
@@ -1388,7 +1389,7 @@ impl Cx {
                         // Ended or given up: either way its tag is no longer waited on.
                         true => {
                             if let Ok(done) = io.settle(tag, deadline, self.span) {
-                                io.discard_settled(done);
+                                io.discard_settled(tag, done);
                             }
                         }
                         false => io.forget(tag, Ends::Once),
@@ -1793,20 +1794,35 @@ where
 {
     type Error = H::Error;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: R) -> Result<(), Self::Error> {
+        self.inner.discard(request)
+    }
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        self.inner.finish_run()
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: R,
-        deliver: impl FnOnce(blaze_machine::Perform<R::Answer<'_>>) -> Out,
+        #[blaze::consumes] request: R,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         self.performed = self.performed.saturating_add(1);
         if !self.in_cleanup {
             if let Err(stopped) = self.cx.stopped(self.cx.io()) {
+                self.inner.discard(request)?;
                 self.in_cleanup = true;
                 let machine_stopped = stopped_to_machine(stopped, self.grace);
                 return Ok(deliver(blaze_machine::Perform::Stopped(machine_stopped)));
             }
         }
-        self.inner.perform(request, deliver)
+        let in_cleanup = &mut self.in_cleanup;
+        self.inner.perform(request, |outcome| {
+            if matches!(&outcome, blaze_machine::Perform::Stopped(_)) {
+                *in_cleanup = true;
+            }
+            deliver(outcome)
+        })
     }
 }
 
@@ -2305,10 +2321,10 @@ mod drive_machine_tests {
         impl blaze_machine::Handler<BorrowRead> for ScratchHandler<'_> {
             type Error = u32;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                _request: BorrowRead,
-                deliver: impl FnOnce(blaze_machine::Perform<&'_ [u8]>) -> Out,
+                #[blaze::consumes] _request: BorrowRead,
+                #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<&'_ [u8]>) -> Out,
             ) -> Result<Out, Self::Error> {
                 match self.stop {
                     Some(stopped) => Ok(deliver(blaze_machine::Perform::Stopped(stopped))),

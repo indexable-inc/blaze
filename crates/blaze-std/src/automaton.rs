@@ -505,8 +505,7 @@ fn teddy_skip_root(
     let four = Simd::<u8, 16>::splat(4);
 
     // 64-byte unrolled loop: 1 `umaxv`/OR reduction per 64 bytes saturating all NEON pipes.
-    let (chunks64, _) = haystack[pos..].as_chunks::<64>();
-    for block in chunks64 {
+    for block in haystack[pos..].chunks_exact(64) {
         let c0 = Simd::<u8, 16>::from_slice(&block[0..16]);
         let c1 = Simd::<u8, 16>::from_slice(&block[16..32]);
         let c2 = Simd::<u8, 16>::from_slice(&block[32..48]);
@@ -532,9 +531,8 @@ fn teddy_skip_root(
     }
 
     // 16-byte tail skip.
-    let (chunks16, _) = haystack[pos..].as_chunks::<16>();
-    for block in chunks16 {
-        let c = Simd::<u8, 16>::from_array(*block);
+    for block in haystack[pos..].chunks_exact(16) {
+        let c = Simd::<u8, 16>::from_slice(block);
         let h = lo_tbl.swizzle_dyn(c & nibble) & hi_tbl.swizzle_dyn(c >> four);
         if h.reduce_or() == 0 {
             pos += 16;

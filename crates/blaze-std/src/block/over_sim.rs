@@ -151,7 +151,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
             op: BlockOp::Open,
             kind: BlockKind::Shape(ShapeError::Logical { logical: shape.logical }),
         })?;
-        if !logical.divides(BlockSize::PAGE) || !shape.bytes().is_multiple_of(PAGE_BYTES as u64) {
+        if !logical.divides(BlockSize::PAGE) || shape.bytes() % PAGE_BYTES as u64 != 0 {
             return Err(BlockError {
                 device: dir_name,
                 range: None,

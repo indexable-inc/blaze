@@ -132,7 +132,7 @@ fn answer(server: Server, first: u64, last: u64) -> Vec<u8> {
         Server::Stalls => b"HTTP/1.1 206 Partial\r\ncontent-ra".to_vec(),
         Server::ClosesEarly => {
             let mut wire = ranged("206 Partial", first, last, len, &bytes(first, last));
-            wire.truncate(wire.len() - (len as usize).div_ceil(2));
+            wire.truncate(wire.len() - crate::chunks_for(len as usize, 2));
             wire
         }
         Server::WrongRange => ranged("206 Partial", first + 1, last + 1, len, &bytes(first + 1, last + 1)),
