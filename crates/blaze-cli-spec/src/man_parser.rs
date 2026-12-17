@@ -3,7 +3,10 @@
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, replace_linear};
 
-use crate::help_parser::{deduplicate, strip_ansi_and_overstrike_in};
+use crate::help_parser::{
+    deduplicate, is_valid_short_flag, split_inline_value, split_spec_and_desc,
+    strip_ansi_and_overstrike_in,
+};
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec, literal_name};
 
 /// Parse Fish `complete -c <cmd> -s <short> -l <long> -d '<desc>'` text in `alloc`.
@@ -29,37 +32,40 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
         let mut desc = "";
         let mut sub_arg: Option<&str> = None;
         let mut is_top_subcmd_cond = false;
+        let mut incomplete = false;
 
         let mut words = tokens.iter().skip(1).map(|token| token.as_str());
         while let Some(option) = words.next() {
+            let mut next_value = || {
+                let value = words.next();
+                incomplete |= value.is_none();
+                value
+            };
             match option {
                 "-c" | "--command" => {
                     has_command = true;
-                    matches_command |= words.next() == Some(cmd);
+                    matches_command |= next_value() == Some(cmd);
                 }
                 "-s" | "--short-option" => {
-                    if let Some(s) = words.next().filter(|s| {
+                    if let Some(s) = next_value().filter(|s| {
                         *s == "?" || (s.len() == 1 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric))
                     }) {
                         short = Some(s);
                     }
                 }
                 "-l" | "--long-option" | "-o" | "--old-option" => {
-                    if let Some(l) = words.next().filter(|l| literal_name(l)) {
+                    if let Some(l) = next_value().filter(|l| !l.starts_with('-') && literal_name(l)) {
                         let prefix = if matches!(option, "-o" | "--old-option") { "-" } else { "--" };
                         long = Some((prefix, l));
                     }
                 }
                 "-d" | "--description" => {
-                    let Some(value) = words.next() else { break };
+                    let Some(value) = next_value() else { break };
                     desc = value;
                 }
-                "-a" | "--arguments" => {
-                    let Some(value) = words.next() else { break };
-                    sub_arg = Some(value);
-                }
+                "-a" | "--arguments" => sub_arg = next_value(),
                 "-n" | "--condition" => {
-                    let Some(condition) = words.next() else { break };
+                    let Some(condition) = next_value() else { break };
                     nested |= condition.contains("__fish_seen_subcommand_from");
                     is_top_subcmd_cond |= condition.contains("__fish_use_subcommand");
                 }
@@ -72,7 +78,7 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
             }
         }
 
-        if nested || (has_command && !matches_command) {
+        if incomplete || nested || (has_command && !matches_command) {
             tokens.drop_with_alloc_elems(alloc);
             continue;
         }
@@ -132,11 +138,7 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
         }
 
         if in_options && (3..=10).contains(&indent) && trimmed.starts_with('-') {
-            let (flag_chunk, inline_desc) = if let Some((chunk, desc)) = trimmed.split_once("  ") {
-                (chunk, desc.trim())
-            } else {
-                (trimmed, "")
-            };
+            let (flag_chunk, inline_desc) = split_spec_and_desc(trimmed);
             let desc_str = if !inline_desc.is_empty() {
                 inline_desc
             } else if let Some(&next) = lines.as_slice().get(i + 1) {
@@ -160,21 +162,21 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 if tok.is_empty() {
                     continue;
                 }
-                let flag = tok.split_once('=').map_or(tok, |(name, _)| name);
+                let (flag, hint) = split_inline_value(tok);
                 if let Some(name) = flag.strip_prefix("--") {
                     if !name.is_empty()
+                        && !name.starts_with('-')
                         && name.len() <= 48
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                         && long.is_none()
                     {
                         long = Some(flag);
+                        value_hint = value_hint.or(hint);
                     }
-                } else if let Some(rest) = tok.strip_prefix('-') {
-                    if rest.len() == 1
-                        && rest.chars().all(|c| c.is_ascii_alphanumeric())
-                        && short.is_none()
-                    {
-                        short = Some(tok);
+                } else if tok.starts_with('-') {
+                    if is_valid_short_flag(flag) && short.is_none() {
+                        short = Some(flag);
+                        value_hint = value_hint.or(hint);
                     }
                 } else if value_hint.is_none()
                     && (tok.starts_with('<')
@@ -360,7 +362,7 @@ fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
                 out.push(replace_linear(&mut cur, String::new()));
                 started = false;
             }
-        } else if ch == '#' && !started {
+        } else if (ch == '#' && !started) || matches!(ch, ';' | '|' | '&') {
             break;
         } else {
             cur.push(ch);
@@ -385,6 +387,30 @@ mod tests {
     use blaze_own::{DropWith, Erased, Inline};
 
     use super::*;
+
+    #[test]
+    fn fish_stops_at_command_boundaries_and_rejects_missing_values() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let fish = "complete -c fd -l bad -d\ncomplete -c fd -l missing -n\ncomplete -c fd -l ok -d 'a;b'; complete -c other -l wrong";
+        let spec = parse_fish_completions_in("fd", fish, alloc);
+        assert_eq!(spec.flags.len(), 1);
+        assert_eq!(spec.flags[0].long.as_deref(), Some("--ok"));
+        assert_eq!(spec.flags[0].description.as_str(), "a;b");
+    }
+
+    #[test]
+    fn man_tab_separates_description_from_flags() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let spec = parse_man_output_in("tool", "OPTIONS\n    --output=FILE\tSee -x for details", alloc);
+        assert_eq!(spec.flags.len(), 1);
+        assert!(spec.flags[0].short.is_none());
+        assert_eq!(spec.flags[0].value_hint.as_deref(), Some("FILE"));
+        assert_eq!(spec.flags[0].description.as_str(), "See -x for details");
+        let aliases = parse_man_output_in("tool", "OPTIONS\n    -o,\t--output=FILE\tWrite", alloc);
+        assert_eq!(aliases.flags[0].short.as_deref(), Some("-o"));
+        assert_eq!(aliases.flags[0].long.as_deref(), Some("--output"));
+        assert_eq!(aliases.flags[0].description.as_str(), "Write");
+    }
 
     #[test]
     fn parses_fish_and_man_no_std() {

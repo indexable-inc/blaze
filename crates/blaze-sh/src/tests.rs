@@ -502,6 +502,33 @@ fn host_requests_see_line_local_cwd_and_path_until_catch_rolls_back() {
 }
 
 #[test]
+fn invalid_host_paths_and_wrong_lookup_replies_fail_the_line() {
+    let a = alloc();
+    for invalid in ["", "/work/\0src"] {
+        let mut cd = Machine::new("cd src", base_state());
+        assert!(matches!(cd.step(), Step::Need(Request::ChangeDir { .. })));
+        let path = Scoped::new(with alloc = a { String::from_str(invalid) }, a);
+        cd.answer(Answer::ChangedDir(path));
+        let Step::Done(out) = cd.step() else { panic!("expected cd failure") };
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+        assert_eq!(out.state.get_env("PWD"), Some("/work"));
+        assert_eq!(out.state.get_env("OLDPWD"), None);
+
+        let mut which = Machine::new("which example", base_state());
+        assert!(matches!(which.step(), Step::Need(Request::Which { .. })));
+        let path = Scoped::new(with alloc = a { String::from_str(invalid) }, a);
+        which.answer(Answer::FoundPath(Some(path)));
+        let Step::Done(out) = which.step() else { panic!("expected lookup failure") };
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+    }
+    let mut which = Machine::new("which example", base_state());
+    assert!(matches!(which.step(), Step::Need(Request::Which { .. })));
+    which.answer(Answer::Ok);
+    let Step::Done(out) = which.step() else { panic!("expected lookup failure") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+}
+
+#[test]
 fn host_error_status_survives_rollback_and_is_visible_in_the_next_line() {
     let state = EngineState::new("/work", &[("PWD", "/stale"), ("LAST_EXIT", "stale")], alloc());
     let mut machine = Machine::new("$env.X = 3; ^missing", state.fork());
@@ -842,6 +869,10 @@ fn rust_operators_reach_the_host_as_one_cell() {
         r##"r#" } |> .match "# |> f"##,
         r"('\\', '{', '\'', '}') /* { /* |> */ } */ |> f",
         "x |> f(\n [1, 2], // )\n 3)",
+        "comptime fn Partial(comptime T: Type)\n -> Type // body follows\n { T }",
+        "comptime // modifier\n fn Partial(T: Type) -> Type\n { T }",
+        "comptime\n // modifier\n /* nested /* note */ */ fn Id(T: type) -> type\n { T }",
+        "pub comptime /* type */ fn Identity(\n T: type\n) -> type\n { T }",
     ] {
         for (prefix, suffix) in [("rust { ", " }"), (":rs ", "")] {
             let mut src = StdString::from(prefix);
@@ -858,6 +889,59 @@ fn rust_operators_reach_the_host_as_one_cell() {
             }), "{src}");
         }
     }
+}
+
+#[test]
+fn comptime_header_waits_for_body_without_swallowing_the_next_command() {
+    use crate::lex::TokKind;
+
+    for src in [
+        ":rs comptime fn", ":rs comptime fn Partial(", ":rs comptime fn(T: type)",
+        ":rs comptime fn Partial(T: Type) ->", ":rs comptime fn Partial(T: Type) -> Type /* { */",
+        ":rs comptime fn Partial(T: Type) -> Type\n { T |> f.match { x =>",
+    ] {
+        assert!(is_incomplete(src), "{src}");
+        assert_eq!(crate::lex::tokenize(src, alloc()).unwrap_err().kind, ErrorKind::Lex);
+    }
+    for src in [":rs comptime fn_name()", ":rs notcomptime fn", ":rs \"comptime fn\"", ":rs // comptime fn"] {
+        assert!(!is_incomplete(src), "{src}");
+    }
+    let src = ":rs comptime fn Partial(T: Type) -> Type\r\n { T }\r\necho 1";
+    let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+    assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
+        if code.as_str() == "comptime fn Partial(T: Type) -> Type\r\n { T }"));
+    assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
+    let tokens = crate::lex::tokenize(":rs comptime\n //bin/echo hello", alloc()).unwrap();
+    assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
+        if code.as_str() == "comptime"));
+    assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
+}
+
+#[test]
+fn malformed_rust_reply_preserves_history_and_next_cell_recovers() {
+    let mut host = FakeHost::new();
+    let prior = host.run(":rs first()", base_state());
+    let a = prior.state.alloc();
+    let mut machine = Machine::new("$env.X = 3; :rs broken()", prior.state);
+    assert!(matches!(machine.step(), Step::Need(Request::EvalRust { .. })));
+    machine.answer(Answer::Rust(RustEvalResult {
+        ok: true,
+        output_json: Some(Scoped::new(with alloc = a { String::from_str("[1,") }, a)),
+        stdout: Scoped::new(String::new(), a),
+        stderr: Scoped::new(String::new(), a),
+        compile_ms: 0,
+        run_ms: 0,
+    }));
+    let Step::Done(out) = machine.step() else { panic!("expected invalid JSON failure") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format));
+    assert_eq!(out.state.get_env("X"), None);
+    assert_eq!(out.state.rust_cells.len(), 1);
+    assert_eq!(out.state.last_exit, 1);
+    let next = host.run(":rs next()", out.state);
+    assert_eq!((next.exit_code, next.state.last_exit), (0, 0));
+    assert_eq!(next.state.rust_cells.len(), 2);
+    assert_eq!(host.rust_calls[1].0.len(), 1);
+    assert_eq!(host.rust_calls[1].0[0], "first()");
 }
 
 #[test]

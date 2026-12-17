@@ -314,7 +314,7 @@ pub(crate) struct Tok<'a> {
 pub(crate) struct TokenIter<'a> {
     src: &'a str,
     pos: usize,
-    unterminated: bool,
+    pub(crate) unterminated: bool,
 }
 
 impl<'a> TokenIter<'a> {
@@ -376,7 +376,7 @@ impl<'a> TokenIter<'a> {
             }
             self.pos += 1;
         }
-        self.unterminated = quote == b'"';
+        self.unterminated = true;
     }
 
     fn try_scan_raw_string(&mut self, start: usize) -> Option<Tok<'a>> {
@@ -481,7 +481,9 @@ impl<'a> Iterator for TokenIter<'a> {
         }
 
         if ch == b'\'' {
-            if b.get(start + 1) == Some(&b'\\') {
+            // An apostrophe alone or before ASCII punctuation, space or a digit
+            // cannot start a lifetime. Keep non-ASCII lifetime names possible.
+            if !b.get(start + 1).is_some_and(|&c| is_ident_start(c) || !c.is_ascii()) {
                 self.pos = start + 1;
                 self.scan_quoted_string(b'\'');
                 return Some(Tok {
@@ -646,7 +648,7 @@ pub(crate) fn canonical_token_text(src: &str) -> CompactString using alloc: Allo
 // Snippet classification
 // ---------------------------------------------------------------------------
 
-/// Whether a cell still needs a closing delimiter, string, comment, pipe operand or match arms.
+/// Whether a cell still needs a delimiter, literal, comment, pipe operand, arms or type function body.
 /// Inspect significant tokens only, so comments can follow an unfinished operator.
 pub fn needs_continuation(raw: &str) -> bool {
     let src = raw.trim_start();
@@ -658,8 +660,16 @@ pub fn needs_continuation(raw: &str) -> bool {
     let mut closers = [0u8; 256];
     let mut depth = 0usize;
     let (mut previous, mut last) = ("", "");
+    let mut comptime_header = false;
     let mut tokens = TokenIter::new(src);
     for token in tokens.by_ref() {
+        if depth == 0 {
+            if last == "comptime" && token.text == "fn" {
+                comptime_header = true;
+            } else if matches!(token.text, "{" | ";") {
+                comptime_header = false;
+            }
+        }
         match token.kind {
             TokKind::OpenDelim => {
                 if let Some(slot) = closers.get_mut(depth) {
@@ -685,7 +695,7 @@ pub fn needs_continuation(raw: &str) -> bool {
         }
         (previous, last) = (last, token.text);
     }
-    tokens.unterminated || depth != 0 || last == "|>"
+    tokens.unterminated || depth != 0 || comptime_header || last == "|>"
         || (last == "match" && matches!(previous, "." | "|>"))
 }
 
@@ -931,6 +941,7 @@ fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
     while let Some(tok) = toks.get(i) {
         match tok.text {
             "async" | "unsafe" | "default" => i += 1,
+            "comptime" if toks.get(i + 1).is_some_and(|t| t.text == "fn") => i += 1,
             "const" => {
                 if toks.get(i + 1).is_some_and(|t| matches!(t.text, "fn" | "unsafe" | "extern")) {
                     i += 1;

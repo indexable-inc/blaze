@@ -2583,7 +2583,12 @@ fn builtin_which<'a>(
             table.push_row_values(&row);
         } else {
             let ans = eval.request(Request::Which { name: Scoped::new(String::from_str(name.as_str()), alloc) }, *s)?;
-            if let Answer::FoundPath(Some(found)) = ans {
+            let Answer::FoundPath(path) = ans else {
+                return Err(Control::Error(ShellError::new(
+                    ErrorKind::Io, *s, "unexpected host answer for `which`", alloc,
+                )));
+            };
+            if let Some(found) = path {
                 let row = [
                     Value::string(name.as_str(), alloc),
                     Value::string(found.as_str(), alloc),

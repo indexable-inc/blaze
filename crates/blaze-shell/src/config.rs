@@ -1,6 +1,6 @@
 //! Thin OS host driver over the `#![no_std]` sans-IO [`blaze_shell_config`] crate:
 //! resolves `$XDG_CONFIG_HOME/blaze-shell/config.toml` (or `~/.config/blaze-shell/config.toml`),
-//! writes the starter config on first launch, and hot-reloads on `(mtime, len)` change.
+//! writes the starter config on first launch, and hot-reloads changed files.
 
 use core::cell::RefCell;
 use std::collections::HashMap;
@@ -118,18 +118,49 @@ fn publish_file(
     }
 }
 
-/// Load `~/.config/blaze-shell/config.toml` into `Alloc::global()`, cached thread-locally by
-/// `(path, mtime, len)` so edits hot-reload immediately with zero lock contention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn config_stamp(path: &Path) -> io::Result<Option<ConfigStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let m = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !m.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(Some(ConfigStamp {
+        modified: m.modified()?,
+        len: m.len(),
+        // Atomic saves can preserve both the modification time and length.
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    }))
+}
+
+/// Cache each config thread-locally, retaining the last valid settings across failed edits.
 pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
+    load_path(config_path(home))
+}
+
+fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
     struct CacheEntry {
-        stamp: Option<(SystemTime, u64)>,
+        stamp: Option<ConfigStamp>,
         cfg: Rc<UserConfig<'static>>,
     }
     thread_local! {
         static CACHE: RefCell<HashMap<PathBuf, CacheEntry>> = RefCell::new(HashMap::new());
     }
 
-    let path = config_path(home);
     // A missing or relative HOME must never source command abbreviations from the cwd.
     if !path.is_absolute() {
         return Rc::new(UserConfig::empty_in(Alloc::global()));
@@ -144,15 +175,8 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
         let _ = writeln!(io::stderr(), "blaze-shell: cannot load {}: {err}", path.display());
         last_valid()
     };
-    let stamp = match fs::metadata(&path) {
-        Ok(m) if !m.is_file() => {
-            return read_failed(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-        }
-        Ok(m) => match m.modified() {
-            Ok(time) => Some((time, m.len())),
-            Err(err) => return read_failed(err),
-        },
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+    let stamp = match config_stamp(&path) {
+        Ok(stamp) => stamp,
         Err(err) => return read_failed(err),
     };
 
@@ -168,8 +192,20 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
     const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
     let rc = match stamp {
         None => Rc::new(UserConfig::empty_in(alloc)),
-        Some(_) => match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
-            Ok(s) => match UserConfig::parse_in(&s, alloc) {
+        Some(before) => {
+            let s = match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
+                Ok(s) => s,
+                Err(err) => return read_failed(err),
+            };
+            // Retry on the next redraw if a concurrent save invalidated this read.
+            match config_stamp(&path) {
+                Ok(after) if after == stamp && u64::try_from(s.len()) == Ok(before.len) => {}
+                Ok(_) => return read_failed(io::Error::new(
+                    io::ErrorKind::Interrupted, "config changed while reading",
+                )),
+                Err(err) => return read_failed(err),
+            }
+            match UserConfig::parse_in(&s, alloc) {
                 Ok(cfg) => Rc::new(cfg),
                 Err(error) => {
                     let _ = writeln!(io::stderr(), "blaze-shell: cannot parse {}: {}", path.display(), error.display(&s));
@@ -180,11 +216,8 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
                     }
                     last_valid()
                 }
-            },
-            // Even NotFound can be transient between stat and open. Never
-            // associate a failed read with the previously observed stamp.
-            Err(err) => return read_failed(err),
-        },
+            }
+        }
     };
     CACHE.with(|c| {
         let mut map = c.borrow_mut();
@@ -200,6 +233,36 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_recovers_from_bad_edit_with_same_size_and_mtime() -> io::Result<()> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("blaze-reload-{}-{nanos}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("config.toml");
+        fs::write(&path, "[editor]\nauto_popup = true\n")?;
+        let original = load_path(path.clone());
+        assert!(original.auto_popup);
+        // Use a whole second so setting the same mtime survives Unix timestamp rounding.
+        let mtime = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"[editor]\nauto_popup = [oops\n")?;
+        file.set_modified(mtime)?;
+        drop(file);
+        let bad = fs::metadata(&path)?;
+        assert!(Rc::ptr_eq(&load_path(path.clone()), &original));
+        publish_file(&path, Publication::Replace, |file| {
+            file.write_all(b"[editor]\nauto_popup = false\n")?;
+            file.set_modified(mtime)
+        })?;
+        let saved = fs::metadata(&path)?;
+        assert_eq!(saved.len(), bad.len());
+        assert_eq!(saved.modified()?, bad.modified()?);
+        assert!(!load_path(path.clone()).auto_popup);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
 
     #[test]
     fn only_absolute_xdg_config_overrides_home() {

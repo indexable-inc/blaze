@@ -327,13 +327,14 @@ impl McpCore {
             }),
         };
 
+        let only_meta = || match params {
+            None => true,
+            Some(p) => p.as_map().is_some_and(|m| m.iter().all(|(k, _)| k == "_meta")),
+        };
+
         // Notifications have no `id` and MUST NEVER receive a reply per JSON-RPC 2.0.
         let Some(req_id) = id else {
-            let only_meta = match params {
-                None => true,
-                Some(p) => p.as_map().is_some_and(|m| m.iter().all(|(k, _)| k == "_meta")),
-            };
-            if method == "notifications/initialized" && only_meta && valid_meta {
+            if method == "notifications/initialized" && only_meta() && valid_meta {
                 self.initialized = true;
             }
             return Step::NoReply;
@@ -364,20 +365,22 @@ impl McpCore {
             "initialize" => {
                 if let Some(p) = params {
                     let valid = p.as_map().is_some_and(|fields| {
-                        fields.get("protocolVersion").map_or(true, protocol_string)
-                            && fields.get("capabilities").map_or(true, |v| v.as_map().is_some())
-                            && fields.get("clientInfo").map_or(true, |v| {
-                                v.as_map().is_some_and(|info| {
-                                    info.get("name").map_or(true, protocol_string)
-                                        && info.get("version").map_or(true, protocol_string)
-                                })
-                            })
+                        fields.iter().all(|(key, value)| match key {
+                            "protocolVersion" => protocol_string(value),
+                            "capabilities" => value.as_map().is_some(),
+                            "clientInfo" => value.as_map().is_some_and(|info| {
+                                info.get("name").map_or(true, protocol_string)
+                                    && info.get("version").map_or(true, protocol_string)
+                            }),
+                            "_meta" => valid_meta,
+                            _ => false,
+                        })
                     });
                     if !valid {
                         let reply = encode_error_in(
                             &req_id,
                             ERR_INVALID_PARAMS,
-                            "invalid params: expected an initialize object with valid protocolVersion, capabilities and clientInfo fields",
+                            "invalid params: initialize accepts only protocolVersion, capabilities, clientInfo and _meta with valid types",
                         );
                         req_id.free();
                         return Step::Reply(reply);
@@ -390,16 +393,14 @@ impl McpCore {
                 Step::Reply(reply)
             }
             "ping" => {
-                if let Some(p) = params {
-                    if !matches!(p, Value::Map(_)) {
-                        let reply = encode_error_in(
-                            &req_id,
-                            ERR_INVALID_PARAMS,
-                            "invalid params: `ping` params must be an object",
-                        );
-                        req_id.free();
-                        return Step::Reply(reply);
-                    }
+                if !only_meta() {
+                    let reply = encode_error_in(
+                        &req_id,
+                        ERR_INVALID_PARAMS,
+                        "invalid params: `ping` params must be an object containing only optional _meta",
+                    );
+                    req_id.free();
+                    return Step::Reply(reply);
                 }
                 let empty = Value::Map(Map::new_in(alloc));
                 let reply = encode_result_in(&req_id, &empty);

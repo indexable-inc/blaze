@@ -1096,8 +1096,8 @@ fn rs_shorthand(src: &str, pos: usize) -> bool {
     src.get(pos..).is_some_and(|s| s.starts_with(":rs ") || s.starts_with(":rs\t"))
 }
 
-fn starts_match_keyword(src: &str) -> bool {
-    src.strip_prefix("match").is_some_and(|tail| {
+fn starts_rust_keyword(src: &str, keyword: &str) -> bool {
+    src.strip_prefix(keyword).is_some_and(|tail| {
         !tail.chars().next().is_some_and(|c| c == '_' || c.is_alphanumeric())
     })
 }
@@ -1136,13 +1136,27 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
     let mut expected = [b'}'; MAX_RUST_BRACE_DEPTH];
     let mut needs_rhs = false;
     let mut after_dot = false;
+    let mut after_comptime = false;
+    let mut modifier_break = None;
+    let mut needs_body = false;
 
-    while let Some(&b) = bytes.get(i) {
+    'cell: while let Some(&b) = bytes.get(i) {
         if line && b.is_ascii_whitespace() {
-            if matches!(b, b'\n' | b'\r') && depth == 0 && !needs_rhs {
+            if matches!(b, b'\n' | b'\r') && depth == 0 && !needs_rhs && !needs_body && modifier_break.is_none() {
+                // Comments may separate the modifier from fn across lines. Remember
+                // the command boundary until the next significant token confirms it.
+                if after_comptime && src.get(i..).is_some_and(|tail| {
+                    let next = tail.trim_start();
+                    next.starts_with("//") || next.starts_with("/*")
+                }) {
+                    modifier_break = Some(i);
+                    i += 1;
+                    continue;
+                }
                 if let Some(next) = src.get(i..).map(str::trim_start).filter(|s| {
                     // A shell field path such as `.match.name` is a separate command.
-                    s.starts_with("|>") || s.strip_prefix(".match").is_some_and(|rest| {
+                    (after_comptime && starts_rust_keyword(s, "fn"))
+                        || s.starts_with("|>") || s.strip_prefix(".match").is_some_and(|rest| {
                         let rest = rest.trim_start();
                         rest.is_empty() || rest.starts_with('{')
                             || rest.starts_with("//") || rest.starts_with("/*")
@@ -1173,6 +1187,9 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
             while i < bytes.len() && cdepth > 0 {
                 if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                     if cdepth >= MAX_RUST_BRACE_DEPTH {
+                        if modifier_break.is_some() {
+                            break 'cell;
+                        }
                         return RustBlockScan::DepthExceeded(Span::from_usize(i, i + 2));
                     }
                     cdepth += 1;
@@ -1185,6 +1202,9 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
                 }
             }
             if cdepth > 0 {
+                if modifier_break.is_some() {
+                    break;
+                }
                 return RustBlockScan::Unclosed;
             }
             continue;
@@ -1192,6 +1212,27 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
 
         // Only significant Rust tokens decide whether a shorthand line continues.
         if line {
+            // A balanced parameter list or return type does not end a function.
+            // Only a top-level body (or terminating semicolon) ends its header.
+            if depth == 0 {
+                if after_comptime && src.get(i..).is_some_and(|s| starts_rust_keyword(s, "fn")) {
+                    modifier_break = None;
+                    needs_body = true;
+                } else if modifier_break.is_some() {
+                    break;
+                } else if matches!(b, b'{' | b';') {
+                    needs_body = false;
+                }
+                after_comptime = b == b'c' && !after_dot
+                    && !src.get(..i).and_then(|s| s.chars().next_back())
+                        .is_some_and(|c| c == '_' || c == '#' || c.is_alphanumeric())
+                    && src.get(i..).is_some_and(|s| starts_rust_keyword(s, "comptime"));
+                if after_comptime {
+                    needs_rhs = false;
+                    i += "comptime".len();
+                    continue;
+                }
+            }
             if b == b'|' && bytes.get(i + 1) == Some(&b'>') {
                 needs_rhs = true;
                 after_dot = false;
@@ -1199,7 +1240,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
                 continue;
             }
             // A pipe can also supply the scrutinee directly: `x |> match { ... }`.
-            if (after_dot || needs_rhs) && src.get(i..).is_some_and(starts_match_keyword) {
+            if (after_dot || needs_rhs) && src.get(i..).is_some_and(|s| starts_rust_keyword(s, "match")) {
                 needs_rhs = true;
                 after_dot = false;
                 i += 5;
@@ -1340,7 +1381,9 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
         i += 1;
     }
 
-    if line && depth == 0 && !needs_rhs {
+    if let Some(end) = modifier_break {
+        RustBlockScan::Closed { body_start, body_end: end, close_end: end }
+    } else if line && depth == 0 && !needs_rhs && !needs_body {
         RustBlockScan::Closed { body_start, body_end: i, close_end: i }
     } else {
         RustBlockScan::Unclosed
@@ -1351,7 +1394,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
 /// in the interactive shell editor:
 /// - unclosed `{`, `[`, or `(`,
 /// - unclosed `"..."`, `'...'`, `r#'...'#`, or `rust { ... }`,
-/// - unfinished `:rs` delimiters, `|>` or postfix `.match`,
+/// - unfinished `:rs` delimiters, `comptime fn` headers, `|>` or postfix `.match`,
 /// - or ends with a trailing `|` or `\` (ignoring trailing spaces/tabs/comments).
 pub fn is_incomplete(src: &str) -> bool {
     // Once full, the editor must submit the input so the lexer can diagnose it.

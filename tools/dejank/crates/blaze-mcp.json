@@ -104,6 +104,16 @@
         "crates/blaze-mcp/src/lib.rs",
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P1",
+      "summary": "Reject unknown initialize and ping parameters before changing MCP state.",
+      "mechanism": "Validate each initialize parameter by name and type, and share the metadata-only parameter rule between ping and the initialized notification. Cover duplicate keys, truncated frames, trailing JSON and next-request recovery.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -125,6 +135,7 @@
     "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API.",
     "H392 Removed unused RequestId::clone_in, updated the Target constructor caller and retained the writer failure category. DataVec and DataString serve blaze-data and blaze-json. Kept externally used stdio APIs. No blaze-std dependency.",
     "H413 An explicit 2024 selection wins. Later omitted editions preserve the session setting. Structured tool errors retain diagnostics and partial values.",
-    "H444 Static review. Reviewed #4277 step and evaluation responses through blaze-tool-mcp. The driver forwards the optional edition and releases the response after borrowing it. Partial output and failure diagnostics remain distinct. No source fix or edition regression identified. No direct blaze-std dependency."
+    "H444 Static review. Reviewed #4277 step and evaluation responses through blaze-tool-mcp. The driver forwards the optional edition and releases the response after borrowing it. Partial output and failure diagnostics remain distinct. No source fix or edition regression identified. No direct blaze-std dependency.",
+    "H465 Static review. The stdio driver already drains oversized lines and rejects incomplete frames. The core retains strict JSON decoding, preserves valid request IDs on parameter errors and leaves metadata and capability extensions open."
   ]
 }

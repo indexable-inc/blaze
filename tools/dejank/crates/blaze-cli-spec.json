@@ -107,6 +107,18 @@
       "files": [
         "crates/blaze-cli-spec/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P2",
+      "summary": "Reject malformed completion rows and keep parser input within command and description boundaries.",
+      "mechanism": "Validate cached flag and subcommand roles, require a single array of objects when a provider supplies results, discard incomplete Fish options and stop at unquoted command separators. Share attached value and tab-delimited description handling between help and man pages.",
+      "files": [
+        "crates/blaze-cli-spec/src/codec.rs",
+        "crates/blaze-cli-spec/src/help_parser.rs",
+        "crates/blaze-cli-spec/src/man_parser.rs",
+        "crates/blaze-cli-spec/src/remote.rs"
+      ]
     }
   ],
   "open": [],
@@ -127,6 +139,7 @@
     "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment.",
     "H392 Man summaries use bstd truncation. Kept the help parser's tab, newline and backspace handling because terminal sanitization removes them. Containers already use cap. CLI and tool callers retain their public signatures.",
     "H413 The default applies per invocation, including named sessions. No Pack 3–4 helper fits this no_std parser with default features disabled. The help parser needs tabs, newlines and overstrike handling that terminal sanitization would remove.",
-    "H444 Static review. The 2024 dependency exports bstd. The CLI, tools, shell and scripts consume the same blaze_app CommandSpec and BLAZE_APP. H426 must change edition, delete the blaze-std dependency (Cli 9) and change executable bstd:: paths to std:: (Cli 8) together in blaze_app.rs, man_parser.rs and remote.rs. With #![no_std], explicitly bind the edition library via extern crate std in lib.rs. Preserve diagnostic string literals. The mixed paths in blaze-site-gen do not establish a second extern name. #4277 defaults and overrides use the existing parse_in signature."
+    "H444 Static review. The 2024 dependency exports bstd. The CLI, tools, shell and scripts consume the same blaze_app CommandSpec and BLAZE_APP. H426 must change edition, delete the blaze-std dependency (Cli 9) and change executable bstd:: paths to std:: (Cli 8) together in blaze_app.rs, man_parser.rs and remote.rs. With #![no_std], explicitly bind the edition library via extern crate std in lib.rs. Preserve diagnostic string literals. The mixed paths in blaze-site-gen do not establish a second extern name. #4277 defaults and overrides use the existing parse_in signature.",
+    "H465 Static review only. Added regression cases for cache field roles, partial result arrays, attached option hints, Fish command boundaries and tab-separated man descriptions. Retained ripgrep's -. alias, comma-separated aliases across tabs, single-dash Fish old options and provider messages without results."
   ]
 }

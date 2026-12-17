@@ -553,6 +553,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         if let Some((answer, failure_code, bytes)) = answers.get(self.answer_cursor) {
             self.answer_cursor += 1;
             self.charge_bytes(*bytes, span)?;
+            if let Answer::ChangedDir(path) | Answer::FoundPath(Some(path)) = answer {
+                if path.as_str().is_empty() || path.as_str().contains('\0') {
+                    return Err(Control::Error(ShellError::new(
+                        ErrorKind::Io, span, "empty path or embedded NUL in host reply", self.alloc,
+                    )));
+                }
+            }
             let ans = answer.clone();
             if let Answer::Err(mut err) = ans {
                 self.state.last_exit = *failure_code;
@@ -2754,12 +2761,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             };
             return Err(Control::Error(ShellError::new(ErrorKind::RustCell, span, msg, alloc)));
         }
-        self.state.push_rust_cell(code);
-        if let Some(json_out) = &res.output_json {
-            from_json_bytes(json_out.as_str().as_bytes(), span, alloc).map_err(Control::Error)
+        let value = if let Some(json_out) = &res.output_json {
+            from_json_bytes(json_out.as_str().as_bytes(), span, alloc).map_err(Control::Error)?
         } else {
-            Ok(Value::string(res.stdout.as_str(), alloc))
-        }
+            Value::string(res.stdout.as_str(), alloc)
+        };
+        self.state.push_rust_cell(code);
+        Ok(value)
     }
 }
 

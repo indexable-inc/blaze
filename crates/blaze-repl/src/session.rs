@@ -25,7 +25,7 @@ use crate::state::{
     swap_survivor,
 };
 use crate::syntax::{
-    MetaCommand, ReplDefKey, Snippet, TokKind, TokenIter, canonical_token_text, classify_snippet,
+    ItemKind, MetaCommand, ReplDefKey, Snippet, TokKind, TokenIter, canonical_token_text, classify_snippet,
     infer_rhs_type_hint, infer_var_accesses, needs_continuation,
 };
 use crate::{ReplEdition, ReplError};
@@ -472,9 +472,11 @@ impl ReplSession {
                     self.items.len().saturating_add(1).min(crate::MAX_PREALLOC),
                 );
                 let mut replaced = false;
+                let mut affects_layout = defines_type(key.kind, src.as_str());
                 let new_hash = hash_item_tokens(src.as_str());
                 for item in self.items.iter() {
                     if item.key.kind == key.kind && item.key.name.as_str() == key.name.as_str() {
+                        affects_layout |= defines_type(item.key.kind, item.src.as_str());
                         cand_items.push(
                             ItemEntry {
                                 key: key.clone_in(),
@@ -500,7 +502,7 @@ impl ReplSession {
                 }
 
                 let mut stale_var_names = CompactVec::new();
-                if key.kind.affects_type_layout() {
+                if affects_layout {
                     let definitions = type_definitions(cand_items.as_slice());
                     for var in self.vars.iter() {
                         let expected = indexed_layout_hash(var.ty_text.as_str(), &definitions);
@@ -716,12 +718,13 @@ impl ReplSession {
             Snippet::Item { key, src } => {
                 var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
-                let affects_layout = key.kind.affects_type_layout();
+                let mut affects_layout = defines_type(key.kind, src.as_str());
                 let self_hash = hash_item_tokens(src.as_str());
                 let entry = ItemEntry { key, src, self_hash, defined_turn: next_turn };
 
                 if let Some(item) = self.items.as_mut_slice().iter_mut().find(|it| it.key == entry.key) {
                     let old = replace_linear(item, entry);
+                    affects_layout |= defines_type(old.key.kind, old.src.as_str());
                     old.free();
                 } else {
                     self.items.push(entry);
@@ -928,7 +931,7 @@ fn hash_item_tokens(src: &str) -> [u8; 32] using alloc: Alloc<'_> {
 }
 
 /// Compute a deterministic 32-byte BLAKE3 layout hash for `ty_text`, transitively incorporating
-/// the canonical token hashes of every session-defined `struct`/`enum`/`type` referenced by
+/// the canonical token hashes of every session-defined type or type function referenced by
 /// `ty_text` (and their referenced types, cycle-safe via a visited set).
 pub fn compute_type_layout_hash(
     ty_text: &str,
@@ -940,12 +943,34 @@ pub fn compute_type_layout_hash(
     digest
 }
 
+// Type functions share the function replacement key with ordinary functions.
+// Ignore tokens inside attributes and restricted visibility before the declaration.
+fn defines_type(kind: ItemKind, src: &str) -> bool {
+    if kind != ItemKind::Fn {
+        return kind.affects_type_layout();
+    }
+    let mut depth = 0usize;
+    let mut previous = "";
+    for token in TokenIter::new(src) {
+        if depth == 0 && token.text == "fn" {
+            return previous == "comptime";
+        }
+        match token.kind {
+            TokKind::OpenDelim => depth += 1,
+            TokKind::CloseDelim => depth = depth.saturating_sub(1),
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
+        }
+        previous = token.text;
+    }
+    false
+}
+
 // Share one name index across an entire stale-slot scan. Reverse insertion
 // preserves the first definition when two kinds have the same name.
 fn type_definitions(items: &[ItemEntry]) -> BTreeMap<&str, &ItemEntry> using alloc: Alloc<'_> {
     let mut definitions = BTreeMap::new();
     for item in items.iter().rev() {
-        if item.key.kind.affects_type_layout() {
+        if defines_type(item.key.kind, item.src.as_str()) {
             let _ = definitions.insert(item.key.name.as_str(), item);
         }
     }

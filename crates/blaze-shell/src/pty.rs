@@ -141,7 +141,7 @@ impl blaze_text::Show for PtyError {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         use blaze_text::Writes;
         match *self {
-            PtyError::EmptyArgv => _ = out.str("empty argv"),
+            PtyError::EmptyArgv => _ = out.str("missing or empty PTY program name"),
             PtyError::NulInArgument { index, offset } => _ = out.str("argument ").int(index).str(" holds a NUL at byte ").int(offset),
             PtyError::NulInDir { offset } => _ = out.str("working directory holds a NUL at byte ").int(offset),
             PtyError::InvalidEnvironmentKey { index } => _ = out.str("invalid key in PTY environment entry ").int(index),
@@ -277,7 +277,7 @@ impl Pty {
         rows: u16,
         px: (u16, u16),
     ) -> Result<Pty, PtyError> {
-        if argv.is_empty() {
+        if !matches!(argv.first(), Some(program) if !program.is_empty()) {
             return Err(PtyError::EmptyArgv);
         }
         // execvp may consult locked process state after fork. Snapshot raw Unix
@@ -312,7 +312,7 @@ impl Pty {
         rows: u16,
         px: (u16, u16),
     ) -> Result<Pty, PtyError> {
-        if argv.is_empty() {
+        if !matches!(argv.first(), Some(program) if !program.is_empty()) {
             return Err(PtyError::EmptyArgv);
         }
         let mut remaining = MAX_EXEC_BYTES.checked_sub(dir.len())
@@ -359,9 +359,6 @@ impl Pty {
         entries: &[CString],
         ws: Winsize,
     ) -> Result<Pty, PtyError> {
-        if argv.is_empty() {
-            return Err(PtyError::EmptyArgv);
-        }
         let room = MAX_EXEC_BYTES.checked_sub(dir.len())
             .ok_or(PtyError::LaunchLimit { field: "working directory" })?;
         argv.iter().try_fold(room, |left, arg| {
@@ -622,6 +619,15 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "PTY child did not exit");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn empty_program_is_rejected_before_fork() {
+        assert!(matches!(Pty::spawn(&["", "arg"], "/", 80, 24, (0, 0)), Err(PtyError::EmptyArgv)));
+        assert!(matches!(
+            Pty::spawn_with_env(&[""], "/", &[], 80, 24, (0, 0)),
+            Err(PtyError::EmptyArgv)
+        ));
     }
 
     #[test]

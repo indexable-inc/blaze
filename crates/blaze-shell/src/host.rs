@@ -1839,6 +1839,8 @@ enum Esc {
     Text,
     /// After `ESC`.
     Escape,
+    /// One or more intermediate bytes, e.g. the '(' of ESC ( B.
+    Intermediate,
     /// Inside `ESC [ …` up to its final byte.
     Csi,
     /// Inside `ESC ] …` up to `BEL` or `ESC \`.
@@ -1880,8 +1882,15 @@ impl LiveTail {
 
 impl StreamTail {
     fn feed_byte(&mut self, b: u8) {
+        // A malformed prefix must not consume a UTF-8 lead byte, a line
+        // break or the start of the next escape. Reprocess it as text.
+        if matches!(self.esc, Esc::Escape | Esc::Intermediate | Esc::Csi)
+            && !(0x20..=0x7e).contains(&b)
+        {
+            self.esc = Esc::Text;
+        }
         self.esc = match (self.esc, b) {
-            (Esc::Escape | Esc::Csi | Esc::Osc | Esc::OscEscape | Esc::String | Esc::StringEscape, 0x18 | 0x1a) => Esc::Text,
+            (Esc::Osc | Esc::OscEscape | Esc::String | Esc::StringEscape, 0x18 | 0x1a) => Esc::Text,
             (Esc::Text, 0x1b) => Esc::Escape,
             (Esc::Text, b'\n' | b'\r') => {
                 if !self.current.is_empty() {
@@ -1900,8 +1909,8 @@ impl StreamTail {
             (Esc::Escape, b'[') => Esc::Csi,
             (Esc::Escape, b']') => Esc::Osc,
             (Esc::Escape, b'P' | b'X' | b'^' | b'_') => Esc::String,
-            (Esc::Escape | Esc::Csi, 0x1b) => Esc::Escape,
-            (Esc::Escape, _) => Esc::Text,
+            (Esc::Escape | Esc::Intermediate, 0x20..=0x2f) => Esc::Intermediate,
+            (Esc::Escape | Esc::Intermediate, _) => Esc::Text,
             (Esc::Csi, 0x40..=0x7e) => Esc::Text,
             (Esc::Csi, _) => Esc::Csi,
             (Esc::OscEscape | Esc::StringEscape, b'\\') => Esc::Text,
@@ -2517,6 +2526,17 @@ mod tests {
         };
         assert_eq!(end.outcome, ExternalOutcome::Exited(3));
         assert!(!end.needs_statement());
+    }
+
+    #[test]
+    fn live_tail_recovers_unicode_and_newlines_after_broken_escapes() {
+        let mut tail = LiveTail::default();
+        for byte in "a\x1bé\x1b[3🦀\x1b(Bz".as_bytes() {
+            tail.feed(OutputStream::Stdout, core::slice::from_ref(byte));
+        }
+        assert_eq!(tail.last_line(), Some((OutputStream::Stdout, "aé🦀z".to_owned())));
+        tail.feed(OutputStream::Stdout, b"\x1b[1;\nnext");
+        assert_eq!(tail.last_line(), Some((OutputStream::Stdout, "next".to_owned())));
     }
 
     #[test]
