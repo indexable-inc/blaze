@@ -261,7 +261,7 @@ impl Cursor<'_> {
         // so a character starts there.
         let Some(c) = self.char_at(lead) else {
             self.pos = self.pos.min(self.text.len());
-            while !self.text.is_char_boundary(self.pos) {
+            while self.pos < self.text.len() && !self.text.is_char_boundary(self.pos) {
                 self.pos += 1;
             }
             return TokenKind::Unknown;

@@ -111,7 +111,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
         let Some(bytes) = root.bytes.get(..size).filter(|_| root.relocs.is_empty()) else {
             return Err(malformed("a scalar constant with relocations or insufficient bytes"));
         };
-        let mut bits = [0; 16];
+        let mut bits = [0u8; 16];
         bits.get_mut(..size).ok_or(malformed("a scalar constant wider than 128 bits"))?.copy_from_slice(bytes);
         Ok(u128::from_le_bytes(bits))
     }

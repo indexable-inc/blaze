@@ -45,6 +45,10 @@ const fn wide(v: u128) -> bool {
 const AT_MAX: bool = wide(u128::MAX);
 
 fn main() {
+    assert!((i128::MIN..=i128::MAX).contains(&i128::MIN));
+    assert!(!(i128::MIN..i128::MAX).contains(&i128::MAX));
+    assert!((0u128..=u128::MAX).contains(&u128::MAX));
+    assert!((u128::MAX..0u128).is_empty());
     assert!(AT_MAX);
     assert!(!wide(4));
     assert!(wide(5));

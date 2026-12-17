@@ -588,7 +588,7 @@ static bool is_c99_reserved_ident(MbStr s) {
         /* Synthesized enum members must not collide with source names. */
         "tag", "mb_discriminant",
         /* SDK headers also define these identifiers as macros. */
-        "errno", "sa_sigaction", "s6_addr",
+        "errno", "sa_sigaction", "s6_addr", "stdin", "stdout", "stderr",
 #if defined(_WIN32)
         "far", "near",
         /* Generated aggregates also call these CRT functions. */
@@ -848,30 +848,9 @@ static void push_c_decl(MbStrBuf *sb, const MbType *ty, MbStr var_name) {
     }
     if (ty != NULL && ty->kind == MB_TY_ARRAY) {
         const MbType *leaf = ty;
-        if (ty->inner != NULL &&
-            (ty->inner->kind == MB_TY_REF || ty->inner->kind == MB_TY_RAW_PTR) &&
-            ty->inner->inner != NULL && ty->inner->inner->kind == MB_TY_ARRAY) {
-            const MbType *inner_ref = ty->inner;
-            const MbType *in_arr = inner_ref->inner;
-            const MbType *el = in_arr;
-            while (el->kind == MB_TY_ARRAY) { el = el->inner; }
-            if (!inner_ref->is_mut) { mb_strbuf_push_cstr(sb, "const "); }
-            push_c_val_type(sb, el);
-            mb_strbuf_push_cstr(sb, " (*");
-            mb_strbuf_push_str(sb, var_name);
-            mb_strbuf_push_char(sb, '[');
-            mb_strbuf_push_u64(sb, ty->array_len > 0u ? ty->array_len : 1u);
-            mb_strbuf_push_cstr(sb, "])");
-            for (el = in_arr; el != NULL && el->kind == MB_TY_ARRAY; el = el->inner) {
-                mb_strbuf_push_char(sb, '[');
-                mb_strbuf_push_u64(sb, el->array_len > 0u ? el->array_len : 1u);
-                mb_strbuf_push_char(sb, ']');
-            }
-            return;
-        }
         while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
-        if (leaf->kind == MB_TY_FN_PTR) {
-            /* Keep array bounds inside the function pointer declarator. */
+        if (leaf->kind == MB_TY_FN_PTR || array_pointer_leaf(leaf) != NULL) {
+            /* Keep every outer dimension inside the pointer declarator. */
             MbStrBuf name = {0};
             mb_strbuf_push_str(&name, var_name);
             for (const MbType *a = ty; a != leaf; a = a->inner) {
@@ -9225,23 +9204,17 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 return mb_str_empty();
             }
             if (e->rt_method == MB_RT_PTR_EQ) {
+                const MbType *at = e->args[0]->resolved_ty;
+                const MbType *bt = e->args[1]->resolved_ty;
                 MbStr a = emit_expr(em, e->args[0]);
                 MbStr b = emit_expr(em, e->args[1]);
                 mb_strbuf_init(&sb);
-                if ((is_str_slice(e->args[0]->resolved_ty) || is_str_pointer(e->args[0]->resolved_ty)) &&
-                    (is_str_slice(e->args[1]->resolved_ty) || is_str_pointer(e->args[1]->resolved_ty))) {
+                if ((is_str_slice(at) || is_str_pointer(at) || at->kind == MB_TY_SLICE || is_raw_slice_pointer(at)) &&
+                    (is_str_slice(bt) || is_str_pointer(bt) || bt->kind == MB_TY_SLICE || is_raw_slice_pointer(bt))) {
                     MbStr left = em_fresh_tmp(em, "_mb_ptl");
                     MbStr right = em_fresh_tmp(em, "_mb_ptr");
-                    em_indent(em);
-                    mb_strbuf_push_cstr(em->out, "MbStrSlice ");
-                    mb_strbuf_push_str(em->out, left);
-                    mb_strbuf_push_cstr(em->out, " = ");
-                    mb_strbuf_push_str(em->out, a);
-                    mb_strbuf_push_cstr(em->out, ", ");
-                    mb_strbuf_push_str(em->out, right);
-                    mb_strbuf_push_cstr(em->out, " = ");
-                    mb_strbuf_push_str(em->out, b);
-                    mb_strbuf_push_cstr(em->out, ";\n");
+                    iter_decl(em, at, left, a.ptr);
+                    iter_decl(em, bt, right, b.ptr);
                     mb_strbuf_push_char(&sb, '(');
                     mb_strbuf_push_str(&sb, left);
                     mb_strbuf_push_cstr(&sb, ".ptr == ");
@@ -10509,9 +10482,16 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     return iter_format(em, "(&%s->%s)", ptr.ptr, mb_str_eq_cstr(e->name, "start") ? "start" : "end");
                 }
                 const char *it = iter_state(em, e->lhs, false).ptr;
+                const MbType *bound = em->prog->structs[range->resolved_sym_idx]->fields[0].ty;
+                const char *cmp = is_wide_int(bound) ? (bound->prim == MB_PRIM_I128 ? "mb_i128_cmp" : "mb_u128_cmp") : NULL;
                 MbStr empty = inclusive
                     ? iter_format(em, "(%s.exhausted || %s.start > %s.end)", it, it, it)
                     : iter_format(em, "(%s.start >= %s.end)", it, it);
+                if (cmp != NULL) {
+                    empty = inclusive
+                        ? iter_format(em, "(%s.exhausted || %s(%s.start, %s.end) > 0)", it, cmp, it, it)
+                        : iter_format(em, "(%s(%s.start, %s.end) >= 0)", cmp, it, it);
+                }
                 if (mb_str_eq_cstr(e->name, "is_empty")) { return empty; }
                 if (mb_str_eq_cstr(e->name, "len")) {
                     return iter_format(em, "(%s ? (size_t)0u : mb_range_width((uintmax_t)%s.start, (uintmax_t)%s.end, %s))",
@@ -10521,6 +10501,10 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 MbStr arg = emit_expr(em, e->args[0]);
                 iter_decl(em, e->args[0]->resolved_ty->inner, value,
                           iter_format(em, "*(%.*s)", (int)arg.len, arg.ptr).ptr);
+                if (cmp != NULL) {
+                    return iter_format(em, "(!%s && %s(%s.start, %s) <= 0 && %s(%s, %s.end) %s 0)",
+                        empty.ptr, cmp, it, value.ptr, cmp, value.ptr, it, inclusive ? "<=" : "<");
+                }
                 return iter_format(em, "(!%s && %s.start <= %s && %s %s %s.end)", empty.ptr,
                     it, value.ptr, value.ptr, inclusive ? "<=" : "<", it);
             }

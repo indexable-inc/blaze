@@ -235,6 +235,25 @@ fn main() {
     let sr2 = 6usize..11usize;
     assert!(&owned[sr2] == "world");
 
+    // Character sets and predicates match Unicode scalars, stopping at the first hit.
+    let text = "éλz";
+    let choices = ['x', 'λ'];
+    assert!(text.contains(choices));
+    assert!(text.contains(&choices[..]));
+    assert!(!text.contains(['x', 'y']));
+    assert!(text.starts_with(['a', 'é']));
+    assert!(!text.starts_with(choices));
+    assert!("zλ".ends_with(choices));
+    assert!("é".contains('é'));
+    assert!(!"é".contains('Ã'));
+    assert!(text.contains("λz") && text.contains(""));
+    let mut calls = 0usize;
+    let target = 'λ';
+    assert!(text.contains(|ch| { calls += 1; ch == target }));
+    assert_eq!(calls, 2usize);
+    assert!(!"".contains(|_: char| true));
+    assert!(!text.contains(|ch: char| ch.is_ascii_digit()));
+
     // 3. Nested ref indexing / range slicing (&&[u8], &&str, .windows(2), .iter())
     let parts: [&[u8]; 2] = [b"alpha", b"beta"];
     let mut total_tail = 0usize;

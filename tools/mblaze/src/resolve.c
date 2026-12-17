@@ -29522,9 +29522,18 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         callback = get_fn(r, (size_t)e->resolved_fn_idx)->item;
                         if (callback->param_count != 1u || !mb_type_eq(callback->params[0].ty, character) ||
                             !mb_type_eq(callback->ret_ty, boolean)) {
-                            r_error(r, e->args[0]->span, "str boundary predicate must take char and return bool");
+                            r_error(r, e->args[0]->span, "str pattern predicate must take char and return bool");
                             return NULL;
                         }
+                    } else if (pattern->kind == MB_TY_FN_PTR &&
+                               (pattern->type_arg_count != 1u || !mb_type_eq(pattern->type_args[0], character) ||
+                                !mb_type_eq(pattern->inner, boolean))) {
+                        r_error(r, e->args[0]->span, "str pattern predicate must take char and return bool");
+                        return NULL;
+                    } else if ((pattern->kind == MB_TY_ARRAY || pattern->kind == MB_TY_SLICE) &&
+                               !mb_type_eq(pattern->inner, character)) {
+                        r_error(r, e->args[0]->span, "str character set must contain char values");
+                        return NULL;
                     }
                     if (strip || split || find) {
                         MbType *payload = split ? iterator_pair(r, str_ref, str_ref, e->span) :
