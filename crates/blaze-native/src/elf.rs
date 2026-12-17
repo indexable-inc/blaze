@@ -176,7 +176,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     if machine != want_machine {
         return Err(ReadError::Unsupported { what: want_msg, value: u32::from(machine), at: 18 });
     }
-    let shoff = index(u64_at(bytes, 40)?, 40)?;
+    let table_start = u64_at(bytes, 40)?;
+    let shoff = index(table_start, 40)?;
     let shentsize = u16_at(bytes, 58)?;
     let e_shnum = u16_at(bytes, 60)?;
     let e_shstrndx = u16_at(bytes, 62)?;
@@ -193,7 +194,9 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     }
     let shnum = if e_shnum == 0 { index(first.size, shoff + 32)? } else { usize::from(e_shnum) };
     let shstrndx = if e_shstrndx == SHN_XINDEX { index(u64::from(first.link), shoff + 40)? } else { usize::from(e_shstrndx) };
-    let table = slice(bytes, shoff, offset(0, shnum, SHDR_LEN, 60)?)?;
+    let table_len = offset(0, shnum, SHDR_LEN, 60)?;
+    let table_end = shoff.checked_add(table_len).filter(|&end| end <= bytes.len())
+        .ok_or(ReadError::Truncated { at: at32(shoff) })?;
 
     let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
     for n in 0..shnum {
@@ -216,7 +219,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let mut symtab: Option<usize> = None;
     let mut ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     push(&mut ranges, (0, 64, 0))?;
-    push(&mut ranges, (shoff as u64, (shoff + table.len()) as u64, 40))?;
+    let table_end = u64::try_from(table_end).map_err(|_| ReadError::Truncated { at: 40 })?;
+    push(&mut ranges, (table_start, table_end, 40))?;
     for (n, h) in headers.iter().enumerate() {
         let name = names.at(index(u64::from(h.name), h.at)?, h.at)?;
         let kind = kind_of(name, h)?;
@@ -226,7 +230,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             SHT_GROUP | SHT_SYMTAB_SHNDX => 4,
             _ => 0,
         };
-        if stride != 0 && u64_at(bytes, h.at + 56)? != stride as u64 {
+        let stride = u64::try_from(stride).map_err(|_| ReadError::Truncated { at: at32(h.at + 56) })?;
+        if stride != 0 && u64_at(bytes, h.at + 56)? != stride {
             return Err(ReadError::Malformed { what: "incorrect sh_entsize for elf table", at: at32(h.at + 56) });
         }
         let align_log2 = match h.align {
@@ -234,7 +239,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             a if a.is_power_of_two() => u8::try_from(a.trailing_zeros()).map_err(|_| ReadError::Truncated { at: at32(h.at + 48) })?,
             _ => return Err(ReadError::Malformed { what: "an elf section's sh_addralign is not a power of two", at: at32(h.at + 48) }),
         };
-        let section_bytes = if h.kind == SHT_NOBITS || h.kind == SHT_NULL { &[][..] } else { contents(bytes, h)? };
+        let section_bytes: &[u8] = if h.kind == SHT_NOBITS || h.kind == SHT_NULL { &[] } else { contents(bytes, h)? };
         if h.align > 1 && u64_at(bytes, h.at + 16)? % h.align != 0 {
             return Err(ReadError::Malformed { what: "misaligned elf section address", at: at32(h.at + 16) });
         }
@@ -253,9 +258,9 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     }
 
     ranges.sort_unstable();
-    for pair in ranges.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return Err(ReadError::Malformed { what: "overlapping elf sections", at: at32(pair[1].2) });
+    for (prev, curr) in ranges.iter().zip(ranges.iter().skip(1)) {
+        if curr.0 < prev.1 {
+            return Err(ReadError::Malformed { what: "overlapping elf sections", at: at32(curr.2) });
         }
     }
 

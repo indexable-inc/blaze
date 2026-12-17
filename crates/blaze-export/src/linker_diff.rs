@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
+use crate::par::usize_to_u64;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use core::fmt;
@@ -139,7 +140,7 @@ impl BinaryImage {
         self.sections.iter().any(|section| {
             let full = section.name.as_str();
             full == name || (self.format == BinaryFormat::MachO64
-                && full.rsplit_once(',').is_some_and(|(_, tail)| tail == name))
+                && full.rsplit_once(',').map_or(false, |(_, tail)| tail == name))
         })
     }
 
@@ -158,7 +159,7 @@ impl BinaryImage {
     pub fn enclosing_symbol_for_vaddr(&self, vaddr: u64) -> Option<&str> {
         self.symbols.iter().filter(|symbol| {
             symbol.kind != SymbolKind::Imported && !symbol.name.is_empty()
-                && vaddr.checked_sub(symbol.addr).is_some_and(|delta| delta < symbol.size.max(1))
+                && vaddr.checked_sub(symbol.addr).map_or(false, |delta| delta < symbol.size.max(1))
         }).max_by_key(|symbol| (symbol.addr, symbol.kind == SymbolKind::Exported))
             .map(|symbol| symbol.name.as_str())
     }
@@ -392,7 +393,7 @@ pub fn diff_images(
         }
         if items.is_empty() && left_bytes != right_bytes {
             items.push(DiffItem::FileContentMismatch {
-                first_diff_offset: first_diff(left_bytes, right_bytes) as u64,
+                first_diff_offset: usize_to_u64(first_diff(left_bytes, right_bytes)),
             });
         }
     }
@@ -424,36 +425,40 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
     value: impl Fn(&'a T) -> V,
     mut compare: impl FnMut(Pair<'a, T>),
 ) using alloc: Alloc<'_> {
+    // Each existing row contributes exactly one key. Retain its original
+    // position as the tie-breaker and its reference for the merge.
     let mut left_keys = LinearGuard::new(Vec::with_capacity(left.len()), move |v| v.drop_with(alloc));
     let mut right_keys = LinearGuard::new(Vec::with_capacity(right.len()), move |v| v.drop_with(alloc));
     for (index, item) in left.iter().enumerate() {
-        left_keys.push((key(item), value(item), index));
+        left_keys.push(((key(item), value(item), index), item));
     }
     for (index, item) in right.iter().enumerate() {
-        right_keys.push((key(item), value(item), index));
+        right_keys.push(((key(item), value(item), index), item));
     }
-    left_keys.as_mut_slice().sort_unstable();
-    right_keys.as_mut_slice().sort_unstable();
-    let mut left_sorted = left_keys.as_slice();
-    let mut right_sorted = right_keys.as_slice();
+    left_keys.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    right_keys.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut left_sorted = left_keys.iter().map(|((k, _, _), row)| (*k, *row));
+    let mut right_sorted = right_keys.iter().map(|((k, _, _), row)| (*k, *row));
+    let mut l = left_sorted.next();
+    let mut r = right_sorted.next();
     loop {
-        let pair = match (left_sorted.split_first(), right_sorted.split_first()) {
-            (Some(((a, _, i), next_left)), Some(((b, _, j), next_right))) if a == b => {
-                left_sorted = next_left;
-                right_sorted = next_right;
-                Pair::Both(&left[*i], &right[*j])
+        let pair = match (l, r) {
+            (Some((a, left)), Some((b, right))) if a == b => {
+                l = left_sorted.next();
+                r = right_sorted.next();
+                Pair::Both(left, right)
             }
-            (Some(((a, _, i), next_left)), Some(((b, _, _), _))) if a < b => {
-                left_sorted = next_left;
-                Pair::Left(&left[*i])
+            (Some((a, left)), Some((b, _))) if a < b => {
+                l = left_sorted.next();
+                Pair::Left(left)
             }
-            (Some(((_, _, i), next_left)), None) => {
-                left_sorted = next_left;
-                Pair::Left(&left[*i])
+            (Some((_, left)), None) => {
+                l = left_sorted.next();
+                Pair::Left(left)
             }
-            (Some(_) | None, Some(((_, _, j), next_right))) => {
-                right_sorted = next_right;
-                Pair::Right(&right[*j])
+            (Some(_) | None, Some((_, right))) => {
+                r = right_sorted.next();
+                Pair::Right(right)
             }
             (None, None) => break,
         };
@@ -463,18 +468,18 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
 
 // Sweep in enclosing_symbol_for_vaddr priority order. A later start shadows
 // earlier symbols until it ends, even when their ranges overlap.
-fn symbol_spans(symbols: &[SymbolInfo]) -> Vec<(u64, u64, usize)> using alloc: Alloc<'_> {
+fn symbol_spans<'a>(symbols: &'a [SymbolInfo]) -> Vec<(u64, u64, &'a SymbolInfo)> using alloc: Alloc<'_> {
     let mut starts = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
         if symbol.kind != SymbolKind::Imported && !symbol.name.is_empty() {
-            starts.push((symbol.addr, symbol.kind == SymbolKind::Exported, index));
+            starts.push(((symbol.addr, symbol.kind == SymbolKind::Exported, index), symbol));
         }
     }
-    starts.as_mut_slice().sort_unstable();
+    starts.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
     let mut spans = Vec::new();
-    let mut stack = Vec::<(u64, usize)>::new();
+    let mut stack = Vec::<(u64, &SymbolInfo)>::new();
     let mut cursor = 0;
-    for &(start, _, index) in starts.iter() {
+    for &((start, _, _), symbol) in starts.iter() {
         while let Some(&(last, owner)) = stack.last() {
             if cursor < start && cursor <= last {
                 let end = last.min(start - 1);
@@ -487,7 +492,7 @@ fn symbol_spans(symbols: &[SymbolInfo]) -> Vec<(u64, u64, usize)> using alloc: A
             stack.pop();
         }
         cursor = start;
-        stack.push((start.saturating_add(symbols[index].size.saturating_sub(1)), index));
+        stack.push((start.saturating_add(symbol.size.saturating_sub(1)), symbol));
     }
     while let Some((last, owner)) = stack.pop() {
         if cursor <= last {
@@ -507,10 +512,10 @@ fn diff_sections(
 ) using alloc: Alloc<'_> {
     let mut left_spans = None;
     let mut right_spans = None;
-    fn lookup<'a>(image: &'a BinaryImage, spans: &[(u64, u64, usize)], addr: u64) -> Option<&'a str> {
+    fn lookup<'a>(spans: &[(u64, u64, &'a SymbolInfo)], addr: u64) -> Option<&'a str> {
         let at = spans.partition_point(|&(_, end, _)| end < addr);
         let &(start, _, owner) = spans.get(at)?;
-        (start <= addr).then(|| image.symbols[owner].name.as_str())
+        (start <= addr).then(|| owner.name.as_str())
     }
     compare_by_key(&left.sections, &right.sections, |section| section.name.as_str(), |_| (), |pair| {
         let (a, b) = match pair {
@@ -540,10 +545,11 @@ fn diff_sections(
         };
         if a.content_blake3 != b.content_blake3 && a_bytes != b_bytes {
             let offset = first_diff(a_bytes, b_bytes);
+            let first_diff_offset = usize_to_u64(offset);
             let l = left_spans.get_or_insert_with(|| symbol_spans(&left.symbols));
             let r = right_spans.get_or_insert_with(|| symbol_spans(&right.symbols));
-            let left_symbol = || a.vaddr.checked_add(offset as u64).and_then(|addr| lookup(left, l, addr));
-            let right_symbol = || b.vaddr.checked_add(offset as u64).and_then(|addr| lookup(right, r, addr));
+            let left_symbol = || a.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(l, addr));
+            let right_symbol = || b.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(r, addr));
             let symbol = if offset >= a_bytes.len() {
                 right_symbol().or_else(left_symbol)
             } else {
@@ -551,7 +557,7 @@ fn diff_sections(
             };
             items.push(DiffItem::SectionContentMismatch {
                 section: String::from_str(name),
-                first_diff_offset: offset as u64,
+                first_diff_offset,
                 left_byte: a_bytes.get(offset).copied(),
                 right_byte: b_bytes.get(offset).copied(),
                 symbol: symbol.map(|name| String::from_str(name)),
@@ -623,7 +629,9 @@ impl NameBudget {
 // Nonempty half-open intervals, sorted separately for file and VM space.
 fn disjoint(spans: &mut [(bool, u64, u64)], field: &'static str) -> Result<(), DiffError> {
     spans.sort_unstable();
-    if spans.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1) {
+    if spans.iter().zip(spans.iter().skip(1)).any(|(prev, next)| {
+        prev.0 == next.0 && prev.2 > next.1
+    }) {
         return Err(DiffError::Malformed(field));
     }
     Ok(())
@@ -643,7 +651,8 @@ fn tail<'a>(bytes: &'a [u8], offset: u64, field: &'static str) -> Result<&'a [u8
 
 fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
     let end = bytes.iter().position(|&b| b == 0).ok_or(DiffError::Malformed("string terminator"))?;
-    core::str::from_utf8(&bytes[..end])
+    let name = bytes.get(..end).ok_or(DiffError::Malformed("string bounds"))?;
+    core::str::from_utf8(name)
         .map_err(|cause| DiffError::Encoding { field: "string encoding", cause })
 }
 

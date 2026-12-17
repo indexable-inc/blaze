@@ -234,13 +234,13 @@ pub enum ReadError {
 pub fn read<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: Alloc<'a> {
     match platform {
         Platform::MacosArm64 => {
-            if bytes.get(0..4) != Some(&crate::macho::MAGIC_BYTES[..]) {
+            if !bytes.starts_with(&crate::macho::MAGIC_BYTES) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
             crate::macho::read(bytes)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
-            if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
+            if !bytes.starts_with(&crate::elf::MAGIC_BYTES) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
             crate::elf::read_for(platform, bytes)
@@ -274,19 +274,20 @@ pub(crate) fn u8_at(bytes: &[u8], at: usize) -> Result<u8, ReadError> {
     bytes.get(at).copied().ok_or(ReadError::Truncated { at: at32(at) })
 }
 
+fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], ReadError> {
+    slice(bytes, at, N)?.try_into().map_err(|_| ReadError::Truncated { at: at32(at) })
+}
+
 pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Result<u16, ReadError> {
-    let s = slice(bytes, at, 2)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    Ok(u16::from_le_bytes(field(bytes, at)?))
 }
 
 pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, ReadError> {
-    let s = slice(bytes, at, 4)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(u32::from_le_bytes(field(bytes, at)?))
 }
 
 pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Result<u64, ReadError> {
-    let s = slice(bytes, at, 8)?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    Ok(u64::from_le_bytes(field(bytes, at)?))
 }
 
 /// A file offset or size read from a field, as `usize`; `field_at` is where the field is.
@@ -337,19 +338,22 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
         return Err(ReadError::Malformed { what: "more than 2^32 relocations", at: 0 });
     }
     relocs.sort_unstable_by_key(|r| (r.section, r.offset));
-    for pair in relocs.windows(2) {
-        if pair[0].section == pair[1].section && pair[0].offset == pair[1].offset {
-            return Err(ReadError::Malformed { what: "two relocations at one place of a section", at: pair[1].offset });
+    for (prev, curr) in relocs.iter().zip(relocs.iter().skip(1)) {
+        if prev.section != curr.section {
+            continue;
         }
-        if pair[0].section == pair[1].section && index(u64::from(pair[1].offset - pair[0].offset), 0)? < width(pair[0].kind, platform) {
-            return Err(ReadError::Malformed { what: "overlapping relocation fields", at: pair[1].offset });
+        if prev.offset == curr.offset {
+            return Err(ReadError::Malformed { what: "two relocations at one place of a section", at: curr.offset });
+        }
+        if index(u64::from(curr.offset.abs_diff(prev.offset)), 0)? < width(prev.kind, platform) {
+            return Err(ReadError::Malformed { what: "overlapping relocation fields", at: curr.offset });
         }
     }
     let mut next = 0usize;
     for (number, section) in sections.iter_mut().enumerate() {
         let start = next;
         let number = u32::try_from(number).map_err(|_| ReadError::Malformed { what: "too many sections", at: 0 })?;
-        while relocs.get(next).is_some_and(|r| r.section == number) {
+        while matches!(relocs.get(next), Some(r) if r.section == number) {
             next += 1;
         }
         // Both fit: the count was checked above.
@@ -363,7 +367,8 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
 
 /// Checks a relocation's place lies inside its section.
 pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<u32, ReadError> {
-    let end = offset.checked_add(width(kind, platform) as u64);
+    let len = u64::try_from(width(kind, platform)).map_err(|_| ReadError::Truncated { at: at32(at) })?;
+    let end = offset.checked_add(len);
     match (u32::try_from(offset), end) {
         (Ok(offset), Some(end)) if end <= size => Ok(offset),
         (Ok(_) | Err(_), Some(_) | None) => Err(ReadError::Malformed { what: "a relocation's place is outside its section", at: at32(at) }),

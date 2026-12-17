@@ -221,11 +221,13 @@ pub fn export_flat_pic(
     }
 
     let mut members = LinearGuard::new(
-        Vec::<Member<'_>>::with_capacity(functions.len()),
+        Vec::<Member<'_>>::try_with_capacity(functions.len())
+            .map_err(|cause| FlatPicError::Export(ExportError::Allocation { what: "flat PIC members", cause }))?,
         move |v| v.drop_with(alloc),
     );
     let mut canonical = LinearGuard::new(
-        Vec::<Symbol>::with_capacity(functions.len()),
+        Vec::<Symbol>::try_with_capacity(functions.len())
+            .map_err(|cause| FlatPicError::Export(ExportError::Allocation { what: "flat PIC symbols", cause }))?,
         move |v| v.drop_with(alloc),
     );
     for f in functions {
@@ -235,12 +237,14 @@ pub fn export_flat_pic(
     canonical.sort_unstable();
 
     let mut hot_order = LinearGuard::new(
-        Vec::<Symbol>::with_capacity(functions.len()),
+        Vec::<Symbol>::try_with_capacity(functions.len())
+            .map_err(|cause| FlatPicError::Export(ExportError::Allocation { what: "flat PIC order", cause }))?,
         move |v| v.drop_with(alloc),
     );
     if let Some(order) = function_order {
         let mut seen = LinearGuard::new(
-            Vec::<bool>::from_elem(false, canonical.len()),
+            Vec::<bool>::try_from_elem(false, canonical.len())
+                .map_err(|cause| FlatPicError::Export(ExportError::Allocation { what: "flat PIC visited flags", cause }))?,
             move |v| v.drop_with(alloc),
         );
         for &sym in order {
@@ -349,8 +353,7 @@ pub fn export_flat_pic(
     out.extend_from_slice(&stub);
     out.extend_from_slice(laid.text.as_slice());
     if rodata_len > 0 {
-        let padded_len = out.len().checked_add(rodata_pad).ok_or(FlatPicError::SizeOverflow)?;
-        out.resize(padded_len, 0);
+        crate::par::extend_zeros(out, rodata_pad).map_err(FlatPicError::Export)?;
         out.extend_from_slice(laid.konst.as_slice());
     }
 
@@ -380,17 +383,20 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
     match arch {
         FlatPicArch::LinuxAarch64 => {
             let b_insn = a64::b(0, entry_off).map_err(FlatPicError::StubOutOfReach)?;
-            stub[0..4].copy_from_slice(&b_insn.to_le_bytes());
-            fill_traps(&mut stub[4..], false);
+            let branch = b_insn.to_le_bytes();
+            stub.get_mut(..branch.len()).ok_or(FlatPicError::SizeOverflow)?.copy_from_slice(&branch);
+            fill_traps(stub.get_mut(branch.len()..).ok_or(FlatPicError::SizeOverflow)?, false);
         }
         FlatPicArch::LinuxX86_64 => {
             let disp_u64 = entry_off.checked_sub(5).ok_or(FlatPicError::SizeOverflow)?;
             let disp = i32::try_from(disp_u64).map_err(|_| FlatPicError::StubOutOfReach(
                 a64::OutOfReach { what: "jmp rel32 (2 GiB)", from: 0, to: entry_off },
             ))?;
-            stub[0] = 0xE9;
-            stub[1..5].copy_from_slice(&disp.to_le_bytes());
-            fill_traps(&mut stub[5..], true);
+            let (opcode, rest) = stub.split_first_mut().ok_or(FlatPicError::SizeOverflow)?;
+            *opcode = 0xE9;
+            let displacement = disp.to_le_bytes();
+            rest.get_mut(..displacement.len()).ok_or(FlatPicError::SizeOverflow)?.copy_from_slice(&displacement);
+            fill_traps(rest.get_mut(displacement.len()..).ok_or(FlatPicError::SizeOverflow)?, true);
         }
     }
     Ok(stub)

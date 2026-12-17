@@ -223,15 +223,15 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     }
     // Reject aliases before expanding any relocation or compact unwind rows.
     ranges.sort_unstable();
-    for pair in ranges.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return Err(ReadError::Malformed { what: "overlapping mach-o headers, sections or tables", at: at32(pair[1].0) });
+    for (prev, curr) in ranges.iter().zip(ranges.iter().skip(1)) {
+        if curr.0 < prev.1 {
+            return Err(ReadError::Malformed { what: "overlapping mach-o headers, sections or tables", at: at32(curr.0) });
         }
     }
     vm_ranges.sort_unstable();
-    for pair in vm_ranges.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return Err(ReadError::Malformed { what: "overlapping mach-o section addresses", at: at32(pair[1].2) });
+    for (prev, curr) in vm_ranges.iter().zip(vm_ranges.iter().skip(1)) {
+        if curr.0 < prev.1 {
+            return Err(ReadError::Malformed { what: "overlapping mach-o section addresses", at: at32(curr.2) });
         }
     }
 
@@ -288,8 +288,8 @@ fn read_section<'a>(
             .ok_or(ReadError::Malformed { what: "misaligned or out-of-segment mach-o section", at: at32(at + 32) })?;
         push(vm_ranges, (addr, end, at + 32))?;
     }
-    let contents = match kind {
-        SectionKind::ZeroFill | SectionKind::ThreadZero => &[][..],
+    let contents: &[u8] = match kind {
+        SectionKind::ZeroFill | SectionKind::ThreadZero => &[],
         SectionKind::Code | SectionKind::ReadOnly | SectionKind::CStrings | SectionKind::Data
         | SectionKind::ThreadData | SectionKind::ThreadVars | SectionKind::InitPointers | SectionKind::TermPointers
         | SectionKind::EhFrame | SectionKind::CompactUnwind | SectionKind::ExceptTable | SectionKind::Skip
@@ -393,7 +393,8 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &Names<'a>, addresses: &[
         N_UNDF if external && n_value != 0 => {
             // A tentative definition: `n_value` is the size, `GET_COMM_ALIGN(n_desc)` the
             // alignment's log2 (`<mach-o/nlist.h>`).
-            Def::Common { size: n_value, align_log2: n_desc.to_le_bytes()[1] & 0x0f }
+            let [_, high] = n_desc.to_le_bytes();
+            Def::Common { size: n_value, align_log2: high & 0x0f }
         }
         N_UNDF => Def::Undefined,
         N_ABS => Def::Absolute(n_value),
@@ -641,7 +642,8 @@ fn pageoff_scale(section: &Section<'_>, place: u32, at: usize) -> Result<u8, Rea
         return Ok(0);
     }
     if insn & 0x3b00_0000 == 0x3900_0000 {
-        let size = insn.to_le_bytes()[3] >> 6;
+        let [_, _, _, high] = insn.to_le_bytes();
+        let size = high >> 6;
         if size == 0 && insn & 0x0480_0000 == 0x0480_0000 {
             return Ok(4);
         }
@@ -710,7 +712,7 @@ fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: 
         };
         let length = u32_at(section.bytes, base + 8)?;
         let size = section_size(function, row_at)?;
-        if !function.offset.checked_add(u64::from(length)).is_some_and(|end| end <= size) {
+        if !matches!(function.offset.checked_add(u64::from(length)), Some(end) if end <= size) {
             return Err(ReadError::Malformed { what: "compact unwind function extends past its section", at: row_at });
         }
         if let Some(p) = lsda {
@@ -724,6 +726,5 @@ fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: 
 }
 
 fn trim_nul(field: &[u8]) -> &[u8] {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    &field[..end]
+    field.split(|&b| b == 0).next().unwrap_or(field)
 }

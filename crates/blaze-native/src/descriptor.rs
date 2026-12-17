@@ -46,6 +46,9 @@ pub const POINTER_ROW_LEN: u64 = 16;
 /// A names-table row's size.
 pub const NAME_ROW_LEN: u64 = 8;
 
+const DESCRIPTOR_BYTES: usize = core::mem::size_of::<Descriptor>();
+const NAME_ROW_BYTES: usize = core::mem::size_of::<[u32; 2]>();
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Descriptor {
@@ -70,32 +73,38 @@ pub struct PointerRow {
 
 impl Descriptor {
     /// The descriptor's bytes, little-endian.
-    pub fn to_bytes(&self) -> [u8; LEN as usize] {
-        let mut out = [0u8; LEN as usize];
-        out[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        out[4..8].copy_from_slice(&self.words.to_le_bytes());
-        out[8..12].copy_from_slice(&self.inits.to_le_bytes());
-        out[12..16].copy_from_slice(&self.pointers.to_le_bytes());
-        out[16..24].copy_from_slice(&self.word_at.to_le_bytes());
-        out[24..32].copy_from_slice(&self.init_at.to_le_bytes());
-        out[32..40].copy_from_slice(&self.pointer_at.to_le_bytes());
-        out[40..48].copy_from_slice(&self.name_at.to_le_bytes());
-        out
+    pub fn to_bytes(&self) -> [u8; DESCRIPTOR_BYTES] {
+        let [m0, m1, m2, m3] = self.magic.to_le_bytes();
+        let [w0, w1, w2, w3] = self.words.to_le_bytes();
+        let [i0, i1, i2, i3] = self.inits.to_le_bytes();
+        let [p0, p1, p2, p3] = self.pointers.to_le_bytes();
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = self.word_at.to_le_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = self.init_at.to_le_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.pointer_at.to_le_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = self.name_at.to_le_bytes();
+        [
+            m0, m1, m2, m3, w0, w1, w2, w3, i0, i1, i2, i3, p0, p1, p2, p3,
+            a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+        ]
     }
 
     /// Reads 48 little-endian bytes, any tag (the caller checks it: [`Descriptor::check`]).
-    pub fn from_bytes(b: &[u8; LEN as usize]) -> Descriptor {
-        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        let u64_at = |i: usize| u64::from(u32_at(i)) | (u64::from(u32_at(i + 4)) << 32);
+    pub fn from_bytes(b: &[u8; DESCRIPTOR_BYTES]) -> Descriptor {
+        let [
+            m0, m1, m2, m3, w0, w1, w2, w3, i0, i1, i2, i3, p0, p1, p2, p3,
+            a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+        ] = *b;
         Descriptor {
-            magic: u32_at(0),
-            words: u32_at(4),
-            inits: u32_at(8),
-            pointers: u32_at(12),
-            word_at: u64_at(16),
-            init_at: u64_at(24),
-            pointer_at: u64_at(32),
-            name_at: u64_at(40),
+            magic: u32::from_le_bytes([m0, m1, m2, m3]),
+            words: u32::from_le_bytes([w0, w1, w2, w3]),
+            inits: u32::from_le_bytes([i0, i1, i2, i3]),
+            pointers: u32::from_le_bytes([p0, p1, p2, p3]),
+            word_at: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+            init_at: u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+            pointer_at: u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+            name_at: u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]),
         }
     }
 
@@ -156,7 +165,7 @@ impl<'r> Names<'r> {
         if i >= self.len() {
             return None;
         }
-        let row = self.table.get(i.checked_mul(NAME_ROW_LEN as usize)?..)?;
+        let row = self.table.get(i.checked_mul(NAME_ROW_BYTES)?..)?;
         let offset = usize::try_from(u32::from_le_bytes(row.get(..4)?.try_into().ok()?)).ok()?;
         let len = usize::try_from(u32::from_le_bytes(row.get(4..8)?.try_into().ok()?)).ok()?;
         Some(offset..offset.checked_add(len)?)
@@ -170,24 +179,33 @@ const HEADER_LEN: usize = 32;
 const SEGMENT_LEN: usize = 72;
 const SECTION_LEN: usize = 80;
 
+// File offsets fit u64 on all supported hosts. Saturate only diagnostic positions.
+fn truncated(what: &'static str, at: usize) -> DescriptorError {
+    DescriptorError::Truncated { what, at: u64::try_from(at).unwrap_or(u64::MAX) }
+}
+
+fn field<const N: usize>(file: &[u8], at: usize, what: &'static str) -> Result<[u8; N], DescriptorError> {
+    let err = truncated(what, at);
+    file.get(at..).and_then(|tail| tail.get(..N)).ok_or(err)?.try_into().map_err(|_| err)
+}
+
 fn u32_at(b: &[u8], at: usize, what: &'static str) -> Result<u32, DescriptorError> {
-    let bytes = b.get(at..).and_then(|tail| tail.get(..4)).ok_or(DescriptorError::Truncated { what, at: at as u64 })?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    Ok(u32::from_le_bytes(field(b, at, what)?))
 }
 
 fn index_at(b: &[u8], at: usize, what: &'static str) -> Result<usize, DescriptorError> {
-    usize::try_from(u32_at(b, at, what)?).map_err(|_| DescriptorError::Truncated { what, at: at as u64 })
+    usize::try_from(u32_at(b, at, what)?).map_err(|_| truncated(what, at))
 }
 
 fn u64_at(b: &[u8], at: usize, what: &'static str) -> Result<u64, DescriptorError> {
-    Ok(u64::from(u32_at(b, at, what)?) | (u64::from(u32_at(b, at + 4, what)?) << 32))
+    Ok(u64::from_le_bytes(field(b, at, what)?))
 }
 
 fn name16(b: &[u8], at: usize, want: &[u8]) -> bool {
     match b.get(at..).and_then(|tail| tail.get(..16)) {
         Some(field) => {
             let end = field.iter().position(|&c| c == 0).unwrap_or(16);
-            &field[..end] == want
+            field.get(..end) == Some(want)
         }
         None => false,
     }
@@ -211,7 +229,7 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
     let ncmds = u32_at(file, 16, "the Mach-O header")?;
     let size = index_at(file, 20, "the Mach-O header")?;
     let commands = HEADER_LEN.checked_add(size).and_then(|end| file.get(..end))
-        .ok_or(DescriptorError::Truncated { what: "the load commands", at: HEADER_LEN as u64 })?;
+        .ok_or_else(|| truncated("the load commands", HEADER_LEN))?;
     let mut at = HEADER_LEN;
     let mut data = None;
     let mut vm_end = 0;
@@ -220,7 +238,7 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
         let cmd = u32_at(commands, at, "a load command")?;
         let size = index_at(commands, at + 4, "a load command")?;
         if size < 8 || size % 8 != 0 || size > commands.len() - at {
-            return Err(DescriptorError::Truncated { what: "a load command", at: at as u64 });
+            return Err(truncated("a load command", at));
         }
         let c = at;
         at += size;
@@ -228,11 +246,11 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
             continue;
         }
         if size < SEGMENT_LEN {
-            return Err(DescriptorError::Truncated { what: "a segment command", at: c as u64 });
+            return Err(truncated("a segment command", c));
         }
         let nsects = index_at(file, c + 64, "a segment command")?;
         if (size - SEGMENT_LEN) % SECTION_LEN != 0 || nsects != (size - SEGMENT_LEN) / SECTION_LEN {
-            return Err(DescriptorError::Truncated { what: "a segment and its sections", at: c as u64 });
+            return Err(truncated("a segment and its sections", c));
         }
         let vm = u64_at(file, c + 24, "a segment command")?;
         let mem = u64_at(file, c + 32, "a segment command")?;
@@ -264,7 +282,7 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
             }
         }
     }
-    if at != commands.len() || file_end > file.len() as u64 {
+    if at != commands.len() || usize::try_from(file_end).map_err(|_| DescriptorError::NotDylib)? > file.len() {
         return Err(DescriptorError::NotDylib);
     }
     data.ok_or(DescriptorError::NoData)
@@ -277,7 +295,7 @@ fn segment_range(file: &[u8], base: u64, size: u64, delta: u64, what: &'static s
     let end = usize::try_from(base.checked_add(size).ok_or(err)?).map_err(|_| err)?;
     let off = usize::try_from(base.checked_add(delta).ok_or(err)?).map_err(|_| err)?;
     if off >= end || end > file.len() {
-        return Err(DescriptorError::Truncated { what, at: off as u64 });
+        return Err(truncated(what, off));
     }
     Ok((off, end))
 }
@@ -288,19 +306,18 @@ pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), 
         Platform::MacosArm64 => locate_macho(file)?,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => so::locate(file)?,
     };
-    if size < LEN || size > (end - off) as u64 || address % 8 != 0 {
-        return Err(DescriptorError::Truncated { what: "the descriptor section", at: off as u64 });
+    let section_err = truncated("the descriptor section", off);
+    let remaining = u64::try_from(end.checked_sub(off).ok_or(section_err)?).map_err(|_| section_err)?;
+    if size < LEN || size > remaining || address % 8 != 0 {
+        return Err(section_err);
     }
-    let truncated = DescriptorError::Truncated { what: "the descriptor", at: off as u64 };
-    let bytes = file.get(off..off + LEN as usize).ok_or(truncated)?
-        .try_into().map_err(|_| truncated)?;
-    let d = Descriptor::from_bytes(bytes);
+    let d = Descriptor::from_bytes(&field(file, off, "the descriptor")?);
     d.check()?;
     // layout.rs emits names, pointer rows, words and initializers in this order.
     // Check the complete spans before walking a single row, even for zero words.
     let bad = DescriptorError::Unmapped { what: "the descriptor tables", at: address };
     let data_end = address.checked_add(size).ok_or(bad)?;
-    let segment_end = address.checked_add((end - off) as u64).ok_or(bad)?;
+    let segment_end = address.checked_add(remaining).ok_or(bad)?;
     let pointer_end = d.pointer_at.checked_add(u64::from(d.pointers) * POINTER_ROW_LEN).ok_or(bad)?;
     let word_end = d.word_at.checked_add(u64::from(d.words) * 8).ok_or(bad)?;
     let init_end = d.init_at.checked_add(u64::from(d.inits) * 8).ok_or(bad)?;
@@ -310,22 +327,22 @@ pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), 
     {
         return Err(bad);
     }
-    let names_off = off + LEN as usize;
-    let names_end = off + usize::try_from(d.pointer_at - address).map_err(|_| bad)?;
+    let names_off = off.checked_add(DESCRIPTOR_BYTES).ok_or(bad)?;
+    let names_end = off.checked_add(usize::try_from(d.pointer_at - address).map_err(|_| bad)?).ok_or(bad)?;
     let table = file.get(names_off..names_end).ok_or(bad)?;
-    let rows_err = DescriptorError::Truncated { what: "the names table rows", at: names_off as u64 };
+    let rows_err = truncated("the names table rows", names_off);
     let count = usize::try_from(d.words).map_err(|_| rows_err)?;
-    if count > table.len() / NAME_ROW_LEN as usize {
+    if count > table.len() / NAME_ROW_BYTES {
         return Err(rows_err);
     }
     let names = Names { table, count };
     // The writer packs the strings after the rows. Reject aliases that would
     // multiply the bytes hashed by consumers of the name list.
-    let mut text = names.len() * NAME_ROW_LEN as usize;
+    let mut text = names.len() * NAME_ROW_BYTES;
     for i in 0..names.len() {
-        let at = (names_off + i * NAME_ROW_LEN as usize) as u64;
+        let at = names_off + i * NAME_ROW_BYTES;
         let range = names.range(i).filter(|r| r.start == text && r.end <= table.len())
-            .ok_or(DescriptorError::Truncated { what: "a word's name", at })?;
+            .ok_or_else(|| truncated("a word's name", at))?;
         text = range.end;
     }
     Ok((d, names))

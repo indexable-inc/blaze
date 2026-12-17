@@ -140,7 +140,8 @@ impl<'a> Encoder<'a> {
             return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
         }
         bytes.try_extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]).map_err(allocation)?;
-        bytes.try_extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE.to_le_bytes()[0], LINE_RANGE, OPCODE_BASE]).map_err(allocation)?;
+        let [line_base, ..] = LINE_BASE.to_le_bytes();
+        bytes.try_extend_from_slice(&[min_inst_len, 1, 1, line_base, LINE_RANGE, OPCODE_BASE]).map_err(allocation)?;
         bytes.try_extend_from_slice(&STANDARD_LENGTHS).map_err(allocation)?;
         for dir in directories {
             name(bytes, dir)?;
@@ -159,7 +160,8 @@ impl<'a> Encoder<'a> {
         bytes.try_push(0).map_err(refused)?;
         let header_len = u32::try_from(bytes.len() - 10)
             .map_err(|cause| DwarfError::Integer { what: "DWARF header too large", cause })?;
-        bytes[6..10].copy_from_slice(&header_len.to_le_bytes());
+        bytes.get_mut(6..10).ok_or(DwarfError::Invalid("truncated DWARF header"))?
+            .copy_from_slice(&header_len.to_le_bytes());
         Ok(Self { bytes, min_inst_len, file_count: files.len() })
     }
 
@@ -175,11 +177,11 @@ impl<'a> Encoder<'a> {
             return Ok(());
         }
         order.clear();
-        let sorted = rows.windows(2).all(|pair| pair[0].address_offset <= pair[1].address_offset);
+        let sorted = rows.iter().zip(rows.iter().skip(1)).all(|(a, b)| a.address_offset <= b.address_offset);
         if !sorted {
             order.try_extend_from_iter(0..rows.len()).map_err(allocation)?;
             // Preserve input order for rows at the same address.
-            order.sort_unstable_by_key(|&i| (rows[i].address_offset, i));
+            order.sort_unstable_by_key(|&i| (rows.get(i).map(|row| row.address_offset), i));
         }
         self.bytes.try_extend_from_slice(&[0, 9, 2]).map_err(allocation)?;
         self.bytes.try_extend_from_slice(&start.to_le_bytes()).map_err(allocation)?;
@@ -192,7 +194,12 @@ impl<'a> Encoder<'a> {
             prologue_end: false,
             epilogue_begin: false,
         };
-        for mut row in (0..rows.len()).map(|i| rows[if sorted { i } else { order[i] }]) {
+        for (i, &original) in rows.iter().enumerate() {
+            let mut row = if sorted {
+                original
+            } else {
+                *order.get(i).and_then(|&at| rows.get(at)).ok_or(DwarfError::Invalid("invalid DWARF row order"))?
+            };
             row.address_offset = row_base.checked_add(row.address_offset)
                 .ok_or(DwarfError::Invalid("DWARF row address overflow"))?;
             if row.address_offset < start || row.address_offset >= end {
@@ -284,7 +291,8 @@ impl<'a> Encoder<'a> {
         if unit_len >= 0xffff_fff0 {
             return Err(DwarfError::Invalid("DWARF line unit too large"));
         }
-        self.bytes[..4].copy_from_slice(&unit_len.to_le_bytes());
+        self.bytes.get_mut(..4).ok_or(DwarfError::Invalid("truncated DWARF unit"))?
+            .copy_from_slice(&unit_len.to_le_bytes());
         Ok(())
     }
 }
@@ -355,12 +363,13 @@ fn encode_placed(
     for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
         let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
             .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
-        resolved.try_push((by_symbol[i], function.rows)).map_err(refused)?;
+        let item = by_symbol.get(i).ok_or(DwarfError::MissingFunction { symbol: function.symbol, insertion: i })?;
+        resolved.try_push((*item, function.rows)).map_err(refused)?;
     }
     resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
-    for pair in resolved.windows(2) {
-        if pair[0].0.symbol == pair[1].0.symbol {
-            return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
+    for ((a, _), (b, _)) in resolved.iter().zip(resolved.iter().skip(1)) {
+        if a.symbol == b.symbol {
+            return Err(DwarfError::DuplicateFunction(a.symbol));
         }
     }
     let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
@@ -419,14 +428,14 @@ impl<'r> DecodedLineTable<'r, '_> {
                 return None;
             }
             if root.line.address <= addr {
-                if let Some(line) = lookup(&ranges[mid + 1..], addr) {
+                if let Some(line) = lookup(ranges.get(mid + 1..)?, addr) {
                     return Some(line);
                 }
                 if addr < root.end {
                     return Some(root.line);
                 }
             }
-            lookup(&ranges[..mid], addr)
+            lookup(ranges.get(..mid)?, addr)
         }
         lookup(self.ranges, addr)
     }
@@ -454,9 +463,7 @@ impl<'r> Reader<'r> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], DwarfError> {
-        let mut bytes = [0; N];
-        bytes.copy_from_slice(self.take(N)?);
-        Ok(bytes)
+        self.take(N)?.try_into().map_err(|_| DwarfError::Invalid("invalid DWARF field width"))
     }
 
     fn byte(&mut self) -> Result<u8, DwarfError> {
@@ -475,8 +482,9 @@ impl<'r> Reader<'r> {
         let tail = self.bytes.get(self.at..).ok_or(DwarfError::Invalid("DWARF cursor out of bounds"))?;
         let len = tail.iter().position(|&b| b == 0)
             .ok_or(DwarfError::Invalid("unterminated DWARF path component"))?;
-        let bytes = self.take(len + 1)?;
-        core::str::from_utf8(&bytes[..len]).map_err(DwarfError::PathEncoding)
+        let bytes = self.take(len)?;
+        self.take(1)?;
+        core::str::from_utf8(bytes).map_err(DwarfError::PathEncoding)
     }
 
     fn file(&mut self, name: &'r str, directory_count: usize) -> Result<DebugLineFile<'r>, DwarfError> {
@@ -777,18 +785,18 @@ pub fn decode_debug_line<'r: 'a, 'a>(
     ranges.sort_unstable_by_key(|range| (range.line.address, range.end, range.max_end));
     // Store each balanced subtree's largest end at its midpoint. One long sequence
     // overlapping many short ones can otherwise force a linear scan per lookup.
-    fn index(ranges: &mut [LineRange<'_>]) -> u64 {
+    fn index(ranges: &mut [LineRange<'_>]) -> Option<u64> {
         if ranges.is_empty() {
-            return 0;
+            return Some(0);
         }
         let mid = ranges.len() / 2;
-        let left = index(&mut ranges[..mid]);
-        let right = index(&mut ranges[mid + 1..]);
-        let max_end = ranges[mid].end.max(left).max(right);
-        ranges[mid].max_end = max_end;
-        max_end
+        let left = index(ranges.get_mut(..mid)?)?;
+        let right = index(ranges.get_mut(mid + 1..)?)?;
+        let root = ranges.get_mut(mid)?;
+        root.max_end = root.end.max(left).max(right);
+        Some(root.max_end)
     }
-    index(&mut ranges);
+    index(&mut ranges).ok_or(DwarfError::Invalid("invalid DWARF line range index"))?;
     Ok(DecodedLineTable { ranges: ranges.into_bump_slice() })
 }
 

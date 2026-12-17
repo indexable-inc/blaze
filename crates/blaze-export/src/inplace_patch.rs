@@ -7,6 +7,7 @@ use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::record::RelocKind;
 
+use crate::par::usize_to_u64;
 use crate::layout::{
     FreeHole, PatchWrites, apply_patch_writes, RelocationSites, SlotTableView, compute_record_abi_hash, emit_function, emit_got_stub,
     fill_traps, hash_fn_code, hash_raw_record, hash_record_relro, hash_record_unwind,
@@ -282,7 +283,7 @@ impl InPlacePatchOps<'_> {
 
     /// Recheck the inputs used to compute the writes before mutating any byte.
     pub fn apply_to_slice(&self, image: &mut [u8]) -> Result<(), RelinkRequired> {
-        if image.len() as u64 != self.image_len {
+        if usize_to_u64(image.len()) != self.image_len {
             return Err(RelinkRequired::InvalidPatchOp);
         }
         if !self.slot_updates().is_empty() {
@@ -302,7 +303,7 @@ impl InPlacePatchOps<'_> {
         if let Some(sig) = self.signature {
             let limit = usize::try_from(sig.code_limit).ok()?;
             for span in spans.get(spans.len().checked_sub(self.rehashed_pages)?..)? {
-                let index = span.file_offset.checked_sub(sig.hash_table_offset)? / sign::HASH as u64;
+                let index = span.file_offset.checked_sub(sig.hash_table_offset)? / usize_to_u64(sign::HASH);
                 let start = usize::try_from(index).ok()?.checked_mul(sign::PAGE)?;
                 let page = image.get(start..start.saturating_add(sign::PAGE).min(limit))?;
                 let stored = image.get(span.ranges()?.0)?;
@@ -333,7 +334,7 @@ impl InPlacePatchOps<'_> {
         }
         for update in self.slot_updates() {
             let idx = table.slot_index(Symbol(update.symbol_hash)).ok_or(RelinkRequired::IncompleteDirectory)?;
-            let slot = &table.slots()[idx];
+            let slot = table.slots().get(idx).ok_or(RelinkRequired::IncompleteDirectory)?;
             let meta = table.slot_meta(idx).ok_or(RelinkRequired::IncompleteDirectory)?;
             if slot.at != update.at || slot.slot_cap != update.capacity
                 || meta.record_digest != update.previous_record || meta.has_interior_incoming
@@ -454,8 +455,8 @@ fn append_span<'b>(
     let end = data_offset.checked_add(data_len).ok_or(Refusal::ImageMismatch)?;
     // Disjoint writes can never consume more bytes than the image. Bound
     // aggregate growth even before the final overlap check.
-    if len == 0 || u64::from(end) > limit as u64
-        || at.checked_add(len).map_or(true, |end| end > limit as u64)
+    if len == 0 || u64::from(end) > usize_to_u64(limit)
+        || at.checked_add(len).map_or(true, |end| end > usize_to_u64(limit))
     {
         return Err(Refusal::ImageMismatch.into());
     }
@@ -463,7 +464,8 @@ fn append_span<'b>(
         .map_err(|error| Refusal::Integer { what: "patch data end", error })?;
     with alloc = alloc {
         bytes.try_resize(end, 0).map_err(|cause| ExportError::Allocation { what: "patch data", cause })?;
-        spans.push(PatchSpan { file_offset: at, data_offset, data_len });
+        spans.try_push(PatchSpan { file_offset: at, data_offset, data_len })
+            .map_err(|err| ExportError::Allocation { what: "patch spans", cause: err.why })?;
     }
     bytes.as_mut_slice().get_mut(start..end).ok_or(PlanError::from(Refusal::ImageMismatch))
 }
@@ -471,7 +473,9 @@ fn append_span<'b>(
 fn sort_spans(batch: &mut PatchWrites<'_>) -> Result<(), Refusal> {
     let (spans, _) = batch.buffers_mut();
     spans.sort_unstable_by_key(|span| span.file_offset);
-    if spans.windows(2).any(|p| p[0].file_offset + u64::from(p[0].data_len) > p[1].file_offset) {
+    if spans.iter().zip(spans.iter().skip(1)).any(|(a, b)| {
+        a.file_offset.checked_add(u64::from(a.data_len)).map_or(true, |end| end > b.file_offset)
+    }) {
         return Err(Refusal::ImageMismatch);
     }
     Ok(())
@@ -486,7 +490,8 @@ pub fn plan_records_par_incremental_patch<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<IncrementalPatchResult<'a>, ExportError> {
     with alloc = alloc {
-        let mut edits = LinearGuard::new(Vec::with_capacity(changed.len()), move |v| v.drop_with(alloc));
+        let mut edits = LinearGuard::new(Vec::try_with_capacity(changed.len())
+            .map_err(|cause| ExportError::Allocation { what: "patch rows", cause })?, move |v| v.drop_with(alloc));
         for &(symbol, record) in changed {
             edits.push(PatchEdit::from_record(symbol, record));
         }
@@ -547,7 +552,7 @@ fn inspect_image(
     if previous.commit_state() == PatchCommitState::InProgress {
         return Err(Refusal::PatchInProgress);
     }
-    if image.is_empty() || (previous.image_len() != 0 && previous.image_len() != image.len() as u64) {
+    if image.is_empty() || (previous.image_len() != 0 && previous.image_len() != usize_to_u64(image.len())) {
         return Err(Refusal::ImageMismatch);
     }
     inspect_layout(image, previous.platform(), previous.binary_uuid(), previous.text_at, previous.text_len, fixed)
@@ -569,14 +574,15 @@ fn inspect_layout(
             return Err(Refusal::MachoPatchRefused(PatchSkipReason::SignatureMissing));
         }
         Ok(Some(CodeSignatureLayout {
-            signature_offset: parsed.code_limit as u64,
-            signature_len: image.len().checked_sub(parsed.code_limit).ok_or(Refusal::ImageMismatch)? as u64,
-            code_limit: parsed.code_limit as u64,
-            hash_table_offset: parsed.hash_table_off as u64,
+            signature_offset: usize_to_u64(parsed.code_limit),
+            signature_len: usize_to_u64(image.len().checked_sub(parsed.code_limit).ok_or(Refusal::ImageMismatch)?),
+            code_limit: usize_to_u64(parsed.code_limit),
+            hash_table_offset: usize_to_u64(parsed.hash_table_off),
             code_slots: u32::try_from(parsed.n_code_slots)
                 .map_err(|error| Refusal::Integer { what: "code signature slot count", error })?,
             page_shift: sign::PAGE_SHIFT,
-            hash_size: sign::HASH as u8,
+            hash_size: u8::try_from(sign::HASH)
+                .map_err(|error| Refusal::Integer { what: "signature hash size", error })?,
         }))
     } else {
         if !elf::matches_patch_image(image, elf::ElfArch::of_platform(platform), identity) {
@@ -598,77 +604,88 @@ struct BatchHoles<'a> {
 }
 
 impl BatchHoles<'_> {
-    fn update(&mut self, idx: usize, hole: FreeHole) {
-        self.rows[idx].1 = hole;
-        let mut node = self.max.len() / 2 + idx;
-        self.max[node] = hole.cap;
-        while node > 1 {
-            node /= 2;
-            self.max[node] = self.max[2 * node].max(self.max[2 * node + 1]);
-        }
+    fn refresh(max: &mut [u64], node: usize) -> Option<()> {
+        let left = node.checked_mul(2)?;
+        let cap = (*max.get(left)?).max(*max.get(left.checked_add(1)?)?);
+        *max.get_mut(node)? = cap;
+        Some(())
     }
 
-    fn descend(&self, mut node: usize, cap: u64, rightmost: bool) -> usize {
+    fn update(&mut self, idx: usize, hole: FreeHole) -> Option<()> {
+        self.rows.get_mut(idx)?.1 = hole;
+        let mut node = (self.max.len() / 2).checked_add(idx)?;
+        *self.max.get_mut(node)? = hole.cap;
+        while node > 1 {
+            node /= 2;
+            Self::refresh(self.max, node)?;
+        }
+        Some(())
+    }
+
+    fn descend(&self, mut node: usize, cap: u64, rightmost: bool) -> Option<usize> {
         let leaves = self.max.len() / 2;
         while node < leaves {
             node = 2 * node + usize::from(rightmost);
-            if self.max[node] < cap {
+            if *self.max.get(node)? < cap {
                 node ^= 1;
             }
         }
-        node - leaves
+        node.checked_sub(leaves)
     }
 
-    fn neighbor(&self, idx: usize, left: bool) -> Option<usize> {
-        let mut node = self.max.len() / 2 + idx;
+    fn neighbor(&self, idx: usize, left: bool) -> Option<Option<usize>> {
+        let mut node = (self.max.len() / 2).checked_add(idx)?;
         while node > 1 {
-            if (node % 2 == 1) == left && self.max[node ^ 1] != 0 {
-                return Some(self.descend(node ^ 1, 1, left));
+            if (node % 2 == 1) == left && *self.max.get(node ^ 1)? != 0 {
+                return self.descend(node ^ 1, 1, left).map(Some);
             }
             node /= 2;
         }
-        None
+        Some(None)
     }
 
     fn retire(&mut self, mut at: u64, cap: u64) -> Option<()> {
         let idx = self.rows.binary_search_by_key(&at, |row| row.0).ok()?;
         let mut end = at.checked_add(cap)?;
-        if self.rows[idx].1.cap != 0 || cap == 0 || (at | cap) % 16 != 0 {
+        if self.rows.get(idx)?.1.cap != 0 || cap == 0 || (at | cap) % 16 != 0 {
             return None;
         }
-        if let Some(i) = self.neighbor(idx, true) {
-            let hole = self.rows[i].1;
+        if let Some(i) = self.neighbor(idx, true)? {
+            let hole = self.rows.get(i)?.1;
             let before = hole.at.checked_add(hole.cap)?;
             if before > at {
                 return None;
             }
             if before == at {
                 at = hole.at;
-                self.update(i, FreeHole { at, cap: 0 });
+                self.update(i, FreeHole { at, cap: 0 })?;
             }
         }
-        if let Some(i) = self.neighbor(idx, false) {
-            let hole = self.rows[i].1;
+        if let Some(i) = self.neighbor(idx, false)? {
+            let hole = self.rows.get(i)?.1;
             if hole.at < end {
                 return None;
             }
             if hole.at == end {
                 end = end.checked_add(hole.cap)?;
-                self.update(i, FreeHole { at: end, cap: 0 });
+                self.update(i, FreeHole { at: end, cap: 0 })?;
             }
         }
-        self.update(idx, FreeHole { at, cap: end - at });
-        Some(())
+        self.update(idx, FreeHole { at, cap: end.checked_sub(at)? })
     }
 
-    fn take(&mut self, cap: u64) -> Option<(u64, u64)> {
-        if self.max[1] < cap {
-            return None;
+    fn take(&mut self, cap: u64) -> Result<Option<(u64, u64)>, Refusal> {
+        if *self.max.get(1).ok_or(Refusal::ImageMismatch)? < cap {
+            return Ok(None);
         }
-        let idx = self.descend(1, cap, false);
-        let hole = self.rows[idx].1;
-        self.update(idx, FreeHole { at: hole.at.checked_add(cap)?, cap: hole.cap.checked_sub(cap)? });
-        Some((hole.at, cap))
+        let idx = self.descend(1, cap, false).ok_or(Refusal::ImageMismatch)?;
+        let hole = self.rows.get(idx).ok_or(Refusal::ImageMismatch)?.1;
+        let remainder = FreeHole {
+            at: hole.at.checked_add(cap).ok_or(Refusal::ImageMismatch)?,
+            cap: hole.cap.checked_sub(cap).ok_or(Refusal::ImageMismatch)?,
+        };
+        self.update(idx, remainder).ok_or(Refusal::ImageMismatch)?;
+        Ok(Some((hole.at, cap)))
     }
 }
 
@@ -708,14 +725,16 @@ fn plan<'a, R: ExportRunner>(
         return Ok(Planned { ops, updated, link_times, relocated: 0 });
     }
     if fixed {
-        ops.updates.rows.reserve_exact(changed.len());
+        ops.updates.rows.try_reserve_exact(changed.len())
+            .map_err(|cause| ExportError::Allocation { what: "slot updates", cause })?;
     }
     ops.next_generation = previous.generation().checked_add(1).ok_or(Refusal::ImageMismatch)?;
     let batch = &mut ops.writes;
-    let mut edits = LinearGuard::new(Vec::from_slice(changed), move |v| v.drop_with(alloc));
+    let mut edits = LinearGuard::new(Vec::try_from_slice(changed)
+            .map_err(|cause| ExportError::Allocation { what: "patch edits", cause })?, move |v| v.drop_with(alloc));
     edits.sort_unstable_by_key(|edit| edit.symbol);
-    if let Some(pair) = edits.windows(2).find(|p| p[0].symbol == p[1].symbol) {
-        let symbol = pair[0].symbol;
+    if let Some((left, _)) = edits.iter().zip(edits.iter().skip(1)).find(|(a, b)| a.symbol == b.symbol) {
+        let symbol = left.symbol;
         return Err(Failure::relocation(symbol, RelinkRequired::DuplicateEdit { symbol }).into());
     }
     // Install incoming interior references before allocating any moves. An edit
@@ -730,22 +749,24 @@ fn plan<'a, R: ExportRunner>(
         let mut has_moves = false;
         for edit in edits.iter() {
             if let Some(old) = previous.slot_of(edit.symbol) {
-                if edit.record.code().len() as u64 > old.slot_cap
+                if usize_to_u64(edit.record.code().len()) > old.slot_cap
                     || (policy == PlacementPolicy::ActivateGot && old.at == old.home_at)
                 {
                     has_moves = true;
                     if old.at != old.home_at {
-                        holes.push((old.at, FreeHole { at: old.at, cap: 0 }));
+                        holes.try_push((old.at, FreeHole { at: old.at, cap: 0 }))
+                            .map_err(|err| ExportError::Allocation { what: "retired slots", cause: err.why })?;
                     }
                 }
             }
         }
         if has_moves {
             for &hole in table.free_holes() {
-                holes.push((hole.at, hole));
+                holes.try_push((hole.at, hole))
+                    .map_err(|err| ExportError::Allocation { what: "free slots", cause: err.why })?;
             }
             holes.sort_unstable_by_key(|row| row.0);
-            if holes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if holes.iter().zip(holes.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
                 return Err(Refusal::ImageMismatch.into());
             }
             // Keep only the unallocated tail in the working table until commit.
@@ -754,12 +775,13 @@ fn plan<'a, R: ExportRunner>(
     }
     let leaves = holes.len().checked_next_power_of_two().ok_or(Refusal::ImageMismatch)?;
     let nodes = leaves.checked_mul(2).ok_or(Refusal::ImageMismatch)?;
-    let mut maxima = LinearGuard::new(Vec::<u64>::from_elem(0, nodes), move |v| v.drop_with(alloc));
+    let mut maxima = LinearGuard::new(Vec::<u64>::try_from_elem(0, nodes)
+            .map_err(|cause| ExportError::Allocation { what: "free slot index", cause })?, move |v| v.drop_with(alloc));
     for (i, row) in holes.iter().enumerate() {
-        maxima[leaves + i] = row.1.cap;
+        *maxima.as_mut_slice().get_mut(leaves + i).ok_or(Refusal::ImageMismatch)? = row.1.cap;
     }
     for i in (1..leaves).rev() {
-        maxima[i] = maxima[2 * i].max(maxima[2 * i + 1]);
+        BatchHoles::refresh(maxima.as_mut_slice(), i).ok_or(Refusal::ImageMismatch)?;
     }
     let mut free = BatchHoles { rows: holes.as_mut_slice(), max: maxima.as_mut_slice() };
     let mut reloc_total = if previous.has_full_meta() {
@@ -767,16 +789,19 @@ fn plan<'a, R: ExportRunner>(
     } else {
         0
     };
-    let mut splits = LinearGuard::new(Vec::<usize>::with_capacity(changed.len() + 1), move |v| v.drop_with(alloc));
+    let split_count = changed.len().checked_add(1).ok_or(Refusal::ImageMismatch)?;
+    let mut splits = LinearGuard::new(Vec::<usize>::try_with_capacity(split_count)
+            .map_err(|cause| ExportError::Allocation { what: "patch splits", cause })?, move |v| v.drop_with(alloc));
     splits.push(0);
-    let mut placements = LinearGuard::new(Vec::with_capacity(changed.len()), move |v| v.drop_with(alloc));
+    let mut placements = LinearGuard::new(Vec::try_with_capacity(changed.len())
+            .map_err(|cause| ExportError::Allocation { what: "patch rows", cause })?, move |v| v.drop_with(alloc));
     let mut moves = LinearGuard::new(Vec::<(crate::layout::SlotEntry, u64)>::new(), move |v| v.drop_with(alloc));
     for edit in edits.iter() {
         let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
-        let old = previous.slots()[idx];
+        let old = *previous.slots().get(idx).ok_or(Refusal::ImageMismatch)?;
         let meta = previous.slot_meta(idx);
-        let len = record.code().len() as u64;
+        let len = usize_to_u64(record.code().len());
         if len == 0 {
             return Err(Failure::relocation(symbol, RelinkRequired::InvalidPatchOp).into());
         }
@@ -792,15 +817,16 @@ fn plan<'a, R: ExportRunner>(
             if len > old.slot_cap {
                 return Err(Refusal::SlotOverflow { symbol, need: len, have: old.slot_cap }.into());
             }
+            let text_end = previous.text_at.checked_add(previous.text_len).ok_or(Refusal::ImageMismatch)?;
             if old.at < previous.text_at || old.at.checked_add(old.slot_cap)
-                .map_or(true, |end| end > previous.text_at + previous.text_len)
+                .map_or(true, |end| end > text_end)
             {
                 return Err(Refusal::ImageMismatch.into());
             }
             validate_relocations(previous.view(), None, symbol, record)?;
         }
         if let Some(meta) = meta {
-            reloc_total += record.relocs() as i128 - i128::from(meta.reloc_count);
+            reloc_total += i128::from(usize_to_u64(record.relocs())) - i128::from(meta.reloc_count);
         } else if fixed {
             return Err(Refusal::ImageMismatch.into());
         }
@@ -817,21 +843,21 @@ fn plan<'a, R: ExportRunner>(
         if old.shared_slot || (fixed && old.folded) {
             return Err(Refusal::FoldedSlotShared { symbol }.into());
         }
-        if updated.as_ref().map_or(meta, |table| table.slot_meta(idx)).is_some_and(|m| m.has_interior_incoming) {
+        if updated.as_ref().map_or(meta, |table| table.slot_meta(idx)).map_or(false, |m| m.has_interior_incoming) {
             return Err(Failure::relocation(symbol, RelinkRequired::InteriorReference { symbol }).into());
         }
         if record.position_slots() != 0 {
             return Err(Refusal::UnresolvedPosition { symbol }.into());
         }
         if !record.relro().is_empty() || record.words() != 0
-            || meta.is_some_and(|m| m.relro_digest != hash_record_relro(record))
+            || meta.map_or(false, |m| m.relro_digest != hash_record_relro(record))
         {
             return Err(Refusal::RelroNotSupported { symbol }.into());
         }
         if !x86 && (len | old.at | old.code_len | old.home_at | old.slot_cap | old.home_cap) % 4 != 0 {
             return Err(Refusal::RelocLayoutChanged { symbol }.into());
         }
-        if meta.is_some_and(|m| hash_record_unwind(record) != m.unwind_digest)
+        if meta.map_or(false, |m| hash_record_unwind(record) != m.unwind_digest)
             || (record.unwind_frame().is_some() && meta.map_or(true, |m| len > m.baseline_code_len))
         {
             return Err(Refusal::UnwindChanged { symbol }.into());
@@ -860,9 +886,10 @@ fn plan<'a, R: ExportRunner>(
             }
             let need = crate::layout::pow2_capacity(len, old.home_cap)
                 .filter(|&n| n <= u64::from(u32::MAX)).ok_or(overflow)?;
-            let (at, cap) = free.take(need)
+            let (at, cap) = free.take(need)?
                 .or_else(|| table.alloc_overflow_or_hole(len, old.home_cap)).ok_or(overflow)?;
-            moves.push((old, at));
+            moves.try_push((old, at))
+                .map_err(|err| ExportError::Allocation { what: "patch moves", cause: err.why })?;
             (at, cap)
         };
         if record.is_x86_64() != x86 || at % alignment != 0 {
@@ -885,7 +912,8 @@ fn plan<'a, R: ExportRunner>(
     let base = if fixed { previous.image_base_vaddr() } else { 0 };
     let view = previous.view();
     let mut results = LinearGuard::new(
-        Vec::<Option<Result<[u8; 32], Failure>>>::from_elem(None, edits.len()),
+        Vec::<Option<Result<[u8; 32], Failure>>>::try_from_elem(None, edits.len())
+            .map_err(|cause| ExportError::Allocation { what: "patch results", cause })?,
         move |v| v.drop_with(alloc),
     );
     let reloc_started = runner.now_ns();
@@ -895,10 +923,8 @@ fn plan<'a, R: ExportRunner>(
         let edit = *edits.get(i).ok_or(Refusal::ImageMismatch)?;
         let (symbol, record) = (edit.symbol, edit.record);
         let &(_, at, _) = placements.get(i).ok_or(Refusal::ImageMismatch)?;
-        if record.code().len() > out.len() {
-            return Err(Refusal::ImageMismatch.into());
-        }
-        let (code, padding) = out.split_at_mut(record.code().len());
+        let len = record.code().len();
+        let code = out.get_mut(..len).ok_or(Refusal::ImageMismatch)?;
         let address = base.checked_add(at).ok_or(Refusal::ImageMismatch)?;
         let sites = RelocationSites {
             target: &|t| (match t.space {
@@ -926,8 +952,9 @@ fn plan<'a, R: ExportRunner>(
                 };
                 Failure::relocation(symbol, reason)
             })?;
-        fill_traps(padding, x86);
-        Ok::<_, Failure>(hash_fn_code(code))
+        let digest = hash_fn_code(code);
+        fill_traps(out.get_mut(len..).ok_or(Refusal::ImageMismatch)?, x86);
+        Ok::<_, Failure>(digest)
     }).map_err(|error| ExportError::Runner { what: "relocate patch functions", error })?;
     link_times.reloc_ns = runner.now_ns().saturating_sub(reloc_started);
     for ((&(idx, at, cap), edit), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {
@@ -949,7 +976,7 @@ fn plan<'a, R: ExportRunner>(
                 new_code_digest: digest,
                 new_reloc_count: count,
                 record_digest,
-                previous_digest: previous.slots()[idx].code_digest,
+                previous_digest: previous.slots().get(idx).ok_or(Refusal::ImageMismatch)?.code_digest,
                 previous_record: previous.slot_meta(idx).ok_or(Refusal::ImageMismatch)?.record_digest,
                 at,
                 capacity: cap,
@@ -969,8 +996,8 @@ fn plan<'a, R: ExportRunner>(
         } else {
             let old_end = old.at.checked_add(old.slot_cap).ok_or(Refusal::ImageMismatch)?;
             let holes = updated.as_ref().ok_or(Refusal::ImageMismatch)?.free_holes();
-            let first = holes.partition_point(|hole| hole.at.checked_add(hole.cap).is_some_and(|end| end <= old.at));
-            for hole in holes[first..].iter().take_while(|hole| hole.at < old_end) {
+            let first = holes.partition_point(|hole| hole.at.checked_add(hole.cap).map_or(false, |end| end <= old.at));
+            for hole in holes.get(first..).ok_or(Refusal::ImageMismatch)?.iter().take_while(|hole| hole.at < old_end) {
                 let start = hole.at.max(old.at);
                 let len = hole.at.checked_add(hole.cap).and_then(|end| end.min(old_end).checked_sub(start))
                     .ok_or(Refusal::ImageMismatch)?;
@@ -980,7 +1007,7 @@ fn plan<'a, R: ExportRunner>(
         let (offset, value) = if signature.is_some() {
             const TARGET_MASK: u64 = 0x000F_FFFF_FFFF;
             let entry = image_range(image, old.got_at, 8).ok_or(Refusal::ImageMismatch)?;
-            let word = crate::bytes::get64(entry, 0);
+            let word = crate::bytes::rd_u64(entry, 0).ok_or(Refusal::ImageMismatch)?;
             if word & TARGET_MASK != old.at || at & !TARGET_MASK != 0 {
                 return Err(Refusal::ImageMismatch.into());
             }
@@ -995,9 +1022,10 @@ fn plan<'a, R: ExportRunner>(
             {
                 return Err(Refusal::ImageMismatch.into());
             }
-            (old.rela_at + 16, at)
+            (old.rela_at.checked_add(16).ok_or(Refusal::ImageMismatch)?, at)
         };
-        append_span(batch, offset, 8, limit, alloc)?.copy_from_slice(&value.to_le_bytes());
+        crate::bytes::put64(append_span(batch, offset, 8, limit, alloc)?, 0, value)
+            .ok_or(Refusal::ImageMismatch)?;
     }
     sort_spans(batch)?;
     if let Some(sig) = signature {
@@ -1005,22 +1033,26 @@ fn plan<'a, R: ExportRunner>(
         let mut pages = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
         for &span in batch.spans() {
             let (range, _) = span.ranges().ok_or(Refusal::ImageMismatch)?;
-            for page in range.start / sign::PAGE..=(range.end - 1) / sign::PAGE {
+            let last = range.end.checked_sub(1).ok_or(Refusal::ImageMismatch)? / sign::PAGE;
+            for page in range.start / sign::PAGE..=last {
                 if pages.last() != Some(&page) {
-                    pages.push(page);
+                    pages.try_push(page)
+                        .map_err(|err| ExportError::Allocation { what: "patch pages", cause: err.why })?;
                 }
             }
         }
-        let mut digests = LinearGuard::new(Vec::<Option<[u8; sign::HASH]>>::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
+        let mut digests = LinearGuard::new(Vec::<Option<[u8; sign::HASH]>>::try_from_elem(None, pages.len())
+            .map_err(|cause| ExportError::Allocation { what: "page digests", cause })?, move |v| v.drop_with(alloc));
         let payload = image.get(..limit).ok_or(Refusal::ImageMismatch)?;
         sign::hash_pages_with_overlay_par(payload, batch.spans(), batch.bytes(), &pages, &mut digests, runner)?;
         for (&page, digest) in pages.iter().zip(digests.iter()) {
             // The spans are already bounded and disjoint. A missing hash is
             // incomplete worker output, not a reason to retry with a full link.
             let hash = digest.ok_or(ExportError::IncompleteWorker { what: "hash patched code pages" })?;
-            let offset = (page as u64).checked_mul(sign::HASH as u64)
+            let offset = usize_to_u64(page).checked_mul(usize_to_u64(sign::HASH))
                 .and_then(|delta| sig.hash_table_offset.checked_add(delta)).ok_or(Refusal::ImageMismatch)?;
-            append_span(batch, offset, sign::HASH as u64, image.len(), alloc)?.copy_from_slice(&hash);
+            let dst = append_span(batch, offset, usize_to_u64(sign::HASH), image.len(), alloc)?;
+            *<&mut [u8; sign::HASH]>::try_from(dst).map_err(|_| Refusal::ImageMismatch)? = hash;
         }
         ops.rehashed_pages = pages.len();
         link_times.sign_ns = runner.now_ns().saturating_sub(started);
@@ -1035,10 +1067,10 @@ fn plan<'a, R: ExportRunner>(
             Refusal::ImageMismatch
         })?;
     }
-    if updated.as_mut().is_some_and(|table| !table.bump_generation()) {
+    if updated.as_mut().map_or(false, |table| !table.bump_generation()) {
         return Err(Refusal::ImageMismatch.into());
     }
-    link_times.aot_in_place_patched_atoms = edits.len() as u64;
+    link_times.aot_in_place_patched_atoms = usize_to_u64(edits.len());
     Ok(Planned { ops, updated, link_times, relocated: moves.len() })
 }
 
@@ -1138,12 +1170,12 @@ fn batch_holes_preserve_first_fit_across_splits_and_two_sided_merges() {
     let mut free = BatchHoles { rows: &mut rows, max: &mut max };
     assert_eq!(free.retire(64, 32), Some(()));
     assert_eq!(free.retire(0, 32), Some(()));
-    assert_eq!(free.take(16), Some((0, 16)));
-    assert_eq!(free.take(64), None);
+    assert_eq!(free.take(16), Ok(Some((0, 16))));
+    assert_eq!(free.take(64), Ok(None));
     assert_eq!(free.retire(32, 32), Some(()));
-    assert_eq!(free.take(64), Some((16, 64)));
+    assert_eq!(free.take(64), Ok(Some((16, 64))));
     assert_eq!(free.retire(96, 32), Some(()));
-    assert_eq!(free.take(32), Some((80, 32)));
-    assert_eq!(free.take(16), Some((112, 16)));
-    assert_eq!(free.take(16), None);
+    assert_eq!(free.take(32), Ok(Some((80, 32))));
+    assert_eq!(free.take(16), Ok(Some((112, 16))));
+    assert_eq!(free.take(16), Ok(None));
 }

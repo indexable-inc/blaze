@@ -209,6 +209,7 @@ pub fn plan<'a>(
     }, |plan| plan.drop_with(alloc));
     let mut slots = LinearGuard::new(Vec::<Slot<'a>>::new(), |v| v.drop_with_alloc_elems(alloc));
     let mut queue = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    let mut name_order = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let resolver = Resolver {
         platform,
         inputs,
@@ -216,6 +217,7 @@ pub fn plan<'a>(
         lazy: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         rust: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         names: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
+        name_order: &mut name_order,
         groups: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         queue: &mut queue,
         plan: &mut plan,
@@ -286,6 +288,8 @@ struct Resolver<'i, 'a> {
     lazy: Table<'a, u32>,
     rust: Table<'a, ()>,
     names: Table<'a, NameState<'a>>,
+    /// First observation order, independent of hash buckets and queue eligibility.
+    name_order: &'i mut Vec<&'a [u8]>,
     /// COMDAT signatures already taken.
     groups: Table<'a, ()>,
     queue: &'i mut Vec<&'a [u8]>,
@@ -294,14 +298,26 @@ struct Resolver<'i, 'a> {
 
 /// Objects are appended in pull order. Sort only this object's new entries so both
 /// the local run and the complete plan support binary search without a second index.
-fn index_dropped(dropped: &mut [(u32, u32)], start: usize) -> &[(u32, u32)] {
-    let here = &mut dropped[start..];
+fn index_dropped(dropped: &mut [(u32, u32)], start: usize) -> Option<&[(u32, u32)]> {
+    let here = dropped.get_mut(start..)?;
     here.sort_unstable();
-    here
+    Some(here)
 }
 
-fn name_state<'m, 'a>(names: &'m mut Table<'a, NameState<'a>>, name: &'a [u8]) -> Result<&'m mut NameState<'a>, ResolveError<'a>> {
-    names.try_get_or_insert_with(&name, |n| (*n, UNKNOWN)).map_err(|_| ResolveError::Alloc)
+fn name_state<'m, 'a>(
+    names: &'m mut Table<'a, NameState<'a>>,
+    order: &mut Vec<&'a [u8]>,
+    name: &'a [u8],
+) -> Result<&'m mut NameState<'a>, ResolveError<'a>> using alloc: Alloc<'_> {
+    let mut fresh = false;
+    let state = names.try_get_or_insert_with(&name, |n| {
+        fresh = true;
+        (*n, UNKNOWN)
+    }).map_err(|_| ResolveError::Alloc)?;
+    if fresh {
+        order.try_push(name).map_err(|_| ResolveError::Alloc)?;
+    }
+    Ok(state)
 }
 
 /// Whether `bind` makes an undefined reference weak.
@@ -332,7 +348,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let mut eager = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         self.read_inputs(&mut eager)?;
         for &root in wanted.roots {
-            let state = name_state(&mut self.names, root)?;
+            let state = name_state(&mut self.names, self.name_order, root)?;
             state.root_ref = true;
             if !state.queued {
                 state.queued = true;
@@ -414,7 +430,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let mut head = 0;
         while let Some(&name) = self.queue.get(head) {
             head += 1;
-            if self.names.get(&name).is_some_and(|state| state.def.is_some()) || self.rust.contains_key(&name) {
+            if matches!(self.names.get(&name), Some(state) if state.def.is_some()) || self.rust.contains_key(&name) {
                 continue;
             }
             if let Some(&slot) = self.lazy.get(&name) {
@@ -427,7 +443,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
     /// Pulls one slot (nothing when it is pulled already): its COMDAT groups first, then its
     /// global definitions, then its undefined references onto the worklist.
     fn pull(&mut self, slot: u32) -> Result<(), ResolveError<'a>> using alloc: Alloc<'_> {
-        let Resolver { platform, inputs, slots, rust, names, groups, queue, plan, .. } = self;
+        let Resolver { platform, inputs, slots, rust, names, name_order, groups, queue, plan, .. } = self;
         let Plan { objects, dropped, .. } = plan;
         // `slot` came from `add_slot` (the lazy table or the eager list): always in range.
         let slot = usize::try_from(slot).map_err(|_| ResolveError::Alloc)?;
@@ -465,7 +481,11 @@ impl<'i, 'a> Resolver<'i, 'a> {
             }
         }
 
-        let here = index_dropped(dropped, start);
+        let here = index_dropped(dropped, start).ok_or(ResolveError::Read {
+            from,
+            member: name,
+            why: ReadError::Malformed { what: "COMDAT run starts past the dropped sections", at: 0 },
+        })?;
         for (position, symbol) in object.symbols.iter().enumerate() {
             if symbol.bind == Bind::Local {
                 continue;
@@ -477,7 +497,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             let strength = match symbol.def {
                 Def::Undefined => {
                     let weak = weak_bind(symbol.bind);
-                    let state = name_state(names, name)?;
+                    let state = name_state(names, name_order, name)?;
                     state.member_ref = true;
                     state.strong_ref |= !weak;
                     // lld ELF: a weak undefined reference does not pull; ld64: it does.
@@ -506,7 +526,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 why: ReadError::Malformed { what: "more than u32::MAX symbols in one object", at: 0 },
             })?;
             let new = Definition { object: index, symbol: symbol_index, strength, from };
-            let state = name_state(names, name)?;
+            let state = name_state(names, name_order, name)?;
             state.def = Some(match state.def {
                 None => new,
                 Some(old) => merge(*platform, name, old, new)?,
@@ -529,14 +549,15 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let mut backings = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         loop {
             backings.clear();
-            for (&name, state) in self.names.iter() {
+            for &name in self.name_order.iter() {
+                let state = self.names.get(&name).ok_or(ResolveError::Alloc)?;
                 if state.def.is_none()
                     && !self.rust.contains_key(&name)
                     && (state.strong_ref || state.root_ref)
                 {
                     let Some(stub) = NonsharedStub::of(self.platform, name) else { continue };
                     let backing = stub.backing();
-                    let already = self.names.get(&backing).is_some_and(|b| b.member_ref && b.strong_ref);
+                    let already = matches!(self.names.get(&backing), Some(b) if b.member_ref && b.strong_ref);
                     if !already {
                         backings.try_push(backing).map_err(|_| ResolveError::Alloc)?;
                     }
@@ -548,7 +569,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             backings.sort_unstable();
             backings.dedup();
             for &backing in backings.iter() {
-                let state = name_state(&mut self.names, backing)?;
+                let state = name_state(&mut self.names, self.name_order, backing)?;
                 state.member_ref = true;
                 state.strong_ref = true;
                 if !state.queued {
@@ -577,7 +598,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
         }
 
         let mut active_stubs = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
-        for (&name, state) in self.names.iter() {
+        for &name in self.name_order.iter() {
+            let state = self.names.get(&name).ok_or(ResolveError::Alloc)?;
             if state.def.is_none()
                 && !self.rust.contains_key(&name)
                 && (state.strong_ref || state.root_ref)
@@ -591,14 +613,15 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let Plan { names, words, imports, objects, dropped, .. } = self.plan;
         let mut sections = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut indexed = false;
-        for (&name, state) in self.names.iter() {
+        for &name in self.name_order.iter() {
+            let state = self.names.get(&name).ok_or(ResolveError::Alloc)?;
             let resolution = match state.def {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
                     Resolution::Common { object, symbol, size, align_log2 }
                 }
                 Some(Definition { object, symbol, strength: Strength::Strong | Strength::Weak, .. }) => Resolution::Defined { object, symbol },
                 None if self.rust.contains_key(&name) => {
-                    let overridden_alias = NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok());
+                    let overridden_alias = matches!(NonsharedStub::of(self.platform, name), Some(s) if active_stubs.binary_search(&s).is_ok());
                     if !state.member_ref && !overridden_alias {
                         continue;
                     }
@@ -610,7 +633,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 // or explicitly requested as a runtime root (preserving weak undefined probes
                 // like `if (pthread_atfork != NULL)` as unresolved weak imports). Once a member
                 // stub is active, every non-overridden alias resolves to it too.
-                None if NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok()) => {
+                None if matches!(NonsharedStub::of(self.platform, name), Some(s) if active_stubs.binary_search(&s).is_ok()) => {
                     let Some(stub) = NonsharedStub::of(self.platform, name) else {
                         continue;
                     };
@@ -713,10 +736,11 @@ mod tests {
     #[test]
     fn comdat_index_is_local_to_each_pull() {
         let mut dropped = [(0, 9), (0, 3), (2, 7), (2, 1), (2, 5)];
-        let first = index_dropped(&mut dropped[..2], 0);
+        let first = index_dropped(&mut dropped[..2], 0).expect("first run");
         assert_eq!(first, &[(0, 3), (0, 9)]);
-        assert!(index_dropped(&mut dropped[..2], 2).is_empty());
-        let here = index_dropped(&mut dropped, 2);
+        assert!(matches!(index_dropped(&mut dropped[..2], 2), Some([])));
+        assert_eq!(index_dropped(&mut dropped[..2], 3), None);
+        let here = index_dropped(&mut dropped, 2).expect("second run");
         assert_eq!(here, &[(2, 1), (2, 5), (2, 7)]);
         assert!(here.binary_search(&(2, 3)).is_err());
         assert_eq!(dropped.binary_search(&(0, 3)), Ok(0));

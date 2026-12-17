@@ -23,7 +23,7 @@
 //! [`DescriptorError::Truncated`] naming the field, a value this reader refuses is
 //! [`DescriptorError::ElfField`] naming the field and holding what it held.
 
-use super::{DescriptorError, LEN, segment_range};
+use super::{DESCRIPTOR_BYTES, DescriptorError, LEN, field, segment_range};
 
 const MAGIC: u32 = u32::from_le_bytes([0x7f, b'E', b'L', b'F']);
 const ELFCLASS64: u8 = 2;
@@ -45,28 +45,29 @@ const DATA: &[u8] = b".data";
 
 fn bytes<'f>(file: &'f [u8], at: u64, len: u64, what: &'static str) -> Result<&'f [u8], DescriptorError> {
     let truncated = DescriptorError::Truncated { what, at };
-    let start = usize::try_from(at).map_err(|_| truncated)?;
+    let start = index(at, what)?;
     let end = usize::try_from(at.checked_add(len).ok_or(truncated)?).map_err(|_| truncated)?;
     file.get(start..end).ok_or(truncated)
 }
 
+fn index(at: u64, what: &'static str) -> Result<usize, DescriptorError> {
+    usize::try_from(at).map_err(|_| DescriptorError::Truncated { what, at })
+}
+
 fn u8_at(file: &[u8], at: u64, what: &'static str) -> Result<u8, DescriptorError> {
-    Ok(bytes(file, at, 1, what)?[0])
+    Ok(u8::from_le_bytes(field(file, index(at, what)?, what)?))
 }
 
 fn u16_at(file: &[u8], at: u64, what: &'static str) -> Result<u16, DescriptorError> {
-    let b = bytes(file, at, 2, what)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+    Ok(u16::from_le_bytes(field(file, index(at, what)?, what)?))
 }
 
 fn u32_at(file: &[u8], at: u64, what: &'static str) -> Result<u32, DescriptorError> {
-    let b = bytes(file, at, 4, what)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(u32::from_le_bytes(field(file, index(at, what)?, what)?))
 }
 
 fn u64_at(file: &[u8], at: u64, what: &'static str) -> Result<u64, DescriptorError> {
-    let b = bytes(file, at, 8, what)?;
-    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Ok(u64::from_le_bytes(field(file, index(at, what)?, what)?))
 }
 
 fn refuse<T>(field: &'static str, got: u64) -> Result<T, DescriptorError> {
@@ -246,7 +247,7 @@ pub(super) fn locate(file: &[u8]) -> Result<super::Data, DescriptorError> {
         return refuse("`.data`'s sh_addralign", align);
     }
     let (off, end) = file_offset(&h, address, "the descriptor")?;
-    if off as u64 != offset || end - off < LEN as usize {
+    if off != index(offset, "the descriptor")? || end - off < DESCRIPTOR_BYTES {
         return Err(DescriptorError::Unmapped { what: "the descriptor", at: address });
     }
     Ok(super::Data { address, off, size, end })
