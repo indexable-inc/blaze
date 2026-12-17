@@ -71,13 +71,13 @@ use crate::{
 mod handle;
 // The fast paths of `spec` against the generic ones.
 mod spec;
-// Lists, Texts and `get_or_insert_with` against their std forms.
+// B-tree insertion and concurrent SharedSegs readers.
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
 // Arena placement, branded growth and drop accounting against std models.
 mod arena;
-// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`, `UnmanagedLists`,
+// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`,
 // `cap::Buckets`, `UnmanagedBitCol`, `cap::SmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
@@ -433,7 +433,7 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 }
                 7 => {
                     let k = tape.index(5, "k");
-                    let new: StdVec<Token> = (0..k).map(|i| Token::new(v + i as u64)).collect();
+                    let new: StdVec<Token> = (0..k).map(|i| Token::new(v + u64::try_from(i).unwrap())).collect();
                     ours.extend_from_slice(&new);
                     model.extend(new.iter().map(|t| t.value));
                 }
@@ -487,8 +487,8 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 }
                 _ => {
                     let k = tape.index(6, "k");
-                    ours.extend((0..k).map(|i| Token::new(v * i as u64)));
-                    model.extend((0..k).map(|i| v * i as u64));
+                    ours.extend((0..k).map(|i| Token::new(v * u64::try_from(i).unwrap())));
+                    model.extend((0..k).map(|i| v * u64::try_from(i).unwrap()));
                 }
             }
             same("the vector", ours.iter().map(|t| t.value), model.iter().copied())?;
@@ -1364,13 +1364,14 @@ fn deque_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke
                     let mut other: VecDeque<Token, A> = VecDeque::new_in(alloc);
                     let mut model_other = std::collections::VecDeque::new();
                     for i in 0..tape.index(6, "appended") {
+                        let value = v + u64::try_from(i).unwrap();
                         // Wrapped sometimes, so the copy crosses the other ring's end.
                         if i % 2 == 0 {
-                            other.push_back(Token::new(v + i as u64));
-                            model_other.push_back(v + i as u64);
+                            other.push_back(Token::new(value));
+                            model_other.push_back(value);
                         } else {
-                            other.push_front(Token::new(v + i as u64));
-                            model_other.push_front(v + i as u64);
+                            other.push_front(Token::new(value));
+                            model_other.push_front(value);
                         }
                     }
                     ours.append(&mut other);
@@ -1497,10 +1498,10 @@ fn deque_grows_from_every_wrap() -> Result<(), Broke> {
                     // `head` fillers go in first and out as the values come, so the head ends
                     // at slot `head` without the ring growing.
                     for i in 0..head {
-                        ours.push_back(Token::new(1000 + i as u64));
+                        ours.push_back(Token::new(1000 + u64::try_from(i).unwrap()));
                     }
                     let mut fillers = head;
-                    for i in 0..len as u64 {
+                    for i in 0..u64::try_from(len).unwrap() {
                         if ours.len() == cap {
                             drop(ours.pop_front());
                             fillers -= 1;
@@ -1519,7 +1520,7 @@ fn deque_grows_from_every_wrap() -> Result<(), Broke> {
                         return Err(Broke::Oracle(String::from("reserve left too little room")));
                     }
                     same("a ring just grown", ours.iter().map(|t| t.value), model.iter().copied())?;
-                    for i in 0..(cap + more) as u64 {
+                    for i in 0..u64::try_from(cap + more).unwrap() {
                         if i % 2 == 0 {
                             ours.push_back(Token::new(100 + i));
                             model.push_back(100 + i);
@@ -1675,11 +1676,11 @@ soa! {
 type Model = (u64, u64, u8, Wide);
 
 fn row(id: u64, tag: u8) -> Row {
-    Row { id, token: Token::new(id), tag, unit: (), wide: Wide(id as u32) }
+    Row { id, token: Token::new(id), tag, unit: (), wide: Wide(u32::try_from(id).unwrap()) }
 }
 
 fn model_row(id: u64, tag: u8) -> Model {
-    (id, id, tag, Wide(id as u32))
+    (id, id, tag, Wide(u32::try_from(id).unwrap()))
 }
 
 fn unrow(r: RowRef<'_>) -> Model {
@@ -1702,8 +1703,8 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
         let mut model: StdVec<Model> = StdVec::new();
         for step in 0..tape.index(64, "steps") {
             let len = model.len();
-            let id = 1000 + step as u64;
-            let tag = tape.below(5, "tag") as u8;
+            let id = 1000 + u64::try_from(step).unwrap();
+            let tag = u8::try_from(tape.below(5, "tag")).unwrap();
             let capacity = ours.capacity();
             let allocs = counted.allocs();
             match tape.below(12, "op") {
@@ -1718,7 +1719,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
                     same("remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 10 => {
-                    let tag = tape.below(5, "kept tag") as u8;
+                    let tag = u8::try_from(tape.below(5, "kept tag")).unwrap();
                     ours.retain(|r| *r.tag != tag);
                     model.retain(|m| m.2 != tag);
                 }
@@ -1801,10 +1802,10 @@ fn soa_grow_case(tape: &Tape) -> Result<(), Broke> {
         let mut ours = Pairs::new_in(&alloc);
         let n = tape.int_in(1..=100u64, "rows");
         for i in 0..n {
-            ours.push(Pair { big: i, small: i as u32 * 3 });
+            ours.push(Pair { big: i, small: u32::try_from(i).unwrap() * 3 });
         }
         same("the bigs", ours.bigs().iter().copied(), 0..n)?;
-        same("the smalls", ours.smalls().iter().copied(), (0..n).map(|i| i as u32 * 3))?;
+        same("the smalls", ours.smalls().iter().copied(), (0..n).map(|i| u32::try_from(i).unwrap() * 3))?;
     }
     alloc.check()
 }
@@ -1886,7 +1887,7 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
     {
         let mut rows = Mixeds::new_in(&alloc);
         for i in 0..9u16 {
-            rows.push(Mixed { byte: i as u8, word: u64::from(i) << 40, half: i * 3, wide: Wide(u32::from(i)), unit: () });
+            rows.push(Mixed { byte: u8::try_from(i).unwrap(), word: u64::from(i) << 40, half: i * 3, wide: Wide(u32::from(i)), unit: () });
             let cap = rows.capacity();
             let blocks = alloc.live_layouts();
             let [(base, layout)] = blocks.as_slice() else {
@@ -2464,7 +2465,7 @@ impl Pack for Op {
 fn op(tape: &Tape) -> Op {
     match tape.below(3, "variant") {
         0 => Op::Nop,
-        1 => Op::Push(tape.below(1 << 16, "push") as u16),
+        1 => Op::Push(u16::try_from(tape.below(1 << 16, "push")).unwrap()),
         _ => Op::Jump(tape.next_u64("jump")),
     }
 }

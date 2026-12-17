@@ -130,15 +130,15 @@
   "open": [
     {
       "severity": "P0",
-      "summary": "H401. Unbranded cap containers cannot prove storage liveness or allocator identity during growth and teardown.",
+      "summary": "H434. Unbranded cap containers cannot prove storage liveness or allocator identity during growth and teardown.",
       "files": [
         "crates/blaze-own/src/cap.rs"
       ],
-      "blocked_by": "Carry a BrandedAlloc scope through owners and nested teardown. The following lists count explicit source calls on origin/main at PR #4250, including tests and examples. Shared free and DropWith calls cannot be assigned to receiver types by name alone."
+      "blocked_by": "Carry a BrandedAlloc scope through owners and nested teardown. Counts use rg across crates, tools, scripts, harness, examples and site outside blaze-own. Methods count explicit calls. Rust types count name occurrences including imports, re-exports and tests, excluding comments, string fixtures, lint rules and unrelated names. Shared free and DropWith calls cannot be assigned by name alone."
     },
     {
       "severity": "P1",
-      "summary": "H401. cap::VecIdx::drop_with_fn has 184 external call sites.",
+      "summary": "H434. cap::VecIdx::drop_with_fn has 199 external call sites in 65 files.",
       "files": [
         "crates/blaze-algebra/src/egraph.rs",
         "crates/blaze-algebra/src/lib.rs",
@@ -147,8 +147,13 @@
         "crates/blaze-arrow-ipc/src/fb.rs",
         "crates/blaze-arrow-ipc/src/read.rs",
         "crates/blaze-arrow-ipc/src/write.rs",
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-build/src/compiled_world/dense.rs",
         "crates/blaze-bzip2/src/decode.rs",
         "crates/blaze-cap/src/attenuate.rs",
+        "crates/blaze-cas/src/plain/arena.rs",
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
         "crates/blaze-cbor/src/event.rs",
         "crates/blaze-compute-quic/src/sim_tests.rs",
         "crates/blaze-consteval/examples/census.rs",
@@ -157,8 +162,6 @@
         "crates/blaze-data/src/path.rs",
         "crates/blaze-data/src/value.rs",
         "crates/blaze-data/src/walk.rs",
-        "crates/blaze-deflate/src/inflate.rs",
-        "crates/blaze-ecs-wasm/src/lib.rs",
         "crates/blaze-ecs/src/guarded.rs",
         "crates/blaze-effects/src/solve.rs",
         "crates/blaze-export/src/macho.rs",
@@ -169,17 +172,21 @@
         "crates/blaze-html/src/render.rs",
         "crates/blaze-json/src/stack.rs",
         "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-ladder/src/front2/buckets/records.rs",
         "crates/blaze-lazy-demand/src/lib.rs",
         "crates/blaze-lint/examples/run.rs",
+        "crates/blaze-manifest/src/rustflags.rs",
+        "crates/blaze-parquet/src/concat.rs",
         "crates/blaze-parquet/src/read.rs",
         "crates/blaze-parquet/src/write.rs",
         "crates/blaze-preview/src/lib.rs",
         "crates/blaze-preview/src/markdown.rs",
         "crates/blaze-regex/src/lib.rs",
         "crates/blaze-regex/src/nfa.rs",
+        "crates/blaze-remote/src/exec.rs",
         "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/push.rs",
         "crates/blaze-remote/src/read/machine.rs",
-        "crates/blaze-search/src/engine.rs",
         "crates/blaze-shell/src/layout.rs",
         "crates/blaze-shell/src/prompt.rs",
         "crates/blaze-site/src/layout.rs",
@@ -188,7 +195,6 @@
         "crates/blaze-state/src/tests.rs",
         "crates/blaze-surface/src/module_decls.rs",
         "crates/blaze-surface/src/module_scope.rs",
-        "crates/blaze-tab/src/read.rs",
         "crates/blaze-tab/src/tests.rs",
         "crates/blaze-tab/src/write.rs",
         "crates/blaze-toml/src/edit.rs",
@@ -204,7 +210,7 @@
     },
     {
       "severity": "P1",
-      "summary": "H401. cap::VecIdx::drop_with_each has 11 external call sites.",
+      "summary": "H434. cap::VecIdx::drop_with_each has 11 external call sites in 6 files.",
       "files": [
         "crates/blaze-comptime/src/host.rs",
         "crates/blaze-engine/src/delta_answer.rs",
@@ -217,11 +223,19 @@
     },
     {
       "severity": "P1",
-      "summary": "H401. cap::VecIdx::drop_with_alloc_elems has 576 external call sites.",
+      "summary": "H434. cap::VecIdx::drop_with_alloc_elems has 698 external call sites in 128 files.",
       "files": [
         "crates/blaze-ask/src/sim_tests.rs",
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/report.rs",
         "crates/blaze-c/src/front/aro/pp.rs",
         "crates/blaze-c/src/front/aro/source.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
         "crates/blaze-cli-spec/src/explain.rs",
         "crates/blaze-cli-spec/src/help_doc.rs",
         "crates/blaze-cli-spec/src/lib.rs",
@@ -235,6 +249,11 @@
         "crates/blaze-compute-quic/src/scheduler.rs",
         "crates/blaze-compute-quic/src/sim_tests.rs",
         "crates/blaze-consteval/examples/census.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-core/src/request/direct.rs",
+        "crates/blaze-core/src/request/direct_net.rs",
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/exec.rs",
         "crates/blaze-diag-parse/src/lib.rs",
         "crates/blaze-drive/src/not_run.rs",
         "crates/blaze-drive/src/not_run_tests.rs",
@@ -251,9 +270,12 @@
         "crates/blaze-export/src/linker_diff.rs",
         "crates/blaze-export/src/macho.rs",
         "crates/blaze-export/src/macho_format.rs",
+        "crates/blaze-export/src/native_merge.rs",
         "crates/blaze-export/src/tests.rs",
         "crates/blaze-fetch/src/auth.rs",
         "crates/blaze-git-meta/src/lib.rs",
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/tests.rs",
         "crates/blaze-gpu-emit/src/diff.rs",
         "crates/blaze-gpu-emit/src/egraph.rs",
         "crates/blaze-gpu-emit/src/eval.rs",
@@ -266,7 +288,7 @@
         "crates/blaze-js/src/lib.rs",
         "crates/blaze-lint/examples/run.rs",
         "crates/blaze-mcp/src/tests.rs",
-        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native-object/src/object.rs",
         "crates/blaze-native/src/resolve.rs",
         "crates/blaze-preview/src/highlight.rs",
         "crates/blaze-preview/src/lib.rs",
@@ -274,6 +296,7 @@
         "crates/blaze-preview/src/tests.rs",
         "crates/blaze-profile/src/dedup.rs",
         "crates/blaze-profile/src/generation.rs",
+        "crates/blaze-regex-dfa/src/lib.rs",
         "crates/blaze-remote/src/compute_driver.rs",
         "crates/blaze-repl/src/lib.rs",
         "crates/blaze-repl/src/pipeline.rs",
@@ -285,6 +308,7 @@
         "crates/blaze-roots/src/tests.rs",
         "crates/blaze-run/src/slots.rs",
         "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/tests.rs",
         "crates/blaze-security/src/cap_lock.rs",
         "crates/blaze-security/src/hop_chain.rs",
         "crates/blaze-security/src/pkg_caps.rs",
@@ -296,9 +320,17 @@
         "crates/blaze-shell/src/git_meta_driver.rs",
         "crates/blaze-shell/src/prompt.rs",
         "crates/blaze-shell/src/svg_icons.rs",
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs",
+        "crates/blaze-site/src/layout.rs",
+        "crates/blaze-site/src/model.rs",
         "crates/blaze-spawn/src/answer.rs",
         "crates/blaze-spawn/src/request.rs",
         "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-state/src/diff.rs",
+        "crates/blaze-state/src/root.rs",
+        "crates/blaze-state/src/tests.rs",
         "crates/blaze-std/src/frame.rs",
         "crates/blaze-std/src/procs/hermetic/sim.rs",
         "crates/blaze-std/src/tests/forms.rs",
@@ -316,40 +348,30 @@
         "crates/blaze-unit-graph/src/resolve.rs",
         "crates/blaze-vim/src/engine.rs",
         "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/harness/harness-native-flecs/src/migrate.rs",
         "crates/harness/harness-native-render/src/slug.rs",
-        "crates/harness/harness-native/src/app/chat/peek.rs"
+        "crates/harness/harness-native-ui-timeline/src/lib.rs",
+        "crates/harness/harness-native/src/app/chat/peek.rs",
+        "crates/harness/harness-vt/src/lib.rs"
       ],
       "blocked_by": "Migrate these owners and their element teardown to the same allocator brand."
     },
     {
       "severity": "P1",
-      "summary": "H401. cap::VecIdx::free_with_each has 5 external call sites.",
-      "files": [
-        "crates/blaze-export/src/native_merge.rs"
-      ],
-      "blocked_by": "Migrate these owners and their element teardown to the same allocator brand."
-    },
-    {
-      "severity": "P1",
-      "summary": "H401. cap::VecIdx::drop_in_bump_fn has 2 external call sites.",
-      "files": [
-        "crates/blaze-ecs/src/guarded.rs"
-      ],
-      "blocked_by": "Preserve bulk reclamation and element destruction in the matching arena."
-    },
-    {
-      "severity": "P1",
-      "summary": "H401. cap::VecIdx::drop_in_bump has 65 external call sites.",
+      "summary": "H434. cap::VecIdx::drop_in_bump has 81 external call sites in 24 files.",
       "files": [
         "crates/blaze-bootstrap/src/front/literals.rs",
         "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-cli/src/engine_scripts.rs",
+        "crates/blaze-cli/src/sweep.rs",
         "crates/blaze-cond/src/bdd.rs",
         "crates/blaze-cond/src/isop.rs",
         "crates/blaze-cond/src/lib.rs",
         "crates/blaze-cond/src/space.rs",
+        "crates/blaze-dwarf/src/lib.rs",
         "crates/blaze-ecs/src/pipeline.rs",
         "crates/blaze-env/src/lib.rs",
-        "crates/blaze-export/src/dwarf.rs",
         "crates/blaze-format/src/cursor/tests.rs",
         "crates/blaze-hash/src/cap.rs",
         "crates/blaze-lazy-demand/src/lib.rs",
@@ -363,11 +385,11 @@
         "crates/blaze-std/src/soa_reflect.rs",
         "crates/blaze-tokens/src/build.rs"
       ],
-      "blocked_by": "Preserve bulk reclamation and element destruction in the matching arena."
+      "blocked_by": "Preserve bulk reclamation in the matching arena. Of 110 explicit calls, 29 use other receivers such as strings, maps and SoA columns."
     },
     {
       "severity": "P1",
-      "summary": "H401. cap::VecIdx::clear_and_free has 233 external call sites.",
+      "summary": "H434. cap::VecIdx::clear_and_free has 403 external call sites in 93 files.",
       "files": [
         "crates/blaze-ask/src/ask.rs",
         "crates/blaze-ask/src/gate.rs",
@@ -375,9 +397,15 @@
         "crates/blaze-bootstrap/src/front.rs",
         "crates/blaze-bootstrap/src/front/parallel.rs",
         "crates/blaze-bootstrap/src/guarded.rs",
+        "crates/blaze-build/src/abi_split_result.rs",
+        "crates/blaze-build/src/compiled_world/dense.rs",
+        "crates/blaze-build/src/compiled_world/scheduler.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
         "crates/blaze-build/src/drop_lower.rs",
+        "crates/blaze-build/src/hot_schema.rs",
         "crates/blaze-build/src/instance.rs",
         "crates/blaze-build/src/l1_tile.rs",
+        "crates/blaze-build/src/layout.rs",
         "crates/blaze-build/src/shape_mono.rs",
         "crates/blaze-c/src/front.rs",
         "crates/blaze-c/src/grammar.rs",
@@ -386,9 +414,17 @@
         "crates/blaze-c/src/lib.rs",
         "crates/blaze-c/src/model.rs",
         "crates/blaze-c/src/render.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
+        "crates/blaze-cfg-layout/src/layout.rs",
         "crates/blaze-code/src/datum.rs",
         "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/pager.rs",
         "crates/blaze-drive/src/table.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "crates/blaze-emit/src/opt/msched.rs",
+        "crates/blaze-emit/src/pass.rs",
         "crates/blaze-engine/src/cell_table.rs",
         "crates/blaze-engine/src/code_pool.rs",
         "crates/blaze-engine/src/code_pool_relay.rs",
@@ -405,6 +441,8 @@
         "crates/blaze-fetch/src/index/machine.rs",
         "crates/blaze-fetch/src/index/record.rs",
         "crates/blaze-flow/src/lib.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs",
         "crates/blaze-hash/src/order.rs",
         "crates/blaze-ids/src/many.rs",
         "crates/blaze-launch/src/area.rs",
@@ -415,22 +453,35 @@
         "crates/blaze-launcher/src/bootstrap_stream.rs",
         "crates/blaze-lib-features/src/buffers.rs",
         "crates/blaze-lib-features/src/lib.rs",
+        "crates/blaze-lir/src/builder.rs",
+        "crates/blaze-lir/src/cfg.rs",
         "crates/blaze-lir/src/interp.rs",
         "crates/blaze-lir/src/lib.rs",
+        "crates/blaze-lir/src/lto.rs",
+        "crates/blaze-lir/src/simplify/memssa.rs",
+        "crates/blaze-lir/src/verify/stream.rs",
+        "crates/blaze-portable-pgo/src/table.rs",
         "crates/blaze-ra/src/lib.rs",
+        "crates/blaze-ra/src/mfunc.rs",
         "crates/blaze-record/src/chain.rs",
         "crates/blaze-remote/src/read/machine.rs",
         "crates/blaze-repl/src/pipeline_data.rs",
         "crates/blaze-scope/examples/cost.rs",
         "crates/blaze-scope/src/guarded.rs",
         "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
         "crates/blaze-tier/src/record/form.rs",
         "crates/blaze-tier/src/record/mod.rs",
         "crates/blaze-tier/src/sample.rs",
         "crates/blaze-ty/src/guarded.rs",
         "crates/blaze-typeck/src/impl_tree.rs",
+        "crates/blaze-ui/src/components.rs",
+        "crates/blaze-ui/src/dock.rs",
         "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/input.rs",
         "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/slug.rs",
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-zir/src/expand.rs"
       ],
@@ -438,44 +489,38 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained UnmanagedVecIdx.",
+      "summary": "H434. cap::BrandedVecIdx appears 35 times in 9 external files.",
       "files": [
         "crates/blaze-hash/src/plain.rs",
-        "crates/blaze-std/src/module_region.rs"
-      ],
-      "blocked_by": "Preserve borrow_hash!, StableBacking and the identity shared with cap::BrandedVecIdx."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained FrameVecIdx.",
-      "files": [
-        "crates/blaze-hash/src/plain.rs",
-        "crates/blaze-scope/src/body_scope/impl_table.rs",
-        "crates/blaze-scope/src/expansion_records.rs",
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-std/src/module_region.rs"
-      ],
-      "blocked_by": "Keep the hash and storage traits and migrate scope buffers with their arenas."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained cap::BrandedVecIdx.",
-      "files": [
+        "crates/blaze-machine/src/tests/primitives.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs",
+        "crates/blaze-std/src/module_region.rs",
         "crates/blaze-surface/src/crate_root.rs",
         "crates/blaze-surface/src/module_scope.rs",
         "crates/blaze-surface/src/path.rs",
         "crates/blaze-surface/src/scratch.rs",
         "crates/blaze-typeck/src/rules/comptime_types.rs"
       ],
-      "blocked_by": "Preserve the branded API when moving the backing type."
+      "blocked_by": "Preserve borrow_hash!, StableBacking and the branded vector API."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained cap::BrandedVec.",
+      "summary": "H434. cap::BrandedVec appears 276 times in 42 external files.",
       "files": [
         "crates/bgit/src/disk.rs",
         "crates/blaze-abi/src/abi.rs",
         "crates/blaze-api/src/lib.rs",
+        "crates/blaze-cfg-layout/src/layout.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/edge_csel.rs",
+        "crates/blaze-emit/src/opt/facile.rs",
+        "crates/blaze-emit/src/opt/lir_helpers.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/msched.rs",
+        "crates/blaze-emit/src/opt/release_opts.rs",
+        "crates/blaze-emit/src/opt/sfi_meter.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-hash/src/plain.rs",
         "crates/blaze-hashcons/src/content_map.rs",
         "crates/blaze-html/src/dom.rs",
         "crates/blaze-html/src/render.rs",
@@ -485,12 +530,15 @@
         "crates/blaze-manifest/src/layout/raw.rs",
         "crates/blaze-manifest/src/native.rs",
         "crates/blaze-manifest/src/rustflags.rs",
+        "crates/blaze-ra/src/mra.rs",
         "crates/blaze-search/src/engine.rs",
         "crates/blaze-search/src/graph.rs",
         "crates/blaze-site/src/layout.rs",
         "crates/blaze-site/src/model.rs",
         "crates/blaze-sort/src/sort.rs",
         "crates/blaze-text/src/edit.rs",
+        "crates/blaze-typeck/src/borrow_air/emit.rs",
+        "crates/blaze-typeck/src/borrow_air/facts.rs",
         "crates/blaze-zir/src/comptime_item_for.rs",
         "tools/bfind/crates/bfind-expr/src/parser.rs",
         "tools/bfind/crates/bfind-extract/src/pdf.rs",
@@ -506,49 +554,15 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained UnmanagedStringIdx.",
+      "summary": "H434. cap::BrandedBox appears 2 times in 1 external file.",
       "files": [
-        "crates/blaze-std/src/module_region.rs"
+        "crates/blaze-hash/src/plain.rs"
       ],
-      "blocked_by": "Preserve StableBacking for branded strings."
+      "blocked_by": "Preserve borrow_hash! and branded box allocation."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameStringIdx.",
-      "files": [
-        "crates/blaze-scope/src/attr_values.rs",
-        "crates/blaze-scope/src/body_scope/impl_table.rs",
-        "crates/blaze-std/src/module_region.rs"
-      ],
-      "blocked_by": "Preserve StableBacking and migrate scope string buffers with their arenas."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained FrameSink.",
-      "files": [
-        "crates/blaze-text/src/put.rs"
-      ],
-      "blocked_by": "Preserve the Put implementation."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained UnmanagedSink.",
-      "files": [
-        "crates/blaze-text/src/put.rs"
-      ],
-      "blocked_by": "Preserve the Put implementation."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained UnmanagedLists.",
-      "files": [
-        "crates/blaze-kernel/src/graph.rs"
-      ],
-      "blocked_by": "Migrate graph children and payloads together."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained UnmanagedBitCol.",
+      "summary": "H434. UnmanagedBitCol appears 5 times in 2 external files.",
       "files": [
         "crates/blaze-profile/src/dedup.rs",
         "crates/blaze-profile/src/generation.rs"
@@ -557,19 +571,16 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameBox.",
+      "summary": "H434. FrameBox appears 4 times in 2 external files.",
       "files": [
         "crates/blaze-data/src/frame_types.rs",
-        "crates/blaze-data/src/frame_types_tests.rs",
-        "crates/blaze-hash/src/plain.rs",
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-std/src/module_region.rs"
+        "crates/blaze-data/src/frame_types_tests.rs"
       ],
-      "blocked_by": "Preserve ToValue, borrow_hash!, StableBacking and arena-backed resolution."
+      "blocked_by": "Preserve conversion to Value and its test."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameBytes.",
+      "summary": "H434. FrameBytes appears 4 times in 1 external file.",
       "files": [
         "crates/blaze-format/src/cursor/frame.rs"
       ],
@@ -577,19 +588,7 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameTexts.",
-      "files": [
-        "crates/blaze-cli/src/journal_sweep.rs",
-        "crates/blaze-cli/src/macro_files.rs",
-        "crates/blaze-cli/src/sweep.rs",
-        "crates/blaze-cli/src/units.rs",
-        "crates/blaze-cli/src/unused_deps.rs"
-      ],
-      "blocked_by": "Migrate CLI text pools and readers together."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained FrameSortedMap.",
+      "summary": "H434. FrameSortedMap appears 4 times in 2 external files.",
       "files": [
         "crates/blaze-data/src/frame_types.rs",
         "crates/blaze-data/src/frame_types_tests.rs"
@@ -598,7 +597,7 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameSortedSet.",
+      "summary": "H434. FrameSortedSet appears 4 times in 2 external files.",
       "files": [
         "crates/blaze-data/src/frame_types.rs",
         "crates/blaze-data/src/frame_types_tests.rs"
@@ -607,15 +606,15 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained FrameSoa.",
+      "summary": "H434. FrameSoa has 0 direct external callers and 1 macro caller.",
       "files": [
-        "crates/blaze-cli/src/engine_scripts.rs"
+        "crates/blaze-std/src/tests/forms.rs"
       ],
-      "blocked_by": "Migrate the script columns and arena together. The frame arm of soa! also generates a dependency listed below."
+      "blocked_by": "The blaze_own::soa! invocation at crates/blaze-std/src/tests/forms.rs:23 uses the frame arm to generate Points. Its storage requires FrameSoa and its constructors and resize methods require raw_soa::FrameCopyRows."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained ArchetypeHandle.",
+      "summary": "H434. ArchetypeHandle has 7 calls in 1 C harness.",
       "files": [
         "tools/mblaze/tests/stage1_live_harness.c"
       ],
@@ -623,7 +622,16 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. OnesIter is inferred from UnmanagedBitCol::iter_ones().",
+      "summary": "H434. DisjointRanges has 28 calls in 2 C harnesses.",
+      "files": [
+        "tools/mblaze/tests/harness_rung1.c",
+        "tools/mblaze/tests/stage1_live_harness.c"
+      ],
+      "blocked_by": "Preserve the range layout and linked entry points."
+    },
+    {
+      "severity": "P2",
+      "summary": "H434. OnesIter is inferred at 5 UnmanagedBitCol::iter_ones calls in 1 file.",
       "files": [
         "crates/blaze-profile/src/dedup.rs"
       ],
@@ -631,23 +639,12 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. The frame arm of soa! generates FrameSoa and FrameCopyRows references.",
-      "files": [
-        "crates/blaze-std/src/tests/forms.rs"
-      ],
-      "blocked_by": "Points uses FrameSoa storage. Generated constructors and resize methods require raw_soa::FrameCopyRows."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained ABTreeMap.",
+      "summary": "H434. ABTreeMap appears 181 times in 13 external files.",
       "files": [
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-cert/src/lean_auto.rs",
         "crates/blaze-cert/src/lean_kernel.rs",
         "crates/blaze-ladder/tests/flow_census_shared/mod.rs",
-        "crates/blaze-run/src/parent.rs",
-        "crates/blaze-run/src/promote.rs",
-        "crates/blaze-run/src/tier.rs",
         "crates/blaze-scope/src/cells/agree.rs",
         "crates/blaze-scope/src/cells/edit.rs",
         "crates/blaze-scope/src/cells/made.rs",
@@ -656,24 +653,18 @@
         "crates/blaze-scope/src/items_record.rs",
         "crates/blaze-spawn/src/linux_sentry.rs",
         "crates/blaze-spawn/src/linux_vm.rs",
-        "crates/blaze-sysmon/src/lib.rs",
-        "crates/blaze-vt/src/kitty/glyph/glossary.rs",
-        "crates/blaze-vt/src/kitty/storage.rs",
         "crates/harness/harness-native/src/app/chat/peek.rs"
       ],
       "blocked_by": "Migrate these uses of ABTreeMap with their Alloc lifetime."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained ABTreeSet.",
+      "summary": "H434. ABTreeSet appears 70 times in 11 external files.",
       "files": [
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-cert/src/lean_auto.rs",
         "crates/blaze-cert/src/lean_kernel.rs",
         "crates/blaze-cert/src/opt_gate.rs",
-        "crates/blaze-run/src/first_call.rs",
-        "crates/blaze-run/src/parent.rs",
-        "crates/blaze-run/src/plan.rs",
         "crates/blaze-scope/src/cells/agree.rs",
         "crates/blaze-scope/src/cells/edit.rs",
         "crates/blaze-scope/src/cells/groups.rs",
@@ -686,32 +677,18 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained ABox.",
+      "summary": "H434. ABox appears 10 times in 4 external files.",
       "files": [
         "crates/blaze-bootstrap/src/cli.rs",
         "crates/blaze-ecs/src/tests.rs",
         "crates/blaze-scope/src/items_record.rs",
-        "crates/blaze-spawn/src/linux_sentry.rs",
         "crates/harness/harness-mach/src/lib.rs"
       ],
       "blocked_by": "Migrate these uses of ABox with their Alloc lifetime."
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained ADeque.",
-      "files": [
-        "crates/blaze-h2/src/conn.rs",
-        "crates/blaze-h2/src/hpack/table.rs",
-        "crates/blaze-run/src/parent.rs",
-        "crates/blaze-run/src/tier.rs",
-        "crates/blaze-spawn/src/linux_sentry.rs",
-        "crates/blaze-spawn/src/linux_vm.rs"
-      ],
-      "blocked_by": "Migrate these uses of ADeque with their Alloc lifetime."
-    },
-    {
-      "severity": "P2",
-      "summary": "H401. Retained ARc.",
+      "summary": "H434. ARc appears 155 times in 14 external files.",
       "files": [
         "crates/blaze-ladder/src/front2/source.rs",
         "crates/blaze-scope/src/items_record.rs",
@@ -732,7 +709,7 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained AThinArcSlice.",
+      "summary": "H434. AThinArcSlice appears 3 times in 1 external file.",
       "files": [
         "crates/blaze-profile/src/heat.rs"
       ],
@@ -740,7 +717,7 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained BBox.",
+      "summary": "H434. BBox appears 2 times in 1 external file.",
       "files": [
         "crates/blaze-mem/src/lexical_region.rs"
       ],
@@ -748,7 +725,7 @@
     },
     {
       "severity": "P2",
-      "summary": "H401. Retained BucketBuilder, BucketCounts and BucketsIter.",
+      "summary": "H434. BucketBuilder, BucketCounts and BucketsIter each appear 4 times in 1 external file.",
       "files": [
         "crates/blaze-std/src/lib.rs"
       ],
@@ -784,6 +761,7 @@
     "H315 safe-by-default and Stage-0 static audit. Checked collection indices, ranges, lengths and layout arithmetic across arenas, trees, vectors, buckets, packed data, bit columns, SoA and counted blocks. Both ThinArc forms share checked header and tail layout. FSE accesses typed table fields without offset_of! or ptr::from_ref. Fallible path lookups return None for unknown IDs. Infallible accessors preserve bounds failures for invalid IDs. No external function signature or unbranded teardown API changed.",
     "H315 retains contract traps for allocation, reference counts, invalid indices, ranges, lengths, malformed iterators, formatters and encodings, bucket completion and explicit assertions. Two B-tree spare-node guards protect partially moved trees. SoA const layout loops use bounded indices. The one production allow confines the crate's denied blaze::std_use to feature-gated host imports. Static review only. No compilation, tests or Miri.",
     "H352. Deleted frame_deque.rs and its module, FrameDeque, FrameLists, FrameBitCol, FrameSmallTagCol, UnmanagedSmallTagCol, UnmanagedBuckets, UnmanagedBucketWriter, FrameBuckets, FrameBucketWriter, FrameSortedEntry, OccupiedFrameSortedEntry and VacantFrameSortedEntry. Removed the sorted map entry and try_entry methods. Removed cap::Box::{drop_with_alloc_inner, drop_with_inner}, cap::VecIdx::{drop_with_each_mut, free_with_each_mut, drop_in_bump_each, drop_in_bump_each_mut}, cap::Lists::free_elements_with and cap::Buckets::free_elements_with. BrandedBox retains drop_with_alloc_inner. BucketBuilder uses cap storage and finishes into cap::Buckets. Generated archetype columns use cap::Vec with const new, ambient allocation and guarded teardown. Static review only.",
-    "H401. Removed archetypal!, __tag_index, __make_handle, __overflow_variant, impl_zeroable!, impl_transparent!, AArc, AThinArc and AThinStr. Kept the ArchetypeHandle C ABI and round-trip test. Removed UnmanagedLists::{try_open_row, open_row, clear_elements_with, free_elements_with, discard_unfinished_row} and UnmanagedOpenRow::{index, items, try_push, push, finish, Drop}. Appends retain rollback guards. Replaced write_varint! with a generic writer, shared reverse cursor refill checks, checked initialization and B-tree traversal, exercised all Color variants and converted Wrong explicitly. BrandedVec, BrandedVecIdx and BrandedBox remain supported. Static source audit only. No builds, tests or link checks."
+    "H401. Removed archetypal!, __tag_index, __make_handle, __overflow_variant, impl_zeroable!, impl_transparent!, AArc, AThinArc and AThinStr. Kept the ArchetypeHandle C ABI and round-trip test. Removed UnmanagedLists::{try_open_row, open_row, clear_elements_with, free_elements_with, discard_unfinished_row} and UnmanagedOpenRow::{index, items, try_push, push, finish, Drop}. Appends retain rollback guards. Replaced write_varint! with a generic writer, shared reverse cursor refill checks, checked initialization and B-tree traversal, exercised all Color variants and converted Wrong explicitly. BrandedVec, BrandedVecIdx and BrandedBox remain supported. Static source audit only. No builds, tests or link checks.",
+    "H434. Removed VecIdx::{free_with_each, drop_in_bump_fn}, UnmanagedLists and UnmanagedStringIdx. Renamed UnmanagedVecIdx to BrandedVecIdx, made FrameVecIdx internal and removed sorted frame vector conversions. Deleted indexed_string.rs, FrameStringIdx, FrameSink, UnmanagedSink and frame_format! after #4281 and #4283 removed their last external uses. Kept with_soa_cols! for internal tests after #4283 removed its last external use. Removed FrameTexts, frame_flat.rs and texts.rs after #4287, ADeque after #4291 and drop_in_bump_fn after #4296. Kept FrameSoa, FrameCopyRows and the frame arm of soa! for Points in blaze-std tests. Refreshed external callers through #4297 by static source review only."
   ]
 }

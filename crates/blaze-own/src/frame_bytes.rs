@@ -1,33 +1,38 @@
-//! [`FrameBytes`]: a [`FrameVecIdx<'a, u8, u32>`] lent with its arena for one call, the byte sink of the
-//! arena family (`UNMANAGED-RULES` v3 section 3.6). blaze-format's `cursor::Put` takes no arena
-//! per call, so `bytes.sink(&arena)` pairs the two; blaze-format implements `Put` for it
-//! (blaze-format depends on this crate, not the other way round), as blaze-text does for
-//! [`FrameSink`](crate::FrameSink). The sink is section 3.2's one exception, a struct holding an
-//! arena beside a collection, and it lives for the call it was made for.
+//! [`FrameBytes`] pairs an arena buffer with its arena for the duration of a write.
+//! This lets blaze-format implement its byte cursor trait without passing an arena
+//! to every write.
 
 use core::fmt;
 
 use crate::{brand::Arena, error::AllocFailure, indexed_vec::FrameVecIdx};
 
-impl<'a> FrameVecIdx<'a, u8, u32> {
-    /// The bytes and `arena` together for one call: a blaze-format `Put`
-    /// (`fn encode(&self, out: &mut impl Put)` called as `x.encode(&mut bytes.sink(&arena))`).
-    /// Each write that does not fit panics with the refusal, naming the arena, as
-    /// [`FrameVecIdx::push`] does.
-    #[inline]
-    pub fn sink<'s>(&'s mut self, arena: &Arena<'a>) -> FrameBytes<'s, 'a> {
-        FrameBytes { bytes: self, arena: *arena }
-    }
-}
-
-/// A [`FrameVecIdx<'a, u8, u32>`] lent with its arena for one call ([`FrameVecIdx::sink`]): blaze-format's
-/// `Put` for arena bytes. Two words; made for a call and dropped after it.
+/// A borrowed arena byte buffer and its arena, held for one call.
 pub struct FrameBytes<'s, 'a> {
     bytes: &'s mut FrameVecIdx<'a, u8, u32>,
     arena: Arena<'a>,
 }
 
-impl FrameBytes<'_, '_> {
+impl<'a> FrameBytes<'_, 'a> {
+    /// Lends an empty byte buffer to `write` and returns its result.
+    /// Read or copy the bytes inside the callback before the buffer goes out of scope.
+    ///
+    /// ```
+    /// use blaze_own::{Arena, Erased, FrameBytes, Inline};
+    ///
+    /// let inline = Inline::<256>::new();
+    /// let erased = Erased::new(&inline);
+    /// let arena = Arena::of_frame(&erased);
+    /// FrameBytes::with_in(&arena, |out| {
+    ///     out.extend_from_slice(b"abc");
+    ///     assert_eq!(out.as_slice(), b"abc");
+    /// });
+    /// ```
+    #[inline]
+    pub fn with_in<R>(arena: &Arena<'a>, write: impl FnOnce(&mut FrameBytes<'_, 'a>) -> R) -> R {
+        let mut bytes = FrameVecIdx::new();
+        write(&mut FrameBytes { bytes: &mut bytes, arena: *arena })
+    }
+
     /// `byte` at the end, panicking with a refusal, naming the arena.
     #[inline]
     #[track_caller]
@@ -94,7 +99,7 @@ impl fmt::Debug for FrameBytes<'_, '_> {
     }
 }
 
-/// `core::fmt` too (`write!(bytes.sink(&arena), ..)`): the text's UTF-8 bytes appended.
+/// Appends formatted text as UTF-8 bytes.
 impl fmt::Write for FrameBytes<'_, '_> {
     #[inline]
     fn write_str(&mut self, text: &str) -> fmt::Result {

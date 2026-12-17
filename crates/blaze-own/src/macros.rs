@@ -175,18 +175,6 @@ macro_rules! format_in {
     };
 }
 
-/// `frame_format!(arena, "{name}-{n}")` writes into a new
-/// [`FrameStringIdx<'a, u32>`](crate::FrameStringIdx). Call `.into_str()` to
-/// borrow the finished text for the lifetime of the arena.
-#[macro_export]
-macro_rules! frame_format {
-    ($arena:expr, $($arg:tt)*) => {{
-        // A coercion site: `&Arena` as it is, `&&Arena` by auto-deref.
-        let arena: &$crate::Arena<'_> = &$arena;
-        $crate::indexed_string::frame_format(arena, ::core::format_args!($($arg)*))
-    }};
-}
-
 /// `format!` appended to the caller's buffer, in place of a new string: `format_into!(&mut
 /// buf, "{name}-{n}")` writes into `buf` (a [`String<A>`](crate::String) or any `fmt::Write`),
 /// so a loop that formats reuses one buffer and allocates only when it grows.
@@ -446,26 +434,6 @@ macro_rules! utf8_buffer_methods {
     };
 }
 
-// Both branded strings delegate growth and allocation diagnostics to their
-// byte vectors. Appending a complete UTF-8 slice reserves before writing.
-macro_rules! branded_string_methods {
-    ($arg:ident: $brand:ty) => {
-        /// Reserves room for `additional` more bytes, panicking on overflow or refusal.
-        #[inline]
-        #[track_caller]
-        pub fn reserve<A: Allocator>(&mut self, $arg: &$brand, additional: usize) {
-            self.bytes.reserve($arg, additional);
-        }
-
-        /// Appends `text` to `self`, panicking on overflow or refusal.
-        #[inline]
-        #[track_caller]
-        pub fn push_str<A: Allocator>(&mut self, $arg: &$brand, text: &str) {
-            self.bytes.extend_from_slice($arg, text.as_bytes());
-        }
-    };
-}
-
 // A borrowed str and its owner must agree on equality, order and hashing.
 // The two type parameters allow comparing across allocators or index widths.
 macro_rules! impl_str_traits {
@@ -558,38 +526,6 @@ macro_rules! impl_str_fmt {
         impl<$param: $bound> fmt::Display for $string {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 fmt::Display::fmt(self.as_str(), f)
-            }
-        }
-    };
-}
-
-macro_rules! impl_mut_string_traits {
-    ($param:ident: $bound:ident, $string:ty) => {
-        impl<$param: $bound> DerefMut for $string {
-            #[inline]
-            fn deref_mut(&mut self) -> &mut str {
-                self.as_mut_str()
-            }
-        }
-
-        impl<$param: $bound> BorrowMut<str> for $string {
-            #[inline]
-            fn borrow_mut(&mut self) -> &mut str {
-                self.as_mut_str()
-            }
-        }
-
-        impl<$param: $bound> PartialEq<$string> for str {
-            #[inline]
-            fn eq(&self, other: &$string) -> bool {
-                self == other.as_str()
-            }
-        }
-
-        impl<$param: $bound> PartialEq<$string> for &str {
-            #[inline]
-            fn eq(&self, other: &$string) -> bool {
-                *self == other.as_str()
             }
         }
     };

@@ -158,7 +158,7 @@ pub fn with_arena<R>(body: impl for<'a> FnOnce(crate::Arena<'a>) -> R) -> R {
     body(arena.arena())
 }
 
-pub use crate::heap_arena::{HEAP_ARENA_CHUNKS as TEST_ARENA_CHUNKS, HeapArenaOpts as TestArenaOpts};
+pub use crate::heap_arena::HeapArenaOpts as TestArenaOpts;
 
 /// A test arena with an options-taking constructor.
 #[repr(C)]
