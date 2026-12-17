@@ -15,9 +15,9 @@ use crate::digest::{BLAKE3_LEN, Blake3};
 use crate::reflect::{CodeDigest, ReflectFn};
 
 /// The empty effect row excludes computations with observable side effects.
-pub type PureCompute<In, Out> = fn(&In) -> Out / {};
+pub type PureCompute<In, Out> = pure fn(&In) -> Out;
 /// Arguments follow the order of the node's declared dependencies.
-pub type PureNodeCompute<V> = fn(&[&V]) -> V / {};
+pub type PureNodeCompute<V> = pure fn(&[&V]) -> V;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Fingerprint([u8; BLAKE3_LEN]);
@@ -32,7 +32,7 @@ struct FingerprintHasher(Blake3);
 
 impl Hasher for FingerprintHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let len = crate::int::Cast::<usize, u64>::widen(bytes.len());
         self.0.update(&len.to_le_bytes()).update(bytes);
     }
 
@@ -658,13 +658,7 @@ impl<K: Eq + Hash, V> MemoGraph<K, V> {
         K: Clone,
     {
         let revision = self.next_revision()?;
-        let mut owned = Vec::new();
-        for dep in deps {
-            if let Err(refused) = owned.try_push(dep.clone()) {
-                owned.drop_with(alloc);
-                return Err(refused.why.into());
-            }
-        }
+        let owned = Vec::try_from_slice(deps)?;
         self.install(key, NodeKind::Derived { deps: owned, compute }, None, revision)
     }
 
@@ -720,7 +714,7 @@ impl<K: Eq + Hash, V> MemoGraph<K, V> {
                         self.enter(child, stack)?;
                     } else {
                         frame.dirty |= dependency.changed_at > node.verified_at;
-                        frame.next_dep += 1;
+                        frame.next_dep = frame.next_dep.saturating_add(1);
                     }
                     continue;
                 }
@@ -780,7 +774,7 @@ mod tests {
     use blaze_own::DropWith;
     use core::hash::{Hash, Hasher};
 
-    fn parity(value: &i64) -> i64 / {} {
+    pure fn parity(value: &i64) -> i64 {
         *value % 2
     }
 
@@ -808,7 +802,7 @@ mod tests {
         };
     }
 
-    fn revised_parity(value: &i64) -> i64 / {} {
+    pure fn revised_parity(value: &i64) -> i64 {
         *value & 1
     }
 
@@ -865,7 +859,7 @@ mod tests {
         };
     }
 
-    fn double(input: &ParentInput) -> i64 / {} {
+    pure fn double(input: &ParentInput) -> i64 {
         input.child.wrapping_mul(2)
     }
 
@@ -939,15 +933,15 @@ mod tests {
         }
     }
 
-    fn node_parity(args: &[&i64]) -> i64 / {} {
+    pure fn node_parity(args: &[&i64]) -> i64 {
         parity(&sum(args))
     }
 
-    fn scale(args: &[&i64]) -> i64 / {} {
+    pure fn scale(args: &[&i64]) -> i64 {
         sum(args).wrapping_mul(100)
     }
 
-    fn sum(args: &[&i64]) -> i64 / {} {
+    pure fn sum(args: &[&i64]) -> i64 {
         args.iter().fold(0_i64, |total, value| total.wrapping_add(**value))
     }
 
@@ -979,7 +973,7 @@ mod tests {
         }
     }
 
-    fn key_parity(key: &Key) -> i64 / {} {
+    pure fn key_parity(key: &Key) -> i64 {
         parity(&key.0)
     }
 
@@ -1192,7 +1186,7 @@ mod tests {
 
             // Leave room for the DFS stack but not 128 argument references.
             let mut pressure = crate::cap::Vec::<u8>::new();
-            assert_eq!(pressure.try_reserve_exact(scratch.remaining() - 256), Ok(()));
+            assert_eq!(pressure.try_reserve_exact(scratch.remaining().saturating_sub(256)), Ok(()));
             assert!(matches!(graph.eval(&2), Err(MemoError::Alloc(_))));
             assert_eq!(graph.recomputations(&0), Some(1));
             assert_eq!(graph.recomputations(&1), Some(0));

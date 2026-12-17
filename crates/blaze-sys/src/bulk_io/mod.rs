@@ -391,7 +391,7 @@ pub struct FixedSliceWrite {
 
 #[blaze::noalloc]
 pub fn validate_disjoint_writes(slices: &[DisjointWrite<'_>]) -> Result<u64, BulkError> {
-    validate_write_ranges(slices, |slice| (slice.file_offset, slice.bytes.len()))
+    validate_write_ranges(WriteRanges::Bytes(slices))
 }
 
 #[blaze::noalloc]
@@ -414,14 +414,36 @@ pub fn validate_disjoint_fixed_writes(
             return Err(BulkError::BufferTooSmall { needed: end, capacity: pool.slot_bytes() });
         }
     }
-    validate_write_ranges(slices, |slice| (slice.file_offset, slice.len))
+    validate_write_ranges(WriteRanges::Fixed(slices))
+}
+
+// Both passes must see the same ranges. A callback could change its answers
+// between the checked first pass and the overlap scan.
+#[derive(Clone, Copy)]
+enum WriteRanges<'a> {
+    Bytes(&'a [DisjointWrite<'a>]),
+    Fixed(&'a [FixedSliceWrite]),
+}
+
+impl<'a> WriteRanges<'a> {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn split_first(self) -> Option<(u64, usize, Self)> {
+        match self {
+            Self::Bytes(slices) => {
+                let (slice, tail) = slices.split_first()?;
+                Some((slice.file_offset, slice.bytes.len(), Self::Bytes(tail)))
+            }
+            Self::Fixed(slices) => {
+                let (slice, tail) = slices.split_first()?;
+                Some((slice.file_offset, slice.len, Self::Fixed(tail)))
+            }
+        }
+    }
 }
 
 #[blaze::noalloc]
-fn validate_write_ranges<T, #[blaze::noalloc] F: Fn(&T) -> (u64, usize) + Copy>(
-    slices: &[T],
-    range: F,
-) -> Result<u64, BulkError> {
+fn validate_write_ranges(slices: WriteRanges<'_>) -> Result<u64, BulkError> {
     let overflow: BulkError =
         BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
     let mut total: u64 = 0;
@@ -434,9 +456,8 @@ fn validate_write_ranges<T, #[blaze::noalloc] F: Fn(&T) -> (u64, usize) + Copy>(
     // Single O(N) fast pass: validate every range bound and total byte count, catch immediate
     // adjacent overlaps in O(1), and prove disjointness in O(N) whenever ranges are sorted.
     let mut rest = slices;
-    while let Some((slice, tail)) = rest.split_first() {
+    while let Some((offset, len, tail)) = rest.split_first() {
         rest = tail;
-        let (offset, len) = range(slice);
         if len == 0 {
             continue;
         }
@@ -470,17 +491,15 @@ fn validate_write_ranges<T, #[blaze::noalloc] F: Fn(&T) -> (u64, usize) + Copy>(
     // Slow path for genuinely out-of-order ranges (no heap allocation permitted here): all
     // individual bounds were already proven <= i64::MAX in the linear pass above.
     rest = slices;
-    while let Some((first, tail)) = rest.split_first() {
+    while let Some((first_offset, first_len, tail)) = rest.split_first() {
         rest = tail;
-        let (first_offset, first_len) = range(first);
         if first_len == 0 {
             continue;
         }
         let first_end: u64 = first_offset.wrapping_add(crate::usize_to_u64(first_len));
         let mut others = tail;
-        while let Some((second, next)) = others.split_first() {
+        while let Some((second_offset, second_len, next)) = others.split_first() {
             others = next;
-            let (second_offset, second_len) = range(second);
             if second_len == 0 || second_offset >= first_end {
                 continue;
             }
@@ -749,16 +768,18 @@ mod host {
 
 #[cfg(test)]
 mod validate_write_ranges_tests {
-    use super::{BulkError, BulkOp, DisjointWrite, validate_disjoint_writes, validate_write_ranges};
+    use super::{
+        BulkError, BulkOp, DisjointWrite, FixedSliceWrite, WriteRanges, validate_disjoint_writes,
+        validate_write_ranges,
+    };
 
     #[test]
     fn sorted_disjoint_and_touching_ranges_validate_in_linear_pass() {
-        let mut offsets = [0u16; 20_000];
-        for (i, offset) in offsets.iter_mut().enumerate() {
-            *offset = crate::test_support::ok(u16::try_from(i));
+        let mut writes = vec![DisjointWrite { file_offset: 0, bytes: b"x" }; 20_000];
+        for (i, write) in writes.iter_mut().enumerate() {
+            write.file_offset = crate::usize_to_u64(i);
         }
-        let total = validate_write_ranges(&offsets, |&offset| (u64::from(offset), 1));
-        assert_eq!(total, Ok(crate::usize_to_u64(offsets.len())));
+        assert_eq!(validate_disjoint_writes(&writes), Ok(crate::usize_to_u64(writes.len())));
 
         let slices: [DisjointWrite<'_>; 3] = [
             DisjointWrite { file_offset: 0, bytes: b"abcd" },
@@ -776,6 +797,13 @@ mod validate_write_ranges_tests {
             DisjointWrite { file_offset: 50, bytes: b"ccc" },
         ];
         assert_eq!(validate_disjoint_writes(&unsorted_ok), Ok(9));
+        let fixed = unsorted_ok.map(|write| FixedSliceWrite {
+            file_offset: write.file_offset,
+            slot_index: 0,
+            slot_offset: 0,
+            len: write.bytes.len(),
+        });
+        assert_eq!(validate_write_ranges(WriteRanges::Fixed(&fixed)), Ok(9));
 
         let sorted_overlap: [DisjointWrite<'_>; 2] = [
             DisjointWrite { file_offset: 10, bytes: b"abcd" },

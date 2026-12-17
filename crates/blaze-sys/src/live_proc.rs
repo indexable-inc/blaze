@@ -206,7 +206,9 @@ fn load_x100(value: f64) -> u32 {
     if rounded < 1.0 {
         return 0;
     }
-    if rounded >= f64::from(u32::MAX) {
+    // Binary64 represents every u32 exactly, including this saturation threshold.
+    const U32_MAX_F64: f64 = 4_294_967_295.0;
+    if rounded >= U32_MAX_F64 {
         return u32::MAX;
     }
     // A positive normal binary64 in [1, 2^32) has exponent 0..=31.

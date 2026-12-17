@@ -16,8 +16,7 @@ use core::{
 };
 
 use blaze_own::{
-    Alloc, Box, DropWith, Erased, Int as _, LinearGuard, String, Vec, blaze_int::idx,
-    cap::Vec as CapVec, replace_linear, swap_linear,
+    Alloc, Box, DropWith, Erased, Int as _, LinearGuard, String, Vec, blaze_int::idx, cap::Vec as CapVec,
 };
 
 use crate::{
@@ -198,17 +197,18 @@ struct Lane<A: Allocator> {
     /// Snapshot readers stop at the observed tail, even if the writer keeps appending.
     tail: AtomicPtr<Chunk<A>>,
     /// Calling thread's active entered-span stack, touched strictly by the owning thread `tid`.
-    entered: RefCell<CapVec<u64>>,
+    /// Own its allocator so even an unpublished lane can drop independently.
+    entered: RefCell<Vec<u64, A>>,
 }
 
 impl<A: Allocator + Copy> Lane<A> {
-    fn new(tid: u64) -> Lane<A> {
+    fn new(tid: u64, alloc: A) -> Lane<A> {
         Lane {
             tid,
             next_lane: AtomicPtr::new(ptr::null_mut()),
             head: AtomicPtr::new(ptr::null_mut()),
             tail: AtomicPtr::new(ptr::null_mut()),
-            entered: RefCell::new(CapVec::new()),
+            entered: RefCell::new(Vec::new_in(alloc)),
         }
     }
 }
@@ -264,9 +264,7 @@ impl<A: Allocator + Copy> LocalLane<'_, A> {
 
     /// Pushes `span_id` onto this thread's entered-span stack.
     #[inline]
-    fn push_entered(&self, span_id: u64, alloc: A) {
-        let erased = Erased::new(alloc);
-        let cx = erased.handle();
+    fn push_entered(&self, span_id: u64) {
         let mut stack = self.0.entered.borrow_mut();
         while stack.len() == stack.capacity() {
             let limit = (usize::MAX >> 1) / size_of::<u64>();
@@ -275,20 +273,20 @@ impl<A: Allocator + Copy> LocalLane<'_, A> {
                 crate::record::PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            let alloc = *stack.allocator();
             drop(stack);
             // Allocator callbacks can inspect or grow the same stack.
-            let storage = with alloc = cx { CapVec::with_capacity(capacity) };
-            let mut larger = LinearGuard::new(storage, |v: CapVec<u64>| v.drop_with(cx));
+            let mut larger = Vec::with_capacity_in(capacity, alloc);
             stack = self.0.entered.borrow_mut();
-            if stack.len() < capacity {
-                with alloc = cx { larger.extend_from_slice(stack.as_slice()) };
-                swap_linear(&mut *stack, &mut *larger);
+            if stack.capacity() < capacity {
+                larger.extend_from_slice(stack.as_slice());
+                core::mem::swap(&mut *stack, &mut larger);
             }
             drop(stack);
             drop(larger);
             stack = self.0.entered.borrow_mut();
         }
-        with alloc = cx { stack.push(span_id) };
+        stack.push(span_id);
     }
 
     /// Removes the innermost matching `span_id` from this thread's entered-span stack.
@@ -334,20 +332,20 @@ pub struct Capture<C: Clock, A: Allocator + Copy> {
     next_update: AtomicU64,
     /// Page k covers ids [2^k, 2^(k+1)). A published page never moves. Unused and
     /// closed ids have zero handles, so duplicate closes cannot decrement another span.
-    handles: [AtomicPtr<CapVec<AtomicUsize>>; idx(usize::BITS)],
+    /// Each non-null pointer owns a boxed slice of exactly 2^k counters.
+    handles: [AtomicPtr<AtomicUsize>; idx(usize::BITS)],
     lanes: AtomicPtr<Lane<A>>,
 }
 
 impl<C: Clock, A: Allocator + Copy> Drop for Capture<C, A> {
     fn drop(&mut self) {
-        let erased = Erased::new(self.alloc);
-        for page in &mut self.handles {
+        for (k, page) in self.handles.iter_mut().enumerate() {
             let raw = *page.get_mut();
             if !raw.is_null() {
-                // SAFETY: the winning allocation in handle_count is owned by this slot.
-                // Exclusive teardown prevents any further clone or close.
-                let counts = unsafe { Box::from_raw_in(raw, self.alloc) };
-                Box::into_inner(counts).drop_with(erased.handle());
+                let counts = ptr::slice_from_raw_parts_mut(raw, 1usize << k);
+                // SAFETY: handle_count published exactly 2^k counters in slot k.
+                // Exclusive teardown restores the original slice and its allocator once.
+                drop(unsafe { Box::from_raw_in(counts, self.alloc) });
             }
         }
         let mut lane_ptr = *self.lanes.get_mut();
@@ -364,8 +362,6 @@ impl<C: Clock, A: Allocator + Copy> Drop for Capture<C, A> {
                 chunk_ptr = *chunk.next.get_mut();
                 drop(chunk);
             }
-            replace_linear(lane.entered.get_mut(), CapVec::new()).drop_with(erased.handle());
-            drop(lane);
         }
     }
 }
@@ -401,32 +397,25 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         let slot = self.handles.get(idx(page))?;
         let mut raw = slot.load(Ordering::Acquire);
         if raw.is_null() && create {
-            let erased = Erased::new(self.alloc);
-            let cx = erased.handle();
-            // Allocate the empty owner first so a panic cannot orphan a populated page.
-            let mut page = Box::new_in(CapVec::new(), self.alloc);
-            let storage = with alloc = cx { CapVec::with_capacity(base) };
-            let mut counts = LinearGuard::new(storage, |v: CapVec<AtomicUsize>| v.drop_with(cx));
-            with alloc = cx {
-                for _ in 0..base {
-                    counts.push(AtomicUsize::new(0));
-                }
-            };
-            swap_linear(&mut *page, &mut *counts);
-            let (new, _) = Box::into_raw_with_allocator(page);
+            let mut counts = Vec::with_capacity_in(base, self.alloc);
+            counts.resize_with(base, || AtomicUsize::new(0));
+            let (page, alloc) = Box::into_raw_with_allocator(counts.into_boxed_slice());
+            let new = page.cast::<AtomicUsize>();
             raw = match slot.compare_exchange(ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => new,
                 Err(winner) => {
                     // SAFETY: the failed CAS never published our allocation.
-                    let rejected = unsafe { Box::from_raw_in(new, self.alloc) };
-                    Box::into_inner(rejected).drop_with(cx);
+                    drop(unsafe { Box::from_raw_in(page, alloc) });
                     winner
                 }
             };
         }
-        // SAFETY: acquire observes a fully initialized page whose length and backing storage
-        // stay fixed until Capture::drop. Only the atomic counters change.
-        unsafe { raw.as_ref() }?.get(id - base)
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: the winning CAS published a fully initialized slice of length base.
+        // Acquire observes it and Capture owns it until exclusive teardown.
+        unsafe { core::slice::from_raw_parts(raw, base) }.get(id - base)
     }
 
     #[inline]
@@ -478,7 +467,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
             }
             // Recheck nodes linked by allocator callbacks before publishing a duplicate lane.
             scanned = head;
-            node = Some(Box::new_in(Lane::new(tid), self.alloc));
+            node = Some(Box::new_in(Lane::new(tid, self.alloc), self.alloc));
         };
         // Lock-free Treiber push onto `self.lanes`.
         let mut head = self.lanes.load(Ordering::Relaxed);
@@ -752,7 +741,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
             return;
         }
         let Some(lane) = self.lane() else { return };
-        lane.push_entered(id, self.alloc);
+        lane.push_entered(id);
         let pending = Pending(lane, id);
         pending.0.push(Op::Enter { id }, self.alloc);
         core::mem::forget(pending);
@@ -855,6 +844,29 @@ mod tests {
             assert_eq!(span.entered, 0);
             assert!(span.fields.is_empty());
         }
+    }
+
+    #[test]
+    fn nested_spans_release_grown_stack_and_handle_pages() {
+        let alloc = blaze_own::testing::Counting::new(blaze_own::testing::heap().shared());
+        {
+            let cap = Capture::new(Counter::new(), &alloc);
+            let attrs = Attributes::new(&SPAN, Parent::Current, &[]);
+            // Cross both stack growth and page boundaries, including a partially used page.
+            for id in 1..=33 {
+                let span = cap.new_span(&attrs);
+                assert_eq!(span, Id::from_u64(id));
+                cap.enter(&span);
+            }
+            for id in (1..=33).rev() {
+                let span = Id::from_u64(id);
+                assert_eq!(cap.lane().and_then(|lane| lane.current_entered()), Some(id));
+                cap.exit(&span);
+                assert!(cap.try_close(span));
+                assert!(!cap.try_close(span));
+            }
+        }
+        assert_eq!(alloc.check(), Ok(()));
     }
 
     #[test]

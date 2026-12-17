@@ -396,6 +396,8 @@ unsafe extern "system" {
     /// `GetLastError` (errhandlingapi.h).
     ///
     /// replaces windows_sys::Win32::Foundation::GetLastError
+    #[blaze::noalloc(trusted = "GetLastError reads the calling thread's existing error slot")]
+    #[blaze::nopanic(trusted = "GetLastError returns a numeric code without invoking callbacks")]
     pub fn GetLastError() -> WIN32_ERROR;
     /// `LocalFree` (winbase.h): frees what a call allocated for the caller (a security
     /// descriptor from `GetSecurityInfo`); null on success.
@@ -419,6 +421,8 @@ unsafe extern "system" {
     /// `RtlNtStatusToDosError` (winternl.h): the Win32 code an `NTSTATUS` means.
     ///
     /// replaces windows_sys::Win32::Foundation::RtlNtStatusToDosError
+    #[blaze::noalloc(trusted = "ntdll translates status codes using its built-in mapping table")]
+    #[blaze::nopanic(trusted = "unmapped status codes return ERROR_MR_MID_NOT_FOUND")]
     pub fn RtlNtStatusToDosError(status: NTSTATUS) -> u32;
 }
 
