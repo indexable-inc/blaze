@@ -11,6 +11,7 @@ use core::{
 use blaze_own::{String, Vec};
 
 use super::{Dist, Level};
+use crate::safety::truncate_utf8;
 
 /// Maximum distinct custom metrics retained by a [`CustomRecorder`].
 pub const MAX_CUSTOM_METRICS: usize = 256;
@@ -26,18 +27,6 @@ pub const MAX_NOTE_BYTES: usize = 160;
 
 /// Maximum UTF-8 byte length of a metric unit string.
 pub const MAX_UNIT_BYTES: usize = 32;
-
-/// Truncate `text` to at most `max_bytes` on a valid UTF-8 character boundary.
-pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
 
 fn truncate_string<A: Allocator>(text: &mut String<A>, max_bytes: usize) {
     let keep = truncate_utf8(text.as_str(), max_bytes).len();

@@ -47,7 +47,7 @@ impl<'a> Iterator for Segments<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let first = *self.rest.as_bytes().first()?;
         if first == 0x1b {
-            let len = scan_escape_len(self.rest.as_bytes());
+            let len = scan_escape_len(self.rest.as_bytes(), EscapeMode::Segments);
             let (esc, tail) = crate::strx::split_str_at(self.rest, len).unwrap_or((self.rest, ""));
             self.rest = tail;
             return Some(Segment::Escape(esc));
@@ -59,45 +59,65 @@ impl<'a> Iterator for Segments<'a> {
     }
 }
 
-/// Length in bytes of the ANSI escape sequence starting at `bytes[0] == 0x1b`.
-fn scan_escape_len(bytes: &[u8]) -> usize {
-    let Some(&second) = bytes.get(1) else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapeMode {
+    /// ESC only, with BEL terminating every control string.
+    Segments,
+    /// Include UTF-8 C1 sequences and limit BEL termination to OSC.
+    Sanitize,
+}
+
+/// Length from an ESC or a UTF-8 C1 control.
+pub(crate) fn scan_escape_len(bytes: &[u8], mode: EscapeMode) -> usize {
+    // DEL and C0 except CAN, SUB and ESC leave the parser in its current state.
+    let embedded = |b: u8| {
+        mode == EscapeMode::Sanitize && matches!(b, 0..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f)
+    };
+    let mut at = 1;
+    while bytes.get(at).is_some_and(|&b| embedded(b)) {
+        at += 1;
+    }
+    let Some(&second) = bytes.get(at) else {
         return bytes.len();
+    };
+    let start = at + 1;
+    // U+0080..U+009F encode as C2 80..9F, equivalent to ESC 40..5F.
+    let second = if mode == EscapeMode::Sanitize && bytes.first() == Some(&0xc2)
+        && (0x80..=0x9f).contains(&second)
+    {
+        second - 0x40
+    } else {
+        second
     };
     match second {
         // CSI: ESC [ <param 0x30..=0x3f>* <intermediate 0x20..=0x2f>* <final 0x40..=0x7e>
         b'[' => {
-            let mut i = 2;
+            let mut i = start;
+            let mut intermediate = false;
             while let Some(&b) = bytes.get(i) {
-                if (0x30..=0x3f).contains(&b) {
-                    i += 1;
-                } else {
-                    break;
+                match b {
+                    0x40..=0x7e => return i + 1,
+                    0x20..=0x2f => intermediate = true,
+                    // Malformed CSI parameters still stay hidden until the final byte.
+                    0x30..=0x3f if !intermediate || mode == EscapeMode::Sanitize => {}
+                    control if embedded(control) => {}
+                    _ => break,
                 }
-            }
-            while let Some(&b) = bytes.get(i) {
-                if (0x20..=0x2f).contains(&b) {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Some(&b) = bytes.get(i) {
-                if (0x40..=0x7e).contains(&b) {
-                    i += 1;
-                }
+                i += 1;
             }
             i
         }
         // OSC (ESC ]), DCS (ESC P), SOS (ESC X), PM (ESC ^), APC (ESC _):
-        // terminated by BEL (0x07) or ST (ESC \).
+        // terminated by ST or, where permitted, BEL.
         b']' | b'P' | b'X' | b'^' | b'_' => {
-            let mut i = 2;
+            let mut i = start;
             while let Some(&b) = bytes.get(i) {
-                if b == 0x07 {
+                if b == 0x07 && (second == b']' || mode == EscapeMode::Segments) {
                     return i + 1;
                 }
-                if b == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                if (b == 0x1b && bytes.get(i + 1) == Some(&b'\\'))
+                    || (mode == EscapeMode::Sanitize && b == 0xc2 && bytes.get(i + 1) == Some(&0x9c))
+                {
                     return i + 2;
                 }
                 i += 1;
@@ -106,9 +126,9 @@ fn scan_escape_len(bytes: &[u8]) -> usize {
         }
         // nF escape sequence: ESC <0x20..=0x2f>+ <0x30..=0x7e>
         0x20..=0x2f => {
-            let mut i = 2;
+            let mut i = start;
             while let Some(&b) = bytes.get(i) {
-                if (0x20..=0x2f).contains(&b) {
+                if (0x20..=0x2f).contains(&b) || embedded(b) {
                     i += 1;
                 } else {
                     break;
@@ -121,10 +141,9 @@ fn scan_escape_len(bytes: &[u8]) -> usize {
             }
             i
         }
-        // Standard 2-byte ESC sequence.
-        0x30..=0x7e => 2,
-        // Bare ESC followed by non-ASCII: consume only ESC so UTF-8 boundary stays valid.
-        _ => 1,
+        0x30..=0x7e => start,
+        // Leave the next control or non-ASCII scalar intact.
+        _ => at,
     }
 }
 
