@@ -25,7 +25,7 @@ use blaze_own::{Alloc, AllocFailure};
 
 use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{V, adjacency, at, filled, len32, push};
 
 #[blaze::args]
@@ -147,14 +147,14 @@ pub fn optimize_vertex_cache<'a>(view: &MeshView<'_>, opts: CacheOpts<'a, '_>) -
         return Err(CacheError::ZeroCache);
     }
     let order = tipsify(view, opts.cache_size, opts.scratch)?;
-    let mut out: MeshVecs<'a> = crate::mesh::vecs_of(view, opts.alloc)?;
-    out.triangles.clear();
-    out.parts.clear();
-    out.roles.clear();
+    let mut out: MeshVecs<'a> = MeshVecs::copy_from(view.columns(), opts.alloc)?;
+    out.data.triangles.clear();
+    out.data.parts.clear();
+    out.data.roles.clear();
     for &t in order.iter() {
-        push(&mut out.triangles, item(view.triangles(), at(t))?)?;
-        push(&mut out.parts, item(view.parts(), at(t))?)?;
-        push(&mut out.roles, item(view.roles(), at(t))?)?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, item(view.triangles(), at(t))?)?;
+        crate::vecs::append(out.alloc, &mut out.data.parts, item(view.parts(), at(t))?)?;
+        crate::vecs::append(out.alloc, &mut out.data.roles, item(view.roles(), at(t))?)?;
     }
     built(out).map_err(CacheError::Built)
 }
@@ -173,21 +173,21 @@ pub fn optimize_vertex_fetch<'a>(view: &MeshView<'_>, opts: FetchOpts<'a, '_>) -
             push(&mut old_of, v)?;
         }
     }
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     for &v in old_of.iter() {
         out.copy_vertex(view, VertexId(v))?;
     }
     for tri in view.triangles() {
-        push(&mut out.triangles, crate::vecs::rows3(&new_index, *tri)?)?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, crate::vecs::rows3(&new_index, *tri)?)?;
     }
-    crate::vecs::extend(&mut out.parts, view.parts())?;
-    crate::vecs::extend(&mut out.roles, view.roles())?;
+    with alloc = out.alloc { out.data.parts.try_extend_from_slice(view.parts()) }?;
+    with alloc = out.alloc { out.data.roles.try_extend_from_slice(view.roles()) }?;
     for edge in view.creases() {
         let lo = VertexId(item(&new_index, edge.lo().index())?);
         let hi = VertexId(item(&new_index, edge.hi().index())?);
-        push(&mut out.creases, VertexPair::new(lo, hi))?;
+        crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(lo, hi))?;
     }
-    out.creases.sort_unstable();
+    out.data.creases.sort_unstable();
     built(out).map_err(CacheError::Built)
 }
 

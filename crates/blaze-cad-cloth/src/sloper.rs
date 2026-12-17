@@ -13,9 +13,11 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
-use crate::{ClothError, push};
+use crate::ClothError;
+
+const SLICES: u32 = 36;
 
 // In-place conformation is a no-op on malformed input. Check the full write set before
 // moving the first vertex, including pin targets and mates on other panels.
@@ -46,9 +48,9 @@ impl BodySlice {
 
 /// Measured anatomical profile extracted directly from the rigged body mesh (in either T-pose or
 /// A-pose!).
-pub struct BodySloper<'a> {
+pub struct BodySloper {
     /// Horizontal torso+neck slices sorted ascending in `y` (`Y = 0.80 .. 1.56`).
-    pub torso_slices: Vec<BodySlice, Alloc<'a>>,
+    pub torso_slices: [BodySlice; idx(SLICES)],
     /// Measured left & right shoulder/arm axes `(shoulder_root, wrist_tip)` and cross-section radii.
     pub left_arm_start: Vec3,
     pub left_arm_dir: Vec3,
@@ -58,7 +60,7 @@ pub struct BodySloper<'a> {
     pub shoulder_top_y: [f64; 9],
 }
 
-impl<'a> BodySloper<'a> {
+impl BodySloper {
     /// Measure smooth anatomical cross-sections directly from `body_positions` (filtered to exclude
     /// outstretched arms when measuring the torso).
     pub fn measure(
@@ -67,19 +69,19 @@ impl<'a> BodySloper<'a> {
         left_arm_end: Vec3,
         right_arm_start: Vec3,
         right_arm_end: Vec3,
-        alloc: Alloc<'a>,
+        _alloc: Alloc<'_>,
     ) -> Result<Self, ClothError> {
         let arms = [left_arm_start, left_arm_end, right_arm_start, right_arm_end];
         if body_positions.is_empty() || body_positions.iter().chain(arms.iter()).any(|&p| !(p.dot(p) <= 1e300)) {
             return Err(ClothError::Invalid("body sloper positions or arm endpoints"));
         }
-        let mut torso_slices = Vec::new_in(alloc);
-        const SLICES: u32 = 36;
         let y_min = 0.80;
+        let mut previous = BodySlice { y: y_min, cx: 0.0, cz: 0.01, rx: 0.16, rz: 0.11 };
+        let mut torso_slices = [previous; idx(SLICES)];
         let y_max = 1.52;
         let band = 0.018;
 
-        for s in 0..SLICES {
+        for (s, slot) in (0..SLICES).zip(torso_slices.iter_mut()) {
             let y = y_min + (y_max - y_min) * f64::from(s) / f64::from(SLICES - 1);
             // Exclude arms past `|x| = 0.225` (narrower above Y = 1.43 where neck narrows).
             let x_cap = if y > 1.475 { 0.105 } else if y > 1.435 { 0.195 } else { 0.225 };
@@ -109,12 +111,11 @@ impl<'a> BodySloper<'a> {
                     rx: (0.5 * (max_x - min_x)).max(0.055),
                     rz: (0.5 * (max_z - min_z)).max(0.055),
                 }
-            } else if let Some(&prev) = torso_slices.last() {
-                BodySlice { y, ..prev }
             } else {
-                BodySlice { y, cx: 0.0, cz: 0.01, rx: 0.16, rz: 0.11 }
+                BodySlice { y, ..previous }
             };
-            push(&mut torso_slices, slice)?;
+            *slot = slice;
+            previous = slice;
         }
 
         // Smooth slices gently (2 passes of [0.25, 0.5, 0.25]) so transitions across armpit/neck are silk smooth.
@@ -253,6 +254,7 @@ impl<'a> BodySloper<'a> {
             return;
         }
         let range = idx(pslice.vert_start)..idx(pslice.vert_start + pslice.vert_count);
+        let mesh = mesh.columns_mut();
         let Some(uvs) = mesh.rest_uv_m.get(range.clone()) else { return };
         let Some(positions) = mesh.pos.get_mut(range.clone()) else { return };
         let Some(initial) = mesh.init_pos.get_mut(range.clone()) else { return };
@@ -340,6 +342,7 @@ impl<'a> BodySloper<'a> {
         if !can_conform(mesh, patterns) || !(outward_flare_m.abs() <= 1e150) {
             return;
         }
+        let mesh = mesh.columns_mut();
         let neck_base = self.sample_torso(1.48);
         let neck_mid = self.sample_torso(1.52);
         let neck_top = self.sample_torso(1.545);
@@ -436,6 +439,7 @@ impl<'a> BodySloper<'a> {
         if !can_conform(mesh, patterns) {
             return;
         }
+        let mesh = mesh.columns_mut();
         // Stage only mated cap vertices. Unsewn columns may have distinct initial
         // and draped positions, which must both survive conformation.
         let cap_start = sslice.vert_start;

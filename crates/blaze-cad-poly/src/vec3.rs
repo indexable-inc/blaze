@@ -45,7 +45,7 @@ pub(crate) fn item<T: Copy>(slice: &[T], index: usize) -> Result<T, PolyError> {
 
 /// Push into a `CompactVec` returning `AllocFailure` on refusal.
 #[inline]
-pub(crate) fn push_cap<T>(v: &mut CompactVec<T>, x: T) -> Result<(), AllocFailure>
+pub(crate) fn push_cap<T: Copy>(v: &mut CompactVec<T>, x: T) -> Result<(), AllocFailure>
 using alloc: Alloc<'_>
 {
     match v.try_push(x) {
@@ -554,7 +554,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                 next.try_extend_from_slice(hole.get(start..).ok_or(PolyError::DegenerateFace)?)?;
                 next.try_extend_from_slice(hole.get(..=start).ok_or(PolyError::DegenerateFace)?)?;
                 next.try_extend_from_slice(ring.get(bridge..).ok_or(PolyError::DegenerateFace)?)?;
-                core::mem::swap(&mut combined, &mut next);
+                blaze_own::swap_linear(&mut combined, &mut next);
             }
             ring_pts2.try_reserve_exact(ring_len)?;
             ring_global.try_reserve_exact(ring_len)?;

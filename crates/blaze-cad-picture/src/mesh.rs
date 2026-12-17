@@ -18,7 +18,7 @@ use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::{Material, Matrix, Transform};
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 use blaze_pbr::{
     Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, PostProcessOpts, SmartMaterial, SurfaceMasks, SurfacePbr,
     TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, dominant_light, eval_direct_brdf,
@@ -32,7 +32,7 @@ use crate::shade::{
     RGSS_2X2, ShadeContext, StudioLight, eval_strip_lights, linear_to_srgb, resolve_samples, shade_classic, shade_matcap,
     shade_zebra, srgb_to_linear, studio_lighting,
 };
-use crate::{Camera, LEAST_STEP, PbrOpts, Picture, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StudioOpts, View, slab};
+use crate::{Camera, LEAST_STEP, PbrOpts, Picture, PictureBuffers, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StudioOpts, View, slab};
 
 /// Maximum triangles stored in a single BVH leaf.
 const LEAF_TRIS: usize = 4;
@@ -464,8 +464,8 @@ impl<'s> PreparedMeshScene<'s> {
             return Err(AllocFailure::CapacityOverflow { what: "baked maps", len: 0, additional: maps.len() }.into());
         }
         MaterialMaps::validate_all(maps)?;
-        let buffers = &mut *self.bvh.buffers;
-        let scratch = buffers.scratch;
+        let scratch = self.bvh.buffers.1;
+        let buffers = &mut self.bvh.buffers.0;
         buffers.maps.clear();
         buffers.pixels.clear();
         for map in maps {
@@ -719,10 +719,29 @@ pub fn finish_pbr_frame<'a>(
 ) -> Result<Picture<'a>, PictureError> {
     let most = u64::try_from(hdr.len().min(gbuf.len()).min(depth.len())).unwrap_or(u64::MAX);
     let n = crate::frame_pixels(width, height, most)?;
+    // The standalone band renderer can supply a depth plane from another
+    // grant. Copy only the validated prefix into the frame's own grant.
+    let values = depth.get(..n).ok_or(PictureError::Unbounded)?;
+    let mut owned = crate::work_vec(n, alloc)?;
+    with alloc = alloc { owned.try_extend_from_slice(values) }?;
+    drop(depth);
+    finish_frame(hdr, gbuf, owned, width, height, pbr, stats, alloc, scratch)
+}
+
+fn finish_frame<'a>(
+    hdr: &mut [[f64; 3]],
+    gbuf: &[GBufferPixel],
+    depth: LinearGuard<cap::Vec<f64>, impl FnOnce(cap::Vec<f64>)>,
+    width: u32,
+    height: u32,
+    pbr: &PbrOpts,
+    stats: PictureStats,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Picture<'a>, PictureError> {
+    let n = depth.len();
     let hdr = hdr.get_mut(..n).ok_or(PictureError::Unbounded)?;
     let gbuf = gbuf.get(..n).ok_or(PictureError::Unbounded)?;
-    let mut depth = depth;
-    depth.truncate(n);
     if ![pbr.exposure, pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette].iter().all(|v| v.is_finite())
         || !hdr.iter().flatten().all(|v| v.is_finite())
         || !depth.iter().all(|d| *d >= 0.0)
@@ -748,7 +767,7 @@ pub fn finish_pbr_frame<'a>(
         alloc,
         scratch,
     )?;
-    Ok(Picture { width, height, pixels, depth, stats })
+    Ok(Picture::from_planes(width, height, pixels, LinearGuard::dismiss(depth), stats, alloc))
 }
 
 /// [`render_mesh_scene`] with a planted bug, for the test controls.
@@ -790,23 +809,24 @@ pub fn render_mesh_scene_planted<'a>(
         };
         let mut hdr_buf = crate::work_vec::<[f64; 3]>(n_usize, o.scratch)?;
         let mut gbuf = crate::work_vec::<GBufferPixel>(n_usize, o.scratch)?;
-        let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n_usize, o.alloc)?;
+        let mut depth = crate::work_vec(n_usize, o.alloc)?;
         for _ in 0..n_usize {
             if let Some(bytes) = &mut alpha {
                 push(bytes, o.scratch, 0u8)?;
             }
             push(&mut hdr_buf, o.scratch, [0.0; 3])?;
             push(&mut gbuf, o.scratch, GBufferPixel::SKY)?;
-            depth.try_push(f64::INFINITY).map_err(|r| r.why)?;
+            push(&mut depth, o.alloc, f64::INFINITY)?;
         }
         let params = PbrRenderParams::from_mesh_opts(&o);
         let stats = scene.render_rows(
             view, &params, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth,
             alpha.as_mut().map(|bytes| bytes.as_mut_slice()),
         )?;
-        let mut picture = finish_pbr_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
+        let mut picture = finish_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
         if let Some(bytes) = alpha {
-            for ((pixel, depth), byte) in picture.pixels.chunks_exact_mut(4).zip(picture.depth.iter()).zip(bytes.iter()) {
+            let PictureBuffers { pixels, depth } = &mut picture.buffers.0;
+            for ((pixel, depth), byte) in pixels.chunks_exact_mut(4).zip(depth.iter()).zip(bytes.iter()) {
                 if depth.is_finite() {
                     *pixel.last_mut().ok_or(PictureError::Unbounded)? = *byte;
                 } else {
@@ -818,8 +838,8 @@ pub fn render_mesh_scene_planted<'a>(
     }
 
     MaterialMaps::validate_all(active_maps)?;
-    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_usize * 4, o.alloc)?;
-    let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n_usize, o.alloc)?;
+    let mut picture = Picture::reserve(view.width, view.height, n_usize, o.alloc)?;
+    let PictureBuffers { pixels, depth } = &mut picture.buffers.0;
 
     let dummy_pic_opts = PictureOpts {
         alloc: o.scratch,
@@ -860,7 +880,7 @@ pub fn render_mesh_scene_planted<'a>(
                     stats.hits += 1;
                     any_hit = true;
                     best_t = best_t.min(hit.t);
-                    let tri = bvh.buffers.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
+                    let tri = bvh.buffers.0.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
                     let frame = hit.frame(tri, origin + dir * hit.t, dir, normal_source);
                     let seed = (i64::from(y) * 1973) ^ (i64::from(x) * 9277);
                     shade_mesh_hit(&bvh, &cam, &ctx, &o, active_highlights, active_maps, sx + sy, seed, frame, hit.t, &mut stats)
@@ -887,12 +907,13 @@ pub fn render_mesh_scene_planted<'a>(
             } else {
                 o.background
             };
-            pixels.try_extend_from_slice(&rgba)?;
-            depth.try_push(best_t).map_err(|r| r.why)?;
+            with alloc = o.alloc { pixels.try_extend_from_slice(&rgba) }?;
+            push(depth, o.alloc, best_t)?;
         }
     }
 
-    Ok(Picture { width: view.width, height: view.height, pixels, depth, stats })
+    picture.stats = stats;
+    Ok(picture)
 }
 
 // ---- affine transforms -------------------------------------------------------------------
@@ -999,8 +1020,7 @@ struct EmissiveLight {
 }
 
 // One grant owns the geometry and any textures added after construction.
-struct SceneBuffers<'s> {
-    scratch: Alloc<'s>,
+struct SceneBuffers {
     nodes: cap::Vec<BvhNode>,
     tris: cap::Vec<WorldTri>,
     inv_xforms: cap::Vec<Matrix>,
@@ -1008,20 +1028,18 @@ struct SceneBuffers<'s> {
     pixels: cap::Vec<u8>,
 }
 
-fn free_scene(#[blaze::consumes] buffers: SceneBuffers<'_>) {
-    with alloc = buffers.scratch {
-        buffers.nodes.free();
-        buffers.tris.free();
-        buffers.inv_xforms.free();
-        buffers.maps.free();
-        buffers.pixels.free();
+impl DropWith<Alloc<'_>> for SceneBuffers {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.nodes.drop_with(alloc);
+        self.tris.drop_with(alloc);
+        self.inv_xforms.drop_with(alloc);
+        self.maps.drop_with(alloc);
+        self.pixels.drop_with(alloc);
     }
 }
 
-type SceneGuard<'s> = LinearGuard<SceneBuffers<'s>, for<'b> fn(SceneBuffers<'b>)>;
-
 struct MeshBvh<'s> {
-    buffers: SceneGuard<'s>,
+    buffers: crate::Storage<'s, SceneBuffers>,
     scene_bounds: Aabb3,
     emissive_lights: [EmissiveLight; 12],
     emissive_count: usize,
@@ -1045,10 +1063,10 @@ impl MeshBvh<'_> {
     fn as_ref<'a>(&'a self, material_maps: &'a [MaterialMaps<'a>]) -> MeshBvhRef<'a> {
         MeshBvhRef {
             material_maps,
-            maps: &self.buffers.maps,
-            pixels: &self.buffers.pixels,
-            nodes: &self.buffers.nodes,
-            tris: &self.buffers.tris,
+            maps: &self.buffers.0.maps,
+            pixels: &self.buffers.0.pixels,
+            nodes: &self.buffers.0.nodes,
+            tris: &self.buffers.0.tris,
             scene_bounds: self.scene_bounds,
             emissive_lights: self.emissive_lights,
             emissive_count: self.emissive_count,
@@ -1082,15 +1100,15 @@ fn build_bvh<'s>(
     }
     let mut total_tris = 0usize;
     let mut world_xforms = crate::work_vec::<Matrix>(parts.len(), scratch)?;
-    let mut buffers = SceneGuard::new(SceneBuffers {
-        scratch,
+    let scene = SceneBuffers {
         nodes: cap::Vec::new(),
         tris: cap::Vec::new(),
         inv_xforms: cap::Vec::new(),
         maps: cap::Vec::new(),
         pixels: cap::Vec::new(),
-    }, free_scene);
-    let SceneBuffers { nodes, tris, inv_xforms, .. } = &mut *buffers;
+    };
+    let mut buffers: crate::Storage<'s, SceneBuffers> = LinearGuard::new((scene, scratch), crate::release);
+    let SceneBuffers { nodes, tris, inv_xforms, .. } = &mut buffers.0;
     with alloc = scratch { inv_xforms.try_reserve_exact(parts.len()) }?;
     for part in parts {
         let local = if plant.has(MeshPicturePlant::IgnoreTransform) {
@@ -1792,7 +1810,7 @@ fn shade_mesh_hit(
     // evaluated in the hit part's exact local frame.
     if !highlights.is_empty() {
         let px_size = cam.tolerance_at(depth, 1.0);
-        let Some(inverse) = bvh.buffers.inv_xforms.get(crate::idx(tri.part_idx)) else { return colour };
+        let Some(inverse) = bvh.buffers.0.inv_xforms.get(crate::idx(tri.part_idx)) else { return colour };
         let p_local = transform_point(inverse, p);
         for h in highlights {
             if h.part_index != tri.part_idx {

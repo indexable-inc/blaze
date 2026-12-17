@@ -71,6 +71,22 @@
         "crates/blaze-cad-poly/src/mesh.rs",
         "crates/blaze-cad-poly/src/ops.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P1",
+      "summary": "Reject exhausted lineage and operation IDs and guard fallible mesh construction.",
+      "mechanism": "PolyMesh::alloc_lineage and PolyMesh::alloc_op now return Result with PolyError::LineageExhausted or OperationExhausted instead of saturating and reusing IDs. Updated box_poly, prism_poly, cone_poly, extrude_polygon_2d, add_caps, add_regular_walls, extrude_faces, inset_faces, bevel_edges, subsurf_one_level, bisect_mesh, cap_planar_boundaries and deform_lattice. boolean_op reports OperationExhausted. No stored-allocator containers or production panic macros were present. Removed PolyMesh::free, EdgeAdjacency::free, SoupBuffers::free and private Bvh::free in favor of DropWith. LinearGuard protects constructors, to_soup_buffers, collect_selection, slicing, deformation and test fixtures. swap_linear exchanges CompactVec scratch buffers. push_cap and selector collection accept only Copy payloads.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/lib.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-poly/src/ops.rs",
+        "crates/blaze-cad-poly/src/selector.rs",
+        "crates/blaze-cad-poly/src/tests.rs",
+        "crates/blaze-cad-poly/src/vec3.rs"
+      ]
     }
   ],
   "open": [
@@ -104,6 +120,7 @@
     "H279 In boolean.rs, build_bvh uses sort_unstable_by on each internal node's index range with the existing center and index comparator. The midpoint split and leaf index ordering are unchanged. Static review only. No builds or tests ran.",
     "H326 Checked mesh, selector, triangulation, modeling and boolean accesses. Bounded polygon, subdivision and BVH work and guarded nonfinite area and volume conversions. Six-rule static audit only. No builds or tests ran.",
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
-    "H364 replaced four discarded pop results, all Options. Static review only. No builds or tests ran."
+    "H364 replaced four discarded pop results, all Options. Static review only. No builds or tests ran.",
+    "H399 repository search found no external callers of blaze-cad-poly and no whole-port blockers. The blaze-cad-mesh weld and check bridge retains its existing signatures. Pack 1–4 FiniteF64 and FiniteF32 adoption for vertex and soup boundaries awaits blaze-std dependency wiring. Reviewed callers and allocation paths statically. Added counting-allocator coverage for ID exhaustion without running builds, checks or tests."
   ]
 }

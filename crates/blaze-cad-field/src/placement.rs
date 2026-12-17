@@ -151,7 +151,7 @@ impl Placement {
         Placement { linear, shift }
     }
 
-    /// The linear part as f64 (exact grid values).
+    /// The linear part in f64 precision (exact grid values).
     pub fn linear(&self) -> Mat3 {
         let rows = self.linear.map(|row| row.map(|v| crate::i64_f64(v) * LINEAR_GRID));
         Mat3::new(rows)

@@ -76,7 +76,7 @@ mod math_tests;
 mod tests;
 
 pub use asset::{
-    AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport, BudgetInput, BudgetStatus, ExportedPart, GameAsset,
+    AssetBakeOpts, AssetFidelityPolicy, AssetPreset, AssetReport, BudgetInput, BudgetStatus, ExportedPart, GameAsset, GameAssetData,
     GameAssetOpts, PartDecal, PartFeature, PartFeatureReport, PartMaterialRegion, PartReport, PartSocket, PbrMeshOpts,
     PublishCheckOpts, PublishFailure, PublishPlant, PublishProof, allocate_budgets, build_game_asset,
     build_game_asset_planted, publish_game_asset,
@@ -102,7 +102,7 @@ pub use blaze_cad_picture::{
 };
 pub use blaze_pbr::{OwnedTexture, ProceduralKind, SurfacePbr, SynthesizedPack, synthesize_cc0_pack};
 pub use camera_fidelity::{
-    CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraLodReport, DecalLegibility, DecalSpec,
+    CameraFidelityOpts, CameraFidelityPlant, CameraFidelityReport, CameraFidelityRows, CameraLodReport, DecalLegibility, DecalSpec,
     GameCameraPreset, GameCameraRig, GlbPreviewOpts, GlbRenderSet, GlbRevisionComparison, GlbRevisionView, GlbViewRender,
     NamedCamera, SeamSpec, SeamVisibility, SilhouetteShift, check_camera_fidelity, check_camera_fidelity_planted,
     compare_glb_revisions, render_glb_views,
@@ -118,7 +118,7 @@ pub use check::{
 /// 290.039, -0.586) mm".
 pub use blaze_text::Shown;
 pub use export::{
-    ColliderMode, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedStl, LodProjection, PartCount, STEEL, STEEL_ONLY,
+    ColliderMode, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedData, ExportedStl, LodProjection, PartCount, STEEL, STEEL_ONLY,
     SectionSvgOpts, export_glb, export_section_svg, export_stl, picture, picture_exported_scene, picture_mesh, picture_studio,
     quad_preview_png, quad_preview_solid, transform_of,
 };
@@ -140,12 +140,12 @@ pub use part::{
 };
 pub use region::{
     AttachmentFrame, Curve2dPoint, DerivedPanel, FilletKind, PanelOpts, PatternOpts, PatternResult, ProjectCurveOpts,
-    RegionSelector, SelectedRoundOpts, SurfaceCurve, SurfaceCurvePoint, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
+    RegionSelector, SelectedRoundOpts, SurfaceCurve, SurfaceCurveData, SurfaceCurvePoint, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
     SurfaceSweepOpts, SweptSurfaceFeature, TrimMode, derive_panel, fill_region_pattern, project_curve_to_surface, resolve_region,
     round_selected_edges, snap_to_surface, sweep_on_surface,
 };
 pub use surface::{
-    BakeOpts, BakedMaps, BakedTexture, Decal, DecalMaterial, DecalOpts, DecalProjection, DecalSample, DecalShape, EdgeWearMask,
+    BakeOpts, BakedMaps, BakedTexture, BakedTextureData, Decal, DecalMaterial, DecalOpts, DecalProjection, DecalSample, DecalShape, EdgeWearMask,
     FinishAssignment, FinishSample, MAX_SVG_SEGMENTS, MaterialRegion, MaterialRule, SeamClip, SurfaceFinish, SvgPath2D,
     SvgSegment, assign_material_regions, bake_surface_maps, baked_material, decal_feature_target, decal_stroke_width,
     evaluate_decal, evaluate_decal_with_footprint, evaluate_finish, parse_svg_path, svg_path_sd,
@@ -156,10 +156,37 @@ use blaze_cad_mesh::{CacheError, DecimateError, DecomposeError, HullError, LodEr
 use blaze_cad_out::{GlbError, PngError, StlError, SvgError};
 use blaze_cad_picture::PictureError;
 use blaze_own::planted::{NoPlant, Plants};
-use blaze_own::{Alloc, BTreeSet, DropWith, cap::Vec, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeSet, Vec}, replace_linear};
 use blaze_units::Length;
 
 use scratch::VecGuard;
+
+/// Read-only owner for results whose callers need automatic cleanup. One grant
+/// releases the entire result. Shared access keeps its buffers on that grant.
+pub struct Owned<'a, T> {
+    storage: LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>,
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Owned<'a, T> {
+    pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        let release: fn((T, Alloc<'a>)) = |(value, grant)| value.drop_with(grant);
+        Self { storage: LinearGuard::new((value, alloc), release) }
+    }
+}
+
+impl<T> core::ops::Deref for Owned<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.storage.0
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Owned<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
 
 mod scratch {
     use blaze_own::{Alloc, AllocFailure, DropWith, Refused, cap::Vec, replace_linear};
@@ -203,6 +230,10 @@ mod scratch {
 
         pub(super) fn pop(&mut self) -> Option<T> {
             self.values.pop()
+        }
+
+        pub(super) fn into_vec(mut self) -> Vec<T> {
+            replace_linear(&mut self.values, Vec::new())
         }
 
         pub(super) fn as_slice(&self) -> &[T] {
@@ -318,6 +349,12 @@ pub enum ModelError {
     Stl(StlError),
     Svg(SvgError),
     Png(PngError),
+}
+
+impl From<blaze_own::AllocFailure> for ModelError {
+    fn from(cause: blaze_own::AllocFailure) -> Self {
+        Self::Allocation { what: "field evaluation scratch", cause }
+    }
 }
 
 fn allocation(what: &'static str) -> impl FnOnce(blaze_own::AllocFailure) -> ModelError {
@@ -487,17 +524,20 @@ impl PartialOrd for NameKey {
 /// keeps which of them are parts, under unique names, and where each sits.
 pub struct Model<'a> {
     graph: Graph<'a, NoPlant>,
+    alloc: Alloc<'a>,
     parts: Vec<Part>,
     features: Vec<PartFeature>,
-    names: BTreeSet<NameKey, Alloc<'a>>,
-    feature_names: BTreeSet<(NameKey, NameKey), Alloc<'a>>,
+    names: BTreeSet<NameKey>,
+    feature_names: BTreeSet<(NameKey, NameKey)>,
     most_parts: u32,
 }
 
 impl Drop for Model<'_> {
     fn drop(&mut self) {
         // Snapshot restoration rebuilds the name sets with this same grant.
-        let alloc = *self.names.allocator();
+        let alloc = self.alloc;
+        replace_linear(&mut self.names, BTreeSet::new()).drop_with(alloc);
+        replace_linear(&mut self.feature_names, BTreeSet::new()).drop_with(alloc);
         replace_linear(&mut self.parts, Vec::new()).drop_with(alloc);
         replace_linear(&mut self.features, Vec::new()).drop_with(alloc);
     }
@@ -508,10 +548,11 @@ impl<'a> Model<'a> {
     pub fn new(o: ModelOpts<'a>) -> Model<'a> {
         Model {
             graph: Graph::new(blaze_cad_field::GraphOpts { alloc: o.alloc, limits: o.limits }),
+            alloc: o.alloc,
             parts: Vec::new(),
             features: Vec::new(),
-            names: BTreeSet::new_in(o.alloc),
-            feature_names: BTreeSet::new_in(o.alloc),
+            names: BTreeSet::new(),
+            feature_names: BTreeSet::new(),
             most_parts: o.most_parts,
         }
     }
@@ -538,10 +579,10 @@ impl<'a> Model<'a> {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let part = Part::new(&mut self.graph, o)?;
-        with alloc = *self.names.allocator() {
+        with alloc = self.alloc {
             self.parts.try_reserve(1).map_err(allocation("the model's parts"))?;
             self.names.try_insert(NameKey(name)).map_err(push_failure("the model's part names"))?;
-            self.parts.push(part.weaken::<Bound>());
+            self.parts.try_push(part.weaken::<Bound>()).map_err(push_failure("the model's parts"))?;
         }
         Ok((PartId(id), part))
     }
@@ -597,14 +638,15 @@ impl<'a> Model<'a> {
     pub fn mark_feature(&mut self, id: PartId, target: FeatureTarget) -> Result<(), ModelError> {
         let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
-        with alloc = *self.names.allocator() {
+        with alloc = self.alloc {
             self.features.try_reserve(1).map_err(allocation("the model's critical features"))?;
             if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
                 .map_err(push_failure("the model's feature names"))?
             {
                 return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
             }
-            self.features.push(PartFeature { part: part_name, target });
+            self.features.try_push(PartFeature { part: part_name, target })
+                .map_err(push_failure("the model's critical features"))?;
         }
         Ok(())
     }
@@ -661,9 +703,9 @@ impl<'a> Model<'a> {
         if parts.len() > usize::try_from(self.most_parts).unwrap_or(usize::MAX) {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
-        let alloc = *self.names.allocator();
-        let mut names = BTreeSet::new_in(alloc);
-        let mut feature_names = BTreeSet::new_in(alloc);
+        let alloc = self.alloc;
+        let mut names = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(alloc));
+        let mut feature_names = LinearGuard::new(BTreeSet::new(), |set| set.drop_with(alloc));
         for (i, part) in parts.iter().enumerate() {
             if usize::try_from(part.solid.id().index()).map_or(true, |idx| idx >= self.graph.len())
                 || part.parent.is_some_and(|p| usize::try_from(p.0).map_or(true, |idx| idx >= i))
@@ -675,7 +717,7 @@ impl<'a> Model<'a> {
                 });
             }
             part.budget.validate()?;
-            if !names.try_insert(NameKey(part.name)).map_err(push_failure("the model's part names"))? {
+            if !(with alloc = alloc { names.try_insert(NameKey(part.name)) }).map_err(push_failure("the model's part names"))? {
                 return Err(ModelError::DuplicateName { name: part.name });
             }
         }
@@ -684,7 +726,7 @@ impl<'a> Model<'a> {
                 return Err(ModelError::UnknownFeaturePart { part: pf.part, feature: pf.target.name });
             }
             asset::validate_feature_target(pf.part, &pf.target)?;
-            if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
+            if !(with alloc = alloc { feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name))) })
                 .map_err(push_failure("the model's feature names"))?
             {
                 return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
@@ -699,12 +741,12 @@ impl<'a> Model<'a> {
                 .try_reserve(features.len().saturating_sub(self.features.len()))
                 .map_err(allocation("the model's critical features"))?;
             self.parts.clear();
-            self.parts.extend_from_slice(parts);
+            self.parts.try_extend_from_slice(parts).map_err(allocation("the model's parts"))?;
             self.features.clear();
-            self.features.extend_from_slice(features);
+            self.features.try_extend_from_slice(features).map_err(allocation("the model's critical features"))?;
         }
-        self.names = names;
-        self.feature_names = feature_names;
+        replace_linear(&mut self.names, LinearGuard::dismiss(names)).drop_with(alloc);
+        replace_linear(&mut self.feature_names, LinearGuard::dismiss(feature_names)).drop_with(alloc);
         Ok(())
     }
 }

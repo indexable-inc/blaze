@@ -16,7 +16,7 @@
 use blaze_data::Value;
 use blaze_int::Int;
 use blaze_math::Vec3;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 use blaze_text::Writes;
 
 use crate::{BytePut, MAX_ELEMENTS, Scratch};
@@ -52,7 +52,7 @@ impl From<core::num::TryFromIntError> for GltfIoError {
 
 /// One joint in a glTF skeleton hierarchy.
 pub struct JointDef<'a> {
-    pub name: Vec<u8, Alloc<'a>>,
+    pub(crate) name: crate::Storage<'a, cap::Vec<u8>>,
     /// Index of parent joint inside `Skeleton::joints`, or `None` for root joints.
     pub parent: Option<u32>,
     pub translation: [f64; 3],
@@ -62,29 +62,67 @@ pub struct JointDef<'a> {
     pub inverse_bind: [f32; 16],
 }
 
+impl JointDef<'_> {
+    pub fn name(&self) -> &[u8] {
+        &self.name.0
+    }
+}
+
 /// A parsed glTF mesh + optional skin skeleton.
-pub struct LoadedGlb<'a> {
-    pub positions: Vec<Vec3, Alloc<'a>>,
-    pub triangles: Vec<[u32; 3], Alloc<'a>>,
+pub struct LoadedGlb<'a>(pub(crate) crate::Storage<'a, GlbColumns<'a>>);
+
+impl<'a> core::ops::Deref for LoadedGlb<'a> {
+    type Target = GlbColumns<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.0
+    }
+}
+
+/// Immutable geometry and joint columns in a loaded mesh.
+#[blaze::linear]
+pub struct GlbColumns<'a> {
+    pub positions: cap::Vec<Vec3>,
+    pub triangles: cap::Vec<[u32; 3]>,
     /// Per-vertex 4 joint indices (into `joints`); empty if the mesh has no skin.
-    pub joints_0: Vec<[u16; 4], Alloc<'a>>,
+    pub joints_0: cap::Vec<[u16; 4]>,
     /// Per-vertex 4 normalized joint weights; empty if the mesh has no skin.
-    pub weights_0: Vec<[f32; 4], Alloc<'a>>,
+    pub weights_0: cap::Vec<[f32; 4]>,
     /// Skeleton joints in `skins[0].joints` order.
-    pub joints: Vec<JointDef<'a>, Alloc<'a>>,
+    pub joints: cap::Vec<JointDef<'a>>,
+}
+
+impl DropWith<Alloc<'_>> for GlbColumns<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+        self.joints_0.drop_with(alloc);
+        self.weights_0.drop_with(alloc);
+        self.joints.drop_with(alloc);
+    }
 }
 
 /// One named garment panel metadata entry decoded from a `.glb` file's `extras.blaze_panels`.
-pub struct LoadedPanelEntry<'a> {
+#[blaze::linear]
+pub struct LoadedPanelEntry {
     pub id: u16,
-    pub name: Vec<u8, Alloc<'a>>,
+    pub name: cap::Vec<u8>,
     pub kind: PanelKind,
     pub layer: u8,
     pub fabric_idx: u16,
-    pub host_panel: Option<Vec<u8, Alloc<'a>>>,
+    pub host_panel: Option<cap::Vec<u8>>,
 }
 
-impl LoadedPanelEntry<'_> {
+impl<'a> DropWith<Alloc<'a>> for LoadedPanelEntry {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        self.host_panel.drop_with(alloc);
+    }
+}
+
+impl LoadedPanelEntry {
     #[inline]
     pub fn name_str(&self) -> Result<&str, core::str::Utf8Error> {
         core::str::from_utf8(&self.name)
@@ -97,15 +135,24 @@ impl LoadedPanelEntry<'_> {
 }
 
 /// Named panel table + per-triangle panel IDs decoded from an exported `.glb` file.
-pub struct LoadedPanelMap<'a> {
-    pub panels: Vec<LoadedPanelEntry<'a>, Alloc<'a>>,
+#[blaze::linear]
+pub struct LoadedPanelMap {
+    pub panels: cap::Vec<LoadedPanelEntry>,
     /// Per-triangle panel ID in primitive-emitted triangle order.
-    pub tri_panel: Vec<u16, Alloc<'a>>,
+    pub tri_panel: cap::Vec<u16>,
 }
 
-impl LoadedPanelMap<'_> {
+impl<'a> DropWith<Alloc<'a>> for LoadedPanelMap {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.panels.drop_with_alloc_elems(alloc);
+        self.tri_panel.drop_with(alloc);
+    }
+}
+
+impl LoadedPanelMap {
     /// Look up the [`LoadedPanelEntry`] owning exported triangle `tri_idx`.
-    pub fn panel_for_triangle(&self, tri_idx: usize) -> Option<&LoadedPanelEntry<'_>> {
+    pub fn panel_for_triangle(&self, tri_idx: usize) -> Option<&LoadedPanelEntry> {
         let pid = *self.tri_panel.get(tri_idx)?;
         self.panels.get(usize::from(pid)).filter(|p| p.id == pid)
     }
@@ -398,10 +445,10 @@ pub fn read_glb_skeleton_mesh<'a>(
 
     let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
 
-    let mut positions = Vec::new_in(alloc);
-    let mut triangles = Vec::new_in(alloc);
-    let mut joints_0 = Vec::new_in(alloc);
-    let mut weights_0 = Vec::new_in(alloc);
+    let mut positions = Scratch::new(alloc);
+    let mut triangles = Scratch::new(alloc);
+    let mut joints_0 = Scratch::new(alloc);
+    let mut weights_0 = Scratch::new(alloc);
 
     let mesh_range = match mesh_index {
         Some(idx) => {
@@ -543,7 +590,7 @@ pub fn read_glb_skeleton_mesh<'a>(
     }
 
     // Parse skeleton `skins[0]` + `nodes` if present.
-    let mut joints = Vec::new_in(alloc);
+    let mut joints = Scratch::new(alloc);
     if positions.is_empty() {
         return Err(GltfIoError::MissingMesh { index: mesh_index.unwrap_or(0) });
     }
@@ -601,10 +648,8 @@ pub fn read_glb_skeleton_mesh<'a>(
                 Some(v) => v.as_str().ok_or(GltfIoError::UnsupportedAccessor)?,
                 None => "joint",
             };
-            let mut name = Vec::new_in(alloc);
-            for &b in name_str.as_bytes() {
-                push(&mut name, b)?;
-            }
+            let name = with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? };
+            let name = crate::owned(name, alloc);
             if node.as_map().is_none() || node.get("matrix").is_some() {
                 return Err(GltfIoError::UnsupportedAccessor);
             }
@@ -637,37 +682,50 @@ pub fn read_glb_skeleton_mesh<'a>(
         || joints_0.iter().flatten().any(|joint| usize::from(*joint) >= joints.len())) {
         return Err(GltfIoError::OutOfBounds);
     }
-    Ok(LoadedGlb { positions, triangles, joints_0, weights_0, joints })
+    Ok(LoadedGlb(crate::owned(GlbColumns {
+        positions: positions.into_vec(),
+        triangles: triangles.into_vec(),
+        joints_0: joints_0.into_vec(),
+        weights_0: weights_0.into_vec(),
+        joints: joints.into_vec(),
+    }, alloc)))
 }
 
 /// Read the embedded named panel table (`meshes[0].extras.blaze_panels`) and packed per-triangle
 /// panel IDs (`tri_panel_accessor`) from an exported `.glb` binary buffer so in-game inspectors
 /// can map `clicked_triangle -> panel_id -> CAD pattern piece name` with 100% fidelity.
-pub fn read_glb_panel_metadata<'a>(
+/// Release the returned table with `drop_with(alloc)`.
+pub fn read_glb_panel_metadata(
     glb_bytes: &[u8],
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<LoadedPanelMap<'a>, GltfIoError> {
+) -> Result<LoadedPanelMap, GltfIoError> {
     let (root, bin) = parse_glb(glb_bytes, scratch)?;
 
-    let mut panels = Vec::new_in(alloc);
-    let mut tri_panel = Vec::new_in(alloc);
+    let mut table = LinearGuard::new(
+        LoadedPanelMap { panels: cap::Vec::new(), tri_panel: cap::Vec::new() },
+        |table| table.drop_with(alloc),
+    );
 
     let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
     let mesh0 = meshes.first().ok_or(GltfIoError::MissingMesh { index: 0 })?;
     let Some(extras) = mesh0.get("extras") else {
-        return Ok(LoadedPanelMap { panels, tri_panel });
+        return Ok(LinearGuard::dismiss(table));
     };
     let Some(bp) = extras.get("blaze_panels") else {
-        return Ok(LoadedPanelMap { panels, tri_panel });
+        return Ok(LinearGuard::dismiss(table));
     };
 
     {
         let panel_list = bp.get("panels").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
+        if panel_list.len() > usize::from(u16::MAX) + 1 {
+            return Err(GltfIoError::OutOfBounds);
+        }
+        with alloc = alloc { table.panels.try_reserve_exact(panel_list.len())? };
         for entry in panel_list {
             let id = u16::try_from(field(entry, "id")?)?;
             let name_str = entry.get("name").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
-            if usize::from(id) != panels.len() {
+            if usize::from(id) != table.panels.len() {
                 return Err(GltfIoError::OutOfBounds);
             }
             let kind_str = entry.get("kind").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
@@ -675,22 +733,22 @@ pub fn read_glb_panel_metadata<'a>(
             let layer = u8::try_from(field(entry, "layer")?)?;
             let fabric_idx = u16::try_from(field(entry, "material")?)?;
 
-            let mut name = Vec::new_in(alloc);
-            for &b in name_str.as_bytes() {
-                push(&mut name, b)?;
-            }
+            let name = with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? };
+            let name = LinearGuard::new(name, |name| name.drop_with(alloc));
             let host_panel = match entry.get("host_panel") {
                 Some(value) => {
                     let hs = value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?;
-                    let mut hv = Vec::new_in(alloc);
-                    for &b in hs.as_bytes() {
-                        push(&mut hv, b)?;
-                    }
-                    Some(hv)
+                    let host = with alloc = alloc { cap::Vec::try_from_slice(hs.as_bytes())? };
+                    Some(host)
                 }
                 None => None,
             };
-            push(&mut panels, LoadedPanelEntry { id, name, kind, layer, fabric_idx, host_panel })?;
+            let panel = LoadedPanelEntry { id, name: LinearGuard::dismiss(name), kind, layer, fabric_idx, host_panel };
+            let inserted = with alloc = alloc { table.panels.try_push(panel) };
+            if let Err(refused) = inserted {
+                refused.value.drop_with(alloc);
+                return Err(GltfIoError::Alloc(refused.why));
+            }
         }
     }
 
@@ -716,17 +774,18 @@ pub fn read_glb_panel_metadata<'a>(
         if acc.count != expected || acc.components != 1 || acc.component_type != 5123 {
             return Err(GltfIoError::UnsupportedAccessor);
         }
+        with alloc = alloc { table.tri_panel.try_reserve_exact(acc.count)? };
         for i in 0..acc.count {
             let o = i * acc.stride;
             let pid = read_u16_le(acc.data, o)?;
-            if usize::from(pid) >= panels.len() {
+            if usize::from(pid) >= table.panels.len() {
                 return Err(GltfIoError::OutOfBounds);
             }
-            push(&mut tri_panel, pid)?;
+            crate::push_in(&mut table.tri_panel, pid, alloc)?;
         }
     }
 
-    Ok(LoadedPanelMap { panels, tri_panel })
+    Ok(LinearGuard::dismiss(table))
 }
 
 // ================================================================================================
@@ -830,6 +889,23 @@ pub fn write_skinned_glb_with_morphs<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8, Alloc<'a>>, GltfIoError> {
+    let mut out = Vec::new_in(alloc);
+    emit_skinned_glb(mesh, fabrics, joints, skin_joints, skin_weights, morph_targets, scratch, |chunk| {
+        out.try_extend_from_slice(chunk)
+    })?;
+    Ok(out)
+}
+
+fn emit_skinned_glb(
+    mesh: &GarmentMesh<'_>,
+    fabrics: &[Fabric],
+    joints: &[JointDef<'_>],
+    skin_joints: &[[u16; 4]],
+    skin_weights: &[[f32; 4]],
+    morph_targets: &[MorphTarget<'_>],
+    scratch: Alloc<'_>,
+    mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+) -> Result<(), GltfIoError> {
     let n_verts = mesh.positions.len();
     let has_skin = !joints.is_empty() && skin_joints.len() == n_verts && skin_weights.len() == n_verts;
     let has_color = mesh.colors.len() == n_verts && n_verts > 0;
@@ -1127,7 +1203,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     // Names may alias the same long string. Charge each occurrence before escaping
     // (up to six bytes per input byte) so metadata cannot amplify without bound.
     let mut name_bytes = MAX_ELEMENTS;
-    for len in joints.iter().map(|j| j.name.len())
+    for len in joints.iter().map(|j| j.name().len())
         .chain(active_fabrics.iter().map(|fab| fab.name.len()))
         .chain(morph_targets.iter().map(|mt| mt.name.len()))
         .chain(mesh.panels.iter().map(|p| p.name.len()))
@@ -1160,7 +1236,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     if has_skin {
         for (ji, jt) in joints.iter().enumerate() {
             j.s(",{\"name\":");
-            let name_s = core::str::from_utf8(&jt.name).map_err(GltfIoError::InvalidJointName)?;
+            let name_s = core::str::from_utf8(jt.name()).map_err(GltfIoError::InvalidJointName)?;
             j.q(name_s);
             if let Some(first) = *first_child.get(ji).ok_or(GltfIoError::OutOfBounds)? {
                 j.s(",\"children\":[");
@@ -1347,28 +1423,32 @@ pub fn write_skinned_glb_with_morphs<'a>(
     let total_len = j.buf.len().checked_add(bin.len()).and_then(|n| n.checked_add(28))
         .ok_or(GltfIoError::OutOfBounds)?;
     let total_len = u32::try_from(total_len)?;
-    let mut out = Vec::new_in(alloc);
-    push_bytes(&mut out, b"glTF")?;
-    push_bytes(&mut out, &2u32.to_le_bytes())?;
-    push_bytes(&mut out, &total_len.to_le_bytes())?;
-    push_bytes(&mut out, &u32::try_from(j.buf.len())?.to_le_bytes())?;
-    push_bytes(&mut out, b"JSON")?;
-    push_bytes(&mut out, &j.buf)?;
-    push_bytes(&mut out, &u32::try_from(bin.len())?.to_le_bytes())?;
-    push_bytes(&mut out, b"BIN\0")?;
-    push_bytes(&mut out, &bin)?;
-    Ok(out)
+    emit(b"glTF")?;
+    emit(&2u32.to_le_bytes())?;
+    emit(&total_len.to_le_bytes())?;
+    emit(&u32::try_from(j.buf.len())?.to_le_bytes())?;
+    emit(b"JSON")?;
+    emit(&j.buf)?;
+    emit(&u32::try_from(bin.len())?.to_le_bytes())?;
+    emit(b"BIN\0")?;
+    emit(&bin)?;
+    Ok(())
 }
 
 /// Write a deterministic skinned binary glTF 2.0 (`.glb`) without morph targets.
-pub fn write_skinned_glb<'a>(
+/// Release the returned bytes with `drop_with(alloc)`.
+pub fn write_skinned_glb(
     mesh: &GarmentMesh<'_>,
     fabrics: &[Fabric],
     joints: &[JointDef<'_>],
     skin_joints: &[[u16; 4]],
     skin_weights: &[[f32; 4]],
-    alloc: Alloc<'a>,
+    alloc: Alloc<'_>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, GltfIoError> {
-    write_skinned_glb_with_morphs(mesh, fabrics, joints, skin_joints, skin_weights, &[], alloc, scratch)
+) -> Result<cap::Vec<u8>, GltfIoError> {
+    let mut out = LinearGuard::new(cap::Vec::new(), |bytes| bytes.drop_with(alloc));
+    emit_skinned_glb(mesh, fabrics, joints, skin_joints, skin_weights, &[], scratch, |chunk| {
+        with alloc = alloc { out.try_extend_from_slice(chunk) }
+    })?;
+    Ok(LinearGuard::dismiss(out))
 }

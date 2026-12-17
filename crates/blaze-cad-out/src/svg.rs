@@ -31,7 +31,7 @@ use core::cmp::Ordering;
 
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::Limits;
@@ -103,7 +103,7 @@ impl From<AllocFailure> for SvgError {
 }
 
 /// Render `grid`'s zero-level cross-section as standalone SVG 1.1 UTF-8 bytes in `opts.alloc`.
-pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, SvgError> {
+pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8>, SvgError> {
     svg_planted(grid, opts, NoPlant)
 }
 
@@ -238,7 +238,7 @@ fn nice_step(target: f64) -> f64 {
 }
 
 #[inline]
-fn put_num(out: &mut Bytes<'_>, x: f64) {
+fn put_num(out: &mut Bytes<'_, '_>, x: f64) {
     out.float(canon(x));
 }
 
@@ -247,7 +247,7 @@ pub fn svg_planted<'a>(
     grid: &SectionGrid<'_>,
     opts: SvgOpts<'a, '_, '_>,
     plant: impl Planted<SvgPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, SvgError> {
+) -> Result<Vec<u8>, SvgError> {
     // 1. Validate inputs.
     if grid.nx < 2 || grid.ny < 2 {
         return Err(SvgError::EmptyGrid { nx: grid.nx, ny: grid.ny });
@@ -501,7 +501,8 @@ pub fn svg_planted<'a>(
     let svg_y = |y_mm: f64| -> f64 { if no_y_flip { canon(y_mm) } else { canon(-y_mm) } };
 
     // 5. Emit standalone SVG 1.1 via blaze-text (zero core::fmt).
-    let mut out = Bytes::new(opts.alloc);
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"");
     put_num(&mut out, vb_w);
@@ -683,16 +684,17 @@ pub fn svg_planted<'a>(
     }
 
     out.str("</svg>\n");
-    out.finish().map_err(SvgError::Alloc)
+    out.finish().map_err(SvgError::Alloc)?;
+    Ok(LinearGuard::dismiss(bytes))
 }
 
-fn emit_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64) {
+fn emit_line(out: &mut Bytes<'_, '_>, x1: f64, y1: f64, x2: f64, y2: f64) {
     out.str("    <line x1=\"");
     line_coords(out, [x1, y1, x2, y2], put_num);
     out.str("\"/>\n");
 }
 
-pub(crate) fn line_coords(out: &mut Bytes<'_>, [x1, y1, x2, y2]: [f64; 4], put: impl Fn(&mut Bytes<'_>, f64)) {
+pub(crate) fn line_coords(out: &mut Bytes<'_, '_>, [x1, y1, x2, y2]: [f64; 4], put: impl Fn(&mut Bytes<'_, '_>, f64)) {
     put(out, x1);
     out.str("\" y1=\"");
     put(out, y1);
@@ -702,7 +704,7 @@ pub(crate) fn line_coords(out: &mut Bytes<'_>, [x1, y1, x2, y2]: [f64; 4], put: 
     put(out, y2);
 }
 
-fn emit_grid_lines(out: &mut Bytes<'_>, lo: f64, hi: f64, cross_lo: f64, cross_hi: f64, step: f64, vertical: bool) {
+fn emit_grid_lines(out: &mut Bytes<'_, '_>, lo: f64, hi: f64, cross_lo: f64, cross_hi: f64, step: f64, vertical: bool) {
     if !(step > 0.0 && step.is_finite()) {
         return;
     }

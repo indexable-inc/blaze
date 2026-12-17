@@ -373,18 +373,25 @@ pub struct Scene<'a> {
 }
 
 /// Children in scene order, shared by the GLB and Flecs writers.
-pub(crate) struct Children<'a> {
+#[blaze::linear]
+pub(crate) struct Children {
     start: Vec<u32>,
     kids: Vec<u32>,
-    scratch: Alloc<'a>,
 }
 
-impl<'a> Children<'a> {
-    pub(crate) fn new<E: Copy + From<AllocFailure>>(
+impl DropWith<Alloc<'_>> for Children {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.start.drop_with(alloc);
+        self.kids.drop_with(alloc);
+    }
+}
+
+impl Children {
+    pub(crate) fn new<'a, E: Copy + From<AllocFailure>>(
         parts: &[Part<'_>],
         scratch: Alloc<'a>,
         overflow: E,
-    ) -> Result<LinearGuard<Self, fn(Self)>, E> {
+    ) -> Result<LinearGuard<Self, impl FnOnce(Self) + 'a>, E> {
         let n = parts.len();
         let part_count: u32 = crate::checked_int(n, overflow)?;
         let mut start = crate::work_vec::<u32>(n.checked_add(1).ok_or(overflow)?, scratch)?;
@@ -416,14 +423,8 @@ impl<'a> Children<'a> {
         let children = Self {
             start: LinearGuard::dismiss(start),
             kids: LinearGuard::dismiss(kids),
-            scratch,
         };
-        Ok(LinearGuard::new(children, Self::free))
-    }
-
-    fn free(self) {
-        self.start.drop_with(self.scratch);
-        self.kids.drop_with(self.scratch);
+        Ok(crate::guard(children, scratch))
     }
 
     pub(crate) fn get(&self, part: usize) -> Option<&[u32]> {

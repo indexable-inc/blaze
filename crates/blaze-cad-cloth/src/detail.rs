@@ -15,12 +15,12 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Vec, cap};
 
 use crate::grain::FabricGrain;
-use crate::mesh2d::{ClothMesh, Mesh2DError, PanelSlice, at as column, recompute_normals, sample_panel_frame};
+use crate::mesh2d::{ClothMesh, Mesh2DError, PanelSlice, at as column, sample_panel_frame};
 use crate::pattern::{HardwareKind, HardwareMount, PatternSet, SurfacePatchSpec};
-use crate::{ClothError, MAX_ELEMENTS, Scratch, at, at_mut, push};
+use crate::{ClothError, MAX_ELEMENTS, Scratch, at, at_mut, push, push_in};
 
 pub(crate) fn finite_point(p: Vec3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
@@ -87,49 +87,112 @@ pub struct PanelMeta {
 /// - `B`: contrast topstitch thread & bar-tack mask (`0..255`)
 /// - `A`: cloth live-dynamics mobility (`0` = rigid hardware/anchored, `255` = free draped hem/folds)
 pub struct GarmentMesh<'a> {
-    pub positions: Vec<Vec3, Alloc<'a>>,
-    pub normals: Vec<Vec3, Alloc<'a>>,
-    pub uvs: Vec<Vec2, Alloc<'a>>,
+    storage: crate::Storage<'a, GarmentColumns>,
+    // The tailoring example compacts these four columns directly, including truncation.
+    pub triangles: Vec<[u32; 3], Alloc<'a>>,
+    /// Material/fabric index into `PatternSet::fabrics`.
+    pub tri_fabric: Vec<u16, Alloc<'a>>,
+    /// Garment dressing layer (`0` = undershirt, `1` = trousers, `2` = jacket, `3` = trim/hardware).
+    pub tri_layer: Vec<u8, Alloc<'a>>,
+    /// Per-triangle panel ID indexing into `panels`.
+    pub tri_panel: Vec<u16, Alloc<'a>>,
+}
+
+/// Vertex and panel columns share the grant held by the owning garment.
+#[blaze::linear]
+pub struct GarmentColumns {
+    pub positions: cap::Vec<Vec3>,
+    pub normals: cap::Vec<Vec3>,
+    pub uvs: cap::Vec<Vec2>,
     /// Undeformed 2D physical pattern coordinates in **metres** aligned to the fabric's
     /// `(weft, warp)` grain frame (rotated by `-grain_angle_rad` so `+x` = weft, `+y` = warp) —
     /// strictly independent of texture UVs (`uvs` / `TEXCOORD_0`)!
-    pub rest_pos_m: Vec<Vec2, Alloc<'a>>,
+    pub rest_pos_m: cap::Vec<Vec2>,
     /// Baked per-vertex cloth intelligence (`COLOR_0`: `[wear, micro_ao, topstitch, mobility]`).
-    pub colors: Vec<[u8; 4], Alloc<'a>>,
-    /// Material/fabric index into `PatternSet::fabrics`.
-    pub tri_fabric: Vec<u16, Alloc<'a>>,
-    pub triangles: Vec<[u32; 3], Alloc<'a>>,
+    pub colors: cap::Vec<[u8; 4]>,
     /// If `Some(anchor)`, skinning samples weights at `anchor` uniformly (rigid hardware);
     /// if `None`, skinning samples smoothly at the vertex's own position + Laplacian smooths.
-    pub rigid_anchor: Vec<Option<Vec3>, Alloc<'a>>,
-    /// Garment dressing layer (`0` = undershirt, `1` = trousers, `2` = jacket, `3` = trim/hardware).
-    pub tri_layer: Vec<u8, Alloc<'a>>,
+    pub rigid_anchor: cap::Vec<Option<Vec3>>,
     /// Named garment panels, rim linings, surface patches, and hardware pieces.
-    pub panels: Vec<PanelMeta, Alloc<'a>>,
-    /// Per-triangle panel ID indexing into `panels`.
-    pub tri_panel: Vec<u16, Alloc<'a>>,
+    pub panels: cap::Vec<PanelMeta>,
     /// Canonical topological vertex representative (`weld_rep[v] <= v`) linking UV-split sewn seam
     /// vertices into one continuous watertight manifold across Loop subdivision, skinning, normal
     /// computation, curvature baking, PSD morph deltas, and automated seam integrity checks!
-    pub weld_rep: Vec<u32, Alloc<'a>>,
+    pub weld_rep: cap::Vec<u32>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for GarmentColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.positions.drop_with(alloc);
+        self.normals.drop_with(alloc);
+        self.uvs.drop_with(alloc);
+        self.rest_pos_m.drop_with(alloc);
+        self.colors.drop_with(alloc);
+        self.rigid_anchor.drop_with(alloc);
+        self.panels.drop_with(alloc);
+        self.weld_rep.drop_with(alloc);
+    }
+}
+
+impl core::ops::Deref for GarmentMesh<'_> {
+    type Target = GarmentColumns;
+
+    fn deref(&self) -> &Self::Target {
+        &self.storage.0
+    }
 }
 
 impl<'a> GarmentMesh<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
+        let columns = GarmentColumns {
+            positions: cap::Vec::new(),
+            normals: cap::Vec::new(),
+            uvs: cap::Vec::new(),
+            rest_pos_m: cap::Vec::new(),
+            colors: cap::Vec::new(),
+            rigid_anchor: cap::Vec::new(),
+            panels: cap::Vec::new(),
+            weld_rep: cap::Vec::new(),
+        };
         Self {
-            positions: Vec::new_in(alloc),
-            normals: Vec::new_in(alloc),
-            uvs: Vec::new_in(alloc),
-            rest_pos_m: Vec::new_in(alloc),
-            colors: Vec::new_in(alloc),
-            tri_fabric: Vec::new_in(alloc),
+            storage: crate::owned(columns, alloc),
             triangles: Vec::new_in(alloc),
-            rigid_anchor: Vec::new_in(alloc),
+            tri_fabric: Vec::new_in(alloc),
             tri_layer: Vec::new_in(alloc),
-            panels: Vec::new_in(alloc),
             tri_panel: Vec::new_in(alloc),
-            weld_rep: Vec::new_in(alloc),
         }
+    }
+
+    pub(crate) fn columns_mut(&mut self) -> &mut GarmentColumns {
+        &mut self.storage.0
+    }
+
+    pub(crate) fn allocator(&self) -> Alloc<'a> {
+        self.storage.1
+    }
+
+    pub(crate) fn reserve_vertices(&mut self, count: usize) -> Result<(), AllocFailure> {
+        with alloc = self.allocator() {
+            let columns = self.columns_mut();
+            columns.positions.try_reserve(count)?;
+            columns.normals.try_reserve(count)?;
+            columns.uvs.try_reserve(count)?;
+            columns.rest_pos_m.try_reserve(count)?;
+            columns.colors.try_reserve(count)?;
+            columns.rigid_anchor.try_reserve(count)?;
+            columns.weld_rep.try_reserve(count)
+        }
+    }
+
+    pub(crate) fn reserve_triangles(&mut self, count: usize, with_panels: bool) -> Result<(), AllocFailure> {
+        self.triangles.try_reserve(count)?;
+        self.tri_fabric.try_reserve(count)?;
+        self.tri_layer.try_reserve(count)?;
+        if with_panels {
+            self.tri_panel.try_reserve(count)?;
+        }
+        Ok(())
     }
 
     /// Empty weld metadata denotes identity. Otherwise every index resolves in one hop.
@@ -169,20 +232,16 @@ impl<'a> GarmentMesh<'a> {
                 what: "garment vertex index", len: self.positions.len(), additional: 1,
             });
         }
-        self.positions.try_reserve(1)?;
-        self.normals.try_reserve(1)?;
-        self.uvs.try_reserve(1)?;
-        self.rest_pos_m.try_reserve(1)?;
-        self.colors.try_reserve(1)?;
-        self.rigid_anchor.try_reserve(1)?;
-        self.weld_rep.try_reserve(1)?;
-        push(&mut self.positions, position)?;
-        push(&mut self.normals, normal)?;
-        push(&mut self.uvs, uv)?;
-        push(&mut self.rest_pos_m, rest)?;
-        push(&mut self.colors, color)?;
-        push(&mut self.rigid_anchor, anchor)?;
-        push(&mut self.weld_rep, weld)
+        self.reserve_vertices(1)?;
+        let alloc = self.allocator();
+        let columns = self.columns_mut();
+        push_in(&mut columns.positions, position, alloc)?;
+        push_in(&mut columns.normals, normal, alloc)?;
+        push_in(&mut columns.uvs, uv, alloc)?;
+        push_in(&mut columns.rest_pos_m, rest, alloc)?;
+        push_in(&mut columns.colors, color, alloc)?;
+        push_in(&mut columns.rigid_anchor, anchor, alloc)?;
+        push_in(&mut columns.weld_rep, weld, alloc)
     }
 
     pub(crate) fn append_triangle(
@@ -197,12 +256,7 @@ impl<'a> GarmentMesh<'a> {
                 what: "garment triangle index", len: self.triangles.len(), additional: 1,
             });
         }
-        self.triangles.try_reserve(1)?;
-        self.tri_fabric.try_reserve(1)?;
-        self.tri_layer.try_reserve(1)?;
-        if panel.is_some() {
-            self.tri_panel.try_reserve(1)?;
-        }
+        self.reserve_triangles(1, panel.is_some())?;
         push(&mut self.triangles, tri)?;
         push(&mut self.tri_fabric, fabric)?;
         push(&mut self.tri_layer, layer)?;
@@ -225,7 +279,7 @@ impl<'a> GarmentMesh<'a> {
         self.append_triangle(second, fabric, layer, Some(panel))
     }
 
-    /// Register a new named panel in [`GarmentMesh::panels`] and return its assigned panel ID.
+    /// Register a new named panel in [`GarmentColumns::panels`] and return its assigned panel ID.
     pub fn register_panel(
         &mut self,
         name: &'static str,
@@ -237,7 +291,8 @@ impl<'a> GarmentMesh<'a> {
         let id = crate::checked_int::<u16, _>(self.panels.len(), AllocFailure::CapacityOverflow {
             what: "garment panel index", len: self.panels.len(), additional: 1,
         })?;
-        push(&mut self.panels, PanelMeta { id, name, kind, layer, fabric_idx, host_panel })?;
+        let alloc = self.allocator();
+        push_in(&mut self.columns_mut().panels, PanelMeta { id, name, kind, layer, fabric_idx, host_panel }, alloc)?;
         Ok(id)
     }
 
@@ -281,18 +336,19 @@ impl<'a> GarmentMesh<'a> {
             Ok(())
         });
         if result.is_err() {
-            self.positions.truncate(v);
-            self.normals.truncate(v);
-            self.uvs.truncate(v);
-            self.rest_pos_m.truncate(v);
-            self.colors.truncate(v);
-            self.rigid_anchor.truncate(v);
-            self.weld_rep.truncate(v);
+            let columns = self.columns_mut();
+            columns.positions.truncate(v);
+            columns.normals.truncate(v);
+            columns.uvs.truncate(v);
+            columns.rest_pos_m.truncate(v);
+            columns.colors.truncate(v);
+            columns.rigid_anchor.truncate(v);
+            columns.weld_rep.truncate(v);
+            columns.panels.truncate(p);
             self.triangles.truncate(t);
             self.tri_fabric.truncate(t);
             self.tri_layer.truncate(t);
             self.tri_panel.truncate(t);
-            self.panels.truncate(p);
         }
         result
     }
@@ -1079,24 +1135,25 @@ impl<'a> GarmentMesh<'a> {
             m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
         });
         let scale = if extent > 1e70 { 1e70 / extent } else { 1.0 };
-        for n in self.normals.iter_mut() {
+        let columns = &mut self.storage.0;
+        for n in columns.normals.iter_mut() {
             *n = Vec3::ZERO;
         }
         for &[a, b, c] in self.triangles.iter() {
-            let [ra, rb, rc] = [a, b, c].map(|v| idx(self.weld_of(v)));
-            let [Some(&pa), Some(&pb), Some(&pc)] = [ra, rb, rc].map(|r| self.positions.get(r)) else {
+            let [ra, rb, rc] = [a, b, c].map(|v| idx(columns.weld_rep.get(idx(v)).copied().unwrap_or(v)));
+            let [Some(&pa), Some(&pb), Some(&pc)] = [ra, rb, rc].map(|r| columns.positions.get(r)) else {
                 return;
             };
             let fnrm = (pb * scale - pa * scale).cross(pc * scale - pa * scale);
             for r in [ra, rb, rc] {
-                let Some(normal) = self.normals.get_mut(r) else { return };
+                let Some(normal) = columns.normals.get_mut(r) else { return };
                 *normal = *normal + fnrm;
             }
         }
         for i in 0..n_verts {
-            let r = self.weld_rep.get(i).copied().map(idx).unwrap_or(i);
-            let Some(&n) = self.normals.get(r) else { return };
-            let Some(slot) = self.normals.get_mut(i) else { return };
+            let r = columns.weld_rep.get(i).copied().map(idx).unwrap_or(i);
+            let Some(&n) = columns.normals.get(r) else { return };
+            let Some(slot) = columns.normals.get_mut(i) else { return };
             if r != i {
                 *slot = n;
             } else {
@@ -1164,7 +1221,7 @@ impl<'a> GarmentMesh<'a> {
                 mobility,
             ];
         }
-        for (dst, src) in self.colors.iter_mut().zip(colors.iter()) {
+        for (dst, src) in self.columns_mut().colors.iter_mut().zip(colors.iter()) {
             *dst = *src;
         }
         Ok(())
@@ -1172,6 +1229,4 @@ impl<'a> GarmentMesh<'a> {
 }
 
 /// Keep `recompute_normals` exported for callers adjusting vertex positions.
-pub fn refresh_cloth_normals(cloth: &mut ClothMesh<'_>) {
-    recompute_normals(cloth);
-}
+pub use crate::mesh2d::recompute_normals as refresh_cloth_normals;

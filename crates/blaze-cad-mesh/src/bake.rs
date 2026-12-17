@@ -20,11 +20,11 @@
 use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::geom::{D3, dot, round_even, scale, sub, unit, wide};
-use crate::mesh::{Mesh, MeshView, ShapeError, built};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::BakePlant;
 use crate::vecs::{V, at, filled, push, rows3};
 
@@ -164,12 +164,20 @@ pub struct BakeMaskMapOpts<'a, 's> {
 
 /// An owned RGBA8 baked texture (row-major, top-to-bottom, 4 bytes per pixel).
 #[derive(Debug)]
-pub struct BakedImage<'a> {
+#[blaze::linear]
+pub struct BakedImage {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8, Alloc<'a>>,
+    pub pixels: Vec<u8>,
     /// Number of texels covered directly by UV triangles before gutter dilation.
     pub covered_texels: u64,
+}
+
+impl DropWith<Alloc<'_>> for BakedImage {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.pixels.drop_with(alloc);
+    }
 }
 
 /// Errors returned by SDF baking routines.
@@ -212,15 +220,15 @@ pub fn bake_sdf_surface_planted<'a>(
     let span = vertical_span(positions);
     let mut field_sc = Scratch::new(opts.scratch);
 
-    let mut out = crate::mesh::vecs_of(view, opts.alloc)?;
-    out.colours.clear();
-    out.colours.try_reserve(n_verts)?;
+    let mut out = MeshVecs::copy_from(view.columns(), opts.alloc)?;
+    out.data.colours.clear();
+    with alloc = out.alloc { out.data.colours.try_reserve(n_verts) }?;
 
     for (&position, &normal) in positions.iter().zip(normals) {
         let p_local = wide(position);
         let n_local = unit(wide(normal)).ok_or(BakeError::InvalidParameter { arg: "vertex normal" })?;
         let rgba = sample_sdf_surface_rgba(tape, p_local, n_local, span, &opts, &mut field_sc, &plant)?;
-        push(&mut out.colours, rgba)?;
+        crate::vecs::append(out.alloc, &mut out.data.colours, rgba)?;
     }
 
     built(out).map_err(BakeError::Built)
@@ -232,7 +240,7 @@ pub fn bake_sdf_normal_map<'a>(
     view: &MeshView<'_>,
     tape: &Tape<'_>,
     opts: BakeNormalOpts<'a, '_>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     bake_sdf_normal_map_planted(view, tape, opts, NoPlant)
 }
 
@@ -242,7 +250,7 @@ pub fn bake_sdf_normal_map_planted<'a>(
     tape: &Tape<'_>,
     opts: BakeNormalOpts<'a, '_>,
     plant: impl Planted<BakePlant>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     let Some(uvs) = view.uvs() else {
         return Err(BakeError::MissingColumn { column: "uvs" });
     };
@@ -322,7 +330,7 @@ pub fn bake_sdf_mask_map<'a>(
     view: &MeshView<'_>,
     tape: &Tape<'_>,
     opts: BakeMaskMapOpts<'a, '_>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     bake_sdf_mask_map_planted(view, tape, opts, NoPlant)
 }
 
@@ -332,7 +340,7 @@ pub fn bake_sdf_mask_map_planted<'a>(
     tape: &Tape<'_>,
     opts: BakeMaskMapOpts<'a, '_>,
     plant: impl Planted<BakePlant>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     let Some(uvs) = view.uvs() else {
         return Err(BakeError::MissingColumn { column: "uvs" });
     };
@@ -363,7 +371,7 @@ fn bake_mask<'a>(
     (width, height, gutter_px): (u32, u32, u32),
     surface: BakeSurfaceOpts<'a, '_>,
     plant: impl Planted<BakePlant>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     validate_surface_params(&surface)?;
     let target = MapTarget::new(width, height, gutter_px, surface.alloc, surface.scratch)?;
     let mut field_sc = Scratch::new(surface.scratch);
@@ -410,9 +418,9 @@ fn rasterize<'a, T: Copy>(
     plant: &impl Planted<BakePlant>,
     attributes: impl Fn([u32; 3]) -> Result<T, AllocFailure>,
     mut sample: impl FnMut(D3, D3, T, D3) -> Result<[u8; 4], BakeError>,
-) -> Result<BakedImage<'a>, BakeError> {
+) -> Result<BakedImage, BakeError> {
     let MapTarget { width, height, gutter_px, pixels: n_px, alloc, scratch } = target;
-    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_px * 4, alloc)?;
+    let mut pixels = V::try_with_capacity_in(n_px * 4, alloc)?;
     for _ in 0..n_px {
         for byte in background {
             push(&mut pixels, byte)?;
@@ -489,7 +497,7 @@ fn rasterize<'a, T: Copy>(
         dilate_rgba8(&mut pixels, &mut mask, width, height, gutter_px, scratch)?;
     }
 
-    Ok(BakedImage { width, height, pixels, covered_texels: covered })
+    Ok(BakedImage { width, height, pixels: pixels.into_vec(), covered_texels: covered })
 }
 
 // ---- Core SDF Sampling -------------------------------------------------------------------
@@ -503,7 +511,7 @@ fn field_point(p: Vec3) -> Result<Vec3, BakeError> {
 }
 
 fn gradient(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) -> Result<(f64, Vec3), BakeError> {
-    let (f, g) = eval_grad(tape, field_point(p)?, sc);
+    let (f, g) = eval_grad(tape, field_point(p)?, sc)?;
     if !f.is_finite() || !g.dot(g).is_finite() {
         return Err(BakeError::InvalidParameter { arg: "field gradient" });
     }
@@ -511,7 +519,7 @@ fn gradient(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) -> Result<(f64, Vec3
 }
 
 fn probe(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) -> Result<f64, BakeError> {
-    let d = eval_point(tape, field_point(p)?, sc);
+    let d = eval_point(tape, field_point(p)?, sc)?;
     if !d.is_finite() {
         return Err(BakeError::InvalidParameter { arg: "field distance" });
     }

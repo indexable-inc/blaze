@@ -52,10 +52,10 @@
 use core::marker::PhantomData;
 
 use blaze_blake3::Hasher;
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::Map;
 use blaze_math::{Aabb3, Affine3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::{Angle, Length, Plain};
 
 use crate::Limits;
@@ -867,15 +867,15 @@ const PROFILE_CONTEXT: &str = "blaze-cad-field 2026-11-20 profile";
 pub struct Graph<'a, P: Planted<CadPlant> = NoPlant> {
     limits: Limits,
     plant: P,
-    by_digest: Map<Digest, NodeId, FixedState, Alloc<'a>>,
-    profile_by_digest: Map<Digest, ProfileId, FixedState, Alloc<'a>>,
-    names: Map<NodeId, Name, FixedState, Alloc<'a>>,
-    grids: Map<NodeId, GridRec, FixedState, Alloc<'a>>,
     buffers: crate::Buffers<GraphBuffers<'a>>,
 }
 
 struct GraphBuffers<'a> {
     alloc: Alloc<'a>,
+    by_digest: Map<Digest, NodeId>,
+    profile_by_digest: Map<Digest, ProfileId>,
+    names: Map<NodeId, Name>,
+    grids: Map<NodeId, GridRec>,
     nodes: Vec<Rec>,
     profiles: Vec<ProfileRec>,
     /// Path rows, `SEG_WIDTH` values each.
@@ -893,19 +893,21 @@ struct GraphBuffers<'a> {
     grid_values: Vec<f64>,
 }
 
-impl GraphBuffers<'_> {
-    fn free(self) {
-        with alloc = self.alloc {
-            self.nodes.free();
-            self.profiles.free();
-            self.segs.free();
-            self.stations.free();
-            self.spline_spans.free();
-            self.guided_lofts.free();
-            self.var_fields.free();
-            self.radius_stops.free();
-            self.grid_values.free();
-        }
+impl<'a> DropWith<Alloc<'a>> for GraphBuffers<'a> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.by_digest.drop_with(alloc);
+        self.profile_by_digest.drop_with(alloc);
+        self.names.drop_with(alloc);
+        self.grids.drop_with(alloc);
+        self.nodes.drop_with(alloc);
+        self.profiles.drop_with(alloc);
+        self.segs.drop_with(alloc);
+        self.stations.drop_with(alloc);
+        self.spline_spans.drop_with(alloc);
+        self.guided_lofts.drop_with(alloc);
+        self.var_fields.drop_with(alloc);
+        self.radius_stops.drop_with(alloc);
+        self.grid_values.drop_with(alloc);
     }
 }
 
@@ -921,9 +923,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// [`NoPlant`] through [`Graph::new`]).
     pub fn planted(opts: GraphOpts<'a>, plant: P) -> Graph<'a, P> {
         let alloc = opts.alloc;
-        let map = || MapOpts { hasher: FixedState, alloc, capacity: None };
         let buffers = GraphBuffers {
             alloc,
+            by_digest: Map::new(),
+            profile_by_digest: Map::new(),
+            names: Map::new(),
+            grids: Map::new(),
             nodes: Vec::new(),
             profiles: Vec::new(),
             segs: Vec::new(),
@@ -937,11 +942,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         Graph {
             limits: opts.limits,
             plant,
-            by_digest: Map::new(map()),
-            profile_by_digest: Map::new(map()),
-            names: Map::new(map()),
-            grids: Map::new(map()),
-            buffers: blaze_own::LinearGuard::new(buffers, GraphBuffers::free),
+            buffers: blaze_own::LinearGuard::new(buffers, |buffers| {
+                let alloc = buffers.alloc;
+                buffers.drop_with(alloc);
+            }),
         }
     }
 
@@ -1025,7 +1029,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
     /// The author's name, if one was given.
     pub fn name(&self, id: NodeId) -> Option<&Name> {
-        self.names.get(&id)
+        self.buffers.names.get(&id)
     }
 
     fn checked_profile(&self, id: ProfileId) -> Result<&ProfileRec, CadError> {
@@ -1073,7 +1077,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     }
 
     pub(crate) fn grid(&self, id: NodeId) -> Option<(&GridRec, &[f64])> {
-        let g = self.grids.get(&id)?;
+        let g = self.buffers.grids.get(&id)?;
         // attach_grid checked the product and cumulative end against u32::MAX.
         let n = g.dims.iter().try_fold(1usize, |n, &d| n.checked_mul(crate::idx(d)))?;
         let start = crate::idx(g.start);
@@ -1409,12 +1413,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
     fn intern(&mut self, node: Node, level: Level, aabb: Aabb3, name: Option<&str>) -> Result<NodeId, CadError> {
         let (full, coarse) = self.digests(&node);
-        let found = if self.plant.has(CadPlant::NoHashConsing) { None } else { self.by_digest.get(&full) };
+        let found = if self.plant.has(CadPlant::NoHashConsing) { None } else { self.buffers.by_digest.get(&full) };
         if let Some(id) = found {
             let id = *id;
             if let Some(n) = name {
-                if self.names.get(&id).is_none() {
-                    self.names.insert(id, Name::new(n));
+                if self.buffers.names.get(&id).is_none() {
+                    let _previous = with alloc = self.buffers.alloc { self.buffers.names.try_insert(id, Name::new(n)).map_err(|err| err.why)? };
                 }
             }
             return Ok(id);
@@ -1423,10 +1427,16 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(CadError::Full { what: "node", most: u64::from(self.limits.most_nodes) });
         }
         let id = NodeId(table_start(self.buffers.nodes.len(), 1, "node")?);
-        with alloc = self.buffers.alloc { self.buffers.nodes.push(Rec { node, full, coarse, level, aabb }) };
-        self.by_digest.insert(full, id);
+        with alloc = self.buffers.alloc {
+            self.buffers.by_digest.try_reserve(1)?;
+            if name.is_some() {
+                self.buffers.names.try_reserve(1)?;
+            }
+        }
+        with alloc = self.buffers.alloc { self.buffers.nodes.try_push(Rec { node, full, coarse, level, aabb }).map_err(|err| err.why)? };
+        let _previous = with alloc = self.buffers.alloc { self.buffers.by_digest.try_insert(full, id).map_err(|err| err.why)? };
         if let Some(n) = name {
-            self.names.insert(id, Name::new(n));
+            let _previous = with alloc = self.buffers.alloc { self.buffers.names.try_insert(id, Name::new(n)).map_err(|err| err.why)? };
         }
         Ok(id)
     }
@@ -1617,7 +1627,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let start = self.buffers.segs.len() / SEG_WIDTH;
         let most = self.limits.most_profile_points;
         let alloc = self.buffers.alloc;
-        let mut key_extra = with alloc = alloc { crate::work_vec::<i64>(0) };
+        let mut key_extra = with alloc = alloc { crate::work_vec::<i64>(0)? };
         let segs = &mut self.buffers.segs;
         let reduced = profile::reduce(
             p,
@@ -1625,10 +1635,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             most,
             |s| {
                 table_start(segs.len() / SEG_WIDTH, 1, "profile segment")?;
-                with alloc = alloc { segs.extend_from_slice(&s.to_row()) };
+                with alloc = alloc { segs.try_extend_from_slice(&s.to_row())? };
                 Ok(())
             },
-            |k| with alloc = alloc { key_extra.push(k) },
+            |k| with alloc = alloc { key_extra.try_push(k).map_err(|err| CadError::Alloc(err.why)) },
         );
         let (red, closed) = match reduced {
             Ok(v) => v,
@@ -1656,10 +1666,21 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             h.i64(*v);
         }
         let digest = h.done();
-        if let Some(id) = self.profile_by_digest.get(&digest) {
+        if let Some(id) = self.buffers.profile_by_digest.get(&digest).copied() {
             self.buffers.segs.truncate(start * SEG_WIDTH);
-            let id = *id;
             return Ok((id, self.profile_rec(id).level));
+        }
+        // Reserve both indexes before publishing the new row. Duplicate and
+        // malformed profiles never need space for another index entry.
+        let reserved = with alloc = alloc {
+            match self.buffers.profiles.try_reserve(1) {
+                Ok(()) => self.buffers.profile_by_digest.try_reserve(1),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = reserved {
+            self.buffers.segs.truncate(start * SEG_WIDTH);
+            return Err(CadError::Alloc(error));
         }
         let len = self.buffers.segs.len() / SEG_WIDTH - start;
         let id = ProfileId(match table_start(self.buffers.profiles.len(), 1, "profile") {
@@ -1670,8 +1691,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             }
         });
         let segs = (table_start(start, len, "profile segment")?, table_start(len, 0, "profile segment")?);
-        with alloc = self.buffers.alloc { self.buffers.profiles.push(ProfileRec { digest, level: red.level, bounds: red.bounds, closed, segs }) };
-        self.profile_by_digest.insert(digest, id);
+        with alloc = self.buffers.alloc { self.buffers.profiles.try_push(ProfileRec { digest, level: red.level, bounds: red.bounds, closed, segs }).map_err(|err| err.why)? };
+        let _previous = with alloc = self.buffers.alloc { self.buffers.profile_by_digest.try_insert(digest, id).map_err(|err| err.why)? };
         Ok((id, red.level))
     }
 
@@ -1757,8 +1778,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let full = self.revolve_node(profile.id, r, NodeKind::SweepArc, None)?;
         if o.angle.as_microarcsec() == Angle::<Plain>::PER_TURN {
             if let Some(n) = o.name {
-                if self.names.get(&full).is_none() {
-                    self.names.insert(full, Name::new(n));
+                if self.buffers.names.get(&full).is_none() {
+                    let _previous = with alloc = self.buffers.alloc { self.buffers.names.try_insert(full, Name::new(n)).map_err(|err| err.why)? };
                 }
             }
             return Ok(Solid::new(full));
@@ -1782,7 +1803,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let p = *self.checked_profile(profile.id)?;
         let reach = p.bounds.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         let point = |[x, y, z]: [Length; 3]| Vec3::new(x.as_m(), y.as_m(), z.as_m());
-        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(pts.len() - 1) };
+        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(pts.len() - 1)? };
         for (i, (&start, &end)) in pts.iter().zip(pts.iter().skip(1)).enumerate() {
             let (a, b) = (point(start), point(end));
             let d = b - a;
@@ -1833,7 +1854,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let h = self.wrap(h, frame, None)?;
                 seg = self.boolean(Boolean::Intersect, Edge::Sharp, seg, h, None)?;
             }
-            with alloc = self.buffers.alloc { layer.push(seg) };
+            with alloc = self.buffers.alloc { layer.try_push(seg).map_err(|err| err.why)? };
         }
         let id = self.balanced_boolean(Boolean::Union, Edge::Sharp, &mut layer, o.name)?;
         Ok(Solid::new(id))
@@ -1874,8 +1895,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("stations", Value::Ratio(l), "a representable Lipschitz bound"));
         }
         let start = table_start(self.buffers.stations.len(), st.len(), "loft station")?;
+        with alloc = self.buffers.alloc { self.buffers.stations.try_reserve(st.len())? };
         for s in st {
-            with alloc = self.buffers.alloc { self.buffers.stations.push((s.z.as_nm(), s.profile.id)) };
+            with alloc = self.buffers.alloc { self.buffers.stations.try_push((s.z.as_nm(), s.profile.id)).map_err(|err| err.why)? };
         }
         let aabb = Aabb3::new(Vec3::new(lx, ly, first.z.as_m()), Vec3::new(hx, hy, last.z.as_m()));
         let node = Node::Loft { start, len: table_start(st.len(), 0, "loft station")?, lipschitz_ppm: ppm_up(l) };
@@ -2081,7 +2103,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(CadError::Full { what: "circular repeat copy", most: u64::from(MAX_COPIES) });
         }
         let turn = i128::from(Angle::<Plain>::PER_TURN);
-        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(crate::idx(o.count)) };
+        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(crate::idx(o.count))? };
         for k in 0..o.count {
             let a = (turn * i128::from(k) + i128::from(o.count) / 2) / i128::from(o.count);
             let Ok(angle) = i64::try_from(a) else {
@@ -2089,7 +2111,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             };
             let p = Placement::rotation(Axis::Z, Angle::microarcsec(angle));
             let copy = self.wrap(s.id, p, None)?;
-            with alloc = self.buffers.alloc { layer.push(copy) };
+            with alloc = self.buffers.alloc { layer.try_push(copy).map_err(|err| err.why)? };
         }
         // A balanced tree of unions: depth log2(count).
         let id = self.balanced_boolean(Boolean::Union, Edge::Sharp, &mut layer, o.name)?;
@@ -2102,7 +2124,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// reusing two arena buffers across levels.
     fn balanced_boolean(&mut self, op: Boolean, edge: Edge, layer: &mut Vec<NodeId>, name: Option<&str>) -> Result<NodeId, CadError> {
         let len = layer.len();
-        let mut next = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(len / 2 + len % 2) };
+        let mut next = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(len / 2 + len % 2)? };
         while layer.len() > 1 {
             next.clear();
             let final_merge = layer.len() == 2;
@@ -2112,14 +2134,14 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 } else {
                     *pair.first().ok_or(CadError::Foreign { id: u32::MAX })?
                 };
-                with alloc = self.buffers.alloc { next.push(id) };
+                with alloc = self.buffers.alloc { next.try_push(id).map_err(|err| err.why)? };
             }
             blaze_own::swap_linear(layer, &mut next);
         }
         let id = *layer.first().ok_or(CadError::Foreign { id: u32::MAX })?;
         if let Some(n) = name {
-            if self.names.get(&id).is_none() {
-                self.names.insert(id, Name::new(n));
+            if self.buffers.names.get(&id).is_none() {
+                let _previous = with alloc = self.buffers.alloc { self.buffers.names.try_insert(id, Name::new(n)).map_err(|err| err.why)? };
             }
         }
         Ok(id)
@@ -2131,10 +2153,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
         // Repeated operands can reduce to one node. Only interned nodes count
         // against most_nodes, and work_vec caps the initial allocation.
-        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(solids.len()) };
+        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(solids.len())? };
         for s in solids {
             self.check(s.id)?;
-            with alloc = self.buffers.alloc { layer.push(s.id) };
+            with alloc = self.buffers.alloc { layer.try_push(s.id).map_err(|err| err.why)? };
         }
         self.balanced_boolean(op, edge, &mut layer, name)
     }
@@ -2408,7 +2430,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("values", Value::Count(n), "finite values"));
         }
         let start = table_start(self.buffers.grid_values.len(), o.values.len(), "grid value")?;
-        with alloc = self.buffers.alloc { self.buffers.grid_values.extend_from_slice(o.values) };
+        with alloc = self.buffers.alloc {
+            self.buffers.grids.try_reserve(1)?;
+            self.buffers.grid_values.try_extend_from_slice(o.values)?;
+        }
         let g = GridRec {
             origin,
             step: m(step),
@@ -2416,7 +2441,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             band: o.band.as_m(),
             start,
         };
-        self.grids.insert(inner, g);
+        let _previous = with alloc = self.buffers.alloc { self.buffers.grids.try_insert(inner, g).map_err(|err| err.why)? };
         Ok(())
     }
 
@@ -2561,6 +2586,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
 
         let stations_start = table_start(self.buffers.stations.len(), st.len(), "loft station")?;
+        with alloc = self.buffers.alloc { self.buffers.stations.try_reserve(st.len())? };
         let idx = table_start(self.buffers.guided_lofts.len(), 1, "guided loft")?;
         let [x0, y0, x1, y1] = self.profile_rec(first.profile.id).bounds;
         let ref_hx = 0.5 * (x1 - x0);
@@ -2572,6 +2598,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("ridge_rail", Value::Ratio(ref_hy), "station 0 with positive Y half-extent"));
         }
 
+        with alloc = self.buffers.alloc { self.buffers.guided_lofts.try_reserve(1)? };
         let spans_start = self.buffers.spline_spans.len();
         let build_rail = |rail: GuideRail<'_>,
                           arg: &'static str,
@@ -2584,9 +2611,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             if pts.len() < 2 || wide(pts.len()) > u64::from(most_stations) {
                 return Err(bad(arg, Value::Count(wide(pts.len())), "2 to Limits::most_stations rail points"));
             }
-            let mut zs = with alloc = alloc { crate::work_vec::<i64>(pts.len()) };
-            let mut ys = with alloc = alloc { crate::work_vec::<f64>(pts.len()) };
-            let mut ts = with alloc = alloc { crate::work_vec::<Option<f64>>(pts.len()) };
+            let mut zs = with alloc = alloc { crate::work_vec::<i64>(pts.len())? };
+            let mut ys = with alloc = alloc { crate::work_vec::<f64>(pts.len())? };
+            let mut ts = with alloc = alloc { crate::work_vec::<Option<f64>>(pts.len())? };
             for pt in pts {
                 let zn = pt.z.as_nm();
                 if zs.last().is_some_and(|&prev| m(zn) <= m(prev)) {
@@ -2600,9 +2627,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                         return Err(bad(arg, Value::Ratio(tg), "finite rail tangents"));
                     }
                 }
-                with alloc = alloc { zs.push(zn) };
-                with alloc = alloc { ys.push(pt.value.as_m() * inv_scale) };
-                with alloc = alloc { ts.push(pt.tangent.map(|tg| tg * inv_scale)) };
+                with alloc = alloc { zs.try_push(zn).map_err(|err| err.why)? };
+                with alloc = alloc { ys.try_push(pt.value.as_m() * inv_scale).map_err(|err| err.why)? };
+                with alloc = alloc { ts.try_push(pt.tangent.map(|tg| tg * inv_scale)).map_err(|err| err.why)? };
             }
             with alloc = alloc { solve_cubic_spline(&zs, &ys, &ts, default_val, out, kind, o.name, arg) }
         };
@@ -2612,13 +2639,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                                     default_val: f64,
                                     out: &mut Vec<SplineSpan>|
          -> Result<(u32, u32), CadError> {
-            let mut zs = with alloc = alloc { crate::work_vec::<i64>(st.len()) };
-            let mut ys = with alloc = alloc { crate::work_vec::<f64>(st.len()) };
-            let mut ts = with alloc = alloc { crate::work_vec::<Option<f64>>(st.len()) };
+            let mut zs = with alloc = alloc { crate::work_vec::<i64>(st.len())? };
+            let mut ys = with alloc = alloc { crate::work_vec::<f64>(st.len())? };
+            let mut ts = with alloc = alloc { crate::work_vec::<Option<f64>>(st.len())? };
             for s in st {
-                with alloc = alloc { zs.push(s.z.as_nm()) };
-                with alloc = alloc { ys.push(extract(s)) };
-                with alloc = alloc { ts.push(None) };
+                with alloc = alloc { zs.try_push(s.z.as_nm()).map_err(|err| err.why)? };
+                with alloc = alloc { ys.try_push(extract(s)).map_err(|err| err.why)? };
+                with alloc = alloc { ts.try_push(None).map_err(|err| err.why)? };
             }
             with alloc = alloc { solve_cubic_spline(&zs, &ys, &ts, default_val, out, kind, o.name, arg) }
         };
@@ -2756,7 +2783,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         ];
 
         for s in st {
-            with alloc = self.buffers.alloc { self.buffers.stations.push((s.z.as_nm(), s.profile.id)) };
+            with alloc = self.buffers.alloc { self.buffers.stations.try_push((s.z.as_nm(), s.profile.id)).map_err(|err| err.why)? };
         }
         let record = GuidedLoftRec {
             stations_start,
@@ -2768,7 +2795,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             lipschitz_ppm: ppm_up(lip),
             guarded,
         };
-        with alloc = self.buffers.alloc { self.buffers.guided_lofts.push(record) };
+        with alloc = self.buffers.alloc { self.buffers.guided_lofts.try_push(record).map_err(|err| err.why)? };
         let before = self.buffers.nodes.len();
         let id = self.intern(Node::GuidedLoft { idx }, Level::Bound, aabb, o.name);
         if self.buffers.nodes.len() == before {
@@ -2790,6 +2817,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     ) -> Result<(u32, i64, usize), CadError> {
         let bad = |arg, value, accepted| CadError::argument(kind, name, arg, value, accepted);
         let idx = table_start(self.buffers.var_fields.len(), 1, "variable field")?;
+        with alloc = self.buffers.alloc { self.buffers.var_fields.try_reserve(1)? };
         let stops_start = self.buffers.radius_stops.len();
         let (canon_prof, r_max_nm, l_prof) = match profile {
             RadiusProfile::Constant(r) => {
@@ -2835,6 +2863,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     return Err(bad("stops", Value::Count(wide(stops.len())), "2 to Limits::most_stations"));
                 }
                 let start = table_start(stops_start, stops.len(), "radius stop")?;
+                with alloc = self.buffers.alloc { self.buffers.radius_stops.try_reserve(stops.len())? };
                 let len = table_start(stops.len(), 0, "radius stop")?;
                 let mut r_max_nm = 0i64;
                 let mut l_p = 0.0f64;
@@ -2855,7 +2884,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                         l_p = l_p.max(1.5 * (m(r_nm) - m(prev.radius.as_nm())).abs() / gap);
                     }
                     r_max_nm = r_max_nm.max(r_nm);
-                    with alloc = self.buffers.alloc { self.buffers.radius_stops.push((at_nm, r_nm)) };
+                    with alloc = self.buffers.alloc { self.buffers.radius_stops.try_push((at_nm, r_nm)).map_err(|err| err.why)? };
                 }
                 (
                     CanonProfile::Curve { origin_nm, axis_pp12, start, len },
@@ -2937,7 +2966,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             r_max_nm,
             l_r_ppm: ppm_up(l_r),
         };
-        with alloc = self.buffers.alloc { self.buffers.var_fields.push(record) };
+        with alloc = self.buffers.alloc { self.buffers.var_fields.try_push(record).map_err(|err| err.why)? };
         Ok((idx, r_max_nm, stops_start))
     }
 
@@ -3138,7 +3167,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
         let n = frames.len();
         let seg_count = if o.closed { n } else { n - 1 };
-        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(seg_count) };
+        let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(seg_count)? };
         let pt_v = |[x, y, z]: [Length; 3]| Vec3::new(x.as_m(), y.as_m(), z.as_m());
 
         let following = frames.iter().skip(1).chain(frames.first());
@@ -3203,7 +3232,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let frame = Placement::from_axes(x_axis, y_axis, z_axis, a);
                 self.wrap(piece.id, frame, None)?
             };
-            with alloc = self.buffers.alloc { layer.push(seg) };
+            with alloc = self.buffers.alloc { layer.try_push(seg).map_err(|err| err.why)? };
         }
 
         let edge = if join_nm > 0 { Edge::Round { r: join_nm } } else { Edge::Sharp };
@@ -3262,13 +3291,13 @@ fn solve_cubic_spline(
         if y0_q == def_q {
             return Ok((start, 0));
         }
-        out.push(SplineSpan { z0_nm: *first, z1_nm: *last, c_pp12: [y0_q, 0, 0, 0] });
+        out.try_push(SplineSpan { z0_nm: *first, z1_nm: *last, c_pp12: [y0_q, 0, 0, 0] }).map_err(|err| err.why)?;
         return Ok((start, 1));
     }
 
     // Thomas elimination. Store just the reduced diagonal, upper diagonal
     // and right-hand side, then reuse the latter for the solved slopes.
-    let mut rows = crate::work_vec::<(f64, f64, f64)>(n);
+    let mut rows = crate::work_vec::<(f64, f64, f64)>(n)?;
     let interval = |i: usize| -> Result<(f64, f64), CadError> {
         let (&za, &zb) = zs_nm.get(i).zip(zs_nm.get(i + 1)).ok_or_else(malformed)?;
         let (&ya, &yb) = ys.get(i).zip(ys.get(i + 1)).ok_or_else(malformed)?;
@@ -3295,7 +3324,7 @@ fn solve_cubic_spline(
             b -= w * prev_c;
             rhs -= w * prev_rhs;
         }
-        rows.push((b, c, rhs));
+        rows.try_push((b, c, rhs)).map_err(|err| err.why)?;
     }
 
     let mut next = None;
@@ -3322,7 +3351,7 @@ fn solve_cubic_spline(
         let (Ok(c2), Ok(c3)) = (i64::try_from(c2_128), i64::try_from(c3_128)) else {
             return Err(overflow());
         };
-        out.push(SplineSpan { z0_nm, z1_nm, c_pp12: [y0, m0, c2, c3] });
+        out.try_push(SplineSpan { z0_nm, z1_nm, c_pp12: [y0, m0, c2, c3] }).map_err(|err| err.why)?;
     }
     Ok((start, table_start(n - 1, 0, "spline span")?))
 }

@@ -13,7 +13,7 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::detail::{GarmentMesh, PanelKind};
@@ -42,8 +42,9 @@ pub struct PanelHit {
 
 /// Complete ray-click inspection report identifying visible material, triangle underneath,
 /// separation distance, layer inversion, and jump-to CAD pattern piece name.
-pub struct PanelClickReport<'a> {
-    pub hits: Vec<PanelHit, Alloc<'a>>,
+#[blaze::linear]
+pub struct PanelClickReport {
+    pub hits: Vec<PanelHit>,
     pub visible: Option<PanelHit>,
     pub underneath: Option<PanelHit>,
     pub separation: Option<Length>,
@@ -52,6 +53,13 @@ pub struct PanelClickReport<'a> {
     pub layer_inversion: bool,
     /// Parent CAD pattern piece name (`visible.host_panel.unwrap_or(visible.panel_name)`).
     pub source_pattern_piece: Option<&'static str>,
+}
+
+impl DropWith<Alloc<'_>> for PanelClickReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.hits.drop_with(alloc);
+    }
 }
 
 /// Cast a ray `(origin, dir)` through `garment` (using `posed_positions` when provided, else bind
@@ -66,7 +74,7 @@ pub fn inspect_garment_ray<'a>(
     origin: Vec3,
     dir: Vec3,
     alloc: Alloc<'a>,
-) -> Result<PanelClickReport<'a>, AllocFailure> {
+) -> Result<PanelClickReport, AllocFailure> {
     let positions = posed_positions.unwrap_or(&garment.positions);
     let n = garment.triangles.len();
     // A partial table or pose must never alias another panel or fabric.
@@ -76,7 +84,7 @@ pub fn inspect_garment_ray<'a>(
         && garment.tri_layer.len() == n && garment.tri_fabric.len() == n
         && (fabrics.is_empty() || garment.tri_fabric.iter().all(|&f| usize::from(f) < fabrics.len()));
     let empty = || PanelClickReport {
-        hits: Vec::new_in(alloc),
+        hits: Vec::new(),
         visible: None,
         underneath: None,
         separation: None,
@@ -180,16 +188,16 @@ pub fn inspect_garment_ray<'a>(
     // zero separation and genuine self-folds > 1 µm apart.
     hits.sort_unstable_by(|x, y| x.depth_m.total_cmp(&y.depth_m).then_with(|| x.tri.cmp(&y.tri)));
     const SAME_SHEET_EPS_M: f64 = 1e-6;
-    let mut deduped = Vec::new_in(alloc);
-    for &h in hits.iter() {
-        let same_sheet_dup = deduped
-            .last()
-            .is_some_and(|prev: &PanelHit| prev.panel_id == h.panel_id && (h.depth_m - prev.depth_m).abs() <= SAME_SHEET_EPS_M);
-        if !same_sheet_dup {
-            push(&mut deduped, h)?;
+    let mut previous = None;
+    hits.0.0.retain_mut(|hit| {
+        let duplicate = previous.is_some_and(|(id, depth): (u16, f64)| {
+            id == hit.panel_id && (hit.depth_m - depth).abs() <= SAME_SHEET_EPS_M
+        });
+        if !duplicate {
+            previous = Some((hit.panel_id, hit.depth_m));
         }
-    }
-    let hits = deduped;
+        !duplicate
+    });
 
     let visible = hits.first().copied();
     let underneath = hits.get(1).copied();
@@ -203,7 +211,7 @@ pub fn inspect_garment_ray<'a>(
     let source_pattern_piece = visible.map(|vis| vis.host_panel.unwrap_or(vis.panel_name));
 
     Ok(PanelClickReport {
-        hits,
+        hits: hits.into_vec(),
         visible,
         underneath,
         separation,

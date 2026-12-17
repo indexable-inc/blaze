@@ -34,14 +34,14 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 use crate::geom::{Aabb, D3, P3, narrow, narrow_f32, round_even, trunc, trunc_i64, unit, wide};
 use crate::ids::VertexId;
 use crate::measure::bounds;
 use crate::mesh::MeshView;
 use crate::plant::QuantPlant;
-use crate::vecs::{len32, push};
+use crate::vecs::{V, len32, push};
 
 /// The 16-bit octahedral round trip's bound on the distance between unit vectors.
 pub const OCT16_BOUND: f64 = 2.1214 / 32767.0 + 1e-6;
@@ -68,11 +68,19 @@ impl Dequantize {
 }
 
 #[derive(Debug)]
-pub struct QuantizedPositions<'a> {
-    pub values: Vec<[u16; 3], Alloc<'a>>,
+#[blaze::linear]
+pub struct QuantizedPositions {
+    pub values: Vec<[u16; 3]>,
     pub dequantize: Dequantize,
     /// The round trip's bound per axis (module documentation).
     pub bound: D3,
+}
+
+impl DropWith<Alloc<'_>> for QuantizedPositions {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.values.drop_with(alloc);
+    }
 }
 
 /// The box the 16-bit grid spans.
@@ -107,7 +115,7 @@ pub enum QuantError {
     Alloc(AllocFailure),
 }
 
-pub fn quantize_positions<'a>(view: &MeshView<'_>, opts: QuantOpts<'a>) -> Result<QuantizedPositions<'a>, QuantError> {
+pub fn quantize_positions<'a>(view: &MeshView<'_>, opts: QuantOpts<'a>) -> Result<QuantizedPositions, QuantError> {
     quantize_positions_planted(view, opts, NoPlant)
 }
 
@@ -116,7 +124,7 @@ pub fn quantize_positions_planted<'a>(
     view: &MeshView<'_>,
     opts: QuantOpts<'a>,
     plant: impl Planted<QuantPlant>,
-) -> Result<QuantizedPositions<'a>, QuantError> {
+) -> Result<QuantizedPositions, QuantError> {
     for (v, p) in view.positions().iter().enumerate() {
         if !p.iter().all(|x| x.is_finite()) {
             return Err(QuantError::NonFinite { vertex: VertexId(len32(v)), at: *p });
@@ -157,7 +165,7 @@ pub fn quantize_positions_planted<'a>(
         }
     }
     let toward_zero = plant.has(QuantPlant::TowardZero);
-    let mut values = Vec::try_with_capacity_in(view.positions().len(), opts.alloc)?;
+    let mut values = V::try_with_capacity_in(view.positions().len(), opts.alloc)?;
     for p in view.positions() {
         let mut q = [0u16; 3];
         let axes = p.iter().zip(min).zip(extent).zip(scale);
@@ -176,7 +184,7 @@ pub fn quantize_positions_planted<'a>(
         }
         push(&mut values, q)?;
     }
-    Ok(QuantizedPositions { values, dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale }, bound })
+    Ok(QuantizedPositions { values: values.into_vec(), dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale }, bound })
 }
 
 /// How many bits each octahedral component has.
@@ -187,9 +195,20 @@ pub enum OctBits {
 }
 
 #[derive(Debug)]
-pub enum OctNormals<'a> {
-    Eight(Vec<[i8; 2], Alloc<'a>>),
-    Sixteen(Vec<[i16; 2], Alloc<'a>>),
+#[blaze::linear]
+pub enum OctNormals {
+    Eight(Vec<[i8; 2]>),
+    Sixteen(Vec<[i16; 2]>),
+}
+
+impl DropWith<Alloc<'_>> for OctNormals {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Eight(values) => values.drop_with(alloc),
+            Self::Sixteen(values) => values.drop_with(alloc),
+        }
+    }
 }
 
 #[blaze::args]
@@ -254,24 +273,24 @@ pub fn decode_oct8(q: [i8; 2]) -> P3 {
 }
 
 /// Every vertex normal, octahedral.
-pub fn quantize_normals<'a>(view: &MeshView<'_>, opts: QuantNormalsOpts<'a>) -> Result<OctNormals<'a>, QuantError> {
+pub fn quantize_normals<'a>(view: &MeshView<'_>, opts: QuantNormalsOpts<'a>) -> Result<OctNormals, QuantError> {
     let normals = view.normals();
     match opts.bits {
         OctBits::Sixteen => {
-            let mut out = Vec::try_with_capacity_in(normals.len(), opts.alloc)?;
+            let mut out = V::try_with_capacity_in(normals.len(), opts.alloc)?;
             for (v, &n) in normals.iter().enumerate() {
                 let q = encode_oct16(n).ok_or(QuantError::ZeroNormal { vertex: VertexId(len32(v)) })?;
                 push(&mut out, q)?;
             }
-            Ok(OctNormals::Sixteen(out))
+            Ok(OctNormals::Sixteen(out.into_vec()))
         }
         OctBits::Eight => {
-            let mut out = Vec::try_with_capacity_in(normals.len(), opts.alloc)?;
+            let mut out = V::try_with_capacity_in(normals.len(), opts.alloc)?;
             for (v, &n) in normals.iter().enumerate() {
                 let q = encode_oct8(n).ok_or(QuantError::ZeroNormal { vertex: VertexId(len32(v)) })?;
                 push(&mut out, q)?;
             }
-            Ok(OctNormals::Eight(out))
+            Ok(OctNormals::Eight(out.into_vec()))
         }
     }
 }

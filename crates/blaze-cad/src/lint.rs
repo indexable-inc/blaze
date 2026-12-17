@@ -282,14 +282,14 @@ fn probe_thin_wall(
                         break;
                     }
                     let q = p_surf + inward * t;
-                    let v = finite(eval_point(tape, q, sc))?;
+                    let v = finite(eval_point(tape, q, sc)?)?;
                     if v > 0.0 {
                         // Bisect the exit crossing inside `[t_prev, t]`.
                         let mut lo_t = (t - min_step).max(0.0);
                         let mut hi_t = t;
                         for _ in 0..24 {
                             let mid = 0.5 * (lo_t + hi_t);
-                            if finite(eval_point(tape, p_surf + inward * mid, sc))? > 0.0 {
+                            if finite(eval_point(tape, p_surf + inward * mid, sc)?)? > 0.0 {
                                 hi_t = mid;
                             } else {
                                 lo_t = mid;
@@ -303,7 +303,7 @@ fn probe_thin_wall(
                 }
                 if let Some(thick) = exited_at.filter(|&t| t < min_wall_m) {
                     let exit_p = p_surf + inward * thick;
-                    let (_, g_exit) = eval_grad(tape, exit_p, sc);
+                    let (_, g_exit) = eval_grad(tape, exit_p, sc)?;
                     if g_exit.normalized().is_some_and(|n| n.dot(inward) > 0.5) {
                         let better = match worst {
                             None => true,

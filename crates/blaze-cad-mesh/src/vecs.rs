@@ -5,14 +5,23 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 
 use crate::{item, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 
+/// Tie an owned result to the capability that supplied its backing storage.
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |v: T| v.drop_with(alloc))
+}
+
 /// Scope guard for scratch storage. Keep the capability paired with its buffer
 /// through moves and early returns. Only the slice can be borrowed mutably, so
 /// callers cannot swap out the allocation independently of its owner.
+#[derive(Debug)]
 pub(crate) struct V<'a, T> {
     data: cap::Vec<T>,
     alloc: Alloc<'a>,
@@ -39,6 +48,10 @@ impl<T> core::ops::DerefMut for V<'_, T> {
 }
 
 impl<'a, T> V<'a, T> {
+    pub(crate) fn into_vec(mut self) -> cap::Vec<T> {
+        replace_linear(&mut self.data, cap::Vec::new())
+    }
+
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
         Self { data: cap::Vec::new(), alloc }
     }
@@ -86,41 +99,17 @@ impl<T: Copy> V<'_, T> {
             true
         });
     }
-
-    pub(crate) fn extend_from_slice(&mut self, rows: &[T]) {
-        with alloc = self.alloc { self.data.extend_from_slice(rows) }
-    }
 }
 
-/// Scratch and public output columns share the same fallible writes.
-pub(crate) trait ColumnBuffer<T> {
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure>;
-    fn append_slice(&mut self, src: &[T]) -> Result<(), AllocFailure> where T: Copy;
+/// A single fallible append to a capability column.
+#[inline]
+pub(crate) fn append<T>(alloc: Alloc<'_>, v: &mut cap::Vec<T>, x: T) -> Result<(), AllocFailure> {
+    with alloc = alloc { v.try_push(x).map_err(|refused| refused.why) }
 }
 
-impl<T> ColumnBuffer<T> for V<'_, T> {
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
-        with alloc = self.alloc { self.data.try_push(value).map_err(|refused| refused.why) }
-    }
-
-    fn append_slice(&mut self, src: &[T]) -> Result<(), AllocFailure> where T: Copy {
-        with alloc = self.alloc { self.data.try_extend_from_slice(src) }
-    }
-}
-
-impl<T> ColumnBuffer<T> for Vec<T, Alloc<'_>> {
-    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
-        self.try_push(value).map_err(|refused| refused.why)
-    }
-
-    fn append_slice(&mut self, src: &[T]) -> Result<(), AllocFailure> where T: Copy {
-        self.try_extend_from_slice(src)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn push<T>(v: &mut impl ColumnBuffer<T>, x: T) -> Result<(), AllocFailure> {
-    v.append_one(x)
+#[inline]
+pub(crate) fn push<T>(v: &mut V<'_, T>, x: T) -> Result<(), AllocFailure> {
+    append(v.alloc, &mut v.data, x)
 }
 
 /// `len` copies of `value`.
@@ -140,17 +129,10 @@ pub(crate) fn scratch_copy<'a, T: Copy>(src: &[T], alloc: Alloc<'a>) -> Result<V
     }
 }
 
-/// A copy for the public mesh columns.
-pub(crate) fn copied<'a, T: Copy>(src: &[T], alloc: Alloc<'a>) -> Result<Vec<T, Alloc<'a>>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(src.len(), alloc)?;
-    v.try_extend_from_slice(src)?;
-    Ok(v)
-}
-
 /// `src` appended.
 #[inline]
-pub(crate) fn extend<T: Copy>(v: &mut impl ColumnBuffer<T>, src: &[T]) -> Result<(), AllocFailure> {
-    v.append_slice(src)
+pub(crate) fn extend<T: Copy>(v: &mut V<'_, T>, src: &[T]) -> Result<(), AllocFailure> {
+    with alloc = v.alloc { v.data.try_extend_from_slice(src) }
 }
 
 /// `0, 1, .., len - 1`.
@@ -184,19 +166,28 @@ pub(crate) fn rows3<T: Copy>(column: &[T], [a, b, c]: [u32; 3]) -> Result<[T; 3]
 /// The vertices grouped by position: `of_vertex[v]` is `v`'s spot, the spots numbered in the
 /// order of their positions (`geom::point_order`, negative zero as positive), so the numbering is
 /// a function of the positions alone. `first[s]` is the least vertex at spot `s`.
-pub struct Spots<'s> {
-    pub of_vertex: Vec<u32, Alloc<'s>>,
-    pub first: Vec<u32, Alloc<'s>>,
+#[blaze::linear]
+pub struct Spots {
+    pub of_vertex: cap::Vec<u32>,
+    pub first: cap::Vec<u32>,
 }
 
-impl Spots<'_> {
+impl DropWith<Alloc<'_>> for Spots {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.of_vertex.drop_with(alloc);
+        self.first.drop_with(alloc);
+    }
+}
+
+impl Spots {
     #[inline]
     pub(crate) fn count(&self) -> u32 {
         len32(self.first.len())
     }
 }
 
-pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s>, AllocFailure> {
+pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots, AllocFailure> {
     let Ok(n) = u32::try_from(positions.len()) else {
         return Err(AllocFailure::CapacityOverflow {
             what: "mesh spot indices", len: positions.len(), additional: 0,
@@ -207,9 +198,8 @@ pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s
         let point = |i| plus_zeros(positions.get(at(i)).copied().unwrap_or_default());
         point_order(point(a), point(b)).then(a.cmp(&b))
     });
-    let mut of_vertex = Vec::try_with_capacity_in(at(n), scratch)?;
-    of_vertex.resize(at(n), 0u32);
-    let mut first = Vec::new_in(scratch);
+    let mut of_vertex = filled(at(n), 0u32, scratch)?;
+    let mut first = V::new_in(scratch);
     let mut last: Option<P3> = None;
     for &v in order.iter() {
         let p = plus_zeros(item(positions, at(v))?);
@@ -223,7 +213,7 @@ pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s
         }
         *slot(&mut of_vertex, at(v))? = len32(first.len()).saturating_sub(1);
     }
-    Ok(Spots { of_vertex, first })
+    Ok(Spots { of_vertex: of_vertex.into_vec(), first: first.into_vec() })
 }
 
 /// One side of an edge: triangle `tri`'s edge from its corner `slot` to corner `slot + 1`, between

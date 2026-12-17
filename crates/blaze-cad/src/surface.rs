@@ -29,13 +29,13 @@ use blaze_cad_field::{
     Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
 };
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, MaterialRole, Mesh, MeshVecs, MeshView};
-use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png};
+use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png_planted};
 use blaze_cad_picture::{MaterialMaps, TextureMap};
 use blaze_deflate::Level;
 use blaze_math::{Aabb3, Vec2, Vec3};
-use blaze_own::planted::Planted;
+use blaze_own::planted::{NoPlant, Planted};
 use crate::VecGuard;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_units::{Angle, Length};
 
 use crate::region::AttachmentFrame;
@@ -190,21 +190,21 @@ fn sd_rounded_box_2d(p: Vec2, hx: f64, hy: f64, r: f64) -> f64 {
 
 /// Estimate CAD field divergence `div(n)` (equal to `2/R` on a sphere of radius `R` and `1/R` on a
 /// cylinder of radius `R`) at `p` along the tangent plane perpendicular to `n_unit`.
-fn estimate_cad_curvature(tape: &Tape<'_>, p: Vec3, n_unit: Vec3, sc: &mut Scratch<'_>) -> f64 {
+fn estimate_cad_curvature(tape: &Tape<'_>, p: Vec3, n_unit: Vec3, sc: &mut Scratch<'_>) -> Result<f64, ModelError> {
     let h = 5e-4; // 0.5 mm deterministic finite-difference step
     let e1 = canonical_tangent(n_unit);
     let e2 = n_unit.cross(e1).normalized().unwrap_or_else(|| canonical_tangent(e1));
-    let (_, gp1) = eval_grad(tape, p + e1 * h, sc);
-    let (_, gm1) = eval_grad(tape, p - e1 * h, sc);
-    let (_, gp2) = eval_grad(tape, p + e2 * h, sc);
-    let (_, gm2) = eval_grad(tape, p - e2 * h, sc);
+    let (_, gp1) = eval_grad(tape, p + e1 * h, sc)?;
+    let (_, gm1) = eval_grad(tape, p - e1 * h, sc)?;
+    let (_, gp2) = eval_grad(tape, p + e2 * h, sc)?;
+    let (_, gm2) = eval_grad(tape, p - e2 * h, sc)?;
     let np1 = gp1.normalized().unwrap_or(n_unit);
     let nm1 = gm1.normalized().unwrap_or(n_unit);
     let np2 = gp2.normalized().unwrap_or(n_unit);
     let nm2 = gm2.normalized().unwrap_or(n_unit);
     let d1 = (np1 - nm1).dot(e1) / (2.0 * h);
     let d2 = (np2 - nm2).dot(e2) / (2.0 * h);
-    if d1.is_finite() && d2.is_finite() { d1 + d2 } else { 0.0 }
+    Ok(if d1.is_finite() && d2.is_finite() { d1 + d2 } else { 0.0 })
 }
 
 /// Estimate signed curvature on a triangle from its vertex normals when no CAD tape is present.
@@ -637,14 +637,22 @@ pub struct SvgSegment {
 }
 
 /// Flattened 2D SVG path geometry and its bounding box in SVG user units.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct SvgPath2D<'a> {
-    pub segments: Vec<SvgSegment, Alloc<'a>>,
+pub struct SvgPath2D {
+    pub segments: Vec<SvgSegment>,
     pub min: Vec2,
     pub max: Vec2,
 }
 
-impl SvgPath2D<'_> {
+impl DropWith<Alloc<'_>> for SvgPath2D {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.segments.drop_with(alloc);
+    }
+}
+
+impl SvgPath2D {
     /// Center of the SVG path's 2D bounding box in SVG user units.
     #[inline]
     pub fn center(&self) -> Vec2 {
@@ -886,8 +894,8 @@ where
 
 /// Parse an SVG 2D path string `d="..."` into flattened [`SvgSegment`] chords in `alloc`
 /// (bounded by [`MAX_SVG_SEGMENTS`] = 2048, rule 18).
-pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, ModelError> {
-    let mut segments: Vec<SvgSegment, Alloc<'a>> = Vec::new_in(alloc);
+pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelError> {
+    let mut segments = VecGuard::new(alloc);
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -930,7 +938,7 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
     }
 
     Ok(SvgPath2D {
-        segments,
+        segments: segments.into_vec(),
         min: Vec2::new(min_x, min_y),
         max: Vec2::new(max_x, max_y),
     })
@@ -966,7 +974,7 @@ fn svg_distance(min_d2: f64, scale_m: f64, filled: bool, inside: bool, stroke_m:
 
 /// Evaluate exact 2D signed distance (metres) to a pre-parsed [`SvgPath2D`], centered at local
 /// `(0, 0)` with `scale_m` metres per SVG unit (Y flipped so upright SVG icons point along `+v`).
-pub fn svg_path_sd(path: &SvgPath2D<'_>, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
+pub fn svg_path_sd(path: &SvgPath2D, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
     if path.segments.is_empty() || !(scale_m >= f64::MIN_POSITIVE && scale_m.is_finite()) {
         return 1e6;
     }
@@ -1045,7 +1053,7 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
 }
 
 /// Measure `(half_u_m, half_v_m)` bounding half-extents of a [`DecalShape`] in metres.
-fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_>>) -> (f64, f64) {
+fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D>) -> (f64, f64) {
     match *shape {
         DecalShape::Text { text, height, stroke_width, tracking } => {
             let (w, h) = text_bounds_m(text, height.as_m().max(1e-6), tracking);
@@ -1106,7 +1114,7 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
 }
 
 /// Evaluate exact 2D signed distance (metres) of `shape` at local frame coordinates `uv`.
-fn evaluate_shape_sd_2d(shape: &DecalShape<'_>, uv: Vec2, parsed_svg: Option<&SvgPath2D<'_>>) -> f64 {
+fn evaluate_shape_sd_2d(shape: &DecalShape<'_>, uv: Vec2, parsed_svg: Option<&SvgPath2D>) -> f64 {
     match *shape {
         DecalShape::Text { text, height, stroke_width, tracking } => {
             let h = height.as_m().max(1e-6);
@@ -1289,7 +1297,7 @@ fn project_onto_frame(
     max_depth_m: f64,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> (f64, f64, f64, Vec3, Vec3) {
+) -> Result<(f64, f64, f64, Vec3, Vec3), ModelError> {
     let local = frame.project_local(p);
     let (u_lin, v_lin, n_lin) = (local.x, local.y, local.z);
 
@@ -1305,7 +1313,7 @@ fn project_onto_frame(
         (tu, tv)
     };
 
-    match projection {
+    Ok(match projection {
         DecalProjection::Orthographic => {
             let (tu, tv) = local_basis(n, frame.tangent_u, frame.tangent_v);
             (u_lin, v_lin, n_lin.abs(), tu, tv)
@@ -1352,7 +1360,7 @@ fn project_onto_frame(
                         let du = rem.dot(eu) * frac;
                         let dv = rem.dot(ev) * frac;
                         let q_try = q + eu * du + ev * dv;
-                        let (f_val, g_val) = eval_grad(t, q_try, s);
+                        let (f_val, g_val) = eval_grad(t, q_try, s)?;
                         if !f_val.is_finite() {
                             valid = false;
                             break;
@@ -1389,7 +1397,7 @@ fn project_onto_frame(
                         u_arc += res.dot(eu);
                         v_arc += res.dot(ev);
                         let (tu, tv) = local_basis(n, eu, ev);
-                        return (u_arc, v_arc, n_dist.min(curv_n_dist), tu, tv);
+                        return Ok((u_arc, v_arc, n_dist.min(curv_n_dist), tu, tv));
                     }
                 }
             }
@@ -1397,7 +1405,7 @@ fn project_onto_frame(
             let (tu, tv) = local_basis(n, frame.tangent_u, frame.tangent_v);
             (u_curv, v_curv, curv_n_dist, tu, tv)
         }
-    }
+    })
 }
 
 /// Core decal evaluator parameterized by anti-aliasing filter footprint `aa_width_m` and optional
@@ -1408,19 +1416,19 @@ fn evaluate_decal_inner(
     n: Vec3,
     role: MaterialRole,
     aa_width_m: f64,
-    parsed_svg: Option<&SvgPath2D<'_>>,
+    parsed_svg: Option<&SvgPath2D>,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     // 1. Material role seam clip.
     if let Some(req_role) = decal.clip_role {
         if role != req_role {
-            return None;
+            return Ok(None);
         }
     }
     if let SeamClip::Role(req_role) = decal.seam_clip {
         if role != req_role {
-            return None;
+            return Ok(None);
         }
     }
 
@@ -1439,12 +1447,12 @@ fn evaluate_decal_inner(
     };
     if let Some(bx) = decal.clip_box {
         if !check_box(&bx) {
-            return None;
+            return Ok(None);
         }
     }
     if let SeamClip::Box(bx) = decal.seam_clip {
         if !check_box(&bx) {
-            return None;
+            return Ok(None);
         }
     }
 
@@ -1455,17 +1463,17 @@ fn evaluate_decal_inner(
         max_ang_rad = max_ang_rad.min(ang.as_radians().clamp(0.0, core::f64::consts::PI));
     }
     if n_unit.dot(decal.frame.normal) < blaze_math::cos(max_ang_rad) {
-        return None;
+        return Ok(None);
     }
 
     // 4. Project onto attachment frame (orthographic or conformal arc-length) & depth check.
     let max_depth_m = decal.max_depth.as_m().max(1e-6);
     let (u, v, n_dist, tangent_u, tangent_v) =
-        project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc);
+        project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc)?;
     if ![u, v, n_dist, aa_width_m, tangent_u.x, tangent_u.y, tangent_u.z, tangent_v.x, tangent_v.y, tangent_v.z]
         .iter().all(|x| x.is_finite()) || n_dist > max_depth_m
     {
-        return None;
+        return Ok(None);
     }
 
     // Fast 2D AABB reject before evaluating full glyph / SVG SDF.
@@ -1473,7 +1481,7 @@ fn evaluate_decal_inner(
     let relief_pad = decal.material.relief.map_or(0.0, |r| r.as_m().abs() * 2.0);
     let bound_pad = aa_width_m.max(1e-5) * 2.5 + relief_pad;
     if u.abs() > hu + bound_pad || v.abs() > hv + bound_pad {
-        return None;
+        return Ok(None);
     }
 
     // 5. Evaluate exact 2D SDF + anti-aliased coverage + finite-difference relief gradient.
@@ -1482,7 +1490,7 @@ fn evaluate_decal_inner(
     let half_aa = (0.5 * aa_width_m).max(1e-6);
     let relief_band = decal.material.relief.map_or(0.0, |r| (r.as_m().abs() * 0.75).max(aa_width_m * 1.5));
     if !sd_m.is_finite() || sd_m > half_aa.max(relief_band) + 1e-6 {
-        return None;
+        return Ok(None);
     }
 
     let coverage = smoothstep(half_aa, -half_aa, sd_m);
@@ -1499,9 +1507,9 @@ fn evaluate_decal_inner(
     };
 
     if !coverage.is_finite() {
-        return None;
+        return Ok(None);
     }
-    Some(DecalSample { coverage, sd_m, grad_u, grad_v, tangent_u, tangent_v })
+    Ok(Some(DecalSample { coverage, sd_m, grad_u, grad_v, tangent_u, tangent_v }))
 }
 
 /// Evaluate `decal` at 3D surface point `p` with unit normal `n` and triangle [`MaterialRole`],
@@ -1513,7 +1521,7 @@ pub fn evaluate_decal(
     role: MaterialRole,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     let sw_m = decal_stroke_width(decal).as_m();
     let default_aa = (sw_m * 0.12).clamp(1e-5, 5e-4);
     evaluate_decal_inner(decal, p, n, role, default_aa, None, tape, sc)
@@ -1528,7 +1536,7 @@ pub fn evaluate_decal_with_footprint(
     aa_width_m: f64,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     evaluate_decal_inner(decal, p, n, role, aa_width_m.max(1e-6), None, tape, sc)
 }
 
@@ -1562,7 +1570,7 @@ pub fn decal_stroke_width(decal: &Decal<'_>) -> Length {
 }
 
 /// Conservative world-space AABB enclosing a decal's footprint on its [`AttachmentFrame`].
-fn decal_world_aabb(decal: &Decal<'_>, parsed_svg: Option<&SvgPath2D<'_>>) -> Aabb3 {
+fn decal_world_aabb(decal: &Decal<'_>, parsed_svg: Option<&SvgPath2D>) -> Aabb3 {
     let (hu, hv) = shape_half_extents_m(&decal.shape, parsed_svg);
     let pad = decal_stroke_width(decal).as_m().max(1e-3);
     let u_ext = hu + pad;
@@ -1726,14 +1734,11 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         }))?;
         Ok(())
     };
-    let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(alloc);
-    roles
-        .try_reserve(n_tris)
-        .map_err(crate::allocation("material region roles"))?;
+    let mut vecs = MeshVecs::copy_from(c, alloc).map_err(crate::allocation("material region mesh"))?;
     let mut sc = Scratch::new(scratch);
     let has_vtx_normals = c.normals.len() == c.positions.len();
 
-    for &tri in c.triangles {
+    for (&tri, role) in c.triangles.iter().zip(vecs.roles_mut()) {
         let [p0, p1, p2] = triangle_values(c.positions, tri)?.map(to_v3);
         let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
         let tri_n = match (p1 - p0).cross(p2 - p0).normalized() {
@@ -1773,7 +1778,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             let matched = match reg.rule {
                 MaterialRule::Region(fr) => fr.contains(centroid),
                 MaterialRule::SolidMask { margin, .. } => match rule_tapes.get(ri).ok_or(invalid_region)? {
-                    Some(t) => eval_point(t, centroid, &mut sc) <= margin.as_m(),
+                    Some(t) => eval_point(t, centroid, &mut sc)? <= margin.as_m(),
                     None => false,
                 },
                 MaterialRule::NormalCone { dir, max_angle } => {
@@ -1785,7 +1790,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                     }
                 }
                 MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes.get(ri).ok_or(invalid_region)? {
-                    Some(t) => eval_point(t, centroid, &mut sc) <= -min_depth.as_m(),
+                    Some(t) => eval_point(t, centroid, &mut sc)? <= -min_depth.as_m(),
                     None => false,
                 },
                 MaterialRule::CurvatureRim { min_curvature, max_normal_angle_from } => {
@@ -1799,9 +1804,9 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                     if !normal_ok {
                         false
                     } else if let Some(bt) = base_tape {
-                        let (_, g_c) = eval_grad(bt, centroid, &mut sc);
+                        let (_, g_c) = eval_grad(bt, centroid, &mut sc)?;
                         let n_c = g_c.normalized().unwrap_or(tri_n);
-                        estimate_cad_curvature(bt, centroid, n_c, &mut sc).abs() >= min_curvature
+                        estimate_cad_curvature(bt, centroid, n_c, &mut sc)?.abs() >= min_curvature
                     } else if has_vtx_normals {
                         let [n0, n1, n2] = triangle_values(c.normals, tri)?
                             .map(|v| to_v3(v).normalized().unwrap_or(tri_n));
@@ -1821,7 +1826,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                             DecalProjection::Orthographic
                         };
                         let (u, v, n_dist, _, _) =
-                            project_onto_frame(&frame, proj, centroid, tri_n, max_depth.as_m().max(1e-6), base_tape, Some(&mut sc));
+                            project_onto_frame(&frame, proj, centroid, tri_n, max_depth.as_m().max(1e-6), base_tape, Some(&mut sc))?;
                         u.abs() <= hu.as_m().abs()
                             && v.abs() <= hv.as_m().abs()
                             && n_dist <= max_depth.as_m().abs()
@@ -1833,46 +1838,9 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                 break;
             }
         }
-        roles
-            .try_push(assigned)
-            .map_err(crate::push_failure("material region roles"))?;
+        *role = assigned;
     }
-
-    // Copy all remaining mesh columns untouched into `alloc`.
-    let mut positions = Vec::new_in(alloc);
-    positions
-        .try_extend_from_slice(c.positions)
-        .map_err(crate::allocation("material region positions"))?;
-    let mut normals = Vec::new_in(alloc);
-    normals
-        .try_extend_from_slice(c.normals)
-        .map_err(crate::allocation("material region normals"))?;
-    let mut tangents = Vec::new_in(alloc);
-    tangents
-        .try_extend_from_slice(c.tangents)
-        .map_err(crate::allocation("material region tangents"))?;
-    let mut uvs = Vec::new_in(alloc);
-    uvs.try_extend_from_slice(c.uvs)
-        .map_err(crate::allocation("material region uvs"))?;
-    let mut colours = Vec::new_in(alloc);
-    colours
-        .try_extend_from_slice(c.colours)
-        .map_err(crate::allocation("material region colours"))?;
-    let mut triangles = Vec::new_in(alloc);
-    triangles
-        .try_extend_from_slice(c.triangles)
-        .map_err(crate::allocation("material region triangles"))?;
-    let mut parts = Vec::new_in(alloc);
-    parts
-        .try_extend_from_slice(c.parts)
-        .map_err(crate::allocation("material region parts"))?;
-    let mut creases = Vec::new_in(alloc);
-    creases
-        .try_extend_from_slice(c.creases)
-        .map_err(crate::allocation("material region creases"))?;
-
-    Mesh::new(MeshVecs { positions, normals, tangents, uvs, colours, triangles, parts, roles, creases })
-        .map_err(ModelError::Shape)
+    Mesh::new(vecs).map_err(ModelError::Shape)
 }
 
 // ==========================================================================================
@@ -2149,15 +2117,26 @@ pub struct BakeOpts<'a, 's> {
 }
 
 /// One baked RGBA8 texture together with its deterministic encoded PNG file bytes.
+pub type BakedTexture<'a> = crate::Owned<'a, BakedTextureData>;
+
+/// Raw and encoded planes of one baked texture.
 #[derive(Debug)]
-pub struct BakedTexture<'a> {
+#[blaze::linear]
+pub struct BakedTextureData {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8, Alloc<'a>>,
-    pub png: Vec<u8, Alloc<'a>>,
+    pub rgba: Vec<u8>,
+    pub png: Vec<u8>,
 }
 
-impl BakedTexture<'_> {
+impl DropWith<Alloc<'_>> for BakedTextureData {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.rgba, self.png).drop_with(alloc);
+    }
+}
+
+impl BakedTextureData {
     /// Borrow the raw RGBA8 pixels as a [`TextureMap`] for `blaze_cad_picture::render_mesh_scene`.
     #[inline]
     pub fn as_texture_map(&self) -> TextureMap<'_> {
@@ -2217,9 +2196,9 @@ pub fn baked_material(name: &str) -> Material<'_> {
 }
 
 /// Allocate an RGBA8 buffer filled with a constant 4-byte pattern.
-fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
+fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
     let total = pixels.checked_mul(4).ok_or(ModelError::Alloc { what })?;
-    let mut v: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut v = VecGuard::new(alloc);
     v.try_reserve(total).map_err(crate::allocation(what))?;
     for _ in 0..pixels {
         v.try_extend_from_slice(&fill).map_err(crate::allocation(what))?;
@@ -2429,13 +2408,13 @@ pub fn bake_surface_maps<'a>(
     let total_px = usize::try_from(total_px_u64).map_err(crate::out_of_range(INVALID_TEXEL))?;
 
     // Pre-parse any SVG decals once in scratch + precompute conservative world AABBs for culling.
-    let mut parsed_svgs: VecGuard<'_, Option<SvgPath2D<'_>>> = VecGuard::new(s);
+    let mut parsed_svgs = VecGuard::new(s);
     parsed_svgs
         .try_reserve(decals.len())
         .map_err(crate::allocation("baked decal SVG paths"))?;
     for dec in decals {
         let parsed = match dec.shape {
-            DecalShape::SvgPath { d, .. } => Some(parse_svg_path(d, s)?),
+            DecalShape::SvgPath { d, .. } => Some(LinearGuard::new(parse_svg_path(d, s)?, |path| path.drop_with(s))),
             DecalShape::Text { .. } | DecalShape::Stripe { .. } | DecalShape::Chevron { .. }
             | DecalShape::Ring { .. } | DecalShape::Rect { .. } | DecalShape::Circle { .. } => None,
         };
@@ -2445,7 +2424,7 @@ pub fn bake_surface_maps<'a>(
     }
 
     let decal_aabbs = crate::check::spatial_index(
-        decals.iter().zip(parsed_svgs.iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_ref())),
+        decals.iter().zip(parsed_svgs.iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_deref())),
         s,
     )?;
     let mut finish_order = VecGuard::new(s);
@@ -2586,7 +2565,7 @@ pub fn bake_surface_maps<'a>(
 
                 // 1. High-resolution CAD normal baking.
                 if let Some(tape) = hi_res_tape.filter(|_| o.bake_cad_normals) {
-                    let (_, g_cad) = eval_grad(tape, p, &mut sc);
+                    let (_, g_cad) = eval_grad(tape, p, &mut sc)?;
                     if let Some(n_cad) = g_cad.normalized().filter(|n| n.dot(n_shade) > 0.2) {
                         n_world = n_cad;
                     }
@@ -2596,7 +2575,7 @@ pub fn bake_surface_maps<'a>(
                 if let Some(fa) = finish_opt {
                     let convex_curv = if fa.wear.is_some() {
                         if let Some(tape) = hi_res_tape {
-                            estimate_cad_curvature(tape, p, n_world, &mut sc)
+                            estimate_cad_curvature(tape, p, n_world, &mut sc)?
                         } else {
                             mesh_tri_curv
                         }
@@ -2631,10 +2610,10 @@ pub fn bake_surface_maps<'a>(
                         n_shade,
                         role,
                         texel_world_m,
-                        parsed_svgs.get(di).ok_or(invalid_decal)?.as_ref(),
+                        parsed_svgs.get(di).ok_or(invalid_decal)?.as_deref(),
                         hi_res_tape,
                         Some(&mut sc),
-                    ) {
+                    )? {
                         let [dr, dg, db, da] = dec.material.base_colour;
                         let eff_a = ds.coverage * da;
                         if eff_a > 0.0 {
@@ -2707,17 +2686,17 @@ pub fn bake_surface_maps<'a>(
 
     // Encode all three textures to deterministic PNG bytes.
     let png_opts = PngOpts { level: Level::Fast, limits: o.limits, alloc: o.alloc, scratch: s };
-    let base_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &base_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
-    let mr_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &mr_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
-    let norm_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &norm_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
+    let encode = |rgba: VecGuard<'a, u8>| -> Result<BakedTexture<'a>, ModelError> {
+        let image = Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &rgba };
+        let png = png_planted(image, png_opts, NoPlant).map_err(ModelError::Png)?;
+        let data = BakedTextureData { width: o.size, height: o.size, rgba: rgba.into_vec(), png };
+        Ok(crate::Owned::new(data, o.alloc))
+    };
 
     Ok(BakedMaps {
-        base_colour: BakedTexture { width: o.size, height: o.size, rgba: base_rgba, png: base_png },
-        metallic_roughness: BakedTexture { width: o.size, height: o.size, rgba: mr_rgba, png: mr_png },
-        normal: BakedTexture { width: o.size, height: o.size, rgba: norm_rgba, png: norm_png },
+        base_colour: encode(base_rgba)?,
+        metallic_roughness: encode(mr_rgba)?,
+        normal: encode(norm_rgba)?,
         covered_texels,
         decal_texels,
     })

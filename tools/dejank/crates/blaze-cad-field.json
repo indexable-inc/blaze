@@ -5,6 +5,27 @@
   "last_pr": 4083,
   "fixed": [
     {
+      "lane": "H399",
+      "severity": "P1",
+      "summary": "Port curve outputs and graph, compiler and emitter maps to capability containers. Propagate allocation failures through construction, tape encoding, evaluation and inspection.",
+      "mechanism": "clamped_uniform_knots, bishop_frames, BezierCurve3::sample_bishop_frames, NurbsCurve3::sample_bishop_frames and NurbsCurve3::sample_guide_rail return cap::Vec under an explicit drop_with obligation. Graph by_digest, profile_by_digest, names and grids, Emit by_instr, by_group and by_table, and compile memo use blaze_hash::cap::Map. LinearGuard releases the map and vector groups via DropWith. work_vec, profile::reduce, heap_push, ensure, point_vectors, grad_vectors, eval_point_each and eval_box_each propagate allocation errors. Tape::encode, Tape::encode_with, eval_point, eval_grad, eval_grad_with and eval_box_with return Result with AllocFailure. Encoding restores the original length on failure. Graph builders, compile, simplify, Tape::decode, checked and batch evaluation and inspection carry failures through CadError, CompileError, DecodeError, EvalError and InspectError. Updated unit callers and added every_failure coverage for graph, curve, lowering, encoding and scratch storage.",
+      "files": [
+        "crates/blaze-cad-field/src/error.rs",
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/font3d.rs",
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/inspect.rs",
+        "crates/blaze-cad-field/src/lib.rs",
+        "crates/blaze-cad-field/src/lower.rs",
+        "crates/blaze-cad-field/src/mech.rs",
+        "crates/blaze-cad-field/src/nurbs.rs",
+        "crates/blaze-cad-field/src/placement.rs",
+        "crates/blaze-cad-field/src/profile.rs",
+        "crates/blaze-cad-field/src/tape.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P0",
@@ -108,6 +129,15 @@
   ],
   "open": [
     {
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "eval_box still has an infallible scratch allocation contract. eval_box_with accepts NoPlant and returns allocation failure.",
+      "files": [
+        "crates/blaze-cad-field/src/eval.rs"
+      ],
+      "blocked_by": "Whole-port requires editing crates/blaze-cad-field/examples/cost.rs:79, outside the allowed src tree. No outside-crate caller blocks the curve output changes. crates/gpu/examples/storm_vessel/shipyard.rs:15,19 constructs BezierCurve3 and calls eval, both unchanged. crates/blaze-std/src/cad.rs re-exports the field module."
+    },
+    {
       "severity": "P2",
       "summary": "Legacy scalar evaluators retain IEEE float behavior for compatibility (try_eval_point/try_eval_grad added); handles do not carry graph-instance identity",
       "files": [
@@ -135,6 +165,8 @@
     "H279 In graph.rs, affine multiplies by (1.0 / LINEAR_GRID) in f64 to preserve the original reciprocal rounding. In tests.rs, the helical thread test converts degrees with f64 PI / 180.0. Static review only. No builds or tests ran.",
     "H326 (#4160) Checked graph, profile, spline, grid and tape accesses, bounded reservations and wire counts, replaced narrowing casts and made heap ordering total. Invalid node reads yield documented empty values. Six-rule static audit only. No builds or tests ran.",
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
-    "H364 reviewed the explicit graph and level implementations and error propagation. Static review only. No builds or tests ran."
+    "H364 reviewed the explicit graph and level implementations and error propagation. Static review only. No builds or tests ran.",
+    "H399 replaced numeric as casts in tests.rs and eval.rs fixtures with checked grid counts, bounded integer conversions and the shared fixed-point conversion.",
+    "H399 reviewed source, capability signatures and callers only. No compilation, checks or tests ran. Pack 1–4 FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a cycle with the blaze-std CAD facade."
   ]
 }

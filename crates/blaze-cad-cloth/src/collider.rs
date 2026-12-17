@@ -14,7 +14,7 @@ use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
 use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
 use blaze_int::idx;
 use blaze_math::{Aabb3, Vec3, acos, sqrt};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 use crate::ipc::{contact_point_valid, triangle_hit};
 use crate::{ClothError, push};
@@ -57,18 +57,36 @@ fn bvh_id(n: usize) -> Result<u32, ClothError> {
     crate::checked_int::<u32, _>(n, INVALID_BVH)
 }
 
+#[blaze::linear]
+struct ColliderData {
+    // Bounds, leaf order and normals are derived from this snapshot. Rebuild to change geometry.
+    positions: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    /// Per-vertex angle-weighted pseudonormals.
+    vert_normals: Vec<Vec3>,
+    /// Per-triangle face unit normals.
+    face_normals: Vec<Vec3>,
+    /// Ordered triangle indices referenced by BVH leaves.
+    tri_order: Vec<u32>,
+    nodes: Vec<BvhNode>,
+}
+
+impl DropWith<Alloc<'_>> for ColliderData {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.triangles.drop_with(alloc);
+        self.vert_normals.drop_with(alloc);
+        self.face_normals.drop_with(alloc);
+        self.tri_order.drop_with(alloc);
+        self.nodes.drop_with(alloc);
+    }
+}
+
 /// Deterministic BVH triangle collider with exact closest-point + angle-weighted pseudonormal sign.
 pub struct MeshCollider<'a> {
-    // Bounds, leaf order and normals are derived from this snapshot. Rebuild to change geometry.
-    pub(crate) positions: Vec<Vec3, Alloc<'a>>,
-    pub(crate) triangles: Vec<[u32; 3], Alloc<'a>>,
-    /// Per-vertex angle-weighted pseudonormals.
-    vert_normals: Vec<Vec3, Alloc<'a>>,
-    /// Per-triangle face unit normals.
-    face_normals: Vec<Vec3, Alloc<'a>>,
-    /// Ordered triangle indices referenced by BVH leaves.
-    tri_order: Vec<u32, Alloc<'a>>,
-    nodes: Vec<BvhNode, Alloc<'a>>,
+    // One teardown grant for the immutable snapshot, shared by all six columns.
+    snapshot: crate::Storage<'a, ColliderData>,
     /// Optional smooth anatomical modesty bridge capsules/ellipsoids (for outer garments).
     pub modesty_enabled: bool,
     /// When `true` (used for single-sided already-draped inner cloth layers), only applies
@@ -80,12 +98,12 @@ pub struct MeshCollider<'a> {
 impl<'a> MeshCollider<'a> {
     /// Vertex positions used to build this BVH. Rebuild the collider to change geometry.
     pub fn positions(&self) -> &[Vec3] {
-        &self.positions
+        &self.snapshot.0.positions
     }
 
     /// Face indices into [`Self::positions`], in input order.
     pub fn triangles(&self) -> &[[u32; 3]] {
-        &self.triangles
+        &self.snapshot.0.triangles
     }
 
     /// Build a deterministic BVH collider from `positions` and `triangles`.
@@ -104,23 +122,19 @@ impl<'a> MeshCollider<'a> {
         if triangles.iter().any(|tri| tri.iter().any(|&i| idx(i) >= positions.len())) {
             return Err(ClothError::Invalid("collider triangle index"));
         }
-        let mut pos_copy = Vec::new_in(alloc);
-        for &p in positions {
-            push(&mut pos_copy, p)?;
-        }
-        let mut tri_copy = Vec::new_in(alloc);
-        for &t in triangles {
-            push(&mut tri_copy, t)?;
-        }
+        let mut pos_copy = crate::Scratch::new(alloc);
+        pos_copy.try_extend_from_slice(positions)?;
+        let mut tri_copy = crate::Scratch::new(alloc);
+        tri_copy.try_extend_from_slice(triangles)?;
         let n_verts = pos_copy.len();
         let n_tris = tri_copy.len();
 
-        let mut vert_normals = Vec::new_in(alloc);
+        let mut vert_normals = crate::Scratch::new(alloc);
         for _ in 0..n_verts {
             push(&mut vert_normals, Vec3::ZERO)?;
         }
-        let mut face_normals = Vec::new_in(alloc);
-        let mut tri_order = Vec::new_in(alloc);
+        let mut face_normals = crate::Scratch::new(alloc);
+        let mut tri_order = crate::Scratch::new(alloc);
         let mut centroids = crate::Scratch::new(alloc);
         let mut tri_boxes = crate::Scratch::new(alloc);
 
@@ -157,7 +171,7 @@ impl<'a> MeshCollider<'a> {
             *n = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
         }
 
-        let mut nodes = Vec::new_in(alloc);
+        let mut nodes = crate::Scratch::new(alloc);
         if n_tris > 0 {
             // Iterative (non-recursive, Blaze rule 18) top-down median-split BVH construction.
             let root_box = range_bounds(&tri_order, &tri_boxes, 0, n_tris)?;
@@ -214,13 +228,16 @@ impl<'a> MeshCollider<'a> {
             }
         }
 
+        let data = ColliderData {
+            positions: pos_copy.into_vec(),
+            triangles: tri_copy.into_vec(),
+            vert_normals: vert_normals.into_vec(),
+            face_normals: face_normals.into_vec(),
+            tri_order: tri_order.into_vec(),
+            nodes: nodes.into_vec(),
+        };
         Ok(Self {
-            positions: pos_copy,
-            triangles: tri_copy,
-            vert_normals,
-            face_normals,
-            tri_order,
-            nodes,
+            snapshot: crate::owned(data, alloc),
             modesty_enabled,
             is_open_sheet: false,
         })
@@ -239,11 +256,11 @@ impl<'a> MeshCollider<'a> {
 
     // Guard leaf lookups against accidental crate-internal changes to the snapshot.
     fn triangle(&self, ti: u32) -> Option<([u32; 3], Vec3, Vec3, Vec3)> {
-        let ids = *self.triangles.get(idx(ti))?;
+        let ids = *self.snapshot.0.triangles.get(idx(ti))?;
         let [i, j, k] = ids;
         let point = |id: u32| {
-            let p = *self.positions.get(idx(id))?;
-            (contact_point_valid(p) && idx(id) < self.vert_normals.len()).then_some(p)
+            let p = *self.snapshot.0.positions.get(idx(id))?;
+            (contact_point_valid(p) && idx(id) < self.snapshot.0.vert_normals.len()).then_some(p)
         };
         Some((ids, point(i)?, point(j)?, point(k)?))
     }
@@ -255,25 +272,25 @@ impl<'a> MeshCollider<'a> {
         p: Vec3,
         mut visit: impl FnMut(u32, [u32; 3], ClosestTrianglePoint, f64) -> Option<f64>,
     ) -> Option<()> {
-        if self.nodes.is_empty() {
+        if self.snapshot.0.nodes.is_empty() {
             return Some(());
         }
         let mut stack = [0usize; 64];
         let mut sp = 1usize;
         let mut cutoff = f64::INFINITY;
-        for _ in 0..self.nodes.len() {
+        for _ in 0..self.snapshot.0.nodes.len() {
             if sp == 0 {
                 break;
             }
             sp -= 1;
-            let node = self.nodes.get(*stack.get(sp)?)?;
+            let node = self.snapshot.0.nodes.get(*stack.get(sp)?)?;
             if box_dist_sq(node.bounds, p) >= cutoff {
                 continue;
             }
             if node.count > 0 {
                 let start = idx(node.first);
                 let end = start.checked_add(idx(node.count))?;
-                for &ti in self.tri_order.get(start..end)? {
+                for &ti in self.snapshot.0.tri_order.get(start..end)? {
                     let (ids, a, b, c) = self.triangle(ti)?;
                     let hit = triangle_hit(p, a, b, c);
                     let diff = p - hit.point;
@@ -285,8 +302,8 @@ impl<'a> MeshCollider<'a> {
             } else {
                 let left = idx(node.first);
                 let right = left.checked_add(1)?;
-                let dl = box_dist_sq(self.nodes.get(left)?.bounds, p);
-                let dr = box_dist_sq(self.nodes.get(right)?.bounds, p);
+                let dl = box_dist_sq(self.snapshot.0.nodes.get(left)?.bounds, p);
+                let dr = box_dist_sq(self.snapshot.0.nodes.get(right)?.bounds, p);
                 // Push farther child first. Visit the right child first on a tie.
                 let children = if dl < dr { [(right, dr), (left, dl)] } else { [(left, dl), (right, dr)] };
                 for (child, distance) in children {
@@ -310,8 +327,8 @@ impl<'a> MeshCollider<'a> {
         let mut best_closest = p;
         let mut best_pseudo = Vec3::new(0.0, 1.0, 0.0);
         let complete = self.visit_nearest(p, |ti, [ia, ib, ic], hit, d2| {
-            let face = *self.face_normals.get(idx(ti))?;
-            let normal = |id| self.vert_normals.get(idx(id)).copied();
+            let face = *self.snapshot.0.face_normals.get(idx(ti))?;
+            let normal = |id| self.snapshot.0.vert_normals.get(idx(id)).copied();
             best_pseudo = match hit.region {
                 TriangleRegion::Face => face,
                 TriangleRegion::VertA => normal(ia)?,
@@ -336,7 +353,7 @@ impl<'a> MeshCollider<'a> {
         // A point strictly outside the mesh's root AABB can never be inside the solid
         // (prevents open-top/non-watertight meshes like hollow boots from classifying vertices
         // hovering above the rim as deeply inside).
-        if self.nodes.first().is_some_and(|root| box_dist_sq(root.bounds, p) > 0.0) {
+        if self.snapshot.0.nodes.first().is_some_and(|root| box_dist_sq(root.bounds, p) > 0.0) {
             sign = 1.0;
         }
         if self.is_open_sheet {
@@ -373,7 +390,7 @@ impl<'a> MeshCollider<'a> {
     /// Find the closest `k` triangles/vertices for skin weight transfer (`k <= 8`).
     pub fn nearest_surface_samples(&self, p: Vec3, out: &mut [(u32, Vec3, [f64; 3], f64)]) -> usize {
         let cap = out.len().min(8);
-        if cap == 0 || self.nodes.is_empty() || !contact_point_valid(p) {
+        if cap == 0 || self.snapshot.0.nodes.is_empty() || !contact_point_valid(p) {
             return 0;
         }
         let mut count = 0usize;
@@ -420,16 +437,16 @@ pub struct UnifiedCollider<'a, 'm> {
 }
 
 impl<'a, 'm> UnifiedCollider<'a, 'm> {
-    pub fn query(&self, p: Vec3, cad_scratch: &mut Scratch<'_>) -> ContactQuery {
+    pub fn query(&self, p: Vec3, cad_scratch: &mut Scratch<'_>) -> Result<ContactQuery, AllocFailure> {
         let mut best = ContactQuery::absent(p);
         if !contact_point_valid(p) {
-            return best;
+            return Ok(best);
         }
         for (i, m) in self.meshes.iter().enumerate() {
             let mut q = m.query(p);
             let off = self.mesh_offsets.get(i).copied().unwrap_or(0.0);
             if !(off.abs() <= 1e60) {
-                return ContactQuery::absent(p);
+                return Ok(ContactQuery::absent(p));
             }
             q.signed_dist -= off;
             q.closest = q.closest + q.normal * off;
@@ -438,9 +455,9 @@ impl<'a, 'm> UnifiedCollider<'a, 'm> {
             }
         }
         for tape in self.cad_tapes.iter() {
-            let d = eval_point(tape, p, cad_scratch);
+            let d = eval_point(tape, p, cad_scratch)?;
             if d.abs() <= 1e60 && d < best.signed_dist {
-                let (_, g) = eval_grad(tape, p, cad_scratch);
+                let (_, g) = eval_grad(tape, p, cad_scratch)?;
                 let n = if contact_point_valid(g) {
                     g.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0))
                 } else {
@@ -449,7 +466,7 @@ impl<'a, 'm> UnifiedCollider<'a, 'm> {
                 best = ContactQuery { signed_dist: d, closest: p - n * d, normal: n };
             }
         }
-        best
+        Ok(best)
     }
 }
 

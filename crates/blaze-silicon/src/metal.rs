@@ -14,10 +14,13 @@ use core::ffi::c_void;
 
 #[cfg(any(target_os = "macos", test))]
 use core::sync::atomic::AtomicU64;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use blaze_core::lock::Lock;
 use bstd::int::Int;
+#[cfg(target_os = "macos")]
+use bstd::safety::FiniteF64;
+use bstd::safety::{Align, PublishedBool, SliceSafeExt};
 use bstd::vec::FixedVec;
 
 use crate::abi::{GpuAddr, Pod};
@@ -533,7 +536,7 @@ impl Drop for SyncLeases<'_> {
 pub struct MetalBuffer {
     buffer_id: u64,
     host_guards: AtomicI32,
-    unscoped_host_read_latch: AtomicBool,
+    unscoped_host_read_latch: PublishedBool,
     sync_gpu_inflight: AtomicU32,
     #[cfg(all(test, not(target_os = "macos")))]
     test_mapping: core::cell::UnsafeCell<[u32; 2]>,
@@ -804,7 +807,7 @@ impl MetalDevice {
         let inner = self.new_buffer_shared(byte_len)?;
         let align = core::mem::align_of::<T>();
         let ptr = inner.contents();
-        if ptr.addr() % align != 0 {
+        if !Align::new(align).is_some_and(|a| a.is_aligned(ptr.addr())) {
             return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
                 "Metal buffer pointer {:p} is not aligned to {align}",
                 ptr
@@ -824,7 +827,9 @@ impl MetalDevice {
             )));
         }
         let mut buf = self.new_typed_buffer::<T>(data.len())?;
-        buf.try_as_mut_slice()?.copy_from_slice(data);
+        buf.try_as_mut_slice()?.try_copy_from(data).map_err(|len| {
+            SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!("Metal upload: {len}")))
+        })?;
         Ok(buf)
     }
 
@@ -1738,10 +1743,13 @@ impl MetalInFlightCmd {
         let gpu_start: f64 = unsafe { msg0(cmd, sel(c"GPUStartTime")) };
         // SAFETY: `-GPUEndTime` returns `CFTimeInterval` (`f64` in `d0`).
         let gpu_end: f64 = unsafe { msg0(cmd, sel(c"GPUEndTime")) };
-        if !gpu_start.is_finite() || !gpu_end.is_finite() || gpu_start <= 0.0 || gpu_end < gpu_start {
+        let (Some(start), Some(end)) = (FiniteF64::new(gpu_start), FiniteF64::new(gpu_end)) else {
+            return Ok((host_elapsed_ns, None));
+        };
+        if start.get() <= 0.0 || end < start {
             return Ok((host_elapsed_ns, None));
         }
-        let Ok(elapsed) = core::time::Duration::try_from_secs_f64(gpu_end - gpu_start) else {
+        let Ok(elapsed) = core::time::Duration::try_from_secs_f64(end.get() - start.get()) else {
             return Ok((host_elapsed_ns, None));
         };
         let Ok(ns) = u64::try_from(elapsed.as_nanos()) else {
@@ -1821,7 +1829,7 @@ impl MetalBuffer {
         Ok(Self {
             buffer_id: next_buffer_id()?,
             host_guards: AtomicI32::new(0),
-            unscoped_host_read_latch: AtomicBool::new(false),
+            unscoped_host_read_latch: PublishedBool::new(false),
             sync_gpu_inflight: AtomicU32::new(0),
             raw: owned.into_raw(),
             contents_ptr: contents_void.cast::<u8>(),
@@ -1880,15 +1888,15 @@ impl MetalBuffer {
     }
 
     #[cfg(all(test, not(target_os = "macos")))]
-    pub(crate) fn test_buffer() -> Self {
-        Self {
-            buffer_id: next_buffer_id().expect("test buffer ID"),
+    pub(crate) fn test_buffer() -> Result<Self, SiliconError> {
+        Ok(Self {
+            buffer_id: next_buffer_id()?,
             host_guards: AtomicI32::new(0),
-            unscoped_host_read_latch: AtomicBool::new(false),
+            unscoped_host_read_latch: PublishedBool::new(false),
             sync_gpu_inflight: AtomicU32::new(0),
             test_mapping: core::cell::UnsafeCell::new([0; 2]),
             len_bytes: 8,
-        }
+        })
     }
 
     pub fn is_gpu_in_flight(&self) -> bool {
@@ -1903,7 +1911,7 @@ impl MetalBuffer {
 
     pub fn has_active_host_borrow(&self) -> bool {
         self.host_guards.load(Ordering::Acquire) != 0
-            || self.unscoped_host_read_latch.load(Ordering::Acquire)
+            || self.unscoped_host_read_latch.load()
     }
 
     pub(crate) fn is_host_mut_borrowed(&self) -> bool {
@@ -1922,7 +1930,7 @@ impl MetalBuffer {
     /// Exclusive access proves all references from as_slice have expired.
     /// Forgotten scoped guards remain counted, and GPU leases are unaffected.
     pub fn reclaim_for_gpu(&mut self) {
-        self.unscoped_host_read_latch.store(false, Ordering::Release);
+        self.unscoped_host_read_latch.store(false);
     }
 
     fn mapping<T: Pod>(&self) -> Result<(*mut T, usize), SiliconError> {
@@ -1933,7 +1941,7 @@ impl MetalBuffer {
         let ptr = self.contents().cast::<T>();
         if size == 0 || self.len_bytes == 0 || isize::try_from(self.len_bytes).is_err()
             || self.len_bytes % size != 0 || ptr.is_null()
-            || ptr.addr() % core::mem::align_of::<T>() != 0
+            || !Align::new(core::mem::align_of::<T>()).is_some_and(|a| a.is_aligned(ptr.addr()))
         {
             return Err(buffer_error("invalid Metal buffer element size, length or alignment"));
         }
@@ -2027,7 +2035,7 @@ impl MetalBuffer {
         if self.is_host_mut_borrowed() {
             return Err(buffer_error("Metal buffer exclusively borrowed"));
         }
-        self.unscoped_host_read_latch.store(true, Ordering::Release);
+        self.unscoped_host_read_latch.store(true);
         // SAFETY: mapping validated the initialized Pod extent and completion.
         // The latch excludes device and scoped host writes until &mut self.
         Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
@@ -2054,7 +2062,7 @@ impl MetalBuffer {
         // Touch only the latch after deriving ptr. In simulated buffers the
         // mapping is inline and reborrowing the whole buffer mutably could
         // invalidate that pointer.
-        self.unscoped_host_read_latch.store(false, Ordering::Release);
+        self.unscoped_host_read_latch.store(false);
         // SAFETY: mapping validated the initialized Pod extent and completion.
         // &mut self excludes other access and Pod writes preserve initialization.
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })

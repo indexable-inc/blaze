@@ -11,7 +11,7 @@ use blaze_cad_mesh::{
 };
 use blaze_deflate::{Level, Limits as InflateLimits, MAX_RATIO, crc32, inflate};
 
-use crate::tests::heap;
+use crate::tests::{discard, heap};
 use crate::*;
 
 #[test]
@@ -41,9 +41,9 @@ fn glb_preview_materials_keep_sparse_extensions_on_their_own_roles() {
     let scene = Scene { parts: &[], materials: &materials, .. };
     let limits = Limits::SHIPPED;
     let opts = GlbOpts { encoding: Encoding::Float, up: Up::Z, limits, alloc: heap(), scratch: heap() };
-    let bytes = glb(&scene, opts).unwrap();
+    let bytes = crate::guard(glb(&scene, opts).unwrap(), heap());
     let read = GlbReadOpts { up: Up::Z, limits, alloc: heap(), scratch: heap() };
-    let loaded = crate::glb_read::read_glb_with_materials(&bytes, read).unwrap();
+    let loaded = crate::guard(crate::glb_read::read_glb_with_materials(&bytes, read).unwrap(), heap());
     assert!(loaded.materials().eq(materials.iter().copied()));
 }
 
@@ -78,7 +78,7 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     let scene = Scene { parts: &parts, materials: &materials, .. };
     let limits = Limits::SHIPPED;
     let encoding = Encoding::Quantized { normals: NormalBits::Eight };
-    let bytes = glb(&scene, GlbOpts { encoding, up: Up::Y, limits, alloc: heap(), scratch: heap() }).unwrap();
+    let bytes = crate::guard(glb(&scene, GlbOpts { encoding, up: Up::Y, limits, alloc: heap(), scratch: heap() }).unwrap(), heap());
     // Inspect the encoded direction independently of our reader. The BIN starts with three
     // 8-byte positions and three 4-byte normals. Applying the node scale must recover T.
     let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
@@ -88,7 +88,7 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     assert!((4.0 * tx / ty - 0.75).abs() < 1e-6);
 
     let opts = GlbReadOpts { up: Up::Y, limits, alloc: heap(), scratch: heap() };
-    let loaded = read_glb(&bytes, opts).unwrap();
+    let loaded = crate::guard(read_glb(&bytes, opts).unwrap(), heap());
     let mesh = loaded.parts[0].mesh.as_ref().unwrap().view();
     assert_eq!(mesh.colours().unwrap(), &colours[..]);
     for &[x, y, z, w] in mesh.tangents().unwrap() {
@@ -101,12 +101,12 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     assert!(!json.contains("\"alphaMode\":\"BLEND\""));
     let mut bad_tangent = bytes.to_vec();
     bad_tangent[at + 12..at + 16].fill(0);
-    assert!(matches!(read_glb(&bad_tangent, opts), Err(GlbReadError::BadMesh { .. })));
+    assert!(matches!(discard(read_glb(&bad_tangent, opts)), Err(GlbReadError::BadMesh { .. })));
     let material_key = "\"material\":";
     let material_at = 20 + json.find(material_key).unwrap();
     let mut implicit = bytes.to_vec();
     implicit[material_at + 1] = b'X';
-    let implicit = read_glb(&implicit, opts).unwrap();
+    let implicit = crate::guard(read_glb(&implicit, opts).unwrap(), heap());
     assert_eq!(implicit.materials.len(), 2);
     assert_eq!(implicit.parts[0].mesh.as_ref().unwrap().view().roles(), &[MaterialRole(1)]);
     assert_eq!(implicit.materials[0].metallic, 0.0);
@@ -114,7 +114,7 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     assert_eq!(implicit.materials[1].textures, MaterialTextures::NONE);
     let mut bad_index = bytes.to_vec();
     bad_index[material_at + material_key.len()] = b'1';
-    assert!(matches!(read_glb(&bad_index, opts), Err(GlbReadError::OutOfRange { .. })));
+    assert!(matches!(discard(read_glb(&bad_index, opts)), Err(GlbReadError::OutOfRange { .. })));
 
     // A reflected child can have the same name but cannot be folded as a positive grid.
     let key = "\"scale\":[";
@@ -123,19 +123,19 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     let mut reflected = bytes.to_vec();
     reflected[20 + first..20 + end].fill(b' ');
     reflected[20 + first..22 + first].copy_from_slice(b"-1");
-    let reflected = read_glb(&reflected, opts).unwrap();
+    let reflected = crate::guard(read_glb(&reflected, opts).unwrap(), heap());
     assert_eq!(reflected.parts.len(), 2);
     assert!(reflected.world_matrix(1).det() < 0.0);
 
     let mut unsupported = bytes.to_vec();
     let extension = json.rfind("KHR_mesh_quantization").unwrap();
     unsupported[20 + extension] = b'X';
-    assert!(matches!(read_glb(&unsupported, opts), Err(GlbReadError::InvalidStructure { .. })));
+    assert!(matches!(discard(read_glb(&unsupported, opts)), Err(GlbReadError::InvalidStructure { .. })));
 
     let mut invalid = bytes.to_vec();
     let factor = "\"roughnessFactor\":";
     invalid[20 + json.find(factor).unwrap() + factor.len()] = b'2';
-    assert!(matches!(read_glb(&invalid, opts), Err(GlbReadError::InvalidStructure { .. })));
+    assert!(matches!(discard(read_glb(&invalid, opts)), Err(GlbReadError::InvalidStructure { .. })));
 }
 
 /// Build an exact verified closed box mesh `[0..dx] x [0..dy] x [0..dz]` in metres.
@@ -267,8 +267,8 @@ fn step_analytic_primitives_all_five_surfaces_and_units() {
     for (name, prim, expected_entity) in primitives {
         for unit in [StepUnit::Millimeter, StepUnit::Meter, StepUnit::Inch] {
             let write = || step_primitive(prim, step_opts(unit, name));
-            let a = write().expect("step_primitive");
-            let b = write().expect("step_primitive repeat");
+            let a = crate::guard(write().expect("step_primitive"), heap());
+            let b = crate::guard(write().expect("step_primitive repeat"), heap());
             assert_eq!(a.as_slice(), b.as_slice(), "STEP output must be bit-identical");
 
             let text = assert_valid_step_ap214(&a);
@@ -291,7 +291,7 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
 
-    let tet_stp = step_mesh(&tet_v, step_opts(StepUnit::Millimeter, "tetra")).expect("step_mesh tet");
+    let tet_stp = crate::guard(step_mesh(&tet_v, step_opts(StepUnit::Millimeter, "tetra")).expect("step_mesh tet"), heap());
     let text = assert_valid_step_ap214(&tet_stp);
     assert_eq!(text.matches("VERTEX_POINT(").count(), 4);
     assert_eq!(text.matches("EDGE_CURVE(").count(), 6);
@@ -317,7 +317,7 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
         },
         StepNamedShape { name: "housing", shape: StepShape::Mesh(&cube_v) },
     ];
-    let asm = step(&shapes, step_opts(StepUnit::Millimeter, "assembly")).expect("step assembly");
+    let asm = crate::guard(step(&shapes, step_opts(StepUnit::Millimeter, "assembly")).expect("step assembly"), heap());
     let asm_text = assert_valid_step_ap214(&asm);
     assert_eq!(asm_text.matches("MANIFOLD_SOLID_BREP(").count(), 3);
     assert!(asm_text.contains("CYLINDRICAL_SURFACE("));
@@ -327,18 +327,18 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
 
 #[test]
 fn step_refuses_invalid_inputs() {
-    assert_eq!(step(&[], step_opts(StepUnit::Millimeter, "x")), Err(StepError::EmptyShapes));
+    assert_eq!(discard(step(&[], step_opts(StepUnit::Millimeter, "x"))), Err(StepError::EmptyShapes));
     for (name, primitive) in [
         ("c", StepPrimitive::Cone { axis: StepAxis::STANDARD, bottom_radius: 0.01, top_radius: 0.01, height: 0.02 }),
         ("t", StepPrimitive::Torus { axis: StepAxis::STANDARD, major_radius: 0.005, minor_radius: 0.01 }),
     ] {
         assert!(matches!(
-            step_primitive(primitive, step_opts(StepUnit::Millimeter, name)),
+            discard(step_primitive(primitive, step_opts(StepUnit::Millimeter, name))),
             Err(StepError::InvalidPrimitive { shape: 0, .. })
         ));
     }
     assert!(matches!(
-        step_primitive(
+        discard(step_primitive(
             StepPrimitive::Sphere { center: [0.0; 3], radius: 0.01 },
             StepOpts {
                 name: "s",
@@ -348,7 +348,7 @@ fn step_refuses_invalid_inputs() {
                 alloc: heap(),
                 scratch: heap(),
             },
-        ),
+        )),
         Err(StepError::TooLarge { .. })
     ));
 }
@@ -454,8 +454,8 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
         let write = || {
             threemf(&parts, ThreeMfOpts { compression, ..threemf_opts(ThreeMfUnit::Millimeter, "AMS Dual Plate") })
         };
-        let a = write().expect("threemf");
-        let b = write().expect("threemf repeat");
+        let a = crate::guard(write().expect("threemf"), heap());
+        let b = crate::guard(write().expect("threemf repeat"), heap());
         assert_eq!(a.as_slice(), b.as_slice(), "3MF archive must be bit-identical");
 
         let entries = parse_and_verify_zip(&a);
@@ -482,18 +482,18 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
 fn threemf_inch_and_error_cases() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
-    let zip = threemf_mesh(&tet_v, threemf_opts(ThreeMfUnit::Inch, "Inch Part")).expect("threemf inch");
+    let zip = crate::guard(threemf_mesh(&tet_v, threemf_opts(ThreeMfUnit::Inch, "Inch Part")).expect("threemf inch"), heap());
     let entries = parse_and_verify_zip(&zip);
     let model = core::str::from_utf8(&entries[2].data).unwrap();
     assert!(model.contains("unit=\"inch\""));
 
-    assert_eq!(threemf(&[], threemf_opts(ThreeMfUnit::Millimeter, "")), Err(ThreeMfError::EmptyParts));
+    assert_eq!(discard(threemf(&[], threemf_opts(ThreeMfUnit::Millimeter, ""))), Err(ThreeMfError::EmptyParts));
     let singular = Matrix { linear: [[0.0; 3]; 3], translation: [0.0; 3] };
     assert_eq!(
-        threemf(
+        discard(threemf(
             &[ThreeMfPart { name: "bad", mesh: &tet_v, color: None, role_colors: &[], transform: Some(singular) }],
             threemf_opts(ThreeMfUnit::Millimeter, ""),
-        ),
+        )),
         Err(ThreeMfError::SingularTransform { part: 0 })
     );
 }
@@ -524,8 +524,8 @@ fn obj_roundtrip_verified_mesh_and_materials() {
                 ObjOpts { title: "Chassis Test", unit, mtllib: "chassis.mtl", limits: Limits::SHIPPED, alloc: heap(), .. },
             )
         };
-        let bytes_a = write().expect("obj write");
-        let bytes_b = write().expect("obj write repeat");
+        let bytes_a = crate::guard(write().expect("obj write"), heap());
+        let bytes_b = crate::guard(write().expect("obj write repeat"), heap());
         assert_eq!(bytes_a.as_slice(), bytes_b.as_slice(), "OBJ export must be bit-identical");
 
         let text = core::str::from_utf8(&bytes_a).unwrap();
@@ -533,7 +533,7 @@ fn obj_roundtrip_verified_mesh_and_materials() {
         assert!(text.contains("usemtl anodized_black\n"));
         assert!(text.contains("usemtl brushed_steel\n"));
 
-        let loaded = read_obj(&bytes_a, obj_read_opts(unit)).expect("obj read");
+        let loaded = crate::guard(read_obj(&bytes_a, obj_read_opts(unit)).expect("obj read"), heap());
         assert_eq!(loaded.corners.len(), 12);
         assert_eq!(loaded.role_count, 2);
 
@@ -560,30 +560,30 @@ vt 0 1\r\n\
 vn 0 0 1\r\n\
 f -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1\r\n";
 
-    let loaded = read_obj(quad_obj, obj_read_opts(ObjUnit::Meter)).expect("read quad obj");
+    let loaded = crate::guard(read_obj(quad_obj, obj_read_opts(ObjUnit::Meter)).expect("read quad obj"), heap());
     assert_eq!(loaded.corners.len(), 2, "quad fan-triangulates to 2 triangles");
     assert!(loaded.corner_uvs[0].is_some());
     assert!(loaded.corner_normals[0].is_some());
 
     // Error handling: zero index, out of range, degenerate face, NaN, oversized.
     assert_eq!(
-        read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", obj_read_opts(ObjUnit::Meter)).unwrap_err(),
+        discard(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", obj_read_opts(ObjUnit::Meter))).unwrap_err(),
         ObjReadError::ZeroIndex { line: 4 }
     );
     assert!(matches!(
-        read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n", obj_read_opts(ObjUnit::Meter)),
+        discard(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n", obj_read_opts(ObjUnit::Meter))),
         Err(ObjReadError::IndexOutOfRange { line: 4, index: 99, len: 3 })
     ));
     assert_eq!(
-        read_obj(b"v 0 0 0\nv 1 0 0\nf 1 2\n", obj_read_opts(ObjUnit::Meter)).unwrap_err(),
+        discard(read_obj(b"v 0 0 0\nv 1 0 0\nf 1 2\n", obj_read_opts(ObjUnit::Meter))).unwrap_err(),
         ObjReadError::DegenerateFace { line: 3, corners: 2 }
     );
     assert_eq!(
-        read_obj(b"v NaN 0 0\n", obj_read_opts(ObjUnit::Meter)).unwrap_err(),
+        discard(read_obj(b"v NaN 0 0\n", obj_read_opts(ObjUnit::Meter))).unwrap_err(),
         ObjReadError::BadFloat { line: 1 }
     );
     assert!(matches!(
-        read_obj(quad_obj, ObjReadOpts { max_triangles: 1, ..obj_read_opts(ObjUnit::Meter) }),
+        discard(read_obj(quad_obj, ObjReadOpts { max_triangles: 1, ..obj_read_opts(ObjUnit::Meter) })),
         Err(ObjReadError::TooManyTriangles { triangles: 2, most: 1 })
     ));
 }
@@ -603,12 +603,12 @@ fn stl_binary_and_ascii_roundtrip() {
     let orig_props = mass_properties(&cube_v);
 
     for unit in [StlUnit::Millimetres, StlUnit::Metres] {
-        let bin = stl(
+        let bin = crate::guard(stl(
             &cube_v,
             StlOpts { title: "cube", unit, limits: Limits::SHIPPED, alloc: heap() },
         )
-        .expect("binary stl write");
-        let loaded = read_stl(&bin, stl_read_opts(unit)).expect("binary stl read");
+        .expect("binary stl write"), heap());
+        let loaded = crate::guard(read_stl(&bin, stl_read_opts(unit)).expect("binary stl read"), heap());
         assert_eq!(loaded.format, StlFormat::Binary);
         assert_eq!(loaded.corners.len(), 12);
 
@@ -619,13 +619,13 @@ fn stl_binary_and_ascii_roundtrip() {
     }
 
     // Binary STL whose 80-byte header starts with "solid " must STILL decode as Binary!
-    let mut tricky_bin = stl(
+    let mut tricky_bin = crate::guard(stl(
         &cube_v,
         StlOpts { title: "tricky", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() },
     )
-    .expect("stl write");
+    .expect("stl write"), heap());
     tricky_bin[0..6].copy_from_slice(b"solid ");
-    let loaded_tricky = read_stl(&tricky_bin, stl_read_opts(StlUnit::Metres)).expect("tricky binary stl");
+    let loaded_tricky = crate::guard(read_stl(&tricky_bin, stl_read_opts(StlUnit::Metres)).expect("tricky binary stl"), heap());
     assert_eq!(loaded_tricky.format, StlFormat::Binary);
     assert_eq!(loaded_tricky.corners.len(), 12);
 
@@ -661,7 +661,7 @@ fn stl_binary_and_ascii_roundtrip() {
   endfacet\r\n\
 endsolid tetra\r\n";
 
-    let loaded_ascii = read_stl(ascii, stl_read_opts(StlUnit::Millimetres)).expect("ascii stl read");
+    let loaded_ascii = crate::guard(read_stl(ascii, stl_read_opts(StlUnit::Millimetres)).expect("ascii stl read"), heap());
     assert_eq!(loaded_ascii.format, StlFormat::Ascii);
     assert_eq!(loaded_ascii.corners.len(), 4);
 
@@ -675,28 +675,28 @@ endsolid tetra\r\n";
 #[test]
 fn stl_reader_rejects_corrupt_and_oversized() {
     assert!(matches!(
-        read_stl_binary(b"short", stl_read_opts(StlUnit::Metres)),
+        discard(read_stl_binary(b"short", stl_read_opts(StlUnit::Metres))),
         Err(StlReadError::Truncated { want: 84, got: 5 })
     ));
     let mut bad_len = vec![0u8; 84];
     bad_len[80..84].copy_from_slice(&5u32.to_le_bytes());
     assert_eq!(
-        read_stl_binary(&bad_len, stl_read_opts(StlUnit::Metres)).unwrap_err(),
+        discard(read_stl_binary(&bad_len, stl_read_opts(StlUnit::Metres))).unwrap_err(),
         StlReadError::LengthMismatch { declared: 5, actual_bytes: 84 }
     );
     assert_eq!(
-        read_stl_ascii(
+        discard(read_stl_ascii(
             b"solid broken\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nendloop\nendfacet\nendsolid\n",
             stl_read_opts(StlUnit::Metres),
-        )
+        ))
         .unwrap_err(),
         StlReadError::Syntax { line: 5, expected: "vertex" }
     );
     assert!(matches!(
-        read_stl_ascii(
+        discard(read_stl_ascii(
             b"solid empty\nendsolid empty\n",
             stl_read_opts(StlUnit::Metres),
-        ),
+        )),
         Err(StlReadError::Empty)
     ));
 }
@@ -717,8 +717,8 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     let write = || {
         blueprint(&prism_v, blueprint_opts(BlueprintUnit::Millimeter, "Bracket <A&B>\u{fffe}\u{ffff}X"))
     };
-    let svg_a = write().expect("blueprint mm");
-    let svg_b = write().expect("blueprint mm repeat");
+    let svg_a = crate::guard(write().expect("blueprint mm"), heap());
+    let svg_b = crate::guard(write().expect("blueprint mm repeat"), heap());
     assert_eq!(svg_a.as_slice(), svg_b.as_slice(), "Blueprint SVG must be bit-identical on double emit");
 
     let text = core::str::from_utf8(&svg_a).expect("blueprint utf8");
@@ -749,11 +749,11 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     assert!(text.contains(">12</text>"));
 
     // Imperial inches mode.
-    let svg_in = blueprint(
+    let svg_in = crate::guard(blueprint(
         &prism_v,
         blueprint_opts(BlueprintUnit::Inch, "Imperial Block"),
     )
-    .expect("blueprint inch");
+    .expect("blueprint inch"), heap());
     let text_in = core::str::from_utf8(&svg_in).unwrap();
     assert!(text_in.contains("IMPERIAL INCHES"));
     assert!(text_in.contains("in^3"));
@@ -761,11 +761,11 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
 
     // Refusals.
     assert_eq!(
-        blueprint(&prism_v, BlueprintOpts { crease_cos: 1.5, ..blueprint_opts(BlueprintUnit::Millimeter, "bad") }),
+        discard(blueprint(&prism_v, BlueprintOpts { crease_cos: 1.5, ..blueprint_opts(BlueprintUnit::Millimeter, "bad") })),
         Err(BlueprintError::BadCreaseThreshold)
     );
     assert!(matches!(
-        blueprint(&prism_v, BlueprintOpts { max_bytes: 100, ..blueprint_opts(BlueprintUnit::Millimeter, "cap") }),
+        discard(blueprint(&prism_v, BlueprintOpts { max_bytes: 100, ..blueprint_opts(BlueprintUnit::Millimeter, "cap") })),
         Err(BlueprintError::TooLarge { .. })
     ));
 }

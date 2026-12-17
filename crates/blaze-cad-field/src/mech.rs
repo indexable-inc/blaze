@@ -131,7 +131,7 @@ fn push_polar(pts: &mut Vec<Point2>, r_m: f64, theta: f64, kind: NodeKind, name:
     if !crate::placement::fits_grid(x * 1e9) || !crate::placement::fits_grid(y * 1e9) {
         return Err(CadError::argument(kind, name, "radius", Value::Ratio(r_m), "profile points within the nanometre grid"));
     }
-    pts.push([Length::m(x), Length::m(y)]);
+    pts.try_push([Length::m(x), Length::m(y)]).map_err(|err| err.why)?;
     Ok(())
 }
 
@@ -242,7 +242,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let Ok(cap) = usize::try_from(est_total) else {
             return Err(bad("teeth", Value::Count(est_total), "addressable gear polygon"));
         };
-        let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap) };
+        let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap)? };
         let samples = o.samples_per_flank;
         let samples_f = f64::from(samples);
 
@@ -391,7 +391,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if !crate::placement::fits_grid(major_m * 1e9) {
             return Err(bad("major_r", Value::Length(o.major_r), "a sampled radius within the nanometre grid"));
         }
-        let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap) };
+        let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap)? };
 
         for k in 0..n {
             let frac = f64::from(k) / n_f;
@@ -492,11 +492,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         // Extrude every hole cutter strictly past both caps to avoid coplanar z-fighting.
         let cut_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000))
             .ok_or_else(|| CadError::argument(kind, o.name, "height", Value::Length(o.height), "room for extended hole cutters"))?);
-        let mut hole_solids = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(p.holes.len()) };
+        let mut hole_solids = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(p.holes.len())? };
         for hole_profile in p.holes {
             let hp = self.profile(ProfileOpts { profile: *hole_profile, name: None })?;
             let hs = self.extrude(hp, ExtrudeOpts { height: cut_h, name: None })?;
-            with alloc = self.alloc() { hole_solids.push(hs) };
+            with alloc = self.alloc() { hole_solids.try_push(hs).map_err(|err| err.why)? };
         }
         let holes_union = self.union_all(&hole_solids)?;
         self.difference(outer_solid, holes_union)

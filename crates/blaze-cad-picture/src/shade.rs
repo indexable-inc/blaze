@@ -221,10 +221,10 @@ pub(crate) fn compute_ao(
     strength: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> f64 {
+) -> Result<f64, PictureError> {
     let strength = strength.clamp(0.0, 1.0);
     if steps == 0 || !(strength > 0.0) {
-        return 1.0;
+        return Ok(1.0);
     }
     let max_dist = (scene_diag * 0.08).max(eps * 8.0);
     let mut occ = 0.0;
@@ -235,12 +235,12 @@ pub(crate) fn compute_ao(
         let frac = f64::from(i) / n_steps;
         let h = (max_dist * frac).max(eps * 2.0 * f64::from(i));
         if !h.is_finite() || h < LEAST_STEP {
-            return 1.0;
+            return Ok(1.0);
         }
         stats.points = stats.points.saturating_add(1);
-        let d = eval_point(full_tape, p + n * h, sc);
+        let d = eval_point(full_tape, p + n * h, sc)?;
         if d.is_nan() {
-            return 1.0;
+            return Ok(1.0);
         }
         let deficit = (h - d.clamp(0.0, h)) / h;
         occ += weight * deficit;
@@ -248,7 +248,7 @@ pub(crate) fn compute_ao(
         weight *= 0.5;
     }
     let ao_raw = if weight_sum > 0.0 { 1.0 - (1.5 * occ / weight_sum).clamp(0.0, 1.0) } else { 1.0 };
-    (1.0 - strength) + strength * ao_raw.clamp(0.0, 1.0)
+    Ok((1.0 - strength) + strength * ao_raw.clamp(0.0, 1.0))
 }
 
 /// Deterministic soft SDF shadow marching toward `light_dir` (Aaltonen / IQ improved penumbra),
@@ -266,27 +266,27 @@ pub(crate) fn compute_shadow(
     strength: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> f64 {
+) -> Result<f64, PictureError> {
     let strength = strength.clamp(0.0, 1.0);
     if max_steps == 0 || !(strength > 0.0) || !(softness > 0.0) {
-        return 1.0;
+        return Ok(1.0);
     }
     // Back-facing surfaces receive zero key diffuse anyway; skip shadow marching.
     if n.dot(light_dir) <= 0.0 {
-        return 1.0 - strength;
+        return Ok(1.0 - strength);
     }
     let bias = (eps * 3.0).max(scene_diag * 1e-4);
     if !bias.is_finite() || bias < LEAST_STEP {
-        return 1.0;
+        return Ok(1.0);
     }
     let p_start = p + n * bias;
     let Some((_, t_max)) = slab(bounds, p_start, light_dir) else {
-        return 1.0;
+        return Ok(1.0);
     };
     let min_step = (scene_diag * 1e-4).max(eps).max(LEAST_STEP);
     let mut t_s = (eps * 2.0).max(scene_diag * 1e-4);
     if t_s >= t_max {
-        return 1.0;
+        return Ok(1.0);
     }
     let mut res = 1.0f64;
     let mut ph = 1e20f64;
@@ -295,7 +295,7 @@ pub(crate) fn compute_shadow(
             break;
         }
         stats.points = stats.points.saturating_add(1);
-        let h = eval_point(full_tape, p_start + light_dir * t_s, sc);
+        let h = eval_point(full_tape, p_start + light_dir * t_s, sc)?;
         if !h.is_finite() {
             break;
         }
@@ -327,7 +327,7 @@ pub(crate) fn compute_shadow(
         ph = h;
         t_s += h.max(min_step);
     }
-    (1.0 - strength) + strength * res.clamp(0.0, 1.0)
+    Ok((1.0 - strength) + strength * res.clamp(0.0, 1.0))
 }
 
 /// Shade a hit point into an RGBA `[0, 1]` sample (in linear space if `ctx.linear_blend`, else display space).
@@ -342,8 +342,8 @@ pub(crate) fn shade_hit_sample(
     eps: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> [f64; 4] {
-    match o.mode {
+) -> Result<[f64; 4], PictureError> {
+    Ok(match o.mode {
         RenderMode::Normals => [
             (n.x * 0.5 + 0.5).clamp(0.0, 1.0),
             (n.y * 0.5 + 0.5).clamp(0.0, 1.0),
@@ -361,10 +361,10 @@ pub(crate) fn shade_hit_sample(
         RenderMode::Zebra(zebra) => shade_zebra(cam, dir, n, &zebra),
         RenderMode::Shaded => match o.shading {
             Shading::Classic => shade_classic(ctx, ctx.base_norm, n),
-            Shading::Studio(studio) => shade_studio(full_tape, cam, ctx, &studio, p, dir, n, eps, sc, stats),
-            Shading::Pbr(_) => shade_studio(full_tape, cam, ctx, &StudioOpts::DEFAULT, p, dir, n, eps, sc, stats),
+            Shading::Studio(studio) => shade_studio(full_tape, cam, ctx, &studio, p, dir, n, eps, sc, stats)?,
+            Shading::Pbr(_) => shade_studio(full_tape, cam, ctx, &StudioOpts::DEFAULT, p, dir, n, eps, sc, stats)?,
         },
-    }
+    })
 }
 
 pub(super) fn shade_classic(ctx: &ShadeContext, base: [f64; 3], n: Vec3) -> [f64; 4] {
@@ -394,9 +394,9 @@ fn shade_studio(
     eps: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> [f64; 4] {
+) -> Result<[f64; 4], PictureError> {
     let v = dir * -1.0;
-    let ao = compute_ao(full_tape, p, n, eps, ctx.scene_diag, studio.ao_steps, studio.ao_strength, sc, stats);
+    let ao = compute_ao(full_tape, p, n, eps, ctx.scene_diag, studio.ao_steps, studio.ao_strength, sc, stats)?;
     let shadow = compute_shadow(
         full_tape,
         &ctx.bounds,
@@ -410,7 +410,7 @@ fn shade_studio(
         studio.shadow_strength,
         sc,
         stats,
-    );
+    )?;
 
     let albedo = if studio.srgb { ctx.base_linear } else { ctx.base_norm };
     let light = StudioLight {
@@ -435,7 +435,7 @@ fn shade_studio(
         }
         *dst = col.clamp(0.0, 1.0);
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]

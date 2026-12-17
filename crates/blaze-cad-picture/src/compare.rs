@@ -6,10 +6,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::shade::quantize;
-use crate::{MAX_FRAME_PIXELS, Picture, PictureError, PictureStats};
+use crate::{MAX_FRAME_PIXELS, Picture, PictureBuffers, PictureError};
 
 /// Crisp border thickness in pixels drawn around each panel in [`compose_side_by_side`] and
 /// [`compose_grid`], leaving 100% of every panel's own pixels untouched.
@@ -61,8 +61,8 @@ pub fn diff_pictures<'a>(
         return Err(PictureError::DimensionMismatch { left: (w, h), right: (w, h) });
     }
 
-    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(needed_bytes, alloc)?;
-    let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, alloc)?;
+    let mut heatmap = Picture::reserve(w, h, n, alloc)?;
+    let PictureBuffers { pixels, depth } = &mut heatmap.buffers.0;
 
     let amp = if amplify.is_finite() && amplify > 0.0 { amplify } else { 1.0 };
     let mut sq_sum = 0.0f64;
@@ -104,14 +104,13 @@ pub fn diff_pictures<'a>(
             [quantize(0.08 + 0.10 * luma), quantize(0.10 + 0.12 * luma), quantize(0.14 + 0.15 * luma), 255]
         };
 
-        pixels.try_extend_from_slice(&rgba)?;
+        with alloc = alloc { pixels.try_extend_from_slice(&rgba) }?;
         let d = current.depth.get(i).copied().unwrap_or(f64::INFINITY);
-        depth.try_push(d).map_err(|r| r.why)?;
+        with alloc = alloc { depth.try_push(d) }.map_err(|r| r.why)?;
     }
 
     let rms_error = blaze_math::sqrt((sq_sum / count).max(0.0));
     let changed_fraction = f64::from(changed_pixels) / count;
-    let heatmap = Picture { width: w, height: h, pixels, depth, stats: PictureStats::default() };
 
     Ok(PictureDiff { rms_error, max_channel_delta, changed_pixels: u64::from(changed_pixels), total_pixels, changed_fraction, heatmap })
 }
@@ -211,7 +210,6 @@ pub fn compose_grid<'a>(
     let out_w = u32::try_from(total_w)?;
     let out_h = u32::try_from(total_h)?;
     let n = crate::frame_pixels(out_w, out_h, MAX_FRAME_PIXELS)?;
-    let n_bytes = n * 4;
 
     // Recomputing each column width per cell costs rows² scans for a single column.
     let mut widths = crate::work_vec(crate::idx(cols_eff), alloc)?;
@@ -219,11 +217,13 @@ pub fn compose_grid<'a>(
         with alloc = alloc { widths.try_push(col_width(c)) }.map_err(|r| r.why)?;
     }
 
-    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_bytes, alloc)?;
-    let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, alloc)?;
-    for _ in 0..n {
-        pixels.try_extend_from_slice(&background)?;
-        depth.try_push(f64::INFINITY).map_err(|r| r.why)?;
+    let mut picture = Picture::reserve(out_w, out_h, n, alloc)?;
+    let PictureBuffers { pixels, depth } = &mut picture.buffers.0;
+    with alloc = alloc {
+        depth.try_resize(n, f64::INFINITY)?;
+        for _ in 0..n {
+            pixels.try_extend_from_slice(&background)?;
+        }
     }
 
     // Crisp contrasting 1 px border colour derived deterministically from background luminance.
@@ -256,12 +256,12 @@ pub fn compose_grid<'a>(
                 let y_top = iy - PANEL_BORDER_PX;
                 let y_bot = iy + panel.height;
                 for x in x_left..=x_right {
-                    set_px(&mut pixels, x, y_top)?;
-                    set_px(&mut pixels, x, y_bot)?;
+                    set_px(pixels, x, y_top)?;
+                    set_px(pixels, x, y_bot)?;
                 }
                 for y in iy..y_bot {
-                    set_px(&mut pixels, x_left, y)?;
-                    set_px(&mut pixels, x_right, y)?;
+                    set_px(pixels, x_left, y)?;
+                    set_px(pixels, x_right, y)?;
                 }
 
                 // Copy panel pixels and depths verbatim.
@@ -281,5 +281,5 @@ pub fn compose_grid<'a>(
         cell_y = cell_y.saturating_add(rh).saturating_add(border2).saturating_add(gap_px);
     }
 
-    Ok(Picture { width: out_w, height: out_h, pixels, depth, stats: PictureStats::default() })
+    Ok(picture)
 }

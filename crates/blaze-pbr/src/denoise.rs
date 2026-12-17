@@ -12,8 +12,6 @@
 
 use blaze_math::{exp, pow};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
-#[cfg(test)]
-use blaze_own::Vec;
 
 use crate::bloom::frame_size;
 use crate::tonemap::radiance;
@@ -292,13 +290,10 @@ mod tests {
         let h = heap().alloc();
         let w = 5u32;
         let ht = 5u32;
-        let n = (w * ht) as usize;
-        let mut hdr = Vec::from_elem_in([0.2, 0.2, 0.2], n, h);
-        let mut gbuf = Vec::from_elem_in(
-            GBufferPixel { albedo: [0.5; 3], normal: [0.0, 0.0, 1.0], depth: 2.0, preserve: 0.0 },
-            n,
-            h,
-        );
+        let mut hdr = [[0.2; 3]; 25];
+        let mut gbuf = [GBufferPixel {
+            albedo: [0.5; 3], normal: [0.0, 0.0, 1.0], depth: 2.0, preserve: 0.0,
+        }; 25];
         // Isolated firefly at center (2, 2) and sky pixel at (0, 0).
         hdr[12] = [20.0, 20.0, 20.0];
         hdr[0] = [5.0, 6.0, 7.0];

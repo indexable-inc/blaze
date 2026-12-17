@@ -101,7 +101,7 @@ pub struct Verified<'a> {
 impl<'a> Verified<'a> {
     /// Recover the exact position indices used by the verifier for solid formats
     /// that require shared indices across shading and UV seams.
-    pub fn spots<'s>(&self, scratch: Alloc<'s>) -> Result<crate::Spots<'s>, AllocFailure> {
+    pub fn spots<'s>(&self, scratch: Alloc<'s>) -> Result<crate::Spots, AllocFailure> {
         spots(self.view.positions(), scratch)
     }
 
@@ -158,7 +158,7 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
     if triangles == 0 {
         return Err(Defect::Empty);
     }
-    let spots = spots(view.positions(), scratch)?;
+    let spots = crate::vecs::guard(spots(view.positions(), scratch)?, scratch);
     let spot = &spots.of_vertex;
     let tris = view.triangles();
     for (t, tri) in tris.iter().enumerate() {
@@ -200,7 +200,7 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
         }
     }
     fans(&view, spot, &spots.first, &halves, scratch)?;
-    let components = components_from(&halves, triangles, scratch)?;
+    let components = crate::vecs::guard(components_from(&halves, triangles, scratch)?, scratch);
     // Use each shell's own first corner as origin. A distant shell (or an unused vertex)
     // must not erase this shell's dimensions when we subtract the origin.
     let mut volumes = filled(at(components.count), (u32::MAX, 0.0f64), scratch)?;

@@ -104,7 +104,7 @@
 
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Heap4};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Heap4};
 
 use blaze_units::Length;
 
@@ -113,7 +113,7 @@ use crate::check::{CheckOpts, Defect, Verified};
 use crate::feature::{FeatureProtect, FeatureZone};
 use crate::geom::{D3, M3, P3, add, cross, distance, dot, length, length_up, narrow, plus_zeros, scale, solve3, sqrt, sub, tri_normal, unit, wide};
 use crate::ids::{MaterialRole, PartId, TriId, VertexId, VertexPair};
-use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::DecimatePlant;
 use crate::shade::{ShadeError, ShadeOpts, shade};
 use crate::vecs::{V, at, counting, edge_runs, extend, filled, halves, len32, push, spots};
@@ -472,10 +472,18 @@ struct Work<'s, 'v> {
 }
 
 /// The candidate queue, with the counter only the planted tie-break reads.
-struct Queue<'s, P> {
-    heap: Heap4<Cand, Alloc<'s>>,
+#[blaze::linear]
+struct Queue<P> {
+    heap: Heap4<Cand>,
     pushed: u64,
     plant: P,
+}
+
+impl<P> DropWith<Alloc<'_>> for Queue<P> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.heap.drop_with(alloc);
+    }
 }
 
 /// The scratch lists a step reuses.
@@ -680,7 +688,7 @@ pub fn decimate_planted<'a>(
         }
     }
     let s = opts.scratch;
-    let spots = spots(view.positions(), s)?;
+    let spots = crate::vecs::guard(spots(view.positions(), s)?, s);
     let n = spots.count();
     let spot = &spots.of_vertex;
     let mut tri: V<'_, [u32; 3]> = V::try_with_capacity_in(at(triangles), s)?;
@@ -907,13 +915,13 @@ pub fn decimate_planted<'a>(
         Target::Triangles(_) => f64::INFINITY,
         Target::Budget { error, .. } => error.as_m() - w.allowance,
     };
-    let mut queue = Queue { heap: Heap4::new_in(s), pushed: 0, plant };
+    let mut queue = crate::vecs::guard(Queue { heap: Heap4::new(), pushed: 0, plant }, s);
     if queue.plant.has(DecimatePlant::TieByInsertion) {
         // Seeded in the input's triangle order: the order only a planted tie-break can see.
         for &[x, y, z] in w.tri.iter() {
             for (a, b) in [(x, y), (y, z), (z, x)] {
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                queue.offer(&w, &mut lists, (lo, hi))?;
+                with alloc = s { queue.offer(&w, &mut lists, (lo, hi)) }?;
             }
         }
     } else {
@@ -928,7 +936,7 @@ pub fn decimate_planted<'a>(
                 last_lo = h.lo;
             }
             w.star(h.hi, &mut lists.star_b)?;
-            queue.offer_from_stars(&w, (h.lo, h.hi), &lists.star_a, &lists.star_b)?;
+            with alloc = s { queue.offer_from_stars(&w, (h.lo, h.hi), &lists.star_a, &lists.star_b) }?;
         }
     }
     // Two seeds of at most three edges per triangle, plus at most two sides
@@ -962,7 +970,7 @@ pub fn decimate_planted<'a>(
                             if item(&w.parent, at(v))? != v || item(&w.head, at(v))? == NONE {
                                 continue;
                             }
-                            queue.offer_neighbours(&w, &mut lists, v, true)?;
+                            with alloc = s { queue.offer_neighbours(&w, &mut lists, v, true) }?;
                         }
                         continue;
                     }
@@ -1083,7 +1091,7 @@ pub fn decimate_planted<'a>(
         };
         let merged = place(&mut w, &mut lists, merge_limit, freeze_ref, &mut stats, s)?;
         error_bound = error_bound.max(merged + w.allowance);
-        queue.offer_neighbours(&w, &mut lists, plan.keep, false)?;
+        with alloc = s { queue.offer_neighbours(&w, &mut lists, plan.keep, false) }?;
     };
     let shaped = output(&w, view.triangle_count(), s)?;
     let mut mesh = shade(&shaped.view(), ShadeOpts { cos_crease: opts.cos_crease, alloc: opts.alloc, scratch: s })
@@ -1099,7 +1107,7 @@ pub fn decimate_planted<'a>(
 fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>, DecimateError> {
     let n = len32(w.pos.len());
     let mut new_index = filled(at(n), NONE, s)?;
-    let mut out: MeshVecs<'s> = empty_vecs(s);
+    let mut out: MeshVecs<'s> = MeshVecs::new(s);
     for t in 0..triangles {
         if item(&w.alive, at(t))? {
             for &v in &item(&w.tri, at(t))? {
@@ -1109,9 +1117,9 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
     }
     for v in 0..n {
         if item(&new_index, at(v))? == 0 {
-            *entry(&mut new_index, at(v))? = len32(out.positions.len());
-            push(&mut out.positions, item(&w.pos, at(v))?)?;
-            push(&mut out.normals, [0.0; 3])?;
+            *entry(&mut new_index, at(v))? = len32(out.data.positions.len());
+            crate::vecs::append(out.alloc, &mut out.data.positions, item(&w.pos, at(v))?)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, [0.0; 3])?;
         }
     }
     let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::new_in(s);
@@ -1123,25 +1131,25 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
             push(&mut keyed, (least_first(mapped), item(w.parts, at(t))?, item(w.roles, at(t))?))?;
             for k in 0..3 {
                 if item(&w.mark, at(t * 3 + k))? {
-                    push(&mut out.creases, VertexPair::new(VertexId(item(&mapped, at(k))?), VertexId(item(&mapped, at((k + 1) % 3))?)))?;
+                    crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(item(&mapped, at(k))?), VertexId(item(&mapped, at((k + 1) % 3))?)))?;
                 }
             }
         }
     }
     keyed.sort_unstable();
     for &(v, part, role) in keyed.iter() {
-        push(&mut out.triangles, v)?;
-        push(&mut out.parts, part)?;
-        push(&mut out.roles, role)?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, v)?;
+        crate::vecs::append(out.alloc, &mut out.data.parts, part)?;
+        crate::vecs::append(out.alloc, &mut out.data.roles, role)?;
     }
-    out.creases.sort_unstable();
-    out.creases.dedup();
+    out.data.creases.sort_unstable();
+    out.data.creases.dedup();
     built(out).map_err(DecimateError::Built)
 }
 
-impl<P: Planted<DecimatePlant>> Queue<'_, P> {
+impl<P: Planted<DecimatePlant>> Queue<P> {
     /// `edge`'s collapse queued at its cost, when the feature rule allows one.
-    fn offer(&mut self, w: &Work<'_, '_>, lists: &mut Lists<'_>, edge: (u32, u32)) -> Result<(), AllocFailure> {
+    fn offer(&mut self, w: &Work<'_, '_>, lists: &mut Lists<'_>, edge: (u32, u32)) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let Some(plan) = self.evaluate(w, lists, edge)? else {
             return Ok(());
         };
@@ -1156,7 +1164,7 @@ impl<P: Planted<DecimatePlant>> Queue<'_, P> {
         lists: &mut Lists<'_>,
         v: u32,
         rebuilding: bool,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         w.star(v, &mut lists.star_a)?;
         for group in side_groups(&lists.star_a) {
             let x = item(group, 0)?.0;
@@ -1180,14 +1188,14 @@ impl<P: Planted<DecimatePlant>> Queue<'_, P> {
         edge: (u32, u32),
         star_lo: &[Side],
         star_hi: &[Side],
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let Some(plan) = evaluate_stars(w, edge, star_lo, star_hi, self.plant) else {
             return Ok(());
         };
         self.push_plan(w, edge, plan.cost)
     }
 
-    fn push_plan(&mut self, w: &Work<'_, '_>, edge: (u32, u32), cost: f64) -> Result<(), AllocFailure> {
+    fn push_plan(&mut self, w: &Work<'_, '_>, edge: (u32, u32), cost: f64) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let tie = if self.plant.has(DecimatePlant::TieByInsertion) { self.pushed } else { 0 };
         self.pushed += 1;
         let cand = Cand {

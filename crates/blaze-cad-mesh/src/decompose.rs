@@ -31,7 +31,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 use crate::{MeshLimits, item, slot};
 use crate::check::Verified;
@@ -55,16 +55,41 @@ pub struct DecomposeOpts<'a, 's> {
 }
 
 #[derive(Debug)]
-pub struct ConvexPiece<'a> {
-    pub hull: Hull<'a>,
+#[blaze::linear]
+pub struct ConvexPiece {
+    pub hull: Hull,
     pub cell: Aabb,
     /// The piece's estimated concavity (module documentation).
     pub concavity: f64,
 }
 
+impl DropWith<Alloc<'_>> for ConvexPiece {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.hull.drop_with(alloc);
+    }
+}
+
 #[derive(Debug)]
-pub struct Decomposition<'a> {
-    pub pieces: Vec<ConvexPiece<'a>, Alloc<'a>>,
+#[blaze::linear]
+pub struct Decomposition {
+    pub pieces: Vec<ConvexPiece>,
+}
+
+impl Decomposition {
+    fn keep(&mut self, #[blaze::consumes] piece: ConvexPiece, alloc: Alloc<'_>) -> Result<(), AllocFailure> {
+        with alloc = alloc { self.pieces.try_push(piece) }.map_err(|refused| {
+            refused.value.drop_with(alloc);
+            refused.why
+        })
+    }
+}
+
+impl DropWith<Alloc<'_>> for Decomposition {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.pieces.drop_with_alloc_elems(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -434,13 +459,14 @@ struct Ctx<'v, 'g, 's> {
 
 impl Ctx<'_, '_, '_> {
     /// A cell's piece in `alloc`, or `None` for a flat or empty one.
-    fn piece<'a>(&self, cell: Aabb, alloc: Alloc<'a>) -> Result<Option<ConvexPiece<'a>>, DecomposeError> {
+    fn piece<'a>(&self, cell: Aabb, alloc: Alloc<'a>) -> Result<Option<ConvexPiece>, DecomposeError> {
         let points = cell_points(self, &cell, self.scratch)?;
         match convex_hull(&points, HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
             Ok(hull) => {
+                let hull = crate::vecs::guard(hull, alloc);
                 let volume = hull.checked_volume().ok_or(DecomposeError::InvalidHull { cell })?;
                 let concavity = volume - self.grid.volume(&cell).ok_or(DecomposeError::InvalidHull { cell })?;
-                Ok(Some(ConvexPiece { hull, cell, concavity }))
+                Ok(Some(ConvexPiece { hull: LinearGuard::dismiss(hull), cell, concavity }))
             }
             Err(HullError::TooFewPoints { .. } | HullError::Degenerate { .. }) => Ok(None),
             Err(error) => Err(DecomposeError::Hull { cell, error }),
@@ -459,7 +485,7 @@ fn halves(cell: Aabb, axis: usize, fraction: f64) -> Result<(Aabb, Aabb), Decomp
     Ok((a, b))
 }
 
-pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result<Decomposition<'a>, DecomposeError> {
+pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result<Decomposition, DecomposeError> {
     if !(opts.concavity >= 0.0 && opts.concavity.is_finite()) {
         return Err(DecomposeError::BadConcavity { concavity: opts.concavity });
     }
@@ -491,10 +517,10 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
     } else {
         opts.concavity * volume
     };
-    let mut done: Vec<ConvexPiece<'a>, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut stack: V<'_, (ConvexPiece<'a>, u32)> = V::new_in(s);
+    let mut done = crate::vecs::guard(Decomposition { pieces: Vec::new() }, opts.alloc);
+    let mut stack = V::new_in(s);
     let root = ctx.piece(whole, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: whole })?;
-    push(&mut stack, (root, 0))?;
+    push(&mut stack, (crate::vecs::guard(root, opts.alloc), 0u32))?;
     // A binary split tree with L pieces visits at most 2L - 1 cells.
     let mut remaining = 2 * u64::from(opts.limits.most_pieces) - 1;
     while let Some((current, depth)) = stack.pop() {
@@ -502,10 +528,10 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
             return Err(DecomposeError::NoPieceCapacity);
         }
         remaining -= 1;
-        let room = done.len().checked_add(stack.len()).and_then(|n| n.checked_add(2))
+        let room = done.pieces.len().checked_add(stack.len()).and_then(|n| n.checked_add(2))
             .is_some_and(|n| n <= at(opts.limits.most_pieces));
         if current.concavity <= allowed || depth >= opts.limits.most_split_depth || !room {
-            push(&mut done, current)?;
+            done.keep(LinearGuard::dismiss(current), opts.alloc)?;
             continue;
         }
         let mut best: Option<(f64, usize, f64)> = None;
@@ -524,6 +550,7 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
                     if let Some(p) = ctx.piece(half, s)? {
                         pieces += 1;
                         sum += p.concavity;
+                        p.drop_with(s);
                     }
                 }
                 if pieces == 2 && best.map_or(true, |(b_sum, _, _)| sum < b_sum) {
@@ -532,15 +559,15 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
             }
         }
         let Some((_, axis, fraction)) = best else {
-            push(&mut done, current)?;
+            done.keep(LinearGuard::dismiss(current), opts.alloc)?;
             continue;
         };
         let (a, b) = halves(current.cell, axis, fraction)?;
         // The second half is pushed first, so the first is split first.
         for half in [b, a] {
             let p = ctx.piece(half, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: half })?;
-            push(&mut stack, (p, depth + 1))?;
+            push(&mut stack, (crate::vecs::guard(p, opts.alloc), depth + 1))?;
         }
     }
-    Ok(Decomposition { pieces: done })
+    Ok(LinearGuard::dismiss(done))
 }

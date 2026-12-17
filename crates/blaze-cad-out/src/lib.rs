@@ -29,6 +29,9 @@
 //!
 //! Every function that allocates takes the allocator of its output (`alloc`) and of its scratch
 //! (`scratch`) and returns a typed error naming a refusal; nothing allocates through `Global`.
+//! Keep the output allocator alive until the result is consumed. Release `cap::Vec` outputs,
+//! decoded images and loaded OBJ, STL and GLB records with `drop_with(alloc)` or guard them
+//! with `blaze_own::LinearGuard` before subsequent fallible work.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
@@ -45,13 +48,20 @@ extern crate std;
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
-/// Release scratch storage through its original allocator on every exit path.
+fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |owned: T| owned.drop_with(alloc))
+}
+
+/// Release scratch or unfinished output storage through its original allocator on every exit path.
 fn work_vec<'a, T: 'a>(
     capacity: usize,
     alloc: Alloc<'a>,
 ) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
     let buf = with alloc = alloc { cap::Vec::try_with_capacity(capacity)? };
-    Ok(LinearGuard::new(buf, move |v: cap::Vec<T>| v.drop_with(alloc)))
+    Ok(guard(buf, alloc))
 }
 
 // TryFromIntError carries only the range failure. Name it in the caller's error domain.

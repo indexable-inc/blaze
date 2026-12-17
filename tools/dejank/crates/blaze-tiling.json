@@ -51,16 +51,27 @@
       "summary": "Audit vector ownership and production casts. No source changes required.",
       "mechanism": "Confirmed that tiling already uses cap::Vec with LinearGuard and allocator-aware teardown. Scanned production code for numeric, char and raw-pointer casts.",
       "files": []
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Return Result<TileLayout, AllocFailure> from TileManager::layout_in and remove allocation from TileManager::cycle_pane.",
+      "mechanism": "No legacy containers remained. Added linear DropWith to LayoutItems and TileGeometry under TileLayout's guard. Reserve panes, handles and the pending sibling stack before compute_layout and TileNode::layout_into. Added allocation-failure coverage for zoomed and full layouts. TileNode::leaves now supplies collect_leaves, cycle_pane and PaneIds::collect. Removed PaneIds' infallible Extend implementation. Reserve before constructing linear workspace tabs and before split_leaf.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P3",
-      "summary": "Exhausting u32 ID space triggers explicit failure under infallible creation APIs; arbitrary pane lookup remains linear",
+      "lane": "H399",
+      "summary": "The shell expects infallible allocation in TileManager::new, new_tab, split_focused, active_tab_panes, close_tab (also via close_pane and close_focused), layout and focus_direction. ID exhaustion retains the current selection in new_tab and split_focused.",
       "files": [
         "crates/blaze-tiling/src/lib.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "Multi-crate whole-port with crates/blaze-shell/src/main.rs (build_window_scene, move_alt_screen_to_new_pane, close_finished_dedicated_panes, run_palette_action, sidebar_branch_hit_stays_with_its_rendered_pane, run) and crates/blaze-shell/src/lib.rs (tiling_wm_invariants_and_scene_compositing). main.rs::collect_shell_pane_pids also calls TileNode::collect_leaves. src/tiling.rs re-exports the API and src/view.rs converts TileRect."
     }
   ],
   "placement": {
@@ -79,6 +90,7 @@
     "H279 Reviewed blaze-own vector, allocator and linear ownership APIs. No source changes. Static review only. No builds or tests ran.",
     "H326 Check active-tab access, cycling and split-coordinate conversions. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 No legacy vectors or production casts targeted by blaze_edition_as_cast remain. Static verification only. No compilation or tests ran.",
-    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts found. No source changes required."
+    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts found. No source changes required.",
+    "H399 queued Pack 1-4 FiniteF32 for validated split ratios and resize inputs pending blaze-std dependency wiring. Static inspection of callers, allocator signatures and ownership paths only. No builds, compiler checks or tests ran."
   ]
 }

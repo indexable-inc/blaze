@@ -16,7 +16,7 @@ use blaze_own::{Alloc, AllocFailure};
 
 use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{V, at, counting, filled, len32, push};
 use crate::weld::least_first;
 
@@ -69,14 +69,14 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
     let mut order = counting(view.vertex_count(), scratch)?;
     order.sort_unstable_by(|&a, &b| vertex_order(view, a, b).then(a.cmp(&b)));
     let mut new_index = filled(order.len(), 0u32, scratch)?;
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<u32> = None;
     for &v in order.iter() {
         if last.map_or(true, |l| vertex_order(view, l, v).is_ne()) {
             last = Some(v);
             out.copy_vertex(view, VertexId(v))?;
         }
-        *slot(&mut new_index, at(v))? = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(v))? = len32(out.data.positions.len()) - 1;
     }
     let mut tris: V<'_, ([u32; 3], u32, u32)> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
@@ -86,17 +86,17 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
     }
     tris.sort_unstable();
     for &(tri, part, role) in tris.iter() {
-        push(&mut out.triangles, tri)?;
-        push(&mut out.parts, crate::ids::PartId(part))?;
-        push(&mut out.roles, crate::ids::MaterialRole(role))?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, tri)?;
+        crate::vecs::append(out.alloc, &mut out.data.parts, crate::ids::PartId(part))?;
+        crate::vecs::append(out.alloc, &mut out.data.roles, crate::ids::MaterialRole(role))?;
     }
     for edge in view.creases() {
         let (a, b) = (item(&new_index, edge.lo().index())?, item(&new_index, edge.hi().index())?);
         if a != b {
-            push(&mut out.creases, VertexPair::new(VertexId(a), VertexId(b)))?;
+            crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(a), VertexId(b)))?;
         }
     }
-    out.creases.sort_unstable();
-    out.creases.dedup();
+    out.data.creases.sort_unstable();
+    out.data.creases.dedup();
     built(out).map_err(CanonError::Built)
 }

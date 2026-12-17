@@ -20,6 +20,7 @@
 //!   split timeline signals, and TDR-safe bounded `spawn_wave`.
 
 use bstd::int::Int;
+use bstd::safety::{Align, SliceSafeExt};
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -67,7 +68,7 @@ pub unsafe trait Pod: Copy + 'static {
             return None;
         }
         let ptr = bytes.as_ptr().cast::<Self>();
-        if ptr.addr() % align_of::<Self>() != 0 {
+        if !Align::new(align_of::<Self>())?.is_aligned(ptr.addr()) {
             return None;
         }
         // SAFETY: `bytes.len() == size_of::<Self>()`, `ptr` is aligned to `align_of::<Self>()`,
@@ -360,16 +361,14 @@ impl<'frame> GpuFrameAlloc<'frame> {
         align: usize,
         value_bytes: &[u8],
     ) -> Result<RootPtr<'frame, T>, FrameAllocError> {
-        if !align.is_power_of_two() {
-            return Err(FrameAllocError::InvalidAlignment { align });
-        }
+        let requested = Align::new(align).ok_or(FrameAllocError::InvalidAlignment { align })?;
         let size = size_of::<T>();
         if value_bytes.len() != size {
             return Err(FrameAllocError::SizeMismatch { expected: size, actual: value_bytes.len() });
         }
         let root_bytes: &[u8] = if size == 0 { &[0] } else { value_bytes };
 
-        let effective_align = align.max(align_of::<T>());
+        let effective_align = requested.get().max(align_of::<T>());
         let cursor_u64 = self.cursor.widen_to::<u64>();
         let align_u64 = effective_align.widen_to::<u64>();
         let cur_gpu = self
@@ -404,13 +403,15 @@ impl<'frame> GpuFrameAlloc<'frame> {
             FrameStorage::Slice(bytes) => bytes,
             FrameStorage::Metal(buffer) => buffer.as_mut_slice(),
         };
-        let region = bytes
-            .get_mut(self.cursor..end)
+        let (padding, root) = bytes
+            .try_subslice_mut(self.cursor, end)
+            .and_then(|region| region.try_split_mut(pad))
             .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
-        // end = cursor + (pad + root_bytes.len()), both additions checked above.
-        let (padding, root) = region.split_at_mut(pad);
+        root.try_copy_from(root_bytes).map_err(|len| FrameAllocError::SizeMismatch {
+            expected: len.expected,
+            actual: len.actual,
+        })?;
         padding.fill(0);
-        root.copy_from_slice(root_bytes);
         self.cursor = end;
 
         Ok(RootPtr::from_addr(GpuAddr(aligned_gpu)))

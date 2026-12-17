@@ -27,7 +27,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
 // Bound generated mesh columns and solver passes before growing scratch storage.
 const MAX_ELEMENTS: usize = 1 << 22;
@@ -55,56 +55,65 @@ fn checked_int<T, E>(value: impl TryInto<T, Error = core::num::TryFromIntError>,
     }
 }
 
+/// Keep a single teardown grant for a group of output columns.
+type Storage<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+fn owned<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Storage<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] pair: (T, Alloc<'_>)) {
+        let (value, grant) = pair;
+        value.drop_with(grant);
+    }
+    LinearGuard::new((value, alloc), release)
+}
+
 /// Keep the grant live for cleanup even when a fallible operation returns early.
 /// Nested scratch columns each release their own elements and backing storage.
-struct Scratch<'a, T> {
-    values: cap::Vec<T>,
-    grant: Alloc<'a>,
-}
+struct Scratch<'a, T>(Storage<'a, cap::Vec<T>>);
 
 impl<'a, T> Scratch<'a, T> {
     fn new(grant: Alloc<'a>) -> Self {
-        Self { values: cap::Vec::new(), grant }
+        Self(owned(cap::Vec::new(), grant))
+    }
+
+    /// Transfer the completed column to its caller without copying its backing storage.
+    fn into_vec(self) -> cap::Vec<T> {
+        LinearGuard::dismiss(self.0).0
     }
 
     fn as_slice(&self) -> &[T] {
-        self.values.as_slice()
+        self.0.0.as_slice()
     }
 
     fn clear(&mut self) {
-        self.values.clear();
+        self.0.0.clear();
     }
 
     fn truncate(&mut self, len: usize) {
-        self.values.truncate(len);
+        self.0.0.truncate(len);
     }
 
     fn pop(&mut self) -> Option<T> {
-        self.values.pop()
+        self.0.0.pop()
     }
 
     fn dedup(&mut self)
     where
         T: Copy + PartialEq,
     {
-        self.values.dedup();
+        self.0.0.dedup();
     }
 
     fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure> {
-        with alloc = self.grant { self.values.try_reserve_exact(additional) }
+        let (values, grant) = &mut *self.0;
+        with alloc = *grant { values.try_reserve_exact(additional) }
     }
 
     fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), AllocFailure>
     where
         T: Clone,
     {
-        with alloc = self.grant { self.values.try_extend_from_slice(src) }
-    }
-}
-
-impl<T> Drop for Scratch<'_, T> {
-    fn drop(&mut self) {
-        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant);
+        let (values, grant) = &mut *self.0;
+        with alloc = *grant { values.try_extend_from_slice(src) }
     }
 }
 
@@ -118,7 +127,7 @@ impl<T> core::ops::Deref for Scratch<'_, T> {
 
 impl<T> core::ops::DerefMut for Scratch<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.values.as_mut_slice()
+        self.0.0.as_mut_slice()
     }
 }
 
@@ -130,7 +139,8 @@ trait Push<T> {
 impl<T> Push<T> for Scratch<'_, T> {
     #[inline]
     fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
-        with alloc = self.grant { self.values.try_push(value).map_err(|e| e.why) }
+        let (values, grant) = &mut *self.0;
+        push_in(values, value, *grant)
     }
 }
 
@@ -139,6 +149,11 @@ impl<T> Push<T> for Vec<T, Alloc<'_>> {
     fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
         self.try_push(value).map_err(|e| e.why)
     }
+}
+
+#[inline]
+fn push_in<T>(v: &mut cap::Vec<T>, value: T, alloc: Alloc<'_>) -> Result<(), AllocFailure> {
+    with alloc = alloc { v.try_push(value).map_err(|refused| refused.why) }
 }
 
 #[inline]

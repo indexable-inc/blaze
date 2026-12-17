@@ -15,7 +15,7 @@
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin, sqrt};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::Length;
 
 use crate::collider::MeshCollider;
@@ -137,13 +137,22 @@ pub struct PanelStrainSummary {
 }
 
 /// Complete garment strain report produced by [`measure_cloth_strain`].
-pub struct StrainReport<'a> {
-    pub triangles: Vec<TriangleStrain, Alloc<'a>>,
-    pub panels: Vec<PanelStrainSummary, Alloc<'a>>,
+#[blaze::linear]
+pub struct StrainReport {
+    pub triangles: Vec<TriangleStrain>,
+    pub panels: Vec<PanelStrainSummary>,
     pub max_warp_stretch: f64,
     pub min_principal_stretch: f64,
     pub taut_count: u32,
     pub compressed_count: u32,
+}
+
+impl DropWith<Alloc<'_>> for StrainReport {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.triangles.drop_with(alloc);
+        self.panels.drop_with(alloc);
+    }
 }
 
 /// Options controlling compression-zone fold gathering in [`relax_compression_zones`].
@@ -184,7 +193,7 @@ pub fn set_garment_texture_uv_transform(
     // Mark all selected vertices in one triangle pass. Validate the transformed values
     // before writing so overflow cannot leave a partially transformed panel.
     let n = garment.uvs.len();
-    let mut bits = crate::Scratch::new(*garment.uvs.allocator());
+    let mut bits = crate::Scratch::new(garment.allocator());
     if let Some(target) = panel_name {
         if n > crate::MAX_ELEMENTS {
             return Err(ClothError::Invalid("UV selection vertex limit"));
@@ -220,7 +229,7 @@ pub fn set_garment_texture_uv_transform(
             return Err(ClothError::Invalid("UV transform overflow"));
         }
     }
-    for (i, uv) in garment.uvs.iter_mut().enumerate() {
+    for (i, uv) in garment.columns_mut().uvs.iter_mut().enumerate() {
         if selected(i)? {
             *uv = xform(*uv);
         }
@@ -348,7 +357,7 @@ pub fn measure_cloth_strain<'a>(
     taut_threshold: f64,
     compress_threshold: f64,
     alloc: Alloc<'a>,
-) -> Result<StrainReport<'a>, ClothError> {
+) -> Result<StrainReport, ClothError> {
     measure_cloth_strain_planted(garment, posed_positions, taut_threshold, compress_threshold, alloc, NoPlant)
 }
 
@@ -360,7 +369,7 @@ pub fn measure_cloth_strain_planted<'a>(
     compress_threshold: f64,
     alloc: Alloc<'a>,
     plant: impl Planted<GrainPlant>,
-) -> Result<StrainReport<'a>, ClothError> {
+) -> Result<StrainReport, ClothError> {
     let positions = posed_positions.unwrap_or(&garment.positions);
     let use_uvs = plant.has(GrainPlant::UseTextureUvsInsteadOfRest);
     let rest_coords: &[Vec2] = if use_uvs { &garment.uvs } else { &garment.rest_pos_m };
@@ -373,8 +382,8 @@ pub fn measure_cloth_strain_planted<'a>(
     {
         return Err(ClothError::Invalid("strain topology, coordinates or thresholds"));
     }
-    let mut triangles = Vec::new_in(alloc);
-    let mut panels = Vec::new_in(alloc);
+    let mut triangles = crate::Scratch::new(alloc);
+    let mut panels = crate::Scratch::new(alloc);
     for pm in garment.panels.iter() {
         push(
             &mut panels,
@@ -472,8 +481,8 @@ pub fn measure_cloth_strain_planted<'a>(
     }
 
     Ok(StrainReport {
-        triangles,
-        panels,
+        triangles: triangles.into_vec(),
+        panels: panels.into_vec(),
         max_warp_stretch,
         min_principal_stretch,
         taut_count,
@@ -490,7 +499,7 @@ pub fn relax_compression_zones<'a>(
     posed_positions: &[Vec3],
     body_collider: Option<&MeshCollider<'_>>,
     opts: KneeGatherOpts<'a, '_>,
-) -> Result<Vec<Vec3, Alloc<'a>>, ClothError> {
+) -> Result<Vec<Vec3>, ClothError> {
     let n_verts = posed_positions.len();
     if idx(opts.iterations) > crate::MAX_ITERATIONS {
         return Err(ClothError::Invalid("compression iteration limit"));
@@ -504,12 +513,10 @@ pub fn relax_compression_zones<'a>(
     {
         return Err(ClothError::Invalid("compression topology, coordinates or stiffness"));
     }
-    let mut pos = Vec::new_in(opts.alloc);
-    for &p in posed_positions.iter() {
-        push(&mut pos, p)?;
-    }
+    let mut pos = crate::Scratch::new(opts.alloc);
+    pos.try_extend_from_slice(posed_positions)?;
     if n_verts == 0 || garment.triangles.is_empty() {
-        return Ok(pos);
+        return Ok(pos.into_vec());
     }
 
     // Build unique welded soft-cloth edges with exact 2D physical rest lengths from `rest_pos_m`.
@@ -764,5 +771,5 @@ pub fn relax_compression_zones<'a>(
         }
     }
 
-    Ok(pos)
+    Ok(pos.into_vec())
 }

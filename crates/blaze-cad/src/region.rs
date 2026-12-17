@@ -21,7 +21,7 @@ use blaze_cad_mesh::{FeatureProtect, FeatureRegion, RedistanceOpts, solve_redist
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
 use crate::VecGuard;
-use blaze_own::{Alloc, FixedString, Vec};
+use blaze_own::{Alloc, DropWith, FixedString, cap::Vec};
 use blaze_units::{Angle, Length, Plain};
 
 use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError, i64_f64, trunc_i64};
@@ -240,11 +240,11 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
     };
     let mut p = start;
     for _ in 0..MAX_SNAP_ITERS {
-        let (f, g) = eval_grad(tape, p, sc);
+        let (f, g) = eval_grad(tape, p, sc)?;
         if !f.is_finite() {
             return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
         }
-        let g_use = surface_gradient(tape, p, g, sc);
+        let g_use = surface_gradient(tape, p, g, sc)?;
         let g_sq = g_use.dot(g_use);
         if f.abs() <= SNAP_CONVERGE_M {
             if let Some(n) = g_use.normalized() {
@@ -270,10 +270,10 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
                 scale *= 0.5;
                 continue;
             }
-            let fc = eval_point(tape, cand, sc);
+            let fc = eval_point(tape, cand, sc)?;
             if fc.is_finite() {
                 if (f > 0.0 && fc < 0.0) || (f < 0.0 && fc > 0.0) {
-                    p = bisect_segment(tape, p, f, cand, sc);
+                    p = bisect_segment(tape, p, f, cand, sc)?;
                     accepted = true;
                     break;
                 }
@@ -292,11 +292,11 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
             }
         }
     }
-    let (f, g) = eval_grad(tape, p, sc);
+    let (f, g) = eval_grad(tape, p, sc)?;
     if !f.is_finite() || f.abs() > SNAP_MAX_RESIDUAL_M {
         return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
     }
-    let g_use = surface_gradient(tape, p, g, sc);
+    let g_use = surface_gradient(tape, p, g, sc)?;
     let Some(n) = g_use.normalized() else {
         return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
     };
@@ -387,7 +387,7 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
                 });
             }
             let pt = Vec3::from_array(point.map(Length::as_m));
-            let v0 = eval_point(tape, pt, &mut sc);
+            let v0 = eval_point(tape, pt, &mut sc)?;
             if search_dir != [0.0; 3] && !(v0.is_finite() && v0.abs() <= 1e-4) {
                 let d = unit_dir(search_dir, "resolve_region", "search_dir")?;
                 let pullback = (diag * 0.5).max(0.05);
@@ -409,8 +409,8 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
         0.0,
     );
     let eps = (diag * 1e-3).clamp(1e-4, 2e-3);
-    let curvature_u = directional_curvature(tape, origin, base_frame.tangent_u, eps, &mut sc);
-    let curvature_v = directional_curvature(tape, origin, base_frame.tangent_v, eps, &mut sc);
+    let curvature_u = directional_curvature(tape, origin, base_frame.tangent_u, eps, &mut sc)?;
+    let curvature_v = directional_curvature(tape, origin, base_frame.tangent_v, eps, &mut sc)?;
     let frame = AttachmentFrame { curvature_u, curvature_v, ..base_frame };
     frame.validate("resolve_region")?;
     Ok(frame)
@@ -627,11 +627,22 @@ pub struct SurfaceCurvePoint {
 }
 
 /// A sampled 3D curve projected onto a live CAD surface.
+pub type SurfaceCurve<'a> = crate::Owned<'a, SurfaceCurveData>;
+
+/// Samples and dimensions of a projected curve.
 #[derive(Debug)]
-pub struct SurfaceCurve<'a> {
-    pub points: Vec<SurfaceCurvePoint, Alloc<'a>>,
+#[blaze::linear]
+pub struct SurfaceCurveData {
+    pub points: Vec<SurfaceCurvePoint>,
     pub total_length: Length,
     pub closed: bool,
+}
+
+impl DropWith<Alloc<'_>> for SurfaceCurveData {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.points.drop_with(alloc);
+    }
 }
 
 /// Options for [`project_curve_to_surface`] (rule 83).
@@ -686,7 +697,7 @@ pub fn project_curve_to_surface<'a>(
         positive_length("project_curve_to_surface", "control_pts.depth", cp.depth)?;
     }
 
-    let mut points: Vec<SurfaceCurvePoint, Alloc<'a>> = Vec::new_in(o.alloc);
+    let mut points: VecGuard<'_, SurfaceCurvePoint> = VecGuard::new(o.alloc);
     points.try_reserve(max_out).map_err(crate::allocation("surface curve points"))?;
 
     let mut sc = Scratch::new(o.scratch);
@@ -797,7 +808,8 @@ pub fn project_curve_to_surface<'a>(
     }
     let total_m = if o.closed { accum_m + (first - last).length() } else { accum_m };
 
-    Ok(SurfaceCurve { points, total_length: checked_m(total_m)?, closed: o.closed })
+    let total_length = checked_m(total_m)?;
+    Ok(crate::Owned::new(SurfaceCurveData { points: points.into_vec(), total_length, closed: o.closed }, o.alloc))
 }
 
 /// Options for [`sweep_on_surface`] (rule 83).
@@ -1067,7 +1079,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let (u1, v1) = (raw_aabb.hi.x - b_m, raw_aabb.hi.y - b_m);
 
     let mut sc = Scratch::new(o.scratch);
-    let region_aabb = surface_patch_aabb(parent_tape, frame, [u0.min(u1), u0.max(u1)], [v0.min(v1), v0.max(v1)], depth, &mut sc);
+    let region_aabb = surface_patch_aabb(parent_tape, frame, [u0.min(u1), u0.max(u1)], [v0.min(v1), v0.max(v1)], depth, &mut sc)?;
     let feature = FeatureTarget::new(FeatureTargetOpts {
         name: o.name,
         kind: feat_kind,
@@ -1125,7 +1137,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
                 let u_shift = if stagger && (jv & 1) != 0 { 0.5 * pu } else { 0.0 };
                 for iu in -ku_max..=ku_max {
                     let u = cu + f64::from(iu) * pu + u_shift;
-                    let sd = eval_point(&boundary_tape, Vec3::new(u, v, 0.0), &mut sc);
+                    let sd = eval_point(&boundary_tape, Vec3::new(u, v, 0.0), &mut sc)?;
                     let keep = match o.trim {
                         TrimMode::CompleteOnly => sd <= -r_m,
                         TrimMode::Clip => sd < r_m,
@@ -1419,27 +1431,27 @@ fn bbox_frac_point(aabb: &Aabb3, frac: [f64; 3], function: &'static str, arg: &'
     Ok(point)
 }
 
-fn surface_gradient(tape: &Tape<'_>, p: Vec3, g: Vec3, sc: &mut Scratch<'_>) -> Vec3 {
+fn surface_gradient(tape: &Tape<'_>, p: Vec3, g: Vec3, sc: &mut Scratch<'_>) -> Result<Vec3, ModelError> {
     if finite_vec3(g) && g.dot(g) > 1e-24 {
-        return g;
+        return Ok(g);
     }
     let eps = 1e-5;
-    let dx = eval_point(tape, Vec3::new(p.x + eps, p.y, p.z), sc) - eval_point(tape, Vec3::new(p.x - eps, p.y, p.z), sc);
-    let dy = eval_point(tape, Vec3::new(p.x, p.y + eps, p.z), sc) - eval_point(tape, Vec3::new(p.x, p.y - eps, p.z), sc);
-    let dz = eval_point(tape, Vec3::new(p.x, p.y, p.z + eps), sc) - eval_point(tape, Vec3::new(p.x, p.y, p.z - eps), sc);
+    let dx = eval_point(tape, Vec3::new(p.x + eps, p.y, p.z), sc)? - eval_point(tape, Vec3::new(p.x - eps, p.y, p.z), sc)?;
+    let dy = eval_point(tape, Vec3::new(p.x, p.y + eps, p.z), sc)? - eval_point(tape, Vec3::new(p.x, p.y - eps, p.z), sc)?;
+    let dz = eval_point(tape, Vec3::new(p.x, p.y, p.z + eps), sc)? - eval_point(tape, Vec3::new(p.x, p.y, p.z - eps), sc)?;
     let inv = 0.5 / eps;
-    Vec3::new(dx * inv, dy * inv, dz * inv)
+    Ok(Vec3::new(dx * inv, dy * inv, dz * inv))
 }
 
-fn bisect_segment(tape: &Tape<'_>, mut a: Vec3, mut fa: f64, mut b: Vec3, sc: &mut Scratch<'_>) -> Vec3 {
+fn bisect_segment(tape: &Tape<'_>, mut a: Vec3, mut fa: f64, mut b: Vec3, sc: &mut Scratch<'_>) -> Result<Vec3, ModelError> {
     for _ in 0..16 {
         let mid = a * 0.5 + b * 0.5;
-        let fm = eval_point(tape, mid, sc);
+        let fm = eval_point(tape, mid, sc)?;
         if !fm.is_finite() {
             break;
         }
         if fm.abs() <= SNAP_CONVERGE_M {
-            return mid;
+            return Ok(mid);
         }
         if (fa > 0.0 && fm > 0.0) || (fa < 0.0 && fm < 0.0) {
             a = mid;
@@ -1448,17 +1460,17 @@ fn bisect_segment(tape: &Tape<'_>, mut a: Vec3, mut fa: f64, mut b: Vec3, sc: &m
             b = mid;
         }
     }
-    a * 0.5 + b * 0.5
+    Ok(a * 0.5 + b * 0.5)
 }
 
-fn directional_curvature(tape: &Tape<'_>, origin: Vec3, tangent: Vec3, eps: f64, sc: &mut Scratch<'_>) -> f64 {
-    let (_, g_plus) = eval_grad(tape, origin + tangent * eps, sc);
-    let (_, g_minus) = eval_grad(tape, origin - tangent * eps, sc);
+fn directional_curvature(tape: &Tape<'_>, origin: Vec3, tangent: Vec3, eps: f64, sc: &mut Scratch<'_>) -> Result<f64, ModelError> {
+    let (_, g_plus) = eval_grad(tape, origin + tangent * eps, sc)?;
+    let (_, g_minus) = eval_grad(tape, origin - tangent * eps, sc)?;
     let (Some(n_plus), Some(n_minus)) = (g_plus.normalized(), g_minus.normalized()) else {
-        return 0.0;
+        return Ok(0.0);
     };
     let kappa = (n_plus - n_minus).dot(tangent) / (2.0 * eps);
-    if kappa.is_finite() { kappa } else { 0.0 }
+    Ok(if kappa.is_finite() { kappa } else { 0.0 })
 }
 
 /// Extrude `profile` along local Z to `±(half_height + erode_by)` and erode inward by `erode_by`,
@@ -1526,7 +1538,7 @@ fn surface_patch_aabb(
     v_range: [f64; 2],
     depth: Length,
     sc: &mut Scratch<'_>,
-) -> Aabb3 {
+) -> Result<Aabb3, ModelError> {
     let [u0, u1] = u_range;
     let [v0, v1] = v_range;
     let d_m = depth.as_m().max(1e-3);
@@ -1543,20 +1555,25 @@ fn surface_patch_aabb(
     let mut n_hi = d_m;
     for (u, v) in samples {
         let probe = frame.unproject_world(u, v, 0.0);
-        if let Ok((snapped, _)) = snap_to_surface(parent_tape, probe, sc) {
-            let local_n = (snapped - frame.origin).dot(frame.normal);
-            if local_n.is_finite() {
-                n_lo = n_lo.min(local_n - d_m);
-                n_hi = n_hi.max(local_n + d_m);
+        match snap_to_surface(parent_tape, probe, sc) {
+            Ok((snapped, _)) => {
+                let local_n = (snapped - frame.origin).dot(frame.normal);
+                if local_n.is_finite() {
+                    n_lo = n_lo.min(local_n - d_m);
+                    n_hi = n_hi.max(local_n + d_m);
+                }
             }
+            // A probe outside the patch contributes no additional extent.
+            Err(ModelError::EmptySolid { .. }) => {}
+            Err(cause) => return Err(cause),
         }
     }
-    frame_box_aabb(
+    Ok(frame_box_aabb(
         frame,
         [u0 - d_m, u1 + d_m],
         [v0 - d_m, v1 + d_m],
         [n_lo, n_hi],
-    )
+    ))
 }
 
 fn join_name(base: &str, suffix: &str) -> Result<FixedString<{ Name::CAP }>, ModelError> {
@@ -1599,17 +1616,17 @@ fn bisect_boundary_t(
     mut t_in: f64,
     mut t_out: f64,
     sc: &mut Scratch<'_>,
-) -> f64 {
+) -> Result<f64, ModelError> {
     for _ in 0..12 {
         let mid = 0.5 * (t_in + t_out);
-        let sd = eval_point(boundary_tape, Vec3::new(base_u + dir_u * mid, base_v + dir_v * mid, 0.0), sc);
+        let sd = eval_point(boundary_tape, Vec3::new(base_u + dir_u * mid, base_v + dir_v * mid, 0.0), sc)?;
         if sd <= threshold {
             t_in = mid;
         } else {
             t_out = mid;
         }
     }
-    t_in
+    Ok(t_in)
 }
 
 // The caller chooses floor for ribs and ceil for perforations. Reject unbounded
@@ -1691,18 +1708,18 @@ fn append_rib_family<P: Planted<CadPlant>>(
                 let mut prev_t = t_lo;
                 for step in 0..=COMPLETE_RIB_SCAN_STEPS {
                     let t = t_lo + f64::from(step) * dt;
-                    let sd = eval_point(boundary_tape, Vec3::new(base_u + dir_u * t, base_v + dir_v * t, 0.0), sc);
+                    let sd = eval_point(boundary_tape, Vec3::new(base_u + dir_u * t, base_v + dir_v * t, 0.0), sc)?;
                     let inside = sd <= threshold;
                     if inside && !in_run {
                         run_start = if step == 0 {
                             t
                         } else {
-                            bisect_boundary_t(boundary_tape, base_u, base_v, dir_u, dir_v, threshold, t, prev_t, sc)
+                            bisect_boundary_t(boundary_tape, base_u, base_v, dir_u, dir_v, threshold, t, prev_t, sc)?
                         };
                         in_run = true;
                     } else if !inside && in_run {
                         let run_end =
-                            bisect_boundary_t(boundary_tape, base_u, base_v, dir_u, dir_v, threshold, prev_t, t, sc);
+                            bisect_boundary_t(boundary_tape, base_u, base_v, dir_u, dir_v, threshold, prev_t, t, sc)?;
                         in_run = false;
                         push_complete_rib(
                             g,

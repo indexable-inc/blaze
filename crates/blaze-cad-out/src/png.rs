@@ -18,7 +18,8 @@
 use blaze_deflate::{Crc32, DeflateError, Level, MAX_RATIO, unzlib, zlib};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use crate::sink::Bytes;
 
 use crate::Limits;
 use crate::plant::PngPlant;
@@ -75,11 +76,18 @@ pub struct PngOpts<'a, 's> {
 
 /// Pixels decoded from a PNG file, row by row from the top, left to right.
 #[derive(PartialEq, Eq, Debug)]
-pub struct DecodedPng<'a> {
+#[blaze::linear]
+pub struct DecodedPng {
     pub width: u32,
     pub height: u32,
     pub kind: PngKind,
-    pub pixels: Vec<u8, Alloc<'a>>,
+    pub pixels: cap::Vec<u8>,
+}
+
+impl DropWith<Alloc<'_>> for DecodedPng {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.pixels.drop_with(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,7 +138,9 @@ impl From<AllocFailure> for PngError {
 }
 
 pub fn png<'a>(image: Image<'_>, opts: PngOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, PngError> {
-    png_planted(image, opts, NoPlant)
+    let mut out = Vec::new_in(opts.alloc);
+    write_png(image, opts, NoPlant, Bytes::legacy(&mut out))?;
+    Ok(out)
 }
 
 /// One row and the row above it (zeros above the first), `bpp` bytes per pixel.
@@ -167,7 +177,7 @@ fn cost(bytes: &[u8]) -> u64 {
 
 /// The file as its chunks are appended.
 struct Chunks<'o, 'a, P> {
-    out: &'o mut Vec<u8, Alloc<'a>>,
+    out: Bytes<'o, 'a>,
     plant: P,
 }
 
@@ -179,15 +189,15 @@ impl<P: Planted<PngPlant>> Chunks<'_, '_, P> {
             want: MOST_IDAT.widen_to::<u64>(),
             got: data.len(),
         })?;
-        self.out.try_extend_from_slice(&len.to_be_bytes())?;
-        self.out.try_extend_from_slice(kind)?;
-        self.out.try_extend_from_slice(data)?;
+        self.out.raw(&len.to_be_bytes());
+        self.out.raw(kind);
+        self.out.raw(data);
         let mut crc = Crc32::new();
         if !self.plant.has(PngPlant::CrcWithoutType) {
             crc.update(kind);
         }
         crc.update(data);
-        self.out.try_extend_from_slice(&crc.finish().to_be_bytes())?;
+        self.out.raw(&crc.finish().to_be_bytes());
         Ok(())
     }
 }
@@ -197,7 +207,18 @@ pub fn png_planted<'a>(
     image: Image<'_>,
     opts: PngOpts<'a, '_>,
     plant: impl Planted<PngPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, PngError> {
+) -> Result<cap::Vec<u8>, PngError> {
+    let mut out = crate::work_vec(0, opts.alloc)?;
+    write_png(image, opts, plant, Bytes::new(&mut out, opts.alloc))?;
+    Ok(LinearGuard::dismiss(out))
+}
+
+fn write_png(
+    image: Image<'_>,
+    opts: PngOpts<'_, '_>,
+    plant: impl Planted<PngPlant>,
+    mut out: Bytes<'_, '_>,
+) -> Result<(), PngError> {
     let (width, height) = (image.width, image.height);
     if width == 0 || height == 0 {
         return Err(PngError::Empty { width, height });
@@ -254,19 +275,19 @@ pub fn png_planted<'a>(
     zlib(&raw, opts.level, s, &mut compressed).map_err(PngError::Deflate)?;
 
     let capacity = compressed.len().checked_add(8 + 25 + 12 + 12).ok_or(PngError::TooWide { width, height })?;
-    let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(capacity, opts.alloc)?;
-    out.try_extend_from_slice(&SIGNATURE)?;
+    out.reserve(capacity)?;
+    out.raw(&SIGNATURE);
     let [w0, w1, w2, w3] = width.to_be_bytes();
     let [h0, h1, h2, h3] = height.to_be_bytes();
     // Bit depth 8, the colour type, compression 0 (zlib), filter method 0, no interlace.
     let ihdr = [w0, w1, w2, w3, h0, h1, h2, h3, 8, image.kind.colour_type(), 0, 0, 0];
-    let mut chunks = Chunks { out: &mut out, plant };
+    let mut chunks = Chunks { out, plant };
     chunks.put(b"IHDR", &ihdr)?;
     for piece in compressed.chunks(MOST_IDAT) {
         chunks.put(b"IDAT", piece)?;
     }
     chunks.put(b"IEND", &[])?;
-    Ok(out)
+    chunks.out.finish().map_err(PngError::Alloc)
 }
 
 fn chunk_word(bytes: &[u8], at: usize) -> Result<[u8; 4], PngError> {
@@ -318,7 +339,7 @@ pub fn decode_png<'a>(
     limits: Limits,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<DecodedPng<'a>, PngError> {
+) -> Result<DecodedPng, PngError> {
     if !bytes.starts_with(&SIGNATURE) {
         return Err(PngError::BadSignature);
     }
@@ -471,7 +492,7 @@ pub fn decode_png<'a>(
         .checked_mul(idx(height))
         .and_then(|n| n.checked_mul(idx(kind.channels())))
         .ok_or(PngError::TooManyPixels { pixels: pixels_total, most: limits.most_pixels })?;
-    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(out_len, alloc)?;
+    let mut pixels = crate::work_vec(out_len, alloc)?;
     let mut prior: &[u8] = &[];
     let malformed = PngError::InflatedLength { want: raw_len, got: raw.len() };
     for (y, scanline) in (0..height).zip(raw.chunks_exact_mut(raw_row)) {
@@ -488,12 +509,12 @@ pub fn decode_png<'a>(
         if colour_type == 2 {
             for rgb in row.chunks_exact(3) {
                 let &[r, g, b] = rgb else { return Err(malformed) };
-                pixels.try_extend_from_slice(&[r, g, b, 255])?;
+                with alloc = alloc { pixels.try_extend_from_slice(&[r, g, b, 255]) }?;
             }
         } else {
-            pixels.try_extend_from_slice(row)?;
+            with alloc = alloc { pixels.try_extend_from_slice(row) }?;
         }
         prior = row;
     }
-    Ok(DecodedPng { width, height, kind, pixels })
+    Ok(DecodedPng { width, height, kind, pixels: LinearGuard::dismiss(pixels) })
 }

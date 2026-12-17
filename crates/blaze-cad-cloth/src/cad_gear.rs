@@ -711,17 +711,8 @@ pub fn append_cad_solid_to_garment(
     let span_y = (max_y - min_y).max(1e-6);
 
     // Reserve all columns before committing the panel, so allocation failure cannot split rows.
-    garment.positions.try_reserve(nv)?;
-    garment.normals.try_reserve(nv)?;
-    garment.uvs.try_reserve(nv)?;
-    garment.rest_pos_m.try_reserve(nv)?;
-    garment.colors.try_reserve(nv)?;
-    garment.rigid_anchor.try_reserve(nv)?;
-    garment.weld_rep.try_reserve(nv)?;
-    garment.triangles.try_reserve(nt)?;
-    garment.tri_fabric.try_reserve(nt)?;
-    garment.tri_panel.try_reserve(nt)?;
-    garment.tri_layer.try_reserve(nt)?;
+    garment.reserve_vertices(nv)?;
+    garment.reserve_triangles(nt, true)?;
     let base_v = crate::checked_int::<u32, _>(base, MeshError::OutOfRange)?;
     let tri_count = crate::checked_int::<u32, _>(nt, MeshError::OutOfRange)?;
     let cad_panel_id = garment.register_panel("cad_hardware", PanelKind::Hardware, 3, fabric_idx, None)?;

@@ -17,7 +17,7 @@
 use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::{D3, add, cross, scale, sub, tri_normal, unit, wide};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::{Put, Writes};
 
 use crate::Limits;
@@ -150,7 +150,7 @@ impl From<AllocFailure> for StepError {
 
 /// Export a [`Verified`] triangle mesh as one STEP AP214 planar
 /// `MANIFOLD_SOLID_BREP` per connected component.
-pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8>, StepError> {
     write_step(&[StepNamedShape { name: opts.name, shape: StepShape::Mesh(mesh) }], &opts)
 }
 
@@ -159,17 +159,17 @@ pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<
 pub fn step_primitive<'a>(
     primitive: StepPrimitive,
     opts: StepOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+) -> Result<Vec<u8>, StepError> {
     write_step(&[StepNamedShape { name: opts.name, shape: StepShape::Analytic(primitive) }], &opts)
 }
 
 /// Export one or more named analytic primitives and/or [`Verified`] meshes into a single
 /// ISO 10303-21 STEP AP214 file.
-pub fn step<'a>(shapes: &[StepNamedShape<'_>], opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+pub fn step<'a>(shapes: &[StepNamedShape<'_>], opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8>, StepError> {
     write_step(shapes, &opts)
 }
 
-fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) -> Result<Vec<u8>, StepError> {
     if shapes.is_empty() {
         return Err(StepError::EmptyShapes);
     }
@@ -177,8 +177,9 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
         return Err(StepError::TooManyShapes { shapes: shapes.len(), most: opts.limits.most_parts });
     }
 
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
     let mut w = StepWriter {
-        out: Bytes::new(opts.alloc),
+        out: Bytes::new(&mut bytes, opts.alloc),
         next_id: 1,
         scale: opts.unit.scale_from_metres(),
     };
@@ -299,7 +300,7 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
     });
 
     w.out.str("ENDSEC;\nEND-ISO-10303-21;\n");
-    let bytes = w.out.finish().map_err(StepError::Alloc)?;
+    w.out.finish().map_err(StepError::Alloc)?;
     if w.next_id == u64::MAX {
         return Err(StepError::CountOverflow);
     }
@@ -307,16 +308,16 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
     if len_u64 > opts.max_bytes {
         return Err(StepError::TooLarge { bytes: len_u64, most: opts.max_bytes });
     }
-    Ok(bytes)
+    Ok(LinearGuard::dismiss(bytes))
 }
 
-struct StepWriter<'a> {
-    out: Bytes<'a>,
+struct StepWriter<'b, 'a> {
+    out: Bytes<'b, 'a>,
     next_id: u64,
     scale: f64,
 }
 
-impl StepWriter<'_> {
+impl StepWriter<'_, '_> {
     /// Check actual derived coordinates, including the conversion into file units.
     fn check_geometry(&self, shape: usize, points: &[D3], radii: &[f64]) -> Result<(), StepError> {
         if points.iter().any(|&p| !all_finite(scale(p, self.scale)))
@@ -333,7 +334,7 @@ impl StepWriter<'_> {
         })
     }
 
-    fn emit_with(&mut self, f: impl FnOnce(&mut Bytes<'_>)) -> u64 {
+    fn emit_with(&mut self, f: impl FnOnce(&mut Bytes<'_, '_>)) -> u64 {
         // Reserve MAX as a sticky exhaustion marker, checked before publishing.
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
@@ -498,7 +499,7 @@ fn validate_frame(shape: usize, axis: StepAxis) -> Result<Frame, StepError> {
 }
 
 fn emit_primitive(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     prim: StepPrimitive,
@@ -517,7 +518,7 @@ fn emit_primitive(
 }
 
 fn emit_box(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     origin: D3,
@@ -578,7 +579,7 @@ fn emit_box(
 }
 
 fn emit_cylinder(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     axis: StepAxis,
@@ -628,7 +629,7 @@ fn emit_cylinder(
 }
 
 fn emit_sphere(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     center: D3,
@@ -666,7 +667,7 @@ fn emit_sphere(
 }
 
 fn emit_cone(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     axis: StepAxis,
@@ -782,7 +783,7 @@ fn emit_cone(
 }
 
 fn emit_torus(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     axis: StepAxis,
@@ -848,7 +849,7 @@ impl UndirEdge {
 }
 
 fn emit_verified_mesh(
-    w: &mut StepWriter<'_>,
+    w: &mut StepWriter<'_, '_>,
     shape: usize,
     name: &str,
     mesh: &Verified<'_>,
@@ -856,7 +857,7 @@ fn emit_verified_mesh(
     solid_ids: &mut blaze_own::cap::Vec<u64>,
 ) -> Result<(), StepError> {
     let view = mesh.view();
-    let spots = mesh.spots(scratch)?;
+    let spots = crate::guard(mesh.spots(scratch)?, scratch);
     let position = |v| view.positions().get(idx(v)).copied().map(wide).ok_or(StepError::CountOverflow);
     let point = |spot| {
         let vertex = *spots.first.get(idx(spot)).ok_or(StepError::CountOverflow)?;
@@ -911,7 +912,7 @@ fn emit_verified_mesh(
     // 4. A CLOSED_SHELL must be connected. Split only when the proof
     // identifies multiple components, retaining triangle order within each.
     let count = mesh.proof().components();
-    let components = if count > 1 { Some(blaze_cad_mesh::components(&view, scratch)?) } else { None };
+    let components = if count > 1 { Some(crate::guard(blaze_cad_mesh::components(&view, scratch)?, scratch)) } else { None };
     // Prefix sums give each shell its own range in one face buffer. As we
     // append in triangle order, the write cursors become exclusive ends.
     let mut cursors = crate::work_vec::<usize>(idx(count), scratch)?;
@@ -996,7 +997,7 @@ fn atan_unit(z: f64) -> f64 {
 }
 
 /// Escape `text` into a STEP single-quoted string literal (`'` doubled, control chars sanitized).
-fn step_escape(text: &str, out: &mut Bytes<'_>) {
+fn step_escape(text: &str, out: &mut Bytes<'_, '_>) {
     for b in text.bytes() {
         match b {
             b'\'' => {
@@ -1028,7 +1029,7 @@ impl Put for RealBuf {
 
 /// Write `x` as a valid ISO 10303-21 REAL literal (canonical `+0.0`, always containing `.`,
 /// uppercase `E` exponent).
-fn put_step_real(out: &mut Bytes<'_>, x: f64) {
+fn put_step_real(out: &mut Bytes<'_, '_>, x: f64) {
     let v = crate::sink::canon(x);
     let mut rb = RealBuf { buf: [0u8; 64], len: 0 };
     rb.float_debug(v);

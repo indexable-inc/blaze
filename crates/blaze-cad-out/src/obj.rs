@@ -22,7 +22,7 @@ use blaze_cad_mesh::geom::{P3, narrow, plus_zero, plus_zeros, wide};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};
 use blaze_cad_mesh::{MeshLimits, MeshView, Soup, Twins, Verified, WeldError, WeldOpts, Welded, weld};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, BTreeMap, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{BTreeMap, Vec}};
 use blaze_text::Writes;
 
 use crate::sink::{Bytes, canon};
@@ -110,7 +110,7 @@ impl From<AllocFailure> for ObjError {
 }
 
 /// Export a single [`Verified`] mesh as deterministic Wavefront OBJ.
-pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
+pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Vec<u8>, ObjError> {
     let parts = [ObjPart {
         name: if opts.title.is_empty() { "part" } else { opts.title },
         mesh: mesh.view(),
@@ -120,7 +120,7 @@ pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Ve
 }
 
 /// Export one or more [`ObjPart`]s as deterministic Wavefront OBJ.
-pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
+pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8>, ObjError> {
     if parts.is_empty() {
         return Err(ObjError::EmptyParts);
     }
@@ -129,7 +129,8 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
     }
 
     let scale = opts.unit.scale_from_metres();
-    let mut out = Bytes::new(opts.alloc);
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
     out.str("# blaze-cad-out Wavefront OBJ (").str(opts.unit.label()).str(")\n");
     if !opts.title.is_empty() {
         out.str("# ");
@@ -241,12 +242,12 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
         vn_off = vn_off.checked_add(normals.len().widen_to::<u64>()).ok_or(ObjError::IndexOverflow)?;
     }
 
-    let bytes = out.finish().map_err(ObjError::Alloc)?;
+    out.finish().map_err(ObjError::Alloc)?;
     let len_u64 = bytes.len().widen_to::<u64>();
     if len_u64 > opts.max_bytes {
         return Err(ObjError::TooLarge { bytes: len_u64, most: opts.max_bytes });
     }
-    Ok(bytes)
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 #[blaze::args]
@@ -267,30 +268,44 @@ pub struct ObjReadOpts<'a, 's> {
 
 /// Decoded Wavefront OBJ geometry in metres, ready to weld via [`LoadedObj::as_soup`].
 #[derive(Debug)]
-pub struct LoadedObj<'a> {
+#[blaze::linear]
+pub struct LoadedObj {
     /// Raw `v` table converted into metres.
-    pub positions: Vec<P3, Alloc<'a>>,
+    pub positions: Vec<P3>,
     /// Raw `vn` table.
-    pub normals: Vec<P3, Alloc<'a>>,
+    pub normals: Vec<P3>,
     /// Raw `vt` table.
-    pub uvs: Vec<[f32; 2], Alloc<'a>>,
+    pub uvs: Vec<[f32; 2]>,
     /// Triangulated face corners in metres.
-    pub corners: Vec<[P3; 3], Alloc<'a>>,
+    pub corners: Vec<[P3; 3]>,
     /// Per-triangle vertex normals when all three corners referenced a `vn` entry.
-    pub corner_normals: Vec<Option<[P3; 3]>, Alloc<'a>>,
+    pub corner_normals: Vec<Option<[P3; 3]>>,
     /// Per-triangle UVs when all three corners referenced a `vt` entry.
-    pub corner_uvs: Vec<Option<[[f32; 2]; 3]>, Alloc<'a>>,
+    pub corner_uvs: Vec<Option<[[f32; 2]; 3]>>,
     /// Sequential part id per triangle (from `o`/`g` declarations).
-    pub parts: Vec<PartId, Alloc<'a>>,
+    pub parts: Vec<PartId>,
     /// Sequential material role per triangle (from `usemtl` declarations).
-    pub roles: Vec<MaterialRole, Alloc<'a>>,
+    pub roles: Vec<MaterialRole>,
     /// Number of distinct `o`/`g` groups observed (at least 1 when non-empty).
     pub part_count: u32,
     /// Number of distinct `usemtl` material groups observed (at least 1 when non-empty).
     pub role_count: u32,
 }
 
-impl LoadedObj<'_> {
+impl DropWith<Alloc<'_>> for LoadedObj {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.positions.drop_with(alloc);
+        self.normals.drop_with(alloc);
+        self.uvs.drop_with(alloc);
+        self.corners.drop_with(alloc);
+        self.corner_normals.drop_with(alloc);
+        self.corner_uvs.drop_with(alloc);
+        self.parts.drop_with(alloc);
+        self.roles.drop_with(alloc);
+    }
+}
+
+impl LoadedObj {
     /// Borrow the triangulated faces as a [`Soup`] for [`blaze_cad_mesh::weld`].
     #[inline]
     pub fn as_soup(&self) -> Soup<'_> {
@@ -323,7 +338,7 @@ impl From<AllocFailure> for ObjReadError {
 }
 
 /// Strictly parse a Wavefront OBJ byte buffer into [`LoadedObj`] (coordinates scaled into metres).
-pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj<'a>, ObjReadError> {
+pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj, ObjReadError> {
     let byte_len = bytes.len().widen_to::<u64>();
     if byte_len > opts.max_bytes {
         return Err(ObjReadError::TooLarge { bytes: byte_len, most: opts.max_bytes });
@@ -331,18 +346,18 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
     let text = core::str::from_utf8(bytes).map_err(ObjReadError::Utf8)?;
     let to_m = opts.unit.scale_to_metres();
 
-    let mut positions: Vec<P3, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut normals: Vec<P3, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut uvs: Vec<[f32; 2], Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut corners: Vec<[P3; 3], Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut corner_normals: Vec<Option<[P3; 3]>, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut corner_uvs: Vec<Option<[[f32; 2]; 3]>, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut parts: Vec<PartId, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(opts.alloc);
+    let mut positions = crate::work_vec::<P3>(0, opts.alloc)?;
+    let mut normals = crate::work_vec::<P3>(0, opts.alloc)?;
+    let mut uvs = crate::work_vec::<[f32; 2]>(0, opts.alloc)?;
+    let mut corners = crate::work_vec::<[P3; 3]>(0, opts.alloc)?;
+    let mut corner_normals = crate::work_vec::<Option<[P3; 3]>>(0, opts.alloc)?;
+    let mut corner_uvs = crate::work_vec::<Option<[[f32; 2]; 3]>>(0, opts.alloc)?;
+    let mut parts = crate::work_vec::<PartId>(0, opts.alloc)?;
+    let mut roles = crate::work_vec::<MaterialRole>(0, opts.alloc)?;
 
     // Track distinct group and material slices (borrowed directly from `text`, zero string copies).
-    let mut group_names = BTreeMap::new_in(opts.scratch);
-    let mut mat_names = BTreeMap::new_in(opts.scratch);
+    let mut group_names = crate::guard(BTreeMap::new(), opts.scratch);
+    let mut mat_names = crate::guard(BTreeMap::new(), opts.scratch);
 
     let mut current_part = PartId(0);
     let mut current_role = MaterialRole(0);
@@ -401,7 +416,7 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 if !p_m.iter().all(|c| c.is_finite()) {
                     return Err(ObjReadError::NonFinite { line: line_no });
                 }
-                positions.try_push(plus_zeros(p_m)).map_err(|r| r.why)?;
+                with alloc = opts.alloc { positions.try_push(plus_zeros(p_m)) }.map_err(|r| r.why)?;
             }
             "vn" => {
                 let count = u32::try_from(normals.len()).unwrap_or(u32::MAX);
@@ -418,7 +433,7 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 if !n.iter().all(|c| c.is_finite()) {
                     return Err(ObjReadError::NonFinite { line: line_no });
                 }
-                normals.try_push(plus_zeros(n)).map_err(|r| r.why)?;
+                with alloc = opts.alloc { normals.try_push(plus_zeros(n)) }.map_err(|r| r.why)?;
             }
             "vt" => {
                 let count = u32::try_from(uvs.len()).unwrap_or(u32::MAX);
@@ -437,23 +452,23 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 if !(u.is_finite() && v.is_finite()) {
                     return Err(ObjReadError::NonFinite { line: line_no });
                 }
-                uvs.try_push([plus_zero(u), plus_zero(v)]).map_err(|r| r.why)?;
+                with alloc = opts.alloc { uvs.try_push([plus_zero(u), plus_zero(v)]) }.map_err(|r| r.why)?;
             }
             "o" | "g" => {
                 let name = tokens.next().unwrap_or("default");
-                current_part = PartId(intern_name(&mut group_names, name, opts.limits.most_parts, line_no)?);
+                current_part = PartId(intern_name(&mut group_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
             }
             "usemtl" => {
                 let name = tokens.next().unwrap_or("default");
-                current_role = MaterialRole(intern_name(&mut mat_names, name, opts.limits.most_parts, line_no)?);
+                current_role = MaterialRole(intern_name(&mut mat_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
             }
             "f" => {
                 // Reserve the implicit group only if a face actually uses it.
                 if group_names.is_empty() {
-                    current_part = PartId(intern_name(&mut group_names, "", opts.limits.most_parts, line_no)?);
+                    current_part = PartId(intern_name(&mut group_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
                 }
                 if mat_names.is_empty() {
-                    current_role = MaterialRole(intern_name(&mut mat_names, "", opts.limits.most_parts, line_no)?);
+                    current_role = MaterialRole(intern_name(&mut mat_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
                 }
                 // Stream the fan. Even an oversized face only needs two retained corners.
                 let parse = |tok: &str| parse_face_corner(tok, line_no, &positions, &uvs, &normals);
@@ -471,13 +486,15 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                         });
                     }
                     let c2 = parse(tok)?;
-                    corners.try_push([c0.v, c1.v, c2.v]).map_err(|r| r.why)?;
+                    with alloc = opts.alloc { corners.try_push([c0.v, c1.v, c2.v]) }.map_err(|r| r.why)?;
                     let tri_n = c0.vn.zip(c1.vn).zip(c2.vn).map(|((a, b), c)| [a, b, c]);
                     let tri_uv = c0.vt.zip(c1.vt).zip(c2.vt).map(|((a, b), c)| [a, b, c]);
-                    corner_normals.try_push(tri_n).map_err(|r| r.why)?;
-                    corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
-                    parts.try_push(current_part).map_err(|r| r.why)?;
-                    roles.try_push(current_role).map_err(|r| r.why)?;
+                    with alloc = opts.alloc {
+                        corner_normals.try_push(tri_n).map_err(|r| r.why)?;
+                        corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
+                        parts.try_push(current_part).map_err(|r| r.why)?;
+                        roles.try_push(current_role).map_err(|r| r.why)?;
+                    }
                     c1 = c2;
                 }
             }
@@ -503,14 +520,14 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
     })?;
 
     Ok(LoadedObj {
-        positions,
-        normals,
-        uvs,
-        corners,
-        corner_normals,
-        corner_uvs,
-        parts,
-        roles,
+        positions: LinearGuard::dismiss(positions),
+        normals: LinearGuard::dismiss(normals),
+        uvs: LinearGuard::dismiss(uvs),
+        corners: LinearGuard::dismiss(corners),
+        corner_normals: LinearGuard::dismiss(corner_normals),
+        corner_uvs: LinearGuard::dismiss(corner_uvs),
+        parts: LinearGuard::dismiss(parts),
+        roles: LinearGuard::dismiss(roles),
         part_count,
         role_count,
     })
@@ -531,6 +548,7 @@ pub fn read_obj_welded<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<We
             scratch: opts.scratch,
         },
     )?;
+    let loaded = crate::guard(loaded, opts.scratch);
     let mut mlimits = MeshLimits::SHIPPED;
     mlimits.most_triangles = opts.max_triangles;
     mlimits.most_vertices = opts.max_vertices;
@@ -595,7 +613,8 @@ fn resolve_obj_index<T: Copy>(tok: &str, values: &[T], line: u32) -> Result<T, O
 }
 
 fn intern_name<'t>(
-    table: &mut BTreeMap<&'t str, u32, Alloc<'_>>,
+    table: &mut BTreeMap<&'t str, u32>,
+    scratch: Alloc<'_>,
     name: &'t str,
     most: u32,
     line: u32,
@@ -607,7 +626,7 @@ fn intern_name<'t>(
     if id >= most {
         return Err(ObjReadError::Syntax { line, expected: "group count within limits" });
     }
-    let _previous = table.try_insert(name, id).map_err(|r| r.why)?;
+    let _previous = with alloc = scratch { table.try_insert(name, id) }.map_err(|r| r.why)?;
     Ok(id)
 }
 
@@ -639,7 +658,7 @@ fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
     Ok(v)
 }
 
-fn obj_sanitize(text: &str, out: &mut Bytes<'_>) {
+fn obj_sanitize(text: &str, out: &mut Bytes<'_, '_>) {
     for b in text.bytes() {
         if (0x21..=0x7E).contains(&b) && b != b'#' && b != b'\\' {
             out.byte(b);

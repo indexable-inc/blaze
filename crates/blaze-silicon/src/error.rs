@@ -6,6 +6,7 @@
 
 use blaze_text::Put;
 use bstd::int::Int;
+use bstd::safety::truncate_utf8;
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
@@ -57,20 +58,9 @@ impl ErrorMsg {
     pub fn push_str(&mut self, s: &str) {
         let used = usize::from(self.len);
         let avail = ERROR_MSG_CAP.saturating_sub(used);
-        if avail == 0 || s.is_empty() {
-            return;
-        }
-        let copy_len = if s.len() <= avail {
-            s.len()
-        } else {
-            let mut end = avail;
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            end
-        };
-        let end = used + copy_len; // copy_len <= ERROR_MSG_CAP - used
-        if let (Some(dst), Some(src)) = (self.buf.get_mut(used..end), s.as_bytes().get(..copy_len)) {
+        let src = truncate_utf8(s, avail).as_bytes();
+        let end = used + src.len();
+        if let Some(dst) = self.buf.get_mut(used..end) {
             dst.copy_from_slice(src);
             self.len = end.saturate();
         }

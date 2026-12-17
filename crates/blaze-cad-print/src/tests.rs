@@ -7,7 +7,7 @@ use blaze_cad_field::BoxOpts;
 use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check as verify_mesh};
 use blaze_cad_out::decode_png;
 use blaze_math::Mat3;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, testing::every_failure};
 use blaze_text::Shown;
 use blaze_units::Length;
 
@@ -49,6 +49,10 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+fn on_heap<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> LinearGuard<T, impl FnOnce(T)> {
+    LinearGuard::new(value, |item| item.drop_with(heap()))
+}
+
 #[derive(Default)]
 struct TestMesh {
     positions: StdVec<[f32; 3]>,
@@ -83,7 +87,7 @@ impl TestMesh {
     }
 
     fn add_hexahedron(&mut self, verts: [[f32; 3]; 8], part: u32, role: u32) {
-        let base = self.positions.len() as u32;
+        let base = u32::try_from(self.positions.len()).expect("fixture vertex index");
         for v in verts {
             self.positions.push(v);
             self.normals.push([0.0, 0.0, 1.0]);
@@ -119,20 +123,20 @@ impl TestMesh {
     /// Build a closed watertight voxelized mesh from a list of `(ix, iy, iz)` integer cells
     /// scaled by `(sx_mm, sy_mm, sz_mm)`, emitting ONLY exterior boundary faces so glued blocks
     /// form a single closed manifold solid!
-    fn from_voxels_mm(cells: &[(i32, i32, i32)], sx_mm: f32, sy_mm: f32, sz_mm: f32, part: u32, role: u32) -> Self {
+    fn from_voxels_mm(cells: &[(i16, i16, i16)], sx_mm: f32, sy_mm: f32, sz_mm: f32, part: u32, role: u32) -> Self {
         let mut mesh = Self::default();
-        let has = |x: i32, y: i32, z: i32| cells.contains(&(x, y, z));
+        let has = |x, y, z| cells.contains(&(x, y, z));
         let s = 1e-3f32;
         for &(cx, cy, cz) in cells {
-            let x0 = cx as f32 * sx_mm * s;
-            let x1 = (cx + 1) as f32 * sx_mm * s;
-            let y0 = cy as f32 * sy_mm * s;
-            let y1 = (cy + 1) as f32 * sy_mm * s;
-            let z0 = cz as f32 * sz_mm * s;
-            let z1 = (cz + 1) as f32 * sz_mm * s;
+            let x0 = f32::from(cx) * sx_mm * s;
+            let x1 = f32::from(cx + 1) * sx_mm * s;
+            let y0 = f32::from(cy) * sy_mm * s;
+            let y1 = f32::from(cy + 1) * sy_mm * s;
+            let z0 = f32::from(cz) * sz_mm * s;
+            let z1 = f32::from(cz + 1) * sz_mm * s;
 
             let mut push_quad = |q: [[f32; 3]; 4], n: [f32; 3]| {
-                let b = mesh.positions.len() as u32;
+                let b = u32::try_from(mesh.positions.len()).expect("fixture vertex index");
                 for v in q {
                     mesh.positions.push(v);
                     mesh.normals.push(n);
@@ -283,15 +287,26 @@ fn clean_cube_passes_all_9_dfm_checks_and_verified_reuse() {
 fn unused_vertex_cannot_lift_the_part_or_shrink_its_heatmap() {
     let mut mesh = TestMesh::box_mm([20.0; 3]);
     let opts = HeatmapOpts { width: 64, height: 64, .. };
-    let faces = classify_faces(mesh.view(), x1c_pla(), heap(), heap()).expect("cube faces");
-    let before = render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("cube");
+    let faces = on_heap(classify_faces(mesh.view(), x1c_pla(), heap(), heap()).expect("cube faces"));
+    let before = on_heap(render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("cube"));
     mesh.positions.push([1e20, 0.0, -1.0]);
     mesh.normals.push([0.0, 0.0, 1.0]);
     let report = audit_dfm(mesh.view(), x1c_pla(), heap()).expect("indexed cube");
     assert!(report.build_volume.fits_volume);
     assert_eq!(report.stability.bed_contact_faces, 2);
-    let after = render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("indexed cube");
+    let after = on_heap(render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("indexed cube"));
     assert_eq!(before.as_slice(), after.as_slice());
+}
+
+#[test]
+fn audit_does_not_misreport_allocator_refusal_as_a_mesh_defect() {
+    let mesh = TestMesh::box_mm([20.0; 3]);
+    let events = every_failure(&heap(), |allocator| {
+        let erased = Erased::new(allocator);
+        audit_dfm(mesh.view(), x1c_pla(), erased.handle())
+    })
+    .expect("every audit allocation must propagate refusal without leaking");
+    assert!(events > 0);
 }
 
 #[test]
@@ -425,7 +440,7 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
 #[test]
 fn check5_bridge_span_vs_unsupported_flat_ceiling() {
     // 1) Short 10 mm bridge between two pillars (PLA max bridge = 25 mm -> Pass).
-    let arch = |right: i32| {
+    let arch = |right: i16| {
         let mut cells = vec![(0, 0, 0), (0, 0, 1), (0, 0, 2), (right, 0, 0), (right, 0, 1), (right, 0, 2)];
         cells.extend((1..right).map(|x| (x, 0, 2)));
         TestMesh::from_voxels_mm(&cells, 10.0, 10.0, 10.0, 0, 0)
@@ -593,9 +608,27 @@ fn auto_orient_strictly_improves_inverted_l_bracket() {
 }
 
 #[test]
+fn heatmap_releases_buffers_on_allocation_failure() {
+    let mesh = TestMesh::box_mm([20.0; 3]);
+    let opts = HeatmapOpts { width: 16, height: 16, .. };
+    let events = every_failure(&heap(), |allocator| -> Result<(), PrintError> {
+        let erased = Erased::new(allocator);
+        let alloc = erased.handle();
+        let faces = classify_faces(mesh.view(), x1c_pla(), alloc, heap())?;
+        let faces = LinearGuard::new(faces, |v| v.drop_with(alloc));
+        face_colors_rgb(&faces, alloc)?.drop_with(alloc);
+        face_colors_rgba(&faces, alloc)?.drop_with(alloc);
+        render_heatmap_png(mesh.view(), &faces, opts, alloc, alloc)?.drop_with(alloc);
+        Ok(())
+    })
+    .expect("all refusals propagate without leaking a heatmap buffer");
+    assert!(events >= 5);
+}
+
+#[test]
 fn heatmap_classification_and_png_determinism() {
     let l = inverted_l_bracket();
-    let audits = classify_faces(l.view(), x1c_pla(), heap(), heap()).expect("classify_faces");
+    let audits = on_heap(classify_faces(l.view(), x1c_pla(), heap(), heap()).expect("classify_faces"));
     assert_eq!(audits.len(), l.triangles.len());
     assert!(audits.iter().any(|a| a.severity == DfmSeverity::Pass && a.rgba == COLOR_PASS));
     assert!(
@@ -604,8 +637,8 @@ fn heatmap_classification_and_png_determinism() {
             .any(|a| a.severity == DfmSeverity::Fail && a.issue == FaceIssue::UnsupportedCeiling && a.rgba == COLOR_FAIL)
     );
 
-    let rgb = face_colors_rgb(&audits, heap()).expect("rgb");
-    let rgba = face_colors_rgba(&audits, heap()).expect("rgba");
+    let rgb = on_heap(face_colors_rgb(&audits, heap()).expect("rgb"));
+    let rgba = on_heap(face_colors_rgba(&audits, heap()).expect("rgba"));
     assert_eq!(rgb.len(), audits.len());
     assert_eq!(rgba.len(), audits.len());
 
@@ -619,14 +652,14 @@ fn heatmap_classification_and_png_determinism() {
             heap(),
         )
     };
-    let png_a = render().expect("png a");
-    let png_b = render().expect("png b");
+    let png_a = on_heap(render().expect("png a"));
+    let png_b = on_heap(render().expect("png b"));
 
     // Byte-for-byte deterministic PNG encoding!
     assert_eq!(png_a.as_slice(), png_b.as_slice());
     assert_eq!(&png_a[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
-    let decoded = decode_png(&png_a, blaze_cad_out::Limits::SHIPPED, heap(), heap()).expect("valid PNG");
+    let decoded = on_heap(decode_png(&png_a, blaze_cad_out::Limits::SHIPPED, heap(), heap()).expect("valid PNG"));
     assert_eq!(decoded.width, 96);
     assert_eq!(decoded.height, 96);
     // Verify rendered image contains distinct green-dominant (pass) and red-dominant (fail) pixels!

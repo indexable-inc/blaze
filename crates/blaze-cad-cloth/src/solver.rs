@@ -22,7 +22,7 @@ use blaze_units::Length;
 use crate::collider::UnifiedCollider;
 use crate::ipc::{IpcOpts, cell_coord, project_ipc_barriers};
 use crate::mesh2d::Mesh2DError::InvalidTopology;
-use crate::mesh2d::{ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
+use crate::mesh2d::{ClothColumns, ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
 use crate::pattern::PatternSet;
 use crate::remesh::{RemeshOpts, adaptive_refine_cloth};
 use crate::push;
@@ -164,7 +164,7 @@ pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> 
 }
 
 #[inline]
-fn representative(mesh: &ClothMesh<'_>, vertex: u32) -> Result<usize, Mesh2DError> {
+fn representative(mesh: &ClothColumns, vertex: u32) -> Result<usize, Mesh2DError> {
     mesh.weld_rep.get(idx(vertex)).copied().map(idx).ok_or(InvalidTopology)
 }
 
@@ -258,7 +258,7 @@ pub fn simulate_garment<'a>(
     // ==================== STAGE 1: PROGRESSIVE SEWING ====================
     for frame in 0..opts.sewing_frames {
         if !mesh.internal_stitches.is_empty() {
-            recompute_normals(mesh);
+            recompute_normals(mesh)?;
         }
         let sew_alpha = (f64::from(frame + 1) / f64::from(opts.sewing_frames.max(1))).clamp(0.0, 1.0);
         for _ in 0..opts.substeps.max(1) {
@@ -303,15 +303,16 @@ pub fn simulate_garment<'a>(
     for v in vel.iter_mut() {
         *v = *v * 0.20;
     }
-    recompute_normals(mesh);
-    for (i, &rep) in mesh.weld_rep.iter().enumerate() {
-        if idx(rep) == i && *mesh.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0
-            && !*mesh.is_open_border.get(i).ok_or(InvalidTopology)?
+    recompute_normals(mesh)?;
+    let columns = mesh.columns_mut();
+    for (i, &rep) in columns.weld_rep.iter().enumerate() {
+        if idx(rep) == i && *columns.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0
+            && !*columns.is_open_border.get(i).ok_or(InvalidTopology)?
         {
-            let uv = *mesh.rest_uv_m.get(i).ok_or(InvalidTopology)?;
+            let uv = *columns.rest_uv_m.get(i).ok_or(InvalidTopology)?;
             let wave = blaze_math::sin(uv.x * 29.0 + uv.y * 17.0) * blaze_math::cos(uv.y * 23.0 - uv.x * 13.0);
-            let p = mesh.pos.get_mut(i).ok_or(InvalidTopology)?;
-            *p = *p + *mesh.normals.get(i).ok_or(InvalidTopology)? * (0.0009 * wave);
+            let p = columns.pos.get_mut(i).ok_or(InvalidTopology)?;
+            *p = *p + *columns.normals.get(i).ok_or(InvalidTopology)? * (0.0009 * wave);
             *prev_pos.get_mut(i).ok_or(InvalidTopology)? = *p;
         }
     }
@@ -338,7 +339,7 @@ pub fn simulate_garment<'a>(
     for frame in 0..opts.settle_frames {
         settle_frames_run = frame + 1;
         if !mesh.internal_stitches.is_empty() {
-            recompute_normals(mesh);
+            recompute_normals(mesh)?;
         }
 
         // Mid-settle ARCSim curvature/compression adaptive refinement + fold-ridge edge flips
@@ -399,6 +400,7 @@ pub fn simulate_garment<'a>(
                     }
                     let w_safe = omega.clamp(1.0, 1.45);
                     if iter >= 2 && w_safe > 1.001 {
+                        let mesh = mesh.columns_mut();
                         for (i, &rep) in mesh.weld_rep.iter().enumerate() {
                             if idx(rep) == i && *mesh.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0 {
                                 let prev = *cheb_prev.get(i).ok_or(InvalidTopology)?;
@@ -454,13 +456,13 @@ pub fn simulate_garment<'a>(
     let mut min_clearance = f64::MAX;
     for (i, &rep) in mesh.weld_rep.iter().enumerate() {
         if idx(rep) == i {
-            let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch);
+            let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
             if q.signed_dist < min_clearance {
                 min_clearance = q.signed_dist;
             }
         }
     }
-    recompute_normals(mesh);
+    recompute_normals(mesh)?;
 
     Ok(SimReport {
         max_pre_weld_gap: Length::m(max_gap),
@@ -482,11 +484,12 @@ fn project_collider_initial(
     margin_m: f64,
     cad_scratch: &mut Scratch<'_>,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for i in 0..mesh.pos.len() {
         let fabric_id = *mesh.vert_fabric.get(i).ok_or(InvalidTopology)?;
         let fab = patterns.fabrics.get(usize::from(fabric_id)).ok_or(InvalidTopology)?;
         let thick = fab.thickness.as_m() * 0.5 + margin_m;
-        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch);
+        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
         if q.signed_dist < thick {
             let projected = q.closest + q.normal * thick;
             if !solver_point(projected) {
@@ -510,6 +513,7 @@ fn integrate_predict(
     dt: f64,
     gravity_y: f64,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let g = Vec3::new(0.0, gravity_y, 0.0);
     for (i, &rep) in mesh.weld_rep.iter().enumerate() {
         if idx(rep) != i {
@@ -552,6 +556,7 @@ fn update_velocities(
 }
 
 fn project_pins(mesh: &mut ClothMesh<'_>, in_sewing: bool) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for pin in mesh.pins.iter() {
         if pin.sewing_only && !in_sewing {
             continue;
@@ -569,6 +574,7 @@ fn project_pins(mesh: &mut ClothMesh<'_>, in_sewing: bool) -> Result<(), Mesh2DE
 }
 
 fn project_seams(mesh: &mut ClothMesh<'_>, sew_alpha: f64, max_pull: f64) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     // Progressive pull stiffness ramps from 0.15 to 0.85 over Stage 1.
     let strength = 0.15 + 0.70 * sew_alpha;
     for pair in mesh.seam_pairs.iter() {
@@ -602,6 +608,7 @@ fn project_seams(mesh: &mut ClothMesh<'_>, sew_alpha: f64, max_pull: f64) -> Res
 /// surface vertex (`host_vert + host_normal * offset`), transferring real sub-panel gravity
 /// weight back onto the host panel while allowing hanging flaps & folded collar leaves to hinge!
 fn project_internal_stitches(mesh: &mut ClothMesh<'_>) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for st in mesh.internal_stitches.iter() {
         let rh = representative(mesh, st.host_vert)?;
         let rs = representative(mesh, st.sub_vert)?;
@@ -625,6 +632,7 @@ fn project_internal_stitches(mesh: &mut ClothMesh<'_>) -> Result<(), Mesh2DError
 }
 
 fn project_elastics(mesh: &mut ClothMesh<'_>) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for el in mesh.elastics.iter() {
         let ra = representative(mesh, el.a)?;
         let rb = representative(mesh, el.b)?;
@@ -685,6 +693,7 @@ fn project_continuum_membrane(
     stiffness_scale: f64,
     max_tensile_strain: f64,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let dt2 = dt * dt;
     for (ti, &[ia, ib, ic]) in mesh.triangles.iter().enumerate() {
         let ra = representative(mesh, ia)?;
@@ -763,6 +772,7 @@ fn project_continuum_membrane(
 
 /// Exact Bridson / Bergou / XPBD isometric dihedral bending projection.
 fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: f64) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     let dt2 = dt * dt;
     for h in mesh.hinges.iter() {
         let r0 = representative(mesh, h.v0)?;
@@ -854,6 +864,7 @@ fn project_collider(
     sewing: bool,
     cad_scratch: &mut Scratch<'_>,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     for (i, &rep) in mesh.weld_rep.iter().enumerate() {
         if idx(rep) != i || *mesh.inv_mass.get(i).ok_or(InvalidTopology)? <= 0.0 {
             continue;
@@ -865,7 +876,7 @@ fn project_collider(
             return Err(Mesh2DError::InvalidInput { what: "cloth displacement" });
         }
         let mu = if sewing { 0.20 } else { fab.friction };
-        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch);
+        let q = collider.query(*mesh.pos.get(i).ok_or(InvalidTopology)?, cad_scratch)?;
         if q.signed_dist < thick {
             let pen = thick - q.signed_dist;
             let p_proj = q.closest + q.normal * thick;
@@ -899,6 +910,7 @@ fn project_self_collision(
     radius: f64,
     cells: &mut crate::Scratch<'_, ([i64; 3], u32)>,
 ) -> Result<(), Mesh2DError> {
+    let mesh = mesh.columns_mut();
     cells.clear();
     let inv_cell = 1.0 / (radius * 1.25).max(1e-4);
     for (i, &rep) in mesh.weld_rep.iter().enumerate() {
@@ -981,10 +993,11 @@ fn project_self_collision(
 /// index wins). Sums masses and averages positions/velocities so seams become 100% watertight
 /// while keeping per-panel UV/seam attributes intact!
 fn weld_seams_topologically(
-    mesh: &mut ClothMesh<'_>,
+    owner: &mut ClothMesh<'_>,
     vel: &mut [Vec3],
     scratch: Alloc<'_>,
 ) -> Result<u32, Mesh2DError> {
+    let mesh = owner.columns_mut();
     let n = mesh.pos.len();
     let mut parent = crate::Scratch::new(scratch);
     for i in 0..n {
@@ -1072,13 +1085,14 @@ fn weld_seams_topologically(
             }
         }
     }
-    sync_welded_positions(mesh);
+    sync_welded_positions(owner);
     Ok(welded_pairs)
 }
 
 /// Copy representative positions atomically with respect to malformed weld maps.
 /// A malformed map leaves all positions unchanged.
 pub fn sync_welded_positions(mesh: &mut ClothMesh<'_>) {
+    let mesh = mesh.columns_mut();
     if mesh.weld_rep.len() != mesh.pos.len()
         || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(idx(r)) != Some(&r))
     {

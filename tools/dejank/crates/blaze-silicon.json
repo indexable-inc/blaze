@@ -145,6 +145,25 @@
         "crates/blaze-silicon/src/probe_live.rs",
         "crates/blaze-silicon/src/rt.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Propagate MetalBuffer::test_buffer ID exhaustion through all four portable tests. Production next_buffer_id already returns Result. No stored-allocator containers or production unwrap, expect, panic or assert calls required a public API break.",
+      "mechanism": "Use bstd Align for Pod, frame, Metal mapping, BLAS stride and IOSurface checks. Keep GPU addresses in u64 even on narrower hosts. Use SliceSafeExt for frame writes and typed Metal uploads, WireSlice for ANE weight headers and RT record extents, ScopeGuard for IOSurface ownership, unlocking and EDR colorspace release, and the existing OwnedId for shared events. Use PublishedBool for the host-read latch, truncate_utf8 for ErrorMsg::push_str, FiniteF64 for timestamps, probes and backing scale, and Option<FiniteF32> from fp16::finite_f32 for window deltas and EDR headroom. Restore negative zero in accumulate_delta when a negative sum rounds to zero because FiniteF32 canonicalizes zero. IEEE binary16 conversions retain signed zero and nonfinite values.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/abi_driver.rs",
+        "crates/blaze-silicon/src/ane.rs",
+        "crates/blaze-silicon/src/error.rs",
+        "crates/blaze-silicon/src/fp16.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/probe_live.rs",
+        "crates/blaze-silicon/src/rt.rs",
+        "crates/blaze-silicon/src/tests.rs",
+        "crates/blaze-silicon/src/window.rs"
+      ]
     }
   ],
   "open": [],
@@ -164,6 +183,7 @@
     "H279 (P2) Kept native C string literals. Replaced is_aligned with address remainders against the alignment of Self in abi.rs and T at both metal.rs sites. In objc.rs, test_archive_dir finds the first NUL and validates UTF-8. Two pre-existing CStr::from_bytes_with_nul calls remain in the macOS ane.rs test to supply checked paths to staging_dir. In rt.rs, a four-byte suffix pattern replaces last_chunk. In gpu_backend.rs, MetalGpuBackend::perform marks Out linear and deliver consuming to match Handler. Static review only. No builds or tests ran.",
     "H326 Check GPU descriptor alignment, readback slots and numeric conversions. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 found no remaining production casts targeted by blaze_edition_as_cast or stored-allocator vectors. Static verification only. No compilation or tests ran.",
-    "H364 found no macro_rules! definitions or allow attributes in src and no production as casts, wildcard map_err closures or let _ bindings. Static review only. No builds or tests ran."
+    "H364 found no macro_rules! definitions or allow attributes in src and no production as casts, wildcard map_err closures or let _ bindings. Static review only. No builds or tests ran.",
+    "H399 found no external migration blockers. Public signatures remain intact for crates/gpu/src/abi.rs, crates/gpu/src/entry.rs and crates/gpu/examples/{genesis_120hz,poc_2040_renderer,rt_120hz_live,sea_of_blaze,silicon_bench,storm_vessel_120hz}.rs. Static source and call-site review only. No compilation, tests or device execution ran."
   ]
 }

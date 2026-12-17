@@ -16,15 +16,15 @@
 
 use blaze_math::{TurnUnit, sin_cos_turns};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::Angle;
 
 use crate::{MeshLimits, item, slot};
 use crate::geom::{D3, add, cross, dot, length, narrow, narrow_f32, plus_zero, scale, sqrt, sub, tri_normal, unit, wide};
 use crate::ids::{TriId, VertexId, VertexPair};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::UvPlant;
-use crate::vecs::{V, at, counting, edge_runs, extend, filled, halves, len32, push, rows3, spots};
+use crate::vecs::{V, at, counting, edge_runs, filled, halves, len32, push, rows3, spots};
 
 const NONE: u32 = u32::MAX;
 
@@ -209,7 +209,7 @@ pub fn unwrap_uvs_planted<'a>(
 
     // Match adjacency by geometric vertex spot (not raw VertexId) so vertices previously split by
     // `shade()` along creases do not shatter smooth UV charts into disconnected islands.
-    let vspots = spots(positions, s)?;
+    let vspots = crate::vecs::guard(spots(positions, s)?, s);
     let spot = &vspots.of_vertex;
     let mut marked_creases: V<'_, (u32, u32)> = V::try_with_capacity_in(view.creases().len(), s)?;
     for edge in view.creases() {
@@ -534,15 +534,15 @@ pub fn unwrap_uvs_planted<'a>(
     keys.sort_unstable();
 
     let mut new_index = filled(corners, 0u32, s)?;
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<(u32, u32)> = None;
     let overlap_plant = plant.has(UvPlant::OverlapCharts);
     for &(orig_v, cid, corner) in keys.iter() {
         if last != Some((orig_v, cid)) {
             last = Some((orig_v, cid));
-            if out.positions.len() >= at(opts.limits.most_vertices) {
+            if out.data.positions.len() >= at(opts.limits.most_vertices) {
                 return Err(UvError::TooManyVertices {
-                    count: out.positions.len() + 1,
+                    count: out.data.positions.len() + 1,
                     most: opts.limits.most_vertices,
                 });
             }
@@ -554,21 +554,21 @@ pub fn unwrap_uvs_planted<'a>(
             let (px, py) = if overlap_plant { (0.0, 0.0) } else { item(&pack_pos, at(cid))? };
             let u_f32 = narrow_f32(((px + margin + lu * best_scale) / atlas).clamp(0.0, 1.0));
             let v_f32 = narrow_f32(((py + margin + lv * best_scale) / atlas).clamp(0.0, 1.0));
-            push(&mut out.positions, p_raw)?;
-            push(&mut out.normals, item(view.normals(), at(orig_v))?)?;
-            push(&mut out.uvs, [plus_zero(u_f32), plus_zero(v_f32)])?;
+            crate::vecs::append(out.alloc, &mut out.data.positions, p_raw)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, item(view.normals(), at(orig_v))?)?;
+            crate::vecs::append(out.alloc, &mut out.data.uvs, [plus_zero(u_f32), plus_zero(v_f32)])?;
             if let Some(colours) = view.colours() {
-                push(&mut out.colours, item(colours, at(orig_v))?)?;
+                crate::vecs::append(out.alloc, &mut out.data.colours, item(colours, at(orig_v))?)?;
             }
         }
-        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.data.positions.len()) - 1;
     }
 
     remap_uv_faces(view, &new_index, &mut out)?;
 
     let mut uv_area = 0.0f64;
-    for &tri in out.triangles.iter() {
-        let [[u0, v0], [u1, v1], [u2, v2]] = rows3(&out.uvs, tri)?.map(|uv| uv.map(f64::from));
+    for &tri in out.data.triangles.iter() {
+        let [[u0, v0], [u1, v1], [u2, v2]] = rows3(&out.data.uvs, tri)?.map(|uv| uv.map(f64::from));
         let (du1, dv1) = (u1 - u0, v1 - v0);
         let (du2, dv2) = (u2 - u0, v2 - v0);
         uv_area += 0.5 * (du1 * dv2 - du2 * dv1).abs();
@@ -578,7 +578,7 @@ pub fn unwrap_uvs_planted<'a>(
     let mesh_no_tan = built(out).map_err(UvError::Shape)?;
     let tangents = compute_tangents_planted(&mesh_no_tan.view(), opts.alloc, s, plant)?;
     let mut vecs = mesh_no_tan.into_vecs();
-    vecs.tangents = tangents;
+    blaze_own::replace_linear(&mut vecs.data.tangents, tangents).drop_with(opts.alloc);
     let mesh = built(vecs).map_err(UvError::Shape)?;
 
     Ok(UvMapped {
@@ -602,19 +602,19 @@ pub(crate) fn remap_uv_faces(
         let x = item(indices, base)?;
         let y = item(indices, base + 1)?;
         let z = item(indices, base + 2)?;
-        push(&mut out.triangles, [x, y, z])?;
+        crate::vecs::append(out.alloc, &mut out.data.triangles, [x, y, z])?;
         if !creases.is_empty() {
             for (i, j, u, v) in [(a, b, x, y), (b, c, y, z), (c, a, z, x)] {
                 if i != j && u != v && creases.binary_search(&VertexPair::new(VertexId(i), VertexId(j))).is_ok() {
-                    push(&mut out.creases, VertexPair::new(VertexId(u), VertexId(v)))?;
+                    crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(u), VertexId(v)))?;
                 }
             }
         }
     }
-    out.creases.sort_unstable();
-    out.creases.dedup();
-    extend(&mut out.parts, view.parts())?;
-    extend(&mut out.roles, view.roles())
+    out.data.creases.sort_unstable();
+    out.data.creases.dedup();
+    with alloc = out.alloc { out.data.parts.try_extend_from_slice(view.parts()) }?;
+    with alloc = out.alloc { out.data.roles.try_extend_from_slice(view.roles()) }
 }
 
 /// Compute MikkTSpace-compatible orthonormal vertex tangents `[Tx, Ty, Tz, w]` for `view`,
@@ -625,7 +625,7 @@ pub fn compute_tangents<'a>(
     view: &MeshView<'_>,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<[f32; 4], Alloc<'a>>, UvError> {
+) -> Result<Vec<[f32; 4]>, UvError> {
     compute_tangents_planted(view, alloc, scratch, NoPlant)
 }
 
@@ -635,7 +635,7 @@ pub fn compute_tangents_planted<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
     plant: impl Planted<UvPlant>,
-) -> Result<Vec<[f32; 4], Alloc<'a>>, UvError> {
+) -> Result<Vec<[f32; 4]>, UvError> {
     let positions = view.positions();
     let tris = view.triangles();
     if positions.is_empty() || tris.is_empty() {
@@ -679,7 +679,7 @@ pub fn compute_tangents_planted<'a>(
 
     let skip_ortho = plant.has(UvPlant::SkipTangentOrtho);
     let normals = view.normals();
-    let mut out: Vec<[f32; 4], Alloc<'a>> = Vec::try_with_capacity_in(n_verts, alloc)?;
+    let mut out = V::try_with_capacity_in(n_verts, alloc)?;
     for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.iter()).zip(tan2.iter()).enumerate() {
         let n = unit(wide(normal)).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
         if skip_ortho {
@@ -702,5 +702,5 @@ pub fn compute_tangents_planted<'a>(
         push(&mut out, [plus_zero(x), plus_zero(y), plus_zero(z), w])?;
     }
 
-    Ok(out)
+    Ok(out.into_vec())
 }

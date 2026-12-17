@@ -128,6 +128,35 @@
         "crates/blaze-cad-mesh/src/tests.rs",
         "crates/blaze-cad-mesh/src/vecs.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Move mesh ownership to cap::Vec, cap::BTreeMap and cap::Heap4 and propagate allocation failures during evaluation and cache insertion.",
+      "mechanism": "MeshVecs::new and copy_from guard the nine MeshBuffers columns together. MeshColumnMut, MeshColumnsMut and roles_mut support construction without exposing replaceable allocations. Meshed::keys() borrows guarded keys. PieceTable::put rolls back rows on insertion failure. Queue guards the decimator heap. BakedImage, Clusters, Components, Spots, Hull, ConvexPiece, Decomposition, QuantizedPositions and OctNormals lose allocator lifetimes and implement DropWith, as does LodChain. Updated bake_sdf_normal_map, bake_sdf_mask_map, clusters, components, Verified::spots, convex_hull, decompose, quantize_positions, quantize_normals, lod_chain, vertex_normals, compute_tangents, planted variants and test users. Failed hull insertion releases the refused piece. Replaced resize and extend_from_slice with fallible construction. Contouring and baking propagate eval_box_with, eval_point and eval_grad failures through MeshError and BakeError. No direct production unwrap, expect, assertion or panic macros found.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/cache.rs",
+        "crates/blaze-cad-mesh/src/canon.rs",
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/lib.rs",
+        "crates/blaze-cad-mesh/src/lod.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/mesh.rs",
+        "crates/blaze-cad-mesh/src/quant.rs",
+        "crates/blaze-cad-mesh/src/shade.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/tests.rs",
+        "crates/blaze-cad-mesh/src/uv.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs",
+        "crates/blaze-cad-mesh/src/weld.rs"
+      ]
     }
   ],
   "open": [
@@ -161,6 +190,7 @@
     "H279 (P2) Replaced three as_flattened length calls. cache.rs reuses the adjacency length and vecs.rs counts three corners per triangle. In contour.rs and decompose.rs, sort_unstable_by replaces median selection with the same center and ID comparisons. The zone index stores the median and the decomposition index splits at it. Static review only. No builds or tests ran.",
     "H326 reviewed all six safe-by-default rules. Replaced panicking accessors, indexing and casts with checked columns, bounded conversions and explicit invalid-input results. Bounded zone reservations and hierarchy depth. Meshed::verified retains a copy of the original checked geometry for an unverified replacement, while try_verified returns None. Static review only, no builds or tests.",
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
-    "H364 reviewed contour traversal, clipping and checked conversions. Static review only. No builds or tests ran."
+    "H364 reviewed contour traversal, clipping and checked conversions. Static review only. No builds or tests ran.",
+    "H399 found no external callers blocking these migrations. Preserved mesh and mesh_cached for crates/blaze-cad-mesh/examples/cost.rs, PieceCache::new there and in crates/blaze-cad/examples/pbr_hero.rs, and mesh, Meshed::verified and decimate in crates/blaze-cad/examples/hull.rs. crates/blaze-std/src/cad.rs re-exports the module. Pack 1–4 FiniteF32 and FiniteF64 adoption at mesh validation and field sampling boundaries awaits blaze-std dependency wiring. Static source, ownership and call-site inspection only. No builds, compiler checks or tests ran."
   ]
 }

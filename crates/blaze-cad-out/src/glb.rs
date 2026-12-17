@@ -66,19 +66,19 @@ use blaze_cad_mesh::geom::{Aabb, P3, narrow, plus_zero, plus_zeros, round_even, 
 use blaze_cad_mesh::{Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_text::Put;
 use blaze_units::Length;
 
 use crate::Limits;
 use crate::json::{Json, JsonFault};
 use crate::plant::GlbPlant;
-use crate::png::{Image as PngImage, PngKind, PngOpts, SIGNATURE as PNG_SIGNATURE, png as encode_png};
+use crate::png::{Image as PngImage, PngKind, PngOpts, SIGNATURE as PNG_SIGNATURE, png_planted as encode_png};
 use crate::scene::{
     Children, Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef, Transform, Up, turn,
     turn_extent, turn_rotation, turn_tensor,
 };
-use crate::sink::ScratchBytes;
+use crate::sink::Bytes;
 
 /// The `asset.generator` written.
 pub const GENERATOR: &str = "blaze-cad-out 1";
@@ -213,8 +213,8 @@ impl From<AllocFailure> for GlbError {
 }
 
 /// `scene` as one `.glb`, in `opts.alloc`.
-pub fn glb<'a>(scene: &Scene<'_>, opts: GlbOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
-    glb_textured_planted(scene, &TexturePack::EMPTY, opts, NoPlant)
+pub fn glb<'a>(scene: &Scene<'_>, opts: GlbOpts<'a, '_>) -> Result<cap::Vec<u8>, GlbError> {
+    glb_textured_with_alpha(scene, &TexturePack::EMPTY, opts, &[])
 }
 
 /// `scene` with embedded PNG textures and per-material texture bindings as one `.glb`, in `opts.alloc`.
@@ -222,7 +222,7 @@ pub fn glb_textured<'a>(
     scene: &Scene<'_>,
     textures: &TexturePack<'_>,
     opts: GlbOpts<'a, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+) -> Result<cap::Vec<u8>, GlbError> {
     glb_textured_planted(scene, textures, opts, NoPlant)
 }
 
@@ -313,6 +313,7 @@ fn count32(n: usize) -> Result<u32, GlbError> {
 }
 
 /// The BIN chunk as it is laid out, with the views, accessors, primitives and meshes in it.
+#[blaze::linear]
 struct Bin<'s, P> {
     bytes: cap::Vec<u8>,
     most: u64,
@@ -327,6 +328,16 @@ struct Bin<'s, P> {
     misaligned: bool,
     past_view: bool,
     wrong_bounds: bool,
+}
+
+impl<P> DropWith<Alloc<'_>> for Bin<'_, P> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.bytes.drop_with(alloc);
+        self.views.drop_with(alloc);
+        self.accs.drop_with(alloc);
+        self.prims.drop_with(alloc);
+        self.meshes.drop_with(alloc);
+    }
 }
 
 impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
@@ -518,6 +529,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
             };
             let q = quantize_positions(&qview, QuantOpts { within, alloc: s })
                 .map_err(|error| GlbError::Quant { part, mesh: slot, error })?;
+            let q = crate::guard(q, s);
             let start = bin.begin_view()?;
             let (mut lo, mut hi) = ([u16::MAX; 3], [0u16; 3]);
             for code in q.values.iter() {
@@ -902,7 +914,7 @@ fn check_textures(scene: &Scene<'_>, textures: &TexturePack<'_>) -> Result<(), G
 
 /// Count even refused writes so an oversized JSON chunk never needs to be buffered.
 struct GlbText<'b, 's> {
-    bytes: ScratchBytes<'b, 's>,
+    bytes: Bytes<'b, 's>,
     length: u64,
     limit: u64,
 }
@@ -921,7 +933,7 @@ pub fn glb_planted<'a>(
     scene: &Scene<'_>,
     opts: GlbOpts<'a, '_>,
     plant: impl Planted<GlbPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+) -> Result<cap::Vec<u8>, GlbError> {
     glb_textured_planted(scene, &TexturePack::EMPTY, opts, plant)
 }
 
@@ -931,7 +943,7 @@ pub fn glb_textured_planted<'a>(
     textures: &TexturePack<'_>,
     opts: GlbOpts<'a, '_>,
     plant: impl Planted<GlbPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+) -> Result<cap::Vec<u8>, GlbError> {
     write_glb(scene, textures, opts, plant, &[])
 }
 
@@ -942,7 +954,7 @@ pub fn glb_textured_with_alpha<'a>(
     textures: &TexturePack<'_>,
     opts: GlbOpts<'a, '_>,
     png_alpha: &[bool],
-) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+) -> Result<cap::Vec<u8>, GlbError> {
     write_glb(scene, textures, opts, NoPlant, png_alpha)
 }
 
@@ -952,7 +964,7 @@ fn write_glb<'a>(
     opts: GlbOpts<'a, '_>,
     plant: impl Planted<GlbPlant>,
     png_alpha: &[bool],
-) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+) -> Result<cap::Vec<u8>, GlbError> {
     let s = opts.scratch;
     let parts = scene.parts;
     let most = u64::from(opts.limits.most_glb_bytes);
@@ -1006,13 +1018,7 @@ fn write_glb<'a>(
         past_view: false,
         wrong_bounds: false,
     };
-    let mut bin = LinearGuard::new(bin, |bin| {
-        bin.bytes.drop_with(bin.scratch);
-        bin.views.drop_with(bin.scratch);
-        bin.accs.drop_with(bin.scratch);
-        bin.prims.drop_with(bin.scratch);
-        bin.meshes.drop_with(bin.scratch);
-    });
+    let mut bin = crate::guard(bin, s);
     let mut recs = crate::work_vec::<PartRec>(n, s)?;
     for (i, part) in parts.iter().enumerate() {
         let pi = count32(i)?;
@@ -1094,8 +1100,10 @@ fn write_glb<'a>(
                 let encoded = encode_png(
                     PngImage { width, height, kind: PngKind::Rgba8, pixels },
                     PngOpts { level: blaze_deflate::Level::Fast, alloc: s, scratch: s, limits: opts.limits },
+                    NoPlant,
                 )
                 .map_err(|error| GlbError::EncodePng { image, error })?;
+                let encoded = crate::guard(encoded, s);
                 bin.put(&encoded)?;
                 "image/png"
             }
@@ -1113,7 +1121,7 @@ fn write_glb<'a>(
     let bin_len = bin.bytes.len();
     let fixed = 20 + if bin_len > 0 { 8 + bin_len.widen_to::<u64>() } else { 0 };
     let mut json_bytes = crate::work_vec::<u8>(0, s)?;
-    let mut text = GlbText { bytes: ScratchBytes::new(&mut json_bytes, s), length: 0, limit: most - fixed };
+    let mut text = GlbText { bytes: Bytes::new(&mut json_bytes, s), length: 0, limit: most - fixed };
     {
         let doc = Doc {
             scene,
@@ -1144,26 +1152,28 @@ fn write_glb<'a>(
     // At most `most_glb_bytes`, a `u32`.
     let total32: u32 = crate::checked_int(total, GlbError::TooLarge { bytes: total, most })?;
     let json32: u32 = crate::checked_int(json_padded, GlbError::TooLarge { bytes: json_padded, most })?;
-    let mut out = Vec::try_with_capacity_in(idx(total32), opts.alloc)?;
-    out.try_extend_from_slice(b"glTF")?;
-    out.try_extend_from_slice(&2u32.to_le_bytes())?;
-    out.try_extend_from_slice(&total32.to_le_bytes())?;
-    out.try_extend_from_slice(&json32.to_le_bytes())?;
-    out.try_extend_from_slice(b"JSON")?;
-    out.try_extend_from_slice(&json_bytes)?;
-    while out.len() % 4 != 0 {
-        out.try_extend_from_slice(b" ")?;
+    let mut bytes = crate::work_vec(idx(total32), opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
+    out.raw(b"glTF");
+    out.raw(&2u32.to_le_bytes());
+    out.raw(&total32.to_le_bytes());
+    out.raw(&json32.to_le_bytes());
+    out.raw(b"JSON");
+    out.raw(&json_bytes);
+    for _ in json_bytes.len()..idx(json32) {
+        out.raw(b" ");
     }
     if bin_len > 0 {
-        out.try_extend_from_slice(&count32(bin_len)?.to_le_bytes())?;
-        out.try_extend_from_slice(b"BIN\0")?;
-        out.try_extend_from_slice(&bin.bytes)?;
+        out.raw(&count32(bin_len)?.to_le_bytes());
+        out.raw(b"BIN\0");
+        out.raw(&bin.bytes);
     }
-    Ok(out)
+    out.finish()?;
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 /// What the JSON chunk is written from.
-struct Doc<'d, 's> {
+struct Doc<'d> {
     scene: &'d Scene<'d>,
     material_textures: &'d [MaterialTextures],
     image_views: &'d [(u32, &'static str, bool)],
@@ -1171,7 +1181,7 @@ struct Doc<'d, 's> {
     quantized: bool,
     up: Up,
     node_of: &'d [u32],
-    children: &'d Children<'s>,
+    children: &'d Children,
     recs: &'d [PartRec],
     meshes: &'d [MeshRec],
     prims: &'d [PrimRec],
@@ -1180,7 +1190,7 @@ struct Doc<'d, 's> {
     bin_len: usize,
 }
 
-impl Doc<'_, '_> {
+impl Doc<'_> {
     fn write<W: Put>(&self, j: &mut Json<'_, W>) -> Option<()> {
         let scene = self.scene;
         j.map();

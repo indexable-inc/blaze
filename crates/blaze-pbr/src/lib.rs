@@ -79,6 +79,7 @@ pub(crate) fn trunc_i64(value: f64) -> i64 {
 mod tests {
     use blaze_math::Vec3;
     use blaze_own::testing::heap;
+    use blaze_own::{DropWith, LinearGuard};
 
     use super::*;
 
@@ -202,20 +203,30 @@ mod tests {
     }
 
     #[test]
+    fn allocation_failures_release_partial_texture_packs_and_frames() {
+        use blaze_own::{AllocFailure, Erased, testing::every_failure};
+
+        let events = every_failure(&heap().alloc(), |allocator| -> Result<(), AllocFailure> {
+            let erased = Erased::new(allocator);
+            let alloc = erased.handle();
+            let kind = ProceduralKind::BrushedMetal { base_rgb: [0.5; 3], roughness: 0.3 };
+            let pack = synthesize_cc0_pack(kind, 16, alloc, alloc)?;
+            assert_eq!(pack.orm.pixels.len(), 16 * 16 * 4);
+            let hdr = [[2.0; 3]; 16];
+            let pixels = post_process_hdr(&hdr, 4, 4, PostProcessOpts::DEFAULT, alloc, alloc)?;
+            pixels.drop_with(alloc);
+            Ok(())
+        })
+        .expect("refusals must propagate and release earlier allocations");
+        assert!(events >= 8);
+    }
+
+    #[test]
     fn hdr_post_process_bloom_creates_deterministic_emissive_halo() {
         let h = heap().alloc();
-        let w = 32u32;
-        let ht = 32u32;
-        let mut hdr = blaze_own::Vec::try_with_capacity_in((w * ht) as usize, h).unwrap();
-        for y in 0..ht {
-            for x in 0..w {
-                let c = if (14..=17).contains(&x) && (14..=17).contains(&y) {
-                    [0.8, 10.0, 14.0]
-                } else {
-                    [0.01, 0.01, 0.01]
-                };
-                hdr.try_push(c).unwrap();
-            }
+        let mut hdr = [[0.01; 3]; 32 * 32];
+        for row in hdr.chunks_exact_mut(32).skip(14).take(4) {
+            row[14..=17].fill([0.8, 10.0, 14.0]);
         }
         let opts_on = PostProcessOpts {
             bloom_threshold: 1.0,
@@ -228,13 +239,17 @@ mod tests {
             vignette: 0.0,
             ..opts_on
         };
-        let out_bloom = post_process_hdr(&hdr, w, ht, opts_on, h, h).unwrap();
-        let out_bloom2 = post_process_hdr(&hdr, w, ht, opts_on, h, h).unwrap();
-        let out_none = post_process_hdr(&hdr, w, ht, opts_off, h, h).unwrap();
+        let render = |opts| LinearGuard::new(
+            post_process_hdr(&hdr, 32, 32, opts, h, h).unwrap(),
+            move |pixels| pixels.drop_with(h),
+        );
+        let out_bloom = render(opts_on);
+        let out_bloom2 = render(opts_on);
+        let out_none = render(opts_off);
 
-        assert_eq!(&*out_bloom, &*out_bloom2, "HDR bloom must be bit-identical across runs");
+        assert_eq!(out_bloom.as_slice(), out_bloom2.as_slice(), "HDR bloom must be bit-identical across runs");
         // Pixel (19, 15) is 2px outside the emissive block: bloom must brighten its cyan channels!
-        let idx = ((15 * w + 19) * 4) as usize;
+        let idx = (15 * 32 + 19) * 4;
         assert!(
             out_bloom[idx + 2] > out_none[idx + 2] + 15,
             "bloom must spill cyan halo onto neighboring dark pixels: with={} without={}",
@@ -254,8 +269,8 @@ mod tests {
         let mut dot_smooth = 0.0;
         let mut dot_rough = 0.0;
         for i in 0..16 {
-            let u1 = (i as f64 + 0.5) / 16.0;
-            let x = (i as f64) * 0.6180339887;
+            let u1 = (f64::from(i) + 0.5) / 16.0;
+            let x = f64::from(i) * 0.6180339887;
             // The sample index is nonnegative, so floor equals truncation.
             let u2 = x - x.floor();
             let ls = sample_ggx_vndf(v, n, t, b, 0.05, 0.0, u1, u2);
@@ -270,41 +285,35 @@ mod tests {
     #[test]
     fn atrous_denoiser_smooths_flat_noise_while_preserving_sharp_albedo_and_depth_edges() {
         let h = heap().alloc();
-        let w = 24u32;
-        let ht = 24u32;
-        let mut hdr = blaze_own::Vec::try_with_capacity_in((w * ht) as usize, h).unwrap();
-        let mut gbuf = blaze_own::Vec::try_with_capacity_in((w * ht) as usize, h).unwrap();
-        for y in 0..ht {
-            for x in 0..w {
+        let mut hdr = [[0.0; 3]; 24 * 24];
+        let mut gbuf = [GBufferPixel::SKY; 24 * 24];
+        for y in 0..24 {
+            for x in 0..24 {
                 let right_half = x >= 12;
                 let noise = if (x + y) % 2 == 0 { 0.12 } else { -0.12 };
                 let base = if right_half { 0.80 } else { 0.20 };
-                hdr.try_push([base + noise, base + noise, base + noise]).unwrap();
-                gbuf.try_push(GBufferPixel {
+                hdr[y * 24 + x] = [base + noise; 3];
+                gbuf[y * 24 + x] = GBufferPixel {
                     albedo: if right_half { [0.8, 0.8, 0.8] } else { [0.2, 0.2, 0.2] },
                     normal: [0.0, 0.0, 1.0],
                     depth: if right_half { 2.0 } else { 5.0 },
                     preserve: 0.0,
-                })
-                .unwrap();
+                };
             }
         }
-        let mut hdr_copy = blaze_own::Vec::try_with_capacity_in((w * ht) as usize, h).unwrap();
-        for &c in hdr.iter() {
-            hdr_copy.try_push(c).unwrap();
-        }
-        denoise_atrous(&mut hdr, &gbuf, w, ht, DenoiseOpts::DEFAULT, h).unwrap();
-        denoise_atrous(&mut hdr_copy, &gbuf, w, ht, DenoiseOpts::DEFAULT, h).unwrap();
-        assert_eq!(&*hdr, &*hdr_copy, "denoiser must be deterministic");
+        let mut hdr_copy = hdr;
+        denoise_atrous(&mut hdr, &gbuf, 24, 24, DenoiseOpts::DEFAULT, h).unwrap();
+        denoise_atrous(&mut hdr_copy, &gbuf, 24, 24, DenoiseOpts::DEFAULT, h).unwrap();
+        assert_eq!(hdr, hdr_copy, "denoiser must be deterministic");
 
         // Flat interior checkerboard noise must be drastically reduced.
-        let p_a = hdr[(10 * w + 5) as usize][0];
-        let p_b = hdr[(10 * w + 6) as usize][0];
+        let p_a = hdr[10 * 24 + 5][0];
+        let p_b = hdr[10 * 24 + 6][0];
         assert!((p_a - p_b).abs() < 0.05, "flat interior noise must smooth out: {p_a} vs {p_b}");
 
         // Sharp depth + albedo edge at x=11 vs x=12 must stay razor sharp!
-        let left_edge = hdr[(10 * w + 11) as usize][0];
-        let right_edge = hdr[(10 * w + 12) as usize][0];
+        let left_edge = hdr[10 * 24 + 11][0];
+        let right_edge = hdr[10 * 24 + 12][0];
         assert!(right_edge - left_edge > 0.45, "sharp G-buffer edge must not bleed: left={left_edge} right={right_edge}");
     }
 }

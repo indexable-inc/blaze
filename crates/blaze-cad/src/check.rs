@@ -55,7 +55,7 @@
 
 use blaze_cad_field::{
     AtLeastInside, Bound, CadPlant, Choices, CompileOpts, Detail, Digest, DistanceStopOpts, Ex, Gap, Graph, InspectError, Lanes,
-    Level, Name, Points, Scratch, Solid, Tape, compile, distance_between_stopping, eval_box, eval_grad, eval_point, eval_points,
+    Level, Name, Points, Scratch, Solid, Tape, compile, distance_between_stopping, eval_box_with, eval_grad, eval_point, eval_points,
     simplify,
 };
 use blaze_math::{Aabb3, Mat3, Vec3};
@@ -538,30 +538,30 @@ struct Probe<'a, 't, 's> {
 
 impl Probe<'_, '_, '_> {
     /// The field at `p`, outside any sample's budget (a cell's centre test).
-    fn point(&mut self, p: Vec3) -> f64 {
+    fn point(&mut self, p: Vec3) -> Result<f64, blaze_own::AllocFailure> {
         self.points = self.points.saturating_add(1);
         eval_point(self.t, p, self.sc)
     }
 
     /// The field at `p` within the sample's budget; `None` once it is spent.
-    fn f(&mut self, p: Vec3) -> Option<f64> {
+    fn f(&mut self, p: Vec3) -> Result<Option<f64>, ModelError> {
         if self.used >= self.most {
-            return None;
+            return Ok(None);
         }
         self.used += 1;
-        let v = self.point(p);
-        v.is_finite().then_some(v)
+        let v = self.point(p)?;
+        Ok(v.is_finite().then_some(v))
     }
 
     /// The field and its gradient at `p` within the sample's budget.
-    fn grad(&mut self, p: Vec3) -> Option<(f64, Vec3)> {
+    fn grad(&mut self, p: Vec3) -> Result<Option<(f64, Vec3)>, ModelError> {
         if self.used >= self.most {
-            return None;
+            return Ok(None);
         }
         self.used += 1;
         self.points = self.points.saturating_add(1);
-        let (v, g) = eval_grad(self.t, p, self.sc);
-        v.is_finite().then_some((v, g))
+        let (v, g) = eval_grad(self.t, p, self.sc)?;
+        Ok(v.is_finite().then_some((v, g)))
     }
 }
 
@@ -593,33 +593,33 @@ enum Sample {
 
 /// The surface crossing between `a` (field `va`) and `b` (of the other sign), narrowed by
 /// bisection on the sign to the tolerance: its inside end, with the gradient there.
-fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Projected {
+fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Result<Projected, ModelError> {
     let (mut inn, mut out) = if va < 0.0 { (a, b) } else { (b, a) };
     while (out - inn).length() > tol {
         let mid = inn + (out - inn) * 0.5;
         if mid == inn || mid == out {
-            return Projected::Spent;
+            return Ok(Projected::Spent);
         }
-        let Some(vm) = pr.f(mid) else { return Projected::Spent };
+        let Some(vm) = pr.f(mid)? else { return Ok(Projected::Spent) };
         if vm < 0.0 {
             inn = mid;
         } else {
             out = mid;
         }
     }
-    let Some((_, g)) = pr.grad(inn) else { return Projected::Spent };
-    Projected::At(OnSurface { p: inn, g })
+    let Some((_, g)) = pr.grad(inn)? else { return Ok(Projected::Spent) };
+    Ok(Projected::At(OnSurface { p: inn, g }))
 }
 
 /// A sample in `cell` (module documentation, SAMPLING). `newton_only` is the planted
 /// `NoBracket`.
-fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool) -> Projected {
+fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool) -> Result<Projected, ModelError> {
     let c = cell.center();
     let reach = (cell.hi - cell.lo).length();
     if !reach.is_finite() {
-        return Projected::Spent;
+        return Ok(Projected::Spent);
     }
-    let Some((v0, g0)) = pr.grad(c) else { return Projected::Spent };
+    let Some((v0, g0)) = pr.grad(c)? else { return Ok(Projected::Spent) };
     let (mut p, mut v, mut g) = (c, v0, g0);
     let step = |p: Vec3, v: f64, g: Vec3| {
         let gg = g.dot(g);
@@ -633,74 +633,74 @@ fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool
         // PLANTED: Newton's steps alone, until the budget is spent.
         loop {
             if v.abs() <= tol {
-                return Projected::At(OnSurface { p, g });
+                return Ok(Projected::At(OnSurface { p, g }));
             }
-            let Some(q) = step(p, v, g) else { return Projected::Spent };
+            let Some(q) = step(p, v, g) else { return Ok(Projected::Spent) };
             p = q;
-            let Some((vq, gq)) = pr.grad(p) else { return Projected::Spent };
+            let Some((vq, gq)) = pr.grad(p)? else { return Ok(Projected::Spent) };
             (v, g) = (vq, gq);
         }
     }
     for _ in 0..NEWTON_STEPS {
         if v.abs() <= tol {
-            return Projected::At(OnSurface { p, g });
+            return Ok(Projected::At(OnSurface { p, g }));
         }
         let Some(q) = step(p, v, g) else { break };
         // A step out of the cell's reach (or not finite) finds no sample of this cell.
         if !((q - c).length() <= reach) {
             break;
         }
-        let Some((vq, gq)) = pr.grad(q) else { return Projected::Spent };
+        let Some((vq, gq)) = pr.grad(q)? else { return Ok(Projected::Spent) };
         if (vq < 0.0) != (v < 0.0) {
             return narrow(pr, p, v, q, tol);
         }
         (p, v, g) = (q, vq, gq);
     }
     if v.abs() <= tol {
-        return Projected::At(OnSurface { p, g });
+        return Ok(Projected::At(OnSurface { p, g }));
     }
     for k in cell.corners() {
-        let Some(vk) = pr.f(k) else { return Projected::Spent };
+        let Some(vk) = pr.f(k)? else { return Ok(Projected::Spent) };
         if (vk < 0.0) != (v0 < 0.0) {
             return narrow(pr, c, v0, k, tol);
         }
     }
-    Projected::NoBracket
+    Ok(Projected::NoBracket)
 }
 
 /// The wall at a sample of `cell` (module documentation): its chord along the inward normal,
 /// against `wall` (metres).
-fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant: impl Planted<WallPlant>) -> Sample {
+fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant: impl Planted<WallPlant>) -> Result<Sample, ModelError> {
     pr.used = 0;
-    let s = match project(pr, cell, tol, plant.has(WallPlant::NoBracket)) {
+    let s = match project(pr, cell, tol, plant.has(WallPlant::NoBracket))? {
         Projected::At(s) => s,
-        Projected::NoBracket => return Sample::NoBracket,
-        Projected::Spent => return Sample::Open,
+        Projected::NoBracket => return Ok(Sample::NoBracket),
+        Projected::Spent => return Ok(Sample::Open),
     };
     let p = s.p;
     let gl = s.g.length();
     if !(gl > f64::EPSILON && gl.is_finite()) {
-        return Sample::Open;
+        return Ok(Sample::Open);
     }
     let inward = s.g * (-1.0 / gl);
     if plant.has(WallPlant::TangentBall) {
         // PLANTED: thin where a ball of diameter `wall` tangent at `p` does not fit.
         let r = wall / 2.0;
-        let Some(f) = pr.f(p + inward * r) else { return Sample::Open };
+        let Some(f) = pr.f(p + inward * r)? else { return Ok(Sample::Open) };
         let depth = -f;
-        return if depth < r - tol { Sample::Thin { at: p, thickness: r + depth } } else { Sample::Thick };
+        return Ok(if depth < r - tol { Sample::Thin { at: p, thickness: r + depth } } else { Sample::Thick });
     }
     // Start two tolerances in: past the surface the sample is within a tolerance of.
     let x0 = 2.0 * tol / gl.min(1.0);
     if x0 >= wall {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // ONE BALL: inside, `-f` is the distance to the boundary, so the ball of that radius about
     // the ray's middle is solid; reaching both ends with a tolerance to spare, the ray stays in.
     let middle = (x0 + wall) / 2.0;
-    let Some(fm) = pr.f(p + inward * middle) else { return Sample::Open };
+    let Some(fm) = pr.f(p + inward * middle)? else { return Ok(Sample::Open) };
     if -fm >= (wall - x0) / 2.0 + tol {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // March by `|f|` (no step crosses the surface), at least `least`, until the ray leaves.
     let least = tol.max(wall / RAY_STEPS);
@@ -708,9 +708,9 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
     let mut x = x0;
     let left = loop {
         if x >= wall {
-            return Sample::Thick;
+            return Ok(Sample::Thick);
         }
-        let Some(f) = pr.f(p + inward * x) else { return Sample::Open };
+        let Some(f) = pr.f(p + inward * x)? else { return Ok(Sample::Open) };
         if f >= 0.0 {
             break f;
         }
@@ -723,9 +723,9 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
         while b - a > tol {
             let mid = a + (b - a) / 2.0;
             if mid == a || mid == b {
-                return Sample::Open;
+                return Ok(Sample::Open);
             }
-            let Some(f) = pr.f(p + inward * mid) else { return Sample::Open };
+            let Some(f) = pr.f(p + inward * mid)? else { return Ok(Sample::Open) };
             if f >= 0.0 {
                 b = mid;
             } else {
@@ -734,17 +734,17 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
         }
     }
     if b >= wall {
-        return Sample::Thick;
+        return Ok(Sample::Thick);
     }
     // A wall's far side faces the near one: the ray leaves through a face within 60 degrees of
     // facing it. One that leaves through a face it runs along (from a sharp edge, or past a
     // convex face curving away) measured no wall.
-    let Some((_, gq)) = pr.grad(p + inward * b) else { return Sample::Open };
+    let Some((_, gq)) = pr.grad(p + inward * b)? else { return Ok(Sample::Open) };
     let gql = gq.length();
     if !(gql > 0.0 && gql.is_finite()) {
-        return Sample::Open;
+        return Ok(Sample::Open);
     }
-    if gq.dot(inward) >= 0.5 * gql { Sample::Thin { at: p, thickness: b } } else { Sample::Thick }
+    Ok(if gq.dot(inward) >= 0.5 * gql { Sample::Thin { at: p, thickness: b } } else { Sample::Thick })
 }
 
 /// [`min_wall`] with a planted bug, for the tests' controls.
@@ -788,7 +788,7 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
     walk_surface(
         &s_tape, key, leaf, o.most_boxes, o.most_steps_per_point, 0, 0, &mut Scratch::new(o.scratch), o.scratch,
         margin, |_, _| false, |p| p,
-        |pr, c| Ok(match wall_at(pr, c, wall, tol, plant) {
+        |pr, c| Ok(match wall_at(pr, c, wall, tol, plant)? {
             Sample::Thick => CellResult::Clear,
             Sample::Thin { at, thickness } => {
                 CellResult::Found(ThinWall { at: checked_point(at)?, thickness: checked_m(thickness)?, wall: o.wall })
@@ -858,7 +858,7 @@ fn walk_surface<'s, W>(
         // has no boundary point in its cell.
         if !center_tested {
             points = points.saturating_add(1);
-            let value = eval_point(cur_tape, c.center(), sc);
+            let value = eval_point(cur_tape, c.center(), sc)?;
             if value.is_finite() && value.abs() > reach / 2.0 {
                 continue;
             }
@@ -867,7 +867,7 @@ fn walk_surface<'s, W>(
         // over a cell that small it excludes what the centre test does. Larger cells and the
         // parts of a split one take it.
         if !sampling || side <= leaf / 2.0 {
-            let (iv, choices) = eval_box(cur_tape, &c, sc);
+            let (iv, choices) = eval_box_with(cur_tape, &c, sc, NoPlant)?;
             if iv.lo() > 0.0 || iv.hi() < 0.0 {
                 continue;
             }
@@ -1281,7 +1281,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
         boxes += 1;
         let cur_tape = active_tape(&t, &frames);
         let side = c.longest_side();
-        let (f, choices) = eval_box(cur_tape, &c, &mut sc);
+        let (f, choices) = eval_box_with(cur_tape, &c, &mut sc, NoPlant)?;
         if f.lo() > -tol {
             continue;
         }
@@ -1289,7 +1289,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
         let eval_t = sub.as_ref().unwrap_or(cur_tape);
         let centre = c.center();
         points += 1;
-        let v = eval_point(eval_t, centre, &mut sc);
+        let v = eval_point(eval_t, centre, &mut sc)?;
         if !v.is_finite() {
             open += 1;
             near.get_or_insert(centre);
@@ -1423,7 +1423,7 @@ fn min_along(
         *boxes += 1;
         let c = node.b.center();
         *points += 1;
-        let value = eval_point(t, c, sc);
+        let value = eval_point(t, c, sc)?;
         if !value.is_finite() {
             return Err(ModelError::Argument { function: "min_along", arg: "field", accepted: "finite field samples" });
         }
@@ -1441,7 +1441,7 @@ fn min_along(
             if klb >= ub {
                 continue;
             }
-            let (iv, _) = eval_box(t, k, sc);
+            let (iv, _) = eval_box_with(t, k, sc, NoPlant)?;
             if iv.lo() > 0.0 {
                 continue;
             }
@@ -1455,19 +1455,23 @@ fn min_along(
 /// non-zero (verifying its outward sign at distance `eps` to guard against `O(1e-16)` sign flips
 /// on primitives like `Cone` that compute `±sqrt(dx^2 + dy^2)`), and falls back to central
 /// differences at `eps` if AD vanished right on an exact zero of `sqrt`.
-fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Option<Vec3> {
+fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Result<Option<Vec3>, ModelError> {
     if let Some(mut n) = s.g.normalized() {
-        let fp = pr.f(s.p + n * eps)?;
-        let fm = pr.f(s.p - n * eps)?;
+        let Some(fp) = pr.f(s.p + n * eps)? else { return Ok(None) };
+        let Some(fm) = pr.f(s.p - n * eps)? else { return Ok(None) };
         if fp < 0.0 && fm > 0.0 {
             n = -n;
         }
-        return Some(n);
+        return Ok(Some(n));
     }
-    let fx = pr.f(s.p + Vec3::new(eps, 0.0, 0.0))? - pr.f(s.p - Vec3::new(eps, 0.0, 0.0))?;
-    let fy = pr.f(s.p + Vec3::new(0.0, eps, 0.0))? - pr.f(s.p - Vec3::new(0.0, eps, 0.0))?;
-    let fz = pr.f(s.p + Vec3::new(0.0, 0.0, eps))? - pr.f(s.p - Vec3::new(0.0, 0.0, eps))?;
-    Vec3::new(fx, fy, fz).normalized()
+    let mut difference = |offset: Vec3| -> Result<Option<f64>, ModelError> {
+        let Some(plus) = pr.f(s.p + offset)? else { return Ok(None) };
+        Ok(pr.f(s.p - offset)?.map(|minus| plus - minus))
+    };
+    let Some(fx) = difference(Vec3::new(eps, 0.0, 0.0))? else { return Ok(None) };
+    let Some(fy) = difference(Vec3::new(0.0, eps, 0.0))? else { return Ok(None) };
+    let Some(fz) = difference(Vec3::new(0.0, 0.0, eps))? else { return Ok(None) };
+    Ok(Vec3::new(fx, fy, fz).normalized())
 }
 
 fn normalize_dir(dir: [f64; 3], function: &'static str, arg: &'static str) -> Result<Vec3, ModelError> {
@@ -1603,10 +1607,10 @@ where
         // Even when a planted bug flips eval_dir, exclude the base along local_dir.
         |c, reach| box_dot(c.hi, c.lo, local_dir) + reach <= base_cut,
         |p| lin.apply(p) + shift,
-        |pr, c| Ok(match project(pr, c, tol, false) {
+        |pr, c| Ok(match project(pr, c, tol, false)? {
             Projected::At(s) if s.p.dot(local_dir) <= base_cut => CellResult::Clear,
             Projected::At(s) => {
-                let Some(n_local) = surface_normal(pr, &s, eps) else {
+                let Some(n_local) = surface_normal(pr, &s, eps)? else {
                     return Ok(CellResult::Open);
                 };
                 check(n_local.dot(eval_dir), SurfaceHit { lin, shift, p_local: s.p, n_local })?

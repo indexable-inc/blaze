@@ -13,6 +13,7 @@
 //! 7. Special-function unit (`fast::exp2`) throughput (4,096 ops/thread × 262,144 threads).
 
 use bstd::int::{Cast, Int, Narrowed};
+use bstd::safety::FiniteF64;
 use blaze_hw_probe::{
     DeviceMeta, HardwareProfile, MatrixUnit, NeuralAccelerator, ProbeKind, ProbeMeasurement,
     calibrate_profile,
@@ -583,8 +584,8 @@ fn gpu_elapsed_ns(timing: MetalDispatchTiming) -> Result<u64, SiliconError> {
 
 #[inline]
 fn round_positive_f64_to_u32(val: f64) -> u32 {
-    if val.is_finite() && val > 0.0 {
-        let rounded = val + 0.5;
+    if let Some(positive) = FiniteF64::new(val).filter(|v| v.get() > 0.0) {
+        let rounded = positive.get() + 0.5;
         trunc_u32(rounded).unwrap_or(u32::MAX)
     } else {
         0

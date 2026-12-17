@@ -5,6 +5,8 @@
 //! with zero silent CPU fallback.
 
 use bstd::int::Int;
+#[cfg(any(target_os = "macos", test))]
+use bstd::safety::{Align, WireSlice};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::fp16::counter_f32;
@@ -91,7 +93,7 @@ unsafe impl crate::abi::Pod for MtlInstanceDescriptor {}
 // Inspect only the submitted prefix, even if the allocation has trailing padding.
 #[cfg(any(target_os = "macos", test))]
 fn valid_indices(bytes: &[u8], count: usize, stride: usize, limit: usize) -> bool {
-    if stride < 4 || count == 0 || count > bytes.len() / stride {
+    if stride < 4 || count == 0 || WireSlice::new(bytes).checked_reserve_count(count, stride).is_none() {
         return false;
     }
     bytes.chunks_exact(stride).take(count).all(|record| {
@@ -107,7 +109,9 @@ fn validate_triangles(
     indices: &[u8],
     triangle_count: usize,
 ) -> Result<(), SiliconError> {
-    if vertex_bytes < 12 || vertex_stride < 12 || vertex_stride % 4 != 0 {
+    if vertex_bytes < 12 || vertex_stride < 12
+        || !Align::new(4).is_some_and(|a| a.is_aligned(vertex_stride))
+    {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "BLAS requires float3 vertices and a multiple-of-four stride of at least 12 bytes",
         )));

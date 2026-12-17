@@ -14,12 +14,12 @@
 
 use blaze_cad_field::{
     CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Name, Placement, Points, Scratch, Solid, Tape, compile,
-    eval_box, eval_grad, eval_point, eval_points, section, simplify,
+    eval_box_with, eval_grad, eval_point, eval_points, section, simplify,
 };
 use blaze_math::{Aabb3, Vec3};
-use blaze_own::planted::Planted;
+use blaze_own::planted::{NoPlant, Planted};
 use crate::VecGuard;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
@@ -190,7 +190,7 @@ fn exact_axis_extent(
         let face_coord = if find_max { axis_val(cur.a.hi, axis) } else { axis_val(cur.a.lo, axis) };
         let face_pt = with_axis(c, axis, face_coord);
         for probe in [face_pt, c] {
-            if eval_point(tape, probe, sc) <= 1e-12 {
+            if eval_point(tape, probe, sc)? <= 1e-12 {
                 let pv = axis_val(probe, axis);
                 if !found_any || (find_max && pv > best) || (!find_max && pv < best) {
                     best = pv;
@@ -213,7 +213,7 @@ fn exact_axis_extent(
                     continue;
                 }
             }
-            let (iv, _) = eval_box(tape, &q, sc);
+            let (iv, _) = eval_box_with(tape, &q, sc, NoPlant)?;
             if iv.lo() <= 0.0 {
                 min_heap_push(&mut heap, MinEntry { key: key_of(&q), a: q, b: Aabb3::EMPTY })?;
             }
@@ -418,9 +418,9 @@ fn clamp_point_to_box(p: Vec3, b: &Aabb3) -> Vec3 {
 }
 
 /// Projects `p` toward the zero level set of `tape` via bounded gradient-descent steps (at most 6).
-fn project_to_surface(tape: &Tape<'_>, mut p: Vec3, sc: &mut Scratch<'_>) -> Vec3 {
+fn project_to_surface(tape: &Tape<'_>, mut p: Vec3, sc: &mut Scratch<'_>) -> Result<Vec3, ModelError> {
     for _ in 0..6 {
-        let (v, g) = eval_grad(tape, p, sc);
+        let (v, g) = eval_grad(tape, p, sc)?;
         if !v.is_finite() || v.abs() <= 1e-9 {
             break;
         }
@@ -433,7 +433,7 @@ fn project_to_surface(tape: &Tape<'_>, mut p: Vec3, sc: &mut Scratch<'_>) -> Vec
         }
         p = next;
     }
-    p
+    Ok(p)
 }
 
 struct ContactBudget {
@@ -462,8 +462,8 @@ fn find_interior_overlap(
     }
     let alloc = sc.alloc();
     let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
-    let (ia, _) = eval_box(ta, overlap, sc);
-    let (ib, _) = eval_box(tb, overlap, sc);
+    let (ia, _) = eval_box_with(ta, overlap, sc, NoPlant)?;
+    let (ib, _) = eval_box_with(tb, overlap, sc, NoPlant)?;
     let lb0 = ia.lo().max(ib.lo());
     if lb0 >= -tol_m {
         return Ok(None);
@@ -476,17 +476,17 @@ fn find_interior_overlap(
         }
         budget.spend_box("contact overlap")?;
         let c = cur.a.center();
-        let va = eval_point(ta, c, sc);
-        let vb = eval_point(tb, c, sc);
+        let va = eval_point(ta, c, sc)?;
+        let vb = eval_point(tb, c, sc)?;
         if va < -tol_m && vb < -tol_m {
             return Ok(Some(c));
         }
         for q in octants(&cur.a) {
-            let (qa, _) = eval_box(ta, &q, sc);
+            let (qa, _) = eval_box_with(ta, &q, sc, NoPlant)?;
             if qa.lo() >= -tol_m {
                 continue;
             }
-            let (qb, _) = eval_box(tb, &q, sc);
+            let (qb, _) = eval_box_with(tb, &q, sc, NoPlant)?;
             let qlb = qa.lo().max(qb.lo());
             if qlb < -tol_m {
                 min_heap_push(&mut heap, MinEntry { key: qlb, a: q, b: Aabb3::EMPTY })?;
@@ -516,8 +516,8 @@ fn closest_points_between(
     let mut best_a = ba0.center();
     let mut best_b = bb0.center();
 
-    let try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| {
-        if eval_point(ta, pa, sc) <= 1e-6 && eval_point(tb, pb, sc) <= 1e-6 {
+    let try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| -> Result<(), ModelError> {
+        if eval_point(ta, pa, sc)? <= 1e-6 && eval_point(tb, pb, sc)? <= 1e-6 {
             let d = (pa - pb).length();
             if d < *best_d {
                 *best_d = d;
@@ -525,6 +525,7 @@ fn closest_points_between(
                 *best_b = pb;
             }
         }
+        Ok(())
     };
 
     while let Some(cur) = min_heap_pop(&mut heap) {
@@ -537,15 +538,15 @@ fn closest_points_between(
         // and surface-projected witnesses.
         let ca = clamp_point_to_box(cur.b.center(), &cur.a);
         let cb = clamp_point_to_box(ca, &cur.b);
-        try_witness(ca, cb, &mut best_d, &mut best_a, &mut best_b, sc);
+        try_witness(ca, cb, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
-        let pa = project_to_surface(ta, ca, sc);
-        let pb = project_to_surface(tb, clamp_point_to_box(pa, &cur.b), sc);
-        try_witness(pa, pb, &mut best_d, &mut best_a, &mut best_b, sc);
+        let pa = project_to_surface(ta, ca, sc)?;
+        let pb = project_to_surface(tb, clamp_point_to_box(pa, &cur.b), sc)?;
+        try_witness(pa, pb, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
         let pa2 = cur.a.center();
         let pb2 = cur.b.center();
-        try_witness(pa2, pb2, &mut best_d, &mut best_a, &mut best_b, sc);
+        try_witness(pa2, pb2, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
         if best_d.is_finite() && best_d - cur.key <= tol_m {
             return Ok((best_d, best_a, best_b));
@@ -555,7 +556,11 @@ fn closest_points_between(
         let split_a = cur.a.longest_side() >= cur.b.longest_side();
         let parent = if split_a { cur.a } else { cur.b };
         for child in octants(&parent) {
-            let (iv, _) = if split_a { eval_box(ta, &child, sc) } else { eval_box(tb, &child, sc) };
+            let (iv, _) = if split_a {
+                eval_box_with(ta, &child, sc, NoPlant)?
+            } else {
+                eval_box_with(tb, &child, sc, NoPlant)?
+            };
             if iv.lo() > 0.0 {
                 continue;
             }
@@ -655,7 +660,7 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
     o: ContactOpts,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<ContactPair, Alloc<'a>>, ModelError> {
+) -> Result<Vec<ContactPair>, ModelError> {
     validate_contact_opts(o)?;
     let n = parts.len();
     let pair_cap = n.checked_mul(n.saturating_sub(1)).ok_or(ModelError::Alloc { what: "contact_graph pairs" })? / 2;
@@ -663,10 +668,10 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
         return Err(InspectError::Budget { what: "contact_graph result bytes", most: 128 << 20 }.into());
     }
     crate::part_number(n)?;
-    let mut out: Vec<ContactPair, Alloc<'a>> = Vec::try_with_capacity_in(pair_cap, alloc)
+    let mut out = VecGuard::try_with_capacity(pair_cap, alloc)
         .map_err(crate::allocation("contact_graph pairs"))?;
     if n < 2 {
-        return Ok(out);
+        return Ok(out.into_vec());
     }
 
     let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::try_with_capacity(n, scratch)
@@ -687,7 +692,7 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
         }
     }
 
-    Ok(out)
+    Ok(out.into_vec())
 }
 
 // ---- 2D Cross-Section Metrics ---------------------------------------------------------------
@@ -907,7 +912,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         Vec3::new(origin_x + f64::from(nx - 1) * step_m, origin_y + f64::from(ny - 1) * step_m, 0.0),
     );
     let simplified = if t2.len() >= 16 {
-        let (_, choices) = eval_box(&t2, &slice_box, &mut sc);
+        let (_, choices) = eval_box_with(&t2, &slice_box, &mut sc, NoPlant)?;
         if choices.decided() > 0 { Some(simplify(&t2, choices, scratch)?) } else { None }
     } else {
         None

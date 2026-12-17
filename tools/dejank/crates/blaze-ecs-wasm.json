@@ -75,6 +75,16 @@
         "crates/blaze-ecs-wasm/src/lib.rs",
         "crates/blaze-ecs-wasm/src/shaders.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Migrate Slot.live from OwnBox<Handle, WasmAlloc> to cap::Box<Handle> and Handle.wgsl_buf from OwnString<WasmAlloc> to cap::String.",
+      "mechanism": "Registry::insert guards pending boxes. Handle::release takes the payload with Box::into_inner. Handle, Slot and Registry implement DropWith<Alloc<'static>> for the permanent module arena. Handle.inputs now owns nested cap::Vec buffers directly. Access::handle_in supplies the capability for growth, removal, rendering and simulation. ShaderWriter uses try_push_str and replace_linear on refusal. The wasm32 ownership test covers shader reuse and a live input at handle destruction.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -111,6 +121,8 @@
     "H279 (P2) Replaced five raw pointer addr calls in lib.rs with usize casts for free-list alignment, deallocation and handle decoding. Handle lookup reuses the token bits for the slot and generation. Static review only. No builds or tests ran.",
     "H326 Bound host input allocations and validate arena alignment. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 static verification only. No legacy vectors or flagged production casts remain. No compilation or tests ran.",
-    "H364 static review only. No macro_rules, allow attributes, wildcard error mappings, ignored results or production casts remain. No builds or tests ran."
+    "H364 static review only. No macro_rules, allow attributes, wildcard error mappings, ignored results or production casts remain. No builds or tests ran.",
+    "H399 found no production unwrap, expect, panic, assert or panicking allocation or ID constructors to port. Preserved the explorer_* C ABI used by the JS host in crates/blaze-ecs-explorer/src/explorer.rs, including null on allocation failure or slot exhaustion. No external caller blocks these migrations.",
+    "H399 Pack 1–4 adoption of Align for arena alignment and FiniteF32 for graph inputs awaits blaze-std dependency wiring. The host consumes UTF-8 JSON and has no LEB128 decoder. Static source and call-site review only. No builds, compiler checks or tests ran."
   ]
 }

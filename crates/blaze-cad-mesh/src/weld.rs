@@ -17,12 +17,12 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
 use crate::{MeshLimits, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 use crate::ids::{MaterialRole, PartId, TriId};
-use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built, empty_vecs};
+use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built};
 use crate::shade::{ShadeError, vertex_normals};
 use crate::vecs::{V, at, counting, filled, len32, push, rows3};
 
@@ -154,31 +154,31 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
             }
         }
     }
-    let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
+    let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     for (&position, slot) in positions.iter().zip(used.iter_mut()) {
         if *slot == 0 {
-            if out.positions.len() >= at(opts.limits.most_vertices) {
+            if out.data.positions.len() >= at(opts.limits.most_vertices) {
                 return Err(WeldError::TooManyVertices {
-                    vertices: out.positions.len() + 1,
+                    vertices: out.data.positions.len() + 1,
                     most: opts.limits.most_vertices,
                 });
             }
-            *slot = len32(out.positions.len());
-            push(&mut out.positions, position)?;
-            push(&mut out.normals, [0.0; 3])?;
+            *slot = len32(out.data.positions.len());
+            crate::vecs::append(out.alloc, &mut out.data.positions, position)?;
+            crate::vecs::append(out.alloc, &mut out.data.normals, [0.0; 3])?;
         }
     }
     for (k, &retain) in keyed.iter().zip(keep.iter()) {
         if retain {
-            push(&mut out.triangles, rows3(&used, k.0)?)?;
-            push(&mut out.parts, k.1)?;
-            push(&mut out.roles, k.2)?;
+            crate::vecs::append(out.alloc, &mut out.data.triangles, rows3(&used, k.0)?)?;
+            crate::vecs::append(out.alloc, &mut out.data.parts, k.1)?;
+            crate::vecs::append(out.alloc, &mut out.data.roles, k.2)?;
         }
     }
     let mesh = built(out).map_err(WeldError::Built)?;
     let normals = vertex_normals(&mesh.view(), opts.alloc).map_err(WeldError::Normals)?;
     let mut vecs = mesh.into_vecs();
-    vecs.normals = normals;
+    blaze_own::replace_linear(&mut vecs.data.normals, normals).drop_with(opts.alloc);
     Ok(Welded { mesh: built(vecs).map_err(WeldError::Built)?, degenerate, duplicates, twins })
 }
 

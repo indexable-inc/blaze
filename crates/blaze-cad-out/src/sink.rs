@@ -7,47 +7,41 @@
 use blaze_own::{Alloc, AllocFailure, Vec, cap};
 use blaze_text::{Put, Writes};
 
-pub(crate) struct Bytes<'a> {
-    buf: Vec<u8, Alloc<'a>>,
+/// Writers borrow guarded storage. Only the standalone PNG benchmark
+/// requires an allocator-carrying result.
+enum Buffer<'b, 'a> {
+    Guarded(&'b mut cap::Vec<u8>, Alloc<'a>),
+    Legacy(&'b mut Vec<u8, Alloc<'a>>),
+}
+
+pub(crate) struct Bytes<'b, 'a> {
+    buf: Buffer<'b, 'a>,
     status: Result<(), AllocFailure>,
 }
 
-impl<'a> Bytes<'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> Bytes<'a> {
-        Bytes { buf: Vec::new_in(alloc), status: Ok(()) }
+impl<'b, 'a> Bytes<'b, 'a> {
+    pub(crate) fn new(buf: &'b mut cap::Vec<u8>, alloc: Alloc<'a>) -> Self {
+        Self { buf: Buffer::Guarded(buf, alloc), status: Ok(()) }
     }
 
-    /// `bytes` at the end, unless an earlier write was refused.
-    pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        if self.status.is_ok() {
-            self.status = self.buf.try_extend_from_slice(bytes);
+    pub(crate) fn legacy(buf: &'b mut Vec<u8, Alloc<'a>>) -> Self {
+        Self { buf: Buffer::Legacy(buf), status: Ok(()) }
+    }
+
+    pub(crate) fn reserve(&mut self, size: usize) -> Result<(), AllocFailure> {
+        match &mut self.buf {
+            Buffer::Guarded(buf, alloc) => with alloc = *alloc { buf.try_reserve_exact(size) },
+            Buffer::Legacy(buf) => buf.try_reserve_exact(size),
         }
     }
 
-    /// The bytes, or the first refusal.
-    pub(crate) fn finish(self) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
-        self.status?;
-        Ok(self.buf)
-    }
-}
-
-impl Put for Bytes<'_> {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.raw(text.as_bytes());
-    }
-}
-
-/// Borrow the writer's guarded buffer for the duration of a text pass.
-pub(crate) struct ScratchBytes<'b, 's> {
-    buf: &'b mut cap::Vec<u8>,
-    alloc: Alloc<'s>,
-    status: Result<(), AllocFailure>,
-}
-
-impl<'b, 's> ScratchBytes<'b, 's> {
-    pub(crate) fn new(buf: &'b mut cap::Vec<u8>, alloc: Alloc<'s>) -> Self {
-        Self { buf, alloc, status: Ok(()) }
+    pub(crate) fn raw(&mut self, bytes: &[u8]) {
+        if self.status.is_ok() {
+            self.status = match &mut self.buf {
+                Buffer::Guarded(buf, alloc) => with alloc = *alloc { buf.try_extend_from_slice(bytes) },
+                Buffer::Legacy(buf) => buf.try_extend_from_slice(bytes),
+            };
+        }
     }
 
     pub(crate) fn finish(self) -> Result<(), AllocFailure> {
@@ -55,12 +49,10 @@ impl<'b, 's> ScratchBytes<'b, 's> {
     }
 }
 
-impl Put for ScratchBytes<'_, '_> {
+impl Put for Bytes<'_, '_> {
     #[inline]
     fn put_str(&mut self, text: &str) {
-        if self.status.is_ok() {
-            self.status = with alloc = self.alloc { self.buf.try_extend_from_slice(text.as_bytes()) };
-        }
+        self.raw(text.as_bytes());
     }
 }
 

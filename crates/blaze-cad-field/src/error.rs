@@ -211,7 +211,7 @@ pub enum CadError {
     Full { what: &'static str, most: u64 },
     /// A node id that is not this graph's.
     Foreign { id: u32 },
-    /// A curve or guide table could not be allocated.
+    /// A graph or curve buffer could not be allocated.
     Alloc(AllocFailure),
 }
 
@@ -261,7 +261,7 @@ impl Show for CadError {
                 out.str("the graph's ").str(what).str(" table is full at ").int(*most).str(" (Limits)");
             }
             CadError::Alloc(error) => {
-                out.str("NURBS: ").put_display(error);
+                out.str("CAD storage: ").put_display(error);
             }
             CadError::Foreign { id } => {
                 out.str("node ").int(*id).str(" is not in this graph");
@@ -289,7 +289,7 @@ pub enum CompileError {
     WrongChoices { sites: u64, given: u64 },
     /// A lowered affine map has no finite inverse.
     Singular(Singular),
-    /// A grid summary could not be allocated.
+    /// A tape buffer could not be allocated.
     Alloc(AllocFailure),
 }
 
@@ -306,7 +306,7 @@ impl Show for CompileError {
                 out.str("affine map has no finite inverse, determinant ").float(error.det);
             }
             CompileError::Alloc(error) => {
-                out.str("grid summary: ").put_display(error);
+                out.str("tape storage: ").put_display(error);
             }
             CompileError::NonFinite => {
                 out.str("field lowering produced a non-finite value");
@@ -367,7 +367,7 @@ pub enum DecodeError {
     Trailing { extra: u64 },
     /// More values are live at once than registers ([`crate::Limits::most_registers`]).
     TooWide { most: u64 },
-    /// A grid summary could not be allocated.
+    /// A tape buffer could not be allocated.
     Alloc(AllocFailure),
 }
 
@@ -376,7 +376,7 @@ impl Show for DecodeError {
         out.str("tape bytes refused: ");
         match self {
             DecodeError::Alloc(error) => {
-                out.str("grid summary: ").put_display(error);
+                out.str("tape storage: ").put_display(error);
             }
             DecodeError::NonFinite { at } => {
                 out.str("a non-finite value is invalid at byte ").int(*at);
@@ -424,6 +424,8 @@ impl Show for DecodeError {
 /// Why an evaluation was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvalError {
+    /// The scratch allocator rejected a buffer request.
+    Alloc(AllocFailure),
     /// A coordinate, value or gradient is non-finite at sample `index`.
     NonFinite { index: u64 },
     /// The coordinate and output slices differ in length.
@@ -435,6 +437,9 @@ pub enum EvalError {
 impl Show for EvalError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            EvalError::Alloc(error) => {
+                out.str("field scratch: ").put_display(error);
+            }
             EvalError::NonFinite { index } => {
                 out.str("field sample ").int(*index).str(" has a non-finite coordinate, value or gradient");
             }
@@ -454,6 +459,8 @@ impl Show for EvalError {
 /// Why an inspection gave no answer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum InspectError {
+    /// The scratch allocator rejected a buffer request.
+    Alloc(AllocFailure),
     /// The box or step budget ran out before the question was settled.
     Budget { what: &'static str, most: u64 },
     /// The tape's box is unbounded and no `within` box was given.
@@ -471,6 +478,9 @@ pub enum InspectError {
 impl Show for InspectError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            InspectError::Alloc(error) => {
+                out.str("field scratch: ").put_display(error);
+            }
             InspectError::Budget { what, most } => {
                 out.str(what).str(": the budget of ").int(*most).str(" ran out before the answer was settled");
             }

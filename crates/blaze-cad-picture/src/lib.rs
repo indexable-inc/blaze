@@ -99,7 +99,7 @@ pub use mesh::{
     render_mesh, render_mesh_scene, render_mesh_scene_planted,
 };
 
-use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box, eval_grad, eval_point, eval_points, simplify};
+use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box_with, eval_grad, eval_point, eval_points, simplify};
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -496,6 +496,7 @@ pub enum PictureError {
     /// Two pictures passed to [`diff_pictures`] have different dimensions.
     DimensionMismatch { left: (u32, u32), right: (u32, u32) },
     Alloc(AllocFailure),
+    Simplify(blaze_cad_field::CompileError),
 }
 
 impl From<AllocFailure> for PictureError {
@@ -548,19 +549,81 @@ pub struct PictureStats {
     pub tiles_simplified: u64,
 }
 
-/// A rendered picture.
+// Rendered frames and prepared scenes outlive the call that built them. Keep
+// one teardown grant per owner, outside the allocator-free buffers.
+type Storage<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+fn release<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] owned: (T, Alloc<'_>)) {
+    let (buffers, alloc) = owned;
+    buffers.drop_with(alloc);
+}
+
+/// The two planes of a rendered picture. Shared access keeps the allocations
+/// together and prevents swapping planes between unrelated allocators.
 #[derive(Debug)]
+pub struct PictureBuffers {
+    /// RGBA8, rows from the top, each left to right.
+    pub pixels: cap::Vec<u8>,
+    /// Each pixel's hit, metres along its ray ([`Camera::ray`]); `+∞` where it hits nothing.
+    pub depth: cap::Vec<f64>,
+}
+
+impl DropWith<Alloc<'_>> for PictureBuffers {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.pixels, self.depth).drop_with(alloc);
+    }
+}
+
+/// A rendered picture. The frame owns both planes until it leaves scope.
 pub struct Picture<'a> {
     pub width: u32,
     pub height: u32,
-    /// RGBA8, rows from the top, each left to right.
-    pub pixels: Vec<u8, Alloc<'a>>,
-    /// Each pixel's hit, metres along its ray ([`Camera::ray`]); `+∞` where it hits nothing.
-    pub depth: Vec<f64, Alloc<'a>>,
+    buffers: Storage<'a, PictureBuffers>,
     pub stats: PictureStats,
 }
 
-impl Picture<'_> {
+impl core::ops::Deref for Picture<'_> {
+    type Target = PictureBuffers;
+    fn deref(&self) -> &PictureBuffers {
+        &self.buffers.0
+    }
+}
+
+impl core::fmt::Debug for Picture<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Picture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("pixels", &self.pixels)
+            .field("depth", &self.depth)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl<'a> Picture<'a> {
+    fn from_planes(
+        width: u32,
+        height: u32,
+        #[blaze::consumes] pixels: cap::Vec<u8>,
+        #[blaze::consumes] depth: cap::Vec<f64>,
+        stats: PictureStats,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let buffers: Storage<'a, PictureBuffers> = LinearGuard::new((PictureBuffers { pixels, depth }, alloc), release);
+        Self { width, height, buffers, stats }
+    }
+
+    fn reserve(width: u32, height: u32, n: usize, grant: Alloc<'a>) -> Result<Self, PictureError> {
+        let mut picture = Self::from_planes(width, height, cap::Vec::new(), cap::Vec::new(), PictureStats::default(), grant);
+        let planes = &mut picture.buffers.0;
+        with alloc = grant {
+            planes.pixels.try_reserve_exact(n * 4)?;
+            planes.depth.try_reserve_exact(n)?;
+        }
+        Ok(picture)
+    }
+
     /// The pixels as blaze-cad-out's image.
     pub fn image(&self) -> Image<'_> {
         Image { width: self.width, height: self.height, kind: PngKind::Rgba8, pixels: &self.pixels }
@@ -889,7 +952,7 @@ fn refine_hit(
     o_mag: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> Refine {
+) -> Result<Refine, AllocFailure> {
     let mut lo = at;
     let mut hi = end;
     let target_f = (eps * 1e-3).max(LEAST_STEP);
@@ -897,9 +960,9 @@ fn refine_hit(
 
     for _ in 0..6 {
         stats.points = stats.points.saturating_add(1);
-        let fa = eval_point(t, o + d * lo, sc);
+        let fa = eval_point(t, o + d * lo, sc)?;
         if !fa.is_finite() || fa <= target_f {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
         let safe = safe_step(fa, o_mag, lo);
         if safe > 0.0 {
@@ -908,16 +971,16 @@ fn refine_hit(
                 if hi == end {
                     // Proved the entire hit segment was empty (grazing interval overestimation).
                     if fa > 0.25 * eps {
-                        return Refine::Advance(next);
+                        return Ok(Refine::Advance(next));
                     }
-                    return Refine::Hit(lo);
+                    return Ok(Refine::Hit(lo));
                 }
                 // `[lo, hi]` was actually empty; resume within `[next, end]`.
                 if next >= end {
                     if fa > 0.25 * eps {
-                        return Refine::Advance(next);
+                        return Ok(Refine::Advance(next));
                     }
-                    return Refine::Hit(lo);
+                    return Ok(Refine::Hit(lo));
                 }
                 lo = next;
                 hi = end;
@@ -929,36 +992,36 @@ fn refine_hit(
             }
         }
         if hi - lo <= target_w {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
         let mid = lo + 0.5 * (hi - lo);
         if !(mid > lo && mid < hi) {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
         stats.boxes = stats.boxes.saturating_add(1);
-        let (iv, _) = eval_box(t, &segment(o, d, lo, mid), sc);
+        let (iv, _) = eval_box_with(t, &segment(o, d, lo, mid), sc, NoPlant)?;
         if iv.lo() > 0.0 {
             let s2 = safe_step(iv.lo(), o_mag, mid);
             let next = mid + s2;
             if next >= hi {
                 if hi == end && iv.lo() > 0.25 * eps {
-                    return Refine::Advance(next);
+                    return Ok(Refine::Advance(next));
                 }
-                return Refine::Hit(mid);
+                return Ok(Refine::Hit(mid));
             }
             lo = next;
         } else {
             hi = mid;
         }
     }
-    Refine::Hit(lo)
+    Ok(Refine::Hit(lo))
 }
 
 /// Scalar continuation of ray tracing from `(at, t1)` with `steps` already consumed.
 fn trace_from(
     t: &Tape<'_>,
     cam: &Camera,
-    (o, d): (Vec3, Vec3),
+    job: &RayJob,
     mut at: f64,
     t1: f64,
     mut len: f64,
@@ -971,7 +1034,8 @@ fn trace_from(
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
     point_step: bool,
-) -> Result<Option<f64>, u32> {
+) -> Result<Option<f64>, PictureError> {
+    let (o, d) = (job.origin, job.dir);
     let o_mag = o.x.abs() + o.y.abs() + o.z.abs() + 1.0;
 
     let out = loop {
@@ -979,13 +1043,13 @@ fn trace_from(
             break None;
         }
         if steps >= most_steps {
-            return Err(steps);
+            return Err(PictureError::TooManySteps { x: job.x, y: job.y, most: steps });
         }
         steps += 1;
 
         if try_sphere {
             stats.points = stats.points.saturating_add(1);
-            let d_at = eval_point(t, o + d * at, sc);
+            let d_at = eval_point(t, o + d * at, sc)?;
             let eps = cam.tolerance_at(at, fraction);
             let surface_tol = (eps * 1e-4).max(LEAST_STEP);
             if !d_at.is_finite() {
@@ -1019,7 +1083,7 @@ fn trace_from(
             break Some(at);
         }
         stats.boxes = stats.boxes.saturating_add(1);
-        let (iv, _) = eval_box(t, &segment(o, d, at, end), sc);
+        let (iv, _) = eval_box_with(t, &segment(o, d, at, end), sc, NoPlant)?;
         if iv.lo() > 0.0 {
             if point_step {
                 at = end;
@@ -1040,14 +1104,14 @@ fn trace_from(
         let eps = cam.tolerance_at(end, fraction);
         if point_step {
             stats.points = stats.points.saturating_add(1);
-            if eval_point(t, o + d * end, sc) < 0.0 || end - at <= eps {
+            if eval_point(t, o + d * end, sc)? < 0.0 || end - at <= eps {
                 break Some(at);
             }
             at = end;
             continue;
         }
         if end - at <= eps {
-            match refine_hit(t, o, d, at, end, eps, o_mag, sc, stats) {
+            match refine_hit(t, o, d, at, end, eps, o_mag, sc, stats)? {
                 Refine::Hit(hit) => break Some(hit),
                 Refine::Advance(next_at) => {
                     at = next_at;
@@ -1100,7 +1164,7 @@ fn trace_packet(
             *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = trace_from(
                 t,
                 cam,
-                (job.origin, job.dir),
+                job,
                 job.t0,
                 job.t1,
                 len,
@@ -1113,8 +1177,7 @@ fn trace_packet(
                 sc,
                 stats,
                 point_step,
-            )
-            .map_err(|most| PictureError::TooManySteps { x: job.x, y: job.y, most })?;
+            )?;
         }
         return Ok(());
     }
@@ -1189,6 +1252,7 @@ fn trace_packet(
         stats.points = stats.points.saturating_add(u64::try_from(active_n)?);
         match eval_points(t, Points { x, y, z }, distances, lanes, sc) {
             Ok(()) => {}
+            Err(EvalError::Alloc(error)) => return Err(PictureError::Alloc(error)),
             Err(EvalError::NonFinite { .. }) => {
                 // Discard the whole packet on error. At finite coordinates
                 // scalar tracing handles non-finite distances via intervals.
@@ -1244,7 +1308,7 @@ fn trace_packet(
         *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = trace_from(
             t,
             cam,
-            (job.origin, job.dir),
+            job,
             ray.at,
             job.t1,
             ray.init_len,
@@ -1257,8 +1321,7 @@ fn trace_packet(
             sc,
             stats,
             false,
-        )
-        .map_err(|most| PictureError::TooManySteps { x: job.x, y: job.y, most })?;
+        )?;
     }
     Ok(())
 }
@@ -1275,21 +1338,21 @@ fn shade_single_pixel(
     hit: Option<f64>,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> ([u8; 4], f64) {
+) -> Result<([u8; 4], f64), PictureError> {
     let Some(at) = hit else {
-        return (o.background, f64::INFINITY);
+        return Ok((o.background, f64::INFINITY));
     };
     stats.hits += 1;
     let p = origin + dir * at;
     let px = match (o.mode, o.shading) {
         (RenderMode::Shaded, Shading::Classic) => {
             stats.grads += 1;
-            let (_, g) = eval_grad(trace_tape, p, sc);
+            let (_, g) = eval_grad(trace_tape, p, sc)?;
             let n = g.normalized().unwrap_or(dir * -1.0);
             shade_classic_u8(ctx, o.colour, n)
         }
         (RenderMode::Depth, Shading::Classic | Shading::Studio(_) | Shading::Pbr(_)) => {
-            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, Vec3::new(0.0, 0.0, 1.0), 0.0, sc, stats);
+            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, Vec3::new(0.0, 0.0, 1.0), 0.0, sc, stats)?;
             resolve_samples(sample, 1.0, false)
         }
         (RenderMode::Shaded, Shading::Studio(_) | Shading::Pbr(_))
@@ -1298,14 +1361,14 @@ fn shade_single_pixel(
             Shading::Classic | Shading::Studio(_) | Shading::Pbr(_),
         ) => {
             stats.grads += 1;
-            let (_, g) = eval_grad(trace_tape, p, sc);
+            let (_, g) = eval_grad(trace_tape, p, sc)?;
             let n = g.normalized().unwrap_or(dir * -1.0);
             let eps = cam.tolerance_at(at, o.pixel_fraction);
-            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats);
+            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)?;
             resolve_samples(sample, 1.0, ctx.linear_blend)
         }
     };
-    (px, at)
+    Ok((px, at))
 }
 
 /// Trace all pixels inside a tile `[x0, x1) × [y0, y1)` using 8-wide coherent ray packets
@@ -1371,7 +1434,7 @@ fn render_tile_pixels(
             for px_x in x..end {
                 let (px, d) = if o.supersample == 1 {
                     let ((origin, dir), hit) = samples.next().ok_or(PictureError::Unbounded)?;
-                    shade_single_pixel(full_tape, tile_tape, cam, ctx, o, origin, dir, hit, sc, stats)
+                    shade_single_pixel(full_tape, tile_tape, cam, ctx, o, origin, dir, hit, sc, stats)?
                 } else {
                     let mut sum = [0.0f64; 4];
                     let mut min_depth = f64::INFINITY;
@@ -1387,11 +1450,11 @@ fn render_tile_pixels(
                                     Vec3::new(0.0, 0.0, 1.0)
                                 } else {
                                     stats.grads += 1;
-                                    let (_, g) = eval_grad(tile_tape, p, sc);
+                                    let (_, g) = eval_grad(tile_tape, p, sc)?;
                                     g.normalized().unwrap_or(dir * -1.0)
                                 };
                                 let eps = cam.tolerance_at(at, o.pixel_fraction);
-                                shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)
+                                shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)?
                             }
                         };
                         shade::accumulate(&mut sum, sample);
@@ -1445,7 +1508,7 @@ fn render_fine_tile(
     };
 
     stats.boxes = stats.boxes.saturating_add(1);
-    let (iv, choices) = eval_box(parent_tape, &tile_box, sc);
+    let (iv, choices) = eval_box_with(parent_tape, &tile_box, sc, NoPlant)?;
     if iv.lo() > 0.0 {
         stats.tiles_culled += 1;
         stats.rays += tile_pixels * spp;
@@ -1453,13 +1516,9 @@ fn render_fine_tile(
     }
 
     let simplified = if parent_tape.sites() > 0 && parent_tape.len() >= MIN_SIMPLIFY_INSTRS && tile_pixels >= 4 && choices.decided() > 0 {
-        match simplify(parent_tape, choices, o.scratch) {
-            Ok(small) => {
-                stats.tiles_simplified += 1;
-                Some(small)
-            }
-            Err(_) => None,
-        }
+        let small = simplify(parent_tape, choices, o.scratch).map_err(PictureError::Simplify)?;
+        stats.tiles_simplified += 1;
+        Some(small)
     } else {
         None
     };
@@ -1492,16 +1551,16 @@ fn render_core<'a>(
         return Err(PictureError::Unbounded);
     }
 
-    let mut rgba: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, o.alloc)?;
-    let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, o.alloc)?;
-    for _ in 0..n {
-        depth.try_push(f64::INFINITY).map_err(|r| r.why)?;
-        for c in o.background {
-            rgba.try_push(c).map_err(|r| r.why)?;
+    let mut picture = Picture::reserve(view.width, view.height, n, o.alloc)?;
+    let PictureBuffers { pixels: rgba, depth } = &mut picture.buffers.0;
+    with alloc = o.alloc {
+        depth.try_resize(n, f64::INFINITY)?;
+        for _ in 0..n {
+            rgba.try_extend_from_slice(&o.background)?;
         }
     }
 
-    let mut stats = PictureStats::default();
+    let stats = &mut picture.stats;
     let spp = u64::from(o.supersample) * u64::from(o.supersample);
     let fine_tiles = |span: u32| u64::from(span / TILE + u32::from(span % TILE != 0));
     if b.is_empty() {
@@ -1509,15 +1568,15 @@ fn render_core<'a>(
         if tiled {
             stats.tiles_culled = fine_tiles(view.width) * fine_tiles(view.height);
         }
-        return Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats });
+        return Ok(picture);
     }
 
     let ctx = ShadeContext::new(&cam, b, &o);
     let mut sc = Scratch::new(o.scratch);
 
     if !tiled {
-        render_tile_pixels(t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, &mut rgba, &mut depth, &mut sc, &mut stats, point_step)?;
-        return Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats });
+        render_tile_pixels(t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, rgba, depth, &mut sc, stats, point_step)?;
+        return Ok(picture);
     }
 
     let b_pad = pad_bounds(&b, cam.eye);
@@ -1529,7 +1588,7 @@ fn render_core<'a>(
             let mx1 = mx0.saturating_add(MACRO_TILE).min(view.width);
             let single_fine = (mx1 - mx0) <= TILE && (my1 - my0) <= TILE;
             if single_fine {
-                render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, &mut rgba, &mut depth, &mut sc, &mut stats, point_step)?;
+                render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, rgba, depth, &mut sc, stats, point_step)?;
                 mx0 = mx1;
                 continue;
             }
@@ -1546,7 +1605,7 @@ fn render_core<'a>(
             };
 
             stats.boxes = stats.boxes.saturating_add(1);
-            let (iv, choices) = eval_box(t, &macro_box, &mut sc);
+            let (iv, choices) = eval_box_with(t, &macro_box, &mut sc, NoPlant)?;
             if iv.lo() > 0.0 {
                 stats.tiles_culled += fine_x * fine_y;
                 stats.rays += macro_pixels * spp;
@@ -1555,13 +1614,9 @@ fn render_core<'a>(
             }
 
             let macro_simplified = if t.sites() > 0 && t.len() >= MIN_SIMPLIFY_INSTRS && choices.decided() > 0 {
-                match simplify(t, choices, o.scratch) {
-                    Ok(small) => {
-                        stats.tiles_simplified += 1;
-                        Some(small)
-                    }
-                    Err(_) => None,
-                }
+                let small = simplify(t, choices, o.scratch).map_err(PictureError::Simplify)?;
+                stats.tiles_simplified += 1;
+                Some(small)
             } else {
                 None
             };
@@ -1586,10 +1641,10 @@ fn render_core<'a>(
                         ty0,
                         tx1,
                         ty1,
-                        &mut rgba,
-                        &mut depth,
+                        rgba,
+                        depth,
                         &mut sc,
-                        &mut stats,
+                        stats,
                         point_step,
                     )?;
                     tx0 = tx1;
@@ -1602,7 +1657,7 @@ fn render_core<'a>(
         my0 = my1;
     }
 
-    Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats })
+    Ok(picture)
 }
 
 /// The picture of `t`'s solid from `view`.
