@@ -1405,6 +1405,218 @@ fn overlapping_memory_copy_preserves_init_and_relocs() -> Result<(), Refusal<'st
     Ok(())
 }
 
+/// Each call borrows a receiver and a frame-local array. Retaining even one
+/// array temporary per call would exhaust the budget after 64 iterations.
+#[test]
+fn repeated_const_calls_release_borrowed_arrays() {
+    let mut w = world();
+    w.str_method("widen", "u32", "{ 1u32 }");
+    w.set_kind("widen", crate::FnKind::Const);
+    w.const_fn("step", &[("n", "u32")], "u32", r#"{ let a = [n; 16]; (&a)[15] + "x".widen() }"#);
+    w.konst("COUNT", "u32", "{ let mut n = 0u32; while n < 2000 { n = step(n); } n }");
+    w.limits.memory = 4096;
+    w.limits.steps = 1_000_000;
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "COUNT"), Ok(2000));
+}
+
+#[test]
+fn repeated_shared_array_promotion_fits_in_a_small_budget() {
+    let mut w = world();
+    w.konst("COUNT", "u32", "{ let mut i = 0u32; while i < 200 { &[1u8; 64]; i += 1; } i }");
+    w.limits = Limits { memory: 4096, ..Limits::DEFAULT };
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "COUNT"), Ok(200));
+}
+
+#[test]
+fn identity_does_not_pin_its_callers_array_temporary() {
+    // Exercise both an allocation-free return and a return that scans local allocations.
+    for body in ["{ r }", "{ let local = [r[0]; 16]; r }"] {
+        let mut w = world();
+        w.const_fn("identity", &[("r", "&[i32; 16]")], "&[i32; 16]", body);
+        w.const_fn("step", &[("n", "i32")], "i32", "{ identity(&[n; 16])[15] + 1 }");
+        w.konst("COUNT", "i32", "{ let mut n = 0i32; while n < 2000 { n = step(n); } n }");
+        w.limits.memory = 4096;
+        w.limits.steps = 1_000_000;
+        w.assert_build();
+        assert_eq!(eval_int(&mut w, "COUNT"), Ok(2000), "{body}");
+    }
+}
+
+#[test]
+fn callee_at_zero_allocation_floor_releases_local_pointer_targets() -> Result<(), String> {
+    let mut w = world();
+    w.const_fn("step", &[("n", "u32")], "u32", "{ let refs = [&[n; 16]]; refs[0][0] }");
+    // A scalar argument leaves the heap empty when the callee starts.
+    let item = w.konst("VALUE", "u32", "step(42u32)");
+    assert_integer_and_alloc_count(&mut w, item, 42, 1)
+}
+
+#[test]
+fn repeated_calls_share_one_promotion_per_site() -> Result<(), String> {
+    let mut w = world();
+    w.const_fn("one", &[], "&'static i32", "{ &11i32 }");
+    w.const_fn("step", &[("n", "i32")], "i32", "{ n + *one() }");
+    let item = w.konst("COUNT", "i32", "{ let mut n = 0i32; while n < 22000 { n = step(n); } n }");
+    // Retaining four bytes per call would exhaust this budget halfway through.
+    w.limits.memory = 4096;
+    w.limits.steps = 1_000_000;
+    // Only the materialized result and the single promotion in one() remain.
+    assert_integer_and_alloc_count(&mut w, item, 22_000, 2)
+}
+
+fn assert_integer_and_alloc_count(w: &mut World, item: ItemKey, expected: u128, alloc_count: usize) -> Result<(), String> {
+    w.assert_build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut layouts = Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    match crate::value_of(&*w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, w.limits, alloc) {
+        Ok(Answer::Done(record)) => assert_eq!(int_of(&record), Ok(expected)),
+        Ok(Answer::Need(need)) => return Err(alloc::format!("unexpected dependency: {need:?}")),
+        Err(error) => return Err(alloc::format!("step failed: {error:?}")),
+    }
+    assert_eq!(codes.alloc_count(), alloc_count);
+    Ok(())
+}
+
+#[test]
+fn frame_local_pointer_chain_reuses_memory() {
+    let mut w = world();
+    w.const_fn(
+        "step",
+        &[("n", "u32")],
+        "u32",
+        "{ let a = [n; 16]; let r = &a; let rr = &r; (**rr)[0] }",
+    );
+    w.const_fn(
+        "count",
+        &[("end", "&u32")],
+        "u32",
+        "{ let mut n = 0u32; while n < *end { n = step(n) + 1; } n }",
+    );
+    w.konst("COUNT", "u32", "count(&2000u32)");
+    // The budget fits only 64 arrays, even before accounting for the references.
+    w.limits.memory = 4096;
+    w.limits.steps = 1_000_000;
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "COUNT"), Ok(2000));
+}
+
+#[test]
+fn returned_raw_pointer_stays_dangling_after_reallocation() -> Result<(), String> {
+    let mut w = world();
+    w.const_fn("dangle", &[], "*const i32", "{ let x = 5i32; &raw const x }");
+    w.konst(
+        "READ",
+        "i32",
+        "{ let p = dangle(); let a = [42i32; 8]; unsafe { *p + a[0] } }",
+    );
+    w.assert_build();
+    assert_eq!(eval_refusal(&mut w, "READ")?.refusal, Refusal::Dangling);
+    Ok(())
+}
+
+#[test]
+fn raw_borrow_does_not_promote_a_returned_array_temporary() -> Result<(), String> {
+    let mut w = world();
+    w.const_fn("dangle", &[("n", "i32")], "*const [i32; 1]", "{ &raw const [[n; 1]; 1][0] }");
+    w.konst("READ", "i32", "{ let p = dangle(5i32); let a = [42i32; 1]; unsafe { (*p)[0] + a[0] } }");
+    w.assert_build();
+    assert_eq!(eval_refusal(&mut w, "READ")?.refusal, Refusal::Dangling);
+    Ok(())
+}
+
+#[test]
+fn shared_borrow_of_an_unsafe_cell_temporary_dangles_after_return() -> Result<(), String> {
+    let mut w = world();
+    let cell = w.strukt("UnsafeCell", &[("value", "i32")]);
+    w.unsafe_cell_is(cell);
+    w.const_fn("dangle", &[], "*const UnsafeCell", "{ &UnsafeCell { value: 11i32 } as *const UnsafeCell }");
+    w.konst("READ", "i32", "{ let p = dangle(); unsafe { (*p).value } }");
+    w.assert_build();
+    assert_eq!(eval_refusal(&mut w, "READ")?.refusal, Refusal::Dangling);
+    Ok(())
+}
+
+#[test]
+fn shared_borrow_of_a_parameter_dependent_array_dangles_after_return() -> Result<(), String> {
+    let mut w = world();
+    w.const_fn("f", &[("n", "i32")], "*const [i32; 1]", "{ &[n; 1] as *const [i32; 1] }");
+    w.konst("READ", "i32", "{ let p = f(5i32); unsafe { (*p)[0] } }");
+    w.assert_build();
+    assert_eq!(eval_refusal(&mut w, "READ")?.refusal, Refusal::Dangling);
+    Ok(())
+}
+
+#[test]
+fn promotion_of_a_const_call_requires_promotable_arguments() -> Result<(), String> {
+    let mut w = world();
+    w.strukt("Cell", &[("value", "i32")]);
+    w.const_fn("cell_new", &[("value", "i32")], "Cell", "{ Cell { value } }");
+    w.const_fn("literal", &[], "&'static Cell", "{ &cell_new(11i32) }");
+    w.const_fn("parameter", &[("n", "i32")], "*const Cell", "{ &cell_new(n) as *const Cell }");
+    w.konst("LITERAL", "i32", "(*literal()).value");
+    w.konst("PARAMETER", "i32", "{ let p = parameter(11i32); unsafe { (*p).value } }");
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "LITERAL"), Ok(11));
+    assert_eq!(eval_refusal(&mut w, "PARAMETER")?.refusal, Refusal::Dangling);
+    Ok(())
+}
+
+#[test]
+fn assigned_literal_survives_statement_and_return() {
+    let mut w = world();
+    w.const_fn("assigned", &[], "&'static i32", "{ let mut p = &0i32; p = &11i32; p }");
+    w.konst("LOCAL", "i32", "{ let mut p = &0i32; p = &11i32; *p }");
+    w.konst("RETURNED", "i32", "*assigned()");
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "LOCAL"), Ok(11));
+    assert_eq!(eval_int(&mut w, "RETURNED"), Ok(11));
+}
+
+#[test]
+fn returned_array_keeps_transitive_promotions() {
+    let mut w = world();
+    w.const_fn(
+        "three",
+        &[],
+        "[&'static &'static i32; 3]",
+        "{ [&(&3i32), &(&5i32), &(&10i32)] }",
+    );
+    w.const_fn("other", &[], "&'static i32", "{ &13i32 }");
+    w.konst(
+        "SUM",
+        "i32",
+        "{ let x = &11i32; let a = three(); let y = other(); *x + **a[0] + **a[1] + **a[2] + *y }",
+    );
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "SUM"), Ok(42));
+}
+
+#[test]
+fn returned_promoted_references_survive_later_calls() {
+    let mut w = world();
+    w.const_fn("one", &[], "&'static i32", "{ &11i32 }");
+    w.const_fn("two", &[], "(&'static i32, &'static i32)", "{ (&13i32, &18i32) }");
+    // The promotion in one() must survive the assignment's statement mark
+    // and the return from forward() to the initializer.
+    w.const_fn("forward", &[], "&'static i32", "{ let mut p = &0i32; p = one(); p }");
+    w.konst("ONE", "&'static i32", "one()");
+    w.konst("TWO", "(&'static i32, &'static i32)", "two()");
+    w.konst("SUM", "i32", "{ let x = one(); let y = two(); *x + *y.0 + *y.1 }");
+    // The assignment ends with Op::Kill before the next call can reuse temporaries.
+    w.konst("ASSIGNED", "i32", "{ let mut p = &0i32; p = one(); let y = two(); *p + *y.0 + *y.1 }");
+    w.konst("FORWARDED", "i32", "{ let p = forward(); let y = two(); *p + *y.0 + *y.1 }");
+    w.konst("INTERNED", "i32", "*ONE + *TWO.0 + *TWO.1");
+    w.assert_build();
+    assert_eq!(eval_int(&mut w, "SUM"), Ok(42));
+    assert_eq!(eval_int(&mut w, "ASSIGNED"), Ok(42));
+    assert_eq!(eval_int(&mut w, "FORWARDED"), Ok(42));
+    assert_eq!(eval_int(&mut w, "INTERNED"), Ok(42));
+}
+
 /// String literals inside a loop must reuse their immutable `Origin::Data` allocation rather
 /// than allocating fresh bytes every iteration and tripping `MemoryLimit`.
 #[test]

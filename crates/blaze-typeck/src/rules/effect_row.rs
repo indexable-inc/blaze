@@ -203,7 +203,16 @@ pub fn decode_zir_callable(
     view: &blaze_zir::ZirBodyView<'_>, ty: blaze_zir::body::TypeId,
 ) -> Result<Option<Callable>, EffectRowDecodeError> {
     use blaze_zir::body::{Segment, TypeRef};
-    let node = view.ty(ty)?;
+    // References preserve the pointee's contract. A valid chain visits each
+    // type at most once, even when decoding untrusted ZIR.
+    let mut ty = ty;
+    let mut node = view.ty(ty)?;
+    let mut remaining = view.types.iter();
+    while let TypeRef::Ref { inner, .. } = node {
+        remaining.next().ok_or(BadRow { column: "cyclic callable reference", tag: 0 })?;
+        ty = inner;
+        node = view.ty(ty)?;
+    }
     if let TypeRef::FnPtr { effects, .. } = node {
         let capture = view.fn_ptr_capture(ty)
             .ok_or(BadRow { column: "fn pointer capture", tag: 0 })?;
@@ -589,7 +598,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             targets.sort_unstable_by_key(|slot| slot.0);
             self.check_committed_captures(&targets)?;
         }
-        if count == 0 && targets.is_empty() && !trapping && !loops
+        if count == 0 && targets.is_empty() && !trapping && !loops && !self.suspends
             && !self.adjust.column::<1>().contains(&AdjustKind::ReifyFnPointer)
         {
             return Ok(());
@@ -617,6 +626,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let len = count.checked_add(self.coerce_many.len()).ok_or(TABLE_LIMIT)?;
             with alloc = alloc { nodes.try_resize(len, Node { row: EffectRowSet::PURE, first: None, charge_at: None }) }
                 .map_err(table_alloc)?;
+        }
+        if self.suspends {
+            for i in 0..self.expr_buckets.of(ExprArchetype::Do).len() {
+                let expr = *self.expr_buckets.of(ExprArchetype::Do).get(i).ok_or(TABLE_LIMIT)?;
+                if *self.reached.get(expr.ix()).ok_or(TABLE_LIMIT)? {
+                    self.intrinsic_effect(expr, EffectSet::SUSPEND, allowed, count, &mut nodes)?;
+                }
+            }
         }
         if trapping {
             for i in 0..self.arith_report.witnesses.len() {
@@ -987,6 +1004,7 @@ mod tests {
         use blaze_zir::body::{TypeId, head};
         for (src, capture) in [
             ("type F = fn() -> B / e;", None),
+            ("type F = &mut &fn() -> B / e;", None),
             ("type F = fn[&]() -> B / e;", Ref),
             ("type F = fn[&mut]() -> B / e;", RefMut),
             ("type F = fn[move]() -> B / e;", Move),
@@ -1242,6 +1260,46 @@ mod tests {
                 assert_eq!(diag.code, DiagCode::EffectRowViolation);
                 assert_eq!(diag.node, Some(crate::Node::Expr(root)));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_pointer_preserves_omitted_pure_row() -> Result<(), &'static str> {
+        use blaze_zir::body::{TypeId, head};
+        let lowered = blaze_zir::body::lower_signature_with_extensions(
+            "type F = &fn();", blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE,
+            &mut Cfg, blaze_own::testing::heap().alloc(),
+        ).map_err(|_| "signature lowering")?;
+        let view = lowered.view();
+        let id = TypeId(view.head_opt(head::TY).ok_or("missing alias")?);
+        let contract = super::decode_zir_callable(&view, id).map_err(|_| "bad callable")?;
+        assert_eq!(contract, Some((blaze_ty::CallableCapture::None, EffectRowSet::PURE)));
+        Ok(())
+    }
+
+    #[test]
+    fn suspension_alone_requires_suspend() -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (allowed, valid) in [(EffectSet::PURE, false), (EffectSet::SUSPEND, true)] {
+            let mut fx = Fx::new();
+            let request = fx.tr("Request", 1, Default::default(), &["Answer"]);
+            fx.lang(LangItem::Request, request);
+            let byte = fx.u8();
+            fx.imp("impl Request for u8", 0, byte, Some((request, &[])), &[("Answer", byte)], Default::default());
+            let owner = fx.func("perform", 0, &[byte], byte, Default::default());
+            fx.set_effect_row(owner, EffectRow::concrete(allowed));
+            fx.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let param = body.param("req");
+            let local = body.local(param);
+            let root = body.do_expr(local);
+            let mut types = InferCtx::analysis_in(alloc);
+            let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.is_empty(), valid, "{:?}", checked.diags);
+            assert!(checked.diags.iter().all(|d| d.code == DiagCode::EffectRowViolation));
         }
         Ok(())
     }

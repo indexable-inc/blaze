@@ -3,7 +3,7 @@ use blaze_ty::effect_ty::{EffectRow, EffectSet};
 use crate::fixture::{Bb, Fx, loops};
 use crate::{
     BinOp, BlazeEdition, BodyView, CheckError, CtorKind, Def, DiagCode, Expr, ExprId, InferCtx, IntSuffix,
-    LangItem, LoopCost, Malformed, Mutbl, Name, Needs, Node, Outcome, PNode, UintTy, check,
+    LangItem, LoopCost, Malformed, Mutbl, Name, Needs, Node, Outcome, PNode, UintTy, UnOp, check,
 };
 
 /// Exercise the whole effect pass, including bodies with no call sites.
@@ -444,6 +444,82 @@ fn guarded_wrapping_decrement_is_pure() -> Result<(), CheckError> {
     let lp = b.loop_(branch);
     b.patch_break_target(exit, lp);
     assert_row(&fx, b.view(owner, lp), None)
+}
+
+fn check_counter_borrows(mutbl: Mutbl) -> Result<(), CheckError> {
+    let mut fx = Fx::new();
+    let uint = fx.u32();
+    let unit = fx.unit();
+    let imp = fx.imp("Unsigned", 0, uint, None, &[], [].into());
+    fx.impl_fn(imp, "wrapping_sub", true, &[uint, uint], uint);
+    let owner = fx.func("countdown", 0, &[uint], unit, [].into());
+    fx.finish();
+    for raw in [false, true] {
+        let mut b = Bb::new();
+        let i = b.param_mut("i");
+        let lhs = b.local(i);
+        let zero = b.int_valued(None, 0);
+        let cond = b.bin(BinOp::Ne, lhs, zero);
+        let binding = b.bind("_r");
+        let operand = b.local(i);
+        let borrow = if raw { b.e(Expr::RawRef { mutbl, operand }) } else { b.borrow(mutbl, operand) };
+        let read = b.let_(binding, None, borrow);
+        let place = b.local(i);
+        let receiver = b.local(i);
+        let one = b.int_valued(None, 1);
+        let smaller = b.method(receiver, "wrapping_sub", &[one]);
+        let assign = b.assign_expr(place, smaller);
+        let work = b.block(&[read], Some(assign));
+        let exit = b.break_(ExprId(0));
+        let branch = b.if_(cond, work, Some(exit));
+        let lp = b.loop_(branch);
+        b.patch_break_target(exit, lp);
+        assert_row(&fx, b.view(owner, lp), (raw || mutbl == Mutbl::Mut).then_some(lp))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_counter_borrow_preserves_progress_but_raw_const_does_not() -> Result<(), CheckError> {
+    check_counter_borrows(Mutbl::Not)
+}
+
+#[test]
+fn mutable_counter_borrows_invalidate_progress() -> Result<(), CheckError> {
+    check_counter_borrows(Mutbl::Mut)
+}
+
+#[test]
+fn recursion_decreases_only_on_a_strict_split_tail() -> Result<(), CheckError> {
+    let mut fx = Fx::new();
+    let item = fx.u32();
+    let slice = fx.ty(PNode::Slice(item));
+    let reference = fx.r(Mutbl::Not, slice);
+    let pair = fx.tuple(&[reference, reference]);
+    let size = fx.usize();
+    let flag = fx.ty(PNode::Bool);
+    let unit = fx.unit();
+    let imp = fx.imp("impl [u32]", 0, slice, None, &[], [].into());
+    fx.impl_fn(imp, "is_empty", true, &[reference], flag);
+    fx.impl_fn(imp, "split_at", true, &[reference, size], pair);
+    let owner = fx.func("walk", 0, &[reference], unit, [].into());
+    fx.finish();
+    for (k, index) in [(1, 1), (0, 1), (1, 0)] {
+        let mut b = Bb::new();
+        let s = b.param("s");
+        let receiver = b.local(s);
+        let operand = b.method(receiver, "is_empty", &[]);
+        let cond = b.e(Expr::Unary { op: UnOp::Not, operand });
+        let callee = b.path(&["walk"]);
+        let receiver = b.local(s);
+        let start = b.int_valued(None, k);
+        let base = b.method(receiver, "split_at", &[start]);
+        let arg = b.e(Expr::TupleField { base, index });
+        let call = b.call(callee, &[arg]);
+        let root = b.if_(cond, call, None);
+        assert_row(&fx, b.view(owner, root), (k == 0 || index == 0).then_some(call))?;
+    }
+    Ok(())
 }
 
 #[test]

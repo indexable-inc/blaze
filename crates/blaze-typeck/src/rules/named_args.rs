@@ -189,14 +189,15 @@ pub fn is_positional_opt_out_name(name: &str) -> bool {
 }
 
 /// Only the positional prefix is in canonical parameter order. Unresolved
-/// inputs and explicit opt-outs interrupt runs. A named or defaulted suffix
+/// inputs, unlabelable slots and explicit opt-outs interrupt runs. A named or defaulted suffix
 /// cannot turn the first two slots of a longer run into a symmetric pair.
 fn positional_runs<'s>(
     types: &'s [Option<Ty>], params: &'s [Option<Name>], opt_outs: &'s [bool], args: &[CallArgSpec],
 ) -> impl Iterator<Item = AdjacentSameTypeRun> + 's {
     let positional = args.iter().take_while(|arg| arg.label.is_none()).count().min(types.len());
     let eligible_type = move |i: usize| {
-        if opt_outs.get(i) == Some(&true) || params.get(i) == Some(&Some(Name::of("_"))) {
+        param_label(*params.get(i)?)?;
+        if opt_outs.get(i) == Some(&true) {
             None
         } else {
             types.get(i).copied().flatten()
@@ -423,8 +424,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let ids = self.body.expr_list(site.args)?;
             // Extra variadic arguments have no labels. They block a fix but
             // never suppress a diagnostic on the declared fixed parameters.
-            let params = self.reads.fn_param_names(site.callee)?
-                .and_then(|names| names.get(offset..offset + fixed)).unwrap_or(&[]);
+            // Tuple struct and variant constructors have FnDef types but no label column.
+            let Some(params) = self.reads.fn_param_names(site.callee)?
+                .and_then(|names| names.get(offset..offset + fixed)) else { continue };
             let opt_outs = self.reads.fn_param_positional_opt_out(site.callee)?
                 .and_then(|flags| flags.get(offset..)).unwrap_or(&[]);
             // Symmetry depends on the full declaration, including omitted defaults.
@@ -458,11 +460,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 let bad = CheckError::Malformed(Malformed::Expr(site.call));
                 let ty = types.get(run.start_param).copied().flatten().ok_or(bad)?;
                 let expr = specs.get(run.start_param).ok_or(bad)?.expr;
-                let about = match params.get(run.start_param).copied().flatten() {
-                    Some(name) => About::found_named(ty, name),
-                    None => About::found(ty),
-                };
-                self.diag(DiagCode::AdjacentSameTypePositionalArgs, At::Expr(expr), about);
+                let name = params.get(run.start_param).copied().flatten().ok_or(bad)?;
+                self.diag(DiagCode::AdjacentSameTypePositionalArgs, At::Expr(expr), About::found_named(ty, name));
             }
             let defaults = if site.omitted_defaults {
                 self.reads.fn_param_defaults(site.callee)?.get(offset..).unwrap_or(&[])
@@ -572,10 +571,51 @@ mod tests {
         ] {
             positional_call(pair.map(Some), 1, 2)?;
         }
-        positional_call([None, None], 1, 0)?;
         positional_call(["a", "b", "c"].map(Some), 1, 3)?;
         positional_call(["x", "y", "z"].map(Some), 1, 3)?;
         positional_call(["src", "dst", "off", "len"].map(Some), 1, 4)
+    }
+
+    #[test]
+    fn anonymous_parameters_interrupt_positional_runs() -> Result<(), CheckError> {
+        positional_call([None, None], 0, 0)?;
+        positional_call([Some("offset"), None, Some("len")], 0, 0)?;
+        positional_call([None, Some("offset"), Some("len")], 1, 2)
+    }
+
+    #[test]
+    fn tuple_constructors_take_positional_fields() -> Result<(), CheckError> {
+        use crate::world::{CtorKind, Def};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let u = fx.u32();
+        let pair = fx.tuple_strukt("Pair", 0, &[u, u]);
+        fx.use_path("Pair", Def::Ctor { adt: pair, variant: 0, kind: CtorKind::Tuple });
+        let (value, _) = fx.enum_("Value", 0, &[("Pair", &[u, u])]);
+        let pair_ty = fx.adt(pair, &[]);
+        let value_ty = fx.adt(value, &[]);
+        let make_pair = fx.func("make_pair", 0, &[], pair_ty, [].into());
+        let make_value = fx.func("make_value", 0, &[], value_ty, [].into());
+        fx.finish();
+        for (owner, path) in [(make_pair, ["Pair"].as_slice()), (make_value, ["Value", "Pair"].as_slice())] {
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let callee = body.path(path);
+            let x = body.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let y = body.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let root = body.call(callee, &[x, y]);
+            let mut cx = crate::InferCtx::analysis_in(alloc);
+            let (out, report) = crate::check_with_named_args(
+                &body.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), &[], alloc,
+            )?;
+            let report = LinearGuard::new(report, |v| v.drop_with(alloc));
+            let crate::Outcome::Done(result) = out else {
+                return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+            };
+            assert!(result.diags.is_empty(), "{path:?} {:?}", result.diags);
+            assert!(report.fixes.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
@@ -848,13 +888,12 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_names_missing_names_or_missing_spans_block_only_the_edit() -> Result<(), CheckError> {
+    fn duplicate_names_unlabelable_suffix_or_missing_spans_block_only_the_edit() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let offset = Some(Name::of("offset"));
         let len = Some(Name::of("len"));
         let flag_name = Some(Name::of("flag"));
         for (names, missing_span) in [
-            ([None, None, flag_name], false),
             ([offset, len, None], false),
             ([offset, len, Some(Name::of("_"))], false),
             ([offset, offset, flag_name], false),

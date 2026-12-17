@@ -908,6 +908,7 @@ fn check_no_core_inferred_union(constructor: &str) {
     fx.finish();
 
     let mut b = Bb::new();
+    b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
     let first = b.path(&["first"]);
     let lhs = b.call(first, &[]);
     let first_site = b.try_op(lhs);

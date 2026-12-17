@@ -969,6 +969,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// is a `projected` row at the body's root, so the borrow check maps it through the
     /// selected impl's associated type (borrow lowering `Lower::lay_through_impl`).
     pub sig_rows: bool,
+    /// Only a checked ZIR signature can establish non-public visibility.
+    pub(crate) verified_private_sig: bool,
     /// What an auto-trait goal of a future that failed only on the superset interior becomes:
     /// the gap, or under `check_deferring` a stalled row (src/stalled.rs).
     pub interior: crate::stalled::Interior,
@@ -1196,6 +1198,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             promoted: Vec::new_in(alloc),
             projected: Vec::new_in(alloc),
             sig_rows: false,
+            verified_private_sig: false,
             interior: crate::stalled::Interior::Gap,
             pending_witnesses: Vec::new_in(alloc),
             stalled: Vec::new_in(alloc),

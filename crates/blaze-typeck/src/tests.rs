@@ -1721,6 +1721,7 @@ fn inferred_return_type_holes_and_result_error_union() {
         fx.finish();
 
         let mut b = Bb::new();
+        b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
         let p_flag = b.param("flag");
         let e_flag = b.local(p_flag);
         let e_err1 = b.path(&["Result", "Err"]);
@@ -1781,6 +1782,7 @@ fn inferred_return_type_holes_and_result_error_union() {
 
         // 3. Single error `Err(ErrA)` -> `Result<u32, ErrA>` (not a 1-element union).
         let mut b2 = Bb::new();
+        b2.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
         let _p_flag2 = b2.param("flag");
         let e_err_s = b2.path(&["Result", "Err"]);
         let e_as_fn = b2.path(&["ErrA"]);
@@ -1802,6 +1804,7 @@ fn inferred_return_type_holes_and_result_error_union() {
 
         // 4. Flattening & deduplication: `Err(ErrA)` + `Err(ab)` where `ab: ErrA | ErrB` -> `ErrA | ErrB`.
         let mut b3 = Bb::new();
+        b3.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
         let p_fl = b3.param("flag");
         let p_ab = b3.param("ab");
         let e_fl = b3.local(p_fl);

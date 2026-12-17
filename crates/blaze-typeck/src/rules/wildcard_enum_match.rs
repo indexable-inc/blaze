@@ -8,7 +8,7 @@ use super::args_inline::TypedFinding;
 use crate::body::{Expr, Pat};
 use crate::columns::UnionPat;
 use crate::diag::At;
-use crate::error::{CheckError, Stop};
+use crate::error::{CheckError, Stop, table_alloc};
 use crate::ids::{ExprId, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -19,7 +19,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let body = self.body;
         let mut errors = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         for diag in self.diags.iter() {
-            errors.insert(diag.at);
+            errors.try_replace(diag.at).map_err(|r| table_alloc(r.why))?;
         }
         let mut variants = None;
         let mut pending = Vec::new_in(self.alloc);
@@ -56,23 +56,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for arm in arms {
                 // The whole tree has already been validated. Visit only top-level alternatives in source order.
                 pending.clear();
-                pending.push(arm.pat);
+                pending.try_push(arm.pat).map_err(|r| table_alloc(r.why))?;
                 while let Some(p) = pending.pop() {
                     match body.pat(p)? {
                         Pat::Wild => {}
                         Pat::Bind { sub: None, .. } => {
-                            let resolved = variants.get_or_insert_with(|| self.resolved_variant_pats());
+                            let resolved = match &mut variants {
+                                Some(ids) => ids,
+                                slot @ None => slot.insert(self.resolved_variant_pats()?),
+                            };
                             if resolved.contains(&p) {
                                 continue;
                             }
                         }
                         Pat::Ref { inner, .. } | Pat::Bind { sub: Some(inner), .. } => {
-                            pending.push(inner);
+                            pending.try_push(inner).map_err(|r| table_alloc(r.why))?;
                             continue;
                         }
                         Pat::Or { alts } => {
                             for &alt in body.pat_list(alts)?.iter().rev() {
-                                pending.push(alt);
+                                pending.try_push(alt).map_err(|r| table_alloc(r.why))?;
                             }
                             continue;
                         }
@@ -82,7 +85,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | Pat::Range { .. } | Pat::Regex { .. } => continue,
                     }
                     let at = self.range_of(At::Pat(p));
-                    self.typed_findings.push(TypedFinding::WildcardEnumMatch { enum_adt: key, at });
+                    self.typed_findings.try_push(TypedFinding::WildcardEnumMatch { enum_adt: key, at })
+                        .map_err(|r| table_alloc(r.why))?;
                     break;
                 }
             }
@@ -92,18 +96,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Index constructor and union variant resolutions once per body,
     /// only when a bare identifier actually needs disambiguation.
-    fn resolved_variant_pats(&self) -> Set<PatId, FixedState, Alloc<'a>> {
+    fn resolved_variant_pats(&self) -> Result<Set<PatId, FixedState, Alloc<'a>>, CheckError> {
         let mut ids = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         for &(at, def) in self.defs.iter() {
             if let (At::Pat(id), Def::Ctor { .. } | Def::Const(_)) = (at, def) {
-                ids.insert(id);
+                ids.try_replace(id).map_err(|r| table_alloc(r.why))?;
             }
         }
         for &(id, kind) in self.union_pats.iter() {
             if matches!(kind, UnionPat::Variant(_)) {
-                ids.insert(id);
+                ids.try_replace(id).map_err(|r| table_alloc(r.why))?;
             }
         }
-        ids
+        Ok(ids)
     }
 }

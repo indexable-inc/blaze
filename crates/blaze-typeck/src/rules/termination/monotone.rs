@@ -227,7 +227,20 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     }
 
     pub(super) fn shrinking_suffix(&mut self, rhs: ExprId, local: PatId) -> Result<bool, Stop> {
-        let rhs = self.body.expr(self.unparen(rhs)?)?;
+        let plain = self.unparen(rhs)?;
+        // Either suffix form may be reborrowed to the same slice type.
+        // An overloaded deref could return an unrelated slice.
+        for expr in [rhs, plain] {
+            for i in self.adjust.rows_rev(expr) {
+                let (_, kind, _) = self.adjust.get(i).ok_or(TABLE_LIMIT)?;
+                if !matches!(kind, AdjustKind::Deref { overloaded: None }
+                    | AdjustKind::Borrow { raw: false, .. })
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let rhs = self.body.expr(plain)?;
         if let Expr::TupleField { base, index: 1 } = rhs {
             return self.split_tail(base, local);
         }
@@ -288,14 +301,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(matches!(self.loop_flow(iteration, Flow::Initial, &mut walk, 64)?, Flow::Stepped | Flow::Exit))
     }
 
-    // A pattern borrow creates an alias without an Expr::Ref. Check the
+    // A ref mut pattern creates a writable alias without an Expr::Ref. Check the
     // complete pattern before trusting a step, even in nested expressions.
     fn borrows_in_pattern(&self, pat: PatId, walk: &mut Walk<'_>) -> Result<bool, Stop> {
         let mut pending = crate::scratch_vec(self.alloc);
         let mut next = Some(pat);
         while let Some(p) = next {
             walk.visit()?;
-            if matches!(self.body.pat(p)?, Pat::Bind { ann, .. } if ann.by_ref.is_some()) {
+            if matches!(self.body.pat(p)?, Pat::Bind { ann, .. } if ann.by_ref == Some(Mutbl::Mut)) {
                 return Ok(true);
             }
             self.pat_children(p, &mut pending)?;
@@ -351,13 +364,14 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let node = self.body.expr(id)?;
             if self.aliases_guard(node, walk)? { return Ok(false) }
             if matches!(node, Expr::Continue { .. } | Expr::Break { .. } | Expr::Asm { .. }
-                | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::RawRef { .. } | Expr::OutRef { .. })
+                | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::OutRef { .. })
             {
                 return Ok(false);
             }
-            if let Expr::Ref { operand, mutbl } = node {
+            // Even &raw const can be cast back to a writable pointer.
+            if let Expr::Ref { operand, mutbl: Mutbl::Mut } | Expr::RawRef { operand, .. } = node {
                 let local = self.measure_local(operand)?;
-                if local == Some(guard.local) || mutbl == Mutbl::Mut && (local.is_none() || local == guard.bound) {
+                if local.is_none() || local == Some(guard.local) || local == guard.bound {
                     return Ok(false);
                 }
             }

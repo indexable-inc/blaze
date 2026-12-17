@@ -41,6 +41,8 @@ fn empty_memory_ranges_require_live_in_bounds_endpoints() -> Result<(), Refusal<
     use crate::mem::{Memory, Origin, Pointer};
     let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
     let id = mem.allocate(8, 3, true, Origin::Local)?;
+    // Model a register retaining p past the local's death in the same frame.
+    mem.mark_addr_taken(id);
     let p = Pointer { alloc: id, offset: 0 };
     let end = p.at(8);
     mem.copy(end, end, 0)?;

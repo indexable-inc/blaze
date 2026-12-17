@@ -92,6 +92,9 @@ pub fn detect_desugared_try_match(body: &BodyView<'_>, match_expr: ExprId) -> Op
 
 /// Recover a verified const discharge from the settled writeback columns.
 pub fn is_const_try_discharged(body: &BodyView<'_>, checked: &crate::Checked<'_>, match_expr: ExprId) -> bool {
+    if !body.package_edition().is_blaze() {
+        return false;
+    }
     let Some(site) = detect_desugared_try_match(body, match_expr) else { return false };
     let types = checked.types.view();
     !checked.callees.column::<0>().contains(&site.residual_call)
@@ -121,6 +124,12 @@ mod tests {
         scalar_fn: ItemKey,
         result_item: ItemKey,
         option_item: ItemKey,
+    }
+
+    fn blaze_body() -> Bb {
+        let mut b = Bb::new();
+        b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        b
     }
 
     fn try_world() -> TryWorld {
@@ -189,7 +198,7 @@ mod tests {
     #[test]
     fn const_item_discharges_try_in_either_arm_order() -> Result<(), Stop> {
         let TryWorld { fx, item, .. } = try_world();
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["ok_fn"]);
         let operand = b.call(callee, &[]);
         let q = b.try_op(operand);
@@ -215,10 +224,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_const_items_and_blocks_require_from_residual() -> Result<(), Stop> {
+        let TryWorld { fx, item, runtime, .. } = try_world();
+        for edition in [crate::Edition::E2018, crate::Edition::E2021, crate::Edition::E2024] {
+            for (owner, inline) in [(item, false), (runtime, true)] {
+                let mut b = Bb::new();
+                b.body_edition(edition);
+                let callee = b.path(&["ok_fn"]);
+                let operand = b.call(callee, &[]);
+                let q = b.try_op(operand);
+                let root = if inline { b.e_const_block(&[], Some(q)) } else { q };
+                let view = b.view(owner, root);
+                let shape = detect_desugared_try_match(&view, q).ok_or(CheckError::Malformed(Malformed::Expr(q)))?;
+                let body = checked(&fx, view, None)?;
+                assert!(body.callees.column::<0>().contains(&shape.residual_call));
+                assert!(body.diags.iter().any(|d| d.code == DiagCode::Unsatisfied), "{:?}", body.diags);
+                assert!(!super::is_const_try_discharged(&view, &body, q));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn const_block_discharges_result_and_option_in_runtime_fn() -> Result<(), Stop> {
         let TryWorld { fx, runtime, .. } = try_world();
         for (name, is_option) in [("ok_fn", false), ("some_fn", true)] {
-            let mut b = Bb::new();
+            let mut b = blaze_body();
             let callee = b.path(&[name]);
             let operand = b.call(callee, &[]);
             let q = b.try_op(operand);
@@ -234,7 +265,7 @@ mod tests {
     #[test]
     fn const_check_rejects_unchecked_or_out_of_context_discharge() -> Result<(), Stop> {
         let TryWorld { fx, runtime, .. } = try_world();
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["ok_fn"]);
         let operand = b.call(callee, &[]);
         let q = b.try_op(operand);
@@ -265,7 +296,7 @@ mod tests {
     #[test]
     fn const_block_rejects_runtime_try_operand_at_local_use() -> Result<(), Stop> {
         let TryWorld { fx, with_arg, .. } = try_world();
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let x = b.param("x");
         let operand = b.local(x);
         let q = b.try_op(operand);
@@ -282,7 +313,7 @@ mod tests {
     fn nested_const_block_has_its_own_binding_boundary() -> Result<(), Stop> {
         let TryWorld { fx, runtime, .. } = try_world();
         for nested in [false, true] {
-            let mut b = Bb::new();
+            let mut b = blaze_body();
             let callee = b.path(&["ok_fn"]);
             let init = b.call(callee, &[]);
             let x = b.bind("x");
@@ -302,7 +333,7 @@ mod tests {
 
     #[test]
     fn guarded_match_is_not_a_try_discharge() -> Result<(), Stop> {
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["ok_fn"]);
         let operand = b.call(callee, &[]);
         let q = b.try_op(operand);
@@ -325,7 +356,7 @@ mod tests {
     }
 
     fn check_deferred_body(fx: &Fx, item: ItemKey, asynchronous: bool) -> Result<(), Stop> {
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["ok_fn"]);
         let operand = b.call(callee, &[]);
         let inner = b.try_op(operand);
@@ -347,7 +378,10 @@ mod tests {
         let shape = detect_desugared_try_match(&view, inner)
             .ok_or(CheckError::Malformed(Malformed::Expr(inner)))?;
         let body = checked(fx, view, Some(site(&view, outer, false)))?;
-        assert!(body.diags.is_empty(), "{:?}", body.diags);
+        assert_eq!(body.diags.len(), usize::from(asynchronous), "{:?}", body.diags);
+        if asynchronous {
+            assert_eq!(body.diags.first().map(|d| d.code), Some(DiagCode::BlazeEditionAsyncDenied));
+        }
         assert_type(fx, &body, shape.residual_call, "Result<u32, u32>");
         assert_type(fx, &body, outer, "u32");
         Ok(())
@@ -356,7 +390,7 @@ mod tests {
     #[test]
     fn zero_parameter_scalar_const_fn_requires_from_residual() -> Result<(), Stop> {
         let TryWorld { fx, scalar_fn, .. } = try_world();
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["ok_fn"]);
         let operand = b.call(callee, &[]);
         let q = b.try_op(operand);
@@ -381,7 +415,7 @@ mod tests {
         fx.set_const_initializer(owner);
         let TryWorld { fx, .. } = try_world_with((fx, items));
 
-        let mut b = Bb::new();
+        let mut b = blaze_body();
         let callee = b.path(&["some_fn"]);
         let operand = b.call(callee, &[]);
         let q = b.try_op(operand);
@@ -405,7 +439,7 @@ mod tests {
             (&no_core.fx, no_core.result_item, "ok_fn", ["Result", "Ok"], "Result<u32, u32>"),
             (&no_core.fx, no_core.option_item, "some_fn", ["Option", "Some"], "Option<u32>"),
         ] {
-            let mut b = Bb::new();
+            let mut b = blaze_body();
             let callee = b.path(&[function]);
             let operand = b.call(callee, &[]);
             let q = b.try_op(operand);

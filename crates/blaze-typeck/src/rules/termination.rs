@@ -197,22 +197,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     arg
                 };
                 let plain = self.unparen(arg)?;
-                // Coercing a suffix to the same slice reference may insert
-                // a builtin reborrow. No user code can run on that path.
-                for expr in [arg, plain] {
-                    for i in self.adjust.rows_rev(expr) {
-                        use crate::columns::AdjustKind;
-                        let (_, kind, _) = self.adjust.get(i).ok_or(TABLE_LIMIT)?;
-                        if !matches!(body.expr(plain)?, Expr::Ref { .. })
-                            || !matches!(kind, AdjustKind::Deref { overloaded: None }
-                                | AdjustKind::Borrow { raw: false, .. })
-                        {
-                            return Ok(false);
-                        }
-                    }
+                if self.measure_local(plain)? == Some(param) {
+                    if self.adjust.has(arg) || self.adjust.has(plain) { return Ok(false) }
+                    continue;
                 }
-                if self.measure_local(plain)? == Some(param) { continue }
-                if self.smaller_argument(plain, param, descent)? { continue 'sites }
+                if self.smaller_argument(arg, param, descent)? { continue 'sites }
                 return Ok(false);
             }
             return Ok(false);
@@ -221,20 +210,21 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     }
 
     fn smaller_argument(&mut self, arg: ExprId, param: PatId, descent: &[StrictDecrease]) -> Result<bool, Stop> {
-        if matches!(self.body.expr(arg)?, Expr::Binary { .. }) {
-            return Ok(StrictDecrease::proves(descent, arg, param));
+        let plain = self.unparen(arg)?;
+        let adjusted = self.adjust.has(arg) || self.adjust.has(plain);
+        if matches!(self.body.expr(plain)?, Expr::Binary { .. }) {
+            return Ok(!adjusted && StrictDecrease::proves(descent, plain, param));
         }
         let ty = self.checked_local_ty(param)?;
         let view = self.view(ty);
         if let TyView::Ref(_, inner) = view {
             return Ok(matches!(self.view(inner), TyView::Slice(_) | TyView::Str)
-                && matches!(self.body.expr(arg)?, Expr::Ref { .. })
                 && self.shrinking_suffix(arg, param)?);
         }
-        if !matches!(view, TyView::Adt(..) | TyView::Tuple(_)) || self.adjust.has(arg) {
+        if !matches!(view, TyView::Adt(..) | TyView::Tuple(_)) || adjusted {
             return Ok(false);
         }
-        let mut projection = arg;
+        let mut projection = plain;
         let mut proper = false;
         for _ in 0..self.body.exprs.len() {
             let node = self.body.expr(self.unparen(projection)?)?;
