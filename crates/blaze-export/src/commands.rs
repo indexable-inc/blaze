@@ -30,7 +30,9 @@ pub(crate) const DYLINKER_NAME_AT: u64 = 12;
 pub(crate) const DYSYMTAB_FIELDS: usize = 18;
 
 /// The longest fixed-size command needed to bound the signed link-edit tables.
-pub(crate) const TABLE_PREFIX: u64 = 8 + 4 * DYSYMTAB_FIELDS as u64;
+pub(crate) fn table_prefix() -> u64 {
+    8 + 4 * usize_to_u64(DYSYMTAB_FIELDS)
+}
 
 /// Cover all nonempty tables referenced by a command, excluding the signature
 /// itself. Bundle discovery reads just a prefix, possibly spanning later commands.
@@ -55,7 +57,7 @@ pub(crate) fn table_span(prefix: &[u8]) -> Option<core::ops::Range<u64>> {
             include(16, 1)?;
         }
         macho::LC_DYSYMTAB => {
-            if u64::from(size) != TABLE_PREFIX { return None; }
+            if u64::from(size) != table_prefix() { return None; }
             for (at, stride) in [(32, 8), (40, 56), (48, 4), (56, 4), (64, 8), (72, 8)] {
                 include(at, stride)?;
             }
@@ -145,7 +147,7 @@ impl Command<'_> {
         match *self {
             Command::LinkeditData { .. } => 16,
             Command::Symtab { .. } => 24,
-            Command::Dysymtab { .. } => TABLE_PREFIX,
+            Command::Dysymtab { .. } => table_prefix(),
             Command::Dylinker { name } => up8(DYLINKER_NAME_AT + usize_to_u64(name.len()) + 1),
             Command::Uuid => 8 + usize_to_u64(UUID_LEN),
             Command::BuildVersion { .. } => 24,
@@ -463,7 +465,7 @@ impl<'n> Commands<'n> {
 mod tests {
     use blaze_own::{Alloc, cap::Vec};
 
-    use super::{Command, Commands, CommandsError, HEADER, Header, Section, Segment, segment_size};
+    use super::{Command, Commands, CommandsError, HEADER, Header, Section, Segment, segment_size, usize_to_u64};
     use crate::bytes;
     use crate::macho;
 
@@ -527,7 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_walk_back_by_cmdsize_and_a_short_room_is_refused_by_type() {
+    fn the_commands_walk_back_by_cmdsize_and_a_short_room_is_refused_by_type() -> Result<(), core::num::TryFromIntError> {
+        let header = usize::try_from(HEADER)?;
+        let segment = usize::try_from(segment_size(2))?;
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let repeated = [b'x'; 300];
@@ -536,20 +540,19 @@ mod tests {
             let need = HEADER + cmds.size();
             let mut out = Vec::new();
             let written = cmds.write(&mut out, Header { filetype: 6, flags: 0 }, need).unwrap();
-            assert_eq!(out.len() as u64, need, "the bytes are the list's size");
+            assert_eq!(usize_to_u64(out.len()), need, "the bytes are the list's size");
             let (ncmds, sizeofcmds) = (bytes::get32(&out, 16), u64::from(bytes::get32(&out, 20)));
             assert_eq!((ncmds, sizeofcmds), (5, cmds.size()));
-            let mut at = HEADER as usize;
-            let mut sizes = [0u64; 5];
-            for size in sizes.iter_mut() {
-                *size = u64::from(bytes::get32(&out, at + 4));
-                assert!(*size > 0 && *size % 8 == 0, "cmdsize {size} at {at:#x}");
-                at += *size as usize;
+            let mut at = header;
+            for expected in [segment, 24 + 304, 24, 32, 16] {
+                let size = bytes::get32(&out, at + 4);
+                assert!(size > 0 && size % 8 == 0, "cmdsize {size} at {at:#x}");
+                assert_eq!(usize::try_from(size), Ok(expected));
+                at += expected;
             }
-            assert_eq!(at as u64, HEADER + sizeofcmds, "ncmds commands end at sizeofcmds");
-            assert_eq!(sizes, [segment_size(2), 24 + 304, 24, 32, 16]);
-            assert_eq!(written.uuid_at, HEADER as usize + segment_size(2) as usize + 328 + 8);
-            let name_at = HEADER as usize + segment_size(2) as usize + 24;
+            assert_eq!(usize_to_u64(at), HEADER + sizeofcmds, "ncmds commands end at sizeofcmds");
+            assert_eq!(written.uuid_at, header + segment + 328 + 8);
+            let name_at = header + segment + 24;
             assert_eq!(&out[name_at..name_at + 300], install.as_bytes());
             assert_eq!(out[name_at + 300], 0, "the install name is NUL-terminated");
             // Twin: one byte less room is refused, naming both sizes.
@@ -567,6 +570,7 @@ mod tests {
             out.free();
             cmds.free();
         }
+        Ok(())
     }
 
     /// The executable's room is its writer's list at its largest (macho.rs `command_room`):

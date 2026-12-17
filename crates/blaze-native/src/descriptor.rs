@@ -379,8 +379,8 @@ mod tests {
         assert_eq!(d.check(), Ok(()));
         assert_eq!(Descriptor { magic: MAGIC_BNL1, ..d }.check(), Err(DescriptorError::Old { tag: MAGIC_BNL1 }));
         assert_eq!(Descriptor { magic: 7, ..d }.check(), Err(DescriptorError::Magic { got: 7 }));
-        assert_eq!(core::mem::size_of::<Descriptor>() as u64, LEN);
-        assert_eq!(core::mem::size_of::<PointerRow>() as u64, POINTER_ROW_LEN);
+        assert_eq!(u64::try_from(core::mem::size_of::<Descriptor>()), Ok(LEN));
+        assert_eq!(u64::try_from(core::mem::size_of::<PointerRow>()), Ok(POINTER_ROW_LEN));
         std::println!("descriptor: BNL2 round-trips in {} bytes; BNL1 refused as Old", bytes.len());
     }
 
@@ -412,10 +412,11 @@ mod tests {
         put32(&mut f, 4, 0x0100_000c);
         put32(&mut f, 12, MH_DYLIB);
         put32(&mut f, 16, 1);
-        put32(&mut f, 20, (SEGMENT_LEN + SECTION_LEN) as u32);
+        let command_size = u32::try_from(SEGMENT_LEN + SECTION_LEN).expect("one Mach-O segment and section fit in cmdsize");
+        put32(&mut f, 20, command_size);
         let c = HEADER_LEN;
         put32(&mut f, c, LC_SEGMENT_64);
-        put32(&mut f, c + 4, (SEGMENT_LEN + SECTION_LEN) as u32);
+        put32(&mut f, c + 4, command_size);
         f[c + 8..c + 14].copy_from_slice(b"__DATA");
         put64(&mut f, c + 24, 0x4000);
         put64(&mut f, c + 32, 0x1000);

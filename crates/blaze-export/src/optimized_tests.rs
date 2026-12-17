@@ -3,7 +3,7 @@
 //! record whose calls are `Branch26` placed with direct `bl`s and one stub for a C name; a poll
 //! removed with its page left unbound. Each test prints the line its doc comment names.
 
-use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
+use blaze_code::a64::{adrp_ldr_target, bl_target, branch_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
 #[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
@@ -407,8 +407,7 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let hc_at = laid.placed[1].at;
     let b_word = read32(&laid.text, ha_at - laid.text_at);
     assert_eq!(b_word >> 26, 0b000101, "tail call must remain an unconditional `b` (not `bl`)");
-    let imm26 = (((b_word & 0x03FF_FFFF) as i32) << 6) >> 6;
-    assert_eq!((ha_at as i64 + i64::from(imm26) * 4) as u64, hc_at);
+    assert_eq!(branch_target(b_word, ha_at), Some(hc_at));
     with alloc = alloc { laid.free() };
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
@@ -892,9 +891,9 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         let members = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
         let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
         let mut by_target = [0, 1, 2, 3];
-        by_target.sort_unstable_by_key(|&i| data[i as usize].target);
+        by_target.sort_unstable_by_key(|&i| data[usize::try_from(i).expect("fixture index")].target);
         let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
         with alloc = alloc {
             let dedup = LinearGuard::new(
@@ -1007,7 +1006,7 @@ fn the_oracle_catches_merge_non_identical_icf() {
         ];
         let order = [0, 1, 2, 3];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
         with alloc = alloc {
             let fold = || LinearGuard::new(
                 icf::fold_records_fixed_point_par(

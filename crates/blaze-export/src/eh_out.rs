@@ -454,7 +454,7 @@ fn measure_tables(
                 scratch_lsda.clear();
                 scratch_lsda.resize(lsda_len, 0);
                 write_lsda_into_slice(&c.unwind, scratch_lsda.as_mut_slice());
-                except_len += u64::try_from(scratch_lsda.len()).unwrap_or(u64::MAX);
+                except_len += u64_of(scratch_lsda.len(), "LSDA length")?;
                 landing += 1;
                 Some(offset)
             }
@@ -472,7 +472,7 @@ fn measure_tables(
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, None, &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += u64_of(scratch_cie.len(), "CIE length")?;
             Some(off)
         }
     };
@@ -483,7 +483,7 @@ fn measure_tables(
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += u64_of(scratch_cie.len(), "CIE length")?;
             Some(off)
         }
     };
@@ -512,7 +512,7 @@ fn measure_tables(
         let mut pw = SliceWriter::new(scratch_prog.as_mut_slice());
         write_frame_program(frame, platform, &mut pw);
         let aug_len: u64 = if given[k].lsda.is_some() { 1 + 4 } else { 1 };
-        let raw_len = 4 + 4 + 4 + 4 + aug_len + u64::try_from(scratch_prog.len()).unwrap_or(u64::MAX);
+        let raw_len = 4 + 4 + 4 + 4 + aug_len + u64_of(scratch_prog.len(), "frame program length")?;
         let fde_len = up(raw_len, 8)?;
         let _ = u32_of(fde_len - 4, "an eh_frame entry's length")?;
         given[k].fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
@@ -523,7 +523,7 @@ fn measure_tables(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
-        eh_frame_len += bytes.len() as u64;
+        eh_frame_len += u64_of(bytes.len(), "native eh_frame length")?;
         functions = functions.checked_add(u32_of(u64_of(o.image.frames.len(), "native FDE count")?, "native FDE count")?)
             .ok_or(ExportError::TooLarge { what: "combined FDE count", len: u64::MAX })?;
     }
@@ -552,7 +552,7 @@ fn measure_tables(
             if let Some(o) = outside {
                 o.append_rows(native_at, &mut rows)?;
             }
-            native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
+            u64_of(native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)?, "unwind index length")?
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => native_unwind::header_size(functions),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
@@ -1175,7 +1175,7 @@ fn tables(
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
                 crate::bytes::pad(&mut except, 4).ok_or(ExportError::TooLarge { what: "except_tab padding", len: u64::MAX })?;
-                let offset = u64::try_from(except.len()).unwrap_or(u64::MAX);
+                let offset = u64_of(except.len(), "except_tab offset")?;
                 let lsda_len = lsda_table_len(&c.unwind);
                 let base = except.len();
                 except.resize(base + lsda_len, 0);
@@ -1227,7 +1227,7 @@ fn tables(
         };
         let start = f.len();
         f.extend_from_slice(&[0; 4]);
-        let back = u32_of((f.len() - cie_at) as u64, "an FDE's CIE pointer")?;
+        let back = u32_of(u64_of(f.len() - cie_at, "FDE back reference")?, "an FDE's CIE pointer")?;
         f.extend_from_slice(&back.to_le_bytes());
         patches.push((f.len(), PatchTo::Image(c.at)));
         f.extend_from_slice(&[0; 4]);
@@ -1246,7 +1246,7 @@ fn tables(
         let mut pw = SliceWriter::new(&mut f[prog_base..prog_base + prog_len]);
         write_frame_program(frame, platform, &mut pw);
         finish(&mut f, start)?;
-        given[k].fde = Some(u32_of(start as u64, "an FDE's offset in eh_frame")?);
+        given[k].fde = Some(u32_of(u64_of(start, "FDE offset")?, "an FDE's offset in eh_frame")?);
     }
     // The native image's CIEs and FDEs, after Rust's, before the one terminator.
     let native_at = f.len();
@@ -1261,14 +1261,14 @@ fn tables(
     f.extend_from_slice(&[0; 4]);
 
     let eh_frame_at = at;
-    let except_tab_at = table_end(eh_frame_at, f.len() as u64, TABLE_ALIGN)?;
-    let index_at = table_end(except_tab_at, except.len() as u64, TABLE_ALIGN)?;
+    let except_tab_at = table_end(eh_frame_at, u64_of(f.len(), "eh_frame length")?, TABLE_ALIGN)?;
+    let index_at = table_end(except_tab_at, u64_of(except.len(), "except_tab length")?, TABLE_ALIGN)?;
     for &(field, to) in patches.iter() {
         let target = match to {
             PatchTo::Image(image) => image,
             PatchTo::Lsda(lsda) => except_tab_at + lsda,
         };
-        let bytes = rel32(target, eh_frame_at + field as u64, "a pc-relative pointer in eh_frame")?;
+        let bytes = rel32(target, eh_frame_at + u64_of(field, "eh_frame field offset")?, "a pc-relative pointer in eh_frame")?;
         f[field..field + 4].copy_from_slice(&bytes);
     }
 

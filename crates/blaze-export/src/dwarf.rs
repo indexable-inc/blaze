@@ -4,8 +4,8 @@
 
 use blaze_code::record::Symbol;
 use blaze_leb128::{encode_i64, encode_u64, read_i64, read_u64, LebError};
-use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
-use core::fmt;
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard, cap::Vec, replace_linear};
+use core::{fmt, marker::PhantomData};
 
 const LINE_BASE: i64 = -5;
 const LINE_RANGE: u8 = 14;
@@ -414,7 +414,15 @@ struct LineRange<'r> {
 }
 
 pub struct DecodedLineTable<'r, 'a> {
-    ranges: &'a [LineRange<'r>],
+    ranges: Vec<LineRange<'r>>,
+    // The range storage borrows the bump arena, while paths borrow the section.
+    arena: PhantomData<&'a [LineRange<'r>]>,
+}
+
+impl Drop for DecodedLineTable<'_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.ranges, Vec::new()).drop_in_bump();
+    }
 }
 
 impl<'r> DecodedLineTable<'r, '_> {
@@ -437,7 +445,7 @@ impl<'r> DecodedLineTable<'r, '_> {
             }
             lookup(ranges.get(..mid)?, addr)
         }
-        lookup(self.ranges, addr)
+        lookup(&self.ranges, addr)
     }
 }
 
@@ -617,10 +625,10 @@ impl State {
 }
 
 fn close_row<'r>(
-    ranges: &mut ArenaVec<LineRange<'r>, Bump<'_>>,
+    ranges: &mut Vec<LineRange<'r>>,
     previous: Option<ResolvedLine<'r>>,
     end: u64,
-) -> Result<(), DwarfError> {
+) -> Result<(), DwarfError> using alloc: Alloc<'_> {
     if let Some(line) = previous {
         if end < line.address {
             return Err(DwarfError::Invalid("DWARF line sequence goes backwards"));
@@ -639,7 +647,7 @@ fn close_row<'r>(
 fn decode_unit<'r>(
     bytes: &'r [u8],
     dwarf64: bool,
-    ranges: &mut ArenaVec<LineRange<'r>, Bump<'_>>,
+    ranges: &mut Vec<LineRange<'r>>,
 ) -> Result<(), DwarfError> using alloc: Alloc<'_> {
     let mut unit = Reader::new(bytes);
     if u16::from_le_bytes(unit.fixed()?) != 4 {
@@ -767,7 +775,7 @@ pub fn decode_debug_line<'r: 'a, 'a>(
     bump: Bump<'a>,
 ) -> Result<DecodedLineTable<'r, 'a>, DwarfError> {
     let mut section = Reader::new(bytes);
-    let mut ranges = ArenaVec::new_in(bump);
+    let mut table = DecodedLineTable { ranges: Vec::new(), arena: PhantomData };
     while !section.empty() {
         let initial = u32::from_le_bytes(section.fixed()?);
         let dwarf64 = initial == u32::MAX;
@@ -779,10 +787,10 @@ pub fn decode_debug_line<'r: 'a, 'a>(
         let unit_len = usize::try_from(unit_len)
             .map_err(|cause| DwarfError::Integer { what: "DWARF line unit too large", cause })?;
         with alloc = bump.alloc() {
-            decode_unit(section.take(unit_len)?, dwarf64, &mut ranges)?;
+            decode_unit(section.take(unit_len)?, dwarf64, &mut table.ranges)?;
         }
     }
-    ranges.sort_unstable_by_key(|range| (range.line.address, range.end, range.max_end));
+    table.ranges.sort_unstable_by_key(|range| (range.line.address, range.end, range.max_end));
     // Store each balanced subtree's largest end at its midpoint. One long sequence
     // overlapping many short ones can otherwise force a linear scan per lookup.
     fn index(ranges: &mut [LineRange<'_>]) -> Option<u64> {
@@ -796,8 +804,8 @@ pub fn decode_debug_line<'r: 'a, 'a>(
         root.max_end = root.end.max(left).max(right);
         Some(root.max_end)
     }
-    index(&mut ranges).ok_or(DwarfError::Invalid("invalid DWARF line range index"))?;
-    Ok(DecodedLineTable { ranges: ranges.into_bump_slice() })
+    index(&mut table.ranges).ok_or(DwarfError::Invalid("invalid DWARF line range index"))?;
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -906,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn the_oracle_catches_corrupted_line_delta() {
+    fn the_oracle_catches_corrupted_line_delta() -> Result<(), core::num::TryFromIntError> {
         let frame = Frame::new(Tag::Other).unwrap();
         let bump = frame.arena().bump();
         let alloc = bump.alloc();
@@ -923,12 +931,13 @@ mod tests {
         assert_eq!(&bytes[bytes.len() - 3..], &[0, 1, 1]);
         let truncated = bytes.len() - 3;
         bytes.truncate(truncated);
-        let unit_len = (bytes.len() - 4) as u32;
+        let unit_len = u32::try_from(bytes.len() - 4)?;
         bytes[..4].copy_from_slice(&unit_len.to_le_bytes());
         assert!(matches!(
             decode_debug_line(&bytes, bump),
             Err(DwarfError::Invalid("DWARF line sequence missing end_sequence"))
         ));
+        Ok(())
     }
 
     #[test]

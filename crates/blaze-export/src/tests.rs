@@ -491,7 +491,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
     let to = adrp_add_target(x(m), x(m + 4), m).unwrap();
-    assert_eq!(&laid.konst[(to - laid.const_at) as usize..][..8], &answer);
+    assert_eq!(&laid.konst[usize::try_from(to - laid.const_at).expect("file offset")..][..8], &answer);
     assert_eq!(laid.fixups.len(), 1);
     assert!(matches!(laid.fixups[0].to, FixTo::Rebase { target } if target == m));
     let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Tier::Fast }];
@@ -799,7 +799,7 @@ fn macho_const_segment_lands_at_const_at_when_eh_leaves_page_gap() {
         let mut out = blaze_own::cap::Vec::new();
         macho::write(&laid, &eh, "const-gap", &[0u8; 32], &mut out).unwrap();
         check::macho(&out).unwrap();
-        let const_at = laid.const_at as usize;
+        let const_at = usize::try_from(laid.const_at).expect("const_at");
         assert_eq!(
             &out[const_at..const_at + laid.konst.len()],
             &laid.konst[..],
@@ -839,11 +839,11 @@ fn linux_native_image(
 
     const START: u64 = 0x1_0000;
     let put32 = |bytes: &mut [u8], at: u64, value: u32| {
-        let i = (at - START) as usize;
+        let i = usize::try_from(at - START).expect("native image offset");
         bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
     };
     let put64 = |bytes: &mut [u8], at: u64, value: u64| {
-        let i = (at - START) as usize;
+        let i = usize::try_from(at - START).expect("native image offset");
         bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
     };
 
@@ -872,7 +872,7 @@ fn linux_native_image(
         regions.push(NativePlaced { region, at, len, align_log2 });
     }
     let mut bytes = CapVec::new();
-    bytes.resize((init_end - START) as usize, 0);
+    bytes.resize(usize::try_from(init_end - START).expect("file offset"), 0);
     put32(&mut bytes, 0x1_0000, RET);
     put32(&mut bytes, 0x1_0004, RET);
     // Minimal 8-byte CIE at 0x1_0008 (len=4, id=0) + 24-byte FDE at 0x1_0010 (len=20, cie_ptr=12, pc_begin at 0x1_0018, range=4).
@@ -880,7 +880,7 @@ fn linux_native_image(
     put32(&mut bytes, 0x1_000C, 0);
     put32(&mut bytes, 0x1_0010, 20);
     put32(&mut bytes, 0x1_0014, 12);
-    put32(&mut bytes, 0x1_0018, (0x1_0004i64 - 0x1_0018) as i32 as u32);
+    put32(&mut bytes, 0x1_0018, u32::from_le_bytes((0x1_0004i32 - 0x1_0018).to_le_bytes()));
     put32(&mut bytes, 0x1_001C, 4);
     // BNL2 descriptor header at 0x3_0000.
     put32(&mut bytes, 0x3_0000, 0x424e_4c32);
@@ -1029,8 +1029,8 @@ fn elf_native_merge_full_end_to_end() {
             &out1[at..at + len]
         };
 
-        let phoff = u64_at(32) as usize;
-        let phnum = u16_at(56) as usize;
+        let phoff = usize::try_from(u64_at(32)).expect("phoff");
+        let phnum = usize::from(u16_at(56));
         let mut loads = CapVec::new();
         let mut dynamic_ph = None;
         let mut tls_ph = None;
@@ -1065,19 +1065,19 @@ fn elf_native_merge_full_end_to_end() {
 
         let vaddr_to_off = |va: u64| -> usize {
             let l = loads.iter().find(|l| va >= l.2 && va < l.2 + l.3).unwrap_or_else(|| panic!("vaddr {va:#x} not in any PT_LOAD"));
-            (l.1 + (va - l.2)) as usize
+            usize::try_from(l.1 + (va - l.2)).expect("file offset")
         };
 
         // Check PT_TLS `.tdata` contents.
         let (tls_off, tls_va, _, _) = tls_ph.expect("PT_TLS present");
         assert_eq!(tls_va, 0x3_0080 + shift);
-        assert_eq!(u64_at(tls_off as usize), 0x1122_3344_5566_7788, "PT_TLS preserves .tdata bytes");
+        assert_eq!(u64_at(usize::try_from(tls_off).expect("file offset")), 0x1122_3344_5566_7788, "PT_TLS preserves .tdata bytes");
 
         // Check `.dynamic` tags.
         let (dyn_off, dyn_len) = dynamic_ph.expect("PT_DYNAMIC present");
         let mut dyn_tags = CapVec::new();
-        let mut off = dyn_off as usize;
-        while off < (dyn_off + dyn_len) as usize {
+        let mut off = usize::try_from(dyn_off).expect("file offset");
+        while off < usize::try_from(dyn_off + dyn_len).expect("file offset") {
             let (t, v) = (u64_at(off), u64_at(off + 8));
             if t == 0 {
                 break;
@@ -1089,7 +1089,7 @@ fn elf_native_merge_full_end_to_end() {
         let strtab = vaddr_to_off(find_tag(5).unwrap());
         let symtab = vaddr_to_off(find_tag(6).unwrap());
         let rela_off = vaddr_to_off(find_tag(7).unwrap());
-        let relasz = find_tag(8).unwrap() as usize;
+        let relasz = usize::try_from(find_tag(8).unwrap()).expect("relasz");
         assert_eq!(find_tag(25), Some(0x3_0070 + shift), "DT_INIT_ARRAY points to shifted Inits");
         assert_eq!(find_tag(27), Some(8), "DT_INIT_ARRAYSZ == 8");
         assert_eq!(facts.init_array, Some((0x3_0070 + shift, 8)));
@@ -1099,19 +1099,19 @@ fn elf_native_merge_full_end_to_end() {
         let mut needed_names = CapVec::new();
         for &(t, v) in dyn_tags.iter() {
             if t == 1 {
-                needed_names.push(cstr(strtab + v as usize));
+                needed_names.push(cstr(strtab + usize::try_from(v).expect("file offset")));
             }
         }
         assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..], &b"libgcc_s.so.1"[..]]);
 
         // Check `.dynsym` entries (index 0 is null, then kept program imports, then native imports).
         let hash_off = vaddr_to_off(find_tag(4).unwrap());
-        let nsyms = u32_at(hash_off + 4) as usize;
+        let nsyms = usize::try_from(u32_at(hash_off + 4)).expect("nsyms");
         assert_eq!(nsyms, 5, "null + 2 kept program imports + 2 native imports");
         let mut sym_names = CapVec::new();
         for s in 1..nsyms {
             let base = symtab + 24 * s;
-            let name = cstr(strtab + u32_at(base) as usize);
+            let name = cstr(strtab + usize::try_from(u32_at(base)).expect("name"));
             let bind = out1[base + 4] >> 4;
             sym_names.push((name, bind));
         }
@@ -1127,7 +1127,7 @@ fn elf_native_merge_full_end_to_end() {
             let base = rela_off + 24 * r;
             let r_off = u64_at(base);
             let info = u64_at(base + 8);
-            let addend = u64_at(base + 16) as i64;
+            let addend = u64_at(base + 16);
             relas.push((r_off, info >> 32, info & 0xFFFF_FFFF, addend));
         }
         assert_eq!(relas.len(), 11);
@@ -1136,16 +1136,16 @@ fn elf_native_merge_full_end_to_end() {
             assert_eq!((r.1, r.2), (0, 1027), "first DT_RELACOUNT entries must be R_AARCH64_RELATIVE");
         }
         // Direct program import for `c_entry` rebases to `0x1_0000 + shift`.
-        assert!(relas[..5].iter().any(|r| r.0 < loads[2].2 && r.3 as u64 == 0x1_0000 + shift), "program c_entry GOT cell rebases to native c_entry");
+        assert!(relas[..5].iter().any(|r| r.0 < loads[2].2 && r.3 == 0x1_0000 + shift), "program c_entry GOT cell rebases to native c_entry");
         // Native rebase cell 0x3_0050 + shift -> 0x1_0000 + shift.
-        assert!(relas[..5].iter().any(|r| r.0 == 0x3_0050 + shift && r.3 as u64 == 0x1_0000 + shift));
+        assert!(relas[..5].iter().any(|r| r.0 == 0x3_0050 + shift && r.3 == 0x1_0000 + shift));
         // Native Word pointer cell 0x3_0060 + shift and Words[0] 0x3_0068 + shift both rebase to the same Rust `rust_cb` address.
-        let word_ptr_target = relas[..5].iter().find(|r| r.0 == 0x3_0060 + shift).unwrap().3 as u64;
-        let words0_target = relas[..5].iter().find(|r| r.0 == 0x3_0068 + shift).unwrap().3 as u64;
+        let word_ptr_target = relas[..5].iter().find(|r| r.0 == 0x3_0060 + shift).unwrap().3;
+        let words0_target = relas[..5].iter().find(|r| r.0 == 0x3_0068 + shift).unwrap().3;
         assert_eq!(word_ptr_target, words0_target, "FixTo::Word and Words[0] target the same Rust function");
         assert!(word_ptr_target >= elf::TEXT_AT && word_ptr_target < loads[1].2, "rust_cb sits in program text");
         // Native Inits[0] 0x3_0070 + shift -> 0x1_0004 + shift (`c_init`).
-        assert!(relas[..5].iter().any(|r| r.0 == 0x3_0070 + shift && r.3 as u64 == 0x1_0004 + shift));
+        assert!(relas[..5].iter().any(|r| r.0 == 0x3_0070 + shift && r.3 == 0x1_0004 + shift));
         // Native GLOB_DAT for puts (0x2_0000 + shift, sym 3, addend 0), TPREL64 (0x2_0008 + shift, sym 0, addend 0),
         // TLSDESC (0x2_0010 + shift, sym 0, addend 8), ABS64 for weak_hook (0x3_0058 + shift, sym 4, addend 8).
         assert!(relas[5..].iter().any(|r| r.0 == 0x2_0000 + shift && r.1 == 3 && r.2 == 1025 && r.3 == 0));
@@ -1160,14 +1160,16 @@ fn elf_native_merge_full_end_to_end() {
         // Check `.eh_frame_hdr` includes the native FDE for `c_init` (0x1_0004 + shift) with re-encoded pc_begin.
         let (eh_off, eh_va, eh_len) = eh_ph.expect("PT_GNU_EH_FRAME present");
         assert!(eh_len >= 20, "eh_frame_hdr has header + at least the native FDE entry");
-        let fde_count = u32_at(eh_off as usize + 8) as usize;
+        let eh_off = usize::try_from(eh_off).expect("unwind header offset");
+        let fde_count = u32_at(eh_off + 8);
         assert_eq!(fde_count, 1, "one FDE (the native c_init FDE)");
-        let init_loc = (eh_va as i64 + i64::from(u32_at(eh_off as usize + 12) as i32)) as u64;
-        let fde_va = (eh_va as i64 + i64::from(u32_at(eh_off as usize + 16) as i32)) as u64;
+        let delta = |at| i64::from(i32::from_le_bytes(u32_at(at).to_le_bytes()));
+        let init_loc = eh_va.checked_add_signed(delta(eh_off + 12)).expect("initial location");
+        let fde_va = eh_va.checked_add_signed(delta(eh_off + 16)).expect("FDE address");
         assert_eq!(init_loc, 0x1_0004 + shift, "eh_frame_hdr entry points to shifted c_init");
         let fde_off = vaddr_to_off(fde_va);
         assert_eq!(u32_at(fde_off), 20, "copied native FDE length");
-        let pc_begin = (fde_va + 8).wrapping_add(i64::from(u32_at(fde_off + 8) as i32) as u64);
+        let pc_begin = (fde_va + 8).checked_add_signed(delta(fde_off + 8)).expect("FDE pc_begin");
         assert_eq!(pc_begin, 0x1_0004 + shift, "re-encoded FDE pc_begin reaches shifted c_init");
         relas.free();
         sym_names.free();
@@ -1211,8 +1213,8 @@ fn elf_native_merge_coexists_with_rust_tls() {
         let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
         let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
-        let phoff = u64_at(32) as usize;
-        let phnum = u16_at(56) as usize;
+        let phoff = usize::try_from(u64_at(32)).expect("phoff");
+        let phnum = usize::from(u16_at(56));
         let mut prog_data_off = None;
         let mut tls_ph = None;
         let mut load_idx = 0usize;
@@ -1221,7 +1223,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
             match u32_at(p) {
                 1 => {
                     if load_idx == 2 {
-                        prog_data_off = Some(u64_at(p + 8) as usize);
+                        prog_data_off = Some(usize::try_from(u64_at(p + 8)).expect("file offset"));
                     }
                     load_idx += 1;
                 }
@@ -1233,7 +1235,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
         assert_eq!(tls_off % align, 0, "PT_TLS p_offset must be p_align-aligned");
         assert_eq!(tls_va % align, 0, "PT_TLS p_vaddr must be p_align-aligned");
         if filesz == 8 {
-            assert_eq!(u64_at(tls_off as usize), 0x1122_3344_5566_7788, ".tdata bytes preserved");
+            assert_eq!(u64_at(usize::try_from(tls_off).expect("file offset")), 0x1122_3344_5566_7788, ".tdata bytes preserved");
         }
         // `DESC` is the only writable datum in program data; `DESC.root` is at offset +8.
         let desc_root = u64_at(prog_data_off.expect("program data load") + 8);
@@ -2229,16 +2231,16 @@ fn export_par_scaling_benchmark() {
 
         let mut baseline_bytes: Option<TestBytes> = None;
         let mut seq_ms = 0.0f64;
-        for workers in [1usize, 4, 8, 16] {
-            let runner = ThreadExportRunner::new(workers);
+        for workers in [1u16, 4, 8, 16] {
+            let runner = ThreadExportRunner::new(usize::from(workers));
             let mut out = guard_bytes(CapVec::new());
             let t0 = std::time::Instant::now();
             let (exp, times) = crate::export_records_par(&prog, Platform::MacosArm64, &mut out, &runner)
                 .expect("export_records_par succeeds");
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let mb = (exp.len as f64) / (1024.0 * 1024.0);
+            let mb = f64::from(u32::try_from(exp.len).expect("64 MiB fixture")) / (1024.0 * 1024.0);
             let mb_per_s_total = mb / (elapsed_ms / 1000.0);
-            let mb_per_s_per_core = mb_per_s_total / (workers as f64);
+            let mb_per_s_per_core = mb_per_s_total / f64::from(workers);
             if workers == 1 {
                 seq_ms = elapsed_ms;
                 baseline_bytes = Some(out);
@@ -2249,18 +2251,19 @@ fn export_par_scaling_benchmark() {
                     "bit-identical mismatch at {workers} workers"
                 );
             }
+            let ms = |ns| std::time::Duration::from_nanos(ns).as_secs_f64() * 1000.0;
             let speedup = seq_ms / elapsed_ms;
             eprintln!(
                 "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
-                times.eh_room_ns as f64 / 1e6,
-                times.order_ns as f64 / 1e6,
-                times.fold_ns as f64 / 1e6,
-                times.reloc_ns as f64 / 1e6,
-                times.fixups_ns as f64 / 1e6,
-                times.eh_sections_ns as f64 / 1e6,
-                times.write_ns as f64 / 1e6,
-                times.uuid_ns as f64 / 1e6,
-                times.sign_ns as f64 / 1e6,
+                ms(times.eh_room_ns),
+                ms(times.order_ns),
+                ms(times.fold_ns),
+                ms(times.reloc_ns),
+                ms(times.fixups_ns),
+                ms(times.eh_sections_ns),
+                ms(times.write_ns),
+                ms(times.uuid_ns),
+                ms(times.sign_ns),
             );
         }
         sym_names.free();
@@ -2294,7 +2297,7 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
         let max_len = *lengths.iter().max().unwrap();
         let mut payload = blaze_own::cap::Vec::with_capacity(max_len);
         for i in 0..max_len {
-            payload.push(((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8);
+            payload.push((i.wrapping_mul(131) ^ (i >> 7)).to_le_bytes()[0]);
         }
         for &len in &lengths {
             let slice = &payload.as_slice()[..len];
@@ -2326,7 +2329,7 @@ fn par_prefix_sum_matches_sequential_exact() {
         for len in [0usize, 1, 7, 511, 512, 513, 1024, 2500, 4099] {
             let mut values = blaze_own::cap::Vec::with_capacity(len);
             for i in 0..len {
-                values.push(((i as u64 * 37 + 16) % 4096) & !15u64);
+                values.push(((crate::par::usize_to_u64(i) * 37 + 16) % 4096) & !15u64);
             }
             let mut expected = blaze_own::cap::Vec::with_capacity(len);
             let mut acc = 0u64;
@@ -2868,7 +2871,7 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         assert_eq!([pure_slots[0].0, pure_slots[1].0, pure_slots[2].0], [0, 8, 16]);
         // Verify exact priority ordering by checking the code length at each target function address.
         // init_98 has 2 insts (NOP, RET), init_99 has 3 (NOP, NOP, RET), init_plain has 4 (NOP, NOP, NOP, RET).
-        let inst_at = |file: &[u8], va: u64| u32::from_le_bytes(file[va as usize..va as usize + 4].try_into().expect("inst"));
+        let inst_at = |file: &[u8], va: u64| r32(file, usize::try_from(va).expect("instruction offset"));
         assert_eq!(inst_at(&pure_a, pure_slots[0].1 + 4), RET, "slot 0 must be init_98 (priority 98)");
         assert_eq!(inst_at(&pure_a, pure_slots[1].1 + 8), RET, "slot 1 must be init_99 (priority 99)");
         assert_eq!(inst_at(&pure_a, pure_slots[2].1 + 12), RET, "slot 2 must be init_plain (unsuffixed)");
@@ -3940,7 +3943,7 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
             offset: 0,
             kind: ObjectRelocKind::Abs64,
             to: RelocTo::Symbol(0),
-            addend: -(NativeLayout::LINUX_ARM64.header_reserve as i64),
+            addend: -i64::try_from(NativeLayout::LINUX_ARM64.header_reserve).expect("header reserve"),
         });
         let obj = Object {
             sections,
@@ -4040,7 +4043,7 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
 
         // 2. Verify the `pthread_atfork` stub's `adrp x3; ldr x3` at its shifted PC resolves to `expected_cell`!
         let atfork_img_at = img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork export").1;
-        let off = (atfork_img_at - img.file_start) as usize;
+        let off = usize::try_from(atfork_img_at - img.file_start).expect("stub offset");
         let adrp = u32::from_le_bytes(merged.bytes[off..off + 4].try_into().expect("adrp"));
         let ldr = u32::from_le_bytes(merged.bytes[off + 4..off + 8].try_into().expect("ldr"));
         let immlo = i64::from((adrp >> 29) & 0x3);
@@ -4048,7 +4051,7 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
         let raw_imm = (immhi << 2) | immlo;
         let signed_pages = (raw_imm << 43) >> 43;
         let shifted_pc = atfork_img_at + merged.shift;
-        let page = (shifted_pc & !0xFFF).wrapping_add((signed_pages << 12) as u64);
+        let page = (shifted_pc & !0xFFF).wrapping_add_signed(signed_pages << 12);
         let pageoff = u64::from((ldr >> 10) & 0xFFF) << 3;
         assert_eq!(
             page + pageoff,
@@ -4225,14 +4228,14 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().expect("u16"));
         let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("u32"));
         let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("u64"));
-        let shoff = u64_at(&elf_out_a, 40) as usize;
-        let shnum = u16_at(&elf_out_a, 60) as usize;
-        let shstrndx = u16_at(&elf_out_a, 62) as usize;
+        let shoff = usize::try_from(u64_at(&elf_out_a, 40)).expect("shoff");
+        let shnum = usize::from(u16_at(&elf_out_a, 60));
+        let shstrndx = usize::from(u16_at(&elf_out_a, 62));
         assert_eq!(shnum, 4, "null + .comment + .shstrtab + linkme_ITEMS");
-        let shstr_off = u64_at(&elf_out_a, shoff + shstrndx * 64 + 24) as usize;
-        let shstr_sz = u64_at(&elf_out_a, shoff + shstrndx * 64 + 32) as usize;
+        let shstr_off = usize::try_from(u64_at(&elf_out_a, shoff + shstrndx * 64 + 24)).expect("shstr_off");
+        let shstr_sz = usize::try_from(u64_at(&elf_out_a, shoff + shstrndx * 64 + 32)).expect("shstr_sz");
         let shstr = &elf_out_a[shstr_off..shstr_off + shstr_sz];
-        let sec3_name_off = u32_at(&elf_out_a, shoff + 3 * 64) as usize;
+        let sec3_name_off = usize::try_from(u32_at(&elf_out_a, shoff + 3 * 64)).expect("sec3_name_off");
         let sec3_end = shstr[sec3_name_off..].iter().position(|&c| c == 0).expect("nul");
         assert_eq!(&shstr[sec3_name_off..sec3_name_off + sec3_end], b"linkme_ITEMS");
         let sec_addr = u64_at(&elf_out_a, shoff + 3 * 64 + 16);
@@ -4240,8 +4243,8 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         assert_eq!(sec_size, 24, "3 contiguous 8-byte function pointer elements in linkme_ITEMS");
 
         // Collect all R_AARCH64_RELATIVE (type 1027) relocations from `.rela.dyn`.
-        let phoff = u64_at(&elf_out_a, 32) as usize;
-        let phnum = u16_at(&elf_out_a, 56) as usize;
+        let phoff = usize::try_from(u64_at(&elf_out_a, 32)).expect("phoff");
+        let phnum = usize::from(u16_at(&elf_out_a, 56));
         let mut loads = CapVec::new();
         let mut dyn_ph = None;
         for k in 0..phnum {
@@ -4254,12 +4257,12 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         }
         let vaddr_to_off = |va: u64| -> usize {
             let l = loads.iter().find(|l| va >= l.1 && va < l.1 + l.2).expect("vaddr in PT_LOAD");
-            (l.0 + (va - l.1)) as usize
+            usize::try_from(l.0 + (va - l.1)).expect("file offset")
         };
         let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
         let (mut rela_va, mut relasz) = (0u64, 0u64);
-        let mut off = dyn_off as usize;
-        while off < (dyn_off + dyn_len) as usize {
+        let mut off = usize::try_from(dyn_off).expect("file offset");
+        while off < usize::try_from(dyn_off + dyn_len).expect("file offset") {
             let (tag, val) = (u64_at(&elf_out_a, off), u64_at(&elf_out_a, off + 8));
             if tag == 0 { break; }
             if tag == 7 { rela_va = val; }
@@ -4268,7 +4271,7 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         }
         let rela_off = vaddr_to_off(rela_va);
         let mut rels = CapVec::new();
-        for r in 0..(relasz / 24) as usize {
+        for r in 0..usize::try_from(relasz / 24).expect("relocation count") {
             let at = rela_off + 24 * r;
             let r_type = u64_at(&elf_out_a, at + 8) & 0xFFFF_FFFF;
             if r_type == 1027 {
@@ -4327,9 +4330,9 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         let mut found_linkme_sect = None;
         for _ in 0..ncmds {
             let cmd = u32_at(&mac_out_a, cmd_at);
-            let cmdsize = u32_at(&mac_out_a, cmd_at + 4) as usize;
+            let cmdsize = usize::try_from(u32_at(&mac_out_a, cmd_at + 4)).expect("cmdsize");
             if cmd == 0x19 {
-                let nsects = u32_at(&mac_out_a, cmd_at + 64) as usize;
+                let nsects = usize::try_from(u32_at(&mac_out_a, cmd_at + 64)).expect("nsects");
                 for k in 0..nsects {
                     let s = cmd_at + 72 + 80 * k;
                     if mac_out_a[s..s + 8] == *b"__linkme" && mac_out_a[s + 16..s + 22] == *b"__DATA" {

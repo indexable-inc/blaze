@@ -65,10 +65,18 @@ pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usiz
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
     // At most 2^52 pages and isize::MAX identifier bytes, so even including
     // the fixed header and alignment padding the result fits in u64.
-    let pages = code_limit / PAGE as u64 + u64::from(code_limit % PAGE as u64 != 0);
-    let header = (BLOB_HEADER + DIRECTORY_HEADER + 1) as u64;
-    let mask = ALIGNMENT as u64 - 1;
-    (header + identifier.len() as u64 + pages * HASH as u64 + mask) & !mask
+    let wide = |value: usize| {
+        let mut bytes = [0u8; 8];
+        for (dst, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+            *dst = src;
+        }
+        u64::from_le_bytes(bytes)
+    };
+    let page = wide(PAGE);
+    let pages = code_limit / page + u64::from(code_limit % page != 0);
+    let header = wide(BLOB_HEADER + DIRECTORY_HEADER + 1);
+    let mask = wide(ALIGNMENT - 1);
+    (header + wide(identifier.len()) + pages * wide(HASH) + mask) & !mask
 }
 
 fn hash_page_with_overlay(
@@ -320,22 +328,24 @@ mod tests {
     }
 
     #[test]
-    fn signature_covers_short_last_page_and_rejects_header_and_padding_changes() {
+    fn signature_covers_short_last_page_and_rejects_header_and_padding_changes() -> Result<(), core::num::TryFromIntError> {
         const LIMIT: usize = PAGE + 16;
+        let text_len = u64::try_from(PAGE)?;
         let mut image = [0xa5; LIMIT + 176];
         // Three chunks split both 32-byte hashes across workers.
         let runner = super::super::tests::ThreadExportRunner::new_forced(3);
-        write_signature_into(&mut image, LIMIT, "id", PAGE as u64, true, &runner).unwrap();
+        write_signature_into(&mut image, LIMIT, "id", text_len, true, &runner).unwrap();
         let (code, blob) = image.split_at_mut(LIMIT);
-        let hashes = super::hash_offset(blob, LIMIT, PAGE as u64, true).unwrap();
+        let hashes = super::hash_offset(blob, LIMIT, text_len, true).unwrap();
         assert_eq!(&blob[hashes..hashes + HASH], &super::page_digest(&code[..PAGE]));
         assert_eq!(&blob[hashes + HASH..hashes + 2 * HASH], &super::page_digest(&code[PAGE..]));
-        assert_eq!(super::hash_offset(blob, LIMIT, PAGE as u64, false), None);
+        assert_eq!(super::hash_offset(blob, LIMIT, text_len, false), None);
         for offset in [7, 19, BLOB_HEADER + 7, BLOB_HEADER + 31, BLOB_HEADER + 35, BLOB_HEADER + 39, BLOB_HEADER + 63, blob.len() - 1] {
             blob[offset] ^= 1;
-            assert_eq!(super::hash_offset(blob, LIMIT, PAGE as u64, true), None);
+            assert_eq!(super::hash_offset(blob, LIMIT, text_len, true), None);
             blob[offset] ^= 1;
         }
+        Ok(())
     }
 
     #[test]
