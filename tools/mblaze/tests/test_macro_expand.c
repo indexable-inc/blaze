@@ -539,7 +539,7 @@ static void test_blaze_ids_enum_dispatch_and_vec_in(void) {
         "}\n";
 
     const char *src =
-        /* Newtype IDs from crates/blaze-typeck/src/typed_body/mod.rs */
+        /* Newtype IDs from crates/blaze-air/src/lib.rs */
         "macro_rules! ids {\n"
         "    ($($name:ident),* $(,)?) => {\n"
         "        $(\n"
@@ -615,7 +615,7 @@ static void test_blaze_wire_enum_and_opcodes_3level_nested_reps(void) {
     MbMacroExpander me;
     MbTokStream out;
 
-    /* opcodes! and wire_enum! from blaze-typeck/src/typed_body/{record,mod}.rs */
+    /* opcodes! and wire_enum! from blaze-air/src/{record,lib}.rs */
     const char *src =
         "macro_rules! opcodes {\n"
         "    ($($op:ident,)*) => {\n"
@@ -855,8 +855,8 @@ static void test_builtin_cfg_env_include_location(void) {
         "let cl = column!();\n";
 
     mb_me_init(&me);
-    mb_me_set_file_name(&me, "crates/blaze-typeck/src/typed_body/mod.rs");
-    mb_me_set_module_path(&me, "blaze_typeck::typed_body");
+    mb_me_set_file_name(&me, "crates/blaze-air/src/record.rs");
+    mb_me_set_module_path(&me, "blaze_air::record");
     mb_me_set_cfg_callback(&me, custom_cfg_cb, &cfg_calls);
     mb_me_set_env_callback(&me, custom_env_cb, NULL);
     mb_me_set_include_callback(&me, custom_inc_cb, NULL);
@@ -878,8 +878,8 @@ static void test_builtin_cfg_env_include_location(void) {
     CHECK_TOKS(&out, "let s1 = \"hi\\nthere\";");
     CHECK_TOKS(&out, "let s2 = \"from_cb\";");
     CHECK_TOKS(&out, "let b1 = b\"A\\0\\x7f\\xffZ\";");
-    CHECK_TOKS(&out, "let f = \"crates/blaze-typeck/src/typed_body/mod.rs\";");
-    CHECK_TOKS(&out, "let m = \"blaze_typeck::typed_body\";");
+    CHECK_TOKS(&out, "let f = \"crates/blaze-air/src/record.rs\";");
+    CHECK_TOKS(&out, "let m = \"blaze_air::record\";");
     CHECK_TOKS(&out, "let ln = 13u32;");
     CHECK_TOKS(&out, "let cl = 10u32;");
     mb_tok_stream_free(&out);

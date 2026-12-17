@@ -2,7 +2,7 @@
   "crate": "blaze-bootstrap",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4072,
+  "last_pr": 4117,
   "fixed": [
     {
       "pr": 3871,
@@ -142,6 +142,7 @@
       ]
     },
     {
+      "pr": 4117,
       "lane": "H238",
       "severity": "P0",
       "summary": "First-shot Stage-0 mblaze -> blaze-bootstrap compile parity, C99/C11 soundness, and FnCodeCache/JIT hardening",
@@ -184,13 +185,29 @@
         "tools/mblaze/src/workspace.c",
         "tools/mblaze/src/workspace.h"
       ]
+    },
+    {
+      "lane": "H284",
+      "severity": "P0",
+      "summary": "Correct the Stage-1 graph guard and align the bootstrap lock fixture with duplicate rejection",
+      "mechanism": "Count one row per reachable library manifest, including blaze-bootstrap. Check AIR and library feature scanning in the minimal closure and exclude regex DFA and native TBD parsing. Refresh the AIR macro fixture and distinguish historical coverage from the live graph. Allow up to 256 externs for larger workspace compilations. Exercise duplicate path identities at Lock::read so the valid lock reaches the selection assertions.",
+      "files": [
+        "crates/blaze-bootstrap/src/graph.rs",
+        "tools/mblaze/LADDER.md",
+        "tools/mblaze/Makefile",
+        "tools/mblaze/README.md",
+        "tools/mblaze/src/core_prelude.h",
+        "tools/mblaze/src/main.c",
+        "tools/mblaze/tests/test_macro_expand.c",
+        "tools/mblaze/tests/test_workspace.c"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), Wave-3 H144 (#4011), Wave-4 H179 (#4039), Wave-5 H206 (#4072), and Wave-6 first-shot Stage-0 mblaze/bootstrap parity & C99/JIT soundness audit H238. lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
+    "notes": "H284 reviewed all 22 bootstrap source files against the current dependency APIs and Stage-0 support. The graph guard belongs in mblaze and the lock selection fixture stays with the bootstrap selector."
   },
   "conclusions": [
     "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871).",
@@ -199,6 +216,7 @@
     "Wave-3 H144 (#4011) wired ConstRecord::init_masks across scalar/bool/static-addend decoding (#3939) and completed a full Miri-grade unsafe and Stage-0 mblaze audit across all 22 source files, including Linux memfd_create dual-mapped JIT slab safety, transactional batch rollback, macOS AArch64 CMODX NOP->B stub patching, and workers.rs Send/Sync proofs.",
     "Wave-4 H179 (#4039) wired #4006 placed-surface/owner_cut/included-file boundary preservation in scope.rs and front.rs and completed a production panic-free and Stage-0 strictness sweep across all 22 source files (18 modified).",
     "Wave-5 H206 (#4072) fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c).",
-    "Wave-6 H238 verified all 581 external C99 prototypes and fixed C99/C11 soundness & Stage-0 parity gaps across 25 tools/mblaze/src files, hardened FnCodeCache 256-bit key+payload binding and JIT relocation validation across 11 crates/blaze-bootstrap/src files, and verified zero signature drift across all 25 workspace dependencies and all 14 mb_std_* FFI shims (note: read-only audit flagged tools/mblaze/Makefile:393 expecting 49 packages vs 53 current manifests)."
+    "Wave-6 H238 verified all 581 external C99 prototypes and fixed C99/C11 soundness & Stage-0 parity gaps across 25 tools/mblaze/src files, hardened FnCodeCache 256-bit key+payload binding and JIT relocation validation across 11 crates/blaze-bootstrap/src files, and verified zero signature drift across all 25 workspace dependencies and all 14 mb_std_* FFI shims (note: read-only audit flagged tools/mblaze/Makefile:393 expecting 49 packages vs 53 current manifests).",
+    "H284 counted 54 bootstrap libraries (root, 25 direct and 28 additional transitive dependencies) and 30 standalone blaze-typeck libraries after #4114. The typed_body re-export preserves existing imports. Static review found no further API mismatch or unsupported Stage-0 method. No compilation or tests were run."
   ]
 }

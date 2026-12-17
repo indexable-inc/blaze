@@ -752,6 +752,7 @@ static void test_live_real_repo_crates(void) {
     CHECK(g1.external_dep_count == 0u, "blaze-typeck has zero external crates.io deps");
     CHECK(graph_contains_crate(&g1, "blaze-typeck"), "contains blaze-typeck");
     CHECK(graph_contains_crate(&g1, "blaze-air"), "contains blaze-air");
+    CHECK(!graph_contains_crate(&g1, "blaze-regex-dfa"), "typeck regex is opt-in");
     CHECK(graph_contains_crate(&g1, "blaze-flow"), "contains blaze-flow");
     CHECK(graph_contains_crate(&g1, "blaze-format"), "contains blaze-format");
     CHECK(graph_contains_crate(&g1, "blaze-lir"), "contains blaze-lir");
@@ -786,6 +787,10 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-bootstrap", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-bootstrap");
     CHECK(verify_topo_invariant(&g1), "bootstrap topo order valid");
+    CHECK(graph_contains_crate(&g1, "blaze-air"), "bootstrap includes checked bodies");
+    CHECK(graph_contains_crate(&g1, "blaze-lib-features"), "bootstrap includes scope feature scanning");
+    CHECK(!graph_contains_crate(&g1, "blaze-regex-dfa"), "bootstrap excludes typeck regex");
+    CHECK(!graph_contains_crate(&g1, "blaze-tbd"), "bootstrap excludes native TBD parsing");
     CHECK(graph_contains_crate(&g1, "blaze-emit"), "bootstrap includes blaze-emit");
     CHECK(!graph_contains_crate(&g1, "blaze-sfi-verify"), "bootstrap excludes SFI");
     CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "bootstrap excludes launch runtime");

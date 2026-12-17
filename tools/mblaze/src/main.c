@@ -337,7 +337,9 @@ typedef struct CompileOptions {
     bool jsonl_errors;
     bool emit_partial;
     size_t max_errors;
-    MbExternSpec externs[128];
+    /* Allow a full bootstrap driver graph (BOOTSTRAP_MAX_CRATES), including
+     * the root library when compiling its binary. */
+    MbExternSpec externs[256];
     size_t extern_count;
     const char *cli_features[128];
     size_t cli_feature_count;
@@ -367,8 +369,8 @@ static bool add_extern(CompileOptions *opts, MbExternSpec spec) {
         }
     }
     if (opts->extern_count >= sizeof(opts->externs) / sizeof(opts->externs[0])) {
-        (void)fprintf(stderr, "mblaze error: too many extern crates adding '%.*s' (max 128)\n",
-                      (int)spec.name_len, spec.name);
+        (void)fprintf(stderr, "mblaze error: too many extern crates adding '%.*s' (max %zu)\n",
+                      (int)spec.name_len, spec.name, sizeof(opts->externs) / sizeof(opts->externs[0]));
         return false;
     }
     opts->externs[opts->extern_count++] = spec;
@@ -704,7 +706,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (opts.cli_feature_count == sizeof(opts.cli_features) / sizeof(opts.cli_features[0])) {
-                (void)fprintf(stderr, "mblaze error: too many '--cfg' features (max 128)\n");
+                (void)fprintf(stderr, "mblaze error: too many '--cfg' features (max %zu)\n",
+                              sizeof(opts.cli_features) / sizeof(opts.cli_features[0]));
                 return 1;
             }
             opts.cli_features[opts.cli_feature_count++] = argv[++i] + sizeof(prefix) - 1u;
