@@ -172,7 +172,7 @@ fn a_long_body_is_one_token() {
     let mut buffer = [0u8; HEAD.len() + 2 + 4 * 500 + 3];
     buffer[..HEAD.len()].copy_from_slice(HEAD.as_bytes());
     let mut at = HEAD.len();
-    for piece in core::iter::once("{ ").chain(core::iter::repeat_n("x + ", 500)).chain(core::iter::once("x }")) {
+    for piece in core::iter::once("{ ").chain((0..500).map(|_| "x + ")).chain(core::iter::once("x }")) {
         buffer[at..at + piece.len()].copy_from_slice(piece.as_bytes());
         at += piece.len();
     }

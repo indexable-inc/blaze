@@ -233,30 +233,29 @@ impl<'a> LangItemsView<'a> {
         let entries = layout.pushed(&root.entries)?;
         let bytes = layout.pushed(&root.names)?;
         layout.finish::<LangRoot>()?;
-        let at = at_of_record(&root.names, buffer);
+        let bad_names = |what| FormatError::Invalid { at: at_of_record(&root.names, buffer), what };
         let names = core::str::from_utf8(bytes)
-            .map_err(|_| FormatError::Invalid { at, what: "invalid UTF-8 in lang item names" })?;
+            .map_err(|_| bad_names("invalid UTF-8 in lang item names"))?;
         let mut next = 0usize;
         let mut last: Option<LangName<'a>> = None;
         for entry in entries {
-            let at = at_of_record(entry, buffer);
-            let bad = |what: &'static str| FormatError::Invalid { at, what };
+            let bad = |what| FormatError::Invalid { at: at_of_record(entry, buffer), what };
             if !ItemKey(entry.item).is_of(krate) {
                 return Err(bad("a lang item from another crate"));
             }
             if usize::try_from(entry.name_at) != Ok(next) {
                 return Err(bad("lang item names are not packed consecutively"));
             }
-            let text = text_in(names, entry.text()).ok_or(bad("invalid lang item name span"))?;
+            let text = text_in(names, entry.text()).ok_or_else(|| bad("invalid lang item name span"))?;
             let name = LangName::new(text).map_err(|_| bad("invalid lang item name"))?;
             if last.is_some_and(|last| last >= name) {
                 return Err(bad("lang items not sorted strictly by name"));
             }
-            next = next.checked_add(text.len()).ok_or(bad("lang item name offset overflow"))?;
+            next = next.checked_add(text.len()).ok_or_else(|| bad("lang item name offset overflow"))?;
             last = Some(name);
         }
         if next != names.len() {
-            return Err(FormatError::Invalid { at, what: "unclaimed lang item name bytes" });
+            return Err(bad_names("unclaimed lang item name bytes"));
         }
         Ok(LangItemsView { krate, entries, names })
     }

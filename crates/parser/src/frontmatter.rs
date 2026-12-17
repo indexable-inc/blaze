@@ -37,9 +37,11 @@ impl<'s> Cursor<'s> {
     }
 }
 
-/// Where `part`, a slice of `raw`, starts in it.
-fn offset_in(raw: &str, part: &str) -> usize {
-    part.as_ptr().addr() - raw.as_ptr().addr()
+/// Trim a fence's trailing text while retaining its byte position in the script.
+fn trim_fence_text(text: &str, fence_end: usize) -> (usize, &str) {
+    let rest = text.trim_start_matches(rustc_lexer::is_horizontal_whitespace);
+    let start = fence_end + (text.len() - rest.len());
+    (start, rest.trim_end_matches(rustc_lexer::is_horizontal_whitespace))
 }
 
 #[derive(Debug)]
@@ -149,9 +151,8 @@ impl<'s> ScriptSource<'s> {
         };
         let info = input.next_slice(info_nl.start);
         let info = info.strip_suffix('\r').unwrap_or(info); // already excludes `\n`
-        let info = info.trim_matches(rustc_lexer::is_horizontal_whitespace);
+        let (info_start, info) = trim_fence_text(info, open_end);
         if !info.is_empty() {
-            let info_start = offset_in(raw, info);
             let info_end = info_start + info.len();
             // Match rustc_lexer's extended identifier after removing the line break.
             // Otherwise a malformed opener can hide the entire fence from the parser.
@@ -229,11 +230,9 @@ impl<'s> ScriptSource<'s> {
             .push_visible_span(open_start..open_end)));
         } else {
             let after_closing_fence = strip_newline(after_closing_fence);
-            let after_closing_fence =
-                after_closing_fence.trim_matches(rustc_lexer::is_horizontal_whitespace);
+            let (after_start, after_closing_fence) = trim_fence_text(after_closing_fence, close_end);
             if !after_closing_fence.is_empty() {
                 // extra characters beyond the original fence pattern
-                let after_start = offset_in(raw, after_closing_fence);
                 let after_end = after_start + after_closing_fence.len();
                 return Err(E::build(|| FrontmatterError::new(
                     // alloc: the error path.

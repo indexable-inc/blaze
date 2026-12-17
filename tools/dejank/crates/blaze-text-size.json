@@ -38,6 +38,7 @@
   "conclusions": [
     "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926).",
     "H183 static review found no remaining P0 or P1 issues. Infallible constructors, conversions, operators and indexing preserve their documented bounds. No compilation or tests ran.",
-    "H215 rechecked overflow, inverted bounds, UTF-8 slicing and Stage-0 syntax. No source change needed. Static review only."
+    "H215 rechecked overflow, inverted bounds, UTF-8 slicing and Stage-0 syntax. No source change needed. Static review only.",
+    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found."
   ]
 }

@@ -137,6 +137,7 @@
     "Embedded syntax images validate bounds, alignment, UTF-8, SyntaxKind discriminants, lazy blocks, structural invariants, and checked error-table allocations; covering() is O(log N) (#3881, #3926).",
     "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926).",
     "Cross-crate seam audit across syntax, syntax-tree, blaze-tokens, blaze-text, blaze-text-size, blaze-unicode, and blaze-proc-macro verified 7-bit extension masks, checked TextSize/TextRange bounds, eager contract reparsing, stored image tag/lazy-body/brace invariants, and Unicode numeric suffix boundaries (#3963).",
-    "H183 static review found no remaining P0 or P1 issues. Direct infallible AST accessors still require the documented root, parent and token shapes. No compilation or tests ran."
+    "H183 static review found no remaining P0 or P1 issues. Direct infallible AST accessors still require the documented root, parent and token shapes. No compilation or tests ran.",
+    "H286 static review only. In crates/syntax/src/raw.rs, reserve the checked byte length with Vec::with_capacity, append UTF-8 with extend_from_slice and verify the final length. Arc::from(bytes) adds a copy into shared storage and avoids uninitialized slice APIs. No cap vector or box teardown found."
   ]
 }

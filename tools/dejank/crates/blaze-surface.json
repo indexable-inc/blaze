@@ -1,6 +1,6 @@
 {
   "crate": "blaze-surface",
-  "status": "clean",
+  "status": "dirty",
   "wave": 3,
   "last_pr": 3943,
   "fixed": [
@@ -89,9 +89,37 @@
         "crates/blaze-surface/src/impl_index.rs",
         "crates/blaze-surface/src/tool_attrs.rs"
       ]
+    },
+    {
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Brand temporary record columns and digest buffers and remove pointer addr calls",
+      "mechanism": "Use #4103 BrandedVecIdx under BrandedAlloc::scope for crate root, declarations, module scope, path tables and digest scratch. Arm LinearGuard before reserving capacity so it frees on errors and unwind. Reuse one crate root ordering vector across lists and retain the shared adjacent deduplication algorithm. Validate table positions by reversing the signed field offset. Locate diagnostic byte positions lazily with partition_point.",
+      "files": [
+        "crates/blaze-surface/src/column.rs",
+        "crates/blaze-surface/src/crate_root.rs",
+        "crates/blaze-surface/src/file_items.rs",
+        "crates/blaze-surface/src/lang_items.rs",
+        "crates/blaze-surface/src/module_decls.rs",
+        "crates/blaze-surface/src/module_scope.rs",
+        "crates/blaze-surface/src/path.rs",
+        "crates/blaze-surface/src/scratch.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "H286: Six drop_with_fn calls and one drop_with_each on public builder vectors still depend on the original allocator, including nested paths and macro allowlists.",
+      "files": [
+        "crates/blaze-surface/src/crate_root.rs",
+        "crates/blaze-surface/src/module_decls.rs",
+        "crates/blaze-surface/src/module_scope.rs",
+        "crates/blaze-surface/src/path.rs"
+      ],
+      "blocked_by": "blaze-scope constructs Path.segments and MacroUseCrate.only from cap::Vec and stores builders outside the creating call. Thread a fresh brand through construction, growth and teardown across callers together. A fresh scope at drop cannot prove the origin of a live allocation."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -101,7 +129,8 @@
     "through::merge and Visibility lattice ops are order-independent and ThroughScratch runs in O(N+E) via reverse-CSR worklist (#3902).",
     "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943).",
     "H183 source review found no remaining P0/P1 issues. Compact table constructors now return Result. A crates-wide search found only internal test callers, which were adapted. Infallible graph accessors require indices from the same validated graph. No compilation or runtime checks ran.",
-    "H215 static review only. The crate uses flat records and iterative graph walks. Compilation and runtime checks remain pending."
+    "H215 static review only. The crate uses flat records and iterative graph walks. Compilation and runtime checks remain pending.",
+    "H286 static review only. No BrandedStore API or surface cap::Box owner was found. Public builder and path types, derives and DropWith<Alloc> signatures remain unchanged. LinksBuilder, OwnedFileItems, CrateImpls and other escaping scratch owners also retain their existing allocator contracts."
   ],
-  "lane": "H243"
+  "lane": "H286"
 }

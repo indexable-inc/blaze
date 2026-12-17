@@ -649,7 +649,7 @@ fn utf8_case(tape: &Tape) -> Vec<u8> {
     });
     for (sequence, ascii) in pieces {
         bytes.extend_from_slice(sequence);
-        bytes.extend(std::iter::repeat_n(b'x', ascii));
+        bytes.extend((0..ascii).map(|_| b'x'));
     }
     bytes
 }

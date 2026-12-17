@@ -126,6 +126,7 @@
     "6 P0 soundness holes in relate and lower are closed and regression-tested (#3872).",
     "Wave-2 soundness and quadratic-cliff fixes outside lower/linear.rs landed in H20 (#3884).",
     "All 4 Wave-3 quadratic cliffs in inst.rs, lower/coroutine.rs, lower/super_let.rs, and lower/{grain,param_outlives,one_call}.rs are eliminated by construction in H51 (#3899); crate awaits HC12 linear.rs landing for clean sign-off.",
-    "H183 (Wave 4, PR pending) removed Stage-0 syntax traps, checked Borrow IR arithmetic and indexing, stored placeholders sparsely, and bounded walks over malformed inputs. Static review only. HC12 still owns the open P1 in lower/linear.rs."
+    "H183 (Wave 4, PR pending) removed Stage-0 syntax traps, checked Borrow IR arithmetic and indexing, stored placeholders sparsely, and bounded walks over malformed inputs. Static review only. HC12 still owns the open P1 in lower/linear.rs.",
+    "H286 static review only. Excluded lower/linear.rs. Test world vectors use ambient free. No requested Stage-0 calls or nested vector or box teardown calls found elsewhere."
   ]
 }

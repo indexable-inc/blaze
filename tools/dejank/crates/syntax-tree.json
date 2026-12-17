@@ -92,6 +92,16 @@
         "crates/syntax-tree/src/flat.rs",
         "crates/syntax-tree/src/flat/image.rs"
       ]
+    },
+    {
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Check writable column bounds and lazy expander identity on Stage-0",
+      "mechanism": "Check borrowed alignment with align_offset. Compare the column start to the inclusive range of valid starts after checking its size. Use byte pointer ranges in placement tests and compare lazy function pointers as raw pointers.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs"
+      ]
     }
   ],
   "open": [],
@@ -105,6 +115,7 @@
     "flat/image.rs validates nested lazy expanders, canonical column alignment/overlap/overflow, full preorder topology, ranks/tags, UTF-8 boundaries, and error records before exposing FlatTree (#3926).",
     "SyntaxText slicing, flat block allocations, sourced tokens, splices, and empty-range pointer lookup are bounds- and UTF-8-checked (#3926).",
     "Cross-crate seam audit verified flat/image zero-padding invariants alongside syntax/src/image.rs lazy-block framing and sourced-subtree relative SyntaxText slicing (#3963).",
-    "H183 static review found no remaining P0 or P1 issues. Direct infallible builder, splice and indexing APIs retain their preconditions. No compilation or tests ran."
+    "H183 static review found no remaining P0 or P1 issues. Direct infallible builder, splice and indexing APIs retain their preconditions. No compilation or tests ran.",
+    "H286 static review only. No nested vector or box teardown found."
   ]
 }

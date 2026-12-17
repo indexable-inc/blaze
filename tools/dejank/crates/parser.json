@@ -166,6 +166,17 @@
         "crates/parser/src/syntax_kind/keywords.rs",
         "crates/parser/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Use Stage-0 byte offsets and token repetition",
+      "mechanism": "Add the trimmed leading byte count to each fence end in frontmatter and generate splice and outline lexer test inputs with (0..n).map(|_| ...).",
+      "files": [
+        "crates/parser/src/frontmatter.rs",
+        "crates/parser/src/tests.rs",
+        "crates/parser/src/tests/outline_lex.rs"
+      ]
     }
   ],
   "open": [],
@@ -182,7 +193,8 @@
     "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque literals and review ZIR's independent token-digest encoding for malformed-source parity with parser::token_key.",
     "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952).",
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
-    "H215 static review only. Reviewed recursion guards and iterative recovery. Compilation and runtime checks remain pending."
+    "H215 static review only. Reviewed recursion guards and iterative recovery. Compilation and runtime checks remain pending.",
+    "H286 static review only. No nested vector or box teardown found."
   ],
-  "lane": "H243"
+  "lane": "H286"
 }

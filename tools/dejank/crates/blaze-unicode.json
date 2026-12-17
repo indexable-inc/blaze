@@ -55,6 +55,7 @@
   },
   "conclusions": [
     "All 13 generated tables, Hangul/NFD canonical ordering, grapheme segmentation, and display width were audited with zero algorithmic P0/P1 defects and exhaustive enum matching (#3926).",
-    "H183 static review found no remaining P0 or P1 issues. Composition writes stay inside the already read prefix. No compilation or tests ran."
+    "H183 static review found no remaining P0 or P1 issues. Composition writes stay inside the already read prefix. No compilation or tests ran.",
+    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found."
   ]
 }

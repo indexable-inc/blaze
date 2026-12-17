@@ -239,21 +239,9 @@ unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
                 value.debug_form(out);
             }
             Form::CoreDebug(dbg) => {
-                use core::fmt::Write as _;
-                struct PutFmt<'a>(&'a mut dyn Put);
-                impl core::fmt::Write for PutFmt<'_> {
-                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                        self.0.put_str(s);
-                        Ok(())
-                    }
-                }
                 let value: &dyn core::fmt::Debug = &*ptr::from_raw_parts::<dyn core::fmt::Debug>(at.cast::<()>(), dbg);
                 let pretty = out.pretty();
-                let mut sink = PutFmt(out);
-                let result = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
-                if result.is_err() {
-                    out.put_str("<Debug returned fmt::Error>");
-                }
+                crate::adapt::put_debug(out, value, pretty);
             }
             Form::Bool => _ = out.bool(at.cast::<bool>().read()),
             Form::Char => char_debug(at.cast::<char>().read(), out),
@@ -274,7 +262,7 @@ unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
                 let value = &*ptr::from_raw_parts::<dyn Indirect>(at.cast::<()>(), write);
                 value.visit(out, plant);
             }
-            Form::Address => address(at.cast::<*const ()>().read_unaligned().addr(), out),
+            Form::Address => address(at.cast::<*const ()>().read_unaligned(), out),
             // `()`: `core` writes it as the text `()`, not as a tuple of nothing.
             Form::Tuple([]) => out.put_str("()"),
             Form::Tuple(fields) => {
@@ -331,12 +319,9 @@ unsafe fn parts(at: *const u8, parts: Parts, out: &mut dyn Put, plant: TextPlant
 
 /// An address as `{:?}` writes a pointer: `0x` and its hex; in `{:#?}`, every hex digit of a
 /// `usize` (`{:#p}`'s zero padding, which the alternate flag turns on).
-fn address(addr: usize, out: &mut dyn Put) {
-    out.put_str("0x");
-    match out.pretty() {
-        true => _ = out.hex_full(addr),
-        false => _ = out.hex(addr),
-    }
+fn address(ptr: *const (), out: &mut dyn Put) {
+    let pretty = out.pretty();
+    crate::adapt::put_debug(out, &ptr, pretty);
 }
 
 /// The name a field is written with: its own, or `field` under the control's plant.
@@ -355,7 +340,7 @@ fn field_name(name: &'static str, plant: TextPlant) -> &'static str {
 /// SAFETY: `at` points at a live, possibly packed shared field of the type
 /// `write` is for, valid throughout the call.
 unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Put, plant: TextPlant) {
-    if at.addr() % write.align_of() != 0 {
+    if at.align_offset(write.align_of()) != 0 {
         out.put_str("<unaligned>");
         return;
     }
@@ -1187,7 +1172,7 @@ impl<T> DebugForm for RangeInclusive<T> {
 /// The address, as `{:?}` writes it.
 impl<T: ?Sized> DebugForm for NonNull<T> {
     fn debug_form(&self, out: &mut dyn Put) {
-        address(self.as_ptr().addr(), out);
+        address(self.as_ptr().cast::<()>(), out);
     }
 }
 

@@ -344,7 +344,7 @@ fn halfway_decimals_round_to_even() {
     assert_eq!(parse_all::<f64>(above).map(f64::to_bits), Ok(1.0f64.to_bits() + 1));
     // A thousand digits past the 768 kept, nonzero only at the end: the sticky bit.
     let mut long = StdString::from(half);
-    long.extend(core::iter::repeat_n('0', 1000));
+    long.extend((0..1000).map(|_| '0'));
     long.push('1');
     assert_eq!(parse_all::<f64>(&long).map(f64::to_bits), Ok(1.0f64.to_bits() + 1));
     // The exact oracle on the same cases.
@@ -1050,7 +1050,7 @@ fn pretty_debug_matches_core_on_every_shape() {
     let v = 7u32;
     debug_oracle(&core::ptr::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&core::ptr::null::<u8>()).unwrap_or_else(|broke| panic!("{broke:?}"));
-    debug_oracle(&core::ptr::NonNull::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::NonNull::from(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&(3..7, 1u8..=2)).unwrap_or_else(|broke| panic!("{broke:?}"));
     // `{:#?}` of a `Debug` bridged through `Shown`: the forms inside are pretty, and a width
     // still pads the whole.
