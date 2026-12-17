@@ -27,14 +27,21 @@ Name every finite enum variant, order observable and hashed collections determin
 and [bound wire counts and recursion](using-alloc-unification.md#safety-packs-14).
 Closed effects by default begin in `blaze-2027`.
 
-From `blaze-2026.11` onward, edition policy bans `macro_rules!` and procedural macros.
-Use `#[blaze::reflect]` and `inline for` to specialize code over fields or variants,
-and [`comptime fn(...) -> type`](comptime.md) to synthesize structs and enums.
-`Edition`, `BlazeEdition` and `PackageEdition` report these defaults through
-`denies_macros()` and `enables_comptime_type_fns()`.
+Use [`bstd::cap::Vec<T>`](using-alloc-unification.md) with `using alloc`. It stores zero
+allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>` when growth and teardown must
+prove allocator identity. `blaze-own` removed unused containers and several unbranded teardown methods.
+`blaze::legacy_vec_in_blaze_edition` flags legacy containers.
 
-Rust 2015–2024 keep their macro semantics for crates.io compatibility. The
-[proc-macro plan](proc-macros.md) describes confinement and the proposed SFI executor.
+From `blaze-2026.11` onward, `BlazeEdition::denies_macros()` bans Rust declarative and
+procedural macros. The [proc-macro hook](../../../crates/blaze-proc-macro/src/hook.rs)
+forwards the optional Blaze edition from `ExpandCx` to [expansion](../../../crates/blaze-expand/src/expand.rs),
+which rejects user macros when that edition is present. Compiler built-ins remain available.
+Rust 2015–2024 retain [macro compatibility](proc-macros.md). Read manifest policy
+from `PackageEdition`. The syntax-only `Edition` uses Rust rules even for Blaze packages.
+
+Use `#[blaze::reflect]` and `inline for` to traverse fields or variants.
+`BlazeEdition::enables_comptime_type_fns()` sets the policy for
+[`comptime fn(...) -> Type`](comptime.md) to synthesize structs and enums.
 
 ## Dual canonical projection
 
@@ -52,16 +59,20 @@ cannot serve as the persistent identity. The snapshot codec and round-trip proof
 
 ## Pipes and postfix match
 
-In `blaze-2026.11`, pipes group left. Normalize these forms before comparing identities.
+The [parser](../../../crates/parser/src/grammar/expressions.rs) and
+[ZIR](../../../crates/blaze-zir/src/body/desugar.rs) support left-associative pipes
+and postfix match in `blaze-2026.11`.
 
 - `x |> f` calls `f(x)`. `x |> f(a)` calls `f(x, a)` and `x |> obj.m(a)` calls `obj.m(x, a)`.
-- `x |> f(a, _)` is the placeholder spelling for `f(a, x)`. A nested `g(_)`
-  does not mark a slot in `f`. [Syntax](../../../crates/syntax/src/tests.rs) recognizes
-  the slot, but [ZIR](../../../crates/blaze-zir/src/body/desugar.rs) still prepends the
-  input unconditionally. Write `f(a, x)` when the argument position matters.
-- `x |> match { ... }` and `x.match { ... }` both mean `match x { ... }`.
-  The [parser](../../../crates/parser/src/grammar/expressions.rs) keeps `x` as the
-  scrutinee and [ZIR](../../../crates/blaze-zir/src/body/machine.rs) lowers a normal match.
+- `x |> f(a, _)` calls `f(a, x)`. Only one direct argument may be `_`.
+  ZIR diagnoses nested or repeated placeholders such as `f(g(_))` or `f(_, _)`.
+- `x |> match { ... }` and `x.match { ... }` both
+  [lower to](../../../crates/blaze-zir/src/body/machine.rs) `match x { ... }`.
+  Postfix binds tighter than a pipe. Match the whole result with
+  `(x |> f(a, _)).match { ... }` or `x |> f(a, _) |> match { ... }`.
+
+The input evaluates once, before the stage. ZIR binds it to a hygienic temporary
+when substitution could reorder effects or change a local read.
 
 The [formatter](../../../crates/blaze-fmt/src/parse/lower/mod.rs) rejects `PIPE_GT`.
 Its [printer](../../../crates/blaze-fmt/src/matches.rs) supports postfix match, but
@@ -89,14 +100,14 @@ it.
 | 2 | **Error unions.** `A \| B` in type position is an anonymous enum, order-free; `?` widens a smaller set into a larger one; `match` on it is exhaustive. | error enums, `From` impls, `anyhow`, `thiserror` | [error-sets](error-sets.md), here | medium |
 | 3 | **View types.** `fn old_keys(&self.{lru})` says which fields a method borrows. | structs split to please the borrow checker | here | medium |
 | 4 | **Records and named arguments.** `{ a: T, b: U }` is a type, equal to any record with the same fields; fields may have defaults. | builders, options structs, one-off structs | [records](records.md) | medium |
-| 5 | **Capabilities as parameters.** With [bstd](std.md), a function touches only what it is handed, so one with no `Fs` or `Dir` parameter cannot reach the disk. (A `with` clause to pass them by name is deferred.) | ambient files, clock, network, allocator | [std](std.md) | large |
+| 5 | **Capabilities as parameters.** With [bstd](std.md), a function touches only what it is handed, so one with no `Fs` or `Dir` parameter cannot reach the disk. Use `using` to declare a capability and `with` to bind it. | ambient files, clock, network, allocator | [std](std.md) | large |
 | 6 | **Effects are what a function is expected to do.** `#[blaze::expect(panic, alloc, block, diverge)]` lists a function's effects exactly: an unlisted one is checked absent, and a word of its own list is checked present; a module's `#![blaze::expect(..)]` is the default of the functions in it; pure is derived; ambient, unsafe and may-suspend follow the same form; a function that takes a closure does what the closure does. | `async`/`await`, and the async, const and `try_` twins of every API | [effects](effects.md), [extensions](extensions.md) 6.3 | medium |
 | 7 | **Values that must be used up.** A `#[blaze::linear]` value cannot be dropped; every path hands it to a function that takes it by value. | forgotten commits, drop bombs | [linear](linear.md) | medium |
 | 8 | **Contracts and pattern types.** `requires` and `ensures` on a function; `usize is 1..` puts a range in the type, and `Conn is Conn::Open { .. }` a variant. | preconditions in doc comments, restated checks, `unreachable!()` after a match already made | [contracts](contracts.md), here | medium |
 | 9 | **Compile-time reflection.** `inline for f in fields_of::<T>()` in ordinary typed code. | derive boilerplate | [comptime](comptime.md) | large |
 | 10 | **`&uniq T`.** The unique reference is spelled for what it guarantees. `&mut T` means the same and is the old spelling. | the belief that `&` means immutable and `&mut` means mutable | here | small |
-| 11 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Availability and code generation, no new syntax, so it is not counted among the ten. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
+| 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 
 Gates added since, each off unless a crate asks (the table above lists changes, these are the
 features some of them are written with):
@@ -109,7 +120,7 @@ features some of them are written with):
 | `#![feature(blaze_implied_bounds)]` | the bounds a struct, enum, union or trait declares hold in every function, impl and trait whose header names it, unwritten | [implied bounds](implied-bounds.md) |
 | `#![feature(blaze_anon_params)]` | a `_` type argument in a parameter or impl header introduces a parameter bounded by its position (`fn len<T>(p: &Pool<T, _>)`) and enables implied bounds | [implied bounds](implied-bounds.md) |
 
-### Rules for the four that have no spec yet
+### Selected language rules
 
 **1. Handles.**
 - `Handle` is a marker trait with `Clone` as its supertrait; implementing it promises the clone
@@ -159,13 +170,8 @@ features some of them are written with):
 - Layout is the fields sorted by name then laid out as `repr(Rust)`, so equal records are one
   type everywhere.
 
-**5. Contexts are deferred.** Capabilities, `Cx`, allocators and evaluators are plain parameters
-([std](std.md)); that is the design, and what a function takes is read off its parameter list. A
-`with` clause (a parameter passed by name from the caller's scope, so the functions in between
-need not list it) would only save typing in the middle of a call chain. It is not built, and it
-is reconsidered only if threading turns out to be the main complaint once blaze's own crates are
-on bstd. `main` names each capability it uses (D104): `fn main(cx: &Cx, out: Out)`, each grant
-by its type and name; a whole `Io` cannot be asked for.
+**5. Capabilities.** Declare a requirement with `using alloc: Alloc<'_>` and supply
+it with `with alloc = frame.provide() { ... }`. See [allocator capabilities](using-alloc-unification.md).
 
 **10. `&uniq` and `let` vs `let mut`.**
 - `&uniq T`, `&uniq self`, `&uniq expr` and `ref uniq` in patterns are exactly `&mut T`,
@@ -227,9 +233,18 @@ Not touched: ownership and borrowing, traits and coherence, monomorphization, en
 
 ## The lints
 
-The `blaze::edition` group helps crates prepare for migration. A crate or workspace enables it
-(`edition = "warn"` in `clippy.toml`, or `#![warn(blaze::edition)]`). Under the edition every one
-is an error. Where a mechanical fix exists, `blaze check --fix` applies it.
+Pack 3 ships these four [token lints](../../../crates/blaze-lint/src/rules.rs).
+The macro rule covers Blaze editions, including tests. The other three cover production code.
+
+| lint | flags | fix |
+|---|---|---|
+| `blaze::no_macros_in_blaze_edition` | `macro_rules!` and proc-macro definitions | use typed functions or reflection |
+| `blaze::lossy_map_err` | `map_err` drops the cause | preserve it or propagate an error union |
+| `blaze::ignored_fallible_result` | `let _ =` discards a known fallible call | handle the result or propagate with `?` |
+| `blaze::unused_non_unit_return` | a statement discards a syntactically identifiable non-unit value | use the value or remove the expression |
+
+The broader migration plan includes the following rules. Enable the `blaze::edition`
+group with `#![warn(blaze::edition)]` and apply available fixes with `blaze check --fix`.
 
 | lint | flags | fix |
 |---|---|---|
@@ -258,22 +273,9 @@ is an error. Where a mechanical fix exists, `blaze check --fix` applies it.
 | `blaze::build_script_ambient` | a workspace build script's use of the standard library's ambient file system, environment, processes, network or clock, one finding per item with its count: code blaze must run and trace to key | none: names the capability to take |
 | `blaze::std_use` | a use of an item of Rust's `std` that [bstd](std.md) replaces or forbids (ambient authority, a hidden cost, a global-heap allocation, a renamed type), by what it resolves to, one finding per item per function with its count; `build_script_ambient` is the same table and walk over a build script | the renames (`Arc` to `bstd::sync::Shared`, ...); none for the rest, which change what a function is handed |
 
-The last three rows are built: the lints of code blaze cannot analyse
-and `std_use`, which names what is written where
-`blaze::ambient` and `blaze::global_alloc`, the effects, will prove what is reached. `std_use`
-is `allow` everywhere until a crate has `#![blaze::capabilities]` or a workspace asks for it
-once [bstd](std.md) is in the tree (`BSTD_IN_TREE`). The first two
-are the exception to "`allow` by default": each warns by default, in every workspace, once
-the replacement its help names is in the tree, and is `allow` until then with a help that says
-the replacement is planned. `proc_macro_fn_like` warns now (`const fn` is Rust's);
-`proc_macro_derive` and `proc_macro_attribute` wait for change 9
-(`REFLECTION_REPLACES_MACROS`), and `build_script_ambient` for [bstd](std.md)
-(`CAPABILITIES_FOR_BUILD_SCRIPTS`); both switches are constants of
-`crates/blaze-lint-defs/src/ready.rs`. A use of another crate's macro is not linted:
-`derivable_by_reflection` is the lint for a derive on a type, once reflection covers it.
-
-The first three need nothing new and are built first. `as_cast` is one lint with one message in
-place of clippy's five cast lints, which stay available by their own names.
+The [readiness switches](../../../crates/blaze-lint-defs/src/ready.rs) govern migration
+warnings for derives, attribute macros, build scripts and `std` use. They do not relax
+the Blaze edition's expansion rules.
 
 ## Order of work
 
@@ -288,7 +290,7 @@ Payoff per unit of compiler work, and what leans on what.
 | E5 | Records and named arguments (change 4) | nothing |
 | E5b | `&uniq` (change 10) and `mut_ref` with its fix; blaze's own crates rewritten by the fix | nothing |
 | E5c | Pattern types over enum variants, with narrowing in `match` and `if let` (change 8) | nothing |
-| E6 | Capabilities as parameters (change 5): blaze's crates on bstd; the `with` clause deferred | S1 to S3 of [std](std.md) |
+| E6 | Capabilities as parameters (change 5): blaze's crates on bstd with `using` and `with` | S1 to S3 of [std](std.md) |
 | E7 | Effects inferred and declared at the border; closures pass their effects through; `async` removed for crates on the may-suspend effect (change 6) | E6 |
 | E8 | Linear values, contracts and pattern types, reflection (changes 7 to 9), each finishing its own spec | their specs |
 | E14 | Early drop (change 11) and `unused_guard` | nothing |
@@ -311,7 +313,7 @@ With live patching for redefinition, the tool and the code base are one language
   attribute.
 - **Unions hold concrete types only** until a sound rule for parameters exists.
 - **Handles need no mark at the use**; the off switch is an effect.
-- **Capabilities are plain parameters.** `with` is deferred.
+- **Capabilities are explicit.** Bind a provider with `with`.
 - **The syntax is otherwise Rust's.**
 - **bstd's extern name is `std`** (2026-11-16, [std](std.md#the-blaze-edition-opting-in),
   [toolchain](toolchain.md)): blaze gives the crate bstd under that one name with no manifest

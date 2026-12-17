@@ -5,13 +5,19 @@ date: 2026-11-09
 ---
 # Compile-time reflection (`comptime`)
 
-Starting with `blaze-2026.11`, [edition policy](edition.md#safe-by-default) bans
-`macro_rules!` and procedural macros. Use `#[blaze::reflect]` and `inline for` to
-traverse fields or variants. The policy calls type synthesis `comptime fn(...) -> type`.
-The [parser example](../../../crates/parser/src/tests/comptime.rs) spells a struct
-constructor `comptime fn Partial(comptime T: Type) -> Type`.
+From `blaze-2026.11` onward, [`BlazeEdition::denies_macros()`](edition.md#safe-by-default)
+bans `macro_rules!` and procedural macros. `blaze::no_macros_in_blaze_edition` flags
+`macro_rules!` and proc-macro definitions. [Expansion](proc-macros.md) rejects user
+macros when the caller supplies a Blaze edition.
 
-Three phases, each usable on its own:
+Use `#[blaze::reflect]` to expose fields and `inline for` to traverse fields or variants.
+`BlazeEdition::enables_comptime_type_fns()` reports whether the edition permits
+`comptime fn(...) -> Type` for struct and enum synthesis. The [parser](../../../crates/parser/src/tests/comptime.rs)
+accepts `comptime fn Partial(comptime T: Type) -> Type`. The
+[evaluator](../../../crates/blaze-consteval/src/comptime_types.rs) caches structural
+type transforms by function and argument keys.
+
+The design has three phases.
 
 1. **`core::mem::type_info` complete.** The nightly's reflection API (`feature(type_info)`,
    rust-lang/rust#146922) answers in blaze's const evaluator as rustc's const eval does, and
@@ -39,22 +45,15 @@ Three phases, each usable on its own:
    Phase 2b, under the same feature: `dyn` and function-pointer calls in const, checked when
    they are evaluated, and `const static { .. }` blocks, which run any code that can run at
    compile time (`format!(..).leak()` as a `&'static str`).
-3. **Types built by const code** (`type_of!`): [type-of.md](type-of.md).
+3. **Types built by const code.** The [`type_of!` design](type-of.md) describes how
+   a const value can determine a type.
 
-Rules this follows: superset-of-rust (phase 2 is opt-in and changes nothing for a crate that
-does not opt in), semantics-in-front-end (everything below is front end), errors-name-the-thing (a bound that fails names the field), and
-deterministic-output (fields in declaration order, never layout or hash order).
-
-Where each piece stands on the item layer is extensions.md's ledger (the `inline for`,
-`where const` and `#[blaze::reflect]` rows): the syntax is parsed by `crates/parser`,
-`fields_of` is lowered in `crates/blaze-typeck` and built in `crates/blaze-build`. The original
-`b_comptime_*.rs` and `b_reflect.rs` probes are at `8e7b347210^:crates/blaze-real/extensions`,
-before the 2026-12-05 removal.
+Phase 2 requires declaration-order traversal and diagnostics that name the field whose bound failed.
 
 ## Phase 1: `core::mem::type_info`
 
 Built: blaze's const evaluator answers the nightly's reflection intrinsics as rustc's const
-eval does (`crates/blaze-consteval/src/machine.rs`, tests in `src/tests/type_id.rs`), against the
+eval does (`crates/blaze-consteval/src/machine.rs`, tests in `crates/blaze-consteval/src/tests/type_id.rs`), against the
 pinned library and coretests (`library/coretests/tests/mem/type_info.rs`). A field's `TypeId`
 is the id of `FieldRepresentingType<Base, VARIANT, FIELD>`, as rustc makes it, and a tuple's
 `TypeKind` is `Tuple` (rustc ICEs on it at the pinned nightly).
@@ -244,16 +243,12 @@ copy, and a recursion limit.
 
 ### The solver: field-binder clauses
 
-The reference implementation was removed on 2026-12-10. In
-`56ac569400^:vendor/rustc_type_ir/src/reflect.rs`, a field-binder clause used an ordinary
+The former reference solver represented a field-binder clause as a
 `Binder<ClauseKind>` with a `BoundVariableKind::Reflected(ReflectedVar { kind, domain, container })`
 bound variable. `domain` is `Fields` or
 `Variants`, `container` the `T` of `Field<T>`, written inside the binder. The binder's bound is
 the variable itself, not a clause beside it, so a binder cannot lose its range: folding,
-visiting, flags and the persisted form (`next_solver/persist.rs`, bound variable tag 3) all
-carry the container. No new `ClauseKind`.
-
-The two rules below follow `56ac569400^:vendor/rustc_next_trait_solver/src/solve/reflect.rs`.
+visiting, flags and the persisted form all carry the container. The solver used two rules.
 
 1. **Using a clause.** A field binder in the environment never matches a goal directly
    (`assemble_param_env_candidates` skips it): an inference variable for `F` would stand for any
