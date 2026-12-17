@@ -4,6 +4,7 @@
 //! All types are strictly `#![no_std]` with zero heap allocation and zero silent CPU fallbacks
 //! (Rules 3, 11, 73).
 
+use bstd::vec::FixedVec;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
@@ -120,8 +121,9 @@ impl MetalDevice {
 /// Guarantees `read()` and `write()` always reference distinct textures by construction and
 /// tracks whether at least one frame has been committed via [`Self::swap`].
 pub struct PingPongTex2d<F: TexFormatMarker> {
-    textures: [TypedTex2d<F>; 2],
-    parity: usize,
+    a: TypedTex2d<F>,
+    b: TypedTex2d<F>,
+    flipped: bool,
     initialized: bool,
 }
 
@@ -130,7 +132,7 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
     pub fn new(metal: &MetalDevice, width: u32, height: u32) -> Result<Self, SiliconError> {
         let a = metal.new_typed_texture_2d::<F>(width, height)?;
         let b = metal.new_typed_texture_2d::<F>(width, height)?;
-        Ok(Self { textures: [a, b], parity: 0, initialized: false })
+        Ok(Self { a, b, flipped: false, initialized: false })
     }
 
     /// Wraps two pre-allocated format-typed textures after verifying matching dimensions.
@@ -144,19 +146,19 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
                 b.height()
             ))));
         }
-        Ok(Self { textures: [a, b], parity: 0, initialized: false })
+        Ok(Self { a, b, flipped: false, initialized: false })
     }
 
     /// Texture width in pixels.
     #[inline]
     pub fn width(&self) -> u32 {
-        self.textures[0].width()
+        self.a.width()
     }
 
     /// Texture height in pixels.
     #[inline]
     pub fn height(&self) -> u32 {
-        self.textures[0].height()
+        self.a.height()
     }
 
     /// Compile-time proven [`MetalTexFormat`] of both ping-pong textures.
@@ -168,39 +170,39 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
     /// Returns the raw [`MetalTexture2d`] bound as the read-only history input for this frame.
     #[inline]
     pub fn read(&self) -> &MetalTexture2d {
-        self.textures[self.parity].raw()
+        self.read_typed().raw()
     }
 
     /// Returns the raw [`MetalTexture2d`] bound as the write-only output target for this frame.
     #[inline]
     pub fn write(&self) -> &MetalTexture2d {
-        self.textures[self.parity ^ 1].raw()
+        self.write_typed().raw()
     }
 
     /// Returns the typed read-only history texture for this frame.
     #[inline]
     pub fn read_typed(&self) -> &TypedTex2d<F> {
-        &self.textures[self.parity]
+        if self.flipped { &self.b } else { &self.a }
     }
 
     /// Returns the typed write-only output texture for this frame.
     #[inline]
     pub fn write_typed(&self) -> &TypedTex2d<F> {
-        &self.textures[self.parity ^ 1]
+        if self.flipped { &self.a } else { &self.b }
     }
 
     /// Marks the written texture as valid history and flips read/write parity for the next frame.
     #[inline]
     pub fn swap(&mut self) {
         self.initialized = true;
-        self.parity ^= 1;
+        self.flipped = !self.flipped;
     }
 
     /// Invalidates history (e.g. after a camera cut or resize) and resets parity to `0`.
     #[inline]
     pub fn reset(&mut self) {
         self.initialized = false;
-        self.parity = 0;
+        self.flipped = false;
     }
 
     /// Returns `true` once [`Self::swap`] has been called at least once since creation/reset.
@@ -212,7 +214,7 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
     /// Current read-texture parity (`0` or `1`).
     #[inline]
     pub const fn parity(&self) -> usize {
-        self.parity
+        if self.flipped { 1 } else { 0 }
     }
 }
 
@@ -224,15 +226,20 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
 /// buffering with `in_flight_depth = 3`), the read slot differs from the current write slot.
 /// The caller must still synchronize with the earlier GPU write before reading.
 pub struct ReadbackRing<T: Pod + Default, const N: usize> {
-    slots: [MetalBuf<T>; N],
+    slots: FixedVec<MetalBuf<T>, N>,
     elems_per_slot: usize,
 }
 
 impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// Returns the ring slot index written by GPU frame `frame_idx` (`frame_idx % N`).
+    /// For the unconstructible zero-slot ring, returns the past-end index zero.
     #[inline]
     pub const fn write_slot_index(frame_idx: u64) -> usize {
-        assert!(N > 0, "ReadbackRing requires N > 0");
+        if N == 0 {
+            return 0;
+        }
+        // All supported pointer widths fit u64. The remainder is strictly
+        // below N, hence representable even on a 32-bit host.
         (frame_idx % (N as u64)) as usize
     }
 
@@ -243,7 +250,7 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         if in_flight_depth == 0 || in_flight_depth >= (N as u64) || frame_idx < in_flight_depth {
             return None;
         }
-        Some(((frame_idx - in_flight_depth) % (N as u64)) as usize)
+        Some(Self::write_slot_index(frame_idx - in_flight_depth))
     }
 
     /// Allocates `N` default-initialized (`T::default()`) shared readback buffers of `elems_per_slot`
@@ -263,35 +270,36 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
                 "ReadbackRing::new requires elems_per_slot > 0",
             )));
         }
-        let mut init_slots: [Option<MetalBuf<T>>; N] = core::array::from_fn(|_| None);
-        for slot in &mut init_slots {
+        // FixedVec drops the initialized prefix if allocation or mapping fails.
+        let mut slots = FixedVec::new();
+        for _ in 0..N {
             let mut buf = metal.new_typed_buffer::<T>(elems_per_slot)?;
-            buf.as_mut_slice().fill(T::default());
-            *slot = Some(buf);
+            buf.try_as_mut_slice()?.fill(T::default());
+            slots.try_push(buf).map_err(|_| SiliconError::InvalidArgument(
+                ErrorMsg::from_str_trunc("readback ring capacity exceeded"),
+            ))?;
         }
-        let slots = init_slots.map(|opt| match opt {
-            Some(buf) => buf,
-            None => unreachable!("all N readback ring slots were initialized above"),
-        });
         Ok(Self { slots, elems_per_slot })
     }
 
     /// Returns the untyped [`MetalBuffer`] for GPU writes during `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf(&self, frame_idx: u64) -> &MetalBuffer {
-        self.slots[Self::write_slot_index(frame_idx)].raw_buffer_ref()
+        self.write_buf_typed(frame_idx).raw_buffer_ref()
     }
 
     /// Returns the typed [`MetalBuf<T>`] for `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf_typed(&self, frame_idx: u64) -> &MetalBuf<T> {
-        &self.slots[Self::write_slot_index(frame_idx)]
+        // Construction requires N > FRAME_RING_LEN and the index is reduced modulo N.
+        &self.slots.as_slice()[Self::write_slot_index(frame_idx)]
     }
 
     /// Returns a mutable reference to the typed [`MetalBuf<T>`] for `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf_typed_mut(&mut self, frame_idx: u64) -> &mut MetalBuf<T> {
-        &mut self.slots[Self::write_slot_index(frame_idx)]
+        // Construction requires N > FRAME_RING_LEN and the index is reduced modulo N.
+        &mut self.slots.as_mut_slice()[Self::write_slot_index(frame_idx)]
     }
 
     /// Reads the completed GPU→CPU readback slice from `(frame_idx - in_flight_depth) % N`.
@@ -306,16 +314,17 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         in_flight_depth: u64,
     ) -> Option<MetalSliceGuard<'_, T>> {
         let slot = Self::read_slot_index(frame_idx, in_flight_depth)?;
-        match self.slots[slot].try_borrow_slice() {
+        match self.slots.as_slice().get(slot)?.try_borrow_slice() {
             Ok(guard) => Some(guard),
             Err(_) => None,
         }
     }
 
     /// Reads the slice written by synchronous headless dispatch `frame_idx` (`frame_idx % N`).
+    /// An empty guard indicates a conflicting borrow or an unfinished submission.
     #[inline]
     pub fn read_latest_sync(&self, frame_idx: u64) -> MetalSliceGuard<'_, T> {
-        self.slots[Self::write_slot_index(frame_idx)].borrow_slice()
+        self.write_buf_typed(frame_idx).borrow_slice()
     }
 
     /// Number of `T` elements per ring slot.
@@ -341,6 +350,8 @@ pub type TlasRebuild<'a> = (&'a MetalAccelStruct, &'a MetalBuffer, usize, &'a Me
 /// single Metal command buffer — either pipelined to a live 120 Hz [`LiveMetalWindow`] or
 /// synchronously headless on [`MetalDevice`].
 pub struct PassGraph<'a, const MAX_PASSES: usize> {
+    // Copy-only storage has no destructor, so resource borrows end on the
+    // last use of the graph, before callers swap their ping-pong textures.
     passes: [MaybeUninit<RtComputePass<'a>>; MAX_PASSES],
     len: usize,
 }
@@ -349,18 +360,18 @@ impl<'a, const MAX_PASSES: usize> PassGraph<'a, MAX_PASSES> {
     /// Creates an empty fixed-capacity [`PassGraph`] on the stack with zero heap allocation.
     #[inline]
     pub fn new() -> Self {
-        Self { passes: core::array::from_fn(|_| MaybeUninit::uninit()), len: 0 }
+        Self { passes: [MaybeUninit::uninit(); MAX_PASSES], len: 0 }
     }
 
     /// Appends `pass` to the graph, returning [`SiliconError::InvalidArgument`] if `MAX_PASSES`
     /// would be exceeded.
     pub fn push(&mut self, pass: RtComputePass<'a>) -> Result<(), SiliconError> {
-        if self.len >= MAX_PASSES {
+        let Some(slot) = self.passes.get_mut(self.len) else {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
                 "PassGraph capacity exceeded (max {MAX_PASSES} passes)"
             ))));
-        }
-        self.passes[self.len].write(pass);
+        };
+        slot.write(pass);
         self.len += 1;
         Ok(())
     }
@@ -392,12 +403,9 @@ impl<'a, const MAX_PASSES: usize> PassGraph<'a, MAX_PASSES> {
     /// Views the recorded passes in execution order as a contiguous slice.
     #[inline]
     pub fn as_slice(&self) -> &[RtComputePass<'a>] {
-        // SAFETY: MaybeUninit has the size and alignment of its element.
-        // push initializes the entire prefix before increasing len, and
-        // the borrow prevents that prefix being overwritten during access.
-        unsafe {
-            core::slice::from_raw_parts(self.passes.as_ptr().cast::<RtComputePass<'a>>(), self.len)
-        }
+        // SAFETY: push writes a checked slot before advancing len. clear
+        // resets len, and the shared borrow prevents overwriting this prefix.
+        unsafe { self.passes.get(..self.len).unwrap_or_default().assume_init_ref() }
     }
 
     /// Executes the recorded pass graph pipelined onto a live 120 Hz [`LiveMetalWindow`] in one

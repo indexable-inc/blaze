@@ -5,6 +5,7 @@
 //! silently falling back to CPU execution (Rule 3).
 
 use blaze_text::Put;
+use bstd::int::Int;
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
@@ -68,9 +69,10 @@ impl ErrorMsg {
             }
             end
         };
-        if copy_len > 0 {
-            self.buf[used..used + copy_len].copy_from_slice(&s.as_bytes()[..copy_len]);
-            self.len = (used + copy_len) as u16;
+        let end = used + copy_len; // copy_len <= ERROR_MSG_CAP - used
+        if let (Some(dst), Some(src)) = (self.buf.get_mut(used..end), s.as_bytes().get(..copy_len)) {
+            dst.copy_from_slice(src);
+            self.len = end.saturate();
         }
     }
 
@@ -81,13 +83,10 @@ impl ErrorMsg {
             return;
         }
         for &b in bytes {
-            let used = usize::from(self.len);
-            if used >= ERROR_MSG_CAP {
+            if self.len() == ERROR_MSG_CAP {
                 break;
             }
-            let ch = if b.is_ascii() { b } else { b'?' };
-            self.buf[used] = ch;
-            self.len = (used + 1) as u16;
+            self.push_ascii_byte(b);
         }
     }
 
@@ -136,38 +135,8 @@ impl ErrorMsg {
     }
 
     /// Appends decimal digits of `n` without touching `core::fmt`.
-    pub fn push_usize(&mut self, mut n: usize) {
-        if n == 0 {
-            self.push_ascii_byte(b'0');
-            return;
-        }
-        let mut tmp = [b'0'; 20];
-        let mut len = 0usize;
-        while n > 0 {
-            let d = match n % 10 {
-                0 => b'0',
-                1 => b'1',
-                2 => b'2',
-                3 => b'3',
-                4 => b'4',
-                5 => b'5',
-                6 => b'6',
-                7 => b'7',
-                8 => b'8',
-                _ => b'9',
-            };
-            if let Some(slot) = tmp.get_mut(len) {
-                *slot = d;
-                len += 1;
-            }
-            n /= 10;
-        }
-        while len > 0 {
-            len -= 1;
-            if let Some(&b) = tmp.get(len) {
-                self.push_ascii_byte(b);
-            }
-        }
+    pub fn push_usize(&mut self, n: usize) {
+        self.push_u64(n.widen_to());
     }
 
     /// Appends `0x` followed by 16 lowercase hexadecimal digits of `n` without touching `core::fmt`.
@@ -211,8 +180,10 @@ impl ErrorMsg {
     /// Returns the stored UTF-8 string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        let len = usize::from(self.len).min(ERROR_MSG_CAP);
-        core::str::from_utf8(&self.buf[..len]).unwrap_or("")
+        match self.buf.get(..self.len()) {
+            Some(bytes) => core::str::from_utf8(bytes).unwrap_or("invalid diagnostic encoding"),
+            None => "invalid diagnostic length",
+        }
     }
 
     /// Returns the byte length of the stored message.

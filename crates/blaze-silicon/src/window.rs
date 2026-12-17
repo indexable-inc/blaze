@@ -19,8 +19,8 @@ use crate::metal::{
 use crate::rt::MetalAccelStruct;
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    self, AutoreleasePool, Encoder, Framework, Id, MtlSize, OwnedId, cls, msg0, msg1, msg2, msg3, msg4,
-    ns_string_from_str, release, retain, sel,
+    self, AutoreleasePool, Bool, Encoder, Framework, Id, MtlSize, NO, OwnedId, YES, cls, msg0, msg1,
+    msg2, msg3, msg4, ns_string_from_str, release, retain, sel,
 };
 
 /// Triple-buffered command-buffer ring depth matching `CAMetalLayer.maximumDrawableCount = 3`.
@@ -39,6 +39,7 @@ static COREGRAPHICS: Framework =
     Framework::new(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
 
 #[cfg(target_os = "macos")]
+// SAFETY: libSystem declares both functions with these C signatures.
 unsafe extern "C" {
     fn pthread_main_np() -> core::ffi::c_int;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -90,12 +91,14 @@ fn validate_slots<const N: usize>(
 ) -> Result<(), SiliconError> {
     let mut occupied = [false; N];
     for slot in slots {
-        if slot >= N || occupied[slot] {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "Metal {kind} slot {slot} is duplicated or outside 0..{N}"
-            ))));
+        match occupied.get_mut(slot) {
+            Some(used) if !*used => *used = true,
+            Some(_) | None => {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                    "Metal {kind} slot {slot} is duplicated or outside 0..{N}"
+                ))));
+            }
         }
-        occupied[slot] = true;
     }
     Ok(())
 }
@@ -125,6 +128,7 @@ impl RtComputePass<'_> {
     /// Pass validation and leasing must precede this call. The command must be
     /// live, uncommitted and have no open encoder. A drawable slot requires a
     /// live drawable texture. Keep all leases until completion or abandonment.
+    // SAFETY: Both dispatch paths validate bindings and hold all leases across encoding.
     unsafe fn encode(
         &self,
         cmd_buf: Id,
@@ -139,16 +143,10 @@ impl RtComputePass<'_> {
             )));
         }
         let _encoder = Encoder(enc);
-        let tg_size = MtlSize {
-            width: self.threadgroups[0],
-            height: self.threadgroups[1],
-            depth: self.threadgroups[2],
-        };
-        let tpg_size = MtlSize {
-            width: self.threads_per_tg[0],
-            height: self.threads_per_tg[1],
-            depth: self.threads_per_tg[2],
-        };
+        let [width, height, depth] = self.threadgroups;
+        let tg_size = MtlSize { width, height, depth };
+        let [width, height, depth] = self.threads_per_tg;
+        let tpg_size = MtlSize { width, height, depth };
         // SAFETY: The validated slots index the corresponding Metal argument
         // tables. All bound objects are live, mapped buffers leased, resource
         // usage is NSUInteger, and both dispatch sizes are MTLSize by value.
@@ -494,6 +492,8 @@ pub struct FramePresentTiming {
 }
 
 /// Owning handle to a live macOS `NSWindow` + triple-buffered 120 Hz `CAMetalLayer`.
+/// The raw Objective-C handles keep construction, use and Drop on the main thread
+/// by making this type neither Send nor Sync on macOS.
 pub struct LiveMetalWindow {
     #[cfg(target_os = "macos")]
     app: Id,
@@ -519,6 +519,28 @@ pub struct LiveMetalWindow {
     height_px: u32,
 }
 
+#[cfg(target_os = "macos")]
+fn drawable_extent(points: u32, scale: f64) -> Result<u32, SiliconError> {
+    let pixels = f64::from(points) * scale;
+    if !(1.0..=f64::from(u32::MAX)).contains(&pixels) {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "scaled window dimension outside the positive u32 pixel range",
+        )));
+    }
+    // Round fractional backing pixels down after checking the full scaled extent.
+    Ok((pixels as u32).max(64))
+}
+
+#[cfg(target_os = "macos")]
+fn accumulate_delta(total: &mut f32, delta: f64) {
+    let sum = f64::from(*total) + delta;
+    // WindowInputState stores single-precision deltas. Reject non-finite events
+    // and sums that would overflow to infinity when rounded to that precision.
+    if (f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&sum) {
+        *total = sum as f32;
+    }
+}
+
 // Return the slot only after its previous submission stops reading shared
 // memory. Keep the command in the ring until presentation collects its result.
 #[cfg(any(test, target_os = "macos"))]
@@ -527,7 +549,8 @@ fn acquire_slot<T>(
     cursor: usize,
     wait: impl FnOnce(&T),
 ) -> usize {
-    if let Some(command) = &ring[cursor] {
+    let cursor = cursor % FRAME_RING_LEN;
+    if let Some(Some(command)) = ring.get(cursor) {
         wait(command);
     }
     cursor
@@ -537,7 +560,8 @@ fn acquire_slot<T>(
 fn frame_slot_waits_only_for_its_previous_submission() {
     let ring = [Some(42), None, Some(99)];
     let mut waited = None;
-    assert_eq!(acquire_slot(&ring, 1, |_| panic!("warmup slot")), 1);
+    assert_eq!(acquire_slot(&ring, 1, |&id| waited = Some(id)), 1);
+    assert_eq!(waited, None);
     assert_eq!(acquire_slot(&ring, 2, |&id| waited = Some(id)), 2);
     assert_eq!(waited, Some(99));
     assert_eq!(ring[2], Some(99));
@@ -547,7 +571,8 @@ fn frame_slot_waits_only_for_its_previous_submission() {
 /// (or sRGB fallback symbol) `CGColorSpaceRef`, enables `wantsExtendedDynamicRangeContent` on
 /// `layer`, attaches the colorspace, and releases our `CGColorSpaceRef`.
 #[cfg(target_os = "macos")]
-fn attach_edr_colorspace(layer: Id) -> Result<(), SiliconError> {
+fn attach_edr_colorspace(layer: &OwnedId) -> Result<(), SiliconError> {
+    let layer = layer.0;
     let cg = COREGRAPHICS.load();
     if cg.is_null() {
         return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
@@ -595,7 +620,7 @@ fn attach_edr_colorspace(layer: Id) -> Result<(), SiliconError> {
         )));
     }
     // SAFETY: `layer` is a live `CAMetalLayer*`; enabling EDR and attaching `cs` (retained by layer).
-    unsafe { msg1::<u8, ()>(layer, sel(c"setWantsExtendedDynamicRangeContent:"), 1u8) };
+    unsafe { msg1::<Bool, ()>(layer, sel(c"setWantsExtendedDynamicRangeContent:"), YES) };
     // SAFETY: `layer` is a live `CAMetalLayer*` and `cs` is a live `CGColorSpaceRef`.
     unsafe { msg1::<Id, ()>(layer, sel(c"setColorspace:"), cs) };
     // SAFETY: Balancing our +1 ownership of `cs` from `CGColorSpaceCreateWithName`.
@@ -648,6 +673,11 @@ impl LiveMetalWindow {
                 "AppKit windows must be created on the main thread",
             )));
         }
+        if width_pts == 0 || height_pts == 0 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "AppKit window dimensions must be nonzero",
+            )));
+        }
         let _pool = AutoreleasePool::new();
         let appkit = APPKIT.load();
         let quartz = QUARTZCORE.load();
@@ -674,11 +704,15 @@ impl LiveMetalWindow {
             )));
         }
         // `NSApplicationActivationPolicyRegular = 0` so the window shows in front & receives input.
-        // SAFETY: Calling standard AppKit lifecycle selectors on `NSApplication`.
-        unsafe {
-            let _: u8 = msg1(app, sel(c"setActivationPolicy:"), 0isize);
-            msg0::<()>(app, sel(c"finishLaunching"));
+        // SAFETY: The main-thread singleton accepts an NSInteger and returns BOOL.
+        let activated: Bool = unsafe { msg1(app, sel(c"setActivationPolicy:"), 0isize) };
+        if activated == NO {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSApplication refused the regular activation policy",
+            )));
         }
+        // SAFETY: The main-thread NSApplication implements this void selector.
+        unsafe { msg0::<()>(app, sel(c"finishLaunching")) };
 
         let title = ns_string_from_str(title);
         if title.is_null() {
@@ -705,7 +739,7 @@ impl LiveMetalWindow {
                 },
                 NS_WINDOW_STYLE_MASK_DEFAULT,
                 NS_BACKING_STORE_BUFFERED,
-                0u8,
+                NO,
             )
         };
         if window.is_null() {
@@ -722,19 +756,24 @@ impl LiveMetalWindow {
                 "NSWindow contentView returned nil",
             )));
         }
-        // SAFETY: Configure window title, release behavior, mouse-moved delivery, centering, and Retina backing view.
+        // SAFETY: The owned NSWindow and pooled NSString are live. Window flags
+        // take BOOL and backingScaleFactor returns CGFloat on 64-bit macOS.
         let scale: f64 = unsafe {
-            msg1::<u8, ()>(window, sel(c"setReleasedWhenClosed:"), 0);
-            msg1::<u8, ()>(window, sel(c"setAcceptsMouseMovedEvents:"), 1);
+            msg1::<Bool, ()>(window, sel(c"setReleasedWhenClosed:"), NO);
+            msg1::<Bool, ()>(window, sel(c"setAcceptsMouseMovedEvents:"), YES);
             msg1::<Id, ()>(window, sel(c"setTitle:"), title);
             msg0::<()>(window, sel(c"center"));
             msg0::<f64>(window, sel(c"backingScaleFactor"))
         };
-        let scale = if scale.is_finite() && scale >= 1.0 { scale } else { 2.0 };
+        if !scale.is_finite() || scale < 1.0 {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSWindow returned an invalid backing scale factor",
+            )));
+        }
         // Cap internal render scale cleanly for 120 Hz even on 6K Pro Display XDR while staying ultra-crisp.
         let effective_scale = scale.min(2.0);
-        let width_px = ((f64::from(width_pts) * effective_scale) as u32).max(64);
-        let height_px = ((f64::from(height_pts) * effective_scale) as u32).max(64);
+        let width_px = drawable_extent(width_pts, effective_scale)?;
+        let height_px = drawable_extent(height_pts, effective_scale)?;
 
         // SAFETY: `+layer` returns an autoreleased `CAMetalLayer*`; we retain it for ownership.
         let layer_ar: Id = unsafe { msg0(layer_cls, sel(c"layer")) };
@@ -747,23 +786,25 @@ impl LiveMetalWindow {
         let layer = unsafe { retain(layer_ar) };
         let owned_layer = OwnedId(layer);
 
-        // SAFETY: Configuring `CAMetalLayer` for 120 Hz triple-buffered compute-direct presentation.
+        // SAFETY: The retained layer accepts a live device, NSUInteger format
+        // and drawable count, and native BOOL properties.
         unsafe {
             msg1::<Id, ()>(layer, sel(c"setDevice:"), metal.raw_device());
             msg1::<usize, ()>(layer, sel(c"setPixelFormat:"), mode.raw_pixel_format());
             // `framebufferOnly = NO` lets our hardware RT compute shader write directly to `drawable.texture`.
-            msg1::<u8, ()>(layer, sel(c"setFramebufferOnly:"), 0);
+            msg1::<Bool, ()>(layer, sel(c"setFramebufferOnly:"), NO);
             msg1::<usize, ()>(layer, sel(c"setMaximumDrawableCount:"), FRAME_RING_LEN);
-            msg1::<u8, ()>(layer, sel(c"setDisplaySyncEnabled:"), 1);
+            msg1::<Bool, ()>(layer, sel(c"setDisplaySyncEnabled:"), YES);
         }
 
         if mode == WindowColorMode::HdrRgba16FloatEdr {
-            attach_edr_colorspace(layer)?;
+            attach_edr_colorspace(&owned_layer)?;
         }
 
-        // SAFETY: Attach `CAMetalLayer` to `contentView`, set scale/size, and present window.
+        // SAFETY: The window owns its view and we hold the layer. Its CGFloat
+        // and CGSize setters take finite values by value, and sender may be nil.
         unsafe {
-            msg1::<u8, ()>(content_view, sel(c"setWantsLayer:"), 1);
+            msg1::<Bool, ()>(content_view, sel(c"setWantsLayer:"), YES);
             msg1::<Id, ()>(content_view, sel(c"setLayer:"), layer);
             // Set `contentsScale` and `drawableSize` after attaching `layer` so AppKit does not reset them.
             msg1::<f64, ()>(layer, sel(c"setContentsScale:"), effective_scale);
@@ -774,7 +815,7 @@ impl LiveMetalWindow {
             );
 
             msg1::<Id, ()>(window, sel(c"makeKeyAndOrderFront:"), core::ptr::null_mut());
-            msg1::<u8, ()>(app, sel(c"activateIgnoringOtherApps:"), 1);
+            msg1::<Bool, ()>(app, sel(c"activateIgnoringOtherApps:"), YES);
         }
 
         Ok(Self {
@@ -861,7 +902,8 @@ impl LiveMetalWindow {
         // returns `CGFloat` (`f64` in `d0`).
         let val: f64 =
             unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
-        if val.is_finite() && val >= 1.0 { val as f32 } else { 1.0 }
+        // Round to the public f32 precision only within finite HDR range.
+        if (1.0..=f64::from(f32::MAX)).contains(&val) { val as f32 } else { 1.0 }
     }
 
     /// Returns `1.0` (SDR) on non-macOS hosts.
@@ -899,17 +941,31 @@ impl LiveMetalWindow {
             return;
         }
         let cg = COREGRAPHICS.load();
-        if !cg.is_null() {
+        let associated = if cg.is_null() {
+            false
+        } else {
             // SAFETY: Resolving `CGAssociateMouseAndMouseCursorPosition` from `CoreGraphics.framework`.
             let sym = unsafe { dlsym(cg, c"CGAssociateMouseAndMouseCursorPosition".as_ptr()) };
-            if !sym.is_null() {
+            if sym.is_null() {
+                false
+            } else {
+                // Mach boolean_t is unsigned int on Intel and int on Apple Silicon.
+                #[cfg(target_arch = "x86_64")]
+                type MachBoolean = core::ffi::c_uint;
+                #[cfg(not(target_arch = "x86_64"))]
+                type MachBoolean = core::ffi::c_int;
                 // SAFETY: `sym` matches `CGError CGAssociateMouseAndMouseCursorPosition(boolean_t)`.
-                let associate: unsafe extern "C" fn(u32) -> i32 =
+                let associate: unsafe extern "C" fn(MachBoolean) -> i32 =
                     unsafe { core::mem::transmute(sym) };
-                let connected: u32 = if locked { 0 } else { 1 };
+                let connected: MachBoolean = if locked { 0 } else { 1 };
                 // SAFETY: `0` disassociates mouse deltas from cursor position; `1` re-associates them.
-                let _ = unsafe { associate(connected) };
+                unsafe { associate(connected) == 0 }
             }
+        };
+        // Never hide a cursor that failed to disassociate. On unlock we must
+        // balance the previous hide even if CoreGraphics rejects reconnection.
+        if locked && !associated {
+            return;
         }
         if locked {
             // SAFETY: This main-thread call hides the cursor once per unlocked-to-locked transition.
@@ -946,9 +1002,9 @@ impl LiveMetalWindow {
     pub fn enable_fps_mouse_capture(&mut self) {
         self.fps_capture_enabled = true;
         let _pool = AutoreleasePool::new();
-        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`u8`).
-        let is_key: u8 = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
-        if is_key != 0 {
+        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`Bool`).
+        let is_key: Bool = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
+        if is_key != NO {
             self.set_cursor_locked(true);
         }
     }
@@ -970,8 +1026,8 @@ impl LiveMetalWindow {
 
         // Check if the user closed the window via the red close button or Cmd+W.
         // SAFETY: `self.window` is a live `NSWindow*`; `-isVisible` returns `BOOL`.
-        let visible: u8 = unsafe { msg0(self.window, sel(c"isVisible")) };
-        if visible == 0 {
+        let visible: Bool = unsafe { msg0(self.window, sel(c"isVisible")) };
+        if visible == NO {
             if self.cursor_locked {
                 self.set_cursor_locked(false);
             }
@@ -981,9 +1037,9 @@ impl LiveMetalWindow {
 
         // Auto-unlock cursor whenever the window loses focus (e.g. Cmd-Tab / Alt-Tab) so the
         // user's pointer is never trapped outside the window.
-        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`u8`).
-        let mut is_key: u8 = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
-        if is_key == 0 && self.cursor_locked {
+        // SAFETY: `self.window` is a live `NSWindow*`; `-isKeyWindow` returns `BOOL` (`Bool`).
+        let mut is_key: Bool = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
+        if is_key == NO && self.cursor_locked {
             self.set_cursor_locked(false);
         }
 
@@ -997,7 +1053,8 @@ impl LiveMetalWindow {
             return input;
         }
         loop {
-            // SAFETY: Non-blocking `nextEventMatchingMask:untilDate:nil:inMode:dequeue:YES`.
+            // SAFETY: The app accepts a 64-bit event mask, nullable NSDate,
+            // a pooled NSString run loop mode and native BOOL. Events are +0.
             let event: Id = unsafe {
                 msg4(
                     self.app,
@@ -1005,24 +1062,24 @@ impl LiveMetalWindow {
                     NS_EVENT_MASK_ANY,
                     core::ptr::null_mut::<core::ffi::c_void>(),
                     default_mode,
-                    1u8,
+                    YES,
                 )
             };
             if event.is_null() {
                 break;
             }
-            // SAFETY: Reading standard `NSEvent` properties.
+            // SAFETY: The non-nil pooled NSEvent returns an NSUInteger type code.
             let etype: usize = unsafe { msg0(event, sel(c"type")) };
             match etype {
                 NS_EVENT_LEFT_MOUSE_DOWN => {
                     self.left_down = true;
-                    if self.fps_capture_enabled && !self.cursor_locked && is_key != 0 {
+                    if self.fps_capture_enabled && !self.cursor_locked && is_key != NO {
                         // SAFETY: `-window` returns the nullable `NSWindow*` for this event.
                         let ev_win: Id = unsafe { msg0(event, sel(c"window")) };
                         if ev_win == self.window {
                             self.set_cursor_locked(true);
                         }
-                    } else if is_key != 0 {
+                    } else if is_key != NO {
                         input.left_click_pressed = true;
                     }
                 }
@@ -1030,13 +1087,13 @@ impl LiveMetalWindow {
                     self.left_down = false;
                 }
                 NS_EVENT_MOUSE_MOVED => {
-                    if is_key != 0 || self.cursor_locked {
+                    if is_key != NO || self.cursor_locked {
                         // SAFETY: This mouse event returns deltaX as CGFloat (f64).
                         let dx: f64 = unsafe { msg0(event, sel(c"deltaX")) };
                         // SAFETY: This mouse event returns deltaY as CGFloat (f64).
                         let dy: f64 = unsafe { msg0(event, sel(c"deltaY")) };
-                        input.look_dx += dx as f32;
-                        input.look_dy += dy as f32;
+                        accumulate_delta(&mut input.look_dx, dx);
+                        accumulate_delta(&mut input.look_dy, dy);
                     }
                 }
                 NS_EVENT_LEFT_MOUSE_DRAGGED => {
@@ -1045,27 +1102,27 @@ impl LiveMetalWindow {
                         let dx: f64 = unsafe { msg0(event, sel(c"deltaX")) };
                         // SAFETY: This mouse event returns deltaY as CGFloat (f64).
                         let dy: f64 = unsafe { msg0(event, sel(c"deltaY")) };
-                        input.drag_dx += dx as f32;
-                        input.drag_dy += dy as f32;
-                        input.look_dx += dx as f32;
-                        input.look_dy += dy as f32;
+                        accumulate_delta(&mut input.drag_dx, dx);
+                        accumulate_delta(&mut input.drag_dy, dy);
+                        accumulate_delta(&mut input.look_dx, dx);
+                        accumulate_delta(&mut input.look_dy, dy);
                     }
                 }
                 NS_EVENT_SCROLL_WHEEL => {
                     // SAFETY: `-scrollingDeltaY` returns `CGFloat` (`f64`).
                     let sy: f64 = unsafe { msg0(event, sel(c"scrollingDeltaY")) };
-                    input.scroll_dy += sy as f32;
+                    accumulate_delta(&mut input.scroll_dy, sy);
                 }
                 NS_EVENT_KEY_DOWN => {
                     // SAFETY: `-keyCode` returns macOS virtual key code (`u16`).
                     let kc: u16 = unsafe { msg0(event, sel(c"keyCode")) };
-                    // SAFETY: `-isARepeat` returns `BOOL` (`u8`: `0` on initial press, non-zero on auto-repeat).
-                    let is_repeat: u8 = unsafe { msg0(event, sel(c"isARepeat")) };
+                    // SAFETY: This key-down event supports isARepeat, returning BOOL.
+                    let is_repeat: Bool = unsafe { msg0(event, sel(c"isARepeat")) };
                     // SAFETY: `-modifierFlags` returns `NSEventModifierFlags` (`NSUInteger` / `usize`).
                     let flags: usize = unsafe { msg0(event, sel(c"modifierFlags")) };
                     self.shift_held = (flags & NS_EVENT_MODIFIER_FLAG_SHIFT) != 0;
                     self.held_keys |= held_key_bit(kc);
-                    if is_repeat == 0 {
+                    if is_repeat == NO {
                         match kc {
                             VK_Q => input.should_close = true,
                             VK_ESCAPE => {
@@ -1078,7 +1135,7 @@ impl LiveMetalWindow {
                             VK_TAB => {
                                 if self.fps_capture_enabled || self.cursor_locked {
                                     let next_locked = !self.cursor_locked;
-                                    if !next_locked || is_key != 0 {
+                                    if !next_locked || is_key != NO {
                                         self.set_cursor_locked(next_locked);
                                     }
                                 }
@@ -1122,11 +1179,11 @@ impl LiveMetalWindow {
             // Forward non-key events so macOS window dragging, resizing, and close button work,
             // while swallowing key-down/key-up so macOS never plays the system alert beep on WASD.
             if etype != NS_EVENT_KEY_DOWN && etype != NS_EVENT_KEY_UP {
-                // SAFETY: Forwarding event to `NSApplication::sendEvent:`.
+                // SAFETY: Both app and pooled NSEvent are live through sendEvent:.
                 unsafe { msg1::<Id, ()>(self.app, sel(c"sendEvent:"), event) };
-                // SAFETY: Refresh key-window status after AppKit processes focus/activation events.
+                // SAFETY: The owned NSWindow survives close and returns BOOL.
                 is_key = unsafe { msg0(self.window, sel(c"isKeyWindow")) };
-                if is_key == 0 && self.cursor_locked {
+                if is_key == NO && self.cursor_locked {
                     self.set_cursor_locked(false);
                 }
             }
@@ -1177,7 +1234,10 @@ impl LiveMetalWindow {
         let _pool = AutoreleasePool::new();
         let slot = self.ring_cursor;
 
-        let last_gpu_elapsed_ns = match self.in_flight[slot].take() {
+        let frame = self.in_flight.get_mut(slot).ok_or_else(|| {
+            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("invalid frame ring slot"))
+        })?;
+        let last_gpu_elapsed_ns = match frame.take() {
             Some(command) => command.wait_and_finish_optional_timing()?.gpu_elapsed_ns,
             None => 0,
         };
@@ -1203,10 +1263,18 @@ impl LiveMetalWindow {
         let tex_w: usize = unsafe { msg0(texture, sel(c"width")) };
         // SAFETY: The drawable owns the texture, whose height is NSUInteger.
         let tex_h: usize = unsafe { msg0(texture, sel(c"height")) };
-        if tex_w > 0 && tex_h > 0 {
-            self.width_px = tex_w as u32;
-            self.height_px = tex_h as u32;
+        let (Ok(width), Ok(height)) = (u32::try_from(tex_w), u32::try_from(tex_h)) else {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "drawable dimensions exceed the u32 pixel range",
+            )));
+        };
+        if width == 0 || height == 0 {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "drawable texture has an empty extent",
+            )));
         }
+        self.width_px = width;
+        self.height_px = height;
 
         // SAFETY: Creating ONE command buffer on `metal.raw_queue()` for TLAS + all compute passes.
         let cmd_buf: Id = unsafe { msg0(metal.raw_queue(), sel(c"commandBuffer")) };
@@ -1234,9 +1302,10 @@ impl LiveMetalWindow {
         // SAFETY: The drawable is live and all command encoders have ended.
         unsafe { msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable) };
         // SAFETY: Transfer the uncommitted command to the ring for completion and release.
-        self.in_flight[slot] = Some(unsafe {
+        *frame = Some(unsafe {
             commit_command(cmd_buf, objc::monotonic_ns(), leases)
         });
+        // get_mut above proved slot < FRAME_RING_LEN.
         self.ring_cursor = (slot + 1) % FRAME_RING_LEN;
 
         Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: true })
@@ -1294,7 +1363,8 @@ impl Drop for LiveMetalWindow {
         for cmd in &mut self.in_flight {
             drop(cmd.take());
         }
-        // SAFETY: Close owned `NSWindow*` and release `CAMetalLayer*` and `NSWindow*`.
+        // SAFETY: releasedWhenClosed is NO, so close preserves our +1. Each
+        // into_raw transfer at construction is balanced once on this thread.
         unsafe {
             msg0::<()>(self.window, sel(c"close"));
             release(self.layer);
@@ -1326,6 +1396,9 @@ impl MetalDevice {
             None
         };
         for pass in passes {
+            if let Some((_, tlas)) = pass.tlas {
+                tlas.validate_blases(blases)?;
+            }
             for &(_, buffer) in pass.buffers {
                 bind(buffer)?;
             }

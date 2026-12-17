@@ -108,35 +108,6 @@ fn duplicate_key_err(key: PipelineKey) -> SiliconError {
     SiliconError::InvalidArgument(msg)
 }
 
-#[inline]
-fn u64_to_usize_checked(v: u64) -> Option<usize> {
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
-    let p0 = usize::from(u16::from_le_bytes([b0, b1]));
-    let p1 = usize::from(u16::from_le_bytes([b2, b3]));
-    let p2 = usize::from(u16::from_le_bytes([b4, b5]));
-    let p3 = usize::from(u16::from_le_bytes([b6, b7]));
-    #[cfg(target_pointer_width = "64")]
-    {
-        Some(p0 | (p1 << 16) | (p2 << 32) | (p3 << 48))
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        if p2 == 0 && p3 == 0 {
-            Some(p0 | (p1 << 16))
-        } else {
-            None
-        }
-    }
-}
-
-#[inline]
-fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    let lo = usize::from(u16::from_le_bytes([b0, b1]));
-    let hi = usize::from(u16::from_le_bytes([b2, b3]));
-    lo | (hi << 16)
-}
-
 /// Per-frame unified-memory GPU bump arena backed by a live `StorageModeShared` [`MetalBuffer`].
 ///
 /// Pairs the buffer's mapped CPU memory with its live 64-bit Apple Silicon GPU virtual address
@@ -204,11 +175,10 @@ impl MetalFrameBuffer {
 
     /// Begins a new frame at byte offset `0`, returning a [`MetalFrameScope`] whose `'frame`
     /// lifetime binds every allocated [`RootPtr<'frame, T>`] and [`UnifiedCmdBuf<'frame, N>`]
-    /// to this frame buffer. Panics if a prior command still holds the buffer.
+    /// to this frame buffer. Refuses outstanding GPU work or forgotten host guards.
     #[inline]
-    pub fn begin_frame(&mut self) -> MetalFrameScope<'_> {
-        assert!(!self.buffer.is_gpu_in_flight(), "cannot begin a frame while GPU work is in flight");
-        MetalFrameScope { alloc: GpuFrameAlloc::from_metal(&mut self.buffer) }
+    pub fn begin_frame(&mut self) -> Result<MetalFrameScope<'_>, SiliconError> {
+        Ok(MetalFrameScope { alloc: GpuFrameAlloc::from_metal(&mut self.buffer)? })
     }
 }
 
@@ -311,7 +281,7 @@ impl<'frame> MetalFrameScope<'frame> {
     #[inline]
     pub fn offset_of(&self, addr: GpuAddr) -> Option<usize> {
         let delta = addr.raw().checked_sub(self.base_gpu_addr().raw())?;
-        let offset = u64_to_usize_checked(delta)?;
+        let Ok(offset) = usize::try_from(delta) else { return None };
         (offset < self.alloc.used()).then_some(offset)
     }
 }
@@ -527,12 +497,21 @@ pub fn validate_unified_plan(
     )
 }
 
+fn threadgroup_grid(groups: [u32; 3]) -> Result<[usize; 3], SiliconError> {
+    let [Ok(x), Ok(y), Ok(z)] = groups.map(usize::try_from) else {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "threadgroup count exceeds the host address width",
+        )));
+    };
+    Ok([x, y, z])
+}
+
 fn validate_pipeline_threads(
     meta: &UnifiedPipelineMeta,
     groups: [u32; 3],
 ) -> Result<(), SiliconError> {
     crate::metal::validate_dispatch(
-        groups.map(u32_to_usize),
+        threadgroup_grid(groups)?,
         meta.threads_per_tg,
         meta.max_threads_per_tg,
     )
@@ -551,6 +530,12 @@ where
     if cmds.is_empty() {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "execute_unified_cmds requires at least one command",
+        )));
+    }
+    // Each summary counter advances at most once per command.
+    if u32::try_from(cmds.len()).is_err() {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "command count exceeds the unified plan counter range",
         )));
     }
     // A signal-only plan has no dispatch root to trigger frame validation.
@@ -888,7 +873,7 @@ impl MetalDevice {
         }
 
         // Sans-IO preflight validation: fails loudly before opening any Metal command buffer.
-        let _plan = validate_unified_cmds_with(
+        let plan = validate_unified_cmds_with(
             cmds,
             frame_base,
             frame_len_bytes,
@@ -919,19 +904,10 @@ impl MetalDevice {
         let mut event_count = 0usize;
         let mut active_enc: Option<Encoder> = None;
 
-        let mut dispatches_encoded = 0u32;
-        let mut waves_spawned = 0u32;
-        let mut barriers_encoded = 0u32;
-        let mut timeline_signals = 0u32;
-        let mut timeline_waits = 0u32;
-        let mut encoders_opened = 0u32;
-
         // Opens a compute encoder lazily and declares `frame_raw` + all `resident_buffers`
         // resident on the GPU page tables so 64-bit `device T*` pointers inside `[[buffer(0)]]`
         // dereference cleanly on Apple Silicon.
-        let ensure_encoder = |active_enc: &mut Option<Encoder>,
-                              encoders_opened: &mut u32|
-         -> Result<Id, SiliconError> {
+        let ensure_encoder = |active_enc: &mut Option<Encoder>| -> Result<Id, SiliconError> {
             if let Some(enc) = active_enc.as_ref() {
                 return Ok(enc.0);
             }
@@ -966,8 +942,49 @@ impl MetalDevice {
                     );
                 }
             }
-            *encoders_opened += 1;
             Ok(enc)
+        };
+
+        let encode_dispatch = |key: PipelineKey,
+                               root: GpuAddr,
+                               groups: Option<[u32; 3]>,
+                               active_enc: &mut Option<Encoder>|
+         -> Result<(), SiliconError> {
+            let Some(pipeline) = pipelines.iter().find(|p| p.key == key) else {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "unknown PipelineKey during dispatch encoding",
+                )));
+            };
+            let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
+            let [width, height, depth] = threadgroup_grid(groups.unwrap_or(pipeline.wave_groups))?;
+            let tg_grid = MtlSize { width, height, depth };
+            let [width, height, depth] = pipeline.threads_per_tg;
+            let tg_size = MtlSize { width, height, depth };
+            let enc = ensure_encoder(active_enc)?;
+            // SAFETY: The encoder and pipeline are live through encoding. The frame
+            // is GPU-leased until completion, offset is aligned and in bounds, and
+            // preflight checked both MTLSize arguments against the pipeline limits.
+            unsafe {
+                msg1::<Id, ()>(
+                    enc,
+                    sel(c"setComputePipelineState:"),
+                    pipeline.kernel.raw_pipeline(),
+                );
+                msg3::<Id, usize, usize, ()>(
+                    enc,
+                    sel(c"setBuffer:offset:atIndex:"),
+                    frame_raw,
+                    offset,
+                    0usize,
+                );
+                msg2::<MtlSize, MtlSize, ()>(
+                    enc,
+                    sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+                    tg_grid,
+                    tg_size,
+                );
+            }
+            Ok(())
         };
 
         let get_or_create_event = |counter_addr: GpuAddr,
@@ -1002,88 +1019,10 @@ impl MetalDevice {
         for cmd in cmds {
             match *cmd {
                 UnifiedCmd::Dispatch { pipeline_id, root, groups } => {
-                    let Some(pipeline) = pipelines.iter().find(|p| p.key == pipeline_id) else {
-                        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                            "unknown PipelineKey during dispatch encoding",
-                        )));
-                    };
-                    let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
-                    let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
-                    let tg_grid = MtlSize {
-                        width: u32_to_usize(groups[0]),
-                        height: u32_to_usize(groups[1]),
-                        depth: u32_to_usize(groups[2]),
-                    };
-                    let tg_size = MtlSize {
-                        width: pipeline.threads_per_tg[0],
-                        height: pipeline.threads_per_tg[1],
-                        depth: pipeline.threads_per_tg[2],
-                    };
-                    // SAFETY: `enc`, `pipeline.kernel.raw_pipeline()`, and `frame_raw` are valid
-                    // Metal objects; `offset` was validated in-bounds and 4-byte aligned above.
-                    unsafe {
-                        msg1::<Id, ()>(
-                            enc,
-                            sel(c"setComputePipelineState:"),
-                            pipeline.kernel.raw_pipeline(),
-                        );
-                        msg3::<Id, usize, usize, ()>(
-                            enc,
-                            sel(c"setBuffer:offset:atIndex:"),
-                            frame_raw,
-                            offset,
-                            0usize,
-                        );
-                        msg2::<MtlSize, MtlSize, ()>(
-                            enc,
-                            sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
-                            tg_grid,
-                            tg_size,
-                        );
-                    }
-                    dispatches_encoded += 1;
+                    encode_dispatch(pipeline_id, root, Some(groups), &mut active_enc)?;
                 }
-                UnifiedCmd::SpawnWave { kernel_id, root, budget_remaining: _ } => {
-                    let Some(pipeline) = pipelines.iter().find(|p| p.key == kernel_id) else {
-                        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                            "unknown PipelineKey during SpawnWave encoding",
-                        )));
-                    };
-                    let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
-                    let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
-                    let tg_grid = MtlSize {
-                        width: u32_to_usize(pipeline.wave_groups[0]),
-                        height: u32_to_usize(pipeline.wave_groups[1]),
-                        depth: u32_to_usize(pipeline.wave_groups[2]),
-                    };
-                    let tg_size = MtlSize {
-                        width: pipeline.threads_per_tg[0],
-                        height: pipeline.threads_per_tg[1],
-                        depth: pipeline.threads_per_tg[2],
-                    };
-                    // SAFETY: `enc`, `pipeline.kernel.raw_pipeline()`, and `frame_raw` are valid
-                    // Metal objects; wave budget and offset were validated above.
-                    unsafe {
-                        msg1::<Id, ()>(
-                            enc,
-                            sel(c"setComputePipelineState:"),
-                            pipeline.kernel.raw_pipeline(),
-                        );
-                        msg3::<Id, usize, usize, ()>(
-                            enc,
-                            sel(c"setBuffer:offset:atIndex:"),
-                            frame_raw,
-                            offset,
-                            0usize,
-                        );
-                        msg2::<MtlSize, MtlSize, ()>(
-                            enc,
-                            sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
-                            tg_grid,
-                            tg_size,
-                        );
-                    }
-                    waves_spawned += 1;
+                UnifiedCmd::SpawnWave { kernel_id, root, .. } => {
+                    encode_dispatch(kernel_id, root, None, &mut active_enc)?;
                 }
                 UnifiedCmd::Barrier(barrier) => {
                     let scope = barrier_metal_scope(barrier);
@@ -1093,7 +1032,6 @@ impl MetalDevice {
                         unsafe {
                             msg1::<usize, ()>(enc.0, sel(c"memoryBarrierWithScope:"), scope);
                         }
-                        barriers_encoded += 1;
                     }
                 }
                 UnifiedCmd::SignalAfter(sig) => {
@@ -1110,7 +1048,6 @@ impl MetalDevice {
                             sig.token,
                         );
                     }
-                    timeline_signals += 1;
                 }
                 UnifiedCmd::WaitBefore(sig) => {
                     drop(active_enc.take());
@@ -1126,7 +1063,6 @@ impl MetalDevice {
                             sig.token,
                         );
                     }
-                    timeline_waits += 1;
                 }
                 UnifiedCmd::DrawIndirect { .. }
                 | UnifiedCmd::KickMeshlets { .. }
@@ -1161,13 +1097,13 @@ impl MetalDevice {
         }
 
         Ok(UnifiedExecStats {
-            dispatches_encoded,
-            waves_spawned,
-            barriers_encoded,
-            timeline_signals,
-            timeline_waits,
+            dispatches_encoded: plan.dispatches,
+            waves_spawned: plan.waves,
+            barriers_encoded: plan.barriers,
+            timeline_signals: plan.timeline_signals,
+            timeline_waits: plan.timeline_waits,
             last_signaled_token,
-            encoders_opened,
+            encoders_opened: plan.encoders_needed,
             timing,
         })
     }
