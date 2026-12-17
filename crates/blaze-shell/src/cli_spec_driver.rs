@@ -549,11 +549,10 @@ fn save_disk_cache(
     let Some(path) = cache_file_path(home, cmd, subcmd) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let encoded = encode_cache_in(spec, bin_mtime, bin_len, alloc);
-    let _ = fs::write(&path, encoded.as_str());
+    if let Err(e) = crate::config::replace_cache(&path, encoded.as_str().as_bytes()) {
+        eprintln!("blaze-shell: cannot write {}: {e}", path.display());
+    }
 }
 
 #[cfg(test)]

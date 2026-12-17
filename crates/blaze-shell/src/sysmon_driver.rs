@@ -283,7 +283,17 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
                     bundle: &bundle_owned,
                 };
 
-                let result = macos::extract_and_cache_app_icon_png(&bundle_owned, &cache_dir, &target_path, &hash_hex);
+                let result = match macos::render_app_icon_png_bytes(&bundle_owned) {
+                    Some(bytes) if !bytes.is_empty() => {
+                        if let Err(e) = crate::config::replace_cache(&target_path, &bytes) {
+                            // A transient write failure says nothing about the bundle's icon.
+                            eprintln!("blaze-shell: cannot write {}: {e}", target_path.display());
+                            return;
+                        }
+                        Some(target_path.to_string_lossy().into_owned())
+                    }
+                    Some(_) | None => None,
+                };
                 let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(mut guard) = cache.lock() {
                     if guard.len() >= MAX_CACHED_APP_ICONS {
@@ -442,7 +452,7 @@ struct WatchedFolder {
 }
 
 struct WatchState {
-    folders: HashMap<String, WatchedFolder>,
+    folders: std::collections::BTreeMap<String, WatchedFolder>,
     /// Incremented whenever a brand-new folder is registered or polling resumes after idle.
     wake_seq: u64,
 }
@@ -458,7 +468,7 @@ impl FolderProcWatcher {
         Self {
             cache: Mutex::new(HashMap::new()),
             watch: Mutex::new(WatchState {
-                folders: HashMap::new(),
+                folders: std::collections::BTreeMap::new(),
                 wake_seq: 0,
             }),
             wake: Condvar::new(),
@@ -468,7 +478,7 @@ impl FolderProcWatcher {
 
 static FOLDER_PROC_REVISION: AtomicU64 = AtomicU64::new(0);
 static FOLDER_PROC_WATCHER: OnceLock<FolderProcWatcher> = OnceLock::new();
-static FOLDER_PROC_WORKER_STARTED: OnceLock<()> = OnceLock::new();
+static FOLDER_PROC_WORKER_STARTED: Mutex<bool> = Mutex::new(false);
 
 /// Monotonic revision bumped whenever the background folder process sampler refreshes its cache.
 pub fn folder_proc_revision() -> u64 {
@@ -578,11 +588,18 @@ pub fn poll_folder_procs(folder: &str, pane_roots: &[ShellPanePid]) -> FolderPro
         }
     }
 
-    FOLDER_PROC_WORKER_STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("blaze-folder-procs".to_owned())
-            .spawn(folder_proc_worker_loop);
-    });
+    {
+        let mut started = FOLDER_PROC_WORKER_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            match std::thread::Builder::new()
+                .name("blaze-folder-procs".to_owned())
+                .spawn(folder_proc_worker_loop)
+            {
+                Ok(_) => *started = true,
+                Err(e) => eprintln!("blaze-shell: cannot start folder sampler: {e}"),
+            }
+        }
+    }
 
     if should_wake {
         watcher.wake.notify_one();
@@ -732,7 +749,6 @@ fn folder_proc_worker_loop() {
 mod macos {
     use std::collections::HashMap;
     use core::ffi::{c_char, c_void};
-    use std::fs;
     use core::mem::size_of;
     use std::path::Path;
     use core::ptr::{NonNull, null, null_mut};
@@ -1327,25 +1343,7 @@ mod macos {
     // 5. macOS `.app` Retina Icon Extraction (NSWorkspace -> 48×48 PNG cache)
     // -------------------------------------------------------------------------
 
-    pub(super) fn extract_and_cache_app_icon_png(
-        app_bundle_path: &str,
-        cache_dir: &Path,
-        target_path: &Path,
-        hash_hex: &str,
-    ) -> Option<String> {
-        let png_bytes = render_app_icon_png_bytes(app_bundle_path)?;
-        if png_bytes.is_empty() {
-            return None;
-        }
-        fs::create_dir_all(cache_dir).ok()?;
-        let tmp_name = format!("{hash_hex}.{}.png.tmp", std::process::id());
-        let tmp_path = cache_dir.join(tmp_name);
-        fs::write(&tmp_path, &png_bytes).ok()?;
-        fs::rename(&tmp_path, target_path).ok()?;
-        Some(target_path.to_string_lossy().into_owned())
-    }
-
-    fn render_app_icon_png_bytes(app_bundle_path: &str) -> Option<Vec<u8>> {
+    pub(super) fn render_app_icon_png_bytes(app_bundle_path: &str) -> Option<Vec<u8>> {
         autoreleasepool(|_| {
             let ns_path = NSString::from_str(app_bundle_path);
             let workspace = NSWorkspace::sharedWorkspace();

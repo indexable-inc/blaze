@@ -108,7 +108,7 @@ impl<T> CachedQuery<T> {
         if cache.len() >= MAX_QUERY_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.retain(|_, entry| entry.fresh(self.fetched_at).is_some());
             if cache.len() >= MAX_QUERY_CACHE_ENTRIES {
-                if let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.fetched_at)
+                if let Some(oldest) = cache.iter().min_by_key(|&(k, v)| (v.fetched_at, k))
                     .map(|(k, _)| k.clone())
                 {
                     cache.remove(&oldest);

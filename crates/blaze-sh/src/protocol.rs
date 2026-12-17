@@ -192,8 +192,9 @@ pub enum ExternalOutcome {
     Exited(i32),
     /// The program was ended by this signal, which the shell did not send.
     Signaled(i32),
-    /// The user cancelled it; `signal` is the last one the shell sent its process group
-    /// (`SIGINT`, then `SIGTERM`, then `SIGKILL` after a grace each).
+    /// The user cancelled it. `signal` records the last cancellation signal
+    /// (`SIGINT`, then `SIGTERM`, then `SIGKILL` after a grace each). Final descendant
+    /// cleanup after the leader exits and the pipes close does not change it.
     Cancelled { signal: i32 },
     /// A deadline (a run nobody watches) passed: stopped `after` the run began, `limit` the bound.
     DeadlinePassed { after: Nanos, limit: Nanos },

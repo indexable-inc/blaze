@@ -118,7 +118,7 @@ pub fn lookup_or_probe_server(hostname: &str, port: u16) -> ServerReachability {
         }
         if map.len() >= MAX_PROBE_CACHE && !map.contains_key(&key) {
             if let Some(oldest) = map.iter()
-                .min_by_key(|(_, entry)| entry.updated)
+                .min_by_key(|&(key, entry)| (entry.updated, key))
                 .map(|(key, _)| key.clone())
             {
                 map.remove(&oldest);

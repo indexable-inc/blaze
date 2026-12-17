@@ -76,6 +76,7 @@
     "H190 covered calibration and square root arithmetic. No P0 or P1 findings remain.",
     "Known P2 limitation in stats.rs: standalone wilcoxon_signed_rank considers only the first 2,048 samples.",
     "H217 static audit found no child or descriptor ownership and no targeted Stage-0 syntax. Native clock calls read counters only.",
-    "H244 static audit confirmed SplitMix64 and Linux, macOS and Windows clock signatures. Replaced two div_ceil calls and six f64::midpoint calls for Stage-0 compatibility."
+    "H244 static audit confirmed SplitMix64 and Linux, macOS and Windows clock signatures. Replaced two div_ceil calls and six f64::midpoint calls for Stage-0 compatibility.",
+    "H267 verified total-order sample sorting, pooled tied ranks and run-local results on clock errors. No unordered output or targeted Stage-0 traps found."
   ]
 }

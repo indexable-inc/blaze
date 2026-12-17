@@ -137,7 +137,6 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
     let Some(dir) = avatar_cache_dir() else {
         return;
     };
-    let _ = fs::create_dir_all(&dir);
     let alloc = Alloc::global();
     let encoded = with alloc = alloc {
         let mut rows = LinearGuard::new(
@@ -159,9 +158,9 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
         eprintln!("blaze-shell: avatar index exceeds {MAX_AVATAR_INDEX_BYTES} bytes");
         return;
     }
-    let tmp = dir.join("index.tsv.tmp");
-    if fs::write(&tmp, encoded.as_str()).is_ok() {
-        let _ = fs::rename(&tmp, dir.join("index.tsv"));
+    let path = dir.join("index.tsv");
+    if let Err(e) = crate::config::replace_cache(&path, encoded.as_str().as_bytes()) {
+        eprintln!("blaze-shell: cannot write {}: {e}", path.display());
     }
 }
 
@@ -514,7 +513,7 @@ fn fetch_avatar_bg(
             let now = now_unix_secs();
             guard.retain(|_, entry| now.saturating_sub(entry.fetched_secs) < AVATAR_OK_TTL_SECS);
             if guard.len() >= MAX_AVATAR_ENTRIES {
-                let oldest = guard.iter().min_by_key(|(_, entry)| entry.fetched_secs).map(|(k, _)| k.clone());
+                let oldest = guard.iter().min_by_key(|&(k, v)| (v.fetched_secs, k)).map(|(k, _)| k.clone());
                 if let Some(oldest) = oldest {
                     guard.remove(&oldest);
                 }

@@ -205,6 +205,23 @@ fn pty_reaper() -> io::Result<mpsc::SyncSender<c_int>> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("pty-wait".to_owned()).spawn(move || {
         if let Ok(pid) = receiver.recv() {
+            // Closing the master hangs up the terminal. A child that ignores
+            // SIGHUP must not keep the reaper blocked forever.
+            for _ in 0..20 {
+                if wait_child(pid, WNOHANG).is_some() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Err(error) = crate::signal_group(pid as u32, blaze_sys::posix::signal::SIGKILL) {
+                let _ = writeln!(io::stderr(), "blaze-shell: stopping PTY group {pid}: {error:?}");
+            }
+            // SAFETY: the worker exclusively owns this unreaped child. It may
+            // not yet have entered its own process group via setsid.
+            if unsafe { kill(pid, blaze_sys::posix::signal::SIGKILL) } < 0 {
+                let error = io::Error::last_os_error();
+                let _ = writeln!(io::stderr(), "blaze-shell: stopping PTY child {pid}: {error}");
+            }
             let _ = wait_child(pid, 0);
         }
     })?;

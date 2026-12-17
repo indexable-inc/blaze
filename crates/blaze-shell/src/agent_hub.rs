@@ -745,9 +745,13 @@ impl AgentHub {
         local.sort_by(|a, b| {
             status_rank(a.status)
                 .cmp(&status_rank(b.status))
-                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+                .then_with(|| match (a.cpu_pct.is_finite(), b.cpu_pct.is_finite()) {
+                    (true, true) => b.cpu_pct.total_cmp(&a.cpu_pct),
+                    (a_valid, b_valid) => b_valid.cmp(&a_valid),
+                })
                 .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         // 2. Confirmed online servers sorted by lowest RTT first, then alphabetically.
@@ -755,11 +759,12 @@ impl AgentHub {
             reach_sort_key(a.reachability)
                 .cmp(&reach_sort_key(b.reachability))
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         // 3. Probing & offline servers alphabetically.
-        probing.sort_by(|a, b| a.name.cmp(&b.name));
-        offline.sort_by(|a, b| a.name.cmp(&b.name));
+        probing.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        offline.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
         self.online_server_count = online.len();
         self.probing_server_count = probing.len();

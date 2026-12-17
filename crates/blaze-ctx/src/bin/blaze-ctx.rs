@@ -91,6 +91,7 @@ enum CtxError<'r> {
     NotUtf8(Path),
     Workspace(blaze_toml::Error),
     Cache { path: &'static str, error: CacheError<'static> },
+    InvalidIndex(CacheError<'static>),
     NoIndex { path: &'static str },
     DocNotFound { doc: &'r str, indexed: usize },
     Search(SearchError),
@@ -127,6 +128,7 @@ impl fmt::Display for CtxError<'_> {
             CtxError::Cache { path, error } => {
                 write!(f, "failed to load {path} ({error}); delete it and rebuild with `blaze-ctx index`")
             }
+            CtxError::InvalidIndex(error) => write!(f, "cannot publish {INDEX_REL_PATH}: {error}"),
             CtxError::NoIndex { path } => write!(f, "no index at {path}; run `blaze-ctx index` first"),
             CtxError::DocNotFound { doc, indexed } => {
                 write!(f, "document {doc:?} not found in index ({indexed} docs indexed)")
@@ -365,7 +367,7 @@ impl Run<'_> {
             // Nothing changed: the cache read above is the index; its length is the file's.
             Some((_, len)) if stats.reindexed == 0 && stats.removed == 0 => *len,
             Some(_) | None => {
-                let cbor = index.to_cbor();
+                let cbor = index.to_cache_cbor().map_err(CtxError::InvalidIndex)?;
                 // Derived data: replaced all at once for a reader, made again after a crash.
                 self.root
                     .publish(self.cx, &cache_path, Content::bytes(cbor.as_slice()), Durable::No)

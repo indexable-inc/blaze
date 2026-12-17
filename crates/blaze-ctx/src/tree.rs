@@ -763,6 +763,29 @@ impl<'a> CtxIndex<'a> {
         }
     }
 
+    fn validate_node_ids(
+        crates: &[CrateNode<'a>],
+        docs: &[DocNode<'a>],
+        notes: &[AgentNoteNode<'a>],
+        alloc: Alloc<'a>,
+    ) -> Result<(), CacheError<'a>> {
+        with alloc = alloc {
+            let ids = embedding_inputs(crates, docs, notes, alloc);
+            let node_count = crates.len().checked_add(docs.len()).and_then(|n| n.checked_add(notes.len()))
+                .ok_or_else(|| CacheError::Malformed(Text::from_str("node count overflow")))?;
+            if ids.len() != node_count {
+                return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
+            }
+            Ok(())
+        }
+    }
+
+    /// Reject ambiguous node identities before replacing an existing cache.
+    pub fn to_cache_cbor(&self) -> Result<Scratch<'a, u8>, CacheError<'a>> {
+        Self::validate_node_ids(self.crates.as_slice(), self.docs.as_slice(), self.notes.as_slice(), self.alloc)?;
+        Ok(self.to_cbor())
+    }
+
     /// Encodes this index into deterministic RFC 8949 CBOR bytes.
     pub fn to_cbor(&self) -> Scratch<'a, u8> {
         let encoded = blaze_cbor::to_vec_in(&self.to_value(self.alloc), self.alloc);
@@ -820,13 +843,7 @@ impl<'a> CtxIndex<'a> {
             for item in notes_raw {
                 notes.push(note_from_value(item)?);
             }
-            let ids = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
-            let node_count = crates.len().checked_add(docs.len()).and_then(|n| n.checked_add(notes.len()))
-                .ok_or_else(|| CacheError::Malformed(Text::from_str("node count overflow")))?;
-            if ids.len() != node_count {
-                return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
-            }
-            drop(ids);
+            Self::validate_node_ids(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc)?;
 
             let edges_raw = req_list(root, "edges")?;
             let mut edges = Scratch::with_capacity(edges_raw.len().min(MAX_CACHE_RESERVE));

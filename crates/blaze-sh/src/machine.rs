@@ -277,6 +277,7 @@ impl<'a> Machine<'a> {
             state: self.initial_state.fork(),
             answers: self.answers.as_slice(),
             answer_cursor: 0,
+            pending_requests: 1,
             emitted_streams: self.emitted_streams.as_slice(),
             stream_cursor: 0,
             fuel: self.fuel_limit,
@@ -297,8 +298,14 @@ impl<'a> Machine<'a> {
         // a catch block could take a different branch and consume the wrong answer.
         if matches!(&result, Err(Control::Need(_) | Control::Stream(_))) {
             let spent = u64::from(self.fuel_limit - eval.fuel);
-            if let Some(left) = self.replay_remaining.checked_sub(spent) {
-                self.replay_remaining = left;
+            // Each successful filesystem reply costs zero bytes. Each successive
+            // suspension replays this prefix plus one more unit per request.
+            // Check the entire batch before the first effect, but debit only this
+            // pass in case the host rejects an operand. n <= MAX_ANSWERS (4096).
+            let n = u64::from(eval.pending_requests);
+            let required = n * spent + n * (n - 1) / 2;
+            if required <= self.replay_remaining {
+                self.replay_remaining -= spent;
             } else {
                 result = Err(Control::Error(ShellError::new(
                     ErrorKind::Budget, Span::ZERO, "effect replay budget exhausted", alloc,
@@ -406,6 +413,7 @@ pub(crate) struct Evaluator<'a, 'm> {
     state: EngineState<'a>,
     answers: &'m [(Answer<'a>, i32, usize)],
     answer_cursor: usize,
+    pending_requests: u32,
     emitted_streams: &'m [usize],
     stream_cursor: usize,
     fuel: u32,
@@ -479,6 +487,21 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "table exceeds execution fuel", self.alloc))
         })?;
         self.charge(cells, span)
+    }
+
+    pub(crate) fn check_request_batch(&mut self, count: usize, span: Span) -> Result<(), Control<'a>> {
+        match u32::try_from(count) {
+            Ok(cost) if cost > 0 && cost <= self.fuel
+                && count <= MAX_ANSWERS.saturating_sub(self.answer_cursor) => {
+                if self.answer_cursor == self.answers.len() {
+                    self.pending_requests = cost;
+                }
+                Ok(())
+            }
+            Ok(_) | Err(_) => Err(Control::Error(ShellError::new(
+                ErrorKind::Budget, span, "filesystem batch exceeds request or fuel limit", self.alloc,
+            ))),
+        }
     }
 
     pub(crate) fn request(
