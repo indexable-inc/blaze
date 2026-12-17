@@ -113,6 +113,45 @@ pub(crate) fn is_vec_mask_ty(ty: Ty) -> Option<u32> {
     if matches!(lanes, 2 | 4 | 8 | 16 | 32 | 64) { Some(lanes) } else { None }
 }
 
+/// A sole immediate branch can read C directly. Require every use of the
+/// tuple to be an adjacent projection so no later tag use needs a register.
+pub(super) fn result_branch(view: &View<'_>, uses: &[u32], call: usize, lanes: usize) -> Option<u32> {
+    use blaze_lir::Op;
+    if !matches!(view.op(call), Op::Call | Op::CallIndirect) {
+        return None;
+    }
+    let mut next = call.checked_add(1)?;
+    let tag = if lanes == 1 {
+        call
+    } else {
+        let projections = *uses.get(call)?;
+        if !(1..=2).contains(&projections) {
+            return None;
+        }
+        let mut tag = None;
+        for _ in 0..projections {
+            if next >= view.len() || view.op(next) != Op::Project {
+                return None;
+            }
+            let mut operands = view.operands(next);
+            if operands.value().index() != call {
+                return None;
+            }
+            if operands.imm() == 1 && tag.replace(next).is_some() {
+                return None;
+            }
+            next = next.checked_add(1)?;
+        }
+        tag?
+    };
+    if uses.get(tag) != Some(&1) || next >= view.len() || view.op(next) != Op::Br
+        || view.operands(next).value().index() != tag
+    {
+        return None;
+    }
+    crate::scalar::u32_of(tag)
+}
+
 /// Visits every value operand read by `inst` (including block-edge arguments).
 pub(crate) fn for_each_use(view: &View<'_>, inst: usize, f: impl FnMut(u32)) {
     view.each_value(inst, f);

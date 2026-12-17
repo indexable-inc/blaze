@@ -1184,7 +1184,8 @@ fn tables(
                 if personality_at.is_none() {
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
-                crate::bytes::pad(&mut except, 4).ok_or(ExportError::TooLarge { what: "except_tab padding", len: u64::MAX })?;
+                crate::bytes::pad(&mut except, 4, ExportError::TooLarge { what: "except_tab padding", len: u64::MAX },
+                    |cause| ExportError::Allocation { what: "except_tab padding", cause })?;
                 let offset = u64_of(except.len(), "except_tab offset")?;
                 let lsda_len = lsda_table_len(&c.unwind);
                 let base = except.len();

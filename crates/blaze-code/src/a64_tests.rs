@@ -9,6 +9,7 @@ use crate::a64::{
     expect, is_ret, is_terminator, ldp, ldp_post, ldr_literal, ldr_lo12, lo12, mov, mov_sp,
     mov_u64_fixed, mov_u64_fixed_value, movk, movk_w, movn, movz, movz_w, ret, stp, stp_pre, up,
 };
+use crate::image::ImageError;
 use crate::record::Symbol;
 
 const X0: Reg = Reg::new(0);
@@ -111,7 +112,15 @@ fn image_distances_are_linear_across_the_sign_bit() {
     for (pc, to) in [(split - 4, split), (split, split - 4)] {
         assert_eq!(bl(pc, to, symbol).map(|word| bl_target(word, pc)), Ok(Some(to)));
     }
-    assert!(bl(0, u64::MAX - 3, symbol).is_err());
+    let to = u64::MAX - 3;
+    assert_eq!(
+        bl(0, to, symbol),
+        Err(ImageError::A64Reach { symbol, cause: OutOfReach { what: "bl (128 MiB)", from: 0, to } })
+    );
+    assert_eq!(
+        crate::a64::adrp(ADRP.1, 0, to, symbol),
+        Err(ImageError::A64Reach { symbol, cause: OutOfReach { what: crate::a64::ADRP_REACH, from: 0, to } })
+    );
     assert!(b(u64::MAX - 3, 0).is_err());
     assert!(adr(X0, 0, u64::MAX).is_err());
     assert_eq!(bl_target(0x97ff_ffff, 0), None);

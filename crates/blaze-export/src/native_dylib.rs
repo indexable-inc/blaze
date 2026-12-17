@@ -17,7 +17,7 @@
 //!     Runner { what: &'static str, error: crate::RunnerError },
 //!     IncompleteWorker { what: &'static str },
 //!     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
-//!     Identifier { len: usize },                      // not 64 lowercase hex digits
+//!     Identifier { len: usize, cause: blaze_hex::DecodeError },                      // not 64 lowercase hex digits
 //!     TlsRelocs { count: usize },                     // ELF TLS relocations in a Mach-O image
 //!     Shape { what: &'static str, at: u64 },          // the image breaks a promise of image.rs
 //!     HeaderRoom { need: u64, room: u64 },
@@ -97,7 +97,7 @@ pub enum DylibError<'a> {
     /// Integer conversion for a Mach-O field, with its image address when known.
     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
     /// The identifier is not a record id's 64 lowercase hex digits (NATIVE.md 3.10).
-    Identifier { len: usize },
+    Identifier { len: usize, cause: blaze_hex::DecodeError },
     /// The image carries ELF TLS relocations, which Mach-O has no form for (NATIVE.md 3.6).
     TlsRelocs { count: usize },
     /// The image breaks a promise image.rs makes (`what`), at image address `at`.
@@ -172,9 +172,8 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     if image.platform != Platform::MacosArm64 {
         return Err(DylibError::NotMac);
     }
-    if blaze_hex::decode_lower_array::<32>(identifier.as_bytes()).is_err() {
-        return Err(DylibError::Identifier { len: identifier.len() });
-    }
+    blaze_hex::decode_lower_array::<32>(identifier.as_bytes())
+        .map_err(|cause| DylibError::Identifier { len: identifier.len(), cause })?;
     if !image.tls.is_empty() {
         return Err(DylibError::TlsRelocs { count: image.tls.len() });
     }
@@ -381,13 +380,16 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let mut link = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let link_at = |len: usize| file_end.checked_add(usize_to_u64(len)).ok_or(shape("__LINKEDIT file offset overflows", file_end));
     link.try_extend_from_slice(&blob).map_err(DylibError::Alloc)?;
-    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
+    bytes::pad(&mut link, 8, shape("cannot pad __LINKEDIT", file_end),
+        DylibError::Alloc)?;
     let trie_at = link_at(link.len())?;
     link.try_extend_from_slice(&trie).map_err(DylibError::Alloc)?;
-    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
+    bytes::pad(&mut link, 8, shape("cannot pad __LINKEDIT", file_end),
+        DylibError::Alloc)?;
     let starts_at = link_at(link.len())?;
     link.try_push(0).map_err(|e| DylibError::Alloc(e.why))?; // function starts: none (the terminating zero)
-    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
+    bytes::pad(&mut link, 8, shape("cannot pad __LINKEDIT", file_end),
+        DylibError::Alloc)?;
     let symtab_at = link_at(link.len())?;
     let starts_len = symtab_at.checked_sub(starts_at).ok_or(shape("function starts length underflows", starts_at))?;
     let sym_bytes = image.exports.len().checked_mul(16)
@@ -420,9 +422,11 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         link.extend_from_slice(name);
         link.try_push(0).map_err(|e| DylibError::Alloc(e.why))?;
     }
-    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
+    bytes::pad(&mut link, 8, shape("cannot pad __LINKEDIT", file_end),
+        DylibError::Alloc)?;
     let strtab_len = link_at(link.len())?.checked_sub(strtab_at).ok_or(shape("string table length underflows", strtab_at))?;
-    bytes::pad(&mut link, sign::ALIGNMENT).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
+    bytes::pad(&mut link, sign::ALIGNMENT, shape("cannot pad __LINKEDIT", file_end),
+        DylibError::Alloc)?;
     let code_limit = link_at(link.len())?;
     let sig_len = sign::len(identifier, code_limit);
     let file_size = code_limit.checked_add(sig_len).ok_or(shape("signed file size overflows", code_limit))?;

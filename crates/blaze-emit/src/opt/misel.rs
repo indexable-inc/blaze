@@ -57,7 +57,7 @@ use super::layout::{
     BlockLayout, compute_block_layout, compute_block_layout_with_bpg2,
     compute_block_layout_with_pgo, compute_fast_block_layout,
 };
-use super::lir_helpers::{for_each_succ, for_each_use};
+use super::lir_helpers::{for_each_succ, for_each_use, result_branch};
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, EncodedMFunc, FpAluOp, LocalStubKind, LogicalKind, MBlock,
     MCond, MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNoteKind, MOp, MReg,
@@ -465,7 +465,7 @@ pub fn emit_tpde_stream_a64<'a>(
     let mut next_unreach = 0u32;
     // The pair's LIR id holds its low word. Only field-one projections
     // consume the separate CSET result. Count these before allocating either.
-    let mut overflow_flags = guard_scratch(cap::Vec::<(u32, Option<VReg>)>::new(), alloc);
+    let mut pair_flags = guard_scratch(cap::Vec::<(u32, Option<VReg>)>::new(), alloc);
     for inst in 0..n_insts {
         let op = view.op(inst);
         let mut o = view.operands(inst);
@@ -473,12 +473,12 @@ pub fn emit_tpde_stream_a64<'a>(
             .ok_or_else(|| refuse_fast(inst, "missing projection liveness"))? != NONE_U32 {
             let pair = o.value().index();
             if o.imm() == 1 {
-                if overflow_flags.is_empty() {
-                    with alloc = alloc { overflow_flags.0.resize(n_insts, (0, None)); }
+                if pair_flags.is_empty() {
+                    with alloc = alloc { pair_flags.0.resize(n_insts, (0, None)); }
                 }
-                let (flags, _) = overflow_flags.as_mut_slice().get_mut(pair)
-                    .ok_or_else(|| refuse_fast(inst, "missing overflow pair"))?;
-                *flags = flags.checked_add(1).ok_or_else(|| refuse_fast(inst, "overflow projection count exceeds u32"))?;
+                let (flags, _) = pair_flags.as_mut_slice().get_mut(pair)
+                    .ok_or_else(|| refuse_fast(inst, "missing projected pair"))?;
+                *flags = flags.checked_add(1).ok_or_else(|| refuse_fast(inst, "flag projection count exceeds u32"))?;
                 let uses = plan.use_count.get_mut(pair)
                     .ok_or_else(|| refuse_fast(inst, "missing pair use count"))?;
                 *uses = uses.checked_sub(1).ok_or_else(|| refuse_fast(inst, "pair use count underflow"))?;
@@ -628,6 +628,7 @@ pub fn emit_tpde_stream_a64<'a>(
     //    zero-extended immediately to establish the SSA narrow invariant.
     let entry_loops = at(block_preds.as_slice(), 0, 0) > 0;
     let entry_sig = view.sig(SigId(view.head.sig));
+    let entry_carry = Conv::from_byte(entry_sig.conv) == Some(Conv::BlazeResult);
     let mut entry_abi = AbiWalk::new(machine.os, false);
     for (param_inst, param) in view.params(Block(0)).zip(entry_sig.params) {
         let plan = entry_abi.next_param(param, view.param_facts)
@@ -689,8 +690,9 @@ pub fn emit_tpde_stream_a64<'a>(
         };
         sink.begin_block(at(mblocks.as_slice(), bi, MBlock(0)), align_block(bi))?;
 
+        let mut carry_branch = None;
         for inst in view.block(Block(b_u32)) {
-            if at(fused_cmp.as_slice(), inst, 0) != 0 {
+            if at(fused_cmp.as_slice(), inst, 0) != 0 || carry_branch.is_some_and(|tag| to_idx(tag) == inst) {
                 continue;
             }
             let op = view.op(inst);
@@ -837,7 +839,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
                     let arith = scalar_add_sub_op(MReg::V(dst), (ar, br), None, wide, sub, true);
                     let vf = emit_scalar_flag_def(&mut sink, &mut dummy_vflag, arith)?;
-                    if let Some((uses, flag)) = overflow_flags.as_mut_slice().get_mut(inst).filter(|pair| pair.0 != 0) {
+                    if let Some((uses, flag)) = pair_flags.as_mut_slice().get_mut(inst).filter(|pair| pair.0 != 0) {
                         let cond = if op == Op::UaddOverflow {
                             MCond::Hs
                         } else if op == Op::UsubOverflow {
@@ -856,8 +858,8 @@ pub fn emit_tpde_stream_a64<'a>(
                     let src = if o.imm() == 0 {
                         VReg(pair.0)
                     } else {
-                        overflow_flags.as_slice().get(pair.index()).and_then(|row| row.1)
-                            .ok_or_else(|| refuse_fast(inst, "missing TPDE overflow flag"))?
+                        pair_flags.as_slice().get(pair.index()).and_then(|row| row.1)
+                            .ok_or_else(|| refuse_fast(inst, "missing TPDE pair flag"))?
                     };
                     emit_plain(&mut sink, MOp::Mov { dst: MReg::V(dst), src: MReg::V(src), wide: true })?;
                 }
@@ -1127,8 +1129,12 @@ pub fn emit_tpde_stream_a64<'a>(
                         }
                     }
 
-                    if !res_ty.is_none() {
-                        let ret_bits = int_bits(res_ty);
+                    let carry = Conv::from_byte(sig.conv) == Some(Conv::BlazeResult);
+                    if carry {
+                        carry_branch = result_branch(&view, use_count.as_slice(), inst, sig.rets.len());
+                    }
+                    if let Some(ret) = sig.rets.first().filter(|_| !carry || sig.rets.len() == 2) {
+                        let ret_bits = int_bits(Ty(ret.ty));
                         let src = MReg::p(PReg::X0);
                         if ret_bits == 64 {
                             sink.emit_inst(
@@ -1138,6 +1144,15 @@ pub fn emit_tpde_stream_a64<'a>(
                             )?;
                         } else {
                             emit_narrow_copy(&mut sink, dst, src, ret_bits)?;
+                        }
+                    }
+                    if carry && carry_branch.is_none() {
+                        if sig.rets.len() == 1 {
+                            emit_cset_sink(&mut sink, dst, dummy_vflag, MCond::Hs)?;
+                        } else if let Some((uses, flag)) = pair_flags.as_mut_slice().get_mut(inst).filter(|pair| pair.0 != 0) {
+                            let temp = sink.alloc_temp_vreg(VRegClass::Gpr32, *uses);
+                            emit_cset_sink(&mut sink, temp, dummy_vflag, MCond::Hs)?;
+                            *flag = Some(temp);
                         }
                     }
                 }
@@ -1173,7 +1188,10 @@ pub fn emit_tpde_stream_a64<'a>(
                             (false, then_eff, Some(else_eff))
                         };
 
-                    if at(fused_cmp.as_slice(), cond_val.index(), 0) != 0 {
+                    if carry_branch == Some(cond_val.0) {
+                        let cond = if invert_dir { MCond::Lo } else { MCond::Hs };
+                        sink.emit_inst(MOp::BCond { cond, target: branch_target }, MInstFlags::TERMINATOR, &[])?;
+                    } else if at(fused_cmp.as_slice(), cond_val.index(), 0) != 0 {
                         let mut co = view.operands(cond_val.index());
                         let ic = co.int_cond();
                         let ic = if invert_dir { ic.invert() } else { ic };
@@ -1255,7 +1273,13 @@ pub fn emit_tpde_stream_a64<'a>(
 
                 Op::Return => {
                     let vals = o.values();
-                    if let Some((rv, ret)) = vals.iter().zip(entry_sig.rets).next() {
+                    if entry_carry {
+                        let flag = vals.iter().last().ok_or_else(|| refuse_fast(inst, "missing result carry"))?;
+                        let constant = at(const_u64.as_slice(), flag.index(), None);
+                        let tag = if constant.is_some() { MReg::XZR } else { get_val(&mut sink, flag, false)? };
+                        sink.emit_inst(result_carry_op(tag, constant), MInstFlags::PINNED, &[])?;
+                    }
+                    if let Some((rv, ret)) = vals.iter().zip(entry_sig.rets).next().filter(|_| !entry_carry || vals.len() == 2) {
                         let sr = outgoing(&mut sink, rv, ret)?;
                         sink.emit_inst(
                             MOp::Mov { dst: MReg::p(PReg::X0), src: sr, wide: true },
@@ -2125,6 +2149,8 @@ fn emit_parallel_copy(mfunc: &mut MFunc<'_>, pairs: &[(MReg, MReg)]) -> Result<(
     Ok(())
 }
 
+/// Returns whether the admitted signature uses carry. At call sites, check arity
+/// first so the parameter walk is bounded by that call's operand count.
 fn check_sig_c_abi(
     view: &View<'_>,
     sig_rec: SigRec,
@@ -2135,9 +2161,11 @@ fn check_sig_c_abi(
     internal_fast: bool,
     site: SigSite,
     inst: Option<usize>,
-) -> Result<(), TierError> {
-    if Conv::from_byte(sig_rec.conv) != Some(Conv::C) {
-        return Err(refuse(inst, "calling convention other than Conv::C"));
+) -> Result<bool, TierError> {
+    let sig = blaze_lir::func::Sig { conv: sig_rec.conv, bits: sig_rec.bits, params, rets };
+    let carry = sig.is_blaze_result();
+    if Conv::from_byte(sig.conv) != Some(Conv::C) && (internal_fast || !carry) {
+        return Err(refuse(inst, "unsupported AArch64 calling convention or result shape"));
     }
     if (sig_rec.bits & SigRec::VARIADIC) != 0 {
         match site {
@@ -2158,6 +2186,7 @@ fn check_sig_c_abi(
         }
     }
     walk.check_areas().map_err(|err| TierError::TooLarge { tier: TIER, what: err.why() })?;
+    let rets = sig.register_returns(carry);
     if rets.len() > max_rets {
         return Err(refuse(inst, "more than supported direct return values"));
     }
@@ -2185,7 +2214,7 @@ fn check_sig_c_abi(
             return Err(refuse(inst, "unsupported return type"));
         }
     }
-    Ok(())
+    Ok(carry)
 }
 
 /// Decodes an AArch64 hardware CRC32 / CRC32C target intrinsic name into
@@ -2334,7 +2363,7 @@ pub(crate) fn check_misel_subset(
         return Err(refuse(None, "missing function signature"));
     };
     let fn_sig = view.sig(SigId(view.head.sig));
-    check_sig_c_abi(
+    let entry_carry = check_sig_c_abi(
         view,
         fn_sig_rec,
         fn_sig.params,
@@ -2345,6 +2374,9 @@ pub(crate) fn check_misel_subset(
         SigSite::Definition,
         None,
     )?;
+    if entry_carry && (opts.preserve_all_cold || opts.sfi.is_some()) {
+        return Err(refuse(None, "BlazeResult requires an uninstrumented platform frame"));
+    }
 
     let mut has_landing_blocks = false;
     for b in 0..view.blocks() {
@@ -2974,12 +3006,13 @@ pub(crate) fn check_misel_subset(
                 };
                 let sig = view.sig(sig_id);
                 let site = if tail { SigSite::TailCall } else { SigSite::Call };
-                check_sig_c_abi(
-                    view, sig_rec, sig.params, sig.rets, machine.os, 16, call_fast, site, Some(inst),
-                )?;
-                // check_sig_c_abi rejects variadic tail calls.
                 let variadic = (sig_rec.bits & SigRec::VARIADIC) != 0;
                 require(args.len() == sig.params.len() || (variadic && args.len() > sig.params.len()), bad_count)?;
+                let carry = check_sig_c_abi(
+                    view, sig_rec, sig.params, sig.rets, machine.os, 16, call_fast, site, Some(inst),
+                )?;
+                require(opts.sfi.is_none() || !carry, "BlazeResult across SFI boundary")?;
+                // check_sig_c_abi rejects variadic tail calls.
                 if variadic {
                     let _ = plan_variadic_args(view, sig.params, args, machine.os, inst)?;
                 }
@@ -2989,7 +3022,7 @@ pub(crate) fn check_misel_subset(
                     } else {
                         "tail_call return signature mismatch"
                     };
-                    let rets_match = sig.rets.len() == fn_sig.rets.len()
+                    let rets_match = carry == entry_carry && sig.rets.len() == fn_sig.rets.len()
                         && sig.rets.iter().zip(fn_sig.rets.iter())
                             .all(|(a, b)| a.ty == b.ty && a.kind == b.kind && a.ext == b.ext);
                     require(rets_match, bad_ret)?;
@@ -4918,6 +4951,16 @@ fn emit_cset_sink<'a, S: MInstSink<'a>>(
 /// Shared `cset dst, cond` from virtual flag `vflag`.
 pub(super) fn emit_cset_raw(mfunc: &mut MFunc<'_>, dst: VReg, vflag: u32, cond: MCond) {
     let Ok(()) = emit_cset_sink(&mut MFuncRefSink::new(mfunc), dst, vflag, cond);
+}
+
+/// TST clears C, CMP of equal registers sets it. A dynamic tag must be a real
+/// GPR because CMP immediate interprets register 31 as SP.
+pub(super) fn result_carry_op(tag: MReg, constant: Option<u64>) -> MOp {
+    match constant {
+        Some(0) => MOp::TstReg { rn: MReg::XZR, rm: MReg::XZR, wide: false },
+        Some(_) => MOp::CmpReg { rn: MReg::XZR, rm: MReg::XZR, shift: None, wide: false },
+        None => MOp::CmpImm { rn: tag, imm12: 1, shift12: false, wide: false },
+    }
 }
 
 // Partial vectors still need Q registers for lane inserts and table lookups.
@@ -7050,6 +7093,7 @@ fn tls_mask_word(mfunc: &mut MFunc<'_>, rn: MReg, imm: u64) -> MReg {
 
 struct Selector<'a, 'v, 's, 'id> {
     view: &'v View<'v>,
+    entry_carry: bool,
     names: &'v dyn Names,
     opts: MIseOpts<'v>,
     alloc: Alloc<'a>,
@@ -9512,8 +9556,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 scratch_pairs.0.clear();
                 let mut gpr_r: u8 = 0;
                 let mut fp_r: u8 = 0;
-                let rets = self.view.sig(SigId(self.view.head.sig)).rets;
-                for (rv, ret) in vals.iter().zip(rets) {
+                let sig = self.view.sig(SigId(self.view.head.sig));
+                let mut carry_op = None;
+                for (field, (rv, ret)) in vals.iter().zip(sig.rets).enumerate() {
+                    if self.entry_carry && field + 1 == sig.rets.len() {
+                        let constant = self.const_u64(rv);
+                        let tag = if constant.is_some() { MReg::XZR } else { self.get_val(rv, false) };
+                        carry_op = Some(result_carry_op(tag, constant));
+                        continue;
+                    }
                     let ty = self.view.ty(rv);
                     if ty == Ty::I128 {
                         let (lo, hi) = self.get_i128_pair(rv, true);
@@ -9532,6 +9583,10 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(gpr_r), sr)); }
                         gpr_r += 1;
                     }
+                }
+                if let Some(op) = carry_op {
+                    // Consume the tag before assigning X0. Copies and restores preserve NZCV.
+                    self.push_op(op, MInstFlags::PINNED);
                 }
                 if !scratch_pairs.is_empty() {
                     emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
@@ -11093,13 +11148,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
 
         // 5. Copy return value(s) from `X0..X7` / `V0..V7` into SSA destination `VReg`(s).
+        let carry = Conv::from_byte(sig.conv) == Some(Conv::BlazeResult);
         if sig.rets.len() >= 2 {
             scratch_pairs.0.clear();
             let mut post_narrow: [(VReg, VReg, u32); 8] = [(VReg(0), VReg(0), 64); 8];
             let mut n_narrow = 0usize;
             let mut gpr_r: u8 = 0;
             let mut fp_r: u8 = 0;
-            for (field, r) in sig.rets.iter().enumerate() {
+            for (field, r) in sig.register_returns(carry).iter().enumerate() {
                 let ty = Ty(r.ty);
                 let Some(dst_id) = self.get_or_alloc_call_ret_vreg(inst, field) else {
                     return Err(refuse(Some(inst), "multi-return call vreg allocation failed"));
@@ -11136,6 +11192,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     self.emit_narrow_mask(MReg::V(dst_v), MReg::V(raw_v), bits);
                 }
             }
+        } else if carry {
+            // A void Ok has only the carry result, captured below.
         } else if res_ty == Ty::I128 {
             let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
             scratch_pairs.0.clear();
@@ -11160,6 +11218,26 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         MInstFlags::NONE,
                     );
                 }
+            }
+        }
+
+        if carry {
+            // Copy X0 before allocating a destination for CSET. The parallel copy
+            // and narrow masks above preserve NZCV. Track the BL/BLR dependency
+            // so scheduling cannot insert an intervening flag writer.
+            let vflag = self.next_vflag;
+            self.next_vflag = vflag.saturating_add(1);
+            self.mfunc.set_vflag_def(call_mi, vflag);
+            if let Some(lir_cmp) = result_branch(self.view, self.inst_sel.use_counts(), inst, sig.rets.len()) {
+                self.live_cmp = Some(LiveCmp { lir_cmp, vflag, cond: MCond::Hs, int_cmp: None });
+            } else {
+                let dst = if sig.rets.len() == 1 {
+                    self.alloc_res_vreg(inst, Ty::I1)
+                } else {
+                    VReg(self.get_or_alloc_call_ret_vreg(inst, 1)
+                        .ok_or_else(|| refuse(Some(inst), "missing BlazeResult carry projection"))?)
+                };
+                emit_cset_raw(&mut self.mfunc, dst, vflag, MCond::Hs);
             }
         }
 
@@ -12429,12 +12507,13 @@ fn select_mfunc_ssa<'a>(
 
     // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
     let fn_sig = view.sig(SigId(view.head.sig));
+    let entry_carry = Conv::from_byte(fn_sig.conv) == Some(Conv::BlazeResult);
     let mut ret_gpr_mask: u32 = 0;
     let mut ret_fp_mask: u32 = 0;
     {
         let mut gr: u8 = 0;
         let mut fr: u8 = 0;
-        for r in fn_sig.rets {
+        for r in fn_sig.register_returns(entry_carry) {
             let ty = Ty(r.ty);
             if ty == Ty::I128 {
                 ret_gpr_mask |= (1u32 << u32::from(gr)) | (1u32 << u32::from(gr + 1));
@@ -12531,6 +12610,7 @@ fn select_mfunc_ssa<'a>(
 
     let mut sel = Selector {
         view,
+        entry_carry,
         names,
         opts,
         alloc,
@@ -13585,8 +13665,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         };
         let final_clobbers = clobbers(canonical_saved_gpr_mask, if preserve_all_cold { saved_fp_mask } else { d_regs });
         let frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
-        let layout = FrameLayout::framed(frame, local_bytes, most_slot_align.saturating_sub(16))
-            .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?;
+        let layout = FrameLayout::framed(frame, local_bytes, most_slot_align.saturating_sub(16))?;
         (layout, local_bytes, final_clobbers)
     } else {
         let fp_save_size = if preserve_all_cold { MemSize::Q128 } else { MemSize::D64 };
@@ -14737,6 +14816,102 @@ mod tests {
             internal_fast_calls: &[],
             fast_mode: false,
             sfi: None,
+        }
+    }
+
+    #[test]
+    fn blaze_result_returns_carry_without_a_tag_register() {
+        use crate::enc::{ZR, ands, cmp, sf};
+
+        let alloc = test_alloc();
+        for with_ok in [false, true] {
+            for is_err in [false, true] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let flag = Param::of(Ty::I1);
+                let returns = [Param::of(Ty::I32), flag];
+                let sig = b.sig(Conv::BlazeResult, Variadic::No, &[Param::of(Ty::PTR)],
+                    if with_ok { &returns } else { core::slice::from_ref(&flag) });
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let cold = b.param(Ty::PTR);
+                let tag = b.iconst(Ty::I1, u128::from(is_err));
+                if is_err {
+                    let payload = b.iconst(Ty::I64, 17);
+                    b.store(Flags::NONE, payload, cold, 4088, MemAttrs::aligned(3));
+                }
+                if with_ok {
+                    let ok = b.iconst(Ty::I32, 42);
+                    b.ret(&[ok, tag]);
+                } else {
+                    b.ret(&[tag]);
+                }
+                let f = must_ok(b.finish_checked());
+                let verified = must_ok(verify(f.view()));
+                let (code, _, _) = must_ok(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc));
+                let expected = sf(false, if is_err { cmp(ZR, ZR) } else { ands(ZR, ZR, ZR) });
+                assert!(code.code.chunks_exact(4).any(|word| word == expected.to_le_bytes()));
+                if !with_ok && !is_err {
+                    assert_eq!(code.code.len(), 8, "void success only clears C and returns");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_result_caller_branches_on_carry_or_captures_it() {
+        use super::{MCond, MOp};
+
+        let alloc = test_alloc();
+        for branch in [false, true] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I1)]);
+            let callee = b.sig(Conv::BlazeResult, Variadic::No, &[Param::of(Ty::PTR)],
+                &[Param::of(Ty::I32), Param::of(Ty::I1)]);
+            b.set_signature(sig);
+            let slot = b.slot(4096, 3, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let target = b.param(Ty::PTR);
+            let ptr = b.slot_addr(slot);
+            let result = b.call_indirect(Flags::NONE, target, callee, &[ptr]);
+            let tag = b.project(result, 1);
+            if branch {
+                let err = b.create_block(BlockKind::Cold);
+                let ok = b.create_block(BlockKind::Normal);
+                b.br(Flags::NONE, tag, (err, &[]), (ok, &[]));
+                b.begin(err);
+                let one = b.iconst(Ty::I1, 1);
+                b.ret(&[one]);
+                b.begin(ok);
+                let zero = b.iconst(Ty::I1, 0);
+                b.ret(&[zero]);
+            } else {
+                b.ret(&[tag]);
+            }
+            let f = must_ok(b.finish_checked());
+            let verified = must_ok(verify(f.view()));
+            let view = verified.view();
+            let layout = super::compute_block_layout(&view, alloc);
+            let sel = must_ok(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc));
+            let ops = sel.mfunc.ops.as_slice();
+            assert_eq!(ops.iter().any(|op| matches!(op, MOp::BCond { cond: MCond::Hs, .. })), branch);
+            assert_eq!(ops.iter().any(|op| matches!(op, MOp::Csinc { cond: MCond::Lo, .. })), !branch);
+            let (emitted, _, _) = must_ok(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc));
+            assert!(!emitted.code.is_empty());
+            let (stream, _) = must_ok(super::emit_tpde_stream_a64(
+                verified, &NoNames, MAC_ARM64, CallMode::GotSlot, alloc,
+            ));
+            let mut reads_carry = false;
+            let mut branches_on_carry = false;
+            for bytes in stream.code.chunks_exact(4) {
+                let word = u32::from_le_bytes(must_ok(bytes.try_into()));
+                reads_carry |= word & !31 == crate::enc::sf(false, crate::enc::cset(0, crate::enc::Cond::Hs));
+                // B.HS or B.LO depending on which successor falls through.
+                branches_on_carry |= word & 0xff00_001e == crate::enc::b_cond(crate::enc::Cond::Hs, 0);
+            }
+            assert_eq!(reads_carry, !branch);
+            assert_eq!(branches_on_carry, branch);
         }
     }
 

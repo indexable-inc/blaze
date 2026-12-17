@@ -507,10 +507,14 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         meta.extend_from_slice(&elf::rela(r.at, r.info, u64::from_le_bytes(r.addend.to_le_bytes())));
     }
     let rela_len = usize_to_u64(meta.len());
-    bytes::pad(&mut meta, 8).ok_or(shape("ELF metadata alignment", usize_to_u64(meta.len())))?;
+    let invalid = shape("ELF metadata alignment", usize_to_u64(meta.len()));
+    bytes::pad(&mut meta, 8, invalid,
+        SoError::Alloc)?;
     let hash_at = usize_to_u64(meta.len());
     meta.extend_from_slice(&hash);
-    bytes::pad(&mut meta, 8).ok_or(shape("ELF metadata alignment", usize_to_u64(meta.len())))?;
+    let invalid = shape("ELF metadata alignment", usize_to_u64(meta.len()));
+    bytes::pad(&mut meta, 8, invalid,
+        SoError::Alloc)?;
     let dynsym_at = usize_to_u64(meta.len());
     meta.extend_from_slice(&dynsym);
     let dynstr_at = usize_to_u64(meta.len());

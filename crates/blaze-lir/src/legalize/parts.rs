@@ -40,12 +40,10 @@ fn partition(target: &dyn VectorTarget, ty: Ty) -> Ty {
 }
 
 impl Out<'_, '_, '_> {
-    pub(super) fn plan(&mut self, target: &dyn VectorTarget) {
+    pub(super) fn plan(&mut self, target: &dyn VectorTarget) -> Result<(), LegalizeError> {
         let view = self.view;
-        if self.parts.try_reserve_exact(view.len()).is_err() {
-            self.bad_layout = Some("unable to reserve the vector partition plan");
-            return;
-        }
+        self.parts.try_reserve_exact(view.len())
+            .map_err(|cause| LegalizeError::allocation("vector partition plan", cause))?;
         // Borrow the empty output type column to query the actual selector with
         // candidate operand AND result types. No speculative instructions or copies.
         for &bits in view.tys {
@@ -99,8 +97,7 @@ impl Out<'_, '_, '_> {
                 keep &= input.is_vector() && (target.packable(input) || self.kept(crate::index(v)));
             });
             let Some(plan) = self.parts.get_mut(i) else {
-                self.bad_layout = Some("missing instruction in the vector partition plan");
-                return;
+                return Err(self.refuse(i, "missing instruction in the vector partition plan"));
             };
             plan.keep = keep;
             if matches!(op, Op::Jump | Op::Br | Op::Switch) {
@@ -130,6 +127,7 @@ impl Out<'_, '_, '_> {
                 });
             }
         }
+        Ok(())
     }
 
     pub(super) fn kept(&self, inst: usize) -> bool {

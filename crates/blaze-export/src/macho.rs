@@ -515,7 +515,8 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     for _ in 0..7 {
         bytes::u32(&mut blob, 0);
     }
-    bytes::pad(&mut blob, 8).ok_or(alignment)?;
+    bytes::pad(&mut blob, 8, ChainError::Format(alignment),
+        |cause| ChainError::Allocation { what: "chained fixups padding", cause })?;
     let starts_at = blob.len();
     let segs_len = u32::try_from(segs.len()).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained segment count", len: usize_to_u64(segs.len()), at: None })?;
     bytes::u32(&mut blob, segs_len);
@@ -637,9 +638,11 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     LinearGuard::dismiss(seg_splits).free();
 
     match rows {
-        ImportRows::Plain => bytes::pad(&mut blob, 4).ok_or(alignment)?,
+        ImportRows::Plain => bytes::pad(&mut blob, 4, ChainError::Format(alignment),
+            |cause| ChainError::Allocation { what: "chained fixups padding", cause })?,
         #[cfg(feature = "native")]
-        ImportRows::Addend64 => bytes::pad(&mut blob, 8).ok_or(alignment)?,
+        ImportRows::Addend64 => bytes::pad(&mut blob, 8, ChainError::Format(alignment),
+            |cause| ChainError::Allocation { what: "chained fixups padding", cause })?,
     }
     let imports_at = blob.len();
     let mut name_at = 0u64;
@@ -1562,7 +1565,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let link_off = file_end;
     let fixups_at = u64_of(link.len(), "fixups offset")?;
     link.extend_from_slice(&fixups_blob);
-    bytes::pad(&mut link, 8).ok_or(ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX })?;
+    bytes::pad(&mut link, 8, ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX },
+        |cause| ExportError::Allocation { what: "__LINKEDIT padding", cause })?;
     let (trie_at, trie_len) = if is_dylib {
         let mut trie_entries = LinearGuard::new(CapVec::try_with_capacity(dylib_exports.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O tables", cause })?, move |v| v.drop_with(alloc));
         for exp in dylib_exports {
@@ -1578,7 +1582,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let at = u64_of(link.len(), "exports trie offset")?;
         let len = u64_of(trie.len(), "exports trie length")?;
         link.extend_from_slice(&trie);
-        bytes::pad(&mut link, 8).ok_or(ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX })?;
+        bytes::pad(&mut link, 8, ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX },
+            |cause| ExportError::Allocation { what: "__LINKEDIT padding", cause })?;
         (at, len)
     } else {
         (0u64, 0u64)
@@ -1596,7 +1601,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         last = home;
     }
     link.push(0);
-    bytes::pad(&mut link, 8).ok_or(ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX })?;
+    bytes::pad(&mut link, 8, ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX },
+        |cause| ExportError::Allocation { what: "__LINKEDIT padding", cause })?;
     let starts_len = u64_of(link.len(), "function starts end")? - starts_at;
     let symtab_at = u64_of(link.len(), "the Mach-O symbol table offset")?;
     // Parallelize `sanitized_info` scans over `symbol_names`, then build a deterministic O(1)
@@ -1859,9 +1865,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if str_pos != link.len() {
         return Err(bad_table);
     }
-    bytes::pad(&mut link, 8).ok_or(ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX })?;
+    bytes::pad(&mut link, 8, ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX },
+        |cause| ExportError::Allocation { what: "__LINKEDIT padding", cause })?;
     let strtab_len = u64_of(link.len(), "the Mach-O string table size")? - strtab_at;
-    bytes::pad(&mut link, sign::ALIGNMENT).ok_or(ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX })?;
+    bytes::pad(&mut link, sign::ALIGNMENT, ExportError::TooLarge { what: "__LINKEDIT alignment", len: u64::MAX },
+        |cause| ExportError::Allocation { what: "__LINKEDIT padding", cause })?;
     let link_pre_sig = u64_of(link.len(), "__LINKEDIT")?;
     let code_limit = link_off.checked_add(link_pre_sig).ok_or(ExportError::TooLarge {
         what: "the Mach-O pre-signature size", len: u64::MAX,

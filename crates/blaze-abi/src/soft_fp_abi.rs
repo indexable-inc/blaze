@@ -31,6 +31,8 @@ pub fn has_scalar_soft_fp(view: &View<'_>) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbiLocation {
+    /// NZCV.C on AArch64 or CF on x86-64.
+    Carry,
     /// Architectural register number, including SysV's nonconsecutive GPRs.
     Gpr(u8),
     GprPair(u8, u8),
@@ -435,21 +437,29 @@ impl<'a> DropWith<Alloc<'a>> for SoftFpPlan {
 /// legalizer owns rewriting SSA and recording the routines it actually emits.
 pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp16: bool) -> SoftFpPlan using alloc: Alloc<'_> {
     let sig = view.sig(SigId(view.head.sig));
+    let carry = sig.is_blaze_result();
     let compatible = match Conv::from_byte(sig.conv) {
         Some(Conv::C) => true,
         Some(Conv::Aapcs) => matches!(target, FpAbiTarget::Aapcs64 { .. }),
         Some(Conv::SysV64) => target == FpAbiTarget::SysVAmd64,
-        Some(Conv::Win64 | Conv::PreserveMost | Conv::BlazeResult | Conv::GpuVertex
+        Some(Conv::BlazeResult) => carry,
+        Some(Conv::Win64 | Conv::PreserveMost | Conv::GpuVertex
             | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) | None => false,
     };
     let signature = if compatible && sig.bits & SigRec::VARIADIC == 0
-        && sig.params.iter().chain(sig.rets).all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
+        && (carry || sig.params.iter().chain(sig.rets).all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value)))
     {
         let mut params = LinearGuard::new(Vec::<Ty>::with_capacity(sig.params.len()), |v| v.drop_with(alloc));
         let mut rets = LinearGuard::new(Vec::<Ty>::with_capacity(sig.rets.len()), |v| v.drop_with(alloc));
         params.extend_from_iter(sig.params.iter().map(|p| Ty(p.ty)));
-        rets.extend_from_iter(sig.rets.iter().map(|p| Ty(p.ty)));
-        classify_fp_sig(target, params.as_slice(), rets.as_slice())
+        rets.extend_from_iter(sig.register_returns(carry).iter().map(|p| Ty(p.ty)));
+        let mut classified = classify_fp_sig(target, params.as_slice(), rets.as_slice());
+        if carry {
+            if let Some(plan) = &mut classified {
+                plan.returns.push(AbiLocation::Carry);
+            }
+        }
+        classified
     } else {
         None
     };
@@ -541,6 +551,7 @@ mod tests {
                 }
             }
             if locations[..i].iter().any(|&previous| match (loc, previous) {
+                (AbiLocation::Carry, other) | (other, AbiLocation::Carry) => other == AbiLocation::Carry,
                 (AbiLocation::Fp { index: a, .. }, AbiLocation::Fp { index: b, .. }) => a == b,
                 (AbiLocation::Gpr(a), AbiLocation::Gpr(b)) => a == b,
                 (AbiLocation::Gpr(a), AbiLocation::GprPair(b, c))
@@ -558,6 +569,39 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn result_uses_carry_independently_of_cold_size() {
+        let heap = alloc();
+        for void in [true, false] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap);
+            let mut cold = Param::of(Ty::PTR);
+            cold.facts.deref = 65536;
+            let returns = [Param::of(Ty::I32), Param::of(Ty::I1)];
+            let sig = b.sig(Conv::BlazeResult, Variadic::No, &[cold], &returns[usize::from(void)..]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let _cold = b.param(Ty::PTR);
+            let ok = b.iconst(Ty::I32, 7);
+            let flag = b.iconst(Ty::I1, 0);
+            b.ret(&[ok, flag][usize::from(void)..]);
+            let f = crate::must_ok(b.finish_checked());
+            for (target, arg) in [
+                (FpAbiTarget::Aapcs64 { apple: false }, 0),
+                (FpAbiTarget::Aapcs64 { apple: true }, 0),
+                (FpAbiTarget::SysVAmd64, 7),
+            ] {
+                let plan = with alloc = heap { plan_soft_fp_function(&f.view(), target, false) };
+                let plan = LinearGuard::new(plan, |p| p.drop_with(heap));
+                let Some(layout) = plan.signature.as_ref() else { panic!("missing carry layout") };
+                assert_eq!(layout.params.as_slice(), &[AbiLocation::Gpr(arg)]);
+                assert_eq!(layout.stack_bytes, 0);
+                let expected = [AbiLocation::Gpr(0), AbiLocation::Carry];
+                assert_eq!(layout.returns.as_slice(), &expected[usize::from(void)..]);
+            }
+        }
     }
 
     #[test]

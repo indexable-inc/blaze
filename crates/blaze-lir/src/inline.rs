@@ -234,7 +234,7 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
 /// Why the inliner made no function.
 #[derive(Debug)]
 pub enum InlineError {
-    /// A table past what its index can name.
+    /// Building the output or its tables failed.
     Build(BuildError),
     /// A caller, callee or the inlined output breaks a verifier rule.
     Verify(VerifyError),
@@ -254,7 +254,15 @@ impl fmt::Display for InlineError {
     }
 }
 
-impl core::error::Error for InlineError {}
+impl core::error::Error for InlineError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Build(error) => Some(error),
+            Self::Verify(error) => Some(error),
+            Self::Refused { .. } => None,
+        }
+    }
+}
 
 /// `view` (the body `root`) with its trivial sites spliced, the callees found through
 /// `bodies`, within `bound`, in `alloc`.
@@ -295,9 +303,9 @@ fn inline_as<A: Allocator + Copy>(
     let (func, _imported) = emit(&nodes, &children, bodies, false, swap, &alloc)?;
     let mut read = guard_vec(cap::Vec::new(), scratch.handle());
     let count = nodes.len().saturating_sub(1);
-    read.try_reserve_exact(count).map_err(|failure| InlineError::Refused {
-        inst: 0, what: failure.what(),
-    })?;
+    read.try_reserve_exact(count).map_err(|cause| InlineError::Build(BuildError::Allocation {
+        inst: 0, table: "inlined body IDs", cause,
+    }))?;
     read.extend_from_iter(nodes.iter().skip(1).map(|node| node.id));
     read.sort_unstable();
     read.dedup();
@@ -507,8 +515,11 @@ fn summary_of_with_base<A: Allocator + Copy>(
         summary.is_closed = view.refs.is_empty();
         return Ok(summary);
     }
-    let summary = FnSummary::try_compute(view, alloc)
-        .map_err(|e| InlineError::Refused { inst: e.inst, what: e.what })?;
+    let summary = FnSummary::try_compute(view, alloc).map_err(|error| match error {
+        crate::simplify::SimplifyError::Build(error) => InlineError::Build(error),
+        crate::simplify::SimplifyError::Verify(error) => InlineError::Verify(error),
+        crate::simplify::SimplifyError::Refused { inst, what } => InlineError::Refused { inst, what },
+    })?;
     let _previous = summaries.insert(id, summary);
     Ok(summary)
 }

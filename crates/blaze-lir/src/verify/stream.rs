@@ -230,9 +230,15 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         };
         // Unlike whole-function verification, type checking runs before canonical()
         // checks the final tables. Prove each appended range once before borrowing it.
-        for sig in tables.sigs.get(sigs..).ok_or(SIG_CHANGED)? {
+        for (index, sig) in tables.sigs.iter().enumerate().skip(sigs) {
             if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {
                 return Err("a signature's parameters past `sig_params`");
+            }
+            if Conv::from_byte(sig.conv) == Some(Conv::BlazeResult) {
+                let Ok(id) = u32::try_from(index) else { return Err("a signature index beyond u32") };
+                if !tables.sig(SigId(id)).is_blaze_result() {
+                    return Err("invalid BlazeResult carry signature");
+                }
             }
         }
         for rec in tables.compounds.get(compounds..).ok_or(SIG_CHANGED)? {

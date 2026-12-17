@@ -524,6 +524,25 @@
         "crates/blaze-emit/src/opt/x86_64/asm.rs",
         "crates/blaze-emit/src/tpde_x64.rs"
       ]
+    },
+    {
+      "lane": "H566d",
+      "severity": "P1",
+      "summary": "Lower BlazeResult returns, calls and branches on AArch64 and x86-64.",
+      "mechanism": "Use NZCV.C or CF for the final i1. Exclude it from ordinary register assignment and fuse adjacent branches when flag-safe. Preserve frame, conversion and assembly refusal causes.",
+      "files": [
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/frame.rs",
+        "crates/blaze-emit/src/opt/lir_helpers.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "crates/blaze-emit/src/opt/release_opts.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm/assemble.rs",
+        "crates/blaze-emit/src/pass.rs",
+        "crates/blaze-emit/src/tpde_a64.rs",
+        "crates/blaze-emit/src/tpde_x64.rs"
+      ]
     }
   ],
   "open": [],
@@ -558,6 +577,7 @@
     "H387 replaced five macros and removed 276 production numeric or pointer casts and 61 discarded map_err causes. Checked table access now covers the selectors, instruction encoders and record reader. Migrated record columns, direct selection and allocator scratch to capability vectors. Production legacy Vec constructor sites fell from 224 to 59. Generic outputs, shared encoder buffers and spill storage retain allocator ownership. Tests still use std, unsafe and casts, so the workspace edition remains. Source inspection only, without builds or tests.",
     "H427 Pass 2B, static rg and jq only. Production stored-allocator Vec constructors fell from 52 to 4 (new_in and with_capacity_in 48 to 4, from_elem_in 4 to 0). Only the four alloc::vec::Vec fields in Code<A> remain. Preserved Code::new_in, public emission APIs and three-argument plan_module_abi. Executable numeric-target casts fell from 676 to 0, including pointer-to-integer conversions. Production had 0 before and after. The 17 remaining text matches are diagnostic strings. No Deref, DerefMut or allow attributes found. Keep workspace edition 2024 pending review of test-only raw pointer and function casts, unsafe JIT code and std use under blaze-2026.11. No builds or tests ran.",
     "H486 static review of PR #4318. Reviewed guard access, allocator handoffs, platform paths and tests. Fixed Win64 assembly home space, mixed AArch64 vararg sizing, SFI register assignment, backedge fuel clobber reporting and TPDE frame and operand validation. Code<A> still owns four legacy vectors.",
-    "H521 production and tests. Glob imports (use ...::*) 9 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 2328 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+    "H521 production and tests. Glob imports (use ...::*) 9 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 2328 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran.",
+    "H566d Added encoding checks for both architectures and streaming paths. Error storage is an explicit pointer. SFI and preserve-all definitions remain outside the optimizing carry ABI. Static review only. No builds or tests ran."
   ]
 }

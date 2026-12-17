@@ -1,6 +1,7 @@
 //! AArch64 stack accounting shared by both selectors.
 
 use blaze_code::unwind::Frame;
+use blaze_tier::{TierError, TierName, record::FormError};
 
 /// Maximum static displacement of SP from the caller's SP, including alignment slack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +49,16 @@ impl FrameLayout {
         }
     }
 
-    pub(super) fn framed(unwind_frame: Frame, local_bytes: u32, align_pad: u32) -> Option<Self> {
+    pub(super) fn framed(unwind_frame: Frame, local_bytes: u32, align_pad: u32) -> Result<Self, TierError> {
         // A set bit outside the ABI banks would count a pair the prologue never pushes.
-        unwind_frame.word().ok()?;
+        unwind_frame.word().map_err(|error| TierError::Record {
+            tier: TierName::Optimizer, error: FormError::Unwind(error),
+        })?;
         let saved_pair_bytes = frame_pairs(unwind_frame) * 16;
-        let stack_drop = local_bytes.checked_add(saved_pair_bytes)?.checked_add(align_pad)?;
-        Some(Self {
+        let stack_drop = local_bytes.checked_add(saved_pair_bytes)
+            .and_then(|bytes| bytes.checked_add(align_pad))
+            .ok_or(TierError::TooLarge { tier: TierName::Optimizer, what: "stack frame" })?;
+        Ok(Self {
             stack_drop: StackDrop(stack_drop),
             unwind_frame: Some(unwind_frame),
         })
@@ -84,8 +89,8 @@ impl FrameLayout {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{must_ok_msg, must_some_msg};
-    use super::{Frame, FrameLayout};
+    use crate::test_support::must_ok_msg;
+    use super::{FormError, Frame, FrameLayout, TierError, TierName};
 
     #[test]
     fn leaves_measure_from_caller_sp() {
@@ -107,7 +112,7 @@ mod tests {
                 let frame = Frame { x_pairs, d_pairs };
                 let saved = must_ok_msg(u32::try_from(frame.pairs().count()), "AArch64 pair count");
                 for (locals, pad) in [(0, 0), (64, 0), (4096, 240)] {
-                    let layout = must_some_msg(FrameLayout::framed(frame, locals, pad), "valid frame");
+                    let layout = must_ok_msg(FrameLayout::framed(frame, locals, pad), "valid frame");
                     assert_eq!(layout.unwind_frame, Some(frame));
                     assert_eq!(layout.pair_count(), saved + 1);
                     assert_eq!(layout.saved_below_fp(), saved * 16);
@@ -122,11 +127,16 @@ mod tests {
     fn frames_reject_unencodable_pairs_and_overflow() {
         let frame = Frame { x_pairs: 1, d_pairs: 2 };
         let limit = u32::MAX - 48;
-        assert_eq!(must_some_msg(FrameLayout::framed(frame, limit, 0), "fits").stack_drop.bytes(), u32::MAX);
-        assert!(FrameLayout::framed(frame, limit + 1, 0).is_none());
-        assert!(FrameLayout::framed(frame, limit, 1).is_none());
-        assert!(FrameLayout::framed(Frame::PLAIN, u32::MAX, 0).is_none());
-        assert!(FrameLayout::framed(Frame { x_pairs: 32, d_pairs: 0 }, 0, 0).is_none());
-        assert!(FrameLayout::framed(Frame { x_pairs: 0, d_pairs: 16 }, 0, 0).is_none());
+        assert_eq!(must_ok_msg(FrameLayout::framed(frame, limit, 0), "fits").stack_drop.bytes(), u32::MAX);
+        let overflow = Err(TierError::TooLarge { tier: TierName::Optimizer, what: "stack frame" });
+        assert_eq!(FrameLayout::framed(frame, limit + 1, 0), overflow);
+        assert_eq!(FrameLayout::framed(frame, limit, 1), overflow);
+        assert_eq!(FrameLayout::framed(Frame::PLAIN, u32::MAX, 0), overflow);
+        for invalid in [Frame { x_pairs: 32, d_pairs: 0 }, Frame { x_pairs: 0, d_pairs: 16 }] {
+            let error = crate::test_support::must_err(invalid.word());
+            assert_eq!(FrameLayout::framed(invalid, 0, 0), Err(TierError::Record {
+                tier: TierName::Optimizer, error: FormError::Unwind(error),
+            }));
+        }
     }
 }

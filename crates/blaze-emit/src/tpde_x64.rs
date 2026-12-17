@@ -7,7 +7,7 @@ use blaze_lir::func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, Sig, SigId
 use blaze_own::{Alloc, Int, cap};
 use blaze_tier::{Emitted, Machine, Names, Reloc, RelocKind, TierError};
 use crate::{ScratchVecGuard, guard_scratch};
-use crate::lower_shared::{ConversionPlan, ConversionShape, emit_x64_fp_to_i128, i128_to_fp_name};
+use crate::lower_shared::{ConversionPlan, ConversionReject, ConversionShape, emit_x64_fp_to_i128, i128_to_fp_name};
 use crate::opt::CallMode;
 use crate::opt::enc_x64::{self as x64, Cc, RAX, RBP, RCX, RDI, RDX, RSI, RSP, R10, R11, XReg};
 use crate::opt::x86_64::{
@@ -23,6 +23,7 @@ pub(crate) enum TpdeX64Bail {
     Limit,
     Abi,
     Unsupported(Op),
+    Conversion { op: Op, reason: ConversionReject },
     Error(TierError),
 }
 
@@ -48,8 +49,8 @@ fn scalar_ty(ty: Ty) -> bool {
     matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR | Ty::F32 | Ty::F64)
 }
 
-fn signature(sig: Sig<'_>) -> Result<X64Abi, Bail> {
-    let abi = Conv::from_byte(sig.conv).and_then(X64Abi::of_conv).ok_or(Bail::Abi)?;
+fn signature(sig: Sig<'_>) -> Result<(X64Abi, bool), Bail> {
+    let abi = X64Abi::of_signature(sig).ok_or(Bail::Abi)?;
     let max_results = if abi == X64Abi::Win64 { 1 } else { 2 };
     if sig.bits & SigRec::VARIADIC != 0 || sig.rets.len() > max_results {
         return Err(Bail::Abi);
@@ -67,7 +68,7 @@ fn signature(sig: Sig<'_>) -> Result<X64Abi, Bail> {
             Some(ParamKind::Value | ParamKind::Sret | ParamKind::Byval) | None => return Err(Bail::Abi),
         }
     }
-    Ok(abi)
+    Ok((abi, Conv::from_byte(sig.conv) == Some(Conv::BlazeResult)))
 }
 
 // The ABI can leave high bits undefined. Every frame home, including a float
@@ -161,7 +162,29 @@ fn arguments(
     stack.checked_add_signed(abi.shadow_bytes()).ok_or(Bail::Limit)
 }
 
-fn results(code: &mut cap::Vec<u8>, view: &View<'_>, sig: Sig<'_>, homes: &[i32], returning: bool) using alloc: Alloc<'_> {
+fn results(
+    code: &mut cap::Vec<u8>, view: &View<'_>, sig: Sig<'_>, carry: bool, homes: &[i32; 2], returning: bool,
+) using alloc: Alloc<'_> {
+    if carry {
+        let &[first, second] = homes;
+        let ok = if let [value, _] = sig.rets { Some(value) } else { None };
+        let flag = if ok.is_some() { second } else { first };
+        if returning {
+            if let Some(p) = ok {
+                send_gpr(code, p, RAX, first);
+            }
+            // R10 survives frame teardown. Shift bit zero into CF immediately before RET.
+            x64::load_disp(&mut (&mut *code, alloc), 8, R10, RBP, flag);
+        } else {
+            // Narrowing the success value can clobber CF.
+            x64::setcc_zext(code, Cc::B, R10);
+            x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, flag);
+            if let Some(p) = ok {
+                receive(code, Ty(p.ty), RAX, first);
+            }
+        }
+        return;
+    }
     let (mut gp, mut fp) = (0, 0);
     for (p, &slot) in sig.rets.iter().zip(homes) {
         let ty = Ty(p.ty);
@@ -281,7 +304,7 @@ fn emit_body<'a>(
     view: View<'_>, names: &dyn Names, machine: Machine, call_mode: CallMode,
 ) -> Result<Emitted<'a>, Bail> using alloc: Alloc<'a> {
     let sig = view.sig(SigId(view.head.sig));
-    let abi = signature(sig)?;
+    let (abi, entry_carry) = signature(sig)?;
     let high_words = view.tys.iter().rposition(|&t| Ty(t) == Ty::I128).map_or(0, |i| i + 1);
     let mut locals = u32_of(view.len() + high_words) * 8;
     let mut slots = guard_scratch(cap::Vec::<i32>::with_capacity(view.slots.len()), alloc);
@@ -334,7 +357,7 @@ fn emit_body<'a>(
             let dst = home(u32_of(i));
             if matches!(op, Op::Call | Op::CallIndirect) {
                 let callee = view.sig(SigId(*view.extra.get(at + 1).ok_or(Bail::Abi)?));
-                let callee_abi = signature(callee)?;
+                let (callee_abi, callee_carry) = signature(callee)?;
                 // A SysV callee may clobber Win64 nonvolatile GPRs and XMMs.
                 if abi == X64Abi::Win64 && callee_abi == X64Abi::SysV64 {
                     return Err(Bail::Abi);
@@ -356,7 +379,7 @@ fn emit_body<'a>(
                     locals = align_u32(locals, 8).ok_or(Bail::Limit)? + 8;
                     *second.as_mut_slice().get_mut(i).ok_or(Bail::Abi)? = -locals.cast_signed();
                 }
-                results(&mut code.0, &view, callee, &[dst, -locals.cast_signed()], false);
+                results(&mut code.0, &view, callee, callee_carry, &[dst, -locals.cast_signed()], false);
                 continue;
             }
             if ty == Ty::I128 {
@@ -437,7 +460,7 @@ fn emit_body<'a>(
                 for (k, slot) in homes.iter_mut().take(sig.rets.len()).enumerate() {
                     *slot = home(*view.extra.get(at + 1 + k).ok_or(Bail::Abi)?);
                 }
-                results(&mut code.0, &view, sig, &homes, true);
+                results(&mut code.0, &view, sig, entry_carry, &homes, true);
                 if sig.params.first().is_some_and(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)) {
                     x64::load_disp(&mut (&mut code.0, alloc), 8, RAX, RBP, home(0));
                 }
@@ -448,6 +471,9 @@ fn emit_body<'a>(
                     x64::mov_rr(&mut (&mut code.0, alloc), true, RSP, RBP);
                 }
                 x64::pop_r64(&mut (&mut code.0, alloc), RBP);
+                if entry_carry {
+                    x64::shift_ri(&mut code.0, false, 5, R10, 1);
+                }
                 x64::ret(&mut (&mut code.0, alloc));
             } else if op == Op::Unreachable {
                 emit_x64_intrinsic_trap(&mut code.0, &mut out, Some(offsets.as_slice().get(to_idx(b)).ok_or(Bail::Abi)?.1)).map_err(Bail::Error)?;
@@ -810,7 +836,8 @@ fn scalar<'a>(
         }
         LegalOp::Conversion(conversion) => {
             let src = ty_of(data)?;
-            let plan = ConversionPlan::plan(conversion, src, ty).map_err(|_| Bail::Unsupported(op))?;
+            let plan = ConversionPlan::plan(conversion, src, ty)
+                .map_err(|reason| Bail::Conversion { op, reason })?;
             if plan.shape != ConversionShape::Scalar {
                 return Err(Bail::Unsupported(op));
             }
@@ -1363,6 +1390,44 @@ mod tests {
                     assert!(has(&[0xf2, 0x0f, 0x10, 0x4d, 0xe0]));
                     assert!(has(&[0x48, 0x8b, 0x55, 0xd8]));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_result_captures_carry_before_narrowing_and_sets_it_after_teardown() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for with_value in [false, true] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let pair = [Param::of(Ty::I8), Param::of(Ty::I1)];
+            let flag = [Param::of(Ty::I1)];
+            let rets: &[Param] = if with_value { &pair } else { &flag };
+            let mut storage = Param::of(Ty::PTR);
+            storage.facts.deref = 65536;
+            let sig = b.sig(Conv::BlazeResult, Variadic::No, &[storage], rets);
+            b.set_signature(sig);
+            let callee = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let cold = b.param(Ty::PTR);
+            let result = b.call(Flags::NONE, callee, sig, &[cold]);
+            if with_value {
+                let ok = b.project(result, 0);
+                let err = b.project(result, 1);
+                b.ret(&[ok, err]);
+            } else {
+                b.ret(&[result]);
+            }
+            let func = must_ok(b.finish_verified());
+            for mode in [CallMode::DirectBl, CallMode::GotSlot] {
+                let out = must_ok(emit(func.verified(), &Callee, BASELINE, mode, alloc));
+                // Five SSA homes and at most one extra result home, no payload copy.
+                assert!(out.frame <= 48);
+                let at = must_ok(usize::try_from(must_some(out.relocs.first()).at));
+                let after_call = must_some(out.code.as_slice().get(at + 4..));
+                // setb r10b, then eventually pop rbp; shr r10d, 1; ret.
+                assert!(after_call.starts_with(&[0x41, 0x0f, 0x92, 0xc2]));
+                assert!(after_call.ends_with(&[0x5d, 0x41, 0xd1, 0xea, 0xc3]));
             }
         }
     }

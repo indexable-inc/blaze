@@ -70,6 +70,20 @@
       "files": [
         "crates/blaze-code/src/eh_tests.rs"
       ]
+    },
+    {
+      "lane": "H566d",
+      "severity": "P1",
+      "summary": "Keep invalid UTF-8 and AArch64 relocation causes.",
+      "mechanism": "Separate C name decoding from hash validation and retain source and destination addresses on ADRP and BL failures.",
+      "files": [
+        "crates/blaze-code/src/a64.rs",
+        "crates/blaze-code/src/a64_tests.rs",
+        "crates/blaze-code/src/datum.rs",
+        "crates/blaze-code/src/datum_tests.rs",
+        "crates/blaze-code/src/image.rs",
+        "crates/blaze-code/src/place.rs"
+      ]
     }
   ],
   "open": [
@@ -110,6 +124,7 @@
     "Full crate hardening cleared all AArch64 encoding, datum validation, EH/unwind, and TLS P0/P1 defects (#3922).",
     "Canonical Space::wire_byte/from_wire_byte, TrapKind::wire_byte/from_wire_byte, const trap decoding with Reason::symbol_name, and unified MOST_ALIGN are in place with exhaustive unit tests (#3944).",
     "Cross-crate alignment, ABI, and layout seam audit against blaze-ty and blaze-whole-opt confirmed zero mismatches (#3944).",
-    "H564c found no duplicate Space/TrapKind wire tag tables in blaze-tier (#4015), blaze-export or blaze-ladder (H228). In blaze-export, export.rs uses Space::wire_byte(). In blaze-ladder, export_lto.rs uses TrapKind::wire_byte and TrapKind::from_wire_byte and has no local Space byte table. Only blaze-core still duplicates the trap code table in interrupt/fault.rs. Static review only. No builds or tests ran."
+    "H564c found no duplicate Space/TrapKind wire tag tables in blaze-tier (#4015), blaze-export or blaze-ladder (H228). In blaze-export, export.rs uses Space::wire_byte(). In blaze-ladder, export_lto.rs uses TrapKind::wire_byte and TrapKind::from_wire_byte and has no local Space byte table. Only blaze-core still duplicates the trap code table in interrupt/fault.rs. Static review only. No builds or tests ran.",
+    "H566d Tests distinguish malformed names from hash mismatches and inspect far relocation causes. Static review only. No builds or tests ran."
   ]
 }

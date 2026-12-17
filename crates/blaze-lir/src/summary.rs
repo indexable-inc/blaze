@@ -10,7 +10,8 @@ use blaze_own::{Erased, cap::Vec};
 use crate::{
     Block, Flags, Op, Ty, View, guard_vec, index,
     func::{FnAttrs, Inline, RefId, RefKind},
-    op::{Field, Layout, Word, walk},
+    op::{Field, Layout, WalkError, Word, walk},
+    simplify::SimplifyError,
 };
 
 /// Compact, deterministic summary of a LIR function body, computed in a single linear pass.
@@ -90,19 +91,6 @@ pub(crate) fn forbids_splice(op: Op) -> bool {
     )
 }
 
-/// Error returned by [`FnSummary::try_compute`] on a malformed (unverified) view.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MalformedView {
-    pub(crate) inst: usize,
-    pub(crate) what: &'static str,
-}
-
-impl From<MalformedView> for crate::simplify::SimplifyError {
-    fn from(error: MalformedView) -> Self {
-        Self::Refused { inst: error.inst, what: error.what }
-    }
-}
-
 impl FnSummary {
     /// Computes the [`FnSummary`] of `view` in a single linear pass using scratch in `alloc`.
     ///
@@ -136,18 +124,10 @@ impl FnSummary {
     pub(crate) fn try_compute<A: Allocator>(
         view: View<'_>,
         alloc: &A,
-    ) -> Result<FnSummary, MalformedView> {
+    ) -> Result<FnSummary, SimplifyError> {
         // Structure checks the indexed tables, but edge arity is semantic. Escape
         // propagation requires every argument to have a destination parameter.
-        let verified = crate::verify_in(view, alloc).map_err(|error| {
-            use crate::verify::At;
-            let inst = match error.at {
-                At::Inst { inst, .. } => index(inst),
-                At::Block(b) => index(view.block_starts.get(index(b)).copied().unwrap_or(0)),
-                At::Func | At::Row { .. } => 0,
-            };
-            MalformedView { inst, what: error.rule }
-        })?;
+        let verified = crate::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         compute_impl(verified.view(), alloc)
     }
 
@@ -261,14 +241,14 @@ fn propagates_const_dep(op: Op) -> bool {
 fn compute_impl<A: Allocator>(
     view: View<'_>,
     alloc: &A,
-) -> Result<FnSummary, MalformedView> {
+) -> Result<FnSummary, SimplifyError> {
     let len = view.len();
     let blocks = view.blocks();
     let Ok(insts) = u32::try_from(len) else {
-        return Err(MalformedView { inst: 0, what: "too many instructions" });
+        return Err(SimplifyError::Refused { inst: 0, what: "too many instructions" });
     };
     let Ok(block_count) = u32::try_from(blocks) else {
-        return Err(MalformedView { inst: 0, what: "too many blocks" });
+        return Err(SimplifyError::Refused { inst: 0, what: "too many blocks" });
     };
     let attrs = FnAttrs(view.head.attrs);
 
@@ -283,9 +263,8 @@ fn compute_impl<A: Allocator>(
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
     let mut const_dep = if tracked_params > 0 {
-        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
-            return Err(MalformedView { inst: 0, what: "dependency allocation failed" });
-        };
+        let buffer = (with alloc = grant { Vec::try_with_capacity(len) })
+            .map_err(|cause| SimplifyError::allocation(0, "summary dependencies", cause))?;
         let mut dep = guard_vec(buffer, grant);
         dep.resize(len, 0u64);
         dep
@@ -296,7 +275,7 @@ fn compute_impl<A: Allocator>(
     let mut ptr_candidate = 0u64;
     for i in 0..tracked_params {
         let p = entry_params.start + i;
-        let invalid = MalformedView { inst: p, what: "invalid entry parameter" };
+        let invalid = SimplifyError::Refused { inst: p, what: "invalid entry parameter" };
         *const_dep.get_mut(p).ok_or(invalid)? = 1u64 << i;
         if Ty(*view.tys.get(p).ok_or(invalid)?) == Ty::PTR {
             ptr_candidate |= 1u64 << i;
@@ -304,15 +283,14 @@ fn compute_impl<A: Allocator>(
     }
 
     let mut ptr_origin = if ptr_candidate != 0 {
-        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
-            return Err(MalformedView { inst: 0, what: "pointer origin allocation failed" });
-        };
+        let buffer = (with alloc = grant { Vec::try_with_capacity(len) })
+            .map_err(|cause| SimplifyError::allocation(0, "pointer origins", cause))?;
         let mut v = guard_vec(buffer, grant);
         v.resize(len, 0u64);
         for i in 0..tracked_params {
             let p = entry_params.start + i;
             if (ptr_candidate & (1u64 << i)) != 0 {
-                *v.get_mut(p).ok_or(MalformedView { inst: p, what: "invalid pointer parameter" })? =
+                *v.get_mut(p).ok_or(SimplifyError::Refused { inst: p, what: "invalid pointer parameter" })? =
                     1u64 << i;
             }
         }
@@ -331,10 +309,10 @@ fn compute_impl<A: Allocator>(
     for b in 0..block_count {
         let range = view.block(Block(b));
         if range.is_empty() {
-            return Err(MalformedView { inst: range.start, what: "empty or invalid block" });
+            return Err(SimplifyError::Refused { inst: range.start, what: "empty or invalid block" });
         }
         for at in range {
-            let op = view.checked_op(at).ok_or(MalformedView { inst: at, what: "invalid opcode or tag" })?;
+            let op = view.checked_op(at).ok_or(SimplifyError::Refused { inst: at, what: "invalid opcode or tag" })?;
             has_return |= op == Op::Return;
             has_forbidden_ops |= forbids_splice(op);
 
@@ -383,7 +361,7 @@ fn compute_impl<A: Allocator>(
                 }
             };
 
-            let invalid = MalformedView { inst: at, what: "invalid instruction column or operand" };
+            let invalid = SimplifyError::Refused { inst: at, what: "invalid instruction column or operand" };
             let data = *view.data.get(at).ok_or(invalid)?;
             match op.info().layout {
                 Layout::None => {}
@@ -403,21 +381,23 @@ fn compute_impl<A: Allocator>(
                 ) => {}
                 Layout::Extra(fields) => {
                     let words = view.extra.get(index(data)..)
-                        .ok_or(MalformedView { inst: at, what: "invalid operand offset" })?;
+                        .ok_or(SimplifyError::Refused { inst: at, what: "invalid operand offset" })?;
                     let ty = Ty(*view.tys.get(at).ok_or(invalid)?);
-                    if walk(words, fields, ty, view.tys, &mut |word| {
+                    walk(words, fields, ty, view.tys, &mut |word| {
                         visit_word(word);
                         Ok::<(), Infallible>(())
-                    }).is_err() {
-                        return Err(MalformedView {
-                            inst: at,
-                            what: "operands that run past their words",
-                        });
-                    }
+                    }).map_err(|error| SimplifyError::Refused {
+                        inst: at,
+                        what: match error {
+                            WalkError::Short => "operands that run past their words",
+                            WalkError::NoScrutinee => "switch cases without a valid scrutinee",
+                            WalkError::Visit(never) => match never {},
+                        },
+                    })?;
                 }
             }
             if invalid_operand {
-                return Err(MalformedView { inst: at, what: "invalid block or value operand" });
+                return Err(SimplifyError::Refused { inst: at, what: "invalid block or value operand" });
             }
 
             if tracked_params > 0 {
@@ -495,7 +475,7 @@ fn compute_impl<A: Allocator>(
     // run one cleanup pass so `const_param_mask` and `ptr_escaped` are 100% exact.
     if saw_forward_val_ref && tracked_params > 0 {
         for at in 0..len {
-            let invalid = MalformedView { inst: at, what: "invalid forward operand" };
+            let invalid = SimplifyError::Refused { inst: at, what: "invalid forward operand" };
             let op = view.op(at);
             if op == Op::Param {
                 continue;
@@ -606,8 +586,8 @@ fn mark_escaped_values(
     at: usize,
     ptr_origin: &[u64],
     ptr_escaped: &mut u64,
-) -> Result<(), MalformedView> {
-    let invalid = MalformedView { inst: at, what: "invalid pointer operand" };
+) -> Result<(), SimplifyError> {
+    let invalid = SimplifyError::Refused { inst: at, what: "invalid pointer operand" };
     let mut origins = Some(0u64);
     view.try_each_value(at, |v| {
         origins = origins.and_then(|mask| ptr_origin.get(index(v)).map(|&origin| mask | origin));
@@ -622,17 +602,15 @@ fn is_acyclic_kahn<A: Allocator>(
     view: View<'_>,
     block_count: u32,
     alloc: &A,
-) -> Result<bool, MalformedView> {
+) -> Result<bool, SimplifyError> {
     let blocks = view.blocks();
-    let allocation = MalformedView { inst: 0, what: "cycle analysis allocation failed" };
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
-    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
-        return Err(allocation);
-    };
+    let buffer = (with alloc = grant { Vec::try_with_capacity(blocks) })
+        .map_err(|cause| SimplifyError::allocation(0, "cycle incoming counts", cause))?;
     let mut incoming = guard_vec(buffer, grant);
     incoming.resize(blocks, 0usize);
-    let invalid = MalformedView { inst: 0, what: "invalid successor or edge count" };
+    let invalid = SimplifyError::Refused { inst: 0, what: "invalid successor or edge count" };
     for b in 0..block_count {
         let mut valid = Some(());
         crate::cfg::for_each_succ(&view, b, |to| {
@@ -644,9 +622,8 @@ fn is_acyclic_kahn<A: Allocator>(
         });
         valid.ok_or(invalid)?;
     }
-    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
-        return Err(allocation);
-    };
+    let buffer = (with alloc = grant { Vec::try_with_capacity(blocks) })
+        .map_err(|cause| SimplifyError::allocation(0, "cycle ready queue", cause))?;
     let mut ready = guard_vec(buffer, grant);
     for (b, &count) in (0..block_count).zip(incoming.iter()) {
         if count == 0 {

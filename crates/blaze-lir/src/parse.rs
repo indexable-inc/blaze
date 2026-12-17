@@ -23,6 +23,15 @@ use crate::{
     ty::{Scalar, Ty},
 };
 
+/// The underlying decoder or allocation failure for an otherwise recognized token.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ParseCause {
+    Integer(core::num::ParseIntError),
+    Hex(blaze_hex::DecodeError),
+    Allocation(blaze_own::AllocFailure),
+    Flag(String),
+}
+
 /// Why text is not LIR's text form.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ParseError {
@@ -32,17 +41,64 @@ pub struct ParseError {
     pub what: &'static str,
     /// What was found instead.
     pub found: String,
+    /// Grammar mismatches have no underlying decoder failure.
+    pub cause: Option<ParseCause>,
+}
+
+impl ParseError {
+    fn because(mut self, cause: ParseCause) -> Self {
+        self.cause = Some(cause);
+        self
+    }
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {} wanted, `{}` found", self.line, self.what, self.found)
+        write!(f, "line {}: {} wanted, `{}` found", self.line, self.what, self.found)?;
+        match &self.cause {
+            Some(ParseCause::Flag(name)) if name.is_empty() => f.write_str(" (missing ordering)"),
+            Some(ParseCause::Flag(name)) => write!(f, " (invalid flag `{name}`)"),
+            Some(ParseCause::Integer(error)) => write!(f, " ({error})"),
+            Some(ParseCause::Hex(error)) => write!(f, " ({error})"),
+            Some(ParseCause::Allocation(error)) => write!(f, " ({error})"),
+            None => Ok(()),
+        }
     }
 }
 
-impl core::error::Error for ParseError {}
+impl core::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.cause {
+            Some(ParseCause::Integer(error)) => Some(error),
+            Some(ParseCause::Hex(error)) => Some(error),
+            Some(ParseCause::Allocation(error)) => Some(error),
+            Some(ParseCause::Flag(_)) | None => None,
+        }
+    }
+}
 
 type Result<T> = core::result::Result<T, ParseError>;
+
+#[cfg(test)]
+#[test]
+fn decoder_errors_retain_the_token_and_cause() {
+    let overflow = parse("func ptr4294967296");
+    assert!(matches!(
+        overflow,
+        Err(ParseError { line: 1, found, cause: Some(ParseCause::Integer(error)), .. })
+            if found == "ptr4294967296" && *error.kind() == core::num::IntErrorKind::PosOverflow
+    ));
+    let malformed = parse("func ptr64 sig s0 attrs [] features \"\"\nspan sp0 = ab");
+    assert!(matches!(
+        malformed,
+        Err(ParseError {
+            line: 2,
+            found,
+            cause: Some(ParseCause::Hex(blaze_hex::DecodeError::Length { expected: 64, actual: 2 })),
+            ..
+        }) if found == "ab"
+    ));
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Tok<'a> {
@@ -123,7 +179,7 @@ fn lex<'a, 's>(line: &'a str, number: usize, scratch: Alloc<'s>) -> Result<Guard
 
 fn error(line: usize, what: &'static str, found: &str) -> ParseError {
     // alloc: the error's text, once
-    ParseError { line, what, found: found.to_owned() }
+    ParseError { line, what, found: found.to_owned(), cause: None }
 }
 
 /// One line's tokens, read in order.
@@ -136,7 +192,7 @@ struct Line<'t, 'a> {
 impl<'t, 'a> Line<'t, 'a> {
     fn err(&self, what: &'static str) -> ParseError {
         let found = self.toks.get(self.at).map_or_else(|| "the end of the line".to_owned(), |it| it.to_string()); // alloc: the error's text, once
-        ParseError { line: self.line, what, found }
+        ParseError { line: self.line, what, found, cause: None }
     }
 
     fn peek(&self) -> Option<&'t Tok<'a>> {
@@ -183,14 +239,13 @@ impl<'t, 'a> Line<'t, 'a> {
         Err(self.err("a quoted string"))
     }
 
-    fn number<T: core::str::FromStr>(&mut self, what: &'static str) -> Result<T> {
+    fn number<T: core::str::FromStr<Err = core::num::ParseIntError>>(&mut self, what: &'static str) -> Result<T> {
         let at = self.at;
         let word = self.word(what)?;
-        let Ok(value) = word.parse() else {
+        word.parse::<T>().map_err(|cause| {
             self.at = at;
-            return Err(self.err(what));
-        };
-        Ok(value)
+            self.err(what).because(ParseCause::Integer(cause))
+        })
     }
 
     /// `prefix` then a decimal: `v3`, `block2`, `ref0`.
@@ -198,9 +253,10 @@ impl<'t, 'a> Line<'t, 'a> {
         let at = self.at;
         let word = self.word(what)?;
         if let Some(digits) = word.strip_prefix(prefix).filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit())) {
-            if let Ok(id) = digits.parse() {
-                return Ok(id);
-            }
+            return digits.parse::<u32>().map_err(|cause| {
+                self.at = at;
+                self.err(what).because(ParseCause::Integer(cause))
+            });
         }
         self.at = at;
         Err(self.err(what))
@@ -299,11 +355,18 @@ impl<'t, 'a> Line<'t, 'a> {
         }
         let at = self.at;
         let word = self.word("a type")?;
-        if let Some(row) = word.strip_prefix('t').and_then(|it| it.parse::<u32>().ok()) {
-            return Ty::compound(row).ok_or_else(|| self.err("a compound row below 2^15"));
-        }
         match Scalar::from_name(word) {
             Some(Scalar::None) | None => {
+                if let Some(digits) = word.strip_prefix('t') {
+                    let row = digits.parse::<u32>().map_err(|cause| {
+                        self.at = at;
+                        self.err("a compound type index").because(ParseCause::Integer(cause))
+                    })?;
+                    return Ty::compound(row).ok_or_else(|| {
+                        self.at = at;
+                        self.err("a compound row below 2^15")
+                    });
+                }
                 self.at = at;
                 Err(self.err("a type"))
             }
@@ -320,9 +383,9 @@ impl<'t, 'a> Line<'t, 'a> {
         let word = self.word("a content ID in hex")?;
         match blaze_hex::decode_array::<32>(word.as_bytes()) {
             Ok(id) => Ok(ContentId(id)),
-            Err(_) => {
+            Err(cause) => {
                 self.at = at;
-                Err(self.err("a content ID in hex"))
+                Err(self.err("a content ID in hex").because(ParseCause::Hex(cause)))
             }
         }
     }
@@ -339,13 +402,16 @@ impl<'t, 'a> Line<'t, 'a> {
         };
         let chunks = digits.as_bytes().rchunks_exact(8);
         let buffer = with alloc = scratch { Vec::try_with_capacity(chunks.len()) };
-        let Ok(buffer) = buffer else { return Err(self.err("space for constant words")) };
+        let buffer = buffer.map_err(|cause| {
+            self.at = at;
+            self.err("space for constant words").because(ParseCause::Allocation(cause))
+        })?;
         let mut out = guard_vec(buffer, scratch);
         for chunk in chunks {
-            let Ok(word) = blaze_hex::decode_array::<4>(chunk) else {
+            let word = blaze_hex::decode_array::<4>(chunk).map_err(|cause| {
                 self.at = at;
-                return Err(self.err("a constant in hex"));
-            };
+                self.err("a constant in hex").because(ParseCause::Hex(cause))
+            })?;
             out.push(u32::from_be_bytes(word));
         }
         Ok(out)
@@ -622,10 +688,10 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                 return Err(line.err("bytes in hex"));
             }
             for pair in hex.as_bytes().chunks_exact(2) {
-                let Ok([byte]) = blaze_hex::decode_array::<1>(pair) else {
+                let [byte] = blaze_hex::decode_array::<1>(pair).map_err(|cause| {
                     line.at -= 1;
-                    return Err(line.err("bytes in hex"));
-                };
+                    line.err("bytes in hex").because(ParseCause::Hex(cause))
+                })?;
                 func.data_bytes.push(byte);
             }
             line.keyword("relocs")?;
@@ -873,10 +939,10 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>, scratc
         names.push(part);
     }
     let info = op.info();
-    let Ok(flags) = flags::parse(info.flags, names.as_slice()) else {
+    let flags = flags::parse(info.flags, names.as_slice()).map_err(|name| {
         line.at -= 1;
-        return Err(line.err("flags its operation's class has"));
-    };
+        line.err("flags its operation's class has").because(ParseCause::Flag(name.to_owned()))
+    })?;
     let ty = match has_value {
         true => line.ty()?,
         false => Ty::NONE,

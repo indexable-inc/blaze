@@ -548,7 +548,10 @@ fn branch_in_reach(pc: u64, to: u64) -> bool {
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = i128::from(to) - i128::from(pc);
     if !branch_in_reach(pc, to) {
-        return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }));
+        return Err(ExportError::Patch(ImageError::A64Reach {
+            symbol,
+            cause: a64::OutOfReach { what: "b/bl (128 MiB)", from: pc, to },
+        }));
     }
     let shifted = i32::try_from(delta >> 2)
         .map(|value| u32::from_le_bytes(value.to_le_bytes()))
@@ -6225,9 +6228,8 @@ impl<'a> DeltaPlan<'a> {
         }
 
         // 2. Verify `__TEXT,__text` geometry and non-text region/symtab/EH digest match exactly.
-        let Ok(next_text_len) = u64::try_from(next.text.len()) else {
-            return Err(PatchSkipReason::TextOffsetMismatch);
-        };
+        let next_text_len = u64::try_from(next.text.len())
+            .map_err(|cause| PatchSkipReason::Integer { what: "next text length", cause })?;
         if next.text_at != prev.text_at || next_text_len != prev.text_len {
             return Err(PatchSkipReason::TextOffsetMismatch);
         }
@@ -6286,12 +6288,10 @@ impl<'a> DeltaPlan<'a> {
                     have: prev_slot.slot_cap,
                 });
             }
-            let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
-            let Ok(bytes_len) = u32::try_from(write_len) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
+            let bytes_offset = u32::try_from(patch_bytes.len())
+                .map_err(|cause| PatchSkipReason::Integer { what: "patch byte offset", cause })?;
+            let bytes_len = u32::try_from(write_len)
+                .map_err(|cause| PatchSkipReason::Integer { what: "patch byte length", cause })?;
             with alloc = alloc {
                 patch_bytes.extend_from_slice(new_code);
                 let pad_bytes = write_len.saturating_sub(p.len);
@@ -6345,9 +6345,8 @@ impl<'a> DeltaPlan<'a> {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
             let raw_code = m.record.code();
-            let Ok(new_len) = u64::try_from(raw_code.len()) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
+            let new_len = u64::try_from(raw_code.len())
+                .map_err(|cause| PatchSkipReason::Integer { what: "new code length", cause })?;
             if new_len > prev_slot.slot_cap {
                 return Err(PatchSkipReason::FunctionGrewPastSlot {
                     symbol: m.symbol,
@@ -6366,9 +6365,8 @@ impl<'a> DeltaPlan<'a> {
                     have: prev_slot.slot_cap,
                 });
             }
-            let Ok(write_usize) = usize::try_from(write_len) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
+            let write_usize = usize::try_from(write_len)
+                .map_err(|cause| PatchSkipReason::Integer { what: "slot write length", cause })?;
             let relocated = with alloc = alloc { CapVec::from_elem(0u8, write_usize) };
             let mut relocated = LinearGuard::new(relocated, move |values| values.drop_with(alloc));
             let code_digest = relocate_a64_record_in_slot(
@@ -6386,12 +6384,10 @@ impl<'a> DeltaPlan<'a> {
             if new_len == prev_slot.code_len && code_digest == prev_slot.code_digest {
                 continue;
             }
-            let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
-            let Ok(bytes_len) = u32::try_from(relocated.len()) else {
-                return Err(PatchSkipReason::RelocLayoutChanged);
-            };
+            let bytes_offset = u32::try_from(patch_bytes.len())
+                .map_err(|cause| PatchSkipReason::Integer { what: "patch byte offset", cause })?;
+            let bytes_len = u32::try_from(relocated.len())
+                .map_err(|cause| PatchSkipReason::Integer { what: "patch byte length", cause })?;
             with alloc = alloc {
                 patch_bytes.extend_from_slice(relocated.as_slice());
                 patches.push(PatchedSlot {
@@ -6483,6 +6479,7 @@ pub enum DeltaSlotRelocError {
     ImportChanged { symbol: Symbol },
     DataMissing { target: Target },
     TlsMissing { symbol: Symbol },
+    Encoding(ExportError),
     BadInstructionOrSite,
 }
 
@@ -6555,9 +6552,8 @@ fn relocate_a64_record_in_slot(
         let pc = at_home + x;
         match reloc.kind {
             RelocKind::Branch26 => {
-                let Ok(inst) = expect(dst, x, B_OR_BL, symbol, "b or bl") else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let inst = expect(dst, x, B_OR_BL, symbol, "b or bl")
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 let to = match named(&record, reloc.target) {
                     None if reloc.target == OWN_RELRO => return Err(DeltaSlotRelocError::RelroSite),
                     None => resolve_address(reloc)?,
@@ -6570,33 +6566,28 @@ fn relocate_a64_record_in_slot(
                         Space::Static | Space::Vtable | Space::Tls => return Err(DeltaSlotRelocError::BadInstructionOrSite),
                     },
                 };
-                let Ok(patched) = branch(inst, pc, to, symbol) else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let patched = branch(inst, pc, to, symbol)
+                    .map_err(DeltaSlotRelocError::Encoding)?;
                 write32(dst, x, patched);
             }
             RelocKind::Page21 => {
-                let Ok(inst) = expect(dst, x, ADRP, symbol, "adrp") else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let inst = expect(dst, x, ADRP, symbol, "adrp")
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 let to = resolve_address(reloc)?;
-                let Ok(patched) = adrp(inst, pc, to, symbol) else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let patched = adrp(inst, pc, to, symbol)
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 write32(dst, x, patched);
             }
             RelocKind::PageOff12 { scale } => {
                 let inst = read32(dst, x);
                 let to = resolve_address(reloc)?;
-                let Ok(patched) = page_offset(inst, scale, to, u64::from(reloc.at), symbol) else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let patched = page_offset(inst, scale, to, u64::from(reloc.at), symbol)
+                    .map_err(ExportError::Place).map_err(DeltaSlotRelocError::Encoding)?;
                 write32(dst, x, patched);
             }
             RelocKind::GotPage21 => {
-                let Ok(inst) = expect(dst, x, ADRP, symbol, "adrp") else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let inst = expect(dst, x, ADRP, symbol, "adrp")
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 let Some(t) = named(&record, reloc.target) else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
@@ -6625,9 +6616,8 @@ fn relocate_a64_record_in_slot(
                         if branch_in_reach(pc + 8, to) {
                             write32(dst, x, NOP);
                         } else {
-                            let Ok(enc_adrp) = adrp(inst, pc, to, symbol) else {
-                                return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                            };
+                            let enc_adrp = adrp(inst, pc, to, symbol)
+                                .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                             write32(dst, x, enc_adrp);
                         }
                         continue;
@@ -6637,15 +6627,13 @@ fn relocate_a64_record_in_slot(
                     }
                     Space::Func | Space::Static | Space::Vtable => resolve_in_image(t)?,
                 };
-                let Ok(enc_adrp) = adrp(inst, pc, to, symbol) else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let enc_adrp = adrp(inst, pc, to, symbol)
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 write32(dst, x, enc_adrp);
             }
             RelocKind::GotPageOff12 => {
-                let Ok(inst) = expect(dst, x, LDR64, symbol, "ldr") else {
-                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                };
+                let inst = expect(dst, x, LDR64, symbol, "ldr")
+                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                 let Some(t) = named(&record, reloc.target) else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
@@ -6679,9 +6667,8 @@ fn relocate_a64_record_in_slot(
                         let to = resolve_in_image(t)?;
                         match is_call {
                             true if t.space == Space::Func => {
-                                if expect(dst, x.saturating_add(4), BLR, symbol, "blr").is_err() {
-                                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
-                                }
+                                expect(dst, x.saturating_add(4), BLR, symbol, "blr")
+                                    .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
                                 if let Ok(branch_word) = branch(a64::BL.1, pc + 4, to, symbol) {
                                     write32(dst, x, NOP);
                                     write32(dst, x.saturating_add(4), branch_word);
@@ -6703,11 +6690,10 @@ fn relocate_a64_record_in_slot(
 
     for p in 0..record.polls() {
         let px = u64::from(record.poll(p).at);
-        if expect(dst, px, ADRP_X16_FORM, symbol, "adrp x16").is_err()
-            || expect(dst, px.saturating_add(4), LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16]").is_err()
-        {
-            return Err(DeltaSlotRelocError::BadInstructionOrSite);
-        }
+        expect(dst, px, ADRP_X16_FORM, symbol, "adrp x16")
+            .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
+        expect(dst, px.saturating_add(4), LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16]")
+            .map_err(ExportError::Patch).map_err(DeltaSlotRelocError::Encoding)?;
         write32(dst, px, NOP);
         write32(dst, px.saturating_add(4), NOP);
     }
@@ -6790,7 +6776,14 @@ mod bolt_tests {
     #[test]
     fn arm64_stub_and_branch_require_aligned_addresses() {
         let symbol = sym("stub");
-        assert!(super::branch(a64::BL.1, 1, 5, symbol).is_err());
+        let cause = a64::OutOfReach { what: "b/bl (128 MiB)", from: 1, to: 5 };
+        let error = crate::ExportError::Patch(blaze_code::image::ImageError::A64Reach { symbol, cause });
+        assert_eq!(super::branch(a64::BL.1, 1, 5, symbol), Err(error));
+        assert_eq!(error.relocation_range(), Some((symbol, cause.from, cause.what)));
+        assert_eq!(
+            crate::RelinkRequired::from(crate::DeltaRefusal::Relocation { symbol, error }),
+            crate::RelinkRequired::RelocationOutOfRange { error },
+        );
         let mut stub = [0u8; 12];
         assert!(super::emit_got_stub(&mut stub, 0, 0, 9, symbol, false).is_err());
         assert_eq!(stub, [0; 12]);

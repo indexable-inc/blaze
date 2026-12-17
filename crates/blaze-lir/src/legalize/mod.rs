@@ -25,7 +25,7 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, AllocFailure, cap};
 use crate::{GuardedVec, guard_vec};
 
 use crate::{
@@ -75,6 +75,22 @@ pub struct Legalized {
     pub routines: u32,
 }
 
+/// Why an output table could not grow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TableFailure {
+    Limit(&'static str),
+    Allocation { table: &'static str, cause: AllocFailure },
+}
+
+impl fmt::Display for TableFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Limit(table) => f.write_str(table),
+            Self::Allocation { table, cause } => write!(f, "{table} ({cause})"),
+        }
+    }
+}
+
 /// Why [`legalize`] refused a function. Every refusal names the form; the caller names the
 /// instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,9 +104,19 @@ pub enum LegalizeError {
     /// `what` says which.
     Refused { inst: usize, op: Op, what: &'static str },
     /// The output would not fit LIR's columns.
-    Full { table: &'static str },
+    Full { table: TableFailure },
     /// The input or rewritten function breaks a verifier rule.
     Verify(VerifyError),
+}
+
+impl LegalizeError {
+    fn full(table: &'static str) -> Self {
+        Self::Full { table: TableFailure::Limit(table) }
+    }
+
+    fn allocation(table: &'static str, cause: AllocFailure) -> Self {
+        Self::Full { table: TableFailure::Allocation { table, cause } }
+    }
 }
 
 impl fmt::Display for LegalizeError {
@@ -109,7 +135,16 @@ impl fmt::Display for LegalizeError {
     }
 }
 
-impl core::error::Error for LegalizeError {}
+impl core::error::Error for LegalizeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Full { table: TableFailure::Allocation { cause, .. } } => Some(cause),
+            Self::Verify(error) => Some(error),
+            Self::Full { table: TableFailure::Limit(_) }
+            | Self::NoRoutine(_) | Self::Scalable | Self::Refused { .. } => None,
+        }
+    }
+}
 
 /// Rewrites `func` in place so it holds no vector, `f16` arithmetic or `f128` arithmetic (see
 /// the module), its new columns in `alloc`, verified. A function with none of them is left
@@ -152,7 +187,7 @@ fn rewrite_for<'a>(
         }
         let mut out = Out::new(view, routines, alloc)?;
         if let Some(target) = target {
-            out.plan(target);
+            out.plan(target)?;
         }
         out.run()?;
         out.finish()?
@@ -265,9 +300,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         func.block_starts.clear();
         func.block_kinds.clear();
         let mut map = guard_vec(cap::Vec::new(), alloc);
-        if map.try_reserve_exact(view.len()).is_err() {
-            return Err(LegalizeError::Full { table: "value map" });
-        }
+        map.try_reserve_exact(view.len()).map_err(|cause| LegalizeError::allocation("value map", cause))?;
         for _ in 0..view.len() {
             map.push(NONE);
         }
@@ -293,11 +326,11 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         }
         let view = self.view;
         for (b, &kind) in view.block_kinds.iter().enumerate() {
-            let full = LegalizeError::Full { table: "instructions" };
+            let full = LegalizeError::full("instructions");
             let Ok(mut first) = u32::try_from(self.func.ops.len()) else { return Err(full) };
             self.func.block_starts.push(first);
             self.func.block_kinds.push(kind);
-            let Ok(id) = u32::try_from(b) else { return Err(LegalizeError::Full { table: "blocks" }) };
+            let Ok(id) = u32::try_from(b) else { return Err(LegalizeError::full("blocks")) };
             let block = Block(id);
             let params = view.params(block);
             // Emit the entire parameter prefix before inserting any conversions.
@@ -356,10 +389,10 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     /// Names every pending use, and hands back the output.
     fn finish(mut self) -> Result<(Func<Alloc<'a>>, Legalized), LegalizeError> {
         if self.func.ops.len() >= crate::index(PENDING) || self.func.extra.len() > crate::index(u32::MAX) {
-            return Err(LegalizeError::Full { table: "instructions" });
+            return Err(LegalizeError::full("instructions"));
         }
         while let Some(hole) = self.holes.pop() {
-            let missing = LegalizeError::Full { table: "pending operand" };
+            let missing = LegalizeError::full("pending operand");
             let at = crate::index(hole.at);
             let word = if hole.data { self.func.data.get(at) } else { self.func.extra.get(at) };
             let word = *word.ok_or(missing)?;
@@ -373,7 +406,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     /// The output value a [`PENDING`] word stands for: a chain of aliases (an `extract` of a
     /// `splat` of a later value). Compress shared tails after checking for cycles.
     fn resolve(&mut self, first: u32) -> Result<u32, LegalizeError> {
-        let missing = LegalizeError::Full { table: "pending alias" };
+        let missing = LegalizeError::full("pending alias");
         let mut word = first;
         let mut steps = 0usize;
         while word & PENDING != 0 && word != NONE {
@@ -652,12 +685,12 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 let refs = &mut self.func.refs;
                 let row = refs.iter().position(|&entry| entry == rec).unwrap_or(refs.len());
                 if row >= crate::index(NONE) {
-                    return Err(LegalizeError::Full { table: "references" });
+                    return Err(LegalizeError::full("references"));
                 }
                 if row == refs.len() {
                     refs.push(rec);
                 }
-                let Ok(id) = u32::try_from(row) else { return Err(LegalizeError::Full { table: "references" }) };
+                let Ok(id) = u32::try_from(row) else { return Err(LegalizeError::full("references")) };
                 RefId(id)
             }
         };
@@ -672,19 +705,19 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         let start = self.extra_at();
         self.push_word(callee.0);
         self.push_word(sig.0);
-        let Ok(count) = u32::try_from(args.len()) else { return Err(LegalizeError::Full { table: "arguments" }) };
+        let Ok(count) = u32::try_from(args.len()) else { return Err(LegalizeError::full("arguments")) };
         self.push_word(count);
         for &arg in args {
             self.push_value(arg);
         }
-        self.stats.calls = self.stats.calls.checked_add(1).ok_or(LegalizeError::Full { table: "routine calls" })?;
+        self.stats.calls = self.stats.calls.checked_add(1).ok_or(LegalizeError::full("routine calls"))?;
         self.stats.routines |= r.bit();
         Ok(self.raw(Op::Call, 0, ret, start, 0))
     }
 
     /// The row of the C signature `(params) -> (ret)`, made once.
     fn sig_of(&mut self, params: &[Ty], ret: Ty) -> Result<SigId, LegalizeError> {
-        let full = LegalizeError::Full { table: "signature parameters" };
+        let full = LegalizeError::full("signature parameters");
         let Ok(count) = u16::try_from(params.len()) else { return Err(full) };
         let rec = |ty: Ty| ParamRec { facts: 0, ty: ty.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
         for (row, have) in self.func.sigs.iter().enumerate() {
@@ -695,12 +728,12 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             let result = recs.get(params.len()).ok_or(full)?;
             let same = params.iter().zip(recs).all(|(&ty, have)| *have == rec(ty)) && *result == rec(ret);
             if same {
-                let Ok(id) = u32::try_from(row) else { return Err(LegalizeError::Full { table: "signatures" }) };
+                let Ok(id) = u32::try_from(row) else { return Err(LegalizeError::full("signatures")) };
                 return Ok(SigId(id));
             }
         }
-        let Ok(row) = u32::try_from(self.func.sigs.len()) else { return Err(LegalizeError::Full { table: "signatures" }) };
-        let Ok(first) = u32::try_from(self.func.sig_params.len()) else { return Err(LegalizeError::Full { table: "signature parameters" }) };
+        let Ok(row) = u32::try_from(self.func.sigs.len()) else { return Err(LegalizeError::full("signatures")) };
+        let Ok(first) = u32::try_from(self.func.sig_params.len()) else { return Err(LegalizeError::full("signature parameters")) };
         for &ty in params {
             self.func.sig_params.push(rec(ty));
         }
@@ -722,7 +755,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     /// never makes code wrong), the rest kept (each holds of every lane).
     pub(super) fn lane_attrs(&mut self, attrs: u32, offset: u32) -> Result<u32, LegalizeError> {
         let Some(row) = attrs.checked_sub(1) else { return Ok(0) };
-        let full = LegalizeError::Full { table: "memory attributes" };
+        let full = LegalizeError::full("memory attributes");
         let rec = self.view.mem_attrs.get(crate::index(row)).ok_or(full)?;
         let align = match offset {
             0 => rec.align,
@@ -914,9 +947,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 let renamed = self.slot(value, start + k);
                 self.push_value(renamed);
             }
-            count = count.checked_add(pieces).ok_or(LegalizeError::Full { table: "target arguments" })?;
+            count = count.checked_add(pieces).ok_or(LegalizeError::full("target arguments"))?;
         }
-        *self.func.extra.get_mut(count_at).ok_or(LegalizeError::Full { table: "target arguments" })? = count;
+        *self.func.extra.get_mut(count_at).ok_or(LegalizeError::full("target arguments"))? = count;
         Ok(())
     }
 }

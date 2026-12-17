@@ -503,10 +503,10 @@ fn invalid_edits_and_missing_imports_are_refused_by_name() {
 }
 
 #[test]
-fn x86_pc32_overflow_requires_a_longer_reach() {
+fn x86_pc32_overflow_requires_a_longer_reach() -> Result<(), RelinkRequired> {
     let platform = Platform::LinuxX86_64;
     let (image, table) = link(platform, DYNAMIC, SMALL);
-    let dir = SlotDirectory::new(&table).unwrap();
+    let dir = SlotDirectory::new(&table)?;
     let [_, middle, _] = symbols();
     let mut body = Emitted::new_in(alloc());
     with alloc = alloc() {
@@ -523,8 +523,9 @@ fn x86_pc32_overflow_requires_a_longer_reach() {
     let bytes = finish(platform, body);
     assert!(matches!(
         plan_inplace_patch(&image, &dir, &[edit(middle, bytes.as_slice())], alloc()),
-        Err(RelinkRequired::RelocationOutOfRange)
+        Err(RelinkRequired::RelocationOutOfRange { error: crate::ExportError::Displacement { .. } })
     ));
+    Ok(())
 }
 
 #[test]

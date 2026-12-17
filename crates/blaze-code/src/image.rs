@@ -29,6 +29,8 @@ pub enum ImageError {
     UnresolvedPosition { symbol: Symbol, row: PositionRow },
     /// Source lines and columns both start at one.
     ZeroPosition { symbol: Symbol, row: PositionRow },
+    /// A placed instruction could not encode its target. Keep both addresses.
+    A64Reach { symbol: Symbol, cause: crate::a64::OutOfReach },
 }
 
 impl fmt::Display for ImageError {
@@ -39,6 +41,7 @@ impl fmt::Display for ImageError {
             ImageError::TwoHomes { symbol } => write!(f, "function {symbol} is placed twice in one segment"),
             ImageError::NotInstruction { symbol, at, want } => write!(f, "function {symbol}: the code at offset {at:#x} is not the {want} its site says"),
             ImageError::OutOfReach { symbol, at, what } => write!(f, "function {symbol}: the site at offset {at:#x} cannot reach its target with {what}"),
+            ImageError::A64Reach { symbol, cause } => write!(f, "function {symbol}: {cause}"),
             ImageError::Unbound { target } => write!(f, "a word names {:?} {}, which nothing placed or defined", target.space, target.symbol),
             ImageError::OutsideAddend { symbol } => write!(f, "a relro word names the outside symbol {symbol} with an addend; a name is bound by `dlsym` alone"),
             ImageError::DefinedFunction { symbol } => write!(f, "function {symbol} was given a home by `define`; only code placement places a function"),
@@ -54,4 +57,12 @@ impl fmt::Display for ImageError {
     }
 }
 
-impl core::error::Error for ImageError {}
+impl core::error::Error for ImageError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let ImageError::A64Reach { cause, .. } = self {
+            Some(cause)
+        } else {
+            None
+        }
+    }
+}

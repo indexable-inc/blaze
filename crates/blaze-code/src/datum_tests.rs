@@ -306,6 +306,12 @@ fn a_datum_names_a_c_name_by_its_text() -> Result<(), DatumError> {
         let mut forged = LinearGuard::new(one.clone_in(), |v| v.drop_with(alloc));
         forged[section + 8] = b'q';
         assert_eq!(DatumView::read(&forged).err(), Some(DatumError::NameWrong { symbol: puts.symbol }));
+        forged[section + 10] = 0xff;
+        assert!(matches!(
+            DatumView::read(&forged),
+            Err(DatumError::NameUtf8 { symbol, cause })
+                if symbol == puts.symbol && cause.valid_up_to() == 2 && cause.error_len() == Some(1)
+        ));
         let mut forged = LinearGuard::new(one.clone_in(), |v| v.drop_with(alloc));
         forged[section + 12] = 1;
         assert!(matches!(DatumView::read(&forged), Err(DatumError::Names { .. })), "nonzero padding is refused");

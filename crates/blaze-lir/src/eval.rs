@@ -111,6 +111,8 @@ impl<A: Allocator, B: Allocator> PartialEq<Outcome<B>> for Outcome<A> {
 pub enum EvalError {
     /// The root or a resolved callee failed verification in its own body.
     InvalidBody { body: BodyId, error: crate::VerifyError },
+    /// Reserving storage for a block transfer or return failed.
+    Allocation { inst: usize, op: Op, cause: blaze_own::AllocFailure },
     /// Instruction `inst`'s operation, or this use of it, is outside the modeled core.
     Unsupported { inst: usize, op: Op, what: &'static str },
     /// The entry block takes `want` parameters and the run was given `given`.
@@ -125,6 +127,7 @@ impl core::fmt::Display for EvalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             EvalError::InvalidBody { body, error } => write!(f, "body {body:?}: {error}"),
+            EvalError::Allocation { inst, op, cause } => write!(f, "instruction {inst} (`{}`): {cause}", op.name()),
             EvalError::Unsupported { inst, op, what } => {
                 write!(f, "instruction {inst} (`{}`): the evaluator does not model {what}", op.name())
             }
@@ -145,6 +148,7 @@ impl core::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidBody { error, .. } => Some(error),
+            Self::Allocation { cause, .. } => Some(cause),
             Self::Unsupported { .. } | Self::Args { .. } | Self::Unset { .. } | Self::Depth { .. } => None,
         }
     }
@@ -487,7 +491,14 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
                 let values = o.values();
                 let mut out = Vec::new_in(self.alloc.clone());
                 if out.try_reserve_exact(values.len()).is_err() {
-                    return Err(self.refuse(inst, "return values beyond the evaluator's capacity"));
+                    // This is an exact reservation in an empty Vec. A valid layout
+                    // means refusal, the only other cause is capacity overflow.
+                    let what = "evaluator return values";
+                    let cause = match core::alloc::Layout::array::<Val>(values.len()) {
+                        Ok(layout) => blaze_own::AllocFailure::Refused { what, layout },
+                        Err(_) => blaze_own::AllocFailure::CapacityOverflow { what, len: 0, additional: values.len() },
+                    };
+                    return Err(EvalError::Allocation { inst, op, cause });
                 }
                 for value in values.iter() {
                     let result = self.get(inst, value)?;
@@ -530,9 +541,8 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
             });
         }
         let mut args = crate::guard_vec(blaze_own::cap::Vec::new(), self.memory.grant);
-        if args.try_reserve_exact(to.args.len()).is_err() {
-            return Err(self.refuse(inst, "block arguments beyond the evaluator's capacity"));
-        }
+        args.try_reserve_exact(to.args.len())
+            .map_err(|cause| EvalError::Allocation { inst, op: self.view.op(inst), cause })?;
         for value in to.args.iter() {
             args.push(self.get(inst, value)?);
         }

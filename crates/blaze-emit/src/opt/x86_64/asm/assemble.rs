@@ -141,60 +141,70 @@ fn xmm(token: &[u8]) -> Option<XReg> {
     (n < 16).then_some(n)
 }
 
-/// Parses a signed decimal or `0x` hexadecimal integer literal.
-fn parse_int(token: &[u8]) -> Option<i128> {
+#[derive(Debug)]
+enum NumberError {
+    Utf8(core::str::Utf8Error),
+    Digits(core::num::ParseIntError),
+    SignedRange(core::num::TryFromIntError),
+}
+
+impl NumberError {
+    // The tier's refusal carries a static reason. Keep the original error until that boundary.
+    fn why(self) -> &'static str {
+        use core::num::IntErrorKind;
+        match self {
+            Self::Utf8(error) if error.error_len().is_none() => "truncated UTF-8 in an x86-64 asm number",
+            Self::Utf8(_) => "invalid UTF-8 in an x86-64 asm number",
+            Self::Digits(error) if *error.kind() == IntErrorKind::Empty => "missing x86-64 asm digits",
+            Self::Digits(error) if *error.kind() == IntErrorKind::PosOverflow => "x86-64 asm number overflow",
+            Self::Digits(_) => "invalid digit in an x86-64 asm number",
+            Self::SignedRange(_error) => "x86-64 asm integer outside i128 range",
+        }
+    }
+}
+
+fn parse_index(digits: &[u8]) -> Result<u32, NumberError> {
+    core::str::from_utf8(digits).map_err(NumberError::Utf8)?.parse().map_err(NumberError::Digits)
+}
+
+/// Only a non-numeric operand may fall through to register selection.
+fn parse_int(token: &[u8]) -> Result<Option<i128>, NumberError> {
     let token = token.trim_ascii();
-    if token.is_empty() {
-        return None;
-    }
-    let (neg, rest) = match token.first() {
-        Some(&b'-') => (true, token.get(1..)?),
-        Some(&b'+') => (false, token.get(1..)?),
-        Some(_) | None => (false, token),
+    let (neg, rest) = match token {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        [first, ..] if first.is_ascii_digit() => (false, token),
+        [] | [_, ..] => return Ok(None),
     };
-    if rest.is_empty() {
-        return None;
-    }
-    let (radix, digits) = if rest.len() > 2 && (rest.starts_with(b"0x") || rest.starts_with(b"0X")) {
-        (16u32, rest.get(2..)?)
+    let (radix, digits) = if let [b'0', b'x' | b'X', digits @ ..] = rest {
+        (16u32, digits)
     } else {
         (10u32, rest)
     };
-    let s = core::str::from_utf8(digits).ok()?;
-    let mag = u128::from_str_radix(s, radix).ok()?;
-    if neg {
-        if mag == i128::MIN.unsigned_abs() {
-            Some(i128::MIN)
-        } else {
-            i128::try_from(mag).ok().map(|v| -v)
-        }
-    } else {
-        i128::try_from(mag).ok()
+    let s = core::str::from_utf8(digits).map_err(NumberError::Utf8)?;
+    let mag = u128::from_str_radix(s, radix).map_err(NumberError::Digits)?;
+    if neg && mag == i128::MIN.unsigned_abs() {
+        return Ok(Some(i128::MIN));
     }
+    let value = i128::try_from(mag).map_err(NumberError::SignedRange)?;
+    Ok(Some(if neg { -value } else { value }))
 }
 
 /// Parses a `$symN` placeholder rendered by `asm.rs`.
-fn parse_sym_ref(token: &[u8]) -> Option<u32> {
-    let digits = token.strip_prefix(b"$sym")?;
-    if digits.is_empty() {
-        return None;
-    }
-    core::str::from_utf8(digits).ok()?.parse::<u32>().ok()
+fn parse_sym_ref(token: &[u8]) -> Result<Option<u32>, NumberError> {
+    token.strip_prefix(b"$sym").map(parse_index).transpose()
 }
 
 /// Parses a local numeric label reference (`2f` -> `(2, true)`, `2b` -> `(2, false)`).
-fn parse_local_label_ref(token: &[u8]) -> Option<(u32, bool)> {
-    let (&last, digits) = token.split_last()?;
+fn parse_local_label_ref(token: &[u8]) -> Result<Option<(u32, bool)>, NumberError> {
+    let Some((&last, digits)) = token.split_last() else { return Ok(None) };
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
+        return Ok(None);
     }
-    let forward = match last {
-        b'f' | b'F' => true,
-        b'b' | b'B' => false,
-        _ => return None,
-    };
-    let num = core::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
-    Some((num, forward))
+    if !matches!(last, b'f' | b'F' | b'b' | b'B') {
+        return Ok(None);
+    }
+    Ok(Some((parse_index(digits)?, matches!(last, b'f' | b'F'))))
 }
 
 /// Strips an optional Intel size qualifier (`word ptr`, `dword ptr`, `qword ptr`, `xmmword ptr`).
@@ -238,7 +248,7 @@ fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
             .and_then(|r| r.strip_suffix(b"]"))
             .map(u8_trim)
             .ok_or("an unsupported `fs:` memory operand in an x86-64 `asm!` template (only `fs:[0]` is supported)")?;
-        if parse_int(inner) == Some(0) {
+        if parse_int(inner).map_err(NumberError::why)? == Some(0) {
             return Ok(MemOp::FsZero);
         }
         return Err("an unsupported `fs:` offset in an x86-64 `asm!` template (only `fs:[0]` is supported)");
@@ -262,7 +272,8 @@ fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
         if base.bits != 64 {
             return Err("a non-64-bit base register in an x86-64 `asm!` memory operand");
         }
-        let raw = parse_int(disp_tok).ok_or("a non-integer memory displacement in an x86-64 `asm!` template")?;
+        let raw = parse_int(disp_tok).map_err(NumberError::why)?
+            .ok_or("a non-integer memory displacement in an x86-64 `asm!` template")?;
         let signed = if *sign == b'-' {
             raw.checked_neg().ok_or("a memory displacement overflow in an x86-64 `asm!` template")?
         } else {
@@ -530,10 +541,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         if label.is_empty() || !label.iter().all(u8::is_ascii_digit) {
             return Err("a non-numeric label in an x86-64 `asm!` template");
         }
-        let num = core::str::from_utf8(label)
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
+        let num = parse_index(label).map_err(NumberError::why)?;
         st.define_label(num)?;
     };
 
@@ -594,7 +602,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
 
     // Conditional branches to local numeric labels (`jz 2f`, `jne 1b`, ...).
     if let Some(cc) = jcc_cond(mnemonic) {
-        let (num, forward) = parse_local_label_ref(rest)
+        let (num, forward) = parse_local_label_ref(rest).map_err(NumberError::why)?
             .ok_or("a conditional jump target other than a local numeric label (`Nf`/`Nb`) in an x86-64 `asm!` template")?;
         let disp_at = x64::jcc_rel32(st.code, cc);
         st.branch_local(disp_at, num, forward)?;
@@ -604,7 +612,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
     // `call` and `jmp` (`$symN`, local label for `jmp`, indirect memory `[base + disp]`, or `r64`).
     if is("call") || is("jmp") {
         let is_call = is("call");
-        if let Some(sym) = parse_sym_ref(rest) {
+        if let Some(sym) = parse_sym_ref(rest).map_err(NumberError::why)? {
             let disp_at = match (is_call, st.got_mode) {
                 (true, true) => x64::call_rip_got(st.code),
                 (true, false) => x64::call_rel32(st.code),
@@ -615,7 +623,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
             return Ok(());
         }
         if !is_call {
-            if let Some((num, forward)) = parse_local_label_ref(rest) {
+            if let Some((num, forward)) = parse_local_label_ref(rest).map_err(NumberError::why)? {
                 let disp_at = x64::jmp_rel32(st.code);
                 st.branch_local(disp_at, num, forward)?;
                 return Ok(());
@@ -683,7 +691,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                 }
             }
         }
-        if let Some(imm) = parse_int(b) {
+        if let Some(imm) = parse_int(b).map_err(NumberError::why)? {
             x64::mov_imm_exact(st.code, dst.bits == 64, dst.reg, imm)?;
             return Ok(());
         }
@@ -736,7 +744,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
     if let Some((rr_opc, ri_ext)) = alu_op(mnemonic) {
         let (a, b) = two_ops(rest)?;
         let dst = gpr_32_64(a)?;
-        if let Some(imm) = parse_int(b) {
+        if let Some(imm) = parse_int(b).map_err(NumberError::why)? {
             // Only a 64-bit destination sign-extends the imm32 field.
             let imm32 = if let Ok(value) = i32::try_from(imm) {
                 value
@@ -845,6 +853,16 @@ mod tests {
         let mut syms = with alloc = alloc { scratch_vec(cap::Vec::new()) };
         with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut (&mut code.0, alloc), &mut syms.0) }?;
         Ok((code, syms))
+    }
+
+    #[test]
+    fn numeric_errors_do_not_turn_into_register_or_target_misses() {
+        assert!(must_err(bytes("mov rax, 0xz")).contains("invalid digit"));
+        assert!(must_err(bytes("add eax, 0x")).contains("missing"));
+        assert!(must_err(bytes("jmp 4294967296f")).contains("overflow"));
+        assert!(must_err(bytes("call $sym4294967296")).contains("overflow"));
+        assert!(must_err(bytes("mov rax, 0x80000000000000000000000000000000")).contains("i128"));
+        assert_eq!(must_ok(super::parse_int(b"-0x80000000000000000000000000000000")), Some(i128::MIN));
     }
 
     /// The bytes LLVM's assembler gives (`llvm-mc -x86-asm-syntax=intel`).

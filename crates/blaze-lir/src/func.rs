@@ -351,9 +351,10 @@ pub enum Conv {
     Aapcs,
     /// `extern "rust-cold"`: LLVM's `preserve_mostcc`.
     PreserveMost,
-    /// Blaze zero-branch `Result`/`?` ABI: returns `(val, is_err)` with `val` in `X0` and
-    /// `is_err` in the CPU Carry flag (`C = 0` on `Ok`, `C = 1` on `Err`), preserving the
-    /// Return Address Stack (RAS) with zero tag register and single-instruction `b.cs` error branch.
+    /// Return an optional integer or pointer in X0/RAX and a final i1 in carry
+    /// (clear on Ok, set on Err). A void Ok leaves only the i1. Lower large
+    /// errors through an ordinary caller-provided pointer, written only on Err.
+    /// Arguments use AAPCS64 or SysV64. See [`Sig::is_blaze_result`].
     BlazeResult = 5,
     /// GPU vertex shader entry point (`gpu_vertex`).
     GpuVertex = 6,
@@ -1846,6 +1847,33 @@ pub struct Sig<'a> {
     pub bits: u8,
     pub params: &'a [ParamRec],
     pub rets: &'a [ParamRec],
+}
+
+impl<'a> Sig<'a> {
+    /// The carry lane has no extension or register slot. Keeping this check
+    /// shared prevents a malformed result from silently selecting the C ABI.
+    pub fn is_blaze_result(self) -> bool {
+        if Conv::from_byte(self.conv) != Some(Conv::BlazeResult) || self.bits != 0 {
+            return false;
+        }
+        let Some((flag, values)) = self.rets.split_last() else { return false };
+        Ty(flag.ty) == Ty::I1 && Ext::from_byte(flag.ext) == Some(Ext::None)
+            && (values.is_empty() || matches!(values, [ok] if matches!(
+                Ty(ok.ty), Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR
+            )))
+            && self.params.iter().chain(self.rets)
+                .all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
+    }
+
+    /// Returns that participate in ordinary ABI placement, excluding carry.
+    /// Pass the cached result of [`Self::is_blaze_result`] for this signature
+    /// so return placement never walks the parameters again.
+    pub fn register_returns(self, carry: bool) -> &'a [ParamRec] {
+        match self.rets.split_last() {
+            Some((_, values)) if carry => values,
+            Some(_) | None => self.rets,
+        }
+    }
 }
 
 impl<'a> View<'a> {
