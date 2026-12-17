@@ -36,7 +36,97 @@ fn res_chain(a: i64, b: i64, c: i64) -> Result<i64, i64> {
     Ok(abc)
 }
 
+struct NarrowError;
+
+impl From<core::num::TryFromIntError> for NarrowError {
+    fn from(_: core::num::TryFromIntError) -> Self { NarrowError }
+}
+
+fn convert_error<E: From<NarrowError>>(err: NarrowError) -> E {
+    E::from(err)
+}
+
+fn narrow_result(value: usize) -> Result<u8, NarrowError> {
+    Ok(u8::try_from(value)?)
+}
+
+fn narrow<T>(value: impl TryInto<T>) -> Option<T> {
+    let Ok(byte) = value.try_into() else { return None };
+    Some(byte)
+}
+
+fn indexed(bytes: &[u8], key: i32) -> Option<u8> {
+    if let Ok(i) = key.try_into() {
+        if let Some(byte) = bytes.get(i) {
+            return Some(*byte);
+        }
+    }
+    None
+}
+
+fn decode(bytes: &[u8]) -> Option<u16> {
+    let field = bytes.try_into().ok()?;
+    Some(u16::from_le_bytes(field))
+}
+
+const PREFIX_LEN: usize = 2;
+
+fn prefix(bytes: &[u8]) -> Option<&[u8; 2]> {
+    match bytes.try_into() {
+        Ok(array) => Some(array),
+        Err(_) => None,
+    }
+}
+
+struct ItemId(u32);
+
+trait Construct {
+    const NEW: fn(u32) -> Self;
+}
+
+impl Construct for ItemId {
+    const NEW: fn(u32) -> Self = ItemId;
+}
+
+fn construct<T: Construct>(index: u32) -> Option<T> {
+    Some((T::NEW)(index))
+}
+
+struct Entry { value: u32 }
+
+fn destructure<T: Into<Entry>>(input: T) -> u32 {
+    let Entry { value } = input.into();
+    value
+}
+
+fn check_index(index: u32) -> Result<u8, NarrowError> {
+    u8::try_from(index).map_err(|err: core::num::TryFromIntError| err.into())
+}
+
 fn main() {
+    let item = construct::<ItemId>(13);
+    assert_eq!(item.map(|id| id.0), Some(13u32));
+    assert_eq!(destructure(Entry { value: 42u32 }), 42u32);
+    assert_eq!(check_index(300).is_err(), true);
+    assert_eq!(narrow::<u8>(255usize), Some(255u8));
+    assert_eq!(narrow::<u8>(256usize), None);
+    assert_eq!(narrow::<i8>(-128i16), Some(-128i8));
+    assert_eq!(narrow::<i8>(-129i16), None);
+    assert_eq!(narrow::<i16>(32768u32), None);
+    assert_eq!(narrow::<i16>(-1i128), Some(-1i16));
+    let _identity = convert_error::<NarrowError>(NarrowError);
+    assert_eq!(narrow_result(256usize).is_err(), true);
+    let data = [1u8, 2u8];
+    assert_eq!(indexed(&data, 1), Some(2u8));
+    assert_eq!(indexed(&data, -1), None);
+    assert_eq!(decode(&data), Some(513u16));
+    assert_eq!(decode(&data[..1]), None);
+    assert_eq!(prefix(&data).is_some(), true);
+    assert_eq!(prefix(&data[..1]).is_none(), true);
+    assert_eq!(<&[u8; PREFIX_LEN]>::try_from(&data[..]).is_ok(), true);
+    assert_eq!(<&[u8; PREFIX_LEN]>::try_from(&data[..0]).is_err(), true);
+    let widened = data.map(u32::from);
+    assert_eq!(widened[1], 2u32);
     let c: Coord = make_coord(3, 4);
     let (cx, cy) = c;
     let t_sum: i64 = c.0 + c.1 + cx + cy;

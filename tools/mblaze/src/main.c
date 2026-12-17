@@ -38,7 +38,7 @@ static void print_usage(FILE *out) {
                   "  --shards <N>         Function shards (default 16, clamped to 1..256)\n"
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
-                  "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
+                  "  --extern <n>=<path>  Load a crate or override its workspace source in dependency order\n"
                   "  --cfg feature=<name> Enable a feature for the input and loaded crates\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
                   "  --workspace-pkg <name>  Select a crate from the resolved workspace graph\n"
@@ -352,10 +352,13 @@ static bool add_extern(CompileOptions *opts, MbExternSpec spec) {
     for (size_t i = 0u; i < opts->extern_count; ++i) {
         MbExternSpec *prev = &opts->externs[i];
         if (prev->name_len == spec.name_len && memcmp(prev->name, spec.name, spec.name_len) == 0) {
-            /* Explicit --extern entries precede the graph and override one
-             * library. Track its manifest even when the PAL replaces its path. */
+            /* An explicit path overrides only the source. Keep the graph's
+             * features and dependency order: macro providers must be expanded
+             * before an overridden crate using them. */
             if (!prev->manifest_path && spec.manifest_path) {
-                prev->manifest_path = spec.manifest_path;
+                spec.path = prev->path;
+                memmove(prev, prev + 1, (opts->extern_count - i - 1u) * sizeof(*prev));
+                opts->externs[opts->extern_count - 1u] = spec;
                 return true;
             }
             if (!spec.manifest_path && strcmp(prev->path, spec.path) == 0) {

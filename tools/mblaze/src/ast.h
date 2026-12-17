@@ -247,6 +247,7 @@ struct MbPat {
     MbStr resolved_c_name;
     MbStr resolved_range_start;
     MbStr resolved_range_end;
+    MbStr const_enum_owner;
 };
 
 /* A nested pattern can itself contain `..` without being the rest element. */
@@ -350,6 +351,7 @@ typedef enum MbRtMethodKind {
     MB_RT_REFLECT_FIELDS,
     MB_RT_REFLECT_FIELD,
     MB_RT_REFLECT_OFFSET,
+    MB_RT_REFLECT_FIELD_NAME,
     MB_RT_REFLECT_FIELD_ID,
     MB_RT_MEM_SWAP,
     MB_RT_MEM_TRANSMUTE,
@@ -395,6 +397,7 @@ typedef enum MbRtMethodKind {
     MB_RT_SIMD_FROM_NE_BYTES,
     MB_RT_SIMD_FROM_LE_BYTES,
     MB_RT_SIMD_TO_ARRAY,
+    MB_RT_SIMD_EXTRACT,
     MB_RT_SIMD_AS_ARRAY,
     MB_RT_SIMD_TO_NE_BYTES,
     MB_RT_SIMD_ROTATE_LEFT,
@@ -430,6 +433,8 @@ typedef enum MbRtMethodKind {
     MB_RT_CHAR_IS_ASCII,
     MB_RT_CHAR_IS_ASCII_ALPHA,
     MB_RT_CHAR_IS_ALPHA,
+    MB_RT_CHAR_IS_CASED,
+    MB_RT_CHAR_IS_CASE_IGNORABLE,
     MB_RT_CHAR_IS_ALNUM,
     MB_RT_CHAR_IS_ASCII_ALNUM,
     MB_RT_CHAR_IS_ASCII_DIGIT,
@@ -545,6 +550,10 @@ typedef enum MbRtMethodKind {
     MB_RT_MAYBEUNINIT_WRITE,
     MB_RT_MAYBEUNINIT_ASSUME_INIT,
     MB_RT_MAYBEUNINIT_ASSUME_INIT_DROP,
+    MB_RT_SLICE_ASSUME_INIT,
+    MB_RT_SLICE_ASSUME_INIT_DROP,
+    MB_RT_DYN_METADATA_ALIGN,
+    MB_RT_DYN_METADATA_SIZE,
     MB_RT_MAYBEUNINIT_AS_PTR,
     MB_RT_MAYBEUNINIT_AS_MUT_PTR,
     MB_RT_ATOMIC_NEW,
@@ -595,7 +604,7 @@ typedef enum MbRtMethodKind {
     MB_RT_FLOAT_ROUND,
     MB_RT_FLOAT_TO_BITS,
     MB_RT_FLOAT_FROM_BITS,
-    MB_RT_OPT_UNWRAP_OR_DEFAULT,
+    MB_RT_UNWRAP_OR_DEFAULT,
     MB_RT_INT_NEXT_POW2,
     MB_RT_ITER_RPOSITION,
     MB_RT_SLICE_SPLIT_FIRST_CHUNK,
@@ -696,6 +705,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_SHL,
     MB_RT_INT_WRAPPING_SHR,
     MB_RT_INT_UNSIGNED_ABS,
+    MB_RT_INT_ABS,
     MB_RT_SIMD_SWIZZLE_DYN,
     MB_RT_SIMD_SATURATING_SUB,
     MB_RT_SIMD_EQ,
@@ -871,6 +881,9 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_QUERY,
     MB_RT_ARRAY_EACH_REF,
     MB_RT_OPT_AND,
+    MB_RT_RES_AND,
+    MB_RT_RES_OR,
+    MB_RT_RES_TRANSPOSE,
     MB_RT_OPT_AS_SLICE,
     MB_RT_RES_AS_REF,
     MB_RT_RES_AND_THEN,
@@ -899,6 +912,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_CHECKED_ILOG2,
     MB_RT_INT_ILOG2,
     MB_RT_INT_FROM_STR_RADIX,
+    MB_RT_PARSE_INT_KIND,
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -1064,6 +1078,7 @@ struct MbExpr {
     /* Populated by resolve.c */
     MbType *resolved_ty;
     MbStr resolved_ident_c_name; /* non-empty if ident resolves to module-prefixed const/static */
+    MbStr const_enum_owner;
     int32_t resolved_fn_idx;
     int32_t resolved_alt_fn_idx;
     struct MbExpr *element_clone_plan;

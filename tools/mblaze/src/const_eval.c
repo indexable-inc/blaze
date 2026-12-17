@@ -3735,6 +3735,17 @@ static bool match_pat_rec(
             size_t len;
             size_t rest = pat->sub_pat_count;
             size_t fixed;
+            /* A row bound from a mutable outer slice is an &mut [T; N].
+             * Matching it as a slice reborrows the original row's storage. */
+            MbConstVal view;
+            if (val->kind == MB_CVAL_MUT_REF) {
+                MbConstVal *row = cval_auto_deref(env, mut_ref_target(env, val->v.mut_ref));
+                if (row == NULL || (row->kind != MB_CVAL_ARRAY && row->kind != MB_CVAL_MUT_SLICE)) {
+                    return false;
+                }
+                view = mb_cval_mut_slice(row->v.arr.elems, row->v.arr.len);
+                val = &view;
+            }
             if (!cval_is_slice(val)) {
                 return false;
             }
@@ -3755,6 +3766,15 @@ static bool match_pat_rec(
                     cval_subseq(env->arena, val, i, len - (pat->sub_pat_count - i - 1u),
                                 val->kind == MB_CVAL_MUT_SLICE) :
                     cval_slice_elem(val, index);
+                /* A binding in a borrowed slice pattern denotes the element
+                 * itself. Copying it here would discard writes via *binding. */
+                if (i != rest && val->kind == MB_CVAL_MUT_SLICE &&
+                    pat->sub_pats[i]->kind == MB_PAT_IDENT &&
+                    pat->sub_pats[i]->resolved_ident_ty != NULL &&
+                    pat->sub_pats[i]->resolved_ident_ty->kind == MB_TY_REF &&
+                    pat->sub_pats[i]->resolved_ident_ty->is_mut) {
+                    elem = mb_cval_mut_ref_ptr(&val->v.arr.elems[index]);
+                }
                 if (!match_pat_rec(env, pat->sub_pats[i], &elem, bind_locals)) {
                     return false;
                 }
@@ -3804,7 +3824,11 @@ static bool match_pat_rec(
                 return false;
             }
             if (pat->path_seg_count >= 2u && val->v.en.enum_name.len > 0u) {
-                MbStr ename = pat->path_segs[pat->path_seg_count - 2u];
+                MbStr ename = pat->const_enum_owner.len > 0u ? pat->const_enum_owner :
+                              pat->path_segs[pat->path_seg_count - 2u];
+                if (mb_str_eq_cstr(ename, "Self") && env->cur_impl_type.len > 0u) {
+                    ename = env->cur_impl_type;
+                }
                 const MbResolvedProgram *prog = env->resolved_program;
                 bool resolved_match = prog != NULL && pat->resolved_enum_idx >= 0 &&
                     (size_t)pat->resolved_enum_idx < prog->enum_count &&
@@ -5654,6 +5678,19 @@ static MbConstVal reflect_const_id(MbArena *arena, uint64_t id) {
     return mb_cval_struct(arena, mb_str_from_cstr("MbTypeId"), &field, 1u, false);
 }
 
+MbStr mb_reflect_field_name(MbArena *arena, const MbItem *def, const MbVariantDecl *variant, size_t index) {
+    if (variant != NULL ? variant->kind == MB_VAR_TUPLE : def->is_tuple_struct) {
+        MbStrBuf buf;
+        MbStr name;
+        mb_strbuf_init(&buf);
+        mb_strbuf_push_u64(&buf, (uint64_t)index);
+        name = mb_arena_copy_str(arena, mb_strbuf_as_str(&buf));
+        mb_strbuf_free(&buf);
+        return name;
+    }
+    return variant == NULL ? def->fields[index].name : variant->fields[index].name;
+}
+
 static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
                                  const MbVariantDecl *variant, size_t index, uint64_t *offset) {
     MbTypeLayout layout;
@@ -5734,9 +5771,10 @@ static bool eval_reflect_method(
     uint64_t offset;
     size_t count = 0u;
     size_t i;
-    if (expr->rt_method == MB_RT_REFLECT_OFFSET || expr->rt_method == MB_RT_REFLECT_FIELD_ID) {
-        if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 2u) {
-            size_t field = expr->rt_method == MB_RT_REFLECT_OFFSET ? 0u : 1u;
+    if (expr->rt_method >= MB_RT_REFLECT_OFFSET && expr->rt_method <= MB_RT_REFLECT_FIELD_ID) {
+        if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 3u) {
+            size_t field = expr->rt_method == MB_RT_REFLECT_OFFSET ? 0u :
+                           expr->rt_method == MB_RT_REFLECT_FIELD_ID ? 1u : 2u;
             *out = *recv->v.st.fields[field].val;
             return true;
         }
@@ -5776,14 +5814,16 @@ static bool eval_reflect_method(
                 const MbType *field_ty = variant == NULL ? def->fields[fi].ty :
                     variant->kind == MB_VAR_TUPLE ? variant->tuple_tys[fi] : variant->fields[fi].ty;
                 MbConstVal field_id = reflect_const_id(env->arena, mb_reflect_type_id(field_ty));
+                MbConstVal field_name = mb_cval_str(mb_reflect_field_name(env->arena, def, variant, fi));
                 MbConstVal field_offset;
                 MbConstField fields[] = {
                     { mb_str_from_cstr("offset"), &field_offset },
-                    { mb_str_from_cstr("type_id"), &field_id }
+                    { mb_str_from_cstr("type_id"), &field_id },
+                    { mb_str_from_cstr("name"), &field_name }
                 };
                 if (!reflect_field_offset(env, type, variant, fi, &offset)) { return false; }
                 field_offset = mb_cval_u64(offset, MB_PRIM_USIZE);
-                *out = mb_cval_struct(env->arena, mb_str_from_cstr("MbTypeInfoField"), fields, 2u, false);
+                *out = mb_cval_struct(env->arena, mb_str_from_cstr("MbTypeInfoField"), fields, 3u, false);
                 return true;
             }
             ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, expr->span, "reflected field index out of bounds");
@@ -6198,7 +6238,8 @@ static bool eval_expr_flow(
                 return eval_expr_flow(env, &id, expected_prim, out, flow);
             }
             {
-                MbStr head = expr->path_segs[expr->path_seg_count - 2u];
+                MbStr head = expr->const_enum_owner.len > 0u ? expr->const_enum_owner :
+                             expr->path_segs[expr->path_seg_count - 2u];
                 MbStr tail = expr->path_segs[expr->path_seg_count - 1u];
                 MbStr joined;
                 MbConstItemRec *rec = find_expr_const_rec(env, expr);
@@ -6584,9 +6625,10 @@ static bool eval_expr_flow(
             if (handled) {
                 return true;
             }
-            /* NonZero::saturating_add lowers to a synthetic unchecked constructor
-             * with an argument but no callee expression. */
-            if (expr->callee == NULL && expr->rt_method != MB_RT_NONZERO_NEW_UNCHECKED) {
+            /* Lowered NonZero arithmetic and integer parsing carry the
+             * selected operation directly, without a callee expression. */
+            if (expr->callee == NULL && expr->rt_method != MB_RT_NONZERO_NEW_UNCHECKED &&
+                expr->rt_method != MB_RT_INT_FROM_STR_RADIX) {
                 ce_set_err(env, MB_CERR_UNKNOWN_FN, expr->span, "null callee in const call");
                 return false;
             }
@@ -6742,7 +6784,8 @@ static bool eval_expr_flow(
             }
             /* Check path call: Type::const_fn(...) or Enum::Variant(...) */
             if (expr->callee->kind == MB_EXPR_PATH && expr->callee->path_seg_count >= 2u) {
-                MbStr head = expr->callee->path_segs[expr->callee->path_seg_count - 2u];
+                MbStr head = expr->callee->const_enum_owner.len > 0u ? expr->callee->const_enum_owner :
+                             expr->callee->path_segs[expr->callee->path_seg_count - 2u];
                 MbStr tail = expr->callee->path_segs[expr->callee->path_seg_count - 1u];
                 const MbConstFnRec *frec;
                 const MbItem *td;
@@ -6751,6 +6794,23 @@ static bool eval_expr_flow(
                     head = env->cur_impl_type;
                 }
                 /* Registered const fn templates precede runtime-method resolution. */
+                if (mb_str_eq_cstr(head, "mem") && mb_str_eq_cstr(tail, "transmute") &&
+                    expr->arg_count == 1u && eval_args[0].kind == MB_CVAL_ENUM &&
+                    expr->callee->type_arg_count == 2u && expr->callee->type_args[1] != NULL &&
+                    expr->callee->type_args[1]->kind == MB_TY_PRIM) {
+                    MbPrimKind dst = expr->callee->type_args[1]->prim;
+                    td = find_scoped_type_def(env, eval_args[0].v.en.enum_name);
+                    if (td != NULL && td->kind == MB_ITEM_ENUM && td->repr_tag_prim != MB_PRIM_NONE &&
+                        (prim_is_signed_int(dst) || prim_is_unsigned_int(dst)) &&
+                        prim_bit_width(td->repr_tag_prim, env->ptr_size) == prim_bit_width(dst, env->ptr_size)) {
+                        for (i = 0u; i < td->variant_count; i += 1u) {
+                            if (td->variants[i].kind != MB_VAR_UNIT) { break; }
+                        }
+                        if (i == td->variant_count) {
+                            return eval_cast_prim(env, &eval_args[0], dst, expr->span, out);
+                        }
+                    }
+                }
                 if (head.len > 7u && memcmp(head.ptr, "NonZero", 7u) == 0 && expr->arg_count == 1u &&
                     (mb_str_eq_cstr(tail, "new") || mb_str_eq_cstr(tail, "new_unchecked"))) {
                     td = find_scoped_type_def(env, head);

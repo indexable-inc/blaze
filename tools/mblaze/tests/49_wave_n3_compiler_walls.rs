@@ -37,6 +37,26 @@ struct MyBuf<T> {
     data: [T; 4],
 }
 
+fn at_mut<T, I: core::slice::SliceIndex<[T]>>(table: &mut [T], index: I) -> Result<&mut I::Output, u8> {
+    table.get_mut(index).ok_or(1u8)
+}
+
+fn edit_slice(table: &mut [i64]) -> Result<(), u8> {
+    let first = at_mut(table, 0usize)?;
+    *first += 1;
+    let tail = at_mut(table, 1usize..3usize)?;
+    tail[1] += 2;
+    Ok(())
+}
+
+fn word_count(words: &[u32]) -> usize {
+    words.len()
+}
+
+fn key_width<const N: usize>(key: impl Fn(u32) -> Result<[u32; N], u8>) -> Result<usize, u8> {
+    Ok(word_count(&key(9u32)?))
+}
+
 impl<T> MyBuf<T> {
     fn get_mut<I: SliceIndex<[T]>>(&mut self, index: I) -> Option<&mut I::Output> {
         self.data.as_mut_slice().get_mut(index)
@@ -293,6 +313,13 @@ fn main() {
         mid[1] += 5;
     }
     assert_eq!(buf.data[0] + buf.data[1] + buf.data[2] + buf.data[3], 115);
+    assert!(edit_slice(buf.data.as_mut_slice()).is_ok());
+    assert_eq!(buf.data[0] + buf.data[2], 53);
+    assert_eq!(key_width(|n| Ok([n, n + 1])).ok(), Some(2usize));
+    // The tuple returned by split_at_mut must follow later element inference.
+    let mut padded = [0; 4];
+    padded.split_at_mut(2).0.copy_from_slice(&[7u8, 1u8]);
+    assert_eq!(u32::from_le_bytes(padded), 263u32);
 
     // 3. Self::Var { .. } & Alias::Var { .. }
     assert_eq!(sub_enum::IdxExpr::make_linear(2, 5).eval(), 205);

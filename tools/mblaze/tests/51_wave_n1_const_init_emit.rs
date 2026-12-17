@@ -196,7 +196,25 @@ fn unwrap_or_diverge(opt: Option<u32>) -> u32 {
     opt.unwrap_or_else(|| unreachable!())
 }
 
+// Resolving an associated constant through a long field list used to exhaust
+// the ASan stack by reserving call-resolution temporaries at every level.
+trait FieldList {
+    const VALID: bool;
+}
+impl FieldList for () {
+    const VALID: bool = true;
+}
+impl<T: FieldList> FieldList for (u8, T) {
+    const VALID: bool = match true {
+        true => { true && T::VALID }
+        false => false,
+    };
+}
+type Eight<T> = (u8, (u8, (u8, (u8, (u8, (u8, (u8, (u8, T))))))));
+type Fields = Eight<Eight<Eight<Eight<Eight<Eight<()>>>>>>;
+
 fn main() -> i32 {
+    assert!(<Fields as FieldList>::VALID);
     // Verify 1: const fn hash matches runtime call bit-for-bit
     if MIXED_HASH != hash_mod::mix(0x1234_5678, -16) {
         return 1;

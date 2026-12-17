@@ -696,6 +696,21 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
         MB_CORE_TY_LOCATION, "Location", "core::panic::Location", "panic", NULL,
         CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbLocation",
         24u, 8u, false, false, false, true, MB_RECV_LOCATION
+    },
+    {
+        MB_CORE_TY_IPV6_ADDR, "Ipv6Addr", "core::net::Ipv6Addr", "net", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_STRUCT, "MbIpv6Addr",
+        16u, 1u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_ADDR_PARSE_ERROR, "AddrParseError", "core::net::AddrParseError", "net", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_STRUCT, "MbAddrParseError",
+        1u, 1u, false, false, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_TRY_RESERVE_ERROR, "TryReserveError", "alloc::collections::TryReserveError", "collections", NULL,
+        ALLOC_STD, false, 0u, 0u, 0u, MB_ABI_STRUCT, "MbTryReserveError",
+        1u, 1u, false, false, false, false, MB_RECV_NONE
     }
 };
 
@@ -1433,6 +1448,13 @@ const char *mb_core_cell_source(void) {
         "    }\n"
         "    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }\n"
         "    pub fn into_inner(self) -> T { self.value.into_inner() }\n"
+        "}\n"
+        "impl<T: Default> RefCell<T> {\n"
+        "    pub fn take(&self) -> T {\n"
+        "        let replacement: T = Default::default();\n"
+        "        let mut guard = self.borrow_mut();\n"
+        "        core::mem::replace(&mut *guard, replacement)\n"
+        "    }\n"
         "}\n"
         "impl<T> Deref for Ref<T> {\n"
         "    type Target = T;\n"
@@ -2455,6 +2477,12 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_CHAR, "is_alphabetic", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_alphabetic",
       "mb_char_is_alphabetic({r})", NULL },
+    { MB_RECV_CHAR, "is_cased", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_cased",
+      "mb_char_is_cased({r})", NULL },
+    { MB_RECV_CHAR, "is_case_ignorable", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_case_ignorable",
+      "mb_char_is_case_ignorable({r})", NULL },
     { MB_RECV_CHAR, "is_alphanumeric", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_alphanumeric",
       "mb_char_is_alphanumeric({r})", NULL },

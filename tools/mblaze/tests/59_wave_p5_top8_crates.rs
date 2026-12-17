@@ -1,4 +1,5 @@
 use core::cell::{RefCell, Ref, RefMut};
+use core::cmp::Ordering;
 use core::ops::{BitOrAssign, AddAssign};
 
 // A normal build excludes both the testing module and its caller.
@@ -86,8 +87,38 @@ fn main() {
     let view: Ref<'_, i32> = cell.borrow();
     let answer = 'blk: { break 'blk 42; };
     assert_eq!(*view, answer);
+    let slot = RefCell::new(Some(42u32));
+    assert_eq!(slot.take(), Some(42u32));
+    assert!(slot.take().is_none());
+    let number = RefCell::new(7u32);
+    assert_eq!(number.take(), 7u32);
+    assert_eq!(number.into_inner(), 0u32);
     assert_eq!(Ord::min(9u32, 3u32), 3);
     assert_eq!(Ord::max(9u32, 3u32), 9);
+    assert!((7u64, false).max((7u64, true)).1);
+    let values = [2u8, 3u8];
+    let mut rest = values.iter();
+    let _ = rest.next();
+    assert_eq!(rest.as_slice(), &[3u8]);
+    assert_eq!(rest.copied().chain(core::iter::once(0x80)).last(), Some(128u8));
+    let mut output = [0u8; 4];
+    let mut slots = output.iter_mut();
+    for _ in 0..2 {
+        for (&byte, slot) in values.iter().zip(slots.by_ref()) {
+            *slot = byte;
+        }
+    }
+    assert_eq!(output, [2u8, 3u8, 2u8, 3u8]);
+    let sparse = [None, Some(9u8), Some(2u8)];
+    let minimum: Option<u8> = sparse.iter().flatten().copied().min_by_key(|x| *x);
+    assert_eq!(minimum, Some(2u8));
+    assert_eq!(7u32.strict_add(5).strict_sub(2).strict_mul(4), 40u32);
+    assert_eq!(f64::MANTISSA_DIGITS, 53u32);
+    let order = match 'a'.cmp(&'b') {
+        Ordering::Equal => Ordering::Equal,
+        order @ (Ordering::Less | Ordering::Greater) => order,
+    };
+    assert_eq!(order, Ordering::Less);
 
     let mut flags = Flags(3);
     flags |= Flags(5);

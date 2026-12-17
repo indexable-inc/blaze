@@ -956,12 +956,19 @@ typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;
 typedef struct MbParseBoolError { uint8_t _zst; } MbParseBoolError;
 typedef struct MbParseFloatError { uint8_t _zst; } MbParseFloatError;
 typedef struct MbAddrParseError { uint8_t _zst; } MbAddrParseError;
+typedef struct MbTryReserveError { uint8_t _allocation_failed; } MbTryReserveError;
 typedef struct MbTryFromSliceError { uint8_t _zst; } MbTryFromSliceError;
 typedef struct MbTypeId { uint64_t hash; } MbTypeId;
 static inline MbTypeId MbTypeId__from_hash(uint64_t h) { MbTypeId t; t.hash = h; return t; }
+typedef struct MbStrSlice {
+    const char *ptr;
+    size_t len;
+} MbStrSlice;
+
 typedef struct MbTypeInfoField {
     size_t offset;
     MbTypeId type_id;
+    MbStrSlice name;
 } MbTypeInfoField;
 
 typedef struct MbReflectVariant {
@@ -1673,7 +1680,13 @@ static inline bool mb_char_is_alphabetic(uint32_t c) {
     return c < 0x80u ? mb_char_is_ascii_alphabetic(c) : (mb_char_unicode_properties(c) & 1u) != 0u;
 }
 static inline bool mb_char_is_alphanumeric(uint32_t c) {
-    return c < 0x80u ? mb_char_is_ascii_alphanumeric(c) : mb_char_unicode_properties(c) != 0u;
+    return c < 0x80u ? mb_char_is_ascii_alphanumeric(c) : (mb_char_unicode_properties(c) & 3u) != 0u;
+}
+static inline bool mb_char_is_cased(uint32_t c) {
+    return (mb_char_unicode_properties(c) & 4u) != 0u;
+}
+static inline bool mb_char_is_case_ignorable(uint32_t c) {
+    return (mb_char_unicode_properties(c) & 8u) != 0u;
 }
 static inline bool mb_char_is_ascii_hexdigit(uint32_t c) {
     return mb_char_is_ascii_digit(c) ||
@@ -2813,6 +2826,7 @@ static inline void MbLocalKey__with(MbLocalKey *key, void (*cb)(void *val, void 
  * ------------------------------------------------------------------------- */
 
 typedef struct MbIpv4Addr { uint8_t octets[4]; } MbIpv4Addr;
+typedef struct MbIpv6Addr { uint8_t octets[16]; } MbIpv6Addr;
 
 /* In sharded programs only shard_main.c expands the definitions. Preserve
  * address identity even for immutable objects exposed through the runtime. */
@@ -3816,6 +3830,54 @@ static inline bool mb_parse_digit_radix(uint8_t c, uint32_t radix, uint32_t *out
         return false;
     }
     *out_digit = d;
+    return true;
+}
+
+/* Store groups in network order. Expand the single optional :: only after
+ * counting all groups, including an IPv4 tail (two groups). */
+static inline bool mb_str_parse_ipv6(const char *ptr, size_t len, MbIpv6Addr *out) {
+    MbIpv6Addr addr = {{0}};
+    size_t pos = 0u, used = 0u, gap = SIZE_MAX;
+    if (ptr == NULL || len == 0u) { return false; }
+    if (ptr[0] == ':') {
+        if (len < 2u || ptr[1] != ':') { return false; }
+        gap = 0u;
+        pos = 2u;
+    }
+    while (pos < len) {
+        uint32_t value = 0u, digit;
+        size_t start = pos;
+        if (used >= sizeof(addr.octets)) { return false; }
+        while (pos < len && mb_parse_digit_radix((uint8_t)ptr[pos], 16u, &digit)) {
+            if (pos - start >= 4u) { return false; }
+            value = (value << 4u) | digit;
+            ++pos;
+        }
+        if (pos == start) { return false; }
+        if (pos < len && ptr[pos] == '.') {
+            MbIpv4Addr tail;
+            if (used > 12u || !mb_str_parse_ipv4(ptr + start, len - start, &tail)) { return false; }
+            memcpy(addr.octets + used, tail.octets, sizeof(tail.octets));
+            used += sizeof(tail.octets);
+            break;
+        }
+        addr.octets[used++] = (uint8_t)(value >> 8u);
+        addr.octets[used++] = (uint8_t)value;
+        if (pos == len) { break; }
+        if (ptr[pos++] != ':' || pos == len) { return false; }
+        if (ptr[pos] == ':') {
+            if (gap != SIZE_MAX) { return false; }
+            gap = used;
+            ++pos;
+        }
+    }
+    if (gap != SIZE_MAX) {
+        size_t padding = sizeof(addr.octets) - used;
+        if (padding == 0u) { return false; }
+        memmove(addr.octets + gap + padding, addr.octets + gap, used - gap);
+        memset(addr.octets + gap, 0, padding);
+    } else if (used != sizeof(addr.octets)) { return false; }
+    if (out != NULL) { *out = addr; }
     return true;
 }
 

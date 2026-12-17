@@ -394,6 +394,10 @@ fn borrowed_values() {
 
     let string = String::from("blaze");
     let cow: Cow<'_, str> = Cow::Borrowed("rust");
+    let owned: Cow<'_, str> = Cow::Owned(String::from("owned"));
+    let view = &owned;
+    assert!(cow.as_ref() == "rust");
+    assert!(view.as_ref() == "owned");
     assert!(text_len(&string) == 5);
     assert!(text_len(&cow) == 4);
 
@@ -604,7 +608,45 @@ impl MaybeByte {
     }
 }
 
+struct Dispatch;
+
+struct Keys<T, A> { last: Option<T>, arena: A }
+type Entries<T> = Keys<T, u32>;
+
+impl<T, A> Keys<T, A> {
+    fn new_in(arena: A) -> Keys<T, A> { Keys { last: None, arena } }
+    fn insert(&mut self, value: T) { self.last = Some(value); }
+}
+
+struct Rows<T>([T; 1]);
+
+impl<T> Deref for Rows<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { &self.0 }
+}
+
+fn last_key(lines: Option<Rows<(u16, bool)>>) -> bool {
+    let lines = lines.as_ref();
+    lines.filter(|lines| {
+        let mut known = Entries::new_in(3u32);
+        for line in lines.iter() { known.insert(line.0); }
+        known.last == Some(7u16)
+    }).is_some()
+}
+
+impl Dispatch {
+    fn run<T>(f: impl FnOnce(u32) -> T) -> T { f(42) }
+}
+
 fn main() {
+    assert!(last_key(Some(Rows([(7u16, false)]))));
+    // The early Err supplies only E. The callback supplies T in Result<T, E>.
+    let validate = |valid: bool| {
+        if !valid { return Err(7u8); }
+        Dispatch::run(|n| Ok(n))
+    };
+    assert!(validate(true) == Ok(42u32));
+    assert!(validate(false) == Err(7u8));
     format_arguments();
     let mut formatted = String::new();
     write_string(&mut formatted).unwrap();

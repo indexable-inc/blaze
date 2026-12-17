@@ -87,11 +87,6 @@ static inline void mb_unreachable(const char *file, uint32_t line) {
  * Slice types for primitive elements and strings
  * ------------------------------------------------------------------------- */
 
-typedef struct MbStrSlice {
-    const char *ptr;
-    size_t len;
-} MbStrSlice;
-
 static inline MbString MbString__new(void) {
     MbString result = {NULL, 0u, 0u};
     return result;
@@ -147,6 +142,18 @@ static inline void mb_fmt_pad(MbString *text, size_t width, bool left, bool zero
     memset(text->ptr + offset, zero ? '0' : ' ', padding);
     text->ptr[len] = '\0';
     text->len = len;
+}
+
+static inline bool mb_fmt_pointer(MbFmtFormatter *f, uintptr_t address) {
+    char bytes[2u + sizeof(uintptr_t) * 2u];
+    size_t i = sizeof(bytes);
+    do {
+        bytes[--i] = "0123456789abcdef"[address & 15u];
+        address >>= 4u;
+    } while (address != 0u || (f->alternate && i > 2u));
+    bytes[--i] = 'x';
+    bytes[--i] = '0';
+    return mb_fmt_write_cstr(f, bytes + i, sizeof(bytes) - i);
 }
 
 static inline void mb_fmt_hex_prefix(MbString *text) {
@@ -436,31 +443,50 @@ typedef struct MbStrSplitChars {
     size_t count;
     bool reverse;
     bool inclusive;
+    bool terminator;
     bool finished;
     bool (*predicate)(uint32_t);
+    /* Bytes immediately after text already matched from the back. */
+    size_t suffix_len;
 } MbStrSplitChars;
+
+static inline bool mb_str_split_chars_ready(const MbStrSplitChars *iter) {
+    return !iter->finished && (iter->text.len || iter->suffix_len || (!iter->inclusive && !iter->terminator));
+}
+
+/* False means the trailing empty field was skipped. Keep scanning. */
+static inline bool mb_str_split_chars_commit(MbStrSplitChars *iter, MbStrSlice *out,
+                                             MbChars remaining, size_t before, bool matched) {
+    if (!matched) {
+        *out = (MbStrSlice){ iter->text.ptr, iter->text.len + iter->suffix_len };
+        iter->finished = true;
+        return true;
+    }
+    if (iter->reverse) {
+        bool skip_empty = iter->inclusive || iter->terminator;
+        *out = (MbStrSlice){ iter->text.ptr + before, iter->text.len - before + iter->suffix_len };
+        /* The delimiter belongs to the preceding field. Don't test it twice. */
+        if (iter->inclusive) { iter->suffix_len = before - remaining.len; }
+        iter->terminator = false;
+        iter->text = remaining;
+        return !skip_empty || out->len != 0u;
+    } else {
+        size_t rest = iter->inclusive ? remaining.len : before;
+        *out = (MbStrSlice){ iter->text.ptr, iter->text.len - rest };
+    }
+    iter->text = remaining;
+    return true;
+}
 
 static inline bool mb_str_split_chars_next(MbStrSplitChars *iter, MbStrSlice *out) {
     MbChars remaining = iter->text;
     uint32_t ch;
-    if (iter->finished || (iter->inclusive && remaining.len == 0u)) { return false; }
+    if (!mb_str_split_chars_ready(iter)) { return false; }
     for (;;) {
         MbChars before = remaining;
         bool more = iter->reverse ? mb_chars_next_back(&remaining, &ch) : mb_chars_next(&remaining, &ch);
-        if (!more) {
-            *out = (MbStrSlice){ iter->text.ptr, iter->text.len };
-            iter->finished = true;
-            return true;
-        }
-        if (!mb_char_matches(ch, iter->predicate, iter->set, iter->count)) { continue; }
-        if (iter->reverse) {
-            *out = (MbStrSlice){ iter->text.ptr + before.len, iter->text.len - before.len };
-        } else {
-            size_t rest = iter->inclusive ? remaining.len : before.len;
-            *out = (MbStrSlice){ iter->text.ptr, iter->text.len - rest };
-        }
-        iter->text = remaining;
-        return true;
+        if (more && !mb_char_matches(ch, iter->predicate, iter->set, iter->count)) { continue; }
+        if (mb_str_split_chars_commit(iter, out, remaining, before.len, more)) { return true; }
     }
 }
 

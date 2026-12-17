@@ -1741,17 +1741,18 @@ static MbPat *parse_single_pattern(MbParser *p) {
             return NULL;
         }
         if (p_eat(p, MB_TOK_AT)) {
-            MbPat *sub = parse_single_pattern(p);
-            if (sub == NULL) { return NULL; }
-            pat = alloc_pat(p, MB_PAT_BIND_AT, sp);
-            pat->name = name;
-            pat->is_ref = is_ref;
-            pat->is_mut = is_mut;
-            pat->is_ref_mut = is_ref && is_mut;
-            pat->inner = sub;
-            return pat;
+            if (eat_rest_pattern(p)) {
+                pat = alloc_pat(p, MB_PAT_IDENT, sp);
+                pat->has_rest = true;
+            } else {
+                MbPat *sub = parse_single_pattern(p);
+                if (sub == NULL) { return NULL; }
+                pat = alloc_pat(p, MB_PAT_BIND_AT, sp);
+                pat->inner = sub;
+            }
+        } else {
+            pat = alloc_pat(p, MB_PAT_IDENT, sp);
         }
-        pat = alloc_pat(p, MB_PAT_IDENT, sp);
         pat->name = name;
         pat->is_ref = is_ref;
         pat->is_mut = is_mut;

@@ -5,6 +5,19 @@
 
 mod cfg {
     pub const BUF_LEN: usize = 6usize;
+
+    pub fn bounds() -> core::ops::Range<u32> {
+        let interval = 3u32..8u32;
+        interval
+    }
+}
+
+// Neither range syntax nor core paths bind to the crate's own structs.
+struct Range<T> {
+    value: T,
+}
+struct RangeFrom {
+    value: usize,
 }
 
 struct Options {
@@ -62,6 +75,13 @@ fn keyword_score(s: &str) -> i64 {
 }
 
 fn main() {
+    let local: Range<u32> = Range { value: 2u32 };
+    let bounded = cfg::bounds();
+    let open = 4usize..;
+    let local_open = RangeFrom { value: 7usize };
+    assert_eq!(local.value + bounded.end, 10u32);
+    assert_eq!(open.start + local_open.value, 11usize);
+
     // Block-local const, struct, and helper fn
     const STEP: u64 = 5u64;
     struct LocalPair {

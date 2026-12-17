@@ -193,6 +193,9 @@ fn main() {
     assert_eq!(array[0], 0);
     assert_eq!(array[1], 2);
     assert_eq!(array[3], 4);
+    let middle = lanes.extract::<1, 2>().to_array();
+    assert_eq!(middle[0], array[1]);
+    assert_eq!(middle[1], array[2]);
     inference();
     library_methods();
 }
