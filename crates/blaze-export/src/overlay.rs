@@ -691,7 +691,7 @@ pub fn measure_overlay_slab(
                     }
                 }
                 Space::Outside | Space::WeakOutside => {
-                    if view.got_of(target.symbol).is_none_or(|(_, weak)| weak && target.space == Space::Outside) {
+                    if view.got_of(target.symbol).map_or(true, |(_, weak)| weak && target.space == Space::Outside) {
                         return Err(OverlayApplyError::ImportNotInBaseline {
                             from: entry.symbol,
                             symbol: target.symbol,

@@ -471,7 +471,7 @@ fn parallel_copy_to_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     if src.len() <= STRIPE {
         return writer.write_slice_at(offset, src).map_err(EmitError::Storage);
     }
-    for_each_job(runner, src.len().div_ceil(STRIPE), |stripe| {
+    for_each_job(runner, src.len() / STRIPE + usize::from(src.len() % STRIPE != 0), |stripe| {
         let start = stripe.checked_mul(STRIPE).ok_or_else(|| bad_image_range(offset))?;
         let part = src.get(start..start.saturating_add(STRIPE).min(src.len()))
             .ok_or_else(|| bad_image_range(offset))?;
@@ -572,7 +572,7 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
         return Ok(hasher.finish().0);
     }
     let ctx_key = b3::context_key(domain);
-    let num_stripes = total.div_ceil(STRIPE_BYTES);
+    let num_stripes = total / STRIPE_BYTES + usize::from(total % STRIPE_BYTES != 0);
     let cvs = Vec::try_from_elem([0u32; 8], num_stripes)
         .map_err(|cause| ExportError::Allocation { what: "BLAKE3 image subtrees", cause })?;
     let mut cvs = LinearGuard::new(cvs, move |v| v.drop_with(alloc));
@@ -629,7 +629,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         return Ok(hash.finish().0);
     }
     let key = b3::context_key(domain);
-    let count = total.div_ceil(STRIPE);
+    let count = total / STRIPE + usize::from(total % STRIPE != 0);
     let mut outcomes = LinearGuard::new(
         Vec::<Option<Result<[u32; 8], W::Error>>>::try_with_capacity(count)
             .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read outcomes", cause })?,
@@ -699,7 +699,7 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
         }
         return Ok(acc);
     }
-    let num_blocks = n.div_ceil(BLOCK);
+    let num_blocks = n / BLOCK + usize::from(n % BLOCK != 0);
     let block_totals = Vec::try_from_elem(None::<u64>, num_blocks)
         .map_err(|cause| ExportError::Allocation { what: "prefix sum blocks", cause })?;
     let mut block_totals = LinearGuard::new(block_totals, move |v| v.drop_with(alloc));
@@ -773,7 +773,7 @@ pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
         }
         return Ok(acc);
     }
-    let num_blocks = n.div_ceil(BLOCK);
+    let num_blocks = n / BLOCK + usize::from(n % BLOCK != 0);
     let block_totals = Vec::try_from_elem(None::<usize>, num_blocks)
         .map_err(|cause| ExportError::Allocation { what: "prefix sum blocks", cause })?;
     let mut block_totals = LinearGuard::new(block_totals, move |v| v.drop_with(alloc));

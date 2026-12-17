@@ -138,6 +138,12 @@ struct Signature {
     size: u64,
 }
 
+// LC_CODE_SIGNATURE fields are individually 32-bit. Their end is a 64-bit
+// segment boundary and may cross 4 GiB.
+fn signature_end(dataoff: u32, datasize: u32) -> u64 {
+    u64::from(dataoff) + u64::from(datasize)
+}
+
 #[derive(Default)]
 struct MachoLayout {
     arm64: bool,
@@ -234,7 +240,7 @@ fn macho_layout<E>(
                 let vm_size = bytes::get64(command, 32);
                 if layout.linkedit.is_some() || segment.vmaddr < vm_end || (segment.size != 0 && segment.offset < file_end)
                     || segment.size > vm_size || segment.vmaddr.checked_add(vm_size).is_none()
-                    || segment.offset.checked_add(segment.size).is_none_or(|end| end > file_len)
+                    || segment.offset.checked_add(segment.size).map_or(true, |end| end > file_len)
                 {
                     return Err(bad_commands);
                 }
@@ -346,8 +352,8 @@ pub fn assemble(
             .map_err(|cause| BundleError::Integer { what: "signature offset", cause })?;
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
             .map_err(|cause| BundleError::Integer { what: "signature size", cause })?;
-        let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
-        let filesize = u64::from(file_end).checked_sub(linkedit.offset).ok_or(BundleError::MachoSignature)?;
+        let file_end = signature_end(dataoff, datasize);
+        let filesize = file_end.checked_sub(linkedit.offset).ok_or(BundleError::MachoSignature)?;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
         let vmsize = crate::error::up(filesize, page).map_err(|_| BundleError::TooLarge)?;
         linkedit.vmaddr.checked_add(vmsize).ok_or(BundleError::TooLarge)?;
@@ -478,6 +484,7 @@ mod tests {
 
     #[test]
     fn macho_bundle_resigns_all_pages_and_discovers_the_pre_signature_trailer() {
+        assert_eq!(signature_end(0xffff_fff0, 0x20), 0x1_0000_0010);
         let alloc = blaze_own::testing::heap().alloc();
         let text_cmd = commands::HEADER as usize;
         let link_cmd = text_cmd + commands::SEGMENT as usize;
@@ -542,7 +549,7 @@ mod tests {
         assert_eq!(bytes::get_be32(directory, 0), sign::CODE_DIRECTORY);
         assert_ne!(bytes::get_be32(directory, 12) & 2, 0); // CS_ADHOC
         let hashes_at = bytes::get_be32(directory, 16) as usize;
-        assert_eq!(bytes::get_be32(directory, 28) as usize, code_limit.div_ceil(sign::PAGE));
+        assert_eq!(bytes::get_be32(directory, 28) as usize, file[..code_limit].chunks(sign::PAGE).len());
         assert_eq!(bytes::get_be32(directory, 32) as usize, code_limit);
         for (index, page) in file[..code_limit].chunks(sign::PAGE).enumerate() {
             let at = hashes_at + index * sign::HASH;

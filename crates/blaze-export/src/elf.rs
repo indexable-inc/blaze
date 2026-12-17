@@ -465,6 +465,26 @@ struct TlsPhdr {
     align: u64,
 }
 
+/// First file offset at or after `base` congruent to the TLS mapping.
+#[cfg(feature = "native")]
+pub(crate) fn tls_file_offset(base: u64, addr: u64, align: u64) -> Option<u64> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    base.checked_add(addr.wrapping_sub(base) & (align - 1))
+}
+
+// A copied template is aligned relative to its metadata load. The file and VM
+// bases can differ by a page after BSS, so align both to the template as well.
+#[cfg(feature = "native")]
+fn meta_bases(file: u64, addr: u64, page: u64, tls_align: u64) -> Result<(u64, u64), ExportError> {
+    if !tls_align.is_power_of_two() || tls_align > 1 << 16 {
+        return Err(ExportError::TooLarge { what: "invalid native TLS alignment", len: tls_align });
+    }
+    let align = page.max(tls_align);
+    Ok((up(file, align)?, up(addr, align)?))
+}
+
 /// Writes `laid` as an AArch64 ELF executable into `out` (its contents replaced). `seed` joins the
 /// content in the build id (the profile's digest, or zeros). Returns the build id.
 pub fn write(laid: &Laid<'_, '_>, eh: &EhSections, seed: &[u8; 32], out: &mut Vec<u8>) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
@@ -763,7 +783,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if laid.end > 1 << 32 || laid.page != page || laid.text_at != TEXT_AT
         || laid.const_at % page != 0 || laid.data_at % page != 0 || laid.end % page != 0
         || laid.const_at > laid.data_at || laid.data_at > laid.end
-        || laid.text_at.checked_add(laid.text_len_bytes()).is_none_or(|end| end > eh.end())
+        || laid.text_at.checked_add(laid.text_len_bytes()).map_or(true, |end| end > eh.end())
         || eh.end() > laid.const_at || eh.platform != arch.platform() || !eh.unwind_info.is_empty()
         || laid.text_end().checked_add(laid.tables_room).and_then(|n| aligned(n, page)) != Some(laid.const_at)
         || usize_to_u64(laid.konst.len()) > laid.data_at - laid.const_at
@@ -796,7 +816,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             (&mut ro_end, laid.const_at, laid.const_end())
         };
         if !s.align.is_power_of_two() || s.at % u64::from(s.align) != 0
-            || s.at < start || s.at < *cursor || s.at.checked_add(s.len).is_none_or(|end| end > limit)
+            || s.at < start || s.at < *cursor || s.at.checked_add(s.len).map_or(true, |end| end > limit)
         {
             return Err(bad_range);
         }
@@ -898,13 +918,22 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             return Err(ExportError::TooLarge { what: "ELF native load range", len: m.end });
         }
         native_file = up(file_end, page)?;
+        // Keep initialized TLS in its original load even when BSS removed
+        // whole pages from the file. Its pointers may have loader relocations.
+        if let Some(t) = m.tls {
+            if t.filesz != 0 && t.align > page {
+                native_file = tls_file_offset(native_file, m.text_at, t.align).ok_or(bad_range)?;
+            }
+        }
         native_code_len = m.data_at - m.text_at;
         native_data_filesz = m.file_end.saturating_sub(m.data_at);
         file_end = up(native_file + native_code_len + native_data_filesz, page)?;
         vm_end = m.end;
     }
-    let meta_off = file_end;
-    let meta_at = vm_end;
+    #[cfg(feature = "native")]
+    let (meta_off, meta_at) = meta_bases(file_end, vm_end, page, native.and_then(|m| m.tls).map_or(1, |t| t.align))?;
+    #[cfg(not(feature = "native"))]
+    let (meta_off, meta_at) = (file_end, vm_end);
 
     // The meta load: in `DynamicGlibc` / `Dylib`, `.dynsym`, `.dynstr`, SysV `DT_HASH`, `.rela.dyn`,
     // and optional aligned `.tdata`; in `StaticPie`, ONLY `.rela.dyn` (`R_*_RELATIVE` entries) and
@@ -1049,7 +1078,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // Parallel 2-pass `.rela.dyn` emission: count relative & bind fixups per block, pre-size `meta`
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
     const RELA_BLOCK: usize = 512;
-    let num_fblocks = prog_fixups.len().div_ceil(RELA_BLOCK);
+    let num_fblocks = prog_fixups.len() / RELA_BLOCK + usize::from(prog_fixups.len() % RELA_BLOCK != 0);
     let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::from_elem(
         Err(ExportError::IncompleteWorker { what: "ELF relocation count" }), num_fblocks,
     ), move |v| v.drop_with(alloc));
@@ -1284,9 +1313,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         #[cfg(feature = "native")]
         (has_rust_tls, Some((m, c_tls))) => {
             if c_tls.vaddr < m.data_at || c_tls.filesz > c_tls.memsz
-                || c_tls.vaddr.checked_add(c_tls.memsz).is_none_or(|end| end > m.end)
-                || (c_tls.filesz != 0 && c_tls.vaddr.checked_add(c_tls.filesz).is_none_or(|end| end > m.file_end))
-                || !c_tls.align.is_power_of_two() || c_tls.align > 1 << 16
+                || c_tls.vaddr.checked_add(c_tls.memsz).map_or(true, |end| end > m.end)
+                || (c_tls.filesz != 0 && c_tls.vaddr.checked_add(c_tls.filesz).map_or(true, |end| end > m.file_end))
             {
                 return Err(ExportError::Native(MergeError::Shape { what: "invalid native TLS template", at: c_tls.vaddr }));
             }
@@ -1294,10 +1322,26 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             let memsz = if has_rust_tls { up(c_tls.memsz, 8)? + TLS_ROOT_MEMSZ } else { c_tls.memsz };
             let filesz = c_tls.filesz;
             let (offset, vaddr) = if filesz == 0 {
-                (native_file + native_code_len, m.data_at)
-            } else if c_tls.vaddr % align == 0 {
+                (meta_off, meta_at)
+            } else if c_tls.vaddr % align == 0 && native_file % align == m.text_at % align {
                 (m.file_of(c_tls.vaddr, native_file).map_err(ExportError::Native)?, c_tls.vaddr)
             } else {
+                // Loader relocations still target the original writable bytes. A read-only
+                // copy would leave stale pointers in every thread. Both lists are sorted
+                // and non-overlapping, so inspecting the last cell before the end suffices.
+                let end = c_tls.vaddr + filesz;
+                let relative = m.relative.partition_point(|&(at, _)| at < end);
+                let other = m.other.partition_point(|r| r.at < end);
+                if m.relative[..relative].last().is_some_and(|&(at, _)| at + 8 > c_tls.vaddr)
+                    || m.other[..other].last().is_some_and(|r| {
+                        let width = if matches!(r.kind, ElfRelaKind::TlsDesc { .. }) { 16 } else { 8 };
+                        r.at + width > c_tls.vaddr
+                    })
+                {
+                    return Err(ExportError::Native(MergeError::Shape {
+                        what: "relocation in copied native .tdata", at: c_tls.vaddr,
+                    }));
+                }
                 // Copy `.tdata` into read-only `meta` at an `align`-aligned offset so
                 // `p_vaddr % p_align == 0` and `p_offset % p_align == 0` always hold.
                 let align_usize = usize_of(align, "PT_TLS alignment")?;
@@ -1733,6 +1777,19 @@ pub(crate) fn patch_text_matches(image: &[u8], text_at: u64, text_len: u64) -> b
         }
     }
     note && text
+}
+
+#[cfg(test)]
+#[cfg(feature = "native")]
+#[test]
+fn metadata_preserves_overaligned_tls_after_bss() {
+    assert_eq!(tls_file_offset(0x11000, 0x32000, 65536), Some(0x12000));
+    assert_eq!(tls_file_offset(0, 0x30000, 65536), Some(0));
+    assert_eq!(tls_file_offset(u64::MAX, 0, 16), None);
+    let (file, addr) = meta_bases(0x11000, 0x22000, PAGE_X86_64, 65536).unwrap();
+    assert_eq!((file, addr), (0x20000, 0x30000));
+    assert!(meta_bases(0, 0, PAGE_X86_64, 0).is_err());
+    assert!(meta_bases(0, 0, PAGE_X86_64, 3).is_err());
 }
 
 #[cfg(test)]

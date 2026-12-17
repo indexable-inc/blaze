@@ -821,7 +821,8 @@ pub fn merge_elf<'i>(
         if at % 8 != 0 || at < got_at || checked_offset(at, len, "a native TLS relocation end")? > got_end {
             return Err(MergeError::Shape { what: "a TLS relocation's cell outside the Got, or not 8-aligned", at });
         }
-        if offset >= tls_len {
+        // A zero-sized TLS symbol can name the end of the template.
+        if offset > tls_len {
             return Err(MergeError::Shape { what: "a TLS relocation's offset past the TLS template", at });
         }
         other.try_push(ElfRela { at: checked_offset(at, shift, "a shifted native TLS relocation")?, kind }).map_err(|e| MergeError::Alloc(e.why))?;
@@ -1057,6 +1058,27 @@ mod tests {
 
     fn exports() -> [CExport<'static>; 1] {
         [CExport { name: b"rust_six", symbol: Symbol::of_name("rust_six") }]
+    }
+
+    #[test]
+    fn elf_tls_accepts_zero_size_endpoint_only_up_to_template_end() {
+        use blaze_native::image::TlsReloc;
+        let alloc = alloc();
+        with alloc = alloc {
+            let mut img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
+            img.platform = NativePlatform::LinuxX86_64;
+            img.words[0] = b"rust_six";
+            img.regions[4].len = 16; // GOT import followed by TPREL.
+            img.regions[10].len = 8; // .tbss occupies half of the old .bss.
+            img.regions[11].at = 0xC048;
+            img.regions[11].len = 8;
+            img.tls.push(TlsReloc::TpRel { got_at: 0x8008, offset: 8 });
+            let program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
+            super::merge_elf(&program, &img, &exports(), Vec::new()).unwrap().free();
+            img.tls[0] = TlsReloc::TpRel { got_at: 0x8008, offset: 9 };
+            assert_eq!(super::merge_elf(&program, &img, &exports(), Vec::new()).map(|m| m.free()).err(),
+                Some(MergeError::Shape { what: "a TLS relocation's offset past the TLS template", at: 0x8008 }));
+        }
     }
 
     #[test]

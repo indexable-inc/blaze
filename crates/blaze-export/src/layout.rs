@@ -203,7 +203,8 @@ impl SlotPadding {
             Self::Pow2 { min_bytes } => pow2_capacity(len, u64::from(min_bytes)),
             Self::HeadroomPercent { percent, min_bytes } => {
                 // Widen before multiplying so that only the final size can overflow.
-                let extra = (u128::from(len) * u128::from(percent)).div_ceil(100);
+                let extra = u128::from(len) * u128::from(percent);
+                let extra = extra / 100 + u128::from(extra % 100 != 0);
                 let need = len.checked_add(u64::try_from(extra).ok()?)?;
                 aligned(need.max(u64::from(min_bytes)), CODE_ALIGN_BYTES)
             }
@@ -612,7 +613,7 @@ fn find_veneer_x64(veneers: &[PlacedVeneer], pc: u64, addend: i64, target_addr: 
         let delta = i128::from(v.at) + i128::from(addend) - i128::from(pc);
         if i32::try_from(delta).is_ok() {
             let dist = v.at.abs_diff(pc);
-            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            if best.map_or(true, |(best_dist, _)| dist < best_dist) {
                 best = Some((dist, v.at));
             }
         }
@@ -2226,7 +2227,7 @@ fn order_members<R: ExportRunner>(
         move |v| v.drop_with(alloc),
     );
     if total != 0 {
-        let parts = n.div_ceil(CHUNK);
+        let parts = n / CHUNK + usize::from(n % CHUNK != 0);
         let mut splits = CapVec::with_capacity(parts + 1);
         for part in 0..parts {
             splits.push(offsets[part * CHUNK]);
@@ -2892,7 +2893,7 @@ impl<'id> TextEmitPlan<'id> {
             what: "positioned text range", len: text_at,
         })?;
         let functions = self.unique_placed.as_slice();
-        let target = self.fns_text_len.div_ceil(PARTS).max(SLAB);
+        let target = (self.fns_text_len / PARTS + usize::from(self.fns_text_len % PARTS != 0)).max(SLAB);
         let mut parts = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let mut splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         splits.push(0usize);
@@ -2986,7 +2987,7 @@ impl<'id> TextEmitPlan<'id> {
         }
         let len = usize::try_from(self.overflow_len)
             .map_err(|cause| ExportError::Integer { cause, what: "overflow arena size", len: self.overflow_len })?;
-        for_each_job(runner, len.div_ceil(SLAB), |job| {
+        for_each_job(runner, len / SLAB + usize::from(len % SLAB != 0), |job| {
             let start = job * SLAB;
             let mut slab = [0; SLAB];
             let bytes = &mut slab[..SLAB.min(len - start)];
@@ -3347,7 +3348,7 @@ fn plan_a64_veneers(
                         for (isl, &isl_at) in island_at.iter().enumerate() {
                             if island_fits(isl) {
                                 let dist = isl_at.abs_diff(pc);
-                                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                                if best.map_or(true, |(best_dist, _)| dist < best_dist) {
                                     best = Some((dist, isl));
                                 }
                             }
@@ -4832,7 +4833,7 @@ impl<'a> SlotTable<'a> {
             let member_idx = usize::try_from(member_idx_u32)
                 .map_err(|cause| ExportError::FunctionOffset { symbol: p.symbol, at: p.at, what: "member index", cause })?;
             let member = members.get(member_idx).ok_or(ExportError::EhNoRecord { symbol: p.symbol })?;
-            if p.at < laid.text_at || p.at.checked_add(p.len).is_none_or(|end| end > text_end) {
+            if p.at < laid.text_at || p.at.checked_add(p.len).map_or(true, |end| end > text_end) {
                 return Err(ExportError::WordOutside { from: p.symbol, at: p.at }.into());
             }
             let mut hash = Hasher::new(DELTA_CODE_DOMAIN);
@@ -4863,7 +4864,7 @@ impl<'a> SlotTable<'a> {
                 next_at.min(next_veneer).min(functions_end).saturating_sub(p.at)
             };
 
-            if p.len > slot_cap || p.at.checked_add(slot_cap).is_none_or(|end| end > text_end) {
+            if p.len > slot_cap || p.at.checked_add(slot_cap).map_or(true, |end| end > text_end) {
                 return Err(ExportError::WordOutside { from: p.symbol, at: p.at }.into());
             }
             if slot_cap > u64::from(u32::MAX) {
@@ -5225,7 +5226,7 @@ impl<'a> SlotTable<'a> {
             return Err(SlotTableCodecError::InvalidRange { what: "text" });
         }
         if text_end > const_at || const_at > data_at || data_at > zero_at || end > IMAGE_LIMIT
-            || zero_at.checked_add(zero_len).is_none_or(|after| after > end)
+            || zero_at.checked_add(zero_len).map_or(true, |after| after > end)
         {
             return Err(SlotTableCodecError::InvalidRange { what: "image regions" });
         }
@@ -5326,8 +5327,8 @@ impl<'a> SlotTable<'a> {
                 if slot_cap < STUB_LEN || home_cap < STUB_LEN
                     || got_at == 0 || Some(got_at) != expected_got || Some(rela_at) != expected_rela
                     || got_at < const_at || got_at % 8 != 0
-                    || got_at.checked_add(8).is_none_or(|end| end > incremental.image_len)
-                    || (platform.is_linux() && (rela_at == 0 || rela_at.checked_add(24).is_none_or(|end| end > incremental.image_len)))
+                    || got_at.checked_add(8).map_or(true, |end| end > incremental.image_len)
+                    || (platform.is_linux() && (rela_at == 0 || rela_at.checked_add(24).map_or(true, |end| end > incremental.image_len)))
                     || (!platform.is_linux() && rela_at != 0)
                     || !valid_slot(home_at, home_cap, text_at, incremental.overflow_at)
                     || (at == home_at && slot_cap != home_cap)
@@ -5771,7 +5772,7 @@ impl<'a> SlotTable<'a> {
     ) -> Result<(), ExportError> {
         let count = usize_to_u64(self.rows.0.slots.len());
         if platform.is_linux() && incremental_padded && count != 0 {
-            if fn_got_rela_at == 0 || fn_got_rela_at.checked_add(24 * count).is_none_or(|end| end > image_len) {
+            if fn_got_rela_at == 0 || fn_got_rela_at.checked_add(24 * count).map_or(true, |end| end > image_len) {
                 return Err(ExportError::TooLarge { what: "local GOT RELA table", len: fn_got_rela_at });
             }
             for (i, slot) in self.rows.0.slots.iter_mut().enumerate() {

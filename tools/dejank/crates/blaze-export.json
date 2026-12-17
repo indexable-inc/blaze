@@ -181,6 +181,33 @@
         "crates/blaze-export/src/tests.rs",
         "tools/dejank/crates/blaze-export.json"
       ]
+    },
+    {
+      "lane": "H250",
+      "severity": "P1",
+      "summary": "Fix ELF TLS and RELRO handling, Mach-O load commands and large image bounds, PE imports and Stage-0 compatibility.",
+      "mechanism": "Keep PT_TLS offsets congruent after BSS, accept zero-sized TLS endpoints and reject template copies that would lose loader relocations. Correct the fixture's .tbss alignment. Require RELRO to match the first writable load exactly in file and memory. Reject empty Mach-O paths, malformed patch command strings and embedded NULs in signing identifiers. Split parallel symbol writes on nlist boundaries and omit excess trailing chained page entries for large zero-fill tails. Widen signature end arithmetic and check unwind address sums. Reject weak-only PE imports and empty explicit DLL or symbol names. Replace unsupported option and rounding methods across source and tests.",
+      "files": [
+        "crates/blaze-export/src/bundle.rs",
+        "crates/blaze-export/src/check.rs",
+        "crates/blaze-export/src/commands.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/inplace_patch.rs",
+        "crates/blaze-export/src/inplace_patch_tests.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/native_dylib.rs",
+        "crates/blaze-export/src/native_merge.rs",
+        "crates/blaze-export/src/native_so.rs",
+        "crates/blaze-export/src/overlay.rs",
+        "crates/blaze-export/src/par.rs",
+        "crates/blaze-export/src/pe.rs",
+        "crates/blaze-export/src/sign.rs",
+        "crates/blaze-export/src/tests.rs",
+        "tools/dejank/crates/blaze-export.json"
+      ]
     }
   ],
   "open": [],
@@ -204,6 +231,7 @@
     "H174 added checked range, size and alignment handling and malformed-input regression cases. Fixed-width field accesses still rely on validated enclosing records.",
     "H174 found no let-chains, precise capture bounds or allow attributes in src. The signing, DWARF and ICF cores are separated from exporter adapters. Verification was static only.",
     "H208 verified forbid(unsafe_code), no unsafe blocks, functions or implementations in src, and no listed Stage-0 constructs there. Reviewed allocation sites and added malformed-input tests. Static verification only. Out-of-scope integration tests still contain unsafe FFI in tests/native_so.rs and is_multiple_of in tests/native_dylib.rs.",
-    "H233 checked dependency signatures and in-source fixtures. Static scans found no listed Stage-0 constructs or unsafe code. Compilation and stage byte equality remain unverified."
+    "H233 checked dependency signatures and in-source fixtures. Static scans found no listed Stage-0 constructs or unsafe code. Compilation and stage byte equality remain unverified.",
+    "H250 added inline regressions for TLS alignment and endpoints, RELRO ranges, Mach-O paths, signature and unwind bounds, and PE imports. Static review only. No builds or tests ran."
   ]
 }

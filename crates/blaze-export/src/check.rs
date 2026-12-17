@@ -547,7 +547,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let limit = u64::from(get_be32(d, 32));
     field(limit == sig, "CS_CodeDirectory.codeLimit", limit)?;
     field(usize::from(d[36]) == sign::HASH && d[37] == 2 && d[39] == 12, "the hash size, type or page", u64::from(d[39]))?;
-    field(u64::from(slots) == limit.div_ceil(sign::PAGE as u64), "CS_CodeDirectory.nCodeSlots", u64::from(slots))?;
+    field(u64::from(slots) == limit / sign::PAGE as u64 + u64::from(limit % sign::PAGE as u64 != 0), "CS_CodeDirectory.nCodeSlots", u64::from(slots))?;
     field(get_be64(d, 72) == text.file_size, "CS_CodeDirectory.execSegLimit", get_be64(d, 72))?;
     let hashes = file_bytes(d, hash_offset, u64::from(slots) * sign::HASH as u64, "the code directory's hashes")?;
     let code = file_bytes(file, 0, limit, "the signed pages")?;
@@ -700,7 +700,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                 tls = Some((load, align));
             }
             0x6474_E550 => eh_frame_hdr = Some(load),
-            0x6474_E552 => relro = Some(load),
+            0x6474_E552 => field(relro.replace(load).is_none(), "duplicate PT_GNU_RELRO", at)?,
             0x6474_E551 => stack = true,
             _ => {}
         }
@@ -747,7 +747,17 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         }
     };
     let Some(relro) = relro else { return Err(CheckError::Missing { what: "PT_GNU_RELRO" }) };
-    field(file_of(relro.vaddr, relro.filesz, true, "PT_GNU_RELRO")? == relro.offset, "PT_GNU_RELRO's file offset", relro.offset)?;
+    // The loader rounds the protection end down. Cover whole pages of the
+    // const load without extending protection into the next writable load.
+    let page = if is_x86_64 { crate::elf::PAGE_X86_64 } else { crate::elf::PAGE };
+    if relro.vaddr % page != 0 || relro.memsz % page != 0 {
+        return Err(CheckError::Align { what: "PT_GNU_RELRO's page range", at: relro.vaddr });
+    }
+    field(relro.filesz > 0 && relro.filesz <= relro.memsz, "PT_GNU_RELRO's size", relro.memsz)?;
+    field(loads.iter().find(|l| l.flags & 2 != 0).is_some_and(|l| {
+        l.vaddr == relro.vaddr && l.offset == relro.offset
+            && relro.filesz == l.filesz && relro.memsz == l.memsz
+    }), "PT_GNU_RELRO must cover the entire const load", relro.vaddr)?;
     if let Some(eh) = eh_frame_hdr.filter(|eh| eh.filesz > 0) {
         field(file_of(eh.vaddr, eh.filesz, false, "PT_GNU_EH_FRAME")? == eh.offset, "PT_GNU_EH_FRAME's file offset", eh.offset)?;
     }
@@ -946,7 +956,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             let Some((_, tls_memsz, _)) = tls_facts else {
                 return Err(CheckError::Missing { what: "PT_TLS for TLS TPREL relocation" });
             };
-            field(info >> 32 == 0 && addend < tls_memsz, "a TLS TPREL relocation", addend)?;
+            field(info >> 32 == 0 && addend <= tls_memsz, "a TLS TPREL relocation", addend)?;
             tls_relocs += 1;
         } else if rtype == want_tlsdesc {
             saw_non_relative = true;
@@ -954,7 +964,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             let Some((_, tls_memsz, _)) = tls_facts else {
                 return Err(CheckError::Missing { what: "PT_TLS for TLSDESC relocation" });
             };
-            field(info >> 32 == 0 && addend < tls_memsz, "a TLSDESC relocation", addend)?;
+            field(info >> 32 == 0 && addend <= tls_memsz, "a TLSDESC relocation", addend)?;
             tls_relocs += 1;
         } else {
             return Err(CheckError::Field { what: "a relocation's type", value: rtype });

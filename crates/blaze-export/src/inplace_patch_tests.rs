@@ -339,7 +339,8 @@ fn crossing_pages_hashes_each_intersected_page_exactly_once() {
         &image, &dir, &[edit(middle, long.as_slice())], alloc(), &ThreadExportRunner::new_forced(3),
     ).unwrap();
     let first = slot.file_offset as usize / 4096;
-    let end = (slot.file_offset as usize + slot.slot_capacity as usize).div_ceil(4096);
+    let limit = usize::try_from(slot.file_offset.checked_add(u64::from(slot.slot_capacity)).unwrap()).unwrap();
+    let end = limit / 4096 + usize::from(limit % 4096 != 0);
     assert!(end - first >= 2);
     assert_eq!(ops.rehashed_pages(), end - first);
     assert_eq!(ops.write_count(), 1 + end - first);

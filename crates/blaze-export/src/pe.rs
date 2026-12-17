@@ -2216,17 +2216,24 @@ pub fn plan_for() -> Plan {
 ///
 /// Supports explicit `"dll!symbol"` syntax; otherwise maps standard Win32/NT/Winsock/BCrypt/UCRT
 /// API families deterministically to their canonical Windows system DLL (`kernel32.dll` default).
-fn classify_windows_import(raw: &str) -> (&str, &str) {
-    if let Some((dll, sym)) = raw.split_once('!') {
-        if !dll.is_empty() && !sym.is_empty() {
-            return (dll, sym);
-        }
+fn classify_windows_import<'a>(imp: crate::layout::Import<'a>) -> Result<(&'a str, &'a str), ExportError> {
+    // The PE import directory has no optional lookup. A weak-only symbol
+    // would otherwise become a mandatory load-time dependency.
+    if imp.weak {
+        return Err(ExportError::UnsupportedPlatform);
     }
+    let (dll, sym) = imp.name.split_once('!').unwrap_or_else(|| (default_windows_dll(imp.name), imp.name));
+    validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName).map_err(ExportError::PeEmit)?;
+    validate_ascii_cstr(sym, PeEmitError::EmptyImportSymbolName).map_err(ExportError::PeEmit)?;
+    Ok((dll, sym))
+}
+
+fn default_windows_dll(raw: &str) -> &'static str {
     if raw.starts_with("Nt") || raw.starts_with("Zw") || raw.starts_with("Rtl") || raw.starts_with("Ldr") {
-        return ("ntdll.dll", raw);
+        return "ntdll.dll";
     }
     if raw.starts_with("BCrypt") {
-        return ("bcrypt.dll", raw);
+        return "bcrypt.dll";
     }
     if raw.starts_with("WSA")
         || matches!(
@@ -2252,19 +2259,19 @@ fn classify_windows_import(raw: &str) -> (&str, &str) {
                 | "select"
         )
     {
-        return ("ws2_32.dll", raw);
+        return "ws2_32.dll";
     }
     if matches!(raw, "WaitOnAddress" | "WakeByAddressSingle" | "WakeByAddressAll") {
-        return ("synchronization.dll", raw);
+        return "synchronization.dll";
     }
     if raw == "GetUserProfileDirectoryW" {
-        return ("userenv.dll", raw);
+        return "userenv.dll";
     }
     if raw.starts_with("Reg")
         || raw.starts_with("Crypt")
         || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidW")
     {
-        return ("advapi32.dll", raw);
+        return "advapi32.dll";
     }
     if matches!(
         raw,
@@ -2359,9 +2366,9 @@ fn classify_windows_import(raw: &str) -> (&str, &str) {
             | "__C_specific_handler"
             | "_CxxThrowException"
     ) {
-        return ("ucrtbase.dll", raw);
+        return "ucrtbase.dll";
     }
-    ("kernel32.dll", raw)
+    "kernel32.dll"
 }
 
 /// Emits a laid-out program as a deterministic PE32+ executable directly into `sink`.
@@ -2497,9 +2504,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         move |v| v.drop_with(alloc),
     );
     for (k, imp) in laid.imports.iter().enumerate() {
-        let (dll, sym) = classify_windows_import(imp.name);
-        validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName).map_err(ExportError::PeEmit)?;
-        validate_ascii_cstr(sym, PeEmitError::EmptyImportSymbolName).map_err(ExportError::PeEmit)?;
+        let (dll, sym) = classify_windows_import(*imp)?;
         grouped_imports.push((dll, sym, k));
     }
     grouped_imports.sort_unstable_by(|a, b| {
@@ -3365,6 +3370,19 @@ mod tests {
         assert!(align_up_usize(7, 0).is_err());
         assert!(align_up_usize(7, 3).is_err());
         assert!(align_up_usize(usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn pe_imports_require_strong_symbols_and_nonempty_explicit_names() {
+        let import = crate::layout::Import {
+            symbol: blaze_code::record::Symbol([0; 32]), name: "a.dll!f", weak: false,
+        };
+        assert_eq!(classify_windows_import(import).unwrap(), ("a.dll", "f"));
+        assert!(matches!(classify_windows_import(crate::layout::Import { weak: true, ..import }),
+            Err(ExportError::UnsupportedPlatform)));
+        for name in ["!f", "a.dll!"] {
+            assert!(classify_windows_import(crate::layout::Import { name, ..import }).is_err());
+        }
     }
 
     fn sample_imports() -> [PeImportDll<'static>; 2] {

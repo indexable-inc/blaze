@@ -367,6 +367,10 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
             if matches!(kind, SectionKind::ZeroFill | SectionKind::ThreadZero) {
                 return Err(ReadError::Malformed { what: "a .bss or .tbss section that is not SHT_NOBITS", at: at32(h.at + 4) });
             }
+            // SHF_TLS applies even to custom sections named .data.* or .rodata.*.
+            if h.kind == SHT_PROGBITS && h.flags & SHF_TLS != 0 {
+                break;
+            }
             return Ok(kind);
         }
     }
@@ -375,10 +379,9 @@ fn kind_of(name: &[u8], h: &Shdr) -> Result<SectionKind, ReadError> {
         SHT_FINI_ARRAY => SectionKind::TermPointers,
         // Custom allocated `SHT_PROGBITS` sections (such as `#[link_section = "linkme_ITEMS"]`):
         // classify by ELF section flags just as Mach-O classifies `S_REGULAR` sections.
+        SHT_PROGBITS if h.flags & SHF_TLS != 0 => SectionKind::ThreadData,
         SHT_PROGBITS => {
-            if h.flags & SHF_TLS != 0 {
-                SectionKind::ThreadData
-            } else if h.flags & SHF_EXECINSTR != 0 {
+            if h.flags & SHF_EXECINSTR != 0 {
                 SectionKind::Code
             } else if h.flags & SHF_WRITE != 0 {
                 SectionKind::Data
@@ -407,8 +410,8 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, n: usize, strings: &Names<'a>, ex
     let section_index = |number: u32| -> Result<u32, ReadError> {
         let section = sections.get(index(u64::from(number), at + 6)?).filter(|_| number != 0)
             .ok_or(ReadError::Malformed { what: "an elf symbol's section index names no section", at: at32(at + 6) })?;
-        if value > section.size {
-            return Err(ReadError::Malformed { what: "an elf symbol starts past its section", at: at32(at + 8) });
+        if value > section.size || size > section.size - value {
+            return Err(ReadError::Malformed { what: "an elf symbol extends past its section", at: at32(at + 8) });
         }
         Ok(number)
     };

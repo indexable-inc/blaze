@@ -154,7 +154,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     for _ in 0..ncmds {
         let cmd = u32_at(bytes, at)?;
         let size = index(u64::from(u32_at(bytes, at + 4)?), at + 4)?;
-        if size < 8 || size % 8 != 0 || at.checked_add(size).is_none_or(|end| end > cmds_end) {
+        if size < 8 || size % 8 != 0 || size > cmds_end - at {
             return Err(ReadError::Malformed { what: "a mach-o load command's cmdsize", at: at32(at) });
         }
         match cmd {
@@ -708,7 +708,7 @@ fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: 
         };
         let length = u32_at(section.bytes, base + 8)?;
         let size = section_size(function, row_at)?;
-        if function.offset.checked_add(u64::from(length)).is_none_or(|end| end > size) {
+        if !function.offset.checked_add(u64::from(length)).is_some_and(|end| end <= size) {
             return Err(ReadError::Malformed { what: "compact unwind function extends past its section", at: row_at });
         }
         if let Some(p) = lsda {

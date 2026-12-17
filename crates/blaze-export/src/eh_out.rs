@@ -555,10 +555,8 @@ fn measure_tables(
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
-    let end = (eh_frame_at + eh_frame_len)
-        .max(except_tab_at + except_len)
-        .max(index_at + index_len);
-    Ok(end)
+    // The aligned index starts after both preceding tables.
+    table_end(index_at, index_len, 1)
 }
 
 /// Zero-allocation slice writer for parallel worker encoding directly into pre-sized section buffers.
@@ -1340,7 +1338,9 @@ fn write_eh_frame_hdr(
 ) -> Result<(), ExportError> using alloc: Alloc<'_> {
     #[cfg(not(feature = "native"))]
     let _ = (outside, native_at);
-    let size = usize_of(native_unwind::header_size(functions), "eh_frame_hdr length")?;
+    let size = native_unwind::header_size(functions);
+    table_end(hdr_at, size, 1)?;
+    let size = usize_of(size, "eh_frame_hdr length")?;
     out.try_reserve_exact(size).map_err(|cause| ExportError::Allocation { what: "eh_frame_hdr", cause })?;
     out.push(1);
     out.push(PCREL_SDATA4);
@@ -1356,16 +1356,17 @@ fn write_eh_frame_hdr(
             continue;
         };
         out.extend_from_slice(&rel32(c.at, hdr_at, "an initial location in eh_frame_hdr")?);
-        out.extend_from_slice(&rel32(eh_frame_at + u64::from(fde), hdr_at, "an FDE address in eh_frame_hdr")?);
+        let fde_at = table_end(eh_frame_at, u64::from(fde), 1)?;
+        out.extend_from_slice(&rel32(fde_at, hdr_at, "an FDE address in eh_frame_hdr")?);
     }
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, bytes) = o.eh_frame()?;
         let native_off = u64_of(native_at, "native eh_frame offset")?;
-        let native_base = eh_frame_at + native_off;
+        let native_base = table_end(eh_frame_at, native_off, 1)?;
         for frame in o.image.frames.iter() {
             let fde_off = Outside::fde_offset(was, bytes, frame)?;
-            let fde_at = native_base + fde_off;
+            let fde_at = table_end(native_base, fde_off, 1)?;
             let initial = frame.start.checked_add(o.shift)
                 .ok_or(ExportError::TooLarge { what: "native FDE initial location", len: u64::MAX })?;
             table_end(initial, u64::from(frame.range), 1)?;
@@ -2051,7 +2052,7 @@ mod par_tests {
             let alloc = blaze_own::testing::heap().alloc();
             with alloc = alloc {
                 let n = self.chunks.max(1).min(out.len());
-                let step = out.len().div_ceil(n);
+                let step = out.len() / n + usize::from(out.len() % n != 0);
                 let mut rest = out;
                 let mut start = 0usize;
                 let mut parts = LinearGuard::new(Vec::with_capacity(n), |v: Vec<(usize, &mut [T])>| v.free());
@@ -2079,6 +2080,23 @@ mod par_tests {
             F: Fn(usize, &mut [T]) -> R + Sync,
         {
             SequentialExportRunner.map_splits_mut(buf, splits, results, f);
+        }
+    }
+
+    #[test]
+    fn empty_elf_index_cannot_wrap_the_address_space() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let platform = Platform::LinuxArm64;
+            let span = measure_tables(&[], None, 0, platform, None).unwrap();
+            // The CIE and terminator fit. Only the final header crosses 2^64.
+            let base = u64::MAX - (span - 1);
+            assert_eq!(measure_tables(&[], None, base - 8, platform, None).unwrap(), u64::MAX - 7);
+            assert!(matches!(measure_tables(&[], None, base, platform, None), Err(ExportError::TooLarge { .. })));
+            let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
+            let hdr = u64::MAX - (native_unwind::header_size(0) - 1);
+            assert!(write_eh_frame_hdr(&[], &[], None, 0, base, hdr, 0, &mut out).is_err());
+            assert!(out.is_empty());
         }
     }
 
