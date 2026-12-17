@@ -25,7 +25,8 @@
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::unwind::{Action, Frame, Row};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, FixedString, cap::Vec};
+use core::fmt::Write as _;
 use crate::tests::guard_bytes;
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read as read_v2,
@@ -348,7 +349,7 @@ fn laid_tables(platform: Platform, check_index: impl Fn(&Laid<'_, '_>, &EhSectio
     }
 }
 
-/// Prints `eh_out: the file's tables describe every row (Mach-O: unwind_info leads to them)`.
+/// Mach-O's unwind_info leads to every row.
 #[test]
 fn eh_out_macho_tables_describe_every_row() {
     laid_tables(Platform::MacosArm64, |laid, eh, fdes| {
@@ -383,10 +384,9 @@ fn eh_out_macho_tables_describe_every_row() {
         let last = laid.placed.iter().filter(|p| !p.folded).map(|p| p.at + p.len).max().unwrap();
         assert_eq!(u64::from(get32(u, index_at + 12)), last, "the sentinel ends at the last function's end");
     });
-    println!("eh_out: the file's tables describe every row (Mach-O: unwind_info leads to them)");
 }
 
-/// Prints `eh_out: the file's tables describe every row (ELF: eh_frame_hdr leads to them)`.
+/// ELF's eh_frame_hdr leads to every row.
 #[test]
 fn eh_out_elf_tables_describe_every_row() {
     laid_tables(Platform::LinuxArm64, |_laid, eh, fdes| {
@@ -407,10 +407,9 @@ fn eh_out_elf_tables_describe_every_row() {
             assert_eq!(read.pc_begin, loc, "and that FDE begins at the entry's location");
         }
     });
-    println!("eh_out: the file's tables describe every row (ELF: eh_frame_hdr leads to them)");
 }
 
-/// Prints `eh_out: the room is the measure plus the start's alignment; a byte short is refused`.
+/// A reservation one byte short must fail.
 /// The real tables start [`TABLES_ALIGN`]-aligned after the code as the measure's do, so their
 /// length from that start equals the measure (the 4-alignments inside both fall alike) and the
 /// room `lay_out` keeps is that plus `ROOM_SLACK`, the start's alignment alone. The twin: the
@@ -461,13 +460,11 @@ fn eh_out_the_room_is_the_measure_and_a_byte_short_is_refused_by_type() {
             eh.free();
             laid.free();
         }
-        println!("eh_out: the room is the measure plus the start's alignment; a byte short is refused");
         records.free();
     }
 }
 
-/// Prints `eh_out: refused: export: function <main> ...` (a row that lands with no personality
-/// routine named is refused by name, never written without one).
+/// A landing row without a personality routine must name the offending function.
 #[test]
 fn eh_out_a_landing_row_without_personality_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -479,12 +476,14 @@ fn eh_out_a_landing_row_without_personality_is_refused() {
             panic!("a landing row was exported with no personality routine");
         };
         assert_eq!(error, ExportError::NoPersonality { symbol: sym("main") });
-        println!("eh_out: refused: {error}");
+        let mut message = FixedString::<512>::new();
+        assert!(write!(&mut message, "{error}").is_ok());
+        assert!(message.as_str().contains("no personality routine"));
         records.free();
     }
 }
 
-/// Prints `eh_out: exported on both platforms; panics: unwind tables for 2 functions`.
+/// Both platforms report unwind tables for two functions.
 #[test]
 fn eh_out_export_reports_and_checks() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -505,7 +504,6 @@ fn eh_out_export_reports_and_checks() {
             };
             assert_eq!(checked, Ok(()), "the file passes the crate's own format checker");
         }
-        println!("eh_out: exported on both platforms; panics: unwind tables for 2 functions");
         records.free();
     }
 }

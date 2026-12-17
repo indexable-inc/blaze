@@ -180,10 +180,11 @@ pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<Ve
     };
     with alloc = alloc {
         let len = prefix.len().checked_add(rest.len()).ok_or(ResolveError::Overflow { what: "mangled symbol length" })?;
-        let mut out = Vec::try_with_capacity(len).map_err(ResolveError::Alloc)?;
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(rest);
-        Ok(out)
+        let out = Vec::try_with_capacity(len).map_err(ResolveError::Alloc)?;
+        let mut out = LinearGuard::new(out, |v| v.drop_with(alloc));
+        out.try_extend_from_slice(prefix).map_err(ResolveError::Alloc)?;
+        out.try_extend_from_slice(rest).map_err(ResolveError::Alloc)?;
+        Ok(LinearGuard::dismiss(out))
     }
 }
 

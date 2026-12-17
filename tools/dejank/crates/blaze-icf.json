@@ -1,9 +1,21 @@
 {
   "crate": "blaze-icf",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H454",
+      "severity": "P1",
+      "summary": "Reject copied ICF hash slots and expose plan cleanup in production.",
+      "mechanism": "Check each completed position before sorting, exercise a duplicate slot, and guard savings and refinement arithmetic.",
+      "files": [
+        "crates/blaze-icf/src/lib.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +24,7 @@
   },
   "conclusions": [
     "H426 moved folding from blaze-export. The exporter implements Datum, Source and HashJobs and enables the testing feature for verification in tests.",
-    "Production dependencies include only blaze-code, blaze-own and blaze-tier. Static review only."
+    "Production dependencies include only blaze-code, blaze-own and blaze-tier. Static review only.",
+    "H454 static audit only. Production callers can release fold plans without testing. The exporter enables testing for the verifier and refinement counters."
   ]
 }

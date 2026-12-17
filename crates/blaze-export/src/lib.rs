@@ -23,11 +23,12 @@
 //! Sans-IO: records in, bytes out into a vector the caller passes; the command writes the file
 //! and marks it executable.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 mod bytes;

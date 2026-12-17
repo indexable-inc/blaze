@@ -13,7 +13,7 @@ use crate::error::ExportError;
 use crate::input::{Data, DataPlace};
 use crate::layout::{Member, reloc_kind_tag};
 use crate::par::ExportRunner;
-use crate::plant::{self, Plant};
+use crate::plant::{Plant, Planted};
 
 struct Inputs<'a, 'r> {
     members: &'a [Member<'r>],
@@ -65,10 +65,11 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
     pinned_symbols: &[Symbol],
     is_x86_64: bool,
     runner: &R,
+    plant: impl Planted<Plant>,
 ) -> Result<IcfPlan, ExportError> using alloc: Alloc<'_> {
     let records = Records { source: Inputs { members, data }, order, by_symbol, by_target, data_dedup };
     fold_records(&records, pinned_symbols, is_x86_64, &Jobs(runner),
-        !plant::on(Plant::MergeNonIdenticalIcf), &mut RefinementWork::default())
+        !plant.has(Plant::MergeNonIdenticalIcf), &mut RefinementWork::default())
 }
 
 impl Datum for Data<'_> {

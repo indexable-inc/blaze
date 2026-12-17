@@ -27,9 +27,6 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub use blaze_ar as ar;
 pub use blaze_coff as coff;
 pub use blaze_native_object::{elf, macho, object};

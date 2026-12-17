@@ -84,6 +84,8 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
     (header + wide(identifier.len()) + pages * wide(HASH) + mask) & !mask
 }
 
+/// Hash one page with sorted, disjoint destination ranges and equal-length
+/// replacement ranges. Callers may skip patches ending before the page.
 pub fn hash_page_with_overlay(
     payload: &[u8],
     patches: impl Iterator<Item = Option<(Range<usize>, Range<usize>)>>,
@@ -101,6 +103,12 @@ pub fn hash_page_with_overlay(
         if dest.start >= end {
             break;
         }
+        if dest.end.checked_sub(dest.start)? != source.end.checked_sub(source.start)? {
+            return None;
+        }
+        if dest.end <= start {
+            continue;
+        }
         let from = dest.start.max(start);
         let to = dest.end.min(end);
         hash.update(payload.get(cursor..from)?);
@@ -110,6 +118,19 @@ pub fn hash_page_with_overlay(
     }
     hash.update(payload.get(cursor..end)?);
     Some(hash.finish())
+}
+
+#[cfg(test)]
+#[test]
+fn overlay_skips_earlier_pages_and_clips_crossing_patch() {
+    let payload = [0; PAGE + 3];
+    let patches = [Some((0..1, 0..1)), Some((PAGE - 1..PAGE + 2, 1..4))];
+    assert_eq!(
+        hash_page_with_overlay(&payload, patches.into_iter(), &[1, 2, 3, 4], PAGE),
+        Some(page_digest(&[3, 4, 0])),
+    );
+    let mismatched = core::iter::once(Some((PAGE..PAGE + 1, 0..2)));
+    assert_eq!(hash_page_with_overlay(&payload, mismatched, &[1, 2], PAGE), None);
 }
 
 pub fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> Option<[u8; BLOB_HEADER + DIRECTORY_HEADER]> {
