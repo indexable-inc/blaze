@@ -16,7 +16,7 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
 
 ## Non-Negotiables
 
-- **Never preserve outdated or panicking public APIs for compatibility.** Across `bstd`, compiler crates, runtime, CLI, and tools, break public signatures freely to adopt canonical 0-byte types (`cap::Vec`/`BrandedVec`), return typed `Result`s, and delete legacy wrappers/aliases in one whole-port.
+- **Never preserve outdated or panicking public APIs for compatibility.** Across `bstd`, compiler crates, runtime, CLI, and tools, break public signatures freely to adopt containers with zero allocator bytes, return typed `Result`s, and delete legacy wrappers/aliases in one whole-port.
 - **Neon** owns profiling, bottleneck diagnosis, architecture, and planning.
 - **Codex `gpt-6.3-astra` (`medium`)** executes scoped code edits, refactors, and tests.
 - **One sans-IO compiler world** combines `blaze_build::compiled_world` and `blaze_ty::unified::InternPool`.
@@ -27,8 +27,17 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
   Under `edition = "blaze-2026.11"` and later, **both production and test code ban `.unwrap()` and `.expect()`** — use `?` in `Result`-returning tests, `let Ok(x) = ... else { ... }`, `assert_eq!`, or typed index iterators, and never replace `i as u32` with `u32::try_from(i).unwrap()`.
   Default to `#![forbid(unsafe_code)]`, semantic `Published*` atomics and linear FDs. Bound parsing with `WireSlice::checked_reserve_count` and `Depth<MAX>`.
   Use `OrderMap` for output and hashes (no unordered `HashMap::iter`), `RelSpan`, `FiniteF32`/`FiniteF64` and `Align`. Deny `wildcard-enum-match` globally (#3828). Never use `_ =>` on finite enums. Mark bootstrap crates `#[blaze::stage0]`.
+- **Force the good way in the edition, don't just deny.** Every new `blaze-2026.11`+ feature defaults to the right primitive (0-byte `using alloc` prelude, compiler-inserted `DropWith<Alloc<'_>>` at scope exit, native `fn main() using ...` and `#[blaze::test]` lowering, `comptime fn(...) -> type` in type position, pure-by-default functions), never a lint ban plus manual boilerplate.
+  Reserve `using (...)` for runtime capabilities (`alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses) and `/ { ... }` for intrinsic compile-time effects (`panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`). No overlap or `ALLOC`/`FS`/`NET` in `EffectSet`. See the [edition plan](docs/edition-force-good-way.md).
+  - **One canonical way per concept.** Once `/` and pure-by-default functions are wired, delete and ban `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
+    Replace inferred `.Variant`, Elvis `?:` and interpolation `f"..."` with `Enum::Variant`, `Option`/`Result` combinators or `match`, and macro-free `bstd::fmt::format`/`println`, respectively. Keep `|>` and postfix `.match`.
+    Collapse `ABox`/`CapVec`/`blaze_own::Vec<T, A>`/`LinearGuard` into one `bstd::Vec`/`Box`/`Soa` family.
+  - **Check integer arithmetic in debug and release.** For `+`, `-` and `*`, prove bounds with `T is lo..=hi` or check and trap on overflow. Require explicit `.wrapping_*` or `.saturating_*`.
+  - **Name arguments** when two or more adjacent parameters share a type.
+  - **Ban glob imports** (`use foo::*`) outside the edition prelude.
+  - **Default diagnostics** include a typed witness and a machine-applicable fix.
 - **No silent fallbacks or stubs.** Preserve causes with `ErrA | ErrB`. Never swallow errors via `.ok()` or `continue`. Name what broke and where. Lead replies with any compile failure or unchecked item.
-- **Type effects.** Distinguish `Scratch` and `Stretch` by type under `using alloc`. Mark pure transforms `#[blaze::pure]`. Keep `using fs` and `using env` in drivers so daemons and tests share deterministic sans-IO cores.
+- **Type effects.** Distinguish `Scratch` and `Stretch` by type under `using alloc`. Omit `using` and `/` for pure transforms (pure `/ {}`, zero external capabilities). Keep `using fs` and `using env` in drivers so daemons and tests share deterministic sans-IO cores.
 - **Use primitives.** Build features in `bstd` with `comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, or `#[blaze::linear]`. Change the compiler only to add or strengthen a general primitive that `bstd` cannot express.
 - **Protect the shared store.** Stop and fix a broken `~/.blaze/store` as P0. Never bypass it with a scratch `/tmp` home.
 - **Work on the Mac.** Sync `origin/main` first. The root coordinator only delegates to subagents. Land through PRs quoting an exact-tree `blaze-smoke 2` run.
