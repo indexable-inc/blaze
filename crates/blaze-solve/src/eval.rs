@@ -1084,7 +1084,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         epoch_alloc: Alloc<'a>,
         stats: &mut DbspSolveStats,
     ) -> Result<Answer, Stop> {
-        if self.dbsp_epoch.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.0, epoch)) {
+        if self.dbsp_epoch.as_ref().map_or(true, |old| !Arc::ptr_eq(&old.0, epoch)) {
             self.dbsp_epoch = Some(guard(epoch.share(), epoch_alloc));
             self.dbsp_revision = None;
         }
@@ -2799,7 +2799,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 CandRule::Structural(r) => crate::structural::step(&mut cx, &mut cand, r, stage)?,
                 CandRule::Alias(r) => crate::alias::step(&mut cx, &mut cand, r, stage)?,
                 CandRule::Coherence(r) => crate::coherence::step(&mut cx, &mut cand, r, stage)?,
-                CandRule::Other(r) => step_other(&mut cx, &cand, r)?,
+                CandRule::Other(r) => step_other(&mut cx, &mut cand, r, stage)?,
             };
             Ok((r, cand))
         })?;
@@ -3645,8 +3645,29 @@ fn pred_terms<T: Tys>(tys: &T, p: Pred, f: &mut impl FnMut(Ty) -> Result<(), Sol
     }
 }
 
+/// Recheck the normalized term once. An unresolved or rigid result supplies
+/// no evidence and must not recursively request the same normalization.
+fn project_const<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage: u8, alias: Ty,
+) -> Result<Step, Stop> {
+    let stall = Step::Done(Certainty::Ambiguous);
+    let TyKind::Alias(crate::term::Rigid::No, AliasKind::Const, item, args) = cx.kind(alias) else {
+        return Ok(stall);
+    };
+    if stage != 0 || args.len == 0 {
+        return Ok(stall);
+    }
+    let assoc = cx.assoc(item)?;
+    if assoc.kind != crate::facts::AssocKind::Const || assoc.trait_.is_none() {
+        return Ok(stall);
+    }
+    cand.b = cx.fresh(VarKind::Const)?;
+    cx.add(GoalSource::NormalizeGoal, Pred::NormalizesTo { alias, term: cand.b });
+    Ok(Step::Then(1))
+}
+
 /// The steps of [`Rule`].
-fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Rule) -> Result<Step, Stop> {
+fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: Rule, stage: u8) -> Result<Step, Stop> {
     let bad = || Stop::Error(SolveError::Malformed(crate::error::bad_pred()));
     let is_var = |k: TyKind| matches!(k, TyKind::Infer(v) if v.kind == VarKind::Ty);
     Ok(match rule {
@@ -3654,6 +3675,10 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
         Rule::ConstArgHasType => {
             let Pred::ConstArgHasType { ct, ty } = cx.goal.pred else { return Err(bad()) };
             let ty = cx.resolve(ty);
+            let ct = if stage == 0 { ct } else { cand.b };
+            if crate::builtin::non_type(cx.kind(ty)) {
+                return Ok(Step::No);
+            }
             // Only a const-sorted placeholder can carry type evidence.
             let kind = cx.kind(ct);
             if kind != TyKind::Error && !crate::term::is_const(kind) {
@@ -3686,7 +3711,7 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
                             }
                         }
                     }
-                    let Some(known) = declared else { return Ok(Step::Done(Certainty::Ambiguous)) };
+                    let Some(known) = declared else { return project_const(cx, cand, stage, ct) };
                     if cx.eq(known, ty)? { Step::Done(Certainty::Yes) } else { Step::No }
                 }
                 TyKind::Error => Step::Done(Certainty::Yes),
@@ -3718,11 +3743,12 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
         }
         Rule::ConstEvaluatable => {
             let Pred::ConstEvaluatable(t) = cx.goal.pred else { return Err(bad()) };
+            let t = cx.resolve(if stage == 0 { t } else { cand.b });
             let kind = cx.kind(t);
             if matches!(kind, TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::Error) {
                 Step::Done(Certainty::Yes)
             } else if crate::term::is_const(kind) && !matches!(kind, TyKind::Bound(..)) {
-                Step::Done(Certainty::Ambiguous)
+                project_const(cx, cand, stage, t)?
             } else {
                 Step::No
             }

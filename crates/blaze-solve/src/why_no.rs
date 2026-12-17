@@ -30,13 +30,15 @@ pub const MAX_WHY_ROWS: usize = 1 << 12;
 /// The most steps one chain walks (deeper than any real nesting of where-clauses and fields).
 pub const MAX_WHY_DEPTH: usize = 256;
 
+const PATH_WORDS: usize = (MAX_WHY_ROWS + 63) / 64;
+
 /// Rows stay fixed during a diagnostic walk. Track visited row indices so each
 /// edge takes constant time, including on a cycle back to the root.
-pub(crate) struct Path([u64; MAX_WHY_ROWS.div_ceil(64)]);
+pub(crate) struct Path([u64; PATH_WORDS]);
 
 impl Path {
     pub(crate) fn new() -> Self {
-        Self([0; MAX_WHY_ROWS.div_ceil(64)])
+        Self([0; PATH_WORDS])
     }
 
     pub(crate) fn revisit(&mut self, row: usize) -> bool {

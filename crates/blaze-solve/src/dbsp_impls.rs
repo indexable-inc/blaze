@@ -214,15 +214,26 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
     ) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
         // Widen before consolidating so a cancelling batch has the same result
         // in every order, including a batch containing i32::MIN.
-        let mut wide = LinearGuard::new(Map::<K, i128>::new(), move |v: Map<K, i128>| v.drop_with(alloc));
+        // Narrow and validate in first-seen order, including after a key cancels
+        // and reappears. Hash bucket order must never select the reported error.
+        let mut wide = guard(OrderMap::<K, i128>::new(), alloc);
         for (key, weight) in entries {
-            let slot = wide.get_or_insert_with(&key, |&key| (key, 0));
-            *slot = slot.checked_add(weight).ok_or(ZSetError::WeightOverflow)?;
+            Self::add_wide(&mut wide.0, key, weight)?;
         }
-        Self::narrow(&wide)
+        Self::narrow(&wide.0)
     }
 
-    fn narrow(wide: &Map<K, i128>) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
+    fn add_wide(wide: &mut OrderMap<K, i128>, key: K, weight: i128) -> Result<(), ZSetError>
+    using alloc: Alloc<'_> {
+        if let Some(slot) = wide.get_mut(&key) {
+            *slot = slot.checked_add(weight).ok_or(ZSetError::WeightOverflow)?;
+        } else {
+            let _ = wide.insert(key, weight);
+        }
+        Ok(())
+    }
+
+    fn narrow(wide: &OrderMap<K, i128>) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
         let mut result = LinearGuard::new(Self::new(), move |v: Self| v.drop_with(alloc));
         for (&key, &weight) in wide.iter() {
             let narrow = ZWeight::try_from(weight).map_err(|cause| ZSetError::WeightOutOfRange { value: weight, cause })?;
@@ -254,7 +265,7 @@ pub fn bilinear_join(
     // Index each impl under its exact head and optional numeric family. A goal
     // probes its own head and the blanket bucket once each. Work is proportional
     // to the input supports and matching pairs, including for disjoint traits.
-    let mut wide = guard(Map::<(ImplKey, GoalDepKey), i128>::new(), alloc);
+    let mut wide = guard(OrderMap::<(ImplKey, GoalDepKey), i128>::new(), alloc);
     for (left, right) in [(impl_delta, goals), (impls, goal_delta), (impl_delta, goal_delta)] {
         if left.is_empty() || right.is_empty() {
             continue;
@@ -273,10 +284,9 @@ pub fn bilinear_join(
                 let mut link = first.0.get(&(b.key.trait_id, head)).copied();
                 while let Some(i) = link {
                     let (a, prev) = links.0[i];
-                    let slot = wide.0.get_or_insert_with(&(a.key, b.key), |&key| (key, 0));
                     // Each pair occurs at most once per product, so three i32
                     // products fit even when the final weight needs cancellation.
-                    *slot += i128::from(a.weight) * i128::from(b.weight);
+                    ZSet::add_wide(&mut wide.0, (a.key, b.key), i128::from(a.weight) * i128::from(b.weight))?;
                     link = prev;
                 }
             }
@@ -603,7 +613,7 @@ impl<'storage> DbspImplIndex<'storage> {
         let batch = LinearGuard::new(batch, move |v: ZSet<ImplKey>| v.drop_with(alloc));
         let applied = stats.delta_impls_applied.checked_add(batch.len() as u64).ok_or(ZSetError::DeltaCountOverflow)?;
         let mut retired = LinearGuard::new(Set::<Def>::new(), move |v: Set<Def>| v.drop_with(alloc));
-        let mut added = LinearGuard::new(Set::<Def>::new(), move |v: Set<Def>| v.drop_with(alloc));
+        let mut added = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
         for ZEntry { key, weight } in batch.entries() {
             if key.head.0 != key.row.shape || matches!(key.head.0, Shape::AnyInt | Shape::AnyFloat) {
                 return Err(ZSetError::InvalidImplHead {
@@ -810,8 +820,9 @@ fn sparse_join_counts_blankets_once_and_cancels_wide_products() {
         }
         let out = guard(bilinear_join(&old.0, &goals.0, &delta.0, &changes.0).unwrap(), alloc);
         assert_eq!(out.0.len(), 128);
-        for entry in out.0.entries() {
+        for (i, entry) in out.0.entries().enumerate() {
             let (a, b) = entry.key;
+            assert_eq!(b.goal_digest, i as u128);
             assert_eq!(a.trait_id, b.trait_id);
             assert_eq!(entry.weight, -1);
         }

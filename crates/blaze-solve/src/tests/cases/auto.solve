@@ -131,6 +131,15 @@ goal Cell<Rc<u8>>: Send => no
 case auto_explicit_negative_cell_sync_no = trait_goals.rs::disqualify_auto_trait_candidate_due_to_possible_impl
 goal Cell<u8>: Sync => no
 
+case auto_projected_negative_impl_through_opaque = structural.rs::step_auto_in
+# The prelude's impl<T> !Send for Rc<T> must survive both normalization and hiding.
+opaque HiddenRc: Clone = <Vec<Rc<u8>> as Iterator>::Item
+opaque HiddenString: Clone = <Vec<String> as Iterator>::Item
+goal <Vec<Rc<u8>> as Iterator>::Item: Send => no
+goal opaque#HiddenRc: Send => no
+goal <Vec<String> as Iterator>::Item: Send => yes
+goal opaque#HiddenString: Send => yes
+
 case auto_local_negative_impl_no = trait_goals.rs::disqualify_auto_trait_candidate_due_to_possible_impl
 auto trait Marker
 impl !Marker for u16

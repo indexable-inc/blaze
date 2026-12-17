@@ -253,3 +253,89 @@ fn canonical_keys_are_equal_exactly_up_to_renaming() {
 fn the_oracle_catches_a_canon_not_cleared_between_forms() {
     controls(Config::cases(400), |tape, plant: KeyPlant| keys_case(tape, plant));
 }
+
+#[test]
+fn gat_import_keeps_separate_lifetime_and_type_const_ordinals() -> Result<(), SolveError> {
+    use crate::facts::Portable;
+    use crate::fold::{Inst, Scratch, import, import_slice};
+
+    let mut tys = TestTys::new();
+    let mut scratch = Scratch::new_in(blaze_own::testing::heap().alloc());
+    let a = tys.mk(TyKind::ReStatic)?;
+    let t = tys.mk(TyKind::Bool)?;
+    let b = tys.mk(TyKind::ReParam(3))?;
+    let n = tys.fresh(VarKind::Const)?;
+    let nodes = [TyKind::ReParam(0), TyKind::Param(0), TyKind::ReParam(1), TyKind::ConstParam(1)];
+    let p = Portable { nodes: &nodes, lists: &[] };
+    let inst = Inst { args: &[a, t, b, n], bound: &[] };
+    let mut out = [Ty::NONE; 4];
+    let roots = [Ty(0), Ty(1), Ty(2), Ty(3)];
+    import_slice(&mut tys, &mut scratch, p, &roots, inst, &mut out, core::panic::Location::caller())?;
+    assert_eq!(out, [a, t, b, n]);
+    for (root, expected) in roots.into_iter().zip(out) {
+        assert_eq!(import(&mut tys, &mut scratch, p, root, inst)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn associated_const_predicates_check_the_normalized_value() {
+    use crate::assembly::{Clause, Goal};
+    use crate::eval::{Answer, Solver};
+    use crate::term::{AliasKind, Pred, Rigid, TypingMode, ValTy};
+    use crate::testing::parse::parse_file;
+    use crate::testing::world::{World, def_of};
+
+    let file = parse_file("lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }")
+        .expect("const declarations");
+    let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let facts = World::build(&decls).expect("world");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads = OwnVec::new_in(alloc);
+    let mut tys = TestTys::new();
+    let boolean = tys.mk(TyKind::Bool).expect("bool");
+    let size = tys.mk(TyKind::Uint(UintTy::Usize)).expect("usize");
+    let args = tys.mk_list(&[boolean]).expect("Self");
+    let item = def_of("assoc", "Count::N");
+    let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Const, item, args)).expect("Count::N");
+    let rigid = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Const, item, args)).expect("rigid");
+    let seven = tys.mk(TyKind::ConstValue(ValTy::USIZE, 7)).expect("7usize");
+    let byte = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U8), 7)).expect("7u8");
+    let param = tys.mk(TyKind::ConstParam(0)).expect("N");
+    let invalid = Pred::ConstArgHasType { ct: param, ty: seven };
+    let env = solver.env(&mut tys, &facts, &[Clause { pred: invalid, bound: 0 }], &mut reads).expect("env");
+    for (pred, expected) in [
+        (Pred::ConstEvaluatable(alias), Answer::Yes),
+        (Pred::ConstEvaluatable(rigid), Answer::Maybe(crate::Certainty::Ambiguous)),
+        (Pred::ConstArgHasType { ct: alias, ty: size }, Answer::Yes),
+        (Pred::ConstArgHasType { ct: alias, ty: boolean }, Answer::No),
+        (Pred::Eq { a: alias, b: seven }, Answer::Yes),
+        (Pred::Eq { a: alias, b: byte }, Answer::No),
+        (invalid, Answer::No),
+    ] {
+        let goal = Goal { env, pred, bound: 0 };
+        let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads).expect("evaluate");
+        assert_eq!(answer, expected, "{pred:?}");
+    }
+}
+
+#[test]
+fn invalid_signed_width_cannot_share_an_unsigned_const_key() -> Result<(), SolveError> {
+    use core::num::NonZeroU8;
+    use crate::term::{IntTy, ValTy};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = TestTys::new();
+    let mut canon = Canon::new_in(alloc);
+    let mut words = OwnVec::new_in(alloc);
+    let signed = ValTy::Int(IntTy::Bits(NonZeroU8::new(129).expect("nonzero")));
+    let unsigned = ValTy::Uint(UintTy::bits(1).expect("u1"));
+    assert_eq!(signed.code(), unsigned.code());
+    let bad = tys.mk(TyKind::ConstValue(signed, 1))?;
+    let valid = tys.mk(TyKind::ConstValue(unsigned, 1))?;
+    assert!(matches!(canon.term(&tys, &mut words, bad), Err(SolveError::Malformed(_))));
+    canon.clear();
+    words.clear();
+    canon.term(&tys, &mut words, valid)
+}

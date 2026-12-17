@@ -235,3 +235,30 @@ fn auto_structural_pub_solver_cases() {
     assert_eq!(report.cases, 6, "expected 6 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
 }
+
+#[test]
+fn builtin_lifetimes_and_dyn_upcasts() {
+    let cases = r#"
+case unsize_preserves_prefix = builtin.rs::step_struct_unsize
+auto_copy_pub struct Borrowed<A, T: ?Sized>(&'a A, T)
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'a, u8, [u8]>> => yes
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'b, u8, [u8]>> => no
+goal Borrowed<'a, u8, [u8; 3]>: Unsize<Borrowed<'a, u16, [u8]>> => no
+
+case dyn_marker_lifetime = builtin.rs::assemble_try_as_dyn
+goal dyn Debug + 'a: TryAsDynCompatible<'a> => yes
+goal dyn Debug + 'a: TryAsDynCompatible<'b> => no
+goal dyn Debug + 'static: TryAsDynCompatible<'a> => no
+goal dyn Debug + 'a: TryAsDynCompatible => yes
+
+case upcast_requires_target_verdict = builtin.rs::assemble_unsize
+dyn_undecided trait Pending
+trait Derived: Pending
+goal dyn Derived: Unsize<dyn Pending> => dyn_undecided
+"#;
+    let prelude = parse_file(PRELUDE).expect("prelude parses");
+    let mut report = Report::default();
+    run_text("builtin_lifetimes", &prelude, cases, &|_| true, &mut report).expect("cases parse");
+    assert_eq!(report.cases, 3);
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+}

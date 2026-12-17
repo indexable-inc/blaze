@@ -120,13 +120,28 @@ fn alias_parts<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, t: Ty) -> Option<(Rigid,
     Some((r, k, d, l))
 }
 
-/// The trait of an associated item and the trait's generic count (`AliasTerm::trait_ref`).
-fn projection_item<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, item: Def) -> Result<(Def, u32), Stop> {
-    let a = cx.assoc(item)?;
-    match a.trait_ {
-        Some(t) => Ok((t, a.parent_generics)),
-        None => Err(malformed()),
+/// Validate the whole projection even for rigid bounds and well-formedness,
+/// where no substitution need read the last argument.
+pub(crate) fn checked_projection<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, item: Def, kind: AliasKind, args: List,
+) -> Result<(Def, u32), Stop> {
+    let mut assoc = cx.assoc(item)?;
+    // Async-call lowering can erase the receiver lifetime. Accept either
+    // representation only for this GAT, with the callable's own shape check.
+    if assoc.parent_generics == 2 && assoc.own_generics <= 1 && matches!(args.len, 2 | 3) {
+        let accepted = crate::async_fn::Assoc::CallRefFuture.accepts_args(&*cx.tys, args);
+        let exact = assoc.parent_generics + assoc.own_generics == args.len;
+        // Even an exact arity can put a type in the receiver lifetime slot.
+        // Validate before an env or impl candidate can bypass the builtin.
+        if (!exact || !accepted) && cx.is_lang(item, Lang::CallRefFuture)? {
+            if !accepted {
+                return Err(malformed());
+            }
+            assoc.own_generics = args.len - assoc.parent_generics;
+        }
     }
+    assoc.parent_generics = object_parent_generics(cx, assoc, args);
+    projection_signature(assoc, kind, args.len)
 }
 
 // Check this before dispatching to the impl, environment, or builtin paths.
@@ -325,23 +340,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
     out: &mut Vec<Cand, Alloc<'_>>,
 ) -> Result<AStep, Stop> {
     let Some((_, kind, item, args)) = alias_parts(cx, alias) else { return Err(malformed()) };
-    let mut assoc = cx.assoc(item)?;
-    // Async-call lowering can erase the receiver lifetime. Accept either
-    // representation only for this GAT, with the callable's own shape check.
-    if assoc.parent_generics == 2 && assoc.own_generics <= 1 && matches!(args.len, 2 | 3) {
-        let accepted = crate::async_fn::Assoc::CallRefFuture.accepts_args(&*cx.tys, args);
-        let exact = assoc.parent_generics + assoc.own_generics == args.len;
-        // Even an exact arity can put a type in the receiver lifetime slot.
-        // Validate before an env or impl candidate can bypass the builtin.
-        if (!exact || !accepted) && cx.is_lang(item, Lang::CallRefFuture)? {
-            if !accepted {
-                return Err(malformed());
-            }
-            assoc.own_generics = args.len - assoc.parent_generics;
-        }
-    }
-    assoc.parent_generics = object_parent_generics(cx, assoc, args);
-    let (trait_, tgen) = projection_signature(assoc, kind, args.len)?;
+    let (trait_, tgen) = checked_projection(cx, item, kind, args)?;
     if stage == 0 {
         let targs = prefix(cx, args, tgen)?;
         cx.add_via(Pred::Trait { trait_, args: targs, polarity: Polarity::Positive });
@@ -483,6 +482,7 @@ fn item_bounds<'c, T: Tys, F: Facts>(
     cx: &mut Cx<'c, '_, T, F>,
     kind: AliasKind,
     def: Def,
+    args: List,
 ) -> Result<(&'c [Pred], Portable<'c>), Stop> {
     match kind {
         AliasKind::Opaque => {
@@ -491,7 +491,7 @@ fn item_bounds<'c, T: Tys, F: Facts>(
             Ok((op.bounds, op.portable))
         }
         AliasKind::Projection => {
-            let (trait_, _) = projection_item(cx, def)?;
+            let (trait_, _) = checked_projection(cx, def, kind, args)?;
             let td = cx.trait_def(trait_)?;
             let Some(at) = td.assoc.iter().find(|a| a.def == def) else { return Err(member_not_filed(trait_, def)) };
             let end = at.bounds_start.checked_add(at.bounds_len).ok_or_else(malformed)?;
@@ -520,7 +520,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
         let t = cx.resolve(level);
         match cx.kind(t) {
             TyKind::Alias(_, k @ (AliasKind::Projection | AliasKind::Opaque), d, largs) => {
-                let (bounds, portable) = item_bounds(cx, k, d)?;
+                let (bounds, portable) = item_bounds(cx, k, d, largs)?;
                 for (index, &p) in bounds.iter().enumerate() {
                     let i = index as u32;
                     let wanted = match want {
@@ -584,7 +584,7 @@ pub(crate) fn alias_has_item_bound_trait<T: Tys, F: Facts>(
     largs: List,
     wanted_trait: Def,
 ) -> Result<bool, Stop> {
-    let (bounds, portable) = item_bounds(cx, k, d)?;
+    let (bounds, portable) = item_bounds(cx, k, d, largs)?;
     for (index, &p) in bounds.iter().enumerate() {
         let i = index as u32;
         let Pred::Trait { trait_, polarity: Polarity::Positive, .. } = p else { continue };
@@ -1054,7 +1054,7 @@ fn step_bound<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, self
     if ld != cand.d {
         return Err(malformed());
     }
-    let (bounds, portable) = item_bounds(cx, lk, ld)?;
+    let (bounds, portable) = item_bounds(cx, lk, ld, largs)?;
     let p = *bounds.get(cand.n as usize).ok_or_else(malformed)?;
     let p = cx.import_alias_bound(ld, cand.n, portable, p, largs)?;
     match cx.goal.pred {
@@ -1192,6 +1192,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
     let value = match h.assoc.iter().find(|a| a.trait_item == item) {
         // `fetch_eligible_assoc_item`: a final item; `translate_args` from the same impl: the
         // impl's arguments, then the item's own (the goal's arguments after the trait's).
+        Some(ia) if ia.own_generics != assoc.own_generics => return Err(malformed()),
         Some(ia) if !ia.is_default => {
             let all = if tgen >= args.len {
                 iargs
