@@ -38,23 +38,27 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
             let tok = v.tok(here)?;
             // The enclosing type's name was already visited. Do not mistake fields inside
             // parameter patterns (or names in function pointer types) for parameters.
-            if here < params_end && let Some(close) = v.closing(here) {
-                at = close + 1;
-                continue;
+            if here < params_end {
+                if let Some(close) = v.closing(here) {
+                    at = close + 1;
+                    continue;
+                }
             }
             if !matches!(tok.k, K::Ident | K::Raw) || tok.in_attr() {
                 continue;
             }
             // An unexpanded local macro is a definition, not part of this function's work.
-            if here > body && v.is_ident(here, "macro_rules") && v.punct(here + 1, b'!')
-                && let Some(last) = v.closing(here + 3)
-            {
-                at = last + 1;
-                continue;
-            }
-            if here > body && let Some(last) = nested_item_end(v, here) {
-                at = last + 1;
-                continue;
+            if here > body {
+                if v.is_ident(here, "macro_rules") && v.punct(here + 1, b'!') {
+                    if let Some(last) = v.closing(here + 3) {
+                        at = last + 1;
+                        continue;
+                    }
+                }
+                if let Some(last) = nested_item_end(v, here) {
+                    at = last + 1;
+                    continue;
+                }
             }
             return Some(here);
         }

@@ -61,11 +61,11 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, w
         if !is_locally_allowed(view, i, "pointer_chasing_collection") {
             sink.report(linked_list_span(view, i), LINKED_LIST);
         }
-    } else if word_id == W_BOX
-        && let Some(span) = vec_box_dyn_span(view, i)
-        && !is_locally_allowed(view, i, "pointer_chasing_collection")
-    {
-        sink.report(span, VEC_BOX_DYN);
+    } else if word_id == W_BOX {
+        let Some(span) = vec_box_dyn_span(view, i) else { return };
+        if !is_locally_allowed(view, i, "pointer_chasing_collection") {
+            sink.report(span, VEC_BOX_DYN);
+        }
     }
 }
 
@@ -83,9 +83,7 @@ fn linked_list_span(view: &View<'_, '_>, i: usize) -> crate::Span {
             return view.span(start, i + 3);
         }
     }
-    if view.punct(i + 1, b'<')
-        && let Some(gt) = matching_angle_close(view, i + 1)
-    {
+    if let Some(gt) = matching_angle_close(view, i + 1) {
         return view.span(start, gt);
     }
     view.span(start, i)

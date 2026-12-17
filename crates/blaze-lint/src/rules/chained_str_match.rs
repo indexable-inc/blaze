@@ -30,9 +30,7 @@ const MIN_BRANCHES: usize = 3;
 /// Token-stream entry point called from `Stream::token` on `if` tokens.
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     // Only inspect the head of an `if / else if / ...` chain so each chain reports once.
-    if let Some(prev) = i.checked_sub(1)
-        && view.is_ident(prev, "else")
-    {
+    if i > 0 && view.is_ident(i - 1, "else") {
         return;
     }
 

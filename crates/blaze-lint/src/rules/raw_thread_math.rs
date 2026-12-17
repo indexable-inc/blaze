@@ -66,10 +66,7 @@ impl Stream {
             self.frames.pop();
         }
         let Some(tok) = view.tok(i) else { return };
-        if let Some(frame) = self.frames.last_mut()
-            && i > frame.open
-            && i >= frame.skip_to
-        {
+        if let Some(frame) = self.frames.last_mut().filter(|f| i > f.open && i >= f.skip_to) {
             if let Some(end) = nested_item_end(view, i) {
                 frame.skip_to = end + 1;
             } else if !tok.in_attr() && !tok.is_decl_name() {
@@ -82,7 +79,7 @@ impl Stream {
                     Some("workgroup_barrier") if !tok.after_dot()
                         && i + 2 < frame.close && view.punct(i + 1, b'(')
                         && view.punct(i + 2, b')') => Some((path_start(view, i), i + 2, RAW_WORKGROUP_BARRIER)),
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 if let Some((start, end, kind)) = found {
                     frame.skip_to = end + 1;
@@ -92,11 +89,11 @@ impl Stream {
                 }
             }
         }
-        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
-            && view.is_ident(i, "fn")
-            && let Some((params_open, params_close, open, close)) = find_fn_parts(view, i)
-            && (fn_has_gpu_attr(view, i, &["kernel"]) || params_take_thread(view, params_open + 1, params_close))
-        {
+        if tok.in_attr() || tok.after_dot() || tok.after_colons() || !view.is_ident(i, "fn") {
+            return;
+        }
+        let Some((params_open, params_close, open, close)) = find_fn_parts(view, i) else { return };
+        if fn_has_gpu_attr(view, i, &["kernel"]) || params_take_thread(view, params_open + 1, params_close) {
             with alloc = sink.alloc {
                 self.frames.push(Frame { open, close, skip_to: 0 });
             }

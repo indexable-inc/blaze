@@ -125,8 +125,7 @@ impl<'u> Traversal<'u> {
             self.top_semis += 1;
         }
         if !tok.after_dot() && i + 1 < self.close && view.punct(i + 1, b'!')
-            && let Some(mac) = view.ident(i)
-            && DEBUG_PRINT_MACROS.contains(&mac)
+            && view.ident(i).is_some_and(|mac| DEBUG_PRINT_MACROS.contains(&mac))
         {
             self.saw_debug_print = true;
         }

@@ -28,9 +28,10 @@
 //! The message names each matching enum, never its line: a line is a position of the file, which
 //! no record holds (rule 71), and the record would move with every line added above the enum.
 
-use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
+use crate::engine::{K, token_kind};
 use crate::{Arg, Edit, Finding, Findings, Fix, LintError, Run, Span, Template, Unit, count};
 
 /// The smallest count the rule reads: 0, 1 and 2 are too common as plain numbers.
@@ -277,7 +278,7 @@ impl<'a> Variants<'a> {
                                 pending = Pending::Enum(Span::new(n.start, n.end), is(i + 2, G::P(b'<')));
                             }
                             ("macro_rules", Some(n)) if n.g == G::P(b'!') => pending = Pending::Macro,
-                            _ => {}
+                            (_, Some(_) | None) => {}
                         }
                     }
                 }
@@ -382,7 +383,7 @@ impl<'a> Variants<'a> {
                         }
                     }
                 }
-                _ => {}
+                G::Int | G::P(_) | G::Other => {}
             }
         }
         Ok(made)
@@ -480,7 +481,7 @@ impl<'a> VariantsView<'a> {
             let at = holes.partition_point(|h| h.end <= range.start);
             match holes.get(at) {
                 Some(h) if h.start < range.end => None,
-                _ => Some((range, *s)),
+                Some(_) | None => Some((range, *s)),
             }
         })
     }
@@ -575,35 +576,17 @@ fn lex(text: &str) -> Vec<T> using alloc: Alloc<'_> {
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let (start, end) = (pos, pos + token.len);
         pos = end;
-        let g = match token.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-            TokenKind::Eof => break,
-            TokenKind::Ident => G::Ident,
-            TokenKind::Literal { kind: LiteralKind::Int { .. }, .. } => G::Int,
-            TokenKind::Semi => G::P(b';'),
-            TokenKind::Comma => G::P(b','),
-            TokenKind::Dot => G::P(b'.'),
-            TokenKind::OpenParen => G::P(b'('),
-            TokenKind::CloseParen => G::P(b')'),
-            TokenKind::OpenBrace => G::P(b'{'),
-            TokenKind::CloseBrace => G::P(b'}'),
-            TokenKind::OpenBracket => G::P(b'['),
-            TokenKind::CloseBracket => G::P(b']'),
-            TokenKind::Pound => G::P(b'#'),
-            TokenKind::Colon => G::P(b':'),
-            TokenKind::Eq => G::P(b'='),
-            TokenKind::Bang => G::P(b'!'),
-            TokenKind::Lt => G::P(b'<'),
-            TokenKind::Gt => G::P(b'>'),
-            TokenKind::Minus => G::P(b'-'),
-            TokenKind::And => G::P(b'&'),
-            TokenKind::Or => G::P(b'|'),
-            TokenKind::Plus => G::P(b'+'),
-            TokenKind::Star => G::P(b'*'),
-            TokenKind::Slash => G::P(b'/'),
-            TokenKind::Caret => G::P(b'^'),
-            TokenKind::Percent => G::P(b'%'),
-            _ => G::Other,
+        if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            continue;
+        }
+        if matches!(token.kind, TokenKind::Eof) {
+            break;
+        }
+        let g = match token_kind(token.kind) {
+            K::Ident => G::Ident,
+            K::Int => G::Int,
+            K::P(b'@' | b'~' | b'?' | b'$') | K::Raw | K::Life | K::Float | K::Lit | K::Hole | K::Other => G::Other,
+            K::P(byte) => G::P(byte),
         };
         toks.push(T { start, end, g });
     }
@@ -653,7 +636,7 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
         }
         let word = |tok: Option<T>| match tok {
             Some(t) if t.g == G::Ident => Some(&text[t.start as usize..t.end as usize]),
-            _ => None,
+            Some(_) | None => None,
         };
         // `: usize =`, not `::usize =`.
         let typed = word(before) == Some("usize") && p(back(3), b':') && !(p(back(4), b':') && joined(back(4), back(3)));
@@ -667,9 +650,9 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
                 G::Ident if depth == 0 => match word(Some(b)) {
                     Some("const" | "static") => return Some(site(typed && suffix_usize)),
                     Some("let") => return None,
-                    _ => {}
+                    Some(_) | None => {}
                 },
-                _ => {}
+                G::Ident | G::Int | G::P(_) | G::Other => {}
             }
         }
     }

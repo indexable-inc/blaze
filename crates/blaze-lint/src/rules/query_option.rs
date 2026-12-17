@@ -106,7 +106,7 @@ impl Stream {
                     fact(v, i, sink);
                     self.root_next = usize::MAX;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
         }
         match &mut self.marked_trait {
@@ -123,9 +123,9 @@ impl Stream {
                     let mut trait_sink = Sink { cands, template: Template::QueryOption, alloc: sink.alloc };
                     fact(v, i, &mut trait_sink);
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             },
-            _ => {}
+            Trait::Search | Trait::Header | Trait::Body { .. } | Trait::Unclosed => {}
         }
     }
 }
@@ -157,7 +157,8 @@ pub(crate) fn marks_query(v: &View<'_, '_>, at: usize) -> bool {
                 }
                 j = hash;
             }
-            _ => return false,
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other)
+            | None => return false,
         }
     }
 }
@@ -203,7 +204,8 @@ fn return_type(v: &View<'_, '_>, f: usize) -> Option<(usize, usize)> {
             }
             Some(K::P(b'{' | b';') | K::Hole) if angle == 0 => break,
             Some(K::Ident) if angle == 0 && v.is_ident(k, "where") => break,
-            _ => {}
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other)
+            | None => {}
         }
         k += 1;
     }
@@ -226,7 +228,8 @@ fn closing_angle(v: &View<'_, '_>, open: usize) -> Option<usize> {
                 }
             }
             Some(K::P(b'(' | b'[')) => j = v.closing(j)?,
-            _ => {}
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other)
+            | None => {}
         }
         j += 1;
     }
@@ -246,10 +249,7 @@ fn shape(v: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
             if v.is_ident(first, "bool") && (v.punct(first + 1, b',') || v.punct(first + 1, b'>')) {
                 return Some(RESULT_BOOL);
             }
-            match path_head(v, first) {
-                Some(("Option", _)) => Some(RESULT_OPTION),
-                _ => None,
-            }
+            (path_head(v, first)?.0 == "Option").then_some(RESULT_OPTION)
         }
         _ => None,
     }

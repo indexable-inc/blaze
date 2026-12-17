@@ -122,6 +122,14 @@ impl Tok {
     fn ident(self) -> bool {
         matches!(self.kind, TokenKind::Ident | TokenKind::RawIdent)
     }
+
+    fn opens_group(self) -> bool {
+        matches!(self.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
+    }
+
+    fn closes_group(self) -> bool {
+        matches!(self.kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace)
+    }
 }
 
 fn lex(text: &str) -> Vec<Tok> using alloc: Alloc<'_> {
@@ -151,22 +159,25 @@ fn header(toks: &[Tok], text: &str, i: usize) -> Option<Header> {
     let mut start = None;
     let mut params = None;
     for j in i + 2..toks.len() {
-        match toks[j].kind {
-            TokenKind::OpenParen if depth == 0 && start.is_none() => {
+        let tok = toks[j];
+        if depth == 0 {
+            if tok.kind == TokenKind::OpenBrace {
+                return Some(Header { params: params?, open: j });
+            }
+            if tok.kind == TokenKind::Semi {
+                return None;
+            }
+            if tok.kind == TokenKind::OpenParen && start.is_none() {
                 start = Some(j + 1);
-                depth = 1;
             }
-            TokenKind::OpenBrace if depth == 0 => return Some(Header { params: params?, open: j }),
-            TokenKind::Semi if depth == 0 => return None,
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Lt => depth += 1,
-            TokenKind::Gt if toks[j - 1].kind == TokenKind::Minus => {}
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace | TokenKind::Gt => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 && params.is_none() && toks[j].kind == TokenKind::CloseParen {
-                    params = Some((start?)..j);
-                }
+        }
+        if tok.opens_group() || tok.kind == TokenKind::Lt {
+            depth += 1;
+        } else if tok.closes_group() || (tok.kind == TokenKind::Gt && toks[j - 1].kind != TokenKind::Minus) {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 && params.is_none() && tok.kind == TokenKind::CloseParen {
+                params = Some((start?)..j);
             }
-            _ => {}
         }
     }
     None
@@ -188,22 +199,19 @@ fn seed_params<'a>(params: &[Tok], text: &'a str, locals: &mut Vec<Binding<'a>>)
     let mut depth = 0usize;
     let mut in_type = false;
     for (i, tok) in params.iter().enumerate() {
-        match tok.kind {
-            TokenKind::Comma if depth == 0 => in_type = false,
-            TokenKind::Colon if depth == 0 && !in_type && i > 0 => {
-                let name = params[i - 1];
-                let word = name.spelling(text);
-                if name.ident() && value_name(word) {
-                    locals.push(Binding { word, depth: 0, pending: None });
-                }
-                in_type = true;
+        if depth == 0 && tok.kind == TokenKind::Comma {
+            in_type = false;
+        } else if depth == 0 && tok.kind == TokenKind::Colon && !in_type && i > 0 {
+            let name = params[i - 1];
+            let word = name.spelling(text);
+            if name.ident() && value_name(word) {
+                locals.push(Binding { word, depth: 0, pending: None });
             }
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Lt => depth += 1,
-            TokenKind::Gt if i > 0 && params[i - 1].kind == TokenKind::Minus => {}
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace | TokenKind::Gt => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
+            in_type = true;
+        } else if tok.opens_group() || tok.kind == TokenKind::Lt {
+            depth += 1;
+        } else if tok.closes_group() || (tok.kind == TokenKind::Gt && (i == 0 || params[i - 1].kind != TokenKind::Minus)) {
+            depth = depth.saturating_sub(1);
         }
     }
 }
@@ -290,10 +298,10 @@ fn fingerprint_file_into(
         let mut bdepth = 1usize;
         let mut k = open + 1;
         while k < toks.len() && bdepth > 0 {
-            match toks[k].kind {
-                TokenKind::OpenBrace => bdepth += 1,
-                TokenKind::CloseBrace => bdepth -= 1,
-                _ => {}
+            if toks[k].kind == TokenKind::OpenBrace {
+                bdepth += 1;
+            } else if toks[k].kind == TokenKind::CloseBrace {
+                bdepth -= 1;
             }
             if bdepth > 0 {
                 k += 1;
@@ -312,43 +320,36 @@ fn fingerprint_file_into(
             let mut depth = 0usize;
             for j in open + 1..close {
                 let tok = toks[j];
-                match tok.kind {
-                    TokenKind::OpenBrace | TokenKind::Semi => {
-                        if let Some(last) = locals.last_mut()
-                            && last.depth == depth && last.pending == Some(tok.kind)
-                        {
+                // A semicolon inside an array repeat or macro argument is not the
+                // end of the surrounding let initializer.
+                if matches!(tok.kind, TokenKind::OpenBrace | TokenKind::Semi) {
+                    if let Some(last) = locals.last_mut() {
+                        if last.depth == depth && last.pending == Some(tok.kind) {
                             last.pending = None;
                             if tok.kind == TokenKind::OpenBrace {
                                 last.depth += 1;
                             }
                         }
-                        if tok.kind == TokenKind::OpenBrace {
-                            depth += 1;
-                        }
                     }
-                    // A semicolon inside an array repeat or macro argument is not the
-                    // end of the surrounding let initializer.
-                    TokenKind::OpenBracket | TokenKind::OpenParen => depth += 1,
-                    TokenKind::CloseBrace | TokenKind::CloseBracket | TokenKind::CloseParen if depth > 0 => {
-                        while locals.last().is_some_and(|b| b.depth == depth) {
-                            locals.truncate(locals.len() - 1);
-                        }
-                        depth -= 1;
-                    }
-                    _ => {}
                 }
-                if tok.ident() && let Some(id) = local_id(&toks, text, j, depth, &mut locals) {
-                    let id = id as u32;
-                    hasher.update(&[0]).update(&id.to_le_bytes());
-                    norm_ids.push(mix64(0xCAFE_BABE ^ u64::from(id)));
-                    continue;
+                if tok.opens_group() {
+                    depth += 1;
+                } else if tok.closes_group() && depth > 0 {
+                    while locals.last().is_some_and(|b| b.depth == depth) {
+                        locals.truncate(locals.len() - 1);
+                    }
+                    depth -= 1;
+                }
+                if tok.ident() {
+                    if let Some(id) = local_id(&toks, text, j, depth, &mut locals) {
+                        let id = id as u32;
+                        hasher.update(&[0]).update(&id.to_le_bytes());
+                        norm_ids.push(mix64(0xCAFE_BABE ^ u64::from(id)));
+                        continue;
+                    }
                 }
                 // Length framing also handles embedded NULs in literal source.
-                let tag = match tok.kind {
-                    TokenKind::Literal { .. } => 1,
-                    TokenKind::Ident | TokenKind::RawIdent => 2,
-                    _ => 3,
-                };
+                let tag = if matches!(tok.kind, TokenKind::Literal { .. }) { 1 } else if tok.ident() { 2 } else { 3 };
                 let bytes = tok.spelling(text).as_bytes();
                 hasher.update(&[tag]).update(&(tok.end - tok.start).to_le_bytes()).update(bytes);
                 let mut code = u64::from(tag);
@@ -511,32 +512,30 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(Dup
 
 // At expression start, && borrows twice and || opens a closure.
 fn ends_operand(tok: Tok, text: &str) -> bool {
-    match tok.kind {
-        TokenKind::Ident => !matches!(
+    if tok.kind == TokenKind::Ident {
+        return !matches!(
             tok.spelling(text),
             "move" | "async" | "return" | "break" | "yield" | "if" | "while" | "in" | "match"
-        ),
-        TokenKind::RawIdent | TokenKind::Literal { .. } | TokenKind::CloseBrace
-        | TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::Question => true,
-        _ => false,
+        );
     }
+    tok.closes_group() || matches!(tok.kind, TokenKind::RawIdent | TokenKind::Literal { .. } | TokenKind::Question)
 }
 
 // Walk back over the condition, skipping balanced calls, blocks and indexing.
 fn follows_if(prefix: &[Tok], text: &str) -> bool {
     let mut depth = 0usize;
     for tok in prefix.iter().rev() {
-        match tok.kind {
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => depth += 1,
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
+        if tok.closes_group() {
+            depth += 1;
+        } else if tok.opens_group() {
+            if depth == 0 {
+                break;
             }
-            TokenKind::Semi | TokenKind::Comma if depth == 0 => break,
-            TokenKind::Ident if depth == 0 && tok.spelling(text) == "if" => return true,
-            _ => {}
+            depth -= 1;
+        } else if depth == 0 && matches!(tok.kind, TokenKind::Semi | TokenKind::Comma) {
+            break;
+        } else if depth == 0 && tok.kind == TokenKind::Ident && tok.spelling(text) == "if" {
+            return true;
         }
     }
     false
@@ -561,29 +560,23 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
             let mut branches = 0u32;
             let mut k = body_open + 1;
             while k < toks.len() && depth > 0 {
-                match toks[k].kind {
-                    TokenKind::OpenBrace => {
-                        depth += 1;
-                        if depth > max_depth {
-                            max_depth = depth;
-                        }
-                    }
-                    TokenKind::CloseBrace => depth -= 1,
-                    TokenKind::Ident => {
-                        let w = toks[k].spelling(text);
-                        if matches!(w, "if" | "match" | "for" | "while" | "loop") {
-                            branches += 1;
-                        }
-                    }
-                    TokenKind::And | TokenKind::Or
-                        if k + 1 < toks.len()
-                            && ends_operand(toks[k - 1], text)
-                            && toks[k + 1].kind == toks[k].kind
-                            && toks[k].end == toks[k + 1].start =>
-                    {
+                let tok = toks[k];
+                if tok.kind == TokenKind::OpenBrace {
+                    depth += 1;
+                    max_depth = max_depth.max(depth);
+                } else if tok.kind == TokenKind::CloseBrace {
+                    depth -= 1;
+                } else if tok.kind == TokenKind::Ident {
+                    if matches!(tok.spelling(text), "if" | "match" | "for" | "while" | "loop") {
                         branches += 1;
                     }
-                    _ => {}
+                } else if matches!(tok.kind, TokenKind::And | TokenKind::Or)
+                    && k + 1 < toks.len()
+                    && ends_operand(toks[k - 1], text)
+                    && toks[k + 1].kind == tok.kind
+                    && tok.end == toks[k + 1].start
+                {
+                    branches += 1;
                 }
                 if depth > 0 {
                     k += 1;

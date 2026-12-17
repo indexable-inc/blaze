@@ -764,4 +764,8 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unchecked_slice_copy_cast", Deny, "detects reinterpreting bytes as a generic slice with only a Copy bound and no byte-validity proof")
         .externally_loaded(),
+    l("blaze::unchecked_symbol_underscore_strip", Deny, "detects stripping a leading underscore from a symbol without a Mach-O guard")
+        .externally_loaded(),
+    l("blaze::transmute_lifetime_extend", Deny, "detects using transmute to extend a lifetime to 'static")
+        .externally_loaded(),
 ];

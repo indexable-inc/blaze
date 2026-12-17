@@ -247,26 +247,19 @@ pub mod core_fmt {
     }
 
     fn names_fmt(text: &str, toks: &[Tok], i: usize) -> bool {
-        let mut seg0: Option<&str> = None;
-        let mut seg1: Option<&str> = None;
         let mut count = 0usize;
         let mut j = i;
         while j >= 2 && is(toks, j - 1, TokKind::Path) {
             let Some(seg) = word(text, toks, j - 2) else { break };
             match count {
-                0 => seg0 = Some(seg),
-                1 => seg1 = Some(seg),
+                0 if seg == "fmt" => {}
+                1 if ROOTS.contains(&seg) => {}
                 _ => return false,
             }
             count += 1;
             j -= 2;
         }
-        match (count, seg0, seg1) {
-            (0, _, _) => true,
-            (1, Some("fmt"), _) => true,
-            (2, Some("fmt"), Some(root)) => ROOTS.contains(&root),
-            _ => false,
-        }
+        true
     }
 
     fn impl_trait(text: &str, toks: &[Tok], i: usize) -> Option<usize> {

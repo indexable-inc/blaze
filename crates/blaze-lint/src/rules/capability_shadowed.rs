@@ -144,7 +144,7 @@ fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize
                 }
             }
             Some("match") => arms(view, sink, j, to, caps),
-            _ if closure_opens(view, j) => {
+            Some(_) | None if closure_opens(view, j) => {
                 if let Some(end) = closure_close(view, j + 1, to) {
                     each_part(view, j + 1, end, |from, to| {
                         let to = top_colon(view, from, to).unwrap_or(to);
@@ -152,7 +152,7 @@ fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize
                     });
                 }
             }
-            _ => {}
+            Some(_) | None => {}
         }
         j += 1;
     }

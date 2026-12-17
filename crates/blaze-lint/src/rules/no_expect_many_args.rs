@@ -54,9 +54,7 @@ fn attr_suppresses_too_many_args(view: &View<'_, '_>, from: usize, to: usize) ->
     }
     match view.ident(from) {
         Some("expect" | "allow") if from + 1 < to && view.punct(from + 1, b'(') => {
-            if let Some(close) = view.closing(from + 1)
-                && close < to
-            {
+            if let Some(close) = view.closing(from + 1).filter(|&end| end < to) {
                 return list_has_too_many_args(view, from + 2, close);
             }
             false
@@ -83,7 +81,7 @@ fn attr_suppresses_too_many_args(view: &View<'_, '_>, from: usize, to: usize) ->
             }
             false
         }
-        _ => false,
+        Some(_) | None => false,
     }
 }
 
@@ -140,13 +138,10 @@ fn is_test_attr_body(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
-    if view.is_ident(from, "cfg")
-        && from + 1 < to
-        && view.punct(from + 1, b'(')
-        && let Some(close) = view.closing(from + 1)
-        && close < to
-    {
-        return pred_is_test(view, from + 2, close);
+    if view.is_ident(from, "cfg") && from + 1 < to && view.punct(from + 1, b'(') {
+        if let Some(close) = view.closing(from + 1).filter(|&end| end < to) {
+            return pred_is_test(view, from + 2, close);
+        }
     }
     // `test` or `foo::bar::test` (optionally followed by `(...)`, e.g. `#[blaze_sim::test]`).
     let mut k = from;

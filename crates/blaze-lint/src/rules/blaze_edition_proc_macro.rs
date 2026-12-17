@@ -19,8 +19,10 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     }
     if view.punct(i, b'#') {
         let open = if view.punct(i + 1, b'!') { i + 2 } else { i + 1 };
-        if view.punct(open, b'[') && let Some(close) = view.closing(open) {
-            check_attr(view, sink, open + 1, close, i);
+        if view.punct(open, b'[') {
+            if let Some(close) = view.closing(open) {
+                check_attr(view, sink, open + 1, close, i);
+            }
         }
     } else if i >= 2 && view.is_ident(i - 2, "extern") && view.is_ident(i - 1, "crate") {
         sink.report(view.span(i - 2, i), 0);
@@ -51,7 +53,7 @@ fn check_attr(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, mut at: usize, end: 
                     at += 1;
                     continue;
                 }
-                _ => {}
+                Some(_) | None => {}
             }
         }
         head = view.punct(at, b',');

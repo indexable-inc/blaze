@@ -61,8 +61,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
         && view.colons(qual_start + 1)
         && view.is_ident(qual_start + 3, "primitive")
         && view.colons(qual_start + 4)
-        && let Some(target) = view.ident(qual_start + 6)
-        && NUMERIC_TARGETS.contains(&target)
+        && view.ident(qual_start + 6).is_some_and(|target| NUMERIC_TARGETS.contains(&target))
         && !view.colons(qual_start + 7)
     {
         sink.report(view.span(i, span_end.unwrap_or(qual_start + 6)), 0);
@@ -70,10 +69,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
     }
 
     // Bare numeric / char primitive cast: `expr as u32`, `expr as f64`, `expr as char`, etc.
-    if let Some(target) = view.ident(at)
-        && NUMERIC_TARGETS.contains(&target)
-        && !view.colons(at + 1)
-    {
+    if view.ident(at).is_some_and(|target| NUMERIC_TARGETS.contains(&target)) && !view.colons(at + 1) {
         sink.report(view.span(i, span_end.unwrap_or(at)), 0);
     }
 }

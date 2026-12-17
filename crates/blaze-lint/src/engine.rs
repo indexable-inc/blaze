@@ -1509,6 +1509,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
         let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream && n != 0);
+        let read_symbols = self.rules.runs(Rule::UncheckedSymbolUnderscoreStrip);
         // A const argument before an impl body can itself contain another impl.
         let mut pending_impls = Vec::new();
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
@@ -1618,7 +1619,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let generic_impl = read_impl_bounds && t.k == K::Ident && t.word() == W_IMPL
                 && !t.in_attr() && !t.after_dot() && !t.after_colons()
                 && self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'));
-            if store_word || err_arm || map_call || map_errors.active() || generic_impl || run_module_stream || run_edition {
+            if store_word || err_arm || map_call || map_errors.active() || generic_impl
+                || run_module_stream || run_edition
+            {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
@@ -1698,7 +1701,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             match t.k {
                 K::Hole => {
-                    self.hole(t);
+                    let mut inherited = if read_symbols { module_stream.symbols.bits(i) } else { 0 };
+                    if let Some(mask) = self.local_allows.get(i) {
+                        if *mask & Rule::UncheckedSymbolUnderscoreStrip.bit() != 0 {
+                            inherited |= crate::allowed::ALLOW_SYMBOL_STRIP;
+                        }
+                        if *mask & Rule::TransmuteLifetimeExtend.bit() != 0 {
+                            inherited |= crate::allowed::ALLOW_TRANSMUTE;
+                        }
+                    }
+                    self.hole(t, inherited);
                     self.defining = false;
                 }
                 K::P(b'{') => {
@@ -2139,7 +2151,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// A child inherits marks above its first line and after its last line.
-    fn hole(&mut self, t: Tok) using alloc: Alloc<'_> {
+    fn hole(&mut self, t: Tok, inherited: u16) using alloc: Alloc<'_> {
         let first = self.line_context(t.start);
         let last = self.line_context(t.end);
         let context = crate::Context {
@@ -2158,7 +2170,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             blaze_edition: self.scope.blaze_edition,
             sans_io: self.scope.sans_io,
             own_heads: self.scope.own_heads,
-            statics: self.scope.statics,
+            statics: self.scope.statics | inherited,
             lock_reason: self.scope.lock_reason || self.reasoned(t.start),
             // Only a hole directly in a marked trait's braces: a fn's body's items are not facts.
             query: self.frames.last().is_some_and(|f| f.query),
@@ -2223,7 +2235,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if class & WC_DISPATCHED != 0 {
             match word_id {
                 W_USE => {
-                    // A precise capture bound (`impl Trait + use<...>`) does not start an import.
+                    // A precise capture bound does not start an import.
                     if !t.in_attr() && !t.after_dot() && !t.after_colons()
                         && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
                     {

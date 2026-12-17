@@ -109,10 +109,9 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, w
     } else {
         None
     };
-    if let Some(m) = matched
-        && let Some(kind) = analyze_body(view, &m)
-        && !is_locally_allowed(view, i, "indexed_slice_loop")
-    {
+    let Some(m) = matched else { return };
+    let Some(kind) = analyze_body(view, &m) else { return };
+    if !is_locally_allowed(view, i, "indexed_slice_loop") {
         sink.report(view.span(i, m.header_end), kind);
     }
 }
@@ -318,11 +317,15 @@ fn is_len_bound(view: &View<'_, '_>, mut start: usize, mut end: usize) -> bool {
     {
         return true;
     }
+    if !view.punct(end, b')') {
+        return false;
+    }
+    let Some(open) = view.opening(end) else { return false };
+    if open <= start || !view.is_ident(open - 1, "min") {
+        return false;
+    }
     // `<a_expr>.len().min(<b_expr>.len())`
-    if view.punct(end, b')')
-        && let Some(open) = view.opening(end)
-        && open >= start + 5
-        && view.is_ident(open - 1, "min")
+    if open >= start + 5
         && is_method_at(view, open - 1)
         && ends_with_dot_len(view, start, open - 3)
         && open + 1 < end
@@ -331,19 +334,11 @@ fn is_len_bound(view: &View<'_, '_>, mut start: usize, mut end: usize) -> bool {
         return true;
     }
     // `min(<a_expr>.len(), <b_expr>.len())` or `core::cmp::min(...)`
-    if view.punct(end, b')')
-        && let Some(open) = view.opening(end)
-        && open > start
-        && view.is_ident(open - 1, "min")
-        && let Some(comma) = find_top_comma(view, open + 1, end)
-        && comma > open + 1
+    let Some(comma) = find_top_comma(view, open + 1, end) else { return false };
+    comma > open + 1
         && comma + 1 < end
         && ends_with_dot_len(view, open + 1, comma - 1)
         && ends_with_dot_len(view, comma + 1, end - 1)
-    {
-        return true;
-    }
-    false
 }
 
 /// True if tokens `start..=end` end with `.len()` and contain no top-level `;` or `{` or `..`.
@@ -455,11 +450,11 @@ fn analyze_body(view: &View<'_, '_>, m: &LoopMatch<'_>) -> Option<u8> {
         // Skip attributes `#[...]` / `#![...]`.
         if view.punct(k, b'#') {
             let open = if view.punct(k + 1, b'!') { k + 2 } else { k + 1 };
-            if view.punct(open, b'[')
-                && let Some(close) = view.closing(open)
-            {
-                k = close + 1;
-                continue;
+            if view.punct(open, b'[') {
+                if let Some(close) = view.closing(open) {
+                    k = close + 1;
+                    continue;
+                }
             }
         }
 
@@ -493,30 +488,32 @@ fn analyze_body(view: &View<'_, '_>, m: &LoopMatch<'_>) -> Option<u8> {
 
         // Detect structural mutations like `xs.push(...)`, `xs.truncate(...)`.
         if is_method_at(view, k)
-            && let Some(method) = view.ident(k)
-            && STRUCTURAL_MUT_METHODS.contains(&method)
+            && view.ident(k).is_some_and(|method| STRUCTURAL_MUT_METHODS.contains(&method))
             && view.punct(k + 1, b'(')
             && k >= 2
-            && let Some(recv) = receiver_key(view, k - 2, m.body_open + 1)
         {
-            structurally_mutated.insert(recv);
+            if let Some(recv) = receiver_key(view, k - 2, m.body_open + 1) {
+                structurally_mutated.insert(recv);
+            }
         }
 
         // Detect indexing expressions `<recv>[...]`.
-        if view.punct(k, b'[')
-            && is_index_open(view, k, m.body_open + 1)
-            && let Some(close) = view.closing(k)
-            && close < m.body_close
-        {
+        let index_close = if view.punct(k, b'[') && is_index_open(view, k, m.body_open + 1) {
+            view.closing(k).filter(|&close| close < m.body_close)
+        } else {
+            None
+        };
+        if let Some(close) = index_close {
             let recv = receiver_key(view, k - 1, m.body_open + 1);
             let inner_start = k + 1;
             if is_direct_idx(view, inner_start, close, m.idx_name) {
-                if let Some(recv_key) = recv
-                    && let Some(slot) = indexed.insert(recv_key)
-                    && is_assign_op(view, close + 1)
-                {
-                    mutated_mask |= 1u16 << slot;
-                } else if recv.is_none() {
+                if let Some(recv_key) = recv {
+                    if let Some(slot) = indexed.insert(recv_key) {
+                        if is_assign_op(view, close + 1) {
+                            mutated_mask |= 1u16 << slot;
+                        }
+                    }
+                } else {
                     indexed.insert("<expr>");
                 }
                 // Consume `[i]` so `i` does not count as `idx_used_outside`.
@@ -741,12 +738,11 @@ fn top_level_mentions_ident(view: &View<'_, '_>, start: usize, close: usize, idx
     let mut j = start;
     // Bounded: advances `j` strictly forward up to `close`.
     while j < close {
-        if view.punct(j, b'[')
-            && let Some(inner_close) = view.closing(j)
-            && inner_close < close
-        {
-            j = inner_close + 1;
-            continue;
+        if view.punct(j, b'[') {
+            if let Some(inner_close) = view.closing(j).filter(|&end| end < close) {
+                j = inner_close + 1;
+                continue;
+            }
         }
         if view.is_ident(j, idx_name) && is_value_ident_use(view, j) {
             return true;
@@ -762,7 +758,7 @@ fn skip_nested_item(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize
     let is_item = match view.ident(k) {
         Some("fn") => view.ident(k + 1).is_some(),
         Some("impl" | "trait" | "mod") => true,
-        _ => false,
+        Some(_) | None => false,
     };
     if !is_item {
         return None;

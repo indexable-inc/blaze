@@ -97,7 +97,7 @@ impl Stream {
                     sink.report(range, LITERAL_WAIT);
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 }
@@ -131,7 +131,7 @@ fn constructor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str,
     // `Frame`, and `HeadFrame` is another identifier.
     let (open, sized) = match ty {
         "Frame" => match (call_of(view, i, "with_reserve"), call_of(view, i, "new")) {
-            (Some(open), _) => (open, true),
+            (Some(open), Some(_) | None) => (open, true),
             (None, Some(open)) => (open, false),
             (None, None) => return,
         },
@@ -156,8 +156,10 @@ fn constructor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, ty: &str,
     if !root_allowed {
         sink.report(view.span(i, close), ROOT_CONSTRUCTOR);
     }
-    if sized && let Some(end) = literal_arg(view, open + 1, close) {
-        sink.report(view.span(open + 1, end), LITERAL_RESERVATION);
+    if sized {
+        if let Some(end) = literal_arg(view, open + 1, close) {
+            sink.report(view.span(open + 1, end), LITERAL_RESERVATION);
+        }
     }
 }
 
@@ -175,7 +177,7 @@ fn literal_arg(view: &View<'_, '_>, from: usize, close: usize) -> Option<usize> 
             K::P(b'(') => depth += 1,
             K::P(b')') => depth = depth.checked_sub(1)?,
             K::P(b',') if depth == 0 => break,
-            _ => return None,
+            K::Ident | K::Raw | K::Life | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => return None,
         }
         j += 1;
     }
@@ -208,7 +210,11 @@ fn item_start(view: &View<'_, '_>, at: usize) -> usize {
             start = before;
         } else if view.punct(before, b')') && view.opening(before).is_some_and(|open| open > 0 && view.is_ident(open - 1, "pub")) {
             start = view.opening(before).map_or(before, |open| open - 1);
-        } else if view.punct(before, b']') && let Some(open) = view.opening(before) && open > 0 && view.punct(open - 1, b'#') {
+        } else if view.punct(before, b']') {
+            let Some(open) = view.opening(before) else { return start };
+            if open == 0 || !view.punct(open - 1, b'#') {
+                return start;
+            }
             start = open - 1;
         } else {
             return start;

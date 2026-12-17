@@ -130,16 +130,12 @@ impl Stream {
             }
             K::P(b'(') => {
                 self.parens += 1;
-                if let Some(dot) = self.call_pending.take()
-                    && self.call.is_none()
-                {
+                if let (Some(dot), None) = (self.call_pending.take(), self.call) {
                     self.call = Some(Call { dot, parens: self.parens, raw: false });
                 }
             }
             K::P(b')') => {
-                if let Some(open) = self.call
-                    && open.parens == self.parens
-                {
+                if let Some(open) = self.call.filter(|call| call.parens == self.parens) {
                     self.call = None;
                     if open.raw && in_digest {
                         sink.report(v.span(open.dot, i), RAW_BYTES);
@@ -171,7 +167,7 @@ impl Stream {
                 }
                 _ => {}
             },
-            _ => {}
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 }

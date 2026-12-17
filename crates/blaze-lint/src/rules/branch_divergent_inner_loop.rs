@@ -83,10 +83,8 @@ impl Stream {
             }
         }
         let Some(tok) = view.tok(i) else { return };
-        if let Some(frame) = self.frames.last_mut()
-            && i > frame.open
-            && i >= frame.skip_to
-        {
+        let active = self.frames.last_mut().filter(|frame| i > frame.open && i >= frame.skip_to);
+        if let Some(frame) = active {
             if let Some(end) = nested_item_end(view, i) {
                 frame.skip_to = end + 1;
             } else if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() {
@@ -103,17 +101,18 @@ impl Stream {
                     {
                         sink.report(view.span(i, i), BRANCH_DIVERGENT_INNER_LOOP);
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
             }
         }
         if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
             && view.is_ident(i, "fn")
             && fn_has_gpu_attr(view, i, &["kernel", "fragment"])
-            && let Some((_, _, open, close)) = find_fn_parts(view, i)
         {
-            with alloc = sink.alloc {
-                self.frames.push(Frame { open, close, skip_to: 0 });
+            if let Some((_, _, open, close)) = find_fn_parts(view, i) {
+                with alloc = sink.alloc {
+                    self.frames.push(Frame { open, close, skip_to: 0 });
+                }
             }
         }
     }

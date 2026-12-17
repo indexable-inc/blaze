@@ -11,17 +11,17 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
     let args = findings.args_of(finding);
     let span = |at: usize| match args.get(at) {
         Some(Arg::Span(span)) if span.end as usize <= item.len() && span.start <= span.end => Some(span.of(item)),
-        _ => None,
+        Some(Arg::Span(_) | Arg::Int(_) | Arg::Text(_)) | None => None,
     };
     let row = |at: usize| match args.get(at) {
         Some(Arg::Int(row)) => rules.renames().get(*row as usize),
-        _ => None,
+        Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     };
     let range = finding.range.of(item);
     // A sequence's row: what to write instead of it.
     let instead = || match args.first() {
         Some(Arg::Int(row)) => crate::sequences::SEQS.get(*row as usize).map_or("?", |seq| seq.instead),
-        _ => "?",
+        Some(Arg::Span(_) | Arg::Text(_)) | None => "?",
     };
     match finding.template {
         Template::EagerOkOrConstruct => {
@@ -327,7 +327,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             Some(Arg::Int(2)) => {
                 out.str("`unsafe impl` has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`) or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
             }
-            _ => {
+            Some(Arg::Int(_) | Arg::Span(_) | Arg::Text(_)) | None => {
                 out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
             }
         },
@@ -355,7 +355,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             let names = || {
                 args.iter().filter_map(|arg| match arg {
                     Arg::Text(run) => Some(findings.text_in(*run)),
-                    _ => None,
+                    Arg::Span(_) | Arg::Int(_) => None,
                 })
             };
             out.str("`").str(range).str("` is the number of variants of ");
@@ -380,7 +380,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 Some(Arg::Int(crate::variants::UNTYPED)) => {
                     out.str(" (not fixed: the type here is not known to be `usize`, which the call returns)");
                 }
-                _ => {}
+                Some(Arg::Int(_) | Arg::Span(_) | Arg::Text(_)) | None => {}
             }
         }
         Template::PreferBstdBattery => match args.first() {
@@ -403,14 +403,36 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                     }
                 }
             }
-            _ => {
+            Some(Arg::Span(_) | Arg::Text(_)) | None => {
                 out.str("third-party crate `")
                     .str(range)
                     .str("` can be replaced with an audited built-in `bstd` battery");
             }
         },
+        Template::UnsafeDisallowed => {
+            out.str("`").str(range).str("`");
+        }
         // A module rule's (rules.rs): its kind's words.
-        module => match crate::rules::by_template(module) {
+        Template::DiscardedError | Template::PathBySpelling | Template::HostTargetFact | Template::CapabilityShadowed
+        | Template::CoreAssertEq | Template::QueryOption | Template::ThreadBoundCache | Template::FreestandingBound
+        | Template::RawKeyBytes | Template::FmtIdiom | Template::StringDispatch | Template::ParallelSameKeyMaps
+        | Template::ParallelBuckets | Template::NoExpectTooManyArgs | Template::SharedLock | Template::AllocInLoop
+        | Template::PointerChasingCollection | Template::CloneInLoop | Template::IndexedSliceLoop | Template::ZipTruncating
+        | Template::CompileInLoop | Template::CollectThenIter | Template::SequentialFloatAccum
+        | Template::AssertInsteadOfRefinement | Template::RawThreadMath | Template::BranchDivergentInnerLoop
+        | Template::DynDispatchInHotLoop | Template::AosHotTraversal | Template::VerifiedByConstruction
+        | Template::ManualWireCodec | Template::ManualStateMachine | Template::ManualCapThreading
+        | Template::NonLinearTransfer | Template::ManualAnyAllFind | Template::ManualMapFilterPush
+        | Template::ManualFoldReduce | Template::TempVecBetweenLoops | Template::ImpureCombinatorCapture
+        | Template::ManualOptionResultCombinator | Template::PreferExpectOverAllow | Template::SwallowedErrorCause
+        | Template::BlazeEditionForget | Template::BlazeEditionProcMacro | Template::BlazeEditionMacroRules
+        | Template::BlazeEditionDerefImpl | Template::BlazeEditionManualFuture | Template::BlazeEditionAsCast
+        | Template::DuplicateContainer | Template::ChainedStrMatch | Template::RedundantAutoDerive
+        | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
+        | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
+        | Template::NestedLinearScan
+        | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
+        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend => match crate::rules::by_template(finding.template) {
             Some(module) => crate::rules::show(module, range, args, out),
             None => {
                 out.str("`").str(range).str("`");
