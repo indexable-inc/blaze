@@ -146,7 +146,6 @@ impl<'a> DropWith<Alloc<'a>> for GeneratedFile {
 /// Optional external inputs read by the thin `bstd::fs` edge driver and passed into the pure core.
 #[derive(Clone, Copy, Default)]
 pub struct BuildInputs<'a> {
-    pub yc_svg: &'a str,
     pub signature_svg: &'a str,
     pub tweets_json: &'a str,
     pub github_json: &'a str,

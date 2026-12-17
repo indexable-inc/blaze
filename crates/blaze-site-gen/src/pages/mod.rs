@@ -3,6 +3,7 @@
 #![expect(blaze::std_use, reason = "truncate_utf8 is a pure string operation from Blaze's std::safety")]
 
 mod docs;
+mod guide;
 mod home;
 
 use blaze_own::cap::Vec;
@@ -131,7 +132,7 @@ pub fn render_all<'a>(
         let html = if page_ent == sw.page_index {
             home::render_home(sw, served, inputs, alloc)?
         } else if page_ent == sw.page_charter {
-            home::render_charter(sw, served, inputs, alloc)?
+            home::render_charter(sw, served, alloc)?
         } else {
             docs::render_doc_page(sw, page_ent, served, assets_hex.as_str()?, alloc)?
         };

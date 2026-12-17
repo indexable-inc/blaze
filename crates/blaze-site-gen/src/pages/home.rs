@@ -3,16 +3,16 @@
 //! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
 
+mod one_edit;
+
 use blaze_own::text::format_into;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, FixedString};
 
 use super::push_json_str;
 use crate::html::{HtmlDoc, write_escaped, write_href};
 use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
 use crate::{BuildInputs, RenderBuffer, SiteGenError};
-
-const IX_MARK_SVG: &str = "<svg class=\"ix-mark\" viewBox=\"2 2 20 20\" width=\"20\" height=\"20\" shape-rendering=\"geometricPrecision\" aria-hidden=\"true\"><path d=\"M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5\" fill=\"currentColor\"/></svg>";
 
 const DEFAULT_FLAME: &[&str] = &[
     "..........k.....",
@@ -33,9 +33,6 @@ const DEFAULT_FLAME: &[&str] = &[
     "....kkkkkkkk....",
 ];
 
-const CHECK_PX: &[&str] = &["......a", ".....aa", "a...aa.", "aa.aa..", ".aaa...", "..a...."];
-const CROSS_PX: &[&str] = &["a...a", ".a.a.", "..a..", ".a.a.", "a...a"];
-const SPROUT_PX: &[&str] = &[".aa...aa.", "aaba.abaa", "aabbabbaa", ".aabbbaa.", "...aba...", "....a....", "....a....", "..ccccc.."];
 const PLAY_PX: &[&str] = &["a....", "aa...", "aaa..", "aaaa.", "aaaaa", "aaaa.", "aaa..", "aa...", "a...."];
 const STAR_PX: &[&str] = &["....a....", "....a....", "...aaa...", "aaaaaaaaa", ".aaaaaaa.", "..aaaaa..", "..aaaaa..", ".aaa.aaa.", ".a.....a."];
 const SHEETS_PX: &[&str] = &["...aaaaa", "...a...a", "aaaaa..a", "a...a..a", "a...a..a", "a...aaaa", "a...a...", "a...a...", "aaaaa..."];
@@ -57,12 +54,13 @@ struct SpeedRow {
     blaze_ms: u32,
 }
 
+const HELIX: SpeedRow = SpeedRow { label: "helix", note: "Code editor", cargo_ms: 6_840, blaze_ms: 82 };
 const SPEED_ROWS: &[SpeedRow] = &[
-    SpeedRow { label: "bevy", note: "3D game engine", cargo_ms: 22_810, blaze_ms: 884 },
-    SpeedRow { label: "bun", note: "JS runtime", cargo_ms: 10_630, blaze_ms: 486 },
-    SpeedRow { label: "helix", note: "Code editor", cargo_ms: 6_840, blaze_ms: 82 },
-    SpeedRow { label: "nushell", note: "Shell", cargo_ms: 7_200, blaze_ms: 323 },
+    HELIX,
     SpeedRow { label: "just", note: "Task runner", cargo_ms: 1_510, blaze_ms: 43 },
+    SpeedRow { label: "bevy", note: "3D game engine", cargo_ms: 22_810, blaze_ms: 884 },
+    SpeedRow { label: "nushell", note: "Shell", cargo_ms: 7_200, blaze_ms: 323 },
+    SpeedRow { label: "bun", note: "JS runtime", cargo_ms: 10_630, blaze_ms: 486 },
     SpeedRow { label: "ripgrep", note: "Text search", cargo_ms: 1_180, blaze_ms: 62 },
 ];
 
@@ -110,23 +108,18 @@ fn write_dither_pattern<'a>(out: &mut RenderBuffer<'a>, id: &str, cls: &str) {
 
 fn write_defs<'a>(out: &mut RenderBuffer<'a>) {
     out.push_str("<svg class=\"defs\" width=\"0\" height=\"0\" aria-hidden=\"true\" focusable=\"false\"><defs>");
+    out.push_str(r##"<linearGradient id="fire-bar"><stop stop-color="var(--amber)"/><stop offset=".55" stop-color="var(--copper)"/><stop offset="1" stop-color="#c64c24"/></linearGradient>"##);
     write_dither_pattern(out, "dither-moss", "dz-moss");
     write_dither_pattern(out, "dither-page", "dz-page");
     write_dither_pattern(out, "dither-night", "dz-night");
     out.push_str("<symbol id=\"px-flame\" viewBox=\"0 0 16 16\">");
     write_pixel_paths(out, DEFAULT_FLAME, &[(b'k', "pf-k"), (b'r', "pf-a"), (b'o', "pf-b"), (b'y', "pf-c"), (b'w', "pf-w")]);
-    out.push_str("</symbol><symbol id=\"px-ok\" viewBox=\"0 0 7 6\">");
-    write_pixel_paths(out, CHECK_PX, &[(b'a', "pm")]);
-    out.push_str("</symbol><symbol id=\"px-no\" viewBox=\"0 0 5 5\">");
-    write_pixel_paths(out, CROSS_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-play\" viewBox=\"0 0 5 9\">");
     write_pixel_paths(out, PLAY_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-star\" viewBox=\"0 0 9 9\">");
     write_pixel_paths(out, STAR_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-copy\" viewBox=\"0 0 8 9\">");
     write_pixel_paths(out, SHEETS_PX, &[(b'a', "pm")]);
-    out.push_str("</symbol><symbol id=\"px-sprout\" viewBox=\"0 0 9 8\">");
-    write_pixel_paths(out, SPROUT_PX, &[(b'a', "ps-a"), (b'b', "ps-b"), (b'c', "ps-c")]);
     out.push_str("</symbol></defs></svg>\n");
 }
 
@@ -149,10 +142,7 @@ fn write_dither<'a>(out: &mut RenderBuffer<'a>, cls: &str, ink: &str) {
 }
 
 fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
-    if ms >= 10_000 {
-        let tenths = (u64::from(ms) + 50) / 100;
-        format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
-    } else if ms >= 1_000 {
+    if ms >= 1_000 {
         let hundredths = (ms + 5) / 10;
         format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
     } else {
@@ -160,13 +150,12 @@ fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
     }
 }
 
-fn write_fmt_ratio<'a>(out: &mut RenderBuffer<'a>, cargo_ms: u32, blaze_ms: u32) {
-    let tenths = (u64::from(cargo_ms) * 10 + u64::from(blaze_ms) / 2) / u64::from(blaze_ms.max(1));
-    if tenths >= 100 {
-        format_into(out, format_args!("{}\u{00d7}", (tenths + 5) / 10));
-    } else {
-        format_into(out, format_args!("{}.{}\u{00d7}", tenths / 10, tenths % 10));
-    }
+fn speedup(row: &SpeedRow) -> u32 {
+    (row.cargo_ms + row.blaze_ms / 2) / row.blaze_ms
+}
+
+fn write_speedup(out: &mut RenderBuffer<'_>, ratio: u32) {
+    format_into(out, format_args!("{ratio}×"));
 }
 
 fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
@@ -225,26 +214,32 @@ fn write_artwork<'a>(out: &mut RenderBuffer<'a>, svg: &str, bundled: &str) {
     }
 }
 
-fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, yc_svg: &str, is_charter: bool) {
+/// On scene artwork the lettering is always cream. Reading pages follow the OS theme.
+pub(super) fn write_wordmark<'a>(out: &mut RenderBuffer<'a>, served: Served, themed: bool) {
+    let mark = crate::world::WORDMARK;
+    out.push_str("<picture class=\"logo-mark\">");
+    if themed {
+        out.push_str("<source media=\"(prefers-color-scheme: light) and (prefers-reduced-motion: reduce)\" srcset=\"");
+        write_href(out, served, "/brand/fire/still-light.svg");
+        out.push_str("\" /><source media=\"(prefers-color-scheme: light)\" srcset=\"");
+        write_href(out, served, mark.light);
+        out.push_str("\" />");
+    }
+    out.push_str("<source media=\"(prefers-reduced-motion: reduce)\" srcset=\"");
+    write_href(out, served, "/brand/fire/still-dark.svg");
+    out.push_str("\" /><img src=\"");
+    write_href(out, served, mark.dark);
+    format_into(out, format_args!("\" width=\"{}\" height=\"{}\" alt=\"blaze\" /></picture>", mark.width, mark.height));
+}
+
+fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, is_charter: bool) {
     out.push_str("<header class=\"bar\"><div class=\"bar-left\"><a class=\"logo wordmark lnk\" href=\"");
     write_href(out, served, "/");
     out.push_str("\">");
-    if is_charter {
-        out.push_str("<picture class=\"logo-mark\"><source media=\"(prefers-color-scheme: light)\" srcset=\"");
-        write_href(out, served, "/brand/lockup-light.png");
-        out.push_str("\" /><img src=\"");
-        write_href(out, served, "/brand/lockup-dark.png");
-        out.push_str("\" width=\"56\" height=\"16\" alt=\"blaze\" decoding=\"async\" /></picture>");
-    } else {
-        out.push_str("<span class=\"logo-mark\"><img src=\"");
-        write_href(out, served, "/brand/lockup-dark.png");
-        out.push_str("\" width=\"56\" height=\"16\" alt=\"blaze\" decoding=\"async\" /></span>");
-    }
-    out.push_str("</a><span class=\"bar-by\"><span class=\"by-ix\"><span class=\"by-word\" aria-hidden=\"true\">by</span><a class=\"brand-ix lnk\" href=\"https://ix.dev\" aria-label=\"Indexable\" title=\"Indexable\">");
-    out.push_str(IX_MARK_SVG);
-    out.push_str("</a></span><span class=\"backed\"><a class=\"lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"ico\" aria-hidden=\"true\">");
-    write_artwork(out, yc_svg, include_str!("../../../blaze-site/assets/yc.svg"));
-    out.push_str("</span>Backed by Y Combinator</a></span></span></div><nav class=\"bar-links\" aria-label=\"Primary\">");
+    write_wordmark(out, served, is_charter);
+    out.push_str("</a><span class=\"bar-by\"><a class=\"lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"");
+    write_href(out, served, "/brand/yc.svg");
+    out.push_str("\" width=\"18\" height=\"18\" alt=\"\" />Backed by Y Combinator</a></span></div><nav class=\"bar-links\" aria-label=\"Primary\">");
     out.push_str("<a class=\"lnk hud-chip\" href=\"");
     write_href(out, served, "/paper.pdf");
     out.push_str("\">Paper</a><a class=\"lnk hud-chip");
@@ -260,17 +255,14 @@ fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, yc_svg: &str, is_ch
 
 fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag: &str) {
     out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"tablist\" aria-label=\"Install platform\">");
-    format_into(out, format_args!(
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
+    format_into(out, format_args!("<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
     ));
-    format_into(out, format_args!(
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
+    format_into(out, format_args!("<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
     ));
-    format_into(out, format_args!(
-        "<code class=\"cmd\" role=\"button\" tabindex=\"0\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><span class=\"cmd-hint\" aria-hidden=\"true\"><kbd class=\"cmd-key\">C</kbd>"
+    format_into(out, format_args!("<code class=\"cmd\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><button type=\"button\" class=\"cmd-hint\" aria-label=\"Copy install command\">"
     ));
     write_px(out, "px-copy", 16, 18, "cmd-mark");
-    out.push_str("<span class=\"cmd-label\">Copy</span></span><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></code><span class=\"sr\" role=\"status\" data-cmd-said></span>");
+    out.push_str("<span class=\"cmd-label\">Copy</span></button><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></code><span class=\"sr\" role=\"status\" data-cmd-said></span>");
     out.push_str("<a class=\"repo\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\" data-gh-endpoint=\"");
     write_href(out, served, "/github.json");
     out.push_str("\"><span class=\"repo-name\">indexable-inc/blaze on GitHub</span><span class=\"repo-stars\">");
@@ -355,9 +347,20 @@ pub(crate) fn render_home<'a>(
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
 ) -> Result<RenderBuffer<'a>, SiteGenError> {
-    let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
-    let desc = "blaze rebuilds your edits in milliseconds, so an agent can check every change it makes. It is a drop-in: your existing Rust projects work unchanged.";
+    let mut min_speedup = u32::MAX;
+    let mut max_speedup = 0;
+    let mut max_ms = 0;
+    for row in SPEED_ROWS {
+        let ratio = speedup(row);
+        min_speedup = min_speedup.min(ratio);
+        max_speedup = max_speedup.max(ratio);
+        max_ms = max_ms.max(row.cargo_ms);
+    }
+    let mut description = FixedString::<128>::new();
+    format_into(&mut description, format_args!("Across six projects, median warm rebuilds were {min_speedup}× to {max_speedup}× faster with Blaze than with Cargo."));
+    let desc = description.text().map_err(|_| SiteGenError::InvalidData { what: "homepage description exceeds 128 bytes" })?;
+    let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -372,6 +375,8 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" />\n");
     doc.meta("description", desc)
         .meta("twitter:card", "summary_large_image")
+        .meta("twitter:title", page_title)
+        .meta("twitter:description", desc)
         .meta_prop("og:type", "website")
         .meta_prop("og:site_name", "blaze")
         .meta_prop("og:title", page_title)
@@ -390,7 +395,9 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" as=\"image\" type=\"image/webp\" media=\"not all and (max-width: 700px)\" fetchpriority=\"high\" />\n");
     write_head_assets(&mut doc.buf, served, true);
     doc.script_module_shim(served, "/blaze_shim.js", "/blaze_site.wasm");
-    doc.raw("</head>\n<body class=\"home\">\n");
+    doc.raw("<script type=\"module\" src=\"");
+    write_href(&mut doc.buf, served, "/first-fire.js");
+    doc.raw("\"></script>\n</head>\n<body class=\"home\">\n");
     write_defs(&mut doc.buf);
 
     doc.raw("<main class=\"page-home\" data-events=\"");
@@ -399,85 +406,81 @@ pub(crate) fn render_home<'a>(
 
     // Hero
     doc.raw("<section class=\"hero machine\" id=\"top\">\n");
-    write_bar(&mut doc.buf, served, inputs.yc_svg, false);
+    write_bar(&mut doc.buf, served, false);
     doc.raw("<figure class=\"print\"><picture class=\"print-still\"><source media=\"(max-width: 700px)\" srcset=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
     doc.raw("\" width=\"400\" height=\"500\" /><img src=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire.webp");
     doc.raw("\" width=\"1200\" height=\"675\" fetchpriority=\"high\" alt=\"An isometric pixel-art clearing with a robot at a terminal wired to a furnace-engine and a flame-tailed fox.\" /></picture><canvas class=\"print-live\" aria-hidden=\"true\"></canvas><span class=\"print-shade\" aria-hidden=\"true\"></span></figure>\n");
+    doc.raw(r#"<button type="button" class="print-sound" aria-pressed="false" aria-label="Scene sound"><svg width="18" height="18" viewBox="0 0 12 12" aria-hidden="true" fill="currentColor" shape-rendering="crispEdges"><path d="M0 4h2V3h1V2h1V1h2v10H4v-1H3V9H2V8H0z"/><path class="muted" d="M7 4h1v1H7zm3 0h1v1h-1zM8 5h2v2H8zM7 7h1v1H7zm3 0h1v1h-1z"/><path class="audible" d="M7 4h1v4H7zM9 2h1v1H9zm1 1h1v1h-1zm1 1h1v4h-1zm-1 4h1v1h-1zM9 9h1v1H9z"/></svg>Sound</button>"#);
     write_dither(&mut doc.buf, "dither-hero", "page");
     doc.raw("<div class=\"hero-words\"><h1 class=\"title\"><span>The Rust compiler built for AI agents.</span></h1><p class=\"hero-sub\">");
-    doc.text(desc);
-    doc.raw("</p><div class=\"hero-dock\">");
+    doc.raw("Across six projects, median warm rebuilds were <a href=\"#proof\">");
+    write_speedup(&mut doc.buf, min_speedup);
+    doc.raw(" to ");
+    write_speedup(&mut doc.buf, max_speedup);
+    doc.raw(" faster</a> with Blaze than with Cargo.</p><div class=\"hero-dock\">");
     write_install_block(&mut doc.buf, served, "top");
-    doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path path-on\" href=\"#drop-in\">");
+    doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path\" href=\"#instant\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Rust</a><a class=\"path\" href=\"#why\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Python, Go or TypeScript</a></nav></div></div></section>\n");
 
+    doc.raw("<div class=\"page\">\n");
+
+    one_edit::write(&mut doc.buf);
+
     // Scoreboard
-    doc.raw("<div class=\"page\">\n<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><p class=\"score-tag\"><span class=\"tag\"><span class=\"tag-text\">Instant</span><a class=\"lnk sup\" href=\"#note-1\" data-tip=\"note-1\" aria-label=\"Footnote 1\">1</a></span></p><h2 class=\"view-title score-claim\" id=\"proof-heading\"><span class=\"claim-x\">19\u{00d7}<span class=\"claim-to\"> to </span>83\u{00d7}</span> <span class=\"claim-w\">faster rebuilds than cargo.</span></h2></header>");
-    doc.raw("<div class=\"board machine\" data-score data-first=\"ripgrep\"><p class=\"board-top\"><span class=\"board-title\">Rebuild after one edit</span><span class=\"chart-key\"><span class=\"key key-c\" aria-hidden=\"true\"></span>cargo<span class=\"key key-b\" aria-hidden=\"true\"></span>blaze</span></p>");
-    doc.raw("<p class=\"pick-head\" aria-hidden=\"true\"><span></span><span>Project</span><span>One scale: the track is 22.8 s</span><span class=\"ph-r\">cargo</span><span class=\"ph-r\">blaze</span><span class=\"ph-r\">faster</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
-    let scale = 22_810u32;
+    doc.raw("<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\">How fast is a <span>one-function</span> edit?</h2><p class=\"score-example\">We added an unused local variable to one function in each of six projects. With warm caches, Blaze’s median speedup over Cargo was <strong>");
+    write_speedup(&mut doc.buf, min_speedup);
+    doc.raw(" to ");
+    write_speedup(&mut doc.buf, max_speedup);
+    doc.raw("</strong>.</p></header>");
+    doc.raw("<div class=\"board machine\" data-score data-first=\"");
+    doc.raw(HELIX.label);
+    doc.raw("\"><p class=\"pick-head\" aria-hidden=\"true\"><span>Project</span><span class=\"ph-r\">Cargo</span><span class=\"ph-r\">Blaze</span><span class=\"board-title\">Speedup over Cargo</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
     for row in SPEED_ROWS {
-        format_into(&mut doc.buf, format_args!(
-            "<button type=\"button\" class=\"pick\" data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"false\">",
-            row.label, row.cargo_ms, row.blaze_ms
+        let ratio = speedup(row);
+        format_into(&mut doc.buf, format_args!("<button type=\"button\" class=\"pick\" disabled data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"{}\" aria-label=\"Replay {}. Cargo ",
+            row.label, row.cargo_ms, row.blaze_ms, row.label == HELIX.label, row.label
         ));
-        write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
-        format_into(&mut doc.buf, format_args!(
-            "<span class=\"pick-name\">{}<span class=\"pick-kind\">{}</span></span><span class=\"pick-bars\">",
-            row.label, row.note
-        ));
-        write_bar_svg(&mut doc.buf, "sp-cargo", row.cargo_ms, scale, "cargo");
-        write_bar_svg(&mut doc.buf, "sp-blaze", row.blaze_ms, scale, "blaze");
-        doc.raw("</span><span class=\"pick-c\"><span data-v=\"cargo\">");
+        // Keep the accessible name stable while the visible counters update each frame.
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
-        doc.raw("</span></span><span class=\"pick-b\"><span data-v=\"blaze\">");
+        doc.raw(". Blaze ");
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        doc.raw("</span></span><span class=\"pick-x\">");
-        write_fmt_ratio(&mut doc.buf, row.cargo_ms, row.blaze_ms);
+        doc.raw(". ");
+        write_speedup(&mut doc.buf, ratio);
+        doc.raw(" faster.\">");
+        write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
+        format_into(&mut doc.buf, format_args!("<span class=\"pick-name\" title=\"{}\">{}</span><span class=\"pick-bars\"><svg class=\"pick-speed\" aria-hidden=\"true\"><rect fill=\"url(#fire-bar)\" width=\"",
+            row.note, row.label
+        ));
+        write_bar_pct(&mut doc.buf, ratio, max_speedup);
+        doc.raw("%\" height=\"100%\"/></svg>");
+        write_bar_svg(&mut doc.buf, "sp-cargo", row.cargo_ms, max_ms, "cargo");
+        write_bar_svg(&mut doc.buf, "sp-blaze", row.blaze_ms, max_ms, "blaze");
+        // Keep measured values intact when the user interrupts a replay by switching projects.
+        doc.raw("</span><span class=\"pick-c\"><span class=\"sr\">Cargo </span><span class=\"pick-final\">");
+        write_fmt_ms(&mut doc.buf, row.cargo_ms);
+        doc.raw("</span><span data-v=\"cargo\"></span></span><span class=\"pick-b\"><span class=\"sr\">Blaze </span><span class=\"pick-final\">");
+        write_fmt_ms(&mut doc.buf, row.blaze_ms);
+        doc.raw("</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">");
+        write_speedup(&mut doc.buf, ratio);
         doc.raw("</span></button>");
     }
-    doc.raw("</div><div class=\"board-run\"><button type=\"button\" class=\"run-btn\" data-run>");
+    doc.raw("</div><div class=\"board-run\" hidden><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
-    doc.raw("<span data-run-label>Run it</span></button></div></div></section>\n");
-    doc.raw("<p class=\"note\" id=\"note-1\"><span class=\"sup\">1</span> Not instant. Really f<span class=\"scramble\" aria-hidden=\"true\">****</span><span class=\"sr\">ucki</span>ng fast.</p>\n");
+    doc.raw("<span data-run-label>Replay</span></button><span id=\"replay-hint\">Pick a project to replay its measured times.</span></div></div>");
+    doc.raw("<p class=\"score-method\" id=\"note-1\">We compared Blaze v1 and Cargo on Linux ARM64 with 16 cores and the same linker in October 2026. We report medians of five edits per project, except for Bun, measured separately with three. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks.md#L36-L57\">Benchmark record</a> · <a href=\"");
+    write_href(&mut doc.buf, served, "/paper.pdf");
+    doc.raw("\">Read the paper (PDF)</a></p>");
+    doc.raw("<details class=\"score-details\"><summary>What changed and how much the timings varied</summary><p>We added <code>let _bench_edit = 1u32;</code> inside each function. The edit left program behavior unchanged. Bevy used the Breakout example. Bun used the Rust executable with its C and C++ dependencies already built.</p><p>In Helix 25.07.1, we edited <code>main</code> in <code>helix-term/src/main.rs</code>. Blaze’s first rebuild needed a full link and took 57.535 s. The next four took 82, 82, 82 and 81 ms. Cargo took 6.798 to 6.845 s. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks/linux-aarch64.json#L7491-L7546\">Helix samples</a></p></details></section>\n");
 
-    // Manual header + 7-entry contents tray
-    doc.raw("<header class=\"series\" id=\"views\"><div class=\"series-head\"><div><p class=\"hud\" aria-hidden=\"true\">Contents</p><p class=\"series-title\">The blaze manual</p></div><img class=\"fox fox-sit\" src=\"");
-    write_href(&mut doc.buf, served, "/brand/fox-sit.svg");
-    doc.raw("\" width=\"96\" height=\"96\" alt=\"\" /></div><nav class=\"contents\" aria-label=\"The seven entries\">");
-    for &(id, no, label, next) in &[
-        ("instant", "01", "Instant", false),
-        ("drop-in", "02", "Drop-in", false),
-        ("why", "03", "Why Rust", false),
-        ("disk", "04", "Disk and sandbox", false),
-        ("opt-in", "05", "Opt-in", false),
-        ("verified", "06", "Proofs", true),
-        ("gpu", "07", "GPUs", true),
-    ] {
-        format_into(&mut doc.buf, format_args!(
-            "<a class=\"ci{}\" href=\"#{id}\"><span class=\"ci-no\" aria-hidden=\"true\">{no}</span><span class=\"ci-label\">{label}</span>",
-            if next { " ci-next" } else { "" }
-        ));
-        write_px(&mut doc.buf, "px-play", 5, 9, "ci-go");
-        doc.raw("</a>");
-    }
-    doc.raw("</nav></header>\n");
-
-    // Manual sections 01..05
-    write_manual_sections(&mut doc.buf, served);
-
-    // Coming next 06..07
-    doc.raw("<section class=\"next\" id=\"next\" aria-labelledby=\"next-heading\"><header class=\"next-head\"><h2 class=\"group-title\" id=\"next-heading\">");
-    write_px(&mut doc.buf, "px-sprout", 36, 32, "sprout");
-    doc.raw("Coming next</h2><p class=\"group-line\"><span class=\"tag tag-next\">Not ready</span>Started, and not yet ready to rely on.</p></header><div class=\"next-cards\">");
-    doc.raw("<article class=\"ncard view-next\" id=\"verified\"><div class=\"ncard-in\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">06</span><span class=\"tag\">Proofs</span></p><h3 class=\"view-title ncard-title\"><a class=\"lnk\" href=\"#verified\">Proofs checked inside the compiler.</a></h3><p class=\"view-lede\">blaze embeds the Lean 4 proof checker, so proofs about your code are checked as part of the build.</p></div></article>");
-    doc.raw("<article class=\"ncard view-next\" id=\"gpu\"><div class=\"ncard-in\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">07</span><span class=\"tag\">GPUs</span></p><h3 class=\"view-title ncard-title\"><a class=\"lnk\" href=\"#gpu\">One language, from CPU to GPU.</a></h3><p class=\"view-lede\">Write GPU kernels and shaders in plain Rust, next to the rest of your app.</p></div></article>");
-    doc.raw("</div></section>\n</div>\n");
+    super::guide::write_guide(&mut doc.buf, served);
+    super::guide::write_why(&mut doc.buf, served);
+    super::guide::write_setup(&mut doc.buf, served);
+    doc.raw("</div>\n");
 
     // Ending & founder note
     doc.raw("<section class=\"ending machine\" id=\"install\" aria-labelledby=\"install-heading\">");
@@ -486,111 +489,40 @@ pub(crate) fn render_home<'a>(
     write_href(&mut doc.buf, served, "/brand/first-fire-night-phone.webp");
     doc.raw("\" width=\"400\" height=\"500\" /><img src=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-night.webp");
-    doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Install blaze</h2>");
+    doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Try Blaze in your workspace.</h2>");
     write_install_block(&mut doc.buf, served, "end");
-    doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
+    doc.raw("<p class=\"mission\">We’re building Blaze so you can turn an idea into a working tool and put it to use on your agent’s next task.</p>");
+    doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\" id=\"community-heading\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
     write_artwork(&mut doc.buf, inputs.signature_svg, include_str!("../../../blaze-site/assets/signature.svg"));
     doc.raw("</div>");
     write_px(&mut doc.buf, "px-flame", 48, 48, "flame flame-l");
     doc.raw("</div><p class=\"sign-line\">Andrew Gazelka, CEO of Indexable</p><p class=\"sign-contact\"><a class=\"lnk\" href=\"mailto:andrew@ix.dev\">andrew@ix.dev</a><a class=\"lnk\" href=\"https://x.com/andrewgazelka\" target=\"_blank\" rel=\"noopener noreferrer\">@andrewgazelka on X</a></p></div></div></div></section>\n");
 
     // Night footer
-    doc.raw("<footer class=\"footer footer-night machine\"><div class=\"footer-in\"><a class=\"logo foot-logo lnk\" href=\"#top\" aria-label=\"blaze: back to top\"><span class=\"logo-mark\"><img src=\"");
-    write_href(&mut doc.buf, served, "/brand/lockup-dark.png");
-    doc.raw("\" width=\"56\" height=\"16\" alt=\"\" loading=\"lazy\" decoding=\"async\" /></span></a><span class=\"footer-links\"><a class=\"lnk\" href=\"");
+    doc.raw("<footer class=\"footer footer-night machine\"><div class=\"footer-in\"><a class=\"logo foot-logo lnk\" href=\"#top\" aria-label=\"blaze: back to top\">");
+    write_wordmark(&mut doc.buf, served, false);
+    doc.raw("</a><span class=\"footer-links\" id=\"next\"><a class=\"lnk\" href=\"https://ix.dev\">Indexable</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/paper.pdf");
     doc.raw("\">Paper</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/charter");
     doc.raw("\">Charter</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/install");
-    doc.raw("\">Install</a><a class=\"lnk\" href=\"");
+    doc.raw("\">Install guide</a><a id=\"opt-in\" class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/rfcs");
-    doc.raw("\">RFCs</a><a class=\"lnk\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></div></footer>\n</main>\n");
+    doc.raw("\">RFCs</a><a id=\"verified\" class=\"lnk\" href=\"");
+    write_href(&mut doc.buf, served, "/rfcs/lean");
+    doc.raw("\">Proofs RFC</a><a id=\"gpu\" class=\"lnk\" href=\"https://github.com/indexable-inc/blaze/tree/main/docs/future/gpu\">GPU roadmap</a><a class=\"lnk\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></div></footer>\n</main>\n");
 
-    doc.raw("<div class=\"tip-pop\" id=\"tip-pop\" hidden role=\"tooltip\"></div>\n<script type=\"application/json\" id=\"film-script\">");
+    doc.raw("<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
     Ok(doc.finish()?)
-}
-
-fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
-    let entries: &[(&str, &str, &str, &str, &str, &[&str], Option<&str>)] = &[
-        (
-            "instant", "01", "Instant", "Rebuild only what changed.",
-            "blaze tracks what every function and test depends on, so an edit recompiles and reruns only what it touched.",
-            &[
-                "<code class=\"chip\">blaze test</code> skips every test your edit cannot affect, so large suites answer in milliseconds.",
-                "Dev builds stay fast with profiles saved across runs. Release builds are standalone native binaries.",
-                "blaze owns every step from source to machine code.",
-            ],
-            Some("tapes"),
-        ),
-        (
-            "drop-in", "02", "Drop-in", "Works on the Rust you already have.",
-            "Point blaze at any Cargo workspace. Your crates, dependencies and flags work unchanged.",
-            &[
-                "<code class=\"chip\">blaze {build,run,test,check}</code> takes the same flags as Cargo.",
-                "blaze already builds, checks, tests and ships itself, with no cargo or rustc.",
-                "Open source under Apache-2.0, guided by a public Charter.",
-            ],
-            Some("crates"),
-        ),
-        (
-            "why", "03", "Why Rust", "Rust catches the mistakes AI makes.",
-            "Rust runs at native speed, and its compiler rejects whole classes of bugs before the code runs. blaze removes the wait, so one language can do everything.",
-            &["<code class=\"chip\">blaze check</code> is a superset of Clippy, with short errors and auto-fixes."],
-            None,
-        ),
-        (
-            "disk", "04", "Disk and sandbox", "Small on disk. Sandboxed by default.",
-            "Every checkout of a project shares one build store that cleans itself, in place of a full <code class=\"chip\">target/</code> folder each.",
-            &[
-                "Build scripts and proc macros run in a sandbox: no access to your files, the OS or the network.",
-                "Deterministic simulation replays a whole test run from one seed, so a failure reproduces every time.",
-            ],
-            Some("barrels"),
-        ),
-        (
-            "opt-in", "05", "Opt-in", "Opt in to more, one piece at a time.",
-            "Standard Rust keeps working. When you want stricter checks or a bigger library, add them where you need them.",
-            &[
-                "Types that catch more: linear types, value ranges (<code class=\"chip\">u32 is 0..=100</code>) and union errors (<code class=\"chip\">ErrA | ErrB</code>).",
-                "One library, <code class=\"chip\">bstd</code>, for HTTP/3, CLIs, UI, data formats and post-quantum crypto, next to <code class=\"chip\">std</code>.",
-                "Programs name what they may touch. This one can print and read one folder, nothing else.",
-            ],
-            Some("terminal"),
-        ),
-    ];
-
-    for &(id, no, label, title, lede, points, art) in entries {
-        format_into(out, format_args!(
-            "<section class=\"view\" id=\"{id}\"><div class=\"view-text\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">{no}</span><span class=\"view-meta\"><span class=\"tag\"><span class=\"tag-text\">{label}</span></span></span></p><h2 class=\"view-title\"><a class=\"lnk\" href=\"#{id}\">{title}</a></h2><p class=\"view-lede\">{lede}</p><ul class=\"view-points\">"
-        ));
-        for &pt in points {
-            format_into(out, format_args!("<li>{pt}</li>"));
-        }
-        out.push_str("</ul></div><div class=\"view-fig\">");
-        if let Some(name) = art {
-            out.push_str("<picture class=\"art\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"");
-            write_href(out, served, "/brand/world/");
-            out.push_str(name);
-            out.push_str("-night.webp\" /><img src=\"");
-            write_href(out, served, "/brand/world/");
-            out.push_str(name);
-            out.push_str("-day.webp\" width=\"1480\" height=\"520\" alt=\"\" loading=\"lazy\" decoding=\"async\" /></picture>");
-        }
-        if id == "opt-in" {
-            out.push_str("<figure class=\"plate screen code-card\"><pre><code><span class=\"c-kw\">fn</span> main(out: <span class=\"c-ty\">Out</span>, dir: <span class=\"c-ty\">Dir</span>&lt;<span class=\"c-ty\">ReadOnly</span>&gt;) {\n    <span class=\"c-cm\">// may print and read one folder</span>\n}</code></pre></figure>");
-        }
-        out.push_str("</div></section>\n");
-    }
 }
 
 /// Render `/charter` (`dist/charter.html`) directly from the `blaze-ecs` `page_charter` entity.
 pub(crate) fn render_charter<'a>(
     sw: &SiteWorld<'a>,
     served: Served,
-    inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
 ) -> Result<RenderBuffer<'a>, SiteGenError> {
     let desc = sw
@@ -610,7 +542,7 @@ pub(crate) fn render_charter<'a>(
     doc.raw("</head>\n<body class=\"charter\">\n");
     write_defs(&mut doc.buf);
     doc.raw("<main class=\"page page-doc\">\n");
-    write_bar(&mut doc.buf, served, inputs.yc_svg, true);
+    write_bar(&mut doc.buf, served, true);
     doc.raw("<section class=\"hero-charter\"><div class=\"charter-head\"><h1 class=\"title\">Charter</h1></div></section>\n<nav class=\"charter-toc\" aria-label=\"Charter sections\">");
 
     for &sec_ent in sw.world.parent_children_slice(sw.page_charter) {

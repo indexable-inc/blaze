@@ -1,39 +1,39 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 358" width="900" height="358" font-family="Menlo, Consolas, monospace" role="img" aria-labelledby="title desc">
   <title id="title">Warm rebuilds after one function changes</title>
-  <desc id="desc">Blaze v1 and Cargo on 16-core Linux ARM64 with the same linker, median of five edits, October 2026. Each bar shows Cargo time divided by Blaze time.</desc>
+  <desc id="desc">Median warm rebuild times after adding an unused variable, October 2026. Blaze v1 and Cargo used the same linker on Linux ARM64 with 16 cores. Five edits per project, three for Bun. Bars show Cargo time divided by Blaze time.</desc>
   <defs>
     <linearGradient id="fire">
-      <stop stop-color="#ffb717"/>
-      <stop offset=".56" stop-color="#ff861c"/>
-      <stop offset="1" stop-color="#ea4114"/>
+      <stop stop-color="#eda338"/>
+      <stop offset=".55" stop-color="#ed783c"/>
+      <stop offset="1" stop-color="#c64c24"/>
     </linearGradient>
     <style>
-      .cargo { fill: #505d6b; font-weight: 400; }
-      .speed { fill: #ad360a; }
+      .cargo { fill: #4a5a49; font-weight: 400; }
+      .speed { fill: #973e18; }
     </style>
-    <path id="slots" d="M442 -8h332" stroke="#ffffff" stroke-width="18" stroke-dasharray="2 10" stroke-dashoffset="2"/>
+    <path id="slots" d="M442 -8h332" stroke="#faf6e9" stroke-width="18" stroke-dasharray="2 10" stroke-dashoffset="2"/>
   </defs>
-  <rect width="900" height="358" fill="#ffffff"/>
-  <g font-size="18" fill="#505d6b" font-weight="600" text-anchor="end">
+  <rect x="0.5" y="0.5" width="899" height="357" stroke="#c0c6af" fill="#faf6e9"/>
+  <g font-size="18" fill="#4a5a49" font-weight="600" text-anchor="end">
     <text x="10" y="35" text-anchor="start">Project</text>
     <text x="260" y="35">Cargo</text>
     <text x="402" y="35">Blaze</text>
     <text x="442" y="35" text-anchor="start">Speedup over Cargo</text>
   </g>
   <g transform="translate(798 2) scale(3)" shape-rendering="crispEdges">
-    <path fill="#c93413" d="M1 8h9v1H1zM5 3h7v1H5zM16 1h2v1h-2zM20 3h1v1h-1zM12 6h3V4h3V3h1V2h3V0h1v4h-1v2h2V5h2V3h1v2h1v2h1v4h-1v2h-2v1h-9v-1h-2v-2h-3z"/>
-    <path fill="#ff7216" d="M7 11h7v1H7zM5 6h12V5h3V4h1V3h1v3h-1v2h3V7h2V6h1v2h1v3h-2v2H17v-1h-1v-2h-2V7H5z"/>
-    <path fill="#ffd23f" d="M10 9h8V8h1V7h1V6h1v3h3V8h1v2h1v2h-2v1h-5v-1h-2v-2h-7z"/>
-    <path fill="#fff7d0" d="M20 11h2v-1h1v1h1v2h-4z"/>
+    <path fill="#ad4225" d="M1 8h9v1H1zM5 3h7v1H5zM16 1h2v1h-2zM20 3h1v1h-1zM12 6h3V4h3V3h1V2h3V0h1v4h-1v2h2V5h2V3h1v2h1v2h1v4h-1v2h-2v1h-9v-1h-2v-2h-3z"/>
+    <path fill="#ed783c" d="M7 11h7v1H7zM5 6h12V5h3V4h1V3h1v3h-1v2h3V7h2V6h1v2h1v3h-2v2H17v-1h-1v-2h-2V7H5z"/>
+    <path fill="#ffc566" d="M10 9h8V8h1V7h1V6h1v3h3V8h1v2h1v2h-2v1h-5v-1h-2v-2h-7z"/>
+    <path fill="#f3e6c7" d="M20 11h2v-1h1v1h1v2h-4z"/>
   </g>
-  <path stroke="#edf0f4" stroke-width="2" d="M10 53H890"/>
+  <path stroke="#e2e4d5" stroke-width="2" d="M10 53H890"/>
   <!-- Four units per rounded multiple. The time columns retain the measured milliseconds. -->
-  <g font-size="23" font-weight="600" fill="#24292f" text-anchor="end">
+  <g font-size="23" font-weight="600" fill="#18231d" text-anchor="end">
     <g transform="translate(0 88)">
       <text x="10" text-anchor="start">helix</text>
       <text x="260" class="cargo">6.84 s</text>
       <text x="402">82 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="332" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">83×</text>
@@ -42,7 +42,7 @@
       <text x="10" text-anchor="start">just</text>
       <text x="260" class="cargo">1.51 s</text>
       <text x="402">43 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="140" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">35×</text>
@@ -51,7 +51,7 @@
       <text x="10" text-anchor="start">bevy</text>
       <text x="260" class="cargo">22.81 s</text>
       <text x="402">884 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="104" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">26×</text>
@@ -60,7 +60,7 @@
       <text x="10" text-anchor="start">nushell</text>
       <text x="260" class="cargo">7.20 s</text>
       <text x="402">323 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="88" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">22×</text>
@@ -69,7 +69,7 @@
       <text x="10" text-anchor="start">bun</text>
       <text x="260" class="cargo">10.63 s</text>
       <text x="402">486 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="88" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">22×</text>
@@ -78,7 +78,7 @@
       <text x="10" text-anchor="start">ripgrep</text>
       <text x="260" class="cargo">1.18 s</text>
       <text x="402">62 ms</text>
-      <rect x="442" y="-17" width="332" height="18" fill="#edf0f4"/>
+      <rect x="442" y="-17" width="332" height="18" fill="#e2e4d5"/>
       <rect x="442" y="-17" width="76" height="18" fill="url(#fire)"/>
       <use xlink:href="#slots"/>
       <text x="890" class="speed">19×</text>

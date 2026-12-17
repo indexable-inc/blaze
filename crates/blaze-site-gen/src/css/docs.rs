@@ -181,10 +181,11 @@ pub(crate) fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule("html.side-shut .frame > .side", &[("visibility", "hidden"), ("overflow", "hidden"), ("padding", "0")]);
     s.rule(".side", &[("position", "sticky"), ("top", "0"), ("display", "flex"), ("flex-direction", "column"), ("height", "100svh"), ("margin-block", "-6px -10px"), ("padding", "14px 0 0 clamp(8px,1vw,14px)"), ("view-transition-name", "side")]);
     s.rule(".sidetop", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px"), ("margin", "0 8px 12px 0")]);
+    super::write_wordmark(&mut s);
+    s.rule(".brand,.mbrand", &[("text-decoration", "none")]);
     s.rule(".brand", &[("display", "block"), ("padding", "2px 6px"), ("border-radius", "8px"), ("line-height", "0")]);
     s.rule(".brand:hover", &[("background", "var(--s-tint)")]);
-    s.rule(".logo,.logo img", &[("display", "block")]);
-    s.rule(".brand .logo img", &[("width", "112px"), ("height", "32px"), ("image-rendering", "pixelated")]);
+
     s.rule(".closebtn", &[("display", "none")]);
     s.rule(".searchbtn", &[("display", "flex"), ("align-items", "center"), ("gap", "8px"), ("flex", "none"), ("height", "34px"), ("margin", "0 8px 10px 0"), ("padding", "0 8px 0 10px"), ("border", "0"), ("border-radius", "999px"), ("background", "var(--s-tint)"), ("color", "var(--ink-3)"), ("font", "inherit"), ("font-size", "13.5px"), ("cursor", "pointer")]);
     s.rule(".searchbtn:hover", &[("background", "color-mix(in srgb,var(--ink-1) 9%,transparent)"), ("color", "var(--ink-1)")]);
@@ -245,7 +246,7 @@ pub(crate) fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
         m.rule(".mbar", &[("position", "sticky"), ("top", "0"), ("z-index", "20"), ("display", "flex"), ("align-items", "center"), ("gap", "10px"), ("margin", "0 -8px"), ("padding", "8px 12px"), ("background", "color-mix(in srgb,var(--bg) 88%,transparent)"), ("backdrop-filter", "blur(12px)"), ("border-bottom", "1px solid var(--line)")]);
         m.rule(".menubtn", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "6px"), ("height", "32px"), ("padding", "0 10px"), ("border", "0"), ("border-radius", "8px"), ("box-shadow", "inset 0 0 0 1px var(--line-2)"), ("background", "none"), ("color", "var(--ink-1)"), ("font", "inherit"), ("font-size", "13.5px"), ("text-decoration", "none"), ("cursor", "pointer")]);
         m.rule(".mbrand", &[("flex", "1"), ("line-height", "0")]);
-        m.rule(".mbrand .logo img", &[("width", "112px"), ("height", "32px"), ("image-rendering", "pixelated")]);
+        m.rule(".mbrand .logo-mark img", &[("margin-inline", "auto")]);
     });
 
     s.finish()

@@ -66,9 +66,9 @@ pub(crate) fn render_doc_page<'a>(
     doc.raw("<div class=\"scrim\" data-drawer-close></div>\n<div class=\"pane\">\n");
     doc.raw("<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" data-drawer-open>Menu</a><a class=\"mbrand\" href=\"");
     write_href(&mut doc.buf, served, "/");
-    doc.raw("\"><span class=\"logo\"><img src=\"");
-    write_href(&mut doc.buf, served, "/brand/lockup-dark.png");
-    doc.raw("\" width=\"112\" height=\"32\" alt=\"blaze\" /></span></a><button type=\"button\" class=\"menubtn\" data-search-open>Search</button></div>\n");
+    doc.raw("\">");
+    super::home::write_wordmark(&mut doc.buf, served, true);
+    doc.raw("</a><button type=\"button\" class=\"menubtn\" data-search-open>Search</button></div>\n");
 
     // Desktop topline
     doc.raw("<div class=\"topline\"><button type=\"button\" class=\"tl-btn tl-side\" data-side-toggle aria-label=\"Toggle sidebar\" aria-pressed=\"false\">&#9776;</button></div>\n");
@@ -122,9 +122,9 @@ fn render_sidebar<'a>(
 ) -> Result<(), SiteGenError> {
     out.push_str("<aside class=\"side\" id=\"menu\">\n<div class=\"sidetop\"><a class=\"brand\" href=\"");
     write_href(out, served, "/");
-    out.push_str("\"><span class=\"logo\"><img src=\"");
-    write_href(out, served, "/brand/lockup-dark.png");
-    out.push_str("\" width=\"112\" height=\"32\" alt=\"blaze\" /></span></a><a class=\"closebtn\" href=\"#\" data-drawer-close aria-label=\"Close menu\">&times;</a></div>\n");
+    out.push_str("\">");
+    super::home::write_wordmark(out, served, true);
+    out.push_str("</a><a class=\"closebtn\" href=\"#\" data-drawer-close aria-label=\"Close menu\">&times;</a></div>\n");
     out.push_str("<button type=\"button\" class=\"searchbtn\" data-search-open><span>Search</span><kbd>&#8984;K</kbd></button>\n<div class=\"scrollbox\"><nav class=\"navlist\" aria-label=\"Sidebar\">\n");
 
     // Render each `NavGroup` child under `nav_root`

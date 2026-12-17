@@ -18,6 +18,13 @@ use crate::schema::{
 
 pub use refs_film::ALL_REFS;
 
+pub(crate) const WORDMARK: Brand = Brand {
+    dark: "/brand/fire/header-dark.webp",
+    light: "/brand/fire/header-light.webp",
+    width: 43,
+    height: 23,
+};
+
 /// Populated `blaze-ecs` world and well-known root/prefab/status entity handles.
 pub struct SiteWorld<'a> {
     pub world: World<'a>,
@@ -155,15 +162,7 @@ using alloc: Alloc<'a> {
     // Root entities: `site`, `nav`, `refs`, `film`
     let site_root = w.spawn_named("site")?;
     w.set(site_root, Served { origin: "https://ix.dev", base: "/blaze" })?;
-    w.set(
-        site_root,
-        Brand {
-            dark: "/brand/lockup-dark.png",
-            light: "/brand/lockup-light.png",
-            width: 56,
-            height: 16,
-        },
-    )?;
+    w.set(site_root, WORDMARK)?;
 
     let nav_root = w.spawn_named("nav")?;
     let nav_reference = w.spawn_named("nav.reference")?;
@@ -288,16 +287,17 @@ using alloc: Alloc<'a> {
     w.set(
         page,
         Description {
-            text: "Install blaze with one line on macOS on Apple silicon, Linux, or Windows (experimental), or with Nix.",
+            text: "Install Blaze on macOS, Linux or Windows, then check an existing Rust project.",
         },
     )?;
 
     add_block(
         w,
         page,
-        Block::Lede("One line, on macOS on Apple silicon, Linux, or Windows (experimental), with or without Rust installed:"),
+        Block::Lede("Choose your platform and run the command in a terminal. Blaze includes its own Rust compiler."),
     )?;
 
+    add_block(w, page, Block::Paragraph("Some releases include only ARM64 builds. Check that your target appears in the selected release’s `SHA256SUMS` ([latest release checksums](https://github.com/indexable-inc/blaze/releases/latest/download/SHA256SUMS))."))?;
     let picker = add_block(w, page, Block::Picker { label: "Platform" })?;
     let unix = add_block(w, picker, Block::Pick { label: "macOS / Linux", picked: true })?;
     add_block(w, unix, Block::Command("curl -fsSL https://ix.dev/blaze | sh"))?;
@@ -307,32 +307,34 @@ using alloc: Alloc<'a> {
     add_block(
         w,
         page,
-        Block::Paragraph("Then, in a project of yours, `blaze run`. Change a function and run it again: the `Finished` line now says `[blaze]` (blaze's engine), which means blaze built it, not cargo."),
+        Block::Paragraph("Follow any `PATH` instructions the installer prints. In the directory containing your project's `Cargo.toml`, check for type errors and lint warnings, then run the tests."),
     )?;
-    add_block(w, page, Block::Code { lang: CodeLang::Bash, text: "blaze run" })?;
+    add_block(w, page, Block::Command("blaze check"))?;
+    add_block(w, page, Block::Command("blaze test"))?;
+    add_block(w, page, Block::Paragraph("Edit a function and run `blaze test` again to rerun affected tests. If the project has a binary, start it with `blaze run`."))?;
 
     let needs = add_block(w, page, Block::Section { id: "needs", title: "What you need" })?;
     let list = add_block(w, needs, Block::Ul)?;
-    add_block(w, list, Block::Li("**macOS on Apple silicon, Linux on x86-64 or ARM64, or Windows on x86-64 or ARM64 (experimental).** Intel Macs are not supported. Track Windows support in [#1389](https://github.com/indexable-inc/blaze/issues/1389)."))?;
+    add_block(w, list, Block::Li("**Supported platforms.** macOS on Apple silicon, Linux on x86-64 or ARM64, and Windows on x86-64 (experimental). Track Windows support in [#1389](https://github.com/indexable-inc/blaze/issues/1389)."))?;
     add_block(w, list, Block::Li("**On Linux, glibc 2.34 or newer:** RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are not supported; the installer says so."))?;
     add_block(w, list, Block::Li("**A C compiler for linking:** `gcc` or `cc` on Linux, Apple's command line tools on macOS (`xcode-select --install`), or Visual Studio Build Tools (MSVC) on Windows for native C/C++ crates."))?;
-    add_block(w, list, Block::Li("**User namespaces or Landlock.** Build scripts and proc macros run in a sandbox. In a container whose seccomp profile refuses both, run it with `--security-opt seccomp=unconfined`, or set `BLAZE_SANDBOX=off` to run them unsandboxed, as cargo does. The error says so."))?;
+    add_block(w, list, Block::Li("**Linux containers.** If the container blocks sandboxed builds or tests, see the [Docker setup guide](https://github.com/indexable-inc/blaze/blob/main/docs/docker.md) for the required permissions."))?;
     add_block(
         w,
         needs,
-        Block::Paragraph("You do not need Rust or rustup. blaze is its own toolchain: it downloads its pinned nightly once into `~/.blaze` (rustc, cargo, the standard library and its source, about 100 to 130 MB), or uses rustup's copy of that nightly when it has one. It builds your project with that nightly whatever its `rust-toolchain.toml` says, so stable code and `#![feature(...)]` code both build ([why](https://github.com/indexable-inc/blaze/blob/main/docs/toolchain.md))."),
+        Block::Paragraph("Blaze uses its own [pinned Rust version](https://github.com/indexable-inc/blaze/blob/main/docs/toolchain.md), even if your project specifies another version in `rust-toolchain.toml`."),
     )?;
 
     let installer = add_block(w, page, Block::Section { id: "installer", title: "What the installer does" })?;
     add_block(
         w,
         installer,
-        Block::Paragraph("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.blaze/bin` (or `%USERPROFILE%\\.blaze\\bin` on Windows) and adds it to your `PATH`, and prepares blaze's toolchain. It asks nothing. Run it again to upgrade."),
+        Block::Paragraph("The installer downloads the [release](https://github.com/indexable-inc/blaze/releases) for your machine, verifies its checksum and prepares the standard libraries. On macOS and Linux it installs Blaze in `~/.blaze/bin` by default and prints shell instructions if that directory is missing from `PATH`. On Windows it adds `%USERPROFILE%\\.blaze\\bin` to your user `PATH` by default."),
     )?;
     add_block(
         w,
         installer,
-        Block::Paragraph("Releases are dated, `0.YYYYMMDD.N`. A canary is published whenever main has changed and main's build of it passes; a canary whose commit then passes main's unit tests on every platform and the heavy tests (building and testing bun, servo, cargo, zed and others, and beating cargo on them) becomes the stable release, which the installer installs. On macOS / Linux, end the line with `| sh -s -- --channel canary` for the newest canary, or `| sh -s -- --version 0.YYYYMMDD.N` for a given release (`--help` says what else it takes). On Windows PowerShell, pass `-Channel canary` or `-Version 0.YYYYMMDD.N` to `install.ps1`."),
+        Block::Paragraph("The default channel is `stable`. Run the installer again to upgrade. For a canary build or a specific release on macOS or Linux, replace `| sh` with `| sh -s -- --channel canary` or `| sh -s -- --version VERSION`. In PowerShell, pass `-Channel canary` or `-Version VERSION` to `install.ps1`."),
     )?;
 
     let nix = add_block(w, page, Block::Section { id: "nix", title: "With Nix" })?;
