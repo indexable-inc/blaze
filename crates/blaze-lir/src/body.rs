@@ -21,6 +21,12 @@ pub use blaze_portable_pgo::table::BodyId;
 pub trait Bodies {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)>;
 
+    /// Verified content identity of this direct target, including external
+    /// functions. Neither a reference's place nor an opaque BodyId proves it.
+    fn callee_content(&self, _from: BodyId, _reference: RefId) -> Option<blaze_ids::ContentId> {
+        None
+    }
+
     /// What reference `reference` of body `from` names when it is not the body's own data: a
     /// static, thread-local or vtable as a datum, a function by identity (an outside function
     /// too); `None` for one the run does not have.

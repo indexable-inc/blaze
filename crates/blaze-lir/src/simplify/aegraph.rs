@@ -29,11 +29,11 @@ use crate::GuardedVec;
 
 use super::{
     scratch_filled, scratch_vec,
-    SimplifyError,
+    AlgebraicLawTable, SimplifyError,
     bce::{eval_const_range, implies},
 };
 use crate::{
-    Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
+    AlgebraicLaws, Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
     arith::{self, low_u32},
     cfg::CfgAnalysis,
     func::{NONE, ParamKind, SigId},
@@ -1579,6 +1579,7 @@ fn pure_call_key(
     eg: &AeGraph<'_>,
     inst_class: &[u32],
     inst: usize,
+    ordered_pair: Option<[u32; 2]>,
     prefixes: &mut OrderSet<(u32, u32), FixedState, Alloc<'_>>,
 ) -> Result<Option<GvnKey>, SimplifyError> {
     let invalid = SimplifyError::Refused { inst, what: "malformed aegraph call operands" };
@@ -1598,7 +1599,10 @@ fn pure_call_key(
         (callee, sig, count, at + 3)
     };
     let end = start.checked_add(u32_ix(count)).ok_or(invalid)?;
-    let args = view.extra.get(start..end).ok_or(invalid)?;
+    let args = match &ordered_pair {
+        Some(pair) => pair.as_slice(),
+        None => view.extra.get(start..end).ok_or(invalid)?,
+    };
     let mut prefix = NONE;
     for &arg in args {
         let arg_ty = Ty(*view.tys.get(u32_ix(arg)).ok_or(invalid)?);
@@ -1748,6 +1752,17 @@ pub fn aegraph_optimize<'a>(
     opts: AegraphOpts,
     alloc: Alloc<'a>,
 ) -> Result<AegraphOutput<'a>, SimplifyError> {
+    aegraph_optimize_with_laws(view, opts, AlgebraicLawTable::EMPTY, alloc)
+}
+
+/// Apply verified call laws in the caller's reference namespace. Fold in
+/// original argument order before canonicalizing commutative GVN keys.
+pub fn aegraph_optimize_with_laws<'a>(
+    view: View<'_>,
+    opts: AegraphOpts,
+    laws: AlgebraicLawTable<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AegraphOutput<'a>, SimplifyError> {
     if view.blocks() == 0 {
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
     }
@@ -1815,6 +1830,7 @@ pub fn aegraph_optimize<'a>(
     };
 
     let mut prefixes = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut reorder_calls = false;
 
     // Phase 1: Single linear dominator-tree preorder DFS with scoped GVN + contextual eq/diseq + inline rewrites.
     enum DomVisit {
@@ -1946,7 +1962,47 @@ pub fn aegraph_optimize<'a>(
                             if op == Op::TargetIntrinsic {
                                 *inst_kept.get_mut(inst).ok_or(BAD_POOL)? = false;
                             }
-                            let key = pure_call_key(&view, &eg, &inst_class, inst, &mut prefixes)?;
+                            let mut ordered_pair = None;
+                            let verified = laws.binary(&view, inst);
+                            if let Some((spec, _, [lhs, rhs])) = verified {
+                                let a = resolve(&mut eg, &inst_class, lhs).ok_or(BAD_POOL)?;
+                                let b = resolve(&mut eg, &inst_class, rhs).ok_or(BAD_POOL)?;
+                                let proof = spec.laws();
+                                let commutes = proof.contains(AlgebraicLaws::COMMUTATIVE);
+                                let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY)
+                                    || (commutes && proof.contains(AlgebraicLaws::RIGHT_IDENTITY));
+                                let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
+                                    || (commutes && proof.contains(AlgebraicLaws::LEFT_IDENTITY));
+                                let identity = |class| spec.identity_const().is_some_and(|e| {
+                                    eg.const_of(class) == Some(u128::from(e))
+                                });
+                                let replacement = if has_left && identity(a) {
+                                    Some(b)
+                                } else if (has_right && identity(b))
+                                    || (proof.contains(AlgebraicLaws::IDEMPOTENT) && a == b)
+                                {
+                                    Some(a)
+                                } else {
+                                    None
+                                };
+                                if let Some(class) = replacement {
+                                    *inst_class.get_mut(inst).ok_or(BAD_POOL)? = class.0;
+                                    *inst_kept.get_mut(inst).ok_or(BAD_POOL)? = false;
+                                    stats.rewrites = stats.rewrites.saturating_add(1);
+                                    continue;
+                                }
+                                reorder_calls |= commutes || proof.contains(AlgebraicLaws::ASSOCIATIVE);
+                                if commutes && a.0 > b.0 {
+                                    ordered_pair = Some([rhs, lhs]);
+                                }
+                            }
+                            // A proof for another target must not enable even
+                            // exact-call CSE during law-driven simplification.
+                            let key = if op == Op::Call && !laws.is_empty() && verified.is_none() {
+                                None
+                            } else {
+                                pure_call_key(&view, &eg, &inst_class, inst, ordered_pair, &mut prefixes)?
+                            };
                             if let Some(prev) = key.and_then(|key| gvn.lookup(key)) {
                                 let prev_cls = eg.find(prev);
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -3427,6 +3483,18 @@ pub fn aegraph_optimize<'a>(
         alloc,
     )?;
 
+    // GVN changes SSA order and use counts. Normalize the resulting single-use
+    // trees here so identities and duplicate leaves fold before balancing.
+    if let Some(scope) = laws.scope.filter(|_| reorder_calls) {
+        // Extraction copied the reference column unchanged. Only a successful
+        // lookup against the original view can set reorder_calls.
+        let laws = laws.for_body(func.view(), scope.root, scope.bodies);
+        if let Some((balanced, count)) = super::reassoc::try_reassociate_with_laws(func.view(), laws, alloc)? {
+            stats.rewrites = stats.rewrites.saturating_add(count);
+            stats.insts_after = usize_u32(balanced.ops.len());
+            return Ok(AegraphOutput { func: balanced, stats });
+        }
+    }
     Ok(AegraphOutput { func, stats })
 }
 

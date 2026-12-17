@@ -17,6 +17,91 @@
 
 use core::{fmt, ops::BitOr};
 
+/// Proofs supplied separately from instruction flags. The byte layout matches
+/// `blaze_verify::VerifiedLawSet` so lowering needs no translation table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct AlgebraicLaws(u8);
+
+impl AlgebraicLaws {
+    pub const NONE: Self = Self(0);
+    pub const ASSOCIATIVE: Self = Self(1 << 0);
+    pub const COMMUTATIVE: Self = Self(1 << 1);
+    pub const LEFT_IDENTITY: Self = Self(1 << 2);
+    pub const RIGHT_IDENTITY: Self = Self(1 << 3);
+    pub const IDEMPOTENT: Self = Self(1 << 4);
+    pub const DISTRIBUTIVE: Self = Self(1 << 5);
+    pub const FUNCTOR_FUSION: Self = Self(1 << 6);
+    pub const CANONICAL_EQ: Self = Self(1 << 7);
+    pub const IDENTITY: Self = Self::LEFT_IDENTITY.union(Self::RIGHT_IDENTITY);
+
+    /// Decode the verifier's bits. Applying them to a call also requires
+    /// a witness via [`crate::CallAlgebraicSpec::verified`].
+    pub const fn from_verified_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn is_assoc_comm(self) -> bool {
+        self.contains(Self::ASSOCIATIVE.union(Self::COMMUTATIVE))
+    }
+
+    /// Both sides must hold to use an identity without knowing operand order.
+    pub const fn has_identity(self) -> bool {
+        self.contains(Self::IDENTITY)
+    }
+}
+
+impl BitOr for AlgebraicLaws {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn verified_law_byte_layout() {
+    use crate::AlgebraicLaws as Laws;
+
+    assert_eq!(core::mem::size_of::<Laws>(), 1);
+    assert_eq!(Laws::default(), Laws::NONE);
+    assert_eq!(Laws::NONE.bits(), 0);
+    assert!(Laws::NONE.is_empty());
+    assert_eq!([
+        Laws::ASSOCIATIVE, Laws::COMMUTATIVE, Laws::LEFT_IDENTITY, Laws::RIGHT_IDENTITY,
+        Laws::IDEMPOTENT, Laws::DISTRIBUTIVE, Laws::FUNCTOR_FUSION, Laws::CANONICAL_EQ,
+    ].map(Laws::bits), [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]);
+    assert_eq!(Laws::IDENTITY.bits(), 0x0c);
+    assert!(Laws::IDENTITY.has_identity());
+    assert!(!Laws::IDENTITY.without(Laws::LEFT_IDENTITY).has_identity());
+    assert!((Laws::ASSOCIATIVE | Laws::COMMUTATIVE).is_assoc_comm());
+    assert!(!Laws::ASSOCIATIVE.is_assoc_comm());
+    for bits in u8::MIN..=u8::MAX {
+        assert_eq!(Laws::from_verified_bits(bits).bits(), bits);
+    }
+}
+
 /// An instruction's flag byte. Which bits mean what depends on the operation's [`FlagClass`]:
 /// the constants below are named for their meaning, and two of different classes may share a
 /// bit.

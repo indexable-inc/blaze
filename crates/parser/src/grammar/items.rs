@@ -194,15 +194,34 @@ pub(super) fn opt_item<S: Sink>(
         return Err(m);
     }
 
+    // Both sides of the Rust modifiers share one verification qualifier.
+    let mut has_qualifier = false;
+    eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
+
+    // Consume a function's `default` before parsing the remaining modifiers in order.
+    if p.at_contextual_kw(DEFAULT_KW) && at_fn_or_qualified_fn(p, 1) {
+        // test default_async_fn
+        // impl T for Foo {
+        //     default async fn foo() {}
+        // }
+
+        // test default_async_unsafe_fn
+        // impl T for Foo {
+        //     default async unsafe fn foo() {}
+        // }
+        p.bump_remap(DEFAULT_KW);
+        has_mods = true;
+    }
+
     // `final fn` in a trait: a method no impl overrides (`#![feature(final_associated_functions)]`).
-    if p.at(FINAL_KW) && matches!(p.nth(1), FN_KW | CONST_KW | UNSAFE_KW | ASYNC_KW | EXTERN_KW)
+    if p.at(FINAL_KW)
+        && (matches!(p.nth(1), CONST_KW | UNSAFE_KW | ASYNC_KW | EXTERN_KW)
+            || at_fn_or_qualified_fn(p, 1))
     {
         p.bump(FINAL_KW);
         has_mods = true;
     }
 
-    // Both sides of the Rust modifiers share one verification qualifier.
-    let mut has_qualifier = false;
     eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
 
     // modifiers
@@ -215,7 +234,7 @@ pub(super) fn opt_item<S: Sink>(
     // fn foo() { let _ = async {} }
     if p.at(ASYNC_KW)
         && (!matches!(p.nth(1), L_CURLY | GEN_KW | MOVE_KW | PIPE)
-            || matches!((p.nth(1), p.nth(2)), (GEN_KW, FN_KW)))
+            || (p.nth(1) == GEN_KW && at_fn_or_qualified_fn(p, 2)))
     {
         p.eat(ASYNC_KW);
         has_mods = true;
@@ -224,7 +243,7 @@ pub(super) fn opt_item<S: Sink>(
     // test_err gen_fn 2021
     // gen fn gen_fn() {}
     // async gen fn async_gen_fn() {}
-    if p.at(GEN_KW) && p.nth(1) == FN_KW {
+    if p.at(GEN_KW) && at_fn_or_qualified_fn(p, 1) {
         p.eat(GEN_KW);
         has_mods = true;
     }
@@ -261,36 +280,18 @@ pub(super) fn opt_item<S: Sink>(
 
     // test default_item
     // default impl T for Foo {}
-    if p.at_contextual_kw(DEFAULT_KW) {
+    if !has_mods && p.at_contextual_kw(DEFAULT_KW) {
         let next = p.nth(1);
-        if matches!(next, FN_KW | TYPE_KW | CONST_KW | IMPL_KW)
-            || (next == IDENT && p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2))
-        {
+        if matches!(next, TYPE_KW | CONST_KW | IMPL_KW) {
             p.bump_remap(DEFAULT_KW);
             has_mods = true;
-        } else if next == UNSAFE_KW && matches!(p.nth(2), IMPL_KW | FN_KW) {
+        } else if next == UNSAFE_KW && p.nth(2) == IMPL_KW {
             // test default_unsafe_item
             // default unsafe impl T for Foo {
             //     default unsafe fn foo() {}
             // }
             p.bump_remap(DEFAULT_KW);
             p.bump(UNSAFE_KW);
-            has_mods = true;
-        } else if next == ASYNC_KW
-            && (p.nth_at(2, FN_KW) || (p.nth_at(2, UNSAFE_KW) && p.nth_at(3, FN_KW)))
-        {
-            // test default_async_fn
-            // impl T for Foo {
-            //     default async fn foo() {}
-            // }
-            p.bump_remap(DEFAULT_KW);
-            p.bump(ASYNC_KW);
-
-            // test default_async_unsafe_fn
-            // impl T for Foo {
-            //     default async unsafe fn foo() {}
-            // }
-            p.eat(UNSAFE_KW);
             has_mods = true;
         }
     }
@@ -382,7 +383,7 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         macro_rules(p, m);
     } else if kind == CONST_KW
         && matches!(la, IDENT | UNDERSCORE | MUT_KW)
-        && !(p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2))
+        && !at_fn_or_qualified_fn(p, 1)
     {
         consts::konst(p, m);
     } else if kind == STATIC_KW && matches!(la, IDENT | UNDERSCORE | MUT_KW) {
@@ -672,6 +673,10 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     m.complete(p, FN);
 }
 
+fn at_fn_or_qualified_fn<S: Sink>(p: &mut Parser<'_, S>, offset: usize) -> bool {
+    p.is_fn_after_modifiers(offset)
+}
+
 fn eat_fn_contextual_mods<S: Sink>(
     p: &mut Parser<'_, S>,
     has_mods: &mut bool,
@@ -682,9 +687,9 @@ fn eat_fn_contextual_mods<S: Sink>(
     }
     *has_mods = true;
     while let Some(kind) = p.contextual_fn_modifier(0) {
-        let qualifier = matches!(kind, SPEC_KW | PROOF_KW);
+        let qualifier = matches!(kind, GHOST_KW | SPEC_KW | PROOF_KW);
         if qualifier && *has_qualifier {
-            p.err_and_bump("expected at most one verification qualifier (`spec` or `proof`)");
+            p.err_and_bump("expected at most one verification qualifier (`ghost`, `spec` or `proof`)");
         } else {
             *has_qualifier |= qualifier;
             p.bump_remap(kind);

@@ -129,8 +129,22 @@ fn generic_fn_where_clause_remains_unambiguous() {
 
 #[test]
 fn verification_qualifiers_compose_with_function_modifiers() {
-    for qualifier in ["spec", "proof"] {
-        for prefix in ["", "pub ", "const ", "default ", "pure ", "pure comptime "] {
+    for qualifier in ["ghost", "spec", "proof"] {
+        for prefix in [
+            "",
+            "pub ",
+            "const ",
+            "default ",
+            "default const ",
+            "pure ",
+            "pure comptime ",
+            "final gen ",
+            "gen unsafe ",
+            "async gen unsafe ",
+            "default const unsafe ",
+            "default extern \"C\" ",
+            "default gen ",
+        ] {
             let text = format!("{prefix}{qualifier} fn f() {{}}");
             let (tree, errors) = parse_lines(&text, Edition::CURRENT);
             assert!(errors.is_empty(), "{text}: {errors:?}");
@@ -138,9 +152,11 @@ fn verification_qualifiers_compose_with_function_modifiers() {
             let token = format!("{}_KW \"{qualifier}\"", qualifier.to_ascii_uppercase());
             assert_eq!(tree.iter().filter(|line| **line == token).count(), 1, "{tree:?}");
         }
-        let text = format!("{qualifier} const pure fn f() {{}}");
-        let (_, errors) = parse_lines(&text, Edition::CURRENT);
-        assert!(errors.is_empty(), "{text}: {errors:?}");
+        for suffix in ["const pure", "default", "default unsafe", "default const"] {
+            let text = format!("{qualifier} {suffix} fn f() {{}}");
+            let (_, errors) = parse_lines(&text, Edition::CURRENT);
+            assert!(errors.is_empty(), "{text}: {errors:?}");
+        }
         for signature in [
             "(x: u32)",
             "(x: u32) -> u32",
@@ -161,6 +177,18 @@ fn verification_qualifiers_compose_with_function_modifiers() {
         Edition::CURRENT,
     );
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn duplicate_default_modifiers_are_rejected() {
+    for text in [
+        "default default fn f() {}",
+        "default const default fn f() {}",
+        "const default fn f() {}",
+    ] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert!(!errors.is_empty(), "{text}: {tree:#?}");
+    }
 }
 
 #[test]
@@ -195,51 +223,98 @@ fn long_qualifier_runs_recover_inside_one_function() {
 
 #[test]
 fn extra_qualifiers_are_errors_inside_the_recovered_function() {
-    for prefix in ["spec proof", "proof spec", "spec spec", "proof proof", "spec const proof"] {
-        let text = format!("{prefix} fn f() {{}} fn next() {{}}");
-        let (tree, errors) = parse_lines(&text, Edition::CURRENT);
-        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
-        assert!(errors[0].contains("verification qualifier"));
-        assert_eq!(tree.iter().filter(|line| line.as_str() == "FN").count(), 2);
-        assert_eq!(
-            tree.iter()
-                .filter(|line| line.starts_with("SPEC_KW") || line.starts_with("PROOF_KW"))
-                .count(),
-            1
-        );
-        assert!(
-            has_run(&tree, &["ERROR", "IDENT \"proof\""])
-                || has_run(&tree, &["ERROR", "IDENT \"spec\""]),
-            "{tree:?}"
-        );
+    for first in ["spec", "proof", "ghost", "spec const"] {
+        for extra in ["spec", "proof", "ghost"] {
+            let text = format!("{first} {extra} fn f() {{}} fn next() {{}}");
+            let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+            assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+            assert!(errors.iter().all(|msg| msg.contains("verification qualifier")));
+            assert_eq!(tree.iter().filter(|line| line.as_str() == "FN").count(), 2);
+            assert_eq!(
+                tree.iter()
+                    .filter(|line| {
+                        line.starts_with("SPEC_KW")
+                            || line.starts_with("PROOF_KW")
+                            || line.starts_with("GHOST_KW")
+                    })
+                    .count(),
+                1
+            );
+            assert!(has_run(&tree, &["ERROR", &format!("IDENT \"{extra}\"")]), "{tree:?}");
+        }
+    }
+}
+
+#[test]
+fn proof_methods_keep_their_contracts_on_declarations_and_default_bodies() {
+    let text = "trait Monoid {
+            fn combine(&self, other: Self) -> Self;
+            proof fn assoc(a: Self, b: Self, c: Self)
+                ensures(a.combine(b).combine(c) == a.combine(b.combine(c)));
+        }
+        impl Monoid for u64 {
+            fn combine(&self, other: Self) -> Self { *self + other }
+            proof fn assoc(a: Self, b: Self, c: Self) {}
+        }
+        trait Canonical {
+            ghost fn encode(&self) -> u64;
+            proof fn canonical_eq(a: Self, b: Self)
+                requires(a == b) ensures(a.encode() == b.encode());
+            proof fn reflexive(a: Self) ensures(a.encode() == a.encode()) {}
+        }";
+    let tree = super::clean(text);
+    for (kind, count) in [
+        ("FN", 7),
+        ("PROOF_KW \"proof\"", 4),
+        ("GHOST_KW \"ghost\"", 1),
+        ("SPEC_CLAUSE", 4),
+        ("BLOCK_EXPR", 3),
+    ] {
+        assert_eq!(tree.iter().filter(|line| line.as_str() == kind).count(), count, "{kind}");
     }
 }
 
 #[test]
 fn trait_proofs_and_qualified_methods_share_an_outline() {
     use crate::{Extensions, LexedStr, OutlineStep, Step, SyntaxKind, TopEntryPoint};
-    let text = "trait Tr { spec fn s(); proof fn p(); }
+    let text = "trait Tr {
+            law first(): true;
+            spec fn s();
+            proof fn p();
+            ghost fn g();
+            final proof fn declared();
+            final proof fn provided() {}
+        }
         impl Tr for T {
             proof first = 1 + 2;
-            spec fn s() { 1 }
+            const spec fn s() { 1 }
             proof second = lean:Foo.bar;
             proof fn p() { ghost let x = 1; }
-        }";
+            default proof fn q() {}
+            pub pure ghost fn g() { 2 }
+            default unsafe proof fn checked() {}
+            default async ghost fn delayed() {}
+            default async unsafe spec fn combined() {}
+        }
+        ghost gen fn before() {}
+        gen ghost fn after() {}
+        async gen proof fn stream() {}";
+    let edition = Edition::Edition2024;
     for outline in [false, true] {
         let lexed = match outline {
-            false => LexedStr::new(Edition::CURRENT, text),
-            true => LexedStr::new_outline(Edition::CURRENT, text),
+            false => LexedStr::new(edition, text),
+            true => LexedStr::new_outline(edition, text),
         };
         assert!(lexed.errors().next().is_none());
         let bodies = (0..lexed.len()).filter(|&i| lexed.kind(i) == SyntaxKind::LAZY_BODY).count();
-        assert_eq!(bodies, if outline { 2 } else { 0 });
-        let input = lexed.to_input(Edition::CURRENT);
+        assert_eq!(bodies, if outline { 11 } else { 0 });
+        let input = lexed.to_input(edition);
         let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE);
         let out = match outline {
             false => TopEntryPoint::SourceFile.parse(tokens),
             true => TopEntryPoint::SourceFile.parse_outline(tokens),
         };
-        let (mut methods, mut clauses, mut lazy) = (0usize, 0usize, 0usize);
+        let (mut functions, mut clauses, mut lazy) = (0usize, 0usize, 0usize);
         for step in out.steps() {
             match step {
                 OutlineStep::Lazy { kind, .. } => {
@@ -247,14 +322,14 @@ fn trait_proofs_and_qualified_methods_share_an_outline() {
                     lazy += 1;
                 }
                 OutlineStep::Step(Step::Enter { kind }) => {
-                    methods += usize::from(kind == SyntaxKind::FN);
+                    functions += usize::from(kind == SyntaxKind::FN);
                     clauses += usize::from(kind == SyntaxKind::SPEC_CLAUSE);
                 }
                 OutlineStep::Step(Step::Error { msg }) => panic!("{msg}"),
                 OutlineStep::Step(Step::Exit | Step::FloatSplit { .. } | Step::Token { .. }) => {}
             }
         }
-        assert_eq!((methods, clauses, lazy), (4, 2, bodies));
+        assert_eq!((functions, clauses, lazy), (15, 3, bodies));
     }
 }
 
@@ -273,12 +348,13 @@ fn ghost_bindings_require_initializers() {
 #[test]
 fn verification_names_remain_identifiers_and_record_paths() {
     let text = "struct spec; struct proof; struct ghost;
-        const spec: u32 = 1; const proof: u32 = 1;
+        const spec: u32 = 1; const proof: u32 = 1; const ghost: u32 = 1;
+        default const ghost: u32 = 1;
         fn f() { let ghost = 1; ghost(); ghost = 2; ghost::x();
                  let a = ghost { a: 1 }; let b = proof { a: 1 }; }";
     let (tree, errors) = parse_lines(text, Edition::CURRENT);
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(tree.iter().filter(|line| line.as_str() == "CONST").count(), 2);
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "CONST").count(), 4);
     assert_eq!(tree.iter().filter(|line| line.as_str() == "RECORD_EXPR").count(), 2);
     for kw in ["GHOST_KW", "PROOF_KW", "SPEC_KW"] {
         assert!(!tree.iter().any(|line| line.starts_with(kw)), "{tree:?}");

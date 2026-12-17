@@ -3469,6 +3469,11 @@ impl<'t> Fn<'t> {
     }
 
     #[inline]
+    pub fn ghost_token(self) -> Option<Token<'t>> {
+        support::token(self.syntax, SyntaxKind::GHOST_KW)
+    }
+
+    #[inline]
     pub fn proof_token(self) -> Option<Token<'t>> {
         support::token(self.syntax, SyntaxKind::PROOF_KW)
     }

@@ -3270,6 +3270,11 @@ impl Fn {
     }
 
     #[inline]
+    pub fn ghost_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::GHOST_KW)
+    }
+
+    #[inline]
     pub fn proof_token(&self) -> Option<SyntaxToken> {
         support::token(&self.syntax, SyntaxKind::PROOF_KW)
     }

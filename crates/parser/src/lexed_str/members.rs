@@ -27,9 +27,9 @@ use crate::{
     Edition,
     SyntaxKind::{
         self, ASYNC_KW, AUTO_KW, BANG, COMPTIME_KW, CONST_KW, DECREASES_KW, DEFAULT_KW,
-        ENSURES_KW, EQ, EXTERN_KW, FN_KW, FRONTMATTER, IDENT, IMPL_KW, INNER_DOC_COMMENT,
-        LAZY_BODY, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS, OUTER_DOC_COMMENT, POUND,
-        PROOF_KW, PUB_KW, PURE_KW, RECOMMENDS_KW, REQUIRES_KW, R_ANGLE, R_BRACK, R_CURLY,
+        ENSURES_KW, EQ, EXTERN_KW, FINAL_KW, FN_KW, FRONTMATTER, GEN_KW, GHOST_KW, IDENT, IMPL_KW,
+        INNER_DOC_COMMENT, LAZY_BODY, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS, OUTER_DOC_COMMENT,
+        POUND, PROOF_KW, PUB_KW, PURE_KW, RECOMMENDS_KW, REQUIRES_KW, R_ANGLE, R_BRACK, R_CURLY,
         R_PAREN, SAFE_KW, SEMICOLON, SHEBANG, SLASH, SPEC_KW, STRING, TRAIT_KW, UNSAFE_KW,
         USING_KW,
     },
@@ -190,10 +190,14 @@ impl Members {
                 if matches!(
                     kind,
                     POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | CONST_KW
-                        | ASYNC_KW | UNSAFE_KW | EXTERN_KW | STRING | SHEBANG | FRONTMATTER
+                        | ASYNC_KW | GEN_KW | UNSAFE_KW | EXTERN_KW | FINAL_KW | STRING
+                        | SHEBANG | FRONTMATTER
                 ) || (kind == IDENT && matches!(
                     SyntaxKind::from_contextual_keyword(word, self.edition),
-                    Some(DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | SPEC_KW | PROOF_KW)
+                    Some(
+                        DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | GHOST_KW
+                            | SPEC_KW | PROOF_KW
+                    )
                 )) {
                     State::Start
                 } else if kind == FN_KW {

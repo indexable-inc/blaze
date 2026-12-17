@@ -1398,6 +1398,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Fn::gen_token"
         );
         assert_eq!(
+            h.ghost_token().map(|it| (it.kind(), it.text_range())),
+            v.ghost_token().map(|it| (it.kind(), it.text_range())),
+            "Fn::ghost_token"
+        );
+        assert_eq!(
             h.proof_token().map(|it| (it.kind(), it.text_range())),
             v.proof_token().map(|it| (it.kind(), it.text_range())),
             "Fn::proof_token"

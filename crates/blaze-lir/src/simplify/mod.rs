@@ -13,11 +13,172 @@
 
 use core::fmt;
 
-use crate::{BuildError, VerifyError};
+use crate::{AlgebraicLaws, BuildError, Flags, Op, Ty, VerifyError, View};
+use blaze_ids::ContentId;
+use crate::body::{Bodies, BodyId};
+use crate::func::{ParamKind, RefId, RefKind, RefRec, SigId};
 use crate::{guard_filled as scratch_filled, scratch_vec};
 
 #[cfg(test)]
 use crate::tests::must_ok;
+
+/// Domain for the versioned encoding of an algebraic law certificate.
+pub const ALGEBRAIC_LAW_CERT_DOMAIN: &str = "blaze v1 algebraic-law-cert";
+
+/// Bind a verifier's witness to the exact call subject, law bits and optional identity.
+pub fn algebraic_law_cert_digest(
+    callee: ContentId,
+    laws: AlgebraicLaws,
+    identity_const: Option<u64>,
+    witness_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blaze_blake3::Hasher::new_derive_key(ALGEBRAIC_LAW_CERT_DOMAIN);
+    hasher.update(&callee.0);
+    hasher.update(&[laws.bits()]);
+    if let Some(value) = identity_const {
+        hasher.update(&[1]);
+        hasher.update(&value.to_le_bytes());
+    } else {
+        hasher.update(&[0]);
+    }
+    hasher.update(&witness_digest);
+    hasher.finalize()
+}
+
+/// Evidence for one verified function and the exact identity bit pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallAlgebraicSpec {
+    callee: ContentId,
+    laws: AlgebraicLaws,
+    identity_const: Option<u64>,
+    proof_digest: [u8; 32],
+}
+
+impl CallAlgebraicSpec {
+    /// Validate the structural binding of the witness to the callee, laws and identity.
+    ///
+    /// `blaze-lir` has no Cargo dependency on `blaze-verify`. The trusted verifier
+    /// `blaze-verify::VerifiedLawSet::algebraic_law_cert` mints the
+    /// `(witness_digest, cert_digest)` pair using the shared [`ALGEBRAIC_LAW_CERT_DOMAIN`].
+    /// The verifier remains responsible for proving the laws.
+    pub fn verified(
+        callee: ContentId,
+        laws: AlgebraicLaws,
+        identity_const: Option<u64>,
+        witness_digest: [u8; 32],
+        cert_digest: [u8; 32],
+    ) -> Option<Self> {
+        if (!laws.is_empty() && witness_digest == [0; 32])
+            || cert_digest != algebraic_law_cert_digest(callee, laws, identity_const, witness_digest)
+        {
+            return None;
+        }
+        Some(Self { callee, laws, identity_const, proof_digest: witness_digest })
+    }
+
+    pub const fn callee(self) -> ContentId { self.callee }
+    pub const fn laws(self) -> AlgebraicLaws { self.laws }
+    pub const fn identity_const(self) -> Option<u64> { self.identity_const }
+    pub const fn proof_digest(self) -> [u8; 32] { self.proof_digest }
+}
+
+#[derive(Clone, Copy)]
+struct CallScope<'a> {
+    ops: &'a [u8],
+    refs: &'a [RefRec],
+    root: BodyId,
+    bodies: &'a dyn Bodies,
+}
+
+/// Keep rows in content order for logarithmic lookup. Duplicate subjects
+/// grant no laws. Bind the table with [`Self::for_body`] for standalone passes.
+#[derive(Clone, Copy)]
+pub struct AlgebraicLawTable<'a> {
+    rows: &'a [CallAlgebraicSpec],
+    sorted: bool,
+    scope: Option<CallScope<'a>>,
+}
+
+impl fmt::Debug for AlgebraicLawTable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlgebraicLawTable")
+            .field("rows", &self.rows)
+            .field("root", &self.scope.map(|scope| scope.root))
+            .finish()
+    }
+}
+
+impl<'a> AlgebraicLawTable<'a> {
+    pub const EMPTY: Self = Self { rows: &[], sorted: true, scope: None };
+
+    pub fn new(rows: &'a [CallAlgebraicSpec]) -> Self {
+        let sorted = rows.iter().zip(rows.iter().skip(1)).all(|(a, b)| a.callee <= b.callee);
+        Self { rows, sorted, scope: None }
+    }
+
+    /// Bind the caller's identity to the borrowed code and reference columns.
+    /// Rebind for each root. Two roots can share the exact same LIR storage,
+    /// in which case only the caller can distinguish them.
+    pub fn for_body<'b>(
+        self, view: View<'b>, root: BodyId, bodies: &'b dyn Bodies,
+    ) -> AlgebraicLawTable<'b> where 'a: 'b {
+        AlgebraicLawTable {
+            rows: self.rows, sorted: self.sorted,
+            scope: Some(CallScope { ops: view.ops, refs: view.refs, root, bodies }),
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn lookup(self, callee: ContentId) -> Option<CallAlgebraicSpec> {
+        if self.sorted {
+            let first = self.rows.partition_point(|row| row.callee < callee);
+            let (row, rest) = self.rows.get(first..)?.split_first()?;
+            return (row.callee == callee && !rest.first().is_some_and(|r| r.callee == callee))
+                .then_some(*row);
+        }
+        let mut rows = self.rows.iter().filter(|row| row.callee == callee);
+        let row = *rows.next()?;
+        rows.next().is_none().then_some(row)
+    }
+
+    /// Shared gate for graph rewrites, tree formation and reduction planning.
+    fn binary(self, view: &View<'_>, inst: usize) -> Option<(CallAlgebraicSpec, RefId, [u32; 2])> {
+        if self.is_empty() || view.op(inst) != Op::Call || !view.flags(inst).contains(Flags::PURE) {
+            return None;
+        }
+        let at = to_idx(*view.data.get(inst)?);
+        let &[callee, sig, 2, left, right, ..] = view.extra.get(at..)? else { return None };
+        let scope = self.scope?;
+        let reference = RefId(callee);
+        if !core::ptr::eq(scope.ops, view.ops) || !core::ptr::eq(scope.refs, view.refs)
+            || RefKind::from_word(view.try_reference(reference)?.kind) != Some(RefKind::Func)
+        {
+            return None;
+        }
+        let spec = self.lookup(scope.bodies.callee_content(scope.root, reference)?)?;
+        let sig = view.try_sig(SigId(sig))?;
+        let ty = Ty(*view.tys.get(inst)?);
+        if spec.laws.is_empty() || sig.bits != 0 || sig.params.len() != 2 || sig.rets.len() != 1
+            || !ty.is_scalar() || !(ty.is_int() || ty.is_float())
+            || !sig.params.iter().chain(sig.rets).all(|p| p.kind == ParamKind::Value.to_byte() && p.ty == ty.0)
+            // A new intermediate might violate a narrower argument domain.
+            || sig.params.iter().any(|p| view.facts(p).is_some_and(|facts| facts.range != 0))
+            || view.tys.get(to_idx(left)) != Some(&ty.0) || view.tys.get(to_idx(right)) != Some(&ty.0)
+        {
+            return None;
+        }
+        Some((spec, reference, [left, right]))
+    }
+}
+
+impl Default for AlgebraicLawTable<'_> {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 impl<T> AsMut<[T]> for crate::GuardedVec<'_, T> {
     fn as_mut(&mut self) -> &mut [T] {
@@ -166,7 +327,7 @@ pub mod validate;
 pub mod value_info;
 pub mod vectorize;
 
-pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize};
+pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize, aegraph_optimize_with_laws};
 pub use alias::{
     BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
     may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
@@ -219,6 +380,7 @@ pub use prefetch::{
     insert_software_prefetch,
 };
 pub use prop::{Plant, propagate, propagate_planted};
+pub use reassoc::{reassociate, reassociate_with_laws};
 pub use reg_budget::{
     OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc,
     visit_opportunistic_inline_sites,
@@ -241,7 +403,7 @@ pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vec
 pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
 pub use stack_promo::{StackAllocRole, StackPromoOutput, StackPromoStats, stack_promo};
-pub use stage::{TrapOrigin, bind_traps, restore_traps, simplify, simplify_linear};
+pub use stage::{TrapOrigin, bind_traps, restore_traps, simplify, simplify_linear, simplify_with_laws};
 pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
@@ -254,7 +416,11 @@ pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
 pub use validate::{
     Counterexample, OutcomeSummary, ValidationOpts, ValidationReport, prove_i8_rewrite_exact, validate_equivalence,
 };
-pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_vectorize_loops_with_width, vectorize_iv_div_loops};
+pub use vectorize::{
+    ParallelCallReduction, ReductionOrder, VectorizeOutput, VectorizeStats,
+    auto_vectorize_loops, auto_vectorize_loops_with_width, recognize_parallel_call_reductions,
+    vectorize_iv_div_loops,
+};
 
 #[cfg(test)]
 mod diff_fuzz_tests;

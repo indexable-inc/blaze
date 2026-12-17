@@ -1,4 +1,4 @@
-//! Shorten integer dependence chains immediately before instruction scheduling.
+//! Shorten integer and verified associative call chains before instruction scheduling.
 //! Only a tree's root can be observed outside it. Sink its pure single-use nodes
 //! to that root so even leaves defined late in the block are available.
 
@@ -8,11 +8,11 @@ use blaze_own::{Alloc, Erased, cap::Vec};
 
 use super::{
     scratch_filled, scratch_vec,
-    SimplifyError,
+    AlgebraicLawTable, SimplifyError,
     dce::{self, Item, NONE},
     op_latency_cycles, to_idx, to_u32,
 };
-use crate::{Block, Flags, Func, Op, Ty, View, verify};
+use crate::{AlgebraicLaws, Block, Flags, Func, Op, Ty, View, verify};
 
 // Cap bitmask tracking to 64 carried parameters per block; beyond 64, extra
 // carried edges safely fall back to pure local critical-path reassociation.
@@ -26,6 +26,7 @@ enum Role {
     Root(u8),
     Inner,
     Omit,
+    Alias(u32),
     Chain(u32),
 }
 
@@ -38,22 +39,98 @@ struct Node {
 const _: () = assert!(core::mem::size_of::<Role>() == 8);
 const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
-fn pair(view: &View<'_>, i: usize) -> Option<[u32; 2]> {
+// The first two words are operands for integer binaries and (reference,
+// signature) for direct calls. Both must agree before joining call trees.
+fn header(view: &View<'_>, i: usize) -> Option<[u32; 2]> {
     let pos = to_idx(*view.data.get(i)?);
     Some([*view.extra.get(pos)?, *view.extra.get(pos.checked_add(1)?)?])
 }
 
-fn eligible(view: &View<'_>, i: usize) -> bool {
+fn pair(
+    view: &View<'_>, i: usize, laws: AlgebraicLawTable<'_>,
+) -> Option<([u32; 2], AlgebraicLaws, Option<u64>)> {
+    if view.op(i) == Op::Call {
+        let (spec, _, args) = laws.binary(view, i)?;
+        let proof = spec.laws();
+        return (proof.contains(AlgebraicLaws::ASSOCIATIVE)
+            || proof.contains(AlgebraicLaws::COMMUTATIVE)).then_some((args, proof, spec.identity_const()));
+    }
     // NSW/NUW on Add and DISJOINT on Or would make a different intermediate
     // subject to the original promise. Min/max signedness is part of the opcode.
-    let Some(&raw) = view.tys.get(i) else { return false };
-    let ty = Ty(raw);
-    matches!(view.op(i), Op::Add | Op::And | Op::Or | Op::Xor | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
-        && view.flags(i) == Flags::NONE
-        && ty.is_scalar() && ty.is_int()
-        && pair(view, i).is_some_and(|args| args.iter().all(|&v| {
-            view.tys.get(to_idx(v)) == Some(&ty.0) && !matches!(view.op(to_idx(v)), Op::Iconst | Op::IconstWide)
-        }))
+    let ty = Ty(*view.tys.get(i)?);
+    if !matches!(view.op(i), Op::Add | Op::And | Op::Or | Op::Xor | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
+        || view.flags(i) != Flags::NONE || !ty.is_scalar() || !ty.is_int()
+    {
+        return None;
+    }
+    let args = header(view, i)?;
+    args.iter().all(|&v| {
+        view.tys.get(to_idx(v)) == Some(&ty.0) && !matches!(view.op(to_idx(v)), Op::Iconst | Op::IconstWide)
+    }).then_some((args, AlgebraicLaws::NONE, None))
+}
+
+// Match the e-graph's raw constant bits, including the sign bit of float zero.
+fn constant_bits(view: &View<'_>, value: u32) -> Option<u128> {
+    let i = to_idx(value);
+    if view.op(i) == Op::Fconst {
+        return Some(u128::from(view.operands(i).imm()));
+    }
+    if view.op(i) == Op::FconstWide {
+        let width = Ty(*view.tys.get(i)?).bits(view.head.ptr_bits);
+        return Some(crate::arith::wide_value(view.operands(i).constant(), width));
+    }
+    dce::constant_of(view, value)
+}
+
+fn needs_call_plan([a, b]: [u32; 2], proof: AlgebraicLaws) -> bool {
+    (a > b && proof.contains(AlgebraicLaws::COMMUTATIVE))
+        || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
+        || proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
+        || (proof.contains(AlgebraicLaws::ASSOCIATIVE) && proof.contains(AlgebraicLaws::IDEMPOTENT))
+}
+
+// A left identity needs a successor, a right identity a retained predecessor.
+// This also keeps one value when every operand is an identity. Compare with
+// the last retained leaf so removing an identity can expose a duplicate.
+fn normalize_call(
+    view: &View<'_>, tree: &mut [u32], proof: AlgebraicLaws, identity: Option<u64>,
+) -> Option<usize> {
+    let commutes = proof.contains(AlgebraicLaws::COMMUTATIVE);
+    let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY)
+        || (commutes && proof.contains(AlgebraicLaws::RIGHT_IDENTITY));
+    let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
+        || (commutes && proof.contains(AlgebraicLaws::LEFT_IDENTITY));
+    let idem = proof.contains(AlgebraicLaws::IDEMPOTENT);
+    let ordered_band = idem && !commutes;
+    let mut kept = 0;
+    let mut previous = None;
+    for index in 0..tree.len() {
+        let value = *tree.get(index)?;
+        if ((has_left && index + 1 < tree.len()) || (has_right && kept > 0))
+            && identity.is_some_and(|e| constant_bits(view, value) == Some(u128::from(e)))
+        {
+            continue;
+        }
+        if idem && previous == Some(value) {
+            continue;
+        }
+        *tree.get_mut(kept)? = value;
+        previous = Some(value);
+        kept += 1;
+        // Bound the suffix A·A checks to constant work per leaf. Dropping
+        // the second A preserves the last value and restores a prefix
+        // already checked for short repetitions.
+        if ordered_band {
+            for width in 2..=(kept / 2).min(8) {
+                let mid = kept - width;
+                if tree.get(mid - width..mid)? == tree.get(mid..kept)? {
+                    kept = mid;
+                    break;
+                }
+            }
+        }
+    }
+    Some(kept)
 }
 
 /// Stable order for equal-depth leaves. Bound the tiny-tree insertion sort,
@@ -93,7 +170,28 @@ fn order(leaves: &mut [u32], scratch: &mut Vec<u32>, depth: impl Fn(u32) -> u64)
     Some(())
 }
 
-fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()> using alloc: Alloc<'_> {
+// Unreachable blocks can refer to one another. Only add an alias if its
+// target chain terminates without visiting the root being replaced.
+fn can_alias(nodes: &mut [Node], root: usize, mut target: u32) -> Option<Option<u32>> {
+    for _ in 0..nodes.len() {
+        let j = to_idx(target);
+        if j == root {
+            return Some(None);
+        }
+        let Role::Alias(next) = nodes.get(j)?.role else { return Some(Some(target)) };
+        if to_idx(next) == root {
+            return Some(None);
+        }
+        let Role::Alias(grand) = nodes.get(to_idx(next))?.role else { return Some(Some(next)) };
+        nodes.get_mut(j)?.role = Role::Alias(grand);
+        target = grand;
+    }
+    Some(None)
+}
+
+fn plan(
+    view: &View<'_>, laws: AlgebraicLawTable<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>,
+) -> Option<()> using alloc: Alloc<'_> {
     let mut stack = scratch_vec(0, alloc);
     let mut inner = scratch_vec(0, alloc);
     let mut carried: crate::GuardedVec<'_, (u32, u32)> = scratch_vec(0, alloc);
@@ -102,20 +200,22 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
         let range = view.block(Block(to_u32(b)));
         let mut has_tree = false;
         for i in range.clone() {
-            if eligible(view, i) {
+            if let Some((args, proof, _)) = pair(view, i, laws) {
                 // Dominance is relaxed in unreachable blocks. A local forward
                 // or self edge there can lead the tree walk back to its root.
-                let args = pair(view, i)?;
                 if args.iter().any(|&v| (i..range.end).contains(&to_idx(v))) {
                     continue;
                 }
                 let node = nodes.get_mut(i)?;
                 let Role::Keep(uses) = node.role else { return None };
                 node.role = Role::Root(uses);
+                has_tree |= needs_call_plan(args, proof);
                 for v in args {
                     let j = to_idx(v);
                     if j >= range.start && j < i && nodes.get(j)?.role == Role::Root(1)
                         && view.op(j) == view.op(i)
+                        && (view.op(i) != Op::Call || (header(view, i)? == header(view, j)?
+                            && proof.contains(AlgebraicLaws::ASSOCIATIVE)))
                     {
                         nodes.get_mut(j)?.role = Role::Inner;
                         has_tree = true;
@@ -171,7 +271,12 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
             }
             let latency = u64::from(op_latency_cycles(view.op(i)));
             let original = ready + latency;
-            if !matches!(nodes.get(i)?.role, Role::Root(_)) || !pair(view, i)?.iter().any(|&v| {
+            let Role::Root(uses) = nodes.get(i)?.role else {
+                nodes.get_mut(i)?.depth = original;
+                continue;
+            };
+            let (args, proof, identity) = pair(view, i, laws)?;
+            if !needs_call_plan(args, proof) && !args.iter().any(|&v| {
                 nodes.get(to_idx(v)).is_some_and(|n| n.role == Role::Inner)
             }) {
                 nodes.get_mut(i)?.depth = original;
@@ -189,14 +294,58 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
                     if j != i {
                         inner.push(j);
                     }
-                    let [a, b] = pair(view, j)?;
+                    let [a, b] = if j == i { args } else { pair(view, j, laws)?.0 };
                     stack.push(b);
                     stack.push(a);
+                } else if let Role::Alias(target) = nodes.get(j)?.role {
+                    leaves.push(target);
                 } else {
                     leaves.push(v);
                 }
             }
             let tree = leaves.get_mut(start..)?;
+            if view.op(i) == Op::Call {
+                // Surviving SSA definitions keep their relative order under
+                // renumbering. Never apply the integer recurrence rotation to
+                // an ordered semigroup.
+                if proof.contains(AlgebraicLaws::COMMUTATIVE) {
+                    order(tree, &mut stack, u64::from)?;
+                }
+                if proof.contains(AlgebraicLaws::ASSOCIATIVE)
+                    || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
+                    || proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
+                {
+                    let kept = normalize_call(view, tree, proof, identity)?;
+                    leaves.truncate(start + kept);
+                }
+                let tree = leaves.get(start..)?;
+                let replacement = if let [value] = tree {
+                    let depth = depth(*value);
+                    let Some(root) = can_alias(nodes, i, *value)? else {
+                        *nodes.get_mut(i)? = Node { depth: original, role: Role::Keep(uses) };
+                        leaves.truncate(start);
+                        continue;
+                    };
+                    let alias = Node { depth, role: Role::Alias(root) };
+                    leaves.truncate(start);
+                    alias
+                } else {
+                    if matches_call_tree(view, nodes, to_u32(i), tree)? {
+                        nodes.get_mut(i)?.depth = original;
+                        leaves.truncate(start);
+                        continue;
+                    }
+                    let Ok(count) = u32::try_from(tree.len()) else { return None };
+                    let levels = u32::BITS - count.checked_sub(1)?.leading_zeros();
+                    let bound = tree.iter().copied().map(depth).max()? + u64::from(levels) * latency;
+                    Node { depth: bound, role: Role::Chain(count) }
+                };
+                *nodes.get_mut(i)? = replacement;
+                for &j in inner.iter() {
+                    nodes.get_mut(j)?.role = Role::Omit;
+                }
+                continue;
+            }
             order(tree, &mut stack, &depth)?;
             let (&head, tail) = tree.split_first()?;
             let best = tail.iter().fold(depth(head), |d, &v| d.max(depth(v)) + latency);
@@ -232,7 +381,7 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
                 let (_, rest) = tree.split_last()?;
                 let (&head, tail) = rest.split_first()?;
                 let rest_cost = tail.iter().fold(depth(head), |d, &v| d.max(depth(v)) + latency);
-                let [a, b] = pair(view, i)?;
+                let [a, b] = args;
                 if a == p || b == p {
                     let other = if a == p { b } else { a };
                     if rest_cost < depth(other) {
@@ -274,15 +423,73 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
     Some(())
 }
 
-/// Returns the rewritten function and number of chain instructions, or no
-/// allocation for output columns when every tree was already as good or better.
+// Compare against the emitter's midpoint splits, including odd-sized
+// subtrees. Only single-use nodes selected by this walk may be expanded.
+fn matches_call_tree(view: &View<'_>, nodes: &[Node], value: u32, tree: &[u32]) -> Option<bool> {
+    if let [leaf] = tree {
+        return Some(*leaf == value);
+    }
+    let i = to_idx(value);
+    if tree.is_empty() || view.op(i) != Op::Call {
+        return Some(false);
+    }
+    let at = to_idx(*view.data.get(i)?);
+    let &[_, _, 2, left, right, ..] = view.extra.get(at..)? else { return None };
+    let mid = tree.len() / 2;
+    for (child, part) in [(left, tree.get(..mid)?), (right, tree.get(mid..)?)] {
+        if (part.len() > 1 && nodes.get(to_idx(child))?.role != Role::Inner)
+            || !matches_call_tree(view, nodes, child, part)?
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+// Each split halves the contiguous range (at most 32 splits for u32
+// instruction indices). Postorder puts every definition before its use.
+fn emit_call_tree<A: Allocator>(
+    view: &View<'_>, root: usize, tree: &[u32], map: &[u32], out: &mut Func<A>,
+) -> Option<u32> {
+    if let [leaf] = tree {
+        return map.get(to_idx(*leaf)).copied();
+    }
+    if tree.is_empty() {
+        return None;
+    }
+    let mid = tree.len() / 2;
+    let a = emit_call_tree(view, root, tree.get(..mid)?, map, out)?;
+    let b = emit_call_tree(view, root, tree.get(mid..)?, map, out)?;
+    let [callee, sig] = header(view, root)?;
+    let start = to_u32(out.extra.len());
+    out.extra.extend_from_slice(&[callee, sig, 2, a, b]);
+    Some(dce::push_inst_at(
+        out, Op::Call, view.flags(root), Ty(*view.tys.get(root)?), start,
+        *view.attrs.get(root)?, *view.locs.get(root)?,
+    ))
+}
+
 pub(super) fn try_reassociate<A: Allocator + Copy>(
     view: View<'_>, alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
+    try_reassociate_with_laws(view, AlgebraicLawTable::EMPTY, alloc)
+}
+
+/// Returns the rewritten function and number of chain instructions, or no
+/// allocation for output columns when there is no candidate.
+pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
+    view: View<'_>, laws: AlgebraicLawTable<'_>, alloc: A,
+) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    if !laws.is_empty() && super::aegraph::unstable_values(&view) {
+        return Ok(None);
+    }
     // Reject the common no-tree case before allocating the tree planner's columns.
     if !(0..view.len()).any(|i| {
-        eligible(&view, i) && pair(&view, i).into_iter().flatten().any(|v| view.op(to_idx(v)) == view.op(i))
+        pair(&view, i, laws).is_some_and(|(args, proof, _)| {
+            needs_call_plan(args, proof)
+                || args.into_iter().any(|v| view.op(to_idx(v)) == view.op(i))
+        })
     }) {
         return Ok(None);
     }
@@ -300,20 +507,25 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
     }
     let mut leaves = scratch_vec(0, scratch);
     let invalid = || SimplifyError::Refused { inst: 0, what: "invalid reassociation tree" };
-    with alloc = scratch { plan(&view, &mut nodes, &mut leaves) }.ok_or_else(invalid)?;
-    if leaves.is_empty() {
+    with alloc = scratch { plan(&view, laws, &mut nodes, &mut leaves) }.ok_or_else(invalid)?;
+    if leaves.is_empty() && !nodes.iter().any(|n| matches!(n.role, Role::Alias(_))) {
         return Ok(None);
     }
 
     // Pre-number all surviving definitions, including forward references in
-    // non-RPO layouts. Each chain replaces exactly as many nodes as it emits
-    // in its own block, so the block start and kind columns stay unchanged.
+    // non-RPO layouts. An alias emits no instruction, even at a block start.
     let mut map = scratch_filled(view.len(), NONE, scratch);
     let mut next = 0;
     let mut changed = 0;
+    let mut aliases = 0usize;
     for (i, node) in nodes.iter().enumerate() {
         match node.role {
             Role::Omit => continue,
+            Role::Alias(_) => {
+                aliases += 1;
+                changed += 1;
+                continue;
+            }
             Role::Chain(n) => {
                 let emitted = to_idx(n) - 1;
                 changed += emitted;
@@ -323,17 +535,51 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
         }
         *map.get_mut(i).ok_or_else(invalid)? = to_u32(next - 1);
     }
+    // Compress each unresolved path into the final SSA map. Each alias can
+    // consume fuel only once, so even cycles in unreachable code fail closed.
+    if aliases != 0 {
+        for (i, node) in nodes.iter().enumerate() {
+            if !matches!(node.role, Role::Alias(_)) {
+                continue;
+            }
+            let mut target = i;
+            while *map.get(target).ok_or_else(invalid)? == NONE {
+                let Role::Alias(v) = nodes.get(target).ok_or_else(invalid)?.role else {
+                    return Err(invalid());
+                };
+                aliases = aliases.checked_sub(1).ok_or_else(invalid)?;
+                target = to_idx(v);
+            }
+            let resolved = *map.get(target).ok_or_else(invalid)?;
+            let mut at = i;
+            while at != target {
+                let Role::Alias(v) = nodes.get(at).ok_or_else(invalid)?.role else {
+                    return Err(invalid());
+                };
+                *map.get_mut(at).ok_or_else(invalid)? = resolved;
+                at = to_idx(v);
+            }
+        }
+    }
     let mut out = view.to_func_in(alloc);
     dce::clear_code_columns(&mut out);
-    out.block_starts.extend_from_slice(view.block_starts);
     out.block_kinds.extend_from_slice(view.block_kinds);
     let mut pos = 0usize;
     for (i, node) in nodes.iter().enumerate() {
+        if view.block_starts.get(out.block_starts.len()) == Some(&to_u32(i)) {
+            out.block_starts.push(to_u32(out.ops.len()));
+        }
         match node.role {
-            Role::Omit => continue,
+            Role::Omit | Role::Alias(_) => continue,
             Role::Chain(n) => {
                 let end = pos.checked_add(to_idx(n)).ok_or_else(invalid)?;
-                let (&first, tail) = leaves.get(pos..end).and_then(|s| s.split_first()).ok_or_else(invalid)?;
+                let tree = leaves.get(pos..end).ok_or_else(invalid)?;
+                pos = end;
+                if view.op(i) == Op::Call {
+                    emit_call_tree(&view, i, tree, &map, &mut out).ok_or_else(invalid)?;
+                    continue;
+                }
+                let (&first, tail) = tree.split_first().ok_or_else(invalid)?;
                 let mut acc = *map.get(to_idx(first)).ok_or_else(invalid)?;
                 for &v in tail {
                     acc = dce::push_bin_at(
@@ -341,7 +587,6 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
                         acc, *map.get(to_idx(v)).ok_or_else(invalid)?, *view.locs.get(i).ok_or_else(invalid)?,
                     );
                 }
-                pos = end;
             }
             Role::Keep(_) | Role::Root(_) | Role::Inner => {
                 dce::copy_remapped_checked(&view, i, &map, None, &mut out)?;
@@ -352,7 +597,14 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
     Ok(Some((out, to_u32(changed))))
 }
 
-#[cfg(test)]
+/// Shorten integer dependence chains without any external call proofs.
 pub fn reassociate<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
-    Ok(try_reassociate(view, alloc)?.map_or_else(|| view.to_func_in(alloc), |(func, _)| func))
+    reassociate_with_laws(view, AlgebraicLawTable::EMPTY, alloc)
+}
+
+/// Also balance pure associative calls, sorting leaves only when commutative.
+pub fn reassociate_with_laws<A: Allocator + Copy>(
+    view: View<'_>, laws: AlgebraicLawTable<'_>, alloc: A,
+) -> Result<Func<A>, SimplifyError> {
+    Ok(try_reassociate_with_laws(view, laws, alloc)?.map_or_else(|| view.to_func_in(alloc), |(func, _)| func))
 }

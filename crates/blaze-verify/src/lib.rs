@@ -64,8 +64,10 @@ pub use ir::{
     VerifyError, VerifyIr, VerifyLimits,
 };
 pub use laws::{
-    AlgebraicLawForm, LawCheckResult, LawFuel, LawKind, LawObligation, LawPlant, LawProofHint,
-    LeanTheorem, LeanTheoremError, NeedsProofReason, TraitLaw, Witness, WitnessReason,
+    ALGEBRAIC_LAW_CERT_DOMAIN, AlgebraicLawForm, LawCheckResult, LawFuel, LawKind, LawObligation,
+    LawPlant, LawProofHint,
+    LawProofWitness, LeanTheorem, LeanTheoremError, NeedsProofReason, ProofFnLawDecl,
+    ProofFnLawError, TraitLaw, VerifiedLawProof, VerifiedLawSet, Witness, WitnessReason,
     check_law_obligation, emit_lean_law_obligation, falsify_hash_eq_laws,
     falsify_hash_eq_laws_planted, falsify_ord_laws, falsify_ord_laws_planted,
     falsify_pattern_domain_laws, falsify_pattern_domain_laws_planted,

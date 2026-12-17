@@ -849,6 +849,62 @@ fn verification_tokens_match_in_handles_views_and_lazy_bodies() {
 }
 
 #[test]
+fn verification_qualifiers_on_free_and_associated_functions() {
+    use crate::view::{self, AstNode as _};
+
+    let text = r#"
+        pub ghost fn g() {}
+        spec fn s() {}
+        proof fn p() {}
+        trait Canonical {
+            ghost fn encode(&self) -> u64;
+            proof fn canonical_eq(a: Self, b: Self)
+                requires(a == b) ensures(a.encode() == b.encode());
+            spec fn legacy() {}
+            proof fn default_law() {}
+        }
+        impl Canonical for u64 {
+            ghost fn encode(&self) -> u64 { *self }
+            proof fn canonical_eq(a: Self, b: Self) {}
+            spec fn legacy() {}
+        }
+        fn ghost() {}
+    "#;
+    let ghost = (true, false, false);
+    let spec = (false, true, false);
+    let proof = (false, false, true);
+    for parse in [
+        SourceFile::parse(text, Edition::CURRENT),
+        SourceFile::parse_outline(text, Edition::CURRENT),
+    ] {
+        assert!(parse.errors_with_bodies().is_empty());
+        let handles: Vec<_> = parse
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::Fn::cast)
+            .map(|f| {
+                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
+            })
+            .collect();
+        let views: Vec<_> = parse
+            .root()
+            .descendants()
+            .filter_map(view::Fn::cast)
+            .map(|f| {
+                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
+            })
+            .collect();
+        assert_eq!(handles, [
+            ghost, spec, proof,
+            ghost, proof, spec, proof,
+            ghost, proof, spec,
+            (false, false, false),
+        ]);
+        assert_eq!(views, handles);
+    }
+}
+
+#[test]
 fn only_the_first_verification_qualifier_is_a_function_token() {
     for (prefix, spec) in [("spec const proof", true), ("proof spec", false)] {
         let text = format!("{prefix} fn f() {{}}");

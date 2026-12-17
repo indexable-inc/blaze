@@ -238,7 +238,7 @@ pub use builder::{
     RequestsOnly, RequestsSink, Sink,
 };
 pub use func::PositionField;
-pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
+pub use flags::{AlgebraicLaws, AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
 pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
 pub use op::{
     End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
@@ -252,7 +252,9 @@ pub use simplify::{
     cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
 };
 pub use simplify::{
-    ParamProof, SemProofOutput, SemProofStats, VtableMethodOffset, VtableSlotOffset,
+    ALGEBRAIC_LAW_CERT_DOMAIN, AlgebraicLawTable, CallAlgebraicSpec, algebraic_law_cert_digest,
+    ParamProof, SemProofOutput, SemProofStats,
+    VtableMethodOffset, VtableSlotOffset,
     aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto, bce, bce_hoist,
     coldsplit, coro_opt, devirt, escape, find_vtable_load_slot, gemm,
     ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
