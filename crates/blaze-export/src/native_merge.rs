@@ -49,7 +49,7 @@ use core::fmt;
 use blaze_code::record::Symbol;
 use blaze_hash::cap::Map;
 use blaze_native::Platform as NativePlatform;
-use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
+use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Placed, Region, TlsReloc};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, LinearGuard};
 
@@ -401,6 +401,45 @@ fn word_cell(at: u64, index: usize) -> Result<u64, MergeError> {
     checked_offset(at, offset, "a native word cell")
 }
 
+/// The descriptor and the symbol lookup tables must agree with the same image
+/// whether it is merged into an executable or loaded as a shared library.
+pub(crate) fn check_native_tables<E>(
+    image: &Image<'_>,
+    data: &Placed,
+    words: &Placed,
+    inits: &Placed,
+    init_end: u64,
+    shape: impl Fn(&'static str, u64) -> E,
+) -> Result<(), E> {
+    if crate::par::usize_to_u64(image.words.len()).checked_mul(8) != Some(words.len)
+        || (words.len != 0 && words.at % 8 != 0)
+    {
+        return Err(shape("native word table size or alignment", words.at));
+    }
+    if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && inits.at % 8 != 0) {
+        return Err(shape("native initializer table size or alignment", inits.at));
+    }
+    let mut end = data.at.checked_add(data.len).ok_or_else(|| shape("native data end", data.at))?;
+    for table in [words, inits] {
+        if table.len != 0 {
+            end = table.at.checked_add(table.len)
+                .filter(|&limit| table.at >= end && limit <= init_end)
+                .ok_or_else(|| shape("native table overlaps data or exceeds file bytes", table.at))?;
+        }
+    }
+    let mut previous = None;
+    for &(name, at) in image.exports.iter() {
+        if name.is_empty() || name.contains(&0) {
+            return Err(shape("empty native export name or embedded NUL", at));
+        }
+        if previous.is_some_and(|prior| prior >= name) {
+            return Err(shape("native exports not strictly sorted", at));
+        }
+        previous = Some(name);
+    }
+    Ok(())
+}
+
 fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blocks, MergeError> {
     if !page.is_power_of_two() {
         return Err(MergeError::Shape { what: "native page size is not a power of two", at: page });
@@ -453,18 +492,9 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
         previous_end = region_end;
     }
     let words = image.region(Region::Words).ok_or(MergeError::NoRegion { region: Region::Words })?;
-    if words.len != word_cell(0, image.words.len())? || (words.len != 0 && words.at % 8 != 0) {
-        return Err(MergeError::Shape { what: "native word table size or alignment", at: words.at });
-    }
     let inits = image.region(Region::Inits).ok_or(MergeError::NoRegion { region: Region::Inits })?;
-    if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && inits.at % 8 != 0) {
-        return Err(MergeError::Shape { what: "native initializer table size or alignment", at: inits.at });
-    }
-    for (first, second) in image.exports.iter().zip(image.exports.iter().skip(1)) {
-        if first.0 >= second.0 {
-            return Err(MergeError::Shape { what: "native exports not strictly sorted", at: second.1 });
-        }
-    }
+    let data = image.region(Region::Data).ok_or(MergeError::NoRegion { region: Region::Data })?;
+    check_native_tables(image, data, words, inits, init_end, |what, at| MergeError::Shape { what, at })?;
     Ok(Blocks { shift, text_at, data_at, file_end, end, got_at: got.at, got_end, init_end })
 }
 
@@ -959,7 +989,9 @@ mod tests {
         let mut bytes = Vec::from_elem(0, usize::try_from(0xC040 - START).expect("fixture byte length"));
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
+        put32(&mut bytes, 0x4008, 4); // minimal CIE with a zero id
         put32(&mut bytes, 0x4010, 20); // the FDE's length
+        put32(&mut bytes, 0x4014, 12); // distance back to the CIE
         put32(&mut bytes, 0x4018, u32::from_le_bytes((0x4004i32 - 0x4018).to_le_bytes())); // pc_begin, as lay wrote it
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
         let mut libraries = Vec::with_capacity(2);
@@ -1041,6 +1073,28 @@ mod tests {
             has_tls: false,
             tls_count: 0,
             veneers: 0,
+        }
+    }
+
+    #[test]
+    fn native_dylib_rejects_inconsistent_tables_and_word_fixups() {
+        use crate::native_dylib::{DylibError, write};
+        let alloc = alloc();
+        with alloc = alloc {
+            let mut img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
+            let mut out = LinearGuard::new(Vec::new(), |v| v.free());
+            let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            img.inits = u32::MAX;
+            assert!(matches!(write(&img, id, &mut out),
+                Err(DylibError::Shape { what: "native initializer table size or alignment", at: 0xC038 })));
+            img.inits = 1;
+            img.regions[7].at = 0xC040;
+            assert!(matches!(write(&img, id, &mut out),
+                Err(DylibError::Shape { what: "native table overlaps data or exceeds file bytes", at: 0xC040 })));
+            img.regions[7].at = 0xC038;
+            img.fixups.as_mut_slice().last_mut().expect("initializer").at = 0xC030;
+            assert!(matches!(write(&img, id, &mut out),
+                Err(DylibError::Shape { what: "a fixup overlaps the launcher's word table", at: 0xC030 })));
         }
     }
 

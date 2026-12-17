@@ -419,6 +419,25 @@ fn elf_relocates_at_original_pc_and_preserves_every_byte_outside_the_slot() {
 }
 
 #[test]
+fn incremental_patch_rejects_a_slot_crossing_the_text_end() {
+    let platform = Platform::LinuxX86_64;
+    let (image, mut table) = link(platform, DYNAMIC, SMALL);
+    let [_, middle, leaf] = symbols();
+    let body = function(platform, 2, Some(leaf));
+    let edits = [edit(middle, body.as_slice())];
+    let plan = |slots: &SlotTable<'_>| crate::plan_records_par_incremental_patch_checked(
+        &image, slots, &edits, alloc(), &SequentialExportRunner,
+    ).unwrap();
+    assert!(matches!(plan(&table), crate::IncrementalPatchResult::Patched(_)));
+    let slot = table.slot_of(middle).unwrap();
+    table.text_len = slot.at + slot.code_len - table.text_at - 1;
+    assert!(matches!(
+        plan(&table),
+        crate::IncrementalPatchResult::RequiresFullLink(crate::DeltaRefusal::ImageMismatch)
+    ));
+}
+
+#[test]
 fn fixed_planning_never_spends_the_overflow_pool() {
     let [_, middle, leaf] = symbols();
     let alloc = alloc();

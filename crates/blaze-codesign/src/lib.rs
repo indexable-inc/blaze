@@ -51,7 +51,10 @@ pub fn page_digest(page: &[u8]) -> [u8; HASH] {
 
 /// Refresh one CodeDirectory hash in an already validated signature; return its write range.
 pub fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usize, page: usize, page_bytes: usize) -> Option<Range<usize>> {
-    if page_bytes != PAGE || hash_table < code_limit {
+    if page_bytes != PAGE || u32::try_from(code_limit).is_err()
+        || hash_table.checked_sub(code_limit)? < BLOB_HEADER + DIRECTORY_HEADER + 1
+        || hash_table.checked_add(page_count(code_limit).checked_mul(HASH)?)? > image.len()
+    {
         return None;
     }
     let start = page.checked_mul(page_bytes)?;
@@ -84,8 +87,9 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
     (header + wide(identifier.len()) + pages * wide(HASH) + mask) & !mask
 }
 
-/// Hash one page with sorted, disjoint destination ranges and equal-length
-/// replacement ranges. Callers may skip patches ending before the page.
+/// Hash one aligned page with sorted, nonempty, disjoint destination ranges
+/// and equal-length replacements. Callers may pass just the intersecting
+/// patches. Every supplied range is validated, even beyond the page.
 pub fn hash_page_with_overlay(
     payload: &[u8],
     patches: impl Iterator<Item = Option<(Range<usize>, Range<usize>)>>,
@@ -93,28 +97,29 @@ pub fn hash_page_with_overlay(
     start: usize,
 ) -> Option<[u8; HASH]> {
     let end = start.checked_add(PAGE)?.min(payload.len());
-    if start >= end {
+    if start >= end || start % PAGE != 0 || u32::try_from(payload.len()).is_err() {
         return None;
     }
     let mut hash = blaze_sha256::Sha256::new();
     let mut cursor = start;
+    let mut previous_end = 0;
     for patch in patches {
         let (dest, source) = patch?;
-        if dest.start >= end {
-            break;
-        }
-        if dest.end.checked_sub(dest.start)? != source.end.checked_sub(source.start)? {
+        let patch = bytes.get(source)?;
+        if dest.start < previous_end || dest.end > payload.len() || patch.is_empty()
+            || dest.end.checked_sub(dest.start)? != patch.len()
+        {
             return None;
         }
-        if dest.end <= start {
-            continue;
+        previous_end = dest.end;
+        // A later, out-of-order range could still target this page.
+        if dest.end > start && dest.start < end {
+            let from = dest.start.max(start);
+            let to = dest.end.min(end);
+            hash.update(payload.get(cursor..from)?);
+            hash.update(patch.get(from.checked_sub(dest.start)?..to.checked_sub(dest.start)?)?);
+            cursor = to;
         }
-        let from = dest.start.max(start);
-        let to = dest.end.min(end);
-        hash.update(payload.get(cursor..from)?);
-        let patch = bytes.get(source)?;
-        hash.update(patch.get(from.checked_sub(dest.start)?..to.checked_sub(dest.start)?)?);
-        cursor = to;
     }
     hash.update(payload.get(cursor..end)?);
     Some(hash.finish())
@@ -134,16 +139,22 @@ fn overlay_skips_earlier_pages_and_clips_crossing_patch() {
 }
 
 pub fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> Option<[u8; BLOB_HEADER + DIRECTORY_HEADER]> {
-    if text_len > u64::try_from(limit).ok()? {
+    let code_limit = u32::try_from(limit).ok()?;
+    if text_len > u64::from(code_limit) {
         return None;
     }
     let pages = page_count(limit);
     let hashes_at = DIRECTORY_HEADER.checked_add(identifier_len)?.checked_add(1)?;
     let directory_len = hashes_at.checked_add(pages.checked_mul(HASH)?)?;
+    let blob_len = u32::try_from(BLOB_HEADER.checked_add(directory_len)?).ok()?;
+    // LC_CODE_SIGNATURE includes alignment padding, the SuperBlob does not.
+    if blob_len > u32::MAX - u32::try_from(ALIGNMENT - 1).ok()? {
+        return None;
+    }
     let mut header = [0; BLOB_HEADER + DIRECTORY_HEADER];
     let fields = [
         SUPER_BLOB,
-        u32::try_from(BLOB_HEADER.checked_add(directory_len)?).ok()?,
+        blob_len,
         1, // super blob's count
         0, // CSSLOT_CODEDIRECTORY
         u32::try_from(BLOB_HEADER).ok()?,
@@ -155,7 +166,7 @@ pub fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main
         u32::try_from(DIRECTORY_HEADER).ok()?,
         0, // nSpecialSlots
         u32::try_from(pages).ok()?,
-        u32::try_from(limit).ok()?,
+        code_limit,
         u32::from_be_bytes([u8::try_from(HASH).ok()?, HASH_SHA256, 0, PAGE_SHIFT]),
         0, // spare2
         0, // scatterOffset
@@ -182,13 +193,99 @@ pub fn hash_offset(blob: &[u8], limit: usize, text_len: u64, main: bool) -> Opti
     let hashes = BLOB_HEADER.checked_add(offset)?;
     let identifier = blob.get(header.len()..hashes)?.strip_suffix(&[0])?;
     let end = hashes.checked_add(page_count(limit).checked_mul(HASH)?)?;
-    if u32::try_from(limit).is_err() || u32::try_from(end).is_err()
-        || identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
-        || (end.checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1)) != blob.len()
-        || blob.get(end..)?.iter().any(|&byte| byte != 0)
+    if (end.checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1)) != blob.len()
         || header != signature_header(limit, identifier.len(), text_len, main)?.as_slice()
+        || blob.get(end..)?.iter().any(|&byte| byte != 0)
+        || identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
     {
         return None;
     }
     Some(hashes)
+}
+
+#[cfg(test)]
+#[test]
+fn overlay_rejects_malformed_ranges_even_outside_the_page() {
+    let payload = [0; PAGE + 2];
+    let digest = |start, patches: [Option<(Range<usize>, Range<usize>)>; 2]| {
+        hash_page_with_overlay(&payload, patches.into_iter(), &[1, 2], start)
+    };
+    let first = Some((0..1, 0..1));
+    let last = Some((PAGE..PAGE + 1, 1..2));
+    for invalid in [
+        None,
+        Some((1..1, 0..0)),
+        Some((1..2, 2..3)),
+        Some((PAGE..PAGE + 1, 0..2)),
+        Some((PAGE + 1..PAGE + 3, 0..2)),
+        Some((usize::MAX - 1..usize::MAX, 0..1)),
+    ] {
+        assert_eq!(digest(0, [first.clone(), invalid]), None);
+    }
+    assert_eq!(digest(0, [last.clone(), first.clone()]), None);
+    assert_eq!(digest(PAGE, [Some((0..2, 0..2)), Some((1..2, 0..1))]), None);
+    assert_eq!(digest(1, [first.clone(), last.clone()]), None);
+    assert_eq!(digest(usize::MAX, [first, last.clone()]), None);
+    assert_eq!(digest(PAGE, [last, Some((PAGE + 1..PAGE + 2, 0..1))]), Some(page_digest(&[2, 1])));
+}
+
+#[cfg(test)]
+#[test]
+fn signature_sizes_include_load_command_padding() -> Result<(), core::num::TryFromIntError> {
+    assert_eq!(len("", u64::MAX), (1u64 << 57) + 112);
+    assert_eq!(page_count(usize::MAX), usize::MAX / PAGE + 1);
+    assert!(signature_header(1, usize::MAX, 1, false).is_none());
+    assert!(signature_header(1, 0, 2, false).is_none());
+    let max = usize::try_from(u32::MAX)?;
+    let longest = (max & !(ALIGNMENT - 1)) - BLOB_HEADER - DIRECTORY_HEADER - 1;
+    assert!(signature_header(0, longest, 0, false).is_some());
+    assert!(signature_header(0, longest + 1, 0, false).is_none());
+    assert!(signature_header(max, 0, 0, true).is_some());
+    if let Some(oversize) = max.checked_add(1) {
+        assert!(signature_header(oversize, 0, 0, true).is_none());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn signature_rejects_redirected_fields_and_truncation() {
+    const HEADER: usize = BLOB_HEADER + DIRECTORY_HEADER;
+    let mut blob = [0; 144];
+    if let (Some(dst), Some(header)) = (blob.get_mut(..HEADER), signature_header(1, 0, 1, true)) {
+        dst.copy_from_slice(&header);
+    }
+    assert_eq!(hash_offset(&blob, 1, 1, true), Some(HEADER + 1));
+    for end in 0..blob.len() {
+        assert_eq!(blob.get(..end).and_then(|bytes| hash_offset(bytes, 1, 1, true)), None);
+    }
+    for index in (0..=HEADER).chain(HEADER + 1 + HASH..blob.len()) {
+        let mut changed = blob;
+        if let Some(byte) = changed.get_mut(index) {
+            *byte ^= 1;
+        }
+        assert_eq!(hash_offset(&changed, 1, 1, true), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_requires_complete_table_and_fixed_page_size() {
+    const LIMIT: usize = PAGE + 1;
+    const TABLE: usize = LIMIT + BLOB_HEADER + DIRECTORY_HEADER + 1;
+    let mut image = [0x55; TABLE + 2 * HASH];
+    let original = image;
+    for size in [0, PAGE - 1, PAGE * 2, usize::MAX] {
+        assert_eq!(refresh_page(&mut image, LIMIT, TABLE, 0, size), None);
+    }
+    for offset in [LIMIT - 1, LIMIT, TABLE - 1, TABLE + 1, usize::MAX] {
+        assert_eq!(refresh_page(&mut image, LIMIT, offset, 0, PAGE), None);
+    }
+    for page in [2, usize::MAX] {
+        assert_eq!(refresh_page(&mut image, LIMIT, TABLE, page, PAGE), None);
+    }
+    assert_eq!(image, original);
+    let slot = TABLE + HASH..image.len();
+    assert_eq!(refresh_page(&mut image, LIMIT, TABLE, 1, PAGE), Some(slot.clone()));
+    assert_eq!(image.get(slot), Some(page_digest(&[0x55]).as_slice()));
 }

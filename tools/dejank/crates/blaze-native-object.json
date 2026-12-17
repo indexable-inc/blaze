@@ -4,7 +4,20 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H481",
+      "severity": "P1",
+      "summary": "Validate ELF and Mach-O headers, tables and references",
+      "mechanism": "Check ELF version, header size and section links. Preserve extended counts in section zero and ignore unspecified fields in other inactive headers. Bound Mach-O load commands by the declared command region and validate command sizes. Check string table termination and relocation references in both readers. Use logical 64-bit bounds for compressed ELF debug data and accept absolute Mach-O references in skipped sections.",
+      "files": [
+        "crates/blaze-native-object/src/elf.rs",
+        "crates/blaze-native-object/src/macho.rs",
+        "crates/blaze-native-object/src/object.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -14,6 +27,7 @@
   "conclusions": [
     "H426 moved object, elf and macho together. blaze-native re-exports all three modules and object::Platform.",
     "Production dependencies include only blaze-ar and blaze-own. Static review only.",
-    "H454 static audit only. ELF and Mach-O readers, relocation widths and archive errors remain available through the native re-exports."
+    "H454 static audit only. ELF and Mach-O readers, relocation widths and archive errors remain available through the native re-exports.",
+    "H481 static audit only. Public APIs are unchanged. Added tests for malformed objects, format dispatch, checked offset arithmetic and relocation bounds. No builds or tests ran."
   ]
 }

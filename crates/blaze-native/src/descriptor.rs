@@ -360,6 +360,21 @@ pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), 
             .ok_or_else(|| truncated("a word's name", at))?;
         text = range.end;
     }
+    // Only the padding to the next eight-byte boundary precedes the rows.
+    if table.len() - text >= 8 {
+        return Err(bad);
+    }
+    let mut previous = None;
+    for i in 0..d.pointers {
+        let row = names_end.checked_add(index(u64::from(i) * POINTER_ROW_LEN, "a pointer row")?).ok_or(bad)?;
+        let cell = u64_at(file, row, "a pointer row's address")?;
+        let word = u32_at(file, row + 8, "a pointer row's word")?;
+        let pad = u32_at(file, row + 12, "a pointer row's padding")?;
+        if word >= d.words || pad != 0 || previous.is_some_and(|last| cell <= last) {
+            return Err(truncated("a pointer row", row));
+        }
+        previous = Some(cell);
+    }
     Ok((d, names))
 }
 
@@ -458,6 +473,24 @@ mod tests {
         put32(&mut f, 0x13c, 3);
         f[0x140..0x145].copy_from_slice(b"_a_bc");
         f
+    }
+
+    #[test]
+    fn descriptor_checks_pointer_row_contents_and_name_padding() {
+        let mut file = dylib(MAGIC);
+        file[0x10c..0x110].copy_from_slice(&2u32.to_le_bytes());
+        file[0x148..0x150].copy_from_slice(&0x4068u64.to_le_bytes());
+        file[0x158..0x160].copy_from_slice(&0x4070u64.to_le_bytes());
+        file[0x160..0x164].copy_from_slice(&1u32.to_le_bytes());
+        assert!(read(&file, Platform::MacosArm64).is_ok());
+        for (offset, value) in [(0x150, 2u8), (0x154, 1), (0x158, 0x68), (0x158, 0x60)] {
+            let mut damaged = file;
+            damaged[offset] = value;
+            assert!(read(&damaged, Platform::MacosArm64).is_err(), "field at {offset}");
+        }
+        let mut gap = dylib(MAGIC);
+        gap[0x120] = 0x50;
+        assert!(read(&gap, Platform::MacosArm64).is_err());
     }
 
     #[test]

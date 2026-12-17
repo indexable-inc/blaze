@@ -5,7 +5,8 @@
 //! `LC_SEGMENT_64` in order) or ELF's section header `i` (index 0, the null header, included);
 //! symbol `i` is the file's symbol table entry `i`. Sections the image never holds (debug
 //! information, the address-significance table, ELF's structural sections) are kept with
-//! [`SectionKind::Skip`] so the indexes stay the file's; their relocations are not read.
+//! [`SectionKind::Skip`] so the indexes stay the file's. Their relocation references are checked,
+//! but their relocations are not retained.
 //!
 //! Positions in errors (`at`) are offsets in the file's bytes unless a variant says otherwise.
 
@@ -369,13 +370,74 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
     Ok(())
 }
 
-/// Checks a relocation's place lies inside its section.
-pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<u32, ReadError> {
+/// Skipped sections can have logical offsets wider than the linker's model.
+pub(crate) fn check_place(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<(), ReadError> {
     let len = u64::try_from(width(kind, platform))
         .map_err(|cause| ReadError::Integer { what: "relocation width", at: at32(at), cause })?;
-    let end = offset.checked_add(len);
-    match (u32::try_from(offset), end) {
-        (Ok(offset), Some(end)) if end <= size => Ok(offset),
-        (Ok(_) | Err(_), Some(_) | None) => Err(ReadError::Malformed { what: "a relocation's place is outside its section", at: at32(at) }),
+    match offset.checked_add(len) {
+        Some(end) if end <= size => Ok(()),
+        Some(_) | None => Err(ReadError::Malformed { what: "a relocation's place is outside its section", at: at32(at) }),
+    }
+}
+
+/// A retained relocation also needs a representable place.
+pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<u32, ReadError> {
+    check_place(offset, kind, size, at, platform)?;
+    u32::try_from(offset).map_err(|_| ReadError::Malformed { what: "relocation offset exceeds 32 bits", at: at32(at) })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Allocation failure must never count as successful rejection of a malformed fixture.
+    pub(crate) fn accepts(platform: Platform, bytes: &[u8]) -> bool {
+        let storage = blaze_own::Inline::<16384>::new();
+        let arena = blaze_own::Erased::new(&storage);
+        let alloc = arena.bump().alloc();
+        let result = with alloc = alloc { read(platform, bytes) };
+        match result {
+            Ok(object) => {
+                object.drop_with(alloc);
+                true
+            }
+            Err(ReadError::Alloc(why)) => panic!("object fixture allocation failed: {why:?}"),
+            Err(ReadError::WrongFormat { .. } | ReadError::Truncated { .. } | ReadError::Integer { .. }
+                | ReadError::TruncatedPlace { .. } | ReadError::Unsupported { .. } | ReadError::Malformed { .. }) => false,
+        }
+    }
+
+    #[test]
+    fn dispatch_rejects_wrong_magic_and_incomplete_headers() {
+        for (platform, magic, other) in [
+            (Platform::LinuxArm64, crate::elf::MAGIC_BYTES, crate::macho::MAGIC_BYTES),
+            (Platform::LinuxX86_64, crate::elf::MAGIC_BYTES, crate::macho::MAGIC_BYTES),
+            (Platform::MacosArm64, crate::macho::MAGIC_BYTES, crate::elf::MAGIC_BYTES),
+        ] {
+            assert!(!accepts(platform, &[]));
+            assert!(!accepts(platform, &other));
+            assert!(!accepts(platform, &magic));
+        }
+    }
+
+    #[test]
+    fn file_ranges_distinguish_exact_end_from_overflow() {
+        assert_eq!(slice(b"abc", 3, 0), Ok(&b""[..]));
+        assert_eq!(slice(b"abc", 3, 1), Err(ReadError::Truncated { at: 3 }));
+        assert_eq!(slice(b"abc", 1, usize::MAX), Err(ReadError::Truncated { at: 1 }));
+        assert_eq!(offset(0, usize::MAX, 2, 12), Err(ReadError::Truncated { at: 12 }));
+        assert_eq!(offset(1, usize::MAX, 1, 16), Err(ReadError::Truncated { at: 16 }));
+    }
+
+    #[test]
+    fn relocation_place_must_fit_section_and_model() {
+        let platform = Platform::LinuxArm64;
+        assert_eq!(place_fits(8, RelocKind::Abs64, 16, 24, platform), Ok(8));
+        for (place, size) in [(9, 16), (u64::MAX, u64::MAX), (u64::from(u32::MAX) + 1, u64::MAX)] {
+            assert!(matches!(
+                place_fits(place, RelocKind::Abs64, size, 24, platform),
+                Err(ReadError::Malformed { at: 24, .. })
+            ));
+        }
     }
 }

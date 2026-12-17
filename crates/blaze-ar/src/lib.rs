@@ -123,6 +123,9 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
 
         // `at` moves on before the member is looked at, so every branch below may `continue`.
         at = data_end.checked_add(size & 1).filter(|&end| end <= bytes.len()).ok_or(truncated)?;
+        if size & 1 != 0 && bytes.get(data_end) != Some(&b'\n') {
+            return Err(ArError::Header { at: at32, why: "an odd member needs newline padding" });
+        }
 
         if SYMBOL_INDEXES.contains(&raw) {
             continue;
@@ -131,7 +134,18 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             if long_names.is_some() {
                 return Err(ArError::Header { at: at32, why: "a second GNU long-name table (`//`)" });
             }
-            let names = Names::new(data, b'\n').map_err(ArError::Alloc)?;
+            // GNU ar can count the final alignment newline in the table's size.
+            let table = if size & 1 == 0 && data.ends_with(b"\n\n") {
+                data.strip_suffix(b"\n").ok_or(truncated)?
+            } else {
+                data
+            };
+            for line in table.split_inclusive(|&byte| byte == b'\n') {
+                if line.len() <= 2 || !line.ends_with(b"/\n") || line.contains(&0) {
+                    return Err(ArError::Header { at: at32, why: "invalid GNU long-name entry or missing slash-newline" });
+                }
+            }
+            let names = Names::new(table, b'\n').map_err(ArError::Alloc)?;
             long_names = Some(LinearGuard::new(names, |v| v.drop_with(alloc)));
             continue;
         }
@@ -139,17 +153,30 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             // BSD long name: the data's first `len` bytes, NUL-padded.
             let len = decimal(len).ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name length is not a decimal number" })?;
             let too_long = ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" };
-            (trim_end(data.get(..len).ok_or(too_long)?, 0), data.get(len..).ok_or(too_long)?)
+            let name = trim_end(data.get(..len).ok_or(too_long)?, 0);
+            if name.contains(&0) {
+                return Err(ArError::Header { at: at32, why: "non-padding bytes after a BSD name's NUL" });
+            }
+            (name, data.get(len..).ok_or(too_long)?)
         } else if let Some(offset) = raw.strip_prefix(b"/") {
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).
             let offset = decimal(offset).ok_or(ArError::Header { at: at32, why: "a GNU `/<offset>` name is not a decimal number" })?;
-            let table = long_names.as_ref().ok_or(ArError::LongName { at: at32 })?;
-            let entry = table.at(offset, header_at).map_err(|error| ArError::Header { at: at32, why: error.what })?;
+            let names = long_names.as_ref().ok_or(ArError::LongName { at: at32 })?;
+            if offset != 0 && names.table.get(offset - 1) != Some(&b'\n') {
+                return Err(ArError::Header { at: at32, why: "GNU name offset does not point to an entry boundary" });
+            }
+            let entry = names.at(offset, header_at).map_err(|error| ArError::Header { at: at32, why: error.what })?;
             (strip_slash(entry), data)
         } else {
             // A short name: BSD's as written, GNU's with its ending `/`.
+            if raw.contains(&0) {
+                return Err(ArError::Header { at: at32, why: "NUL in a short name" });
+            }
             (strip_slash(raw), data)
         };
+        if name.is_empty() {
+            return Err(ArError::Header { at: at32, why: "empty member name" });
+        }
         if SYMBOL_INDEXES.contains(&name) {
             continue;
         }
@@ -254,4 +281,87 @@ fn indexed_names_stop_at_the_terminator_and_reject_missing_ends() {
     assert_eq!(names.at(1, 0).expect("short suffix"), &table[1..64]);
     assert!(matches!(names.at(65, 7), Err(NameError { at: 7, .. })));
     assert!(matches!(names.at(usize::MAX, 8), Err(NameError { at: 8, .. })));
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    fn member(name: &[u8], size: &[u8], data: &[u8; 4]) -> [u8; 72] {
+        let mut bytes = [b' '; 72];
+        bytes[..8].copy_from_slice(GLOBAL_HEADER);
+        bytes[8..8 + name.len()].copy_from_slice(name);
+        bytes[56..56 + size.len()].copy_from_slice(size);
+        bytes[66..68].copy_from_slice(FMAG);
+        bytes[68..].copy_from_slice(data);
+        bytes
+    }
+
+    fn parse(bytes: &[u8]) -> Result<(), ArError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let archive = with alloc = alloc { read(bytes)? };
+        archive.drop_with(alloc);
+        Ok(())
+    }
+
+    #[test]
+    fn magic_header_and_decimal_fields() {
+        assert_eq!(parse(b"!<arch>"), Err(ArError::NotAnArchive));
+        assert_eq!(parse(b"!<oops>\n"), Err(ArError::NotAnArchive));
+        assert_eq!(parse(THIN_HEADER), Err(ArError::Thin));
+        assert_eq!(parse(GLOBAL_HEADER), Ok(()));
+        let mut bytes = member(b"x/", b"0", b"....");
+        assert_eq!(parse(&bytes[..68]), Ok(()));
+        assert_eq!(parse(&bytes[..67]), Err(ArError::Truncated { at: 8 }));
+        bytes[66] = 0;
+        assert!(matches!(parse(&bytes[..68]), Err(ArError::Header { at: 8, .. })));
+        for size in ["", " 4", "+4", "-1", "4x", "4 0", "4\0", "4\t"] {
+            assert!(matches!(parse(&member(b"x/", size.as_bytes(), b"data")), Err(ArError::Header { at: 8, .. })));
+        }
+        assert!(parse(&member(b"x/", b"9999999999", b"data")).is_err());
+        assert_eq!(decimal(b"18446744073709551616"), None);
+    }
+
+    #[test]
+    fn odd_member_requires_exact_padding() {
+        let mut bytes = member(b"x/", b"3", b"abc\n");
+        assert_eq!(parse(&bytes), Ok(()));
+        for end in [70, 71] {
+            assert_eq!(parse(&bytes[..end]), Err(ArError::Truncated { at: 8 }));
+        }
+        bytes[71] = 0;
+        assert!(matches!(parse(&bytes), Err(ArError::Header { at: 8, .. })));
+    }
+
+    #[test]
+    fn bsd_names_are_length_delimited_with_optional_nul_padding() {
+        for name in ["", "#1/", "#1/0", "#1/+1", "#1/5", "#1/9999999999999"] {
+            assert!(matches!(parse(&member(name.as_bytes(), b"4", b"name")), Err(ArError::Header { at: 8, .. })));
+        }
+        assert!(parse(&member(b"#1/4", b"4", b"a\0b\0")).is_err());
+        assert!(parse(&member(b"#1/4", b"4", b"\0\0\0\0")).is_err());
+        assert_eq!(parse(&member(b"#1/4", b"4", b"name")), Ok(()));
+        assert_eq!(parse(&member(b"#1/3", b"4", b"a\0\0x")), Ok(()));
+    }
+
+    #[test]
+    fn gnu_references_require_one_well_formed_table_and_entry_starts() {
+        assert_eq!(parse(&member(b"/0", b"4", b"data")), Err(ArError::LongName { at: 8 }));
+        for data in [b"name", b"abc\n", b"ab/x", b"a\0/\n"] {
+            assert!(matches!(parse(&member(b"//", b"4", data)), Err(ArError::Header { at: 8, .. })));
+        }
+        let mut bytes = [0; 132];
+        bytes[..72].copy_from_slice(&member(b"//", b"4", b"x/\n\n"));
+        for name in ["//", "/-1", "/1x", "/1", "/2", "/3", "/4", "/999999999999999"] {
+            bytes[72..].copy_from_slice(&member(name.as_bytes(), b"0", b"....")[8..68]);
+            assert!(matches!(parse(&bytes), Err(ArError::Header { at: 72, .. })));
+        }
+        bytes[72..].copy_from_slice(&member(b"/0", b"0", b"....")[8..68]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let archive = with alloc = alloc { read(&bytes).expect("GNU archive") };
+        let archive = LinearGuard::new(archive, |v| v.drop_with(alloc));
+        assert_eq!(archive.members.len(), 1);
+        assert_eq!(archive.members[0].name, b"x");
+        assert!(archive.members[0].bytes.is_empty());
+    }
 }

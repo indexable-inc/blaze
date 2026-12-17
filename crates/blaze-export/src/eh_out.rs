@@ -186,9 +186,19 @@ impl Outside<'_, '_> {
         let len = usize_of(u64::from(frame.len), "native FDE length")?;
         // At least the length, CIE pointer, initial location and range. The
         // metadata includes the length word, while the encoded value does not.
-        if len < 16 || bytes.get(start..).and_then(|tail| tail.get(..len)).is_none()
-            || crate::bytes::rd_u32(bytes, start) != Some(frame.len - 4)
-        {
+        let fde = bytes.get(start..).and_then(|tail| tail.get(..len)).ok_or(invalid)?;
+        if len < 16 || crate::bytes::rd_u32(fde, 0) != Some(frame.len - 4) {
+            return Err(invalid);
+        }
+        // The backward distance is measured from the pointer, four bytes
+        // after the FDE starts. The whole referenced CIE must precede it.
+        let back = crate::bytes::rd_u32(fde, 4).ok_or(invalid)?;
+        let cie_at = offset.checked_add(4).and_then(|at| at.checked_sub(u64::from(back))).ok_or(invalid)?;
+        let prefix = bytes.get(usize_of(cie_at, "native CIE offset")?..start).ok_or(invalid)?;
+        let body_len = crate::bytes::rd_u32(prefix, 0).ok_or(invalid)?;
+        let end = usize_of(u64::from(body_len.checked_add(4).ok_or(invalid)?), "native CIE length")?;
+        let cie = prefix.get(..end).ok_or(invalid)?;
+        if crate::bytes::rd_u32(cie, 4) != Some(0) {
             return Err(invalid);
         }
         Ok(offset)
@@ -1976,9 +1986,16 @@ mod par_tests {
     fn native_fde_extent_includes_the_length_word() {
         let frame = blaze_native::image::Frame { at: 0x1008, len: 16, start: 0, range: 4 };
         let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&4u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&12u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&12u32.to_le_bytes());
         assert_eq!(Outside::fde_offset(0x1000, &bytes, &frame), Ok(8));
         assert!(Outside::fde_offset(0x1000, &bytes[..23], &frame).is_err());
+        for (field, word) in [(12, 0u32), (12, 13), (4, 1), (0, 3), (0, 5), (0, u32::MAX)] {
+            let mut bad = bytes;
+            bad[field..field + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(Outside::fde_offset(0x1000, &bad, &frame).is_err());
+        }
         bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Outside::fde_offset(0x1000, &bytes, &frame).is_err());
     }

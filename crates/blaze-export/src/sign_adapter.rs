@@ -63,7 +63,14 @@ pub(crate) fn hash_pages_with_overlay_par<R: ExportRunner>(
                 let first_span = spans.partition_point(|span| {
                     span.file_offset.saturating_add(u64::from(span.data_len)) <= usize_to_u64(start)
                 });
-                hash_page_with_overlay(payload, spans.get(first_span..)?.iter().map(|span| span.ranges()), bytes, start)
+                // The patch planner has already sorted and checked disjointness.
+                // The signer validates every span it receives, so passing the
+                // entire suffix would rescan later pages for each dirty page.
+                let end = usize_to_u64(start.checked_add(PAGE)?);
+                let patches = spans.get(first_span..)?.iter()
+                    .take_while(|span| span.file_offset < end)
+                    .map(|span| span.ranges());
+                hash_page_with_overlay(payload, patches, bytes, start)
             });
         }
     }).map_err(|error| ExportError::Runner { what: "hash patched code pages", error })

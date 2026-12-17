@@ -21,7 +21,7 @@
 //! symbol table, which is read whole), `LC_BUILD_VERSION` and `LC_VERSION_MIN_MACOSX` (the
 //! deployment target, which the program's own record states), `LC_LINKER_OPTIMIZATION_HINT`
 //! (hints a linker MAY use to relax ADRP sequences; skipping them leaves correct code) and
-//! `LC_DATA_IN_CODE` (marks data inside code for disassemblers) are read and ignored;
+//! `LC_DATA_IN_CODE` (marks data inside code for disassemblers) are bounds checked only;
 //! `LC_LINKER_OPTION` only when empty (its strings are `-l`/`-framework` options the link would
 //! have to obey); any other is refused by number.
 
@@ -136,6 +136,9 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     let sizeofcmds = index(u64::from(u32_at(bytes, 20)?), 20)?;
     let cmds_end = offset(HEADER_LEN, sizeofcmds, 1, 20)?;
     slice(bytes, HEADER_LEN, sizeofcmds)?;
+    if sizeofcmds % 8 != 0 || index(u64::from(ncmds), 16)? > sizeofcmds / 8 {
+        return Err(ReadError::Malformed { what: "mach-o command count or alignment disagrees with sizeofcmds", at: 16 });
+    }
 
     let mut object = LinearGuard::new(Object {
         sections: Vec::new(),
@@ -151,9 +154,13 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     push(&mut ranges, (0, cmds_end))?;
     let mut vm_ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut symtab = None;
+    let mut dysymtab = None;
 
     let mut at = HEADER_LEN;
     for _ in 0..ncmds {
+        if cmds_end - at < 8 {
+            return Err(ReadError::Malformed { what: "missing mach-o load command header", at: at32(at) });
+        }
         let cmd = u32_at(bytes, at)?;
         let size = index(u64::from(u32_at(bytes, at + 4)?), at + 4)?;
         if size < 8 || size % 8 != 0 || size > cmds_end - at {
@@ -183,8 +190,8 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
                 }
             }
             LC_SYMTAB => {
-                if size < 24 {
-                    return Err(ReadError::Malformed { what: "short LC_SYMTAB", at: at32(at) });
+                if size != 24 {
+                    return Err(ReadError::Malformed { what: "incorrect LC_SYMTAB size", at: at32(at) });
                 }
                 if symtab.is_some() {
                     return Err(ReadError::Malformed { what: "a second LC_SYMTAB", at: at32(at) });
@@ -195,7 +202,10 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
                 let strsize = index(u64::from(u32_at(bytes, at + 20)?), at + 20)?;
                 let sym_len = offset(0, nsyms, NLIST_LEN, at + 12)?;
                 slice(bytes, symoff, sym_len)?;
-                slice(bytes, stroff, strsize)?;
+                let strings = slice(bytes, stroff, strsize)?;
+                if !strings.is_empty() && strings.last() != Some(&0) {
+                    return Err(ReadError::Malformed { what: "unterminated mach-o string table", at: at32(stroff) });
+                }
                 if nsyms != 0 {
                     push(&mut ranges, (symoff, symoff + sym_len))?;
                 }
@@ -204,7 +214,29 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
                 }
                 symtab = Some((symoff, nsyms, stroff, strsize));
             }
-            LC_DYSYMTAB | LC_BUILD_VERSION | LC_VERSION_MIN_MACOSX | LC_LINKER_OPTIMIZATION_HINT | LC_DATA_IN_CODE => {}
+            LC_DYSYMTAB => {
+                if size != 80 || dysymtab.is_some() {
+                    return Err(ReadError::Malformed { what: "duplicate or incorrectly sized LC_DYSYMTAB", at: at32(at) });
+                }
+                dysymtab = Some(at);
+                // TOC, dylib_module_64, references, indirect symbols and two relocation arrays.
+                for (field, stride) in [(32, 8), (40, 56), (48, 4), (56, 4), (64, RELOC_LEN), (72, RELOC_LEN)] {
+                    auxiliary_table(bytes, at + field, stride, &mut ranges)?;
+                }
+            }
+            LC_BUILD_VERSION => {
+                if size < 24 || index(u64::from(u32_at(bytes, at + 20)?), at + 20)? != (size - 24) / 8 {
+                    return Err(ReadError::Malformed { what: "LC_BUILD_VERSION tool count disagrees with cmdsize", at: at32(at) });
+                }
+            }
+            LC_VERSION_MIN_MACOSX | LC_LINKER_OPTIMIZATION_HINT | LC_DATA_IN_CODE => {
+                if size != 16 {
+                    return Err(ReadError::Malformed { what: "incorrect mach-o load command size", at: at32(at) });
+                }
+                if cmd != LC_VERSION_MIN_MACOSX {
+                    auxiliary_table(bytes, at + 8, 1, &mut ranges)?;
+                }
+            }
             LC_LINKER_OPTION => {
                 if size < 12 {
                     return Err(ReadError::Malformed { what: "short LC_LINKER_OPTION", at: at32(at) });
@@ -220,6 +252,16 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     }
     if at != cmds_end {
         return Err(ReadError::Malformed { what: "ncmds does not consume sizeofcmds", at: 20 });
+    }
+    if let Some(command) = dysymtab {
+        let (_, nsyms, _, _) = symtab.ok_or(ReadError::Malformed { what: "LC_DYSYMTAB without LC_SYMTAB", at: at32(command) })?;
+        for field in [command + 8, command + 16, command + 24] {
+            let start = index(u64::from(u32_at(bytes, field)?), field)?;
+            let count = index(u64::from(u32_at(bytes, field + 4)?), field + 4)?;
+            if offset(start, count, 1, field)? > nsyms {
+                return Err(ReadError::Malformed { what: "LC_DYSYMTAB range outside LC_SYMTAB", at: at32(field) });
+            }
+        }
     }
     // Reject aliases before expanding any relocation or compact unwind rows.
     ranges.sort_unstable();
@@ -255,6 +297,20 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     }
 
     Ok(LinearGuard::dismiss(object))
+}
+
+/// An offset/count pair in a load command, bounded before recording the occupied bytes.
+fn auxiliary_table(bytes: &[u8], field: usize, stride: usize, ranges: &mut Vec<(usize, usize)>) -> Result<(), ReadError> using alloc: Alloc<'_> {
+    let start = index(u64::from(u32_at(bytes, field)?), field)?;
+    let count = index(u64::from(u32_at(bytes, field + 4)?), field + 4)?;
+    let end = offset(start, count, stride, field)?;
+    if end > bytes.len() {
+        return Err(ReadError::Truncated { at: at32(start) });
+    }
+    if count != 0 {
+        push(ranges, (start, end))?;
+    }
+    Ok(())
 }
 
 /// One `section_64` at `at`.
@@ -315,9 +371,7 @@ fn read_section<'a>(
             return Err(ReadError::Truncated { at: at32(reloff) });
         }
         push(ranges, (reloff, end))?;
-        if kind != SectionKind::Skip {
-            push(tables, Table { section: number, reloff, nreloc })?;
-        }
+        push(tables, Table { section: number, reloff, nreloc })?;
     }
     Ok(())
 }
@@ -389,6 +443,9 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &Names<'a>, addresses: &[
         return Err(ReadError::Unsupported { what: "mach-o stab (debugging) symbol", value: u32::from(n_type), at: at32(at + 4) });
     }
     let name = strtab.at(strx, at)?;
+    if n_type & N_TYPE != N_SECT && n_sect != 0 {
+        return Err(ReadError::Malformed { what: "non-section mach-o symbol has nonzero n_sect", at: at32(at + 5) });
+    }
     let external = n_type & N_EXT != 0;
     let def = match n_type & N_TYPE {
         N_UNDF if external && n_value != 0 => {
@@ -452,6 +509,22 @@ fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: 
     let section = sections.get(index(u64::from(table.section), table.reloff)?).ok_or(ReadError::Malformed {
         what: "mach-o relocation table names no section", at: at32(table.reloff),
     })?;
+    // Skipped sections contribute no writes. Check references without imposing
+    // linker-specific relocation support on debug data.
+    if section.kind == SectionKind::Skip {
+        for n in 0..table.nreloc {
+            let raw = raw_at(bytes, table.reloff + n * RELOC_LEN)?;
+            // r_length occupies two bits, so this width is at most eight.
+            if u64::from(raw.address) + (1u64 << raw.length) > section.size {
+                return Err(ReadError::Malformed { what: "mach-o relocation outside skipped section", at: at32(raw.at) });
+            }
+            // R_ABS has no section reference. ADDEND encodes an immediate.
+            if raw.kind != ARM64_RELOC_ADDEND && (raw.external || raw.symbolnum != 0) {
+                let _ = target(raw, addresses, nsyms)?;
+            }
+        }
+        return Ok(());
+    }
     let mut n = 0usize;
     while n < table.nreloc {
         let raw = raw_at(bytes, table.reloff + n * RELOC_LEN)?;
@@ -738,4 +811,95 @@ fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: 
 
 fn trim_nul(field: &[u8]) -> &[u8] {
     field.split(|&b| b == 0).next().unwrap_or(field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::tests::accepts;
+
+    fn put(bytes: &mut [u8], at: usize, value: u32) {
+        bytes.get_mut(at..at + 4).expect("fixture field").copy_from_slice(&value.to_le_bytes());
+    }
+
+    // One eight-byte section, an external UNSIGNED relocation, one N_SECT symbol
+    // and a string table with an unreferenced trailing empty string.
+    fn fixture() -> [u8; 244] {
+        let mut bytes = [0; 244];
+        for (at, value) in [
+            (0, MH_MAGIC_64), (4, CPU_TYPE_ARM64), (12, MH_OBJECT), (16, 2), (20, 176),
+            (32, LC_SEGMENT_64), (36, 152), (64, 8), (72, 208), (80, 8), (96, 1),
+            (144, 8), (152, 208), (156, 3), (160, 216), (164, 1),
+            (184, LC_SYMTAB), (188, 24), (192, 224), (196, 1), (200, 240), (204, 4),
+            (220, 0x0e00_0000), (224, 1), (228, 0x010f), (240, 0x7800),
+        ] {
+            put(&mut bytes, at, value);
+        }
+        bytes
+    }
+
+    fn rejects(at: usize, value: u32) {
+        let mut bytes = fixture();
+        put(&mut bytes, at, value);
+        assert!(!accepts(Platform::MacosArm64, &bytes), "field {at}, value {value}");
+    }
+
+    #[test]
+    fn header_and_command_extents() {
+        let bytes = fixture();
+        assert!(accepts(Platform::MacosArm64, &bytes));
+        for len in 0..bytes.len() {
+            assert!(!accepts(Platform::MacosArm64, bytes.get(..len).expect("fixture prefix")));
+        }
+        for (at, value) in [
+            (0, 0), (4, 0), (12, 0), (16, 1), (16, 3), (16, u32::MAX),
+            (20, 152), (20, 175), (20, u32::MAX), (36, 0), (36, 4), (36, 180),
+            (96, u32::MAX), (188, 8), (188, 32), (184, LC_DYSYMTAB),
+            (184, LC_BUILD_VERSION), (184, LC_VERSION_MIN_MACOSX),
+        ] {
+            rejects(at, value);
+        }
+    }
+
+    #[test]
+    fn section_symbol_and_relocation_bounds() {
+        for (at, value) in [
+            (140, u32::MAX), (148, u32::MAX), (152, 207), (156, 64), (156, u32::MAX),
+            (160, 208), (160, 224), (164, u32::MAX), (192, 184), (196, u32::MAX),
+            (200, 224), (204, u32::MAX), (220, 0x0e00_0001), (220, 0x0600_0000),
+            (220, 0x0600_0002), (224, 4), (228, 0x000f), (228, 0x020f), (228, 0x0101),
+            (240, 0x7800_7800),
+        ] {
+            rejects(at, value);
+        }
+        let mut bytes = fixture();
+        put(&mut bytes, 168, S_ATTR_DEBUG);
+        assert!(accepts(Platform::MacosArm64, &bytes));
+        put(&mut bytes, 216, 1);
+        assert!(!accepts(Platform::MacosArm64, &bytes));
+        put(&mut bytes, 216, 0);
+        put(&mut bytes, 220, 0x0600_0000);
+        assert!(accepts(Platform::MacosArm64, &bytes));
+        put(&mut bytes, 220, 0x0600_0002);
+        assert!(!accepts(Platform::MacosArm64, &bytes));
+        put(&mut bytes, 220, 0x0e00_0001);
+        assert!(!accepts(Platform::MacosArm64, &bytes));
+    }
+
+    #[test]
+    fn auxiliary_command_ranges() {
+        let mut bytes = [0; 136];
+        for (at, value) in [
+            (0, MH_MAGIC_64), (4, CPU_TYPE_ARM64), (12, MH_OBJECT), (16, 2), (20, 104),
+            (32, LC_DYSYMTAB), (36, 80), (112, LC_SYMTAB), (116, 24),
+        ] {
+            put(&mut bytes, at, value);
+        }
+        assert!(accepts(Platform::MacosArm64, &bytes));
+        for (at, value) in [(44, 1), (92, 1), (100, u32::MAX)] {
+            let mut invalid = bytes;
+            put(&mut invalid, at, value);
+            assert!(!accepts(Platform::MacosArm64, &invalid));
+        }
+    }
 }
