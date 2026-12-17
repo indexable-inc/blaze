@@ -1670,14 +1670,16 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
 /// `bytes` is malformed or lacks a valid `LC_UUID` load command.
 pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
     let mut commands = MachoCommands::new(bytes)?;
-    let mut uuid = None;
+    let mut uuid: Option<[u8; 16]> = None;
     while commands.count != 0 {
         let (kind, command) = commands.next()?;
         if kind == macho::LC_UUID {
-            if uuid.is_some() {
+            if uuid.is_some() || command.len() != 24 {
                 return None;
             }
-            uuid = Some(command.get(8..)?.try_into().ok()?);
+            let mut value = [0u8; 16];
+            value.copy_from_slice(command.get(8..)?);
+            uuid = Some(value);
         }
     }
     if commands.rest.is_empty() { uuid } else { None }

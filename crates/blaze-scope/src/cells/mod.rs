@@ -1850,7 +1850,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // A named child written by an expansion still needs a known line.
             let lines = self.modules[idx(m)].lines.as_ref();
             let macro_use = lines.filter(|lines| {
-                let mut known = ABTreeSet::new_in(alloc);
+                let mut known: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
                 for line in lines.iter() {
                     known.insert(line.0);
                 }

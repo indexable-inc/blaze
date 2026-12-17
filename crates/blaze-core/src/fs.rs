@@ -1415,6 +1415,7 @@ pub use crate::iocp::files::write_unsynced;
 pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
+        #[cfg(unix)]
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
         Some(_) => sync_dir(Path::new(".")),
         None => Err(io::Error::new(io::ErrorKind::InvalidInput, "publication has no parent")),

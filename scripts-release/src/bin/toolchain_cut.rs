@@ -59,14 +59,6 @@ mod staging;
 
 const SCRIPT: &str = "toolchain_cut";
 const TREE_LIMITS: PackLimits = PackLimits { most_files: 200_000, most_bytes: 1 << 30, most_path: 4096 };
-const CANONICAL_RELEASE_TARGETS: &[&str] = &[
-    "aarch64-apple-darwin",
-    "aarch64-pc-windows-msvc",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-    "wasm64-blaze-wasip1",
-];
 
 struct Args {
     tree: String,

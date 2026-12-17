@@ -561,6 +561,22 @@ pub(super) fn checked_count(done: u32, requested: u32) -> Result<usize, WinError
     Ok(super::u32_to_usize(done))
 }
 
+/// # Safety
+///
+/// `entries` must hold `count` writable entries and `removed` must be writable for the call.
+#[blaze::noalloc(trusted = "Win32 fills caller storage without dispatching user APCs in a nonalertable wait")]
+#[blaze::nopanic(trusted = "a nonalertable Win32 wait dispatches no user APCs and reports failure by BOOL")]
+unsafe fn dequeue_nonalertable(
+    port: Handle,
+    entries: *mut OVERLAPPED_ENTRY,
+    count: u32,
+    removed: *mut u32,
+    timeout_ms: u32,
+) -> Bool {
+    // SAFETY: the caller supplies both writable outputs for the duration of the wait.
+    unsafe { GetQueuedCompletionStatusEx(port, entries, count, removed, timeout_ms, Bool::FALSE) }
+}
+
 /// `GetQueuedCompletionStatusEx`, not alertable: fills the front of `entries` and returns how
 /// many it filled; a timeout is `Err(WinError(258))` (`WAIT_TIMEOUT`), as the call reports it.
 /// An empty slice is invalid. More than `u32::MAX` entries are offered as `u32::MAX`.
@@ -574,8 +590,7 @@ pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_m
     let mut removed = 0u32;
     // SAFETY: count is positive and bounded by the exclusive entry slice. The disjoint
     // removed count is used only on success. Neither output pointer is retained.
-    unsafe { GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms, Bool::FALSE) }
-        .ok()?;
+    unsafe { dequeue_nonalertable(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms) }.ok()?;
     checked_count(removed, count)
 }
 
