@@ -18,7 +18,7 @@ use bstd::fs::Fs;
 use bstd::mem::Frame;
 
 use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, SlotEntry, build_image_par};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::engine_native::{NativeAsk, NativeLoadMode, NativeSend};
 use crate::graph::TargetTriple;
 use crate::store::CxPar;

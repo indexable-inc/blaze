@@ -18,7 +18,7 @@ use bstd::args::Args;
 
 use super::protocol::{
     ClientMsg, DaemonStatus, Frame, MAX_ARGS, MAX_FRAME_BYTES, MAX_STR_LEN, OutputStream, PROTOCOL_VERSION,
-    ProtocolError, ServerMsg,
+    ProtocolError, ServerMsg, run_request, text,
 };
 use super::{
     ClientDispatch, DAEMONIZED_MARKER_VALUE, Endpoint, EnvKind, REFUSED, RESIDENT, invalid, owned, receive, route, send,
@@ -68,19 +68,20 @@ fn exchange(endpoint: &Endpoint) -> io::Result<Handshake> {
     verify_peer(&stream)?;
     send(&mut stream, &Frame::Client(ClientMsg::Hello {
         protocol_version: PROTOCOL_VERSION,
-        build_id: endpoint.build_id.clone(),
-        store_id: endpoint.store_id.clone(),
+        build_id: text(&endpoint.build_id),
+        store_id: text(&endpoint.store_id),
     }))?;
     let Frame::Server(reply) = receive(&mut stream, ATTACH)? else {
         return Err(invalid(ProtocolError::UnexpectedMessage));
     };
     match reply {
         ServerMsg::HelloAck { protocol_version, build_id, store_id, .. }
-            if protocol_version == PROTOCOL_VERSION && build_id == endpoint.build_id && store_id == endpoint.store_id =>
+            if protocol_version == PROTOCOL_VERSION && build_id.as_str() == endpoint.build_id.as_str()
+                && store_id.as_str() == endpoint.store_id.as_str() =>
                 Ok(Handshake::Accepted(stream)),
         ServerMsg::HelloAck { .. } => Ok(Handshake::Rejected(stream)),
         ServerMsg::HelloReject { .. } => Ok(Handshake::Rejected(stream)),
-        ServerMsg::Error { message } => Err(io::Error::other(message)),
+        ServerMsg::Error { message } => Err(io::Error::other(message.as_str().to_owned())),
         ServerMsg::StatusReply(_) | ServerMsg::ShutdownAck | ServerMsg::Exit { .. } | ServerMsg::StreamChunk { .. } =>
             Err(invalid(ProtocolError::UnexpectedMessage)),
     }
@@ -122,7 +123,7 @@ fn daemon_status(stream: &mut UnixStream) -> io::Result<DaemonStatus> {
 
 fn daemon_stop(stream: &mut UnixStream) -> io::Result<()> {
     send(stream, &Frame::Client(ClientMsg::Shutdown))?;
-    if receive(stream, REPLY)? != Frame::Server(ServerMsg::ShutdownAck) {
+    if !matches!(receive(stream, REPLY)?, Frame::Server(ServerMsg::ShutdownAck)) {
         return Err(invalid(ProtocolError::UnexpectedMessage));
     }
     Ok(())
@@ -280,7 +281,7 @@ fn submit(argv: Vec<String>, env_kind: EnvKind, version: &str) -> io::Result<Uni
         None
     };
     let env_subset = super::env::wire(env_kind, env::vars_os())?;
-    let frame = Frame::Client(ClientMsg::RunRequest { cwd, argv, env_subset, tty_cols, color });
+    let frame = Frame::Client(run_request(&cwd, &argv, &env_subset, tty_cols, color));
     let endpoint = Endpoint::resolve(version, true)?;
     let mut stream = daemon_start(&endpoint, idle_timeout(None)?)?;
     // The command cannot execute until the final rights marker arrives.
@@ -406,7 +407,7 @@ fn read_reply(stream: &UnixStream, exit_code: impl Fn() -> Option<u8>) -> io::Re
             ServerMsg::Error { message } if !started && message == REFUSED => {
                 return local(&message);
             }
-            ServerMsg::Error { message } => return Err(io::Error::other(message)),
+            ServerMsg::Error { message } => return Err(io::Error::other(message.as_str().to_owned())),
             ServerMsg::HelloAck { .. } | ServerMsg::HelloReject { .. } | ServerMsg::ShutdownAck | ServerMsg::StatusReply(_) =>
                 return Err(invalid(ProtocolError::UnexpectedMessage)),
         }

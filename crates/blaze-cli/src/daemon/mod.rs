@@ -221,7 +221,7 @@ fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<Frame> {
     let socket = Fd::new(stream.as_raw_fd());
     let mut ready = [PollFd::new(socket, PollEvents::IN)];
     let start = Instant::now();
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new_in(std::alloc::Global);
     let mut buffer = [0; 8192];
     loop {
         let budget = timeout.saturating_sub(start.elapsed());

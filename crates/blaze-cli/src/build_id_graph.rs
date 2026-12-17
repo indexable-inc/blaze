@@ -52,11 +52,12 @@ const SCRIPT_FILES: &[&str] = &[
     "crates/blaze-cli/src/macros.rs",
     "crates/blaze-cli/src/macro_files.rs",
     "crates/blaze-cli/src/proc_runner.rs",
-    "crates/blaze-cli/src/proc_env.rs",
-    "crates/blaze-cli/src/proc_callers.rs",
+    "crates/blaze-cli-core/src/proc_env.rs",
+    "crates/blaze-cli-core/src/proc_callers.rs",
     "crates/blaze-cli/src/probe_checker.rs",
     "crates/blaze-cli/src/native_module_compile.rs",
     "crates/blaze-cli/src/sdk.rs",
+    "crates/blaze-cli-source/src/sdk.rs",
 ];
 
 pub const SPECS: &[StageSpec] = &[
@@ -69,7 +70,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/units.rs",
             "crates/blaze-cli/src/engine_units.rs",
             "crates/blaze-cli/src/graph.rs",
-            "crates/blaze-cli/src/graph_payload.rs",
+            "crates/blaze-cli-inputs/src/graph_payload.rs",
             "crates/blaze-cli/src/fetch.rs",
             "crates/blaze-cli/src/engine_plan_cfg.rs",
             "crates/blaze-cli/src/engine_script_reads.rs",
@@ -98,8 +99,8 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/names.rs",
             "crates/blaze-cli/src/names/scope.rs",
             "crates/blaze-cli/src/proc_runner.rs",
-            "crates/blaze-cli/src/proc_env.rs",
-            "crates/blaze-cli/src/proc_callers.rs",
+            "crates/blaze-cli-core/src/proc_env.rs",
+            "crates/blaze-cli-core/src/proc_callers.rs",
             "crates/blaze-cli/src/macro_files.rs",
         ],
     },
@@ -110,8 +111,9 @@ pub const SPECS: &[StageSpec] = &[
         root_crates: &["blaze-zir", "blaze-lex", "blaze-surface", "blaze-scope", "blaze-drive", "blaze-lint"],
         cli_driver_files: &[
             "crates/blaze-cli/src/front_load.rs",
-            "crates/blaze-cli/src/data_include.rs",
+            "crates/blaze-cli-inputs/src/data_include.rs",
             "crates/blaze-cli/src/lints.rs",
+            "crates/blaze-cli-lint/src/lints.rs",
             "crates/blaze-cli/src/engine_tasks.rs",
             "crates/blaze-cli/src/engine_outlines.rs",
             "crates/blaze-cli/src/sweep.rs",
@@ -126,6 +128,7 @@ pub const SPECS: &[StageSpec] = &[
         cli_driver_files: &[
             "crates/blaze-cli/src/engine_lints.rs",
             "crates/blaze-cli/src/lints.rs",
+            "crates/blaze-cli-lint/src/lints.rs",
         ],
     },
     // The narrow native_links::scope_table root is reflected in producers.rs.
@@ -137,8 +140,8 @@ pub const SPECS: &[StageSpec] = &[
         cli_driver_files: &[
             "crates/blaze-cli/src/names.rs",
             "crates/blaze-cli/src/names/scope.rs",
-            "crates/blaze-cli/src/names/sections.rs",
-            "crates/blaze-cli/src/names/expansion_texts.rs",
+            "crates/blaze-cli-records/src/sections.rs",
+            "crates/blaze-cli-records/src/expansion_texts.rs",
             "crates/blaze-cli/src/names/failed_call.rs",
             "crates/blaze-cli/src/names/include_outside.rs",
             "crates/blaze-cli/src/names/module_missing.rs",
@@ -159,7 +162,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_head_consts.rs",
             "crates/blaze-cli/src/engine_head_notes.rs",
             "crates/blaze-cli/src/front_load.rs",
-            "crates/blaze-cli/src/signature.rs",
+            "crates/blaze-cli-inputs/src/signature.rs",
             "crates/blaze-cli/src/engine_seeds.rs",
             "crates/blaze-cli/src/engine_check/global.rs",
             "crates/blaze-lazy-demand/src/lib.rs",
@@ -173,17 +176,22 @@ pub const SPECS: &[StageSpec] = &[
         cli_driver_files: &[
             "crates/blaze-cli/src/engine_bodies.rs",
             "crates/blaze-cli/src/engine_body_plan.rs",
+            "crates/blaze-cli-records/src/unit.rs",
             "crates/blaze-cli/src/engine_body_facts.rs",
             "crates/blaze-cli/src/engine_body_record.rs",
             "crates/blaze-cli/src/engine_ready_check.rs",
             "crates/blaze-cli/src/front_load.rs",
             "crates/blaze-cli/src/body_types.rs",
             "crates/blaze-cli/src/body_types/covered.rs",
+            "crates/blaze-cli-records/src/covered.rs",
             "crates/blaze-cli/src/job_texts.rs",
             "crates/blaze-cli/src/engine_shelf_pages.rs",
             "crates/blaze-cli/src/engine_listing_record.rs",
+            "crates/blaze-cli-records/src/engine_listing_record.rs",
             "crates/blaze-cli/src/engine_member_rows.rs",
+            "crates/blaze-cli-records/src/engine_member_rows.rs",
             "crates/blaze-cli/src/engine_members_record.rs",
+            "crates/blaze-cli-records/src/engine_members_record.rs",
             "crates/blaze-cli/src/engine_check/demand.rs",
         ],
     },
@@ -202,8 +210,10 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/code_pool/worker.rs",
             "crates/blaze-cli/src/code_pool/sched.rs",
             "crates/blaze-cli/src/code_pool/body_cache.rs",
-            "crates/blaze-cli/src/code_store.rs",
+            "crates/blaze-cli-store-ops/src/code_store.rs",
             "crates/blaze-cli/src/pgo_store.rs",
+            "crates/blaze-cli-pgo/src/store.rs",
+            "crates/blaze-cli-pgo/src/bundle_hot.rs",
             "crates/blaze-cli/src/program.rs",
             "crates/blaze-cli/src/code_pool/tile_worker.rs",
             "crates/blaze-cli/src/code_pool/reachable_wave.rs",
@@ -219,10 +229,11 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_native.rs",
             "crates/blaze-cli/src/native_module_compile.rs",
             "crates/blaze-cli/src/native_runner_c.rs",
-            "crates/blaze-cli/src/native_cc_cache.rs",
+            "crates/blaze-cli-core/src/native_cc_cache.rs",
             "crates/blaze-cli/src/native_image.rs",
             "crates/blaze-cli/src/native_sysroot.rs",
             "crates/blaze-cli/src/sdk.rs",
+            "crates/blaze-cli-source/src/sdk.rs",
             "crates/blaze-cli/src/build/link.rs",
             "crates/blaze-cli/src/build/assemble.rs",
         ],
@@ -259,8 +270,9 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/code_pool/worker.rs",
             "crates/blaze-cli/src/code_pool/sched.rs",
             "crates/blaze-cli/src/code_pool/body_cache.rs",
-            "crates/blaze-cli/src/code_store.rs",
+            "crates/blaze-cli-store-ops/src/code_store.rs",
             "crates/blaze-cli/src/pgo_store.rs",
+            "crates/blaze-cli-pgo/src/store.rs",
         ],
     },
     StageSpec {
@@ -515,18 +527,19 @@ fn manifest_edges_resolve_inheritance_and_target_aliases() {
 
 #[cfg(test)]
 #[test]
-fn stage_manifests_are_confined_to_the_watched_closures() {
+fn stage_manifests_are_confined_to_the_watched_closures() -> Result<(), StageGraphError> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let graph = WorkspaceGraph::load(&root).unwrap();
+    let graph = WorkspaceGraph::load(&root)?;
     let mut reachable = BTreeSet::new();
     for spec in SPECS {
-        reachable.extend(graph.closure(spec).unwrap());
+        reachable.extend(graph.closure(spec)?);
         assert!(!spec.cli_driver_files.contains(&"crates/blaze-cli/src/main.rs"));
     }
     assert_eq!(graph.dirs.keys().map(String::as_str).collect::<BTreeSet<_>>(), reachable);
     assert!(!graph.dirs.contains_key("blaze-cli"));
     assert!(!graph.dirs.contains_key("blaze-cad"));
     assert!(SCRIPT_FILES.contains(&"crates/blaze-cli/src/build_id_graph.rs"));
+    Ok(())
 }
 
 impl WorkspaceGraph {

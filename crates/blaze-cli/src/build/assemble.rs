@@ -23,7 +23,7 @@ use bstd::Cx;
 use bstd::mem::Frame;
 
 use crate::body_types::TreesSeen;
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::phases::Phases;
 use crate::{CliError, run_names};
 

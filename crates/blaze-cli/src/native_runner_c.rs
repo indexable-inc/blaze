@@ -80,7 +80,7 @@ use crate::CliError;
 use crate::body_types::{PackDirs, PackHome, open_row};
 use crate::engine_native::ScriptIn;
 use crate::guarded::{Guarded, Scratch, guard};
-use crate::native_cc_cache::{
+use blaze_cli_core::native_cc_cache::{
     self, Cacheability, CcArtifactKind, CcCachePlant, CcObjectKey, CcRoots, OsCcCache,
 };
 use crate::run_ids::{CrateTable, Place};

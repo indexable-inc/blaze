@@ -7,7 +7,7 @@
 //!
 //! 1. the records folder under the home (`<HOME>/` [`crate::run_parent::RECORDS`]) and the
 //!    lazy parent over the home's one store ([`crate::run_parent::Lazy`] over
-//!    [`crate::code_store::HomeCodeStore`]): NOTHING is built yet;
+//!    [`blaze_cli_store_ops::code_store::HomeCodeStore`]): NOTHING is built yet;
 //! 2. today's start list placed and the entry line ([`crate::run_parent::ahead_of`]): the list's
 //!    under today's certificate, else the roots' (the one front-end piece made before the start);
 //! 3. the launcher found beside this binary ([`LAUNCHER`]);
@@ -123,7 +123,7 @@ use crate::code_pool::{
     TierUpOutcome, TierUpWork, TieredJitError, TieredJitPool, WALK_END_WAIT,
     Locality, ReachableRoots, ReachableWave, scan_blzlir_direct_callees,
 };
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::engine_body_record::WorkerTypedBatch;
 use crate::host_grants::{HostGrantError, host_grant};
 use crate::program::Launch;
@@ -1544,7 +1544,7 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
 /// `CommandFront`: the names records and the body ids, each made on the first need of it).
 /// `lent` is the command's one store (main.rs opens it before the request and commits it after
 /// the answer): the program's code entries are found in it and put into it
-/// ([`crate::code_store::HomeCodeStore`]), so the next `blaze run` finds what this one made.
+/// ([`blaze_cli_store_ops::code_store::HomeCodeStore`]), so the next `blaze run` finds what this one made.
 /// `today` is the request's certificate and the start list's name (main.rs's
 /// `Effect::StartProgram` site): the list is read under it before the start and written under
 /// it at exit (the module's doc). `native` is the program's native library when its image holds

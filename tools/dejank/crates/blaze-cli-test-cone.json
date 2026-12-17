@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-test-cone",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Reverse reachability and test selection operate on item digests independently of the CLI checkout."
+  },
+  "conclusions": [
+    "H530 extracted the test reachability map, reverse dependency traversal and record codec. The CLI binds records to checkout identity and store roots.",
+    "H530 used static review only. No builds or tests ran."
+  ]
+}

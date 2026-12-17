@@ -9,7 +9,7 @@
 //!
 //! - [`Lazy`]: THE ONE [`Resolve`]. A symbol's first call is ONE step of the record walk
 //!   (blaze-ladder body_ids.rs `Walk::one`): the instance keyed from text and today's facts, its
-//!   entry FOUND in the home's one store (code_store.rs [`crate::code_store::HomeCodeStore`]) or
+//!   entry FOUND in the home's one store (code_store.rs [`blaze_cli_store_ops::code_store::HomeCodeStore`]) or
 //!   made by the maker and put there, its record filed in the records folder the launcher reads
 //!   ([`Folder`]: one file a record, named by the 64 hex digits of its BLAKE3), and the instances
 //!   it declares reached as rows with nothing done for them. Nothing is walked ahead of what is
@@ -4289,7 +4289,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
 /// The walk names a crash's places while it is alive (own_process.rs builds the report before
 /// the walk is dropped).
-impl<F: Front, D: Folder> crate::run_fault::Places for Lazy<'_, '_, F, D> {
+impl<F: Front, D: Folder> crate::run_fault::Places<std::boxed::Box<str>> for Lazy<'_, '_, F, D> {
     fn named(&mut self, symbol: [u8; 32]) -> crate::run_fault::Named {
         self.name_of(symbol)
     }

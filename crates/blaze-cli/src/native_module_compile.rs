@@ -2844,7 +2844,7 @@ where
             }
         };
         let pkg = match self.crate_env(krate) {
-            Some(env) => crate::proc_env::unit_package(env, files).ok()?,
+            Some(env) => blaze_cli_core::proc_env::unit_package(env, files).ok()?,
             None => Package::new(files, PackageEnv::default()).ok()?,
         };
         Some(Arc::new(pkg))

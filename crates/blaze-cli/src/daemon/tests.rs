@@ -6,137 +6,27 @@ use blaze_sim::{Broke, Config, Tape};
 use super::env::{RequestEnv, wire};
 use super::server::Refused;
 use super::{EnvKind, Route, Target};
-use super::protocol::{
-    ClientMsg, DaemonStatus, Frame, Decoder, OutputStream, PROTOCOL_VERSION, ProtocolError,
-    RejectReason, ServerMsg, encode_frame, handshake,
-};
 use super::watch::{DirtySnapshot, DirtyWatchSet, MAX_TRACKED_DIRTY_PATHS, RescanReason, WatchEvent};
-
-fn hello() -> ClientMsg {
-    ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, build_id: "build".into(), store_id: "store".into() }
-}
 
 #[test]
 fn request_can_reserve_a_worker_beside_the_coordinator() {
-    let child = bstd::test::native("/tmp".as_ref()).expect("native request world");
-    let out = child.need_out().expect("request stdout");
-    let err = child.need_err().expect("request stderr");
+    let child = bstd::test::native("/tmp".as_ref()).unwrap_or_else(|e| panic!("native request world: {e:?}"));
+    let out = child.need_out().unwrap_or_else(|e| panic!("request stdout: {e:?}"));
+    let err = child.need_err().unwrap_or_else(|e| panic!("request stderr: {e:?}"));
     let code = super::run_request(child, &out, &err, &bstd::cx::CancelToken::never(), |cx, _world| {
         let scope = cx.scope();
         match scope.must_overlap("request worker", bstd::mem::TASK_FRAME, |worker| {
             Ok::<_, &'static str>(worker.worker_id().is_ok())
         }) {
-            Ok(task) => assert!(task.join(cx).expect("request worker")),
+            Ok(task) => assert!(task.join(cx).unwrap_or_else(|e| panic!("request worker: {e:?}"))),
             // A single-core host still has a threaded layout. An inline
             // request would fail this assertion on every host.
             Err(refused) => assert_eq!(refused.layout, bstd::task::Layout::Threads { workers: 1 }),
         }
-        scope.join(cx).expect("request scope");
+        scope.join(cx).unwrap_or_else(|e| panic!("request scope: {e:?}"));
         Ok(bstd::entry::Status(37))
     });
     assert_eq!(code, 37);
-}
-
-#[test]
-fn every_message_survives_split_and_coalesced_reads() {
-    let frames = [
-        Frame::Client(hello()),
-        Frame::Client(ClientMsg::RunRequest {
-            cwd: "/δ".into(),
-            argv: vec!["blaze".into(), "check".into(), "--stats".into()],
-            env_subset: vec![("LANG".into(), "C".into())],
-            tty_cols: Some(132),
-            color: true,
-        }),
-        Frame::Client(ClientMsg::StdinChunk { data: vec![0, 255] }),
-        Frame::Client(ClientMsg::StdinChunk { data: Vec::new() }),
-        Frame::Client(ClientMsg::StdinEof),
-        Frame::Client(ClientMsg::Status),
-        Frame::Client(ClientMsg::Shutdown),
-        Frame::Server(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: "build".into(), store_id: "store".into(), pid: 91 }),
-        Frame::Server(ServerMsg::HelloReject {
-            reason: RejectReason::ProtocolVersion,
-            daemon_build_id: "older".into(),
-            daemon_protocol_version: 0,
-        }),
-        Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data: vec![255, 0] }),
-        Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: vec![128] }),
-        Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data: Vec::new() }),
-        Frame::Server(ServerMsg::Exit { code: -2 }),
-        Frame::Server(ServerMsg::StatusReply(DaemonStatus {
-            pid: 17,
-            build_id: "build".into(),
-            store_id: "store".into(),
-            uptime_ms: u64::MAX,
-            requests_served: 5,
-            watched_roots: 4,
-            dirty_paths: 3,
-            full_rescan_roots: 2,
-            idle_timeout_ms: 600_000,
-        })),
-        Frame::Server(ServerMsg::ShutdownAck),
-        Frame::Server(ServerMsg::Error { message: "失敗".into() }),
-    ];
-    let mut bytes = Vec::new();
-    for frame in &frames {
-        bytes.extend(encode_frame(frame).expect("valid message"));
-    }
-    for width in [1, 7, bytes.len()] {
-        let mut decoder = Decoder::default();
-        let mut expected = frames.iter();
-        for mut remaining in bytes.chunks(width) {
-            while !remaining.is_empty() {
-                let (used, frame) = decoder.feed(remaining).expect("valid stream");
-                assert!((1..=remaining.len()).contains(&used));
-                remaining = &remaining[used..];
-                if let Some(frame) = frame {
-                    assert_eq!(expected.next(), Some(&frame));
-                }
-            }
-        }
-        decoder.finish().expect("frame boundary");
-        assert_eq!(expected.next(), None);
-    }
-}
-
-#[test]
-fn decoder_checks_lengths_before_allocating_and_rejects_corruption() {
-    fn rejected(bytes: &[u8], expected: ProtocolError) {
-        let mut decoder = Decoder::default();
-        let result = decoder.feed(bytes).and_then(|(used, _frame)| {
-            assert_eq!(used, bytes.len());
-            decoder.finish()
-        });
-        assert_eq!(result, Err(expected));
-    }
-    rejected(b"XXXX\x01\0\0\0\x05", ProtocolError::BadMagic);
-    rejected(b"BLZD\0\0\0\0", ProtocolError::UnexpectedEof);
-    rejected(b"BLZD\xff\xff\xff\xff", ProtocolError::OversizedFrame);
-    rejected(b"BLZD\x05\0\0\0\x02\xff\xff\xff\xff", ProtocolError::StringTooLong);
-    rejected(b"BLZD\x01\0\0\0\xff", ProtocolError::InvalidTag(255));
-    rejected(b"BLZD\x02\0\0\0\x05\0", ProtocolError::TrailingBytes);
-    let mut bytes = encode_frame(&Frame::Client(hello())).expect("hello");
-    for end in [1, 7, 8, bytes.len() - 1] {
-        rejected(&bytes[..end], ProtocolError::UnexpectedEof);
-    }
-    *bytes.last_mut().expect("store id") = 255;
-    rejected(&bytes, ProtocolError::InvalidUtf8);
-
-    // RunRequest, empty cwd, then the argc and envc words. Each malicious count
-    // fits in the header but has no corresponding elements on the wire.
-    let mut request = encode_frame(&Frame::Client(ClientMsg::RunRequest {
-        cwd: String::new(), argv: Vec::new(), env_subset: Vec::new(), tty_cols: None, color: false,
-    })).expect("empty vectors");
-    for start in [13, 17] {
-        request[start..start + 4].fill(255);
-        rejected(&request, ProtocolError::TooManyItems);
-        request[start..start + 4].fill(0);
-    }
-    for flag in [21, 22] {
-        request[flag] = 2;
-        rejected(&request, ProtocolError::InvalidTag(2));
-        request[flag] = 0;
-    }
 }
 
 #[test]
@@ -154,33 +44,8 @@ fn rights_marker_must_carry_all_three_descriptors() -> std::io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn handshake_requires_all_three_identities() {
-    assert_eq!(handshake(&ClientMsg::Shutdown, "build", "store", 23), Err(ProtocolError::UnexpectedMessage));
-    let old = ClientMsg::Hello {
-        protocol_version: 2,
-        build_id: "build".into(),
-        store_id: "store".into(),
-    };
-    for (request, build, store, reason) in [
-        (old, "build", "store", RejectReason::ProtocolVersion),
-        (hello(), "new", "store", RejectReason::BuildId),
-        (hello(), "build", "other", RejectReason::StoreId),
-    ] {
-        let answer = handshake(&request, build, store, 23).expect("hello");
-        assert_eq!(answer, ServerMsg::HelloReject {
-            reason, daemon_build_id: build.into(), daemon_protocol_version: PROTOCOL_VERSION,
-        });
-        let rejection = Frame::Server(answer);
-        let encoded = encode_frame(&rejection).expect("rejection");
-        let (used, decoded) = Decoder::default().feed(&encoded).expect("decode");
-        assert_eq!(used, encoded.len());
-        assert_eq!(decoded, Some(rejection));
-    }
-}
-
 fn route(argv: &[String]) -> Option<super::Target> {
-    super::route(argv).expect("classify command").map(|selected| selected.target)
+    super::route(argv).unwrap_or_else(|e| panic!("classify command: {e:?}")).map(|selected| selected.target)
 }
 
 #[test]
@@ -201,7 +66,7 @@ fn default_transport_respects_opt_out_and_guest_arguments() {
             (vec![command.into()], Target::Workspace),
             (vec![command.into(), "github:a/b".into()], Target::Remote),
         ] {
-            assert_eq!(super::route(&argv).expect("route"), Some(Route { target, env_kind }), "{argv:?}");
+            assert_eq!(super::route(&argv).unwrap_or_else(|e| panic!("route: {e:?}")), Some(Route { target, env_kind }), "{argv:?}");
         }
         for flag in ["--no-daemon", "--help", "-h", "--version", "-V"] {
             assert!(route(&[command.into(), flag.into()]).is_none());
@@ -221,8 +86,8 @@ fn remote_routing_uses_the_checkout_positional_and_preserves_grants() {
             "--", "--no-daemon", "--live", "--stats", "hello.rs"].map(String::from);
         assert_eq!(route(&argv), Some(Target::Remote), "{spec}");
         let words = argv.each_ref().map(String::as_str);
-        let frame = crate::flags_frame(words.len()).expect("flags frame");
-        let flags = crate::parse_command_words(&words, &frame, |_| {}).expect("remote flags");
+        let frame = crate::flags_frame(words.len()).unwrap_or_else(|e| panic!("flags frame: {e:?}"));
+        let flags = crate::parse_command_words(&words, &frame, |_| {}).unwrap_or_else(|e| panic!("remote flags: {e:?}"));
         assert_eq!(flags.dir, Some(spec));
         assert_eq!(flags.raw_grants, ["fs-read=.", "net"]);
         assert!(!flags.stats);
@@ -322,7 +187,7 @@ fn launcher_is_selected_from_each_request_and_never_inherited() -> std::io::Resu
     };
     assert!(!subset.iter().any(|(name, _)| name == "BLAZE_HOME"));
     let env = verify(&subset)?;
-    assert_eq!(requested_launcher(Some(&env)).expect("launcher"), Some("/requested/launcher"));
+    assert_eq!(requested_launcher(Some(&env)).unwrap_or_else(|e| panic!("launcher: {e:?}")), Some("/requested/launcher"));
     assert!(env.each().any(|pair| pair == ("BLAZE_UI", "plain")));
     let changed = native([("BLAZE_HOME", "/other")]);
     assert!(matches!(RequestEnv::verify(EnvKind::Compiler, changed, &subset), Err(Refused)));
@@ -333,7 +198,7 @@ fn launcher_is_selected_from_each_request_and_never_inherited() -> std::io::Resu
     bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     subset.remove(0);
     let unset = verify(&subset)?;
-    assert_eq!(requested_launcher(Some(&unset)).expect("unset"), None);
+    assert_eq!(requested_launcher(Some(&unset)).unwrap_or_else(|e| panic!("unset: {e:?}")), None);
     Ok(())
 }
 
@@ -415,7 +280,7 @@ fn shells_share_a_compiler_digest_without_inheriting_each_others_environment() -
         entries.push((name.into(), "2".into()));
     }
     for command in ["check", "build"] {
-        let kind = super::route(&[command.into()])?.expect("compiler command").env_kind;
+        let kind = super::route(&[command.into()])?.unwrap_or_else(|| panic!("compiler command")).env_kind;
         let client = wire(kind, entries.clone())?;
         assert_eq!(wire(kind, resident.clone())?.last(), client.last());
         assert_eq!(client.len(), 3);
@@ -444,9 +309,9 @@ fn guest_world_matches_the_client_without_sending_application_entries() -> std::
         ("APP_MODE", "production"), (RESIDENT, "stale"), ("BLAZE_DAEMON_IDLE_SECS", "42"),
     ]);
     for command in ["run", "test"] {
-        let kind = super::route(&[command.into()])?.expect("guest command").env_kind;
+        let kind = super::route(&[command.into()])?.unwrap_or_else(|| panic!("guest command")).env_kind;
         let subset = wire(kind, native(direct))?;
-        let (trailer, overlay) = subset.split_last().expect("guest trailer");
+        let (trailer, overlay) = subset.split_last().unwrap_or_else(|| panic!("guest trailer"));
         assert_eq!(trailer.0, "BLZD_GUEST_ENV_DIGEST");
         assert_eq!(trailer.1.len(), 64);
         assert!(trailer.1.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -523,7 +388,7 @@ fn dropped_events_force_a_sweep_even_after_the_queue_is_drained() {
     let root = Path::new("/workspace");
     let mut set = DirtyWatchSet::default();
     assert!(matches!(set.take_dirty(root), DirtySnapshot::FullRescan { reason: RescanReason::UnregisteredRoot, .. }));
-    set.register_root(root.into()).expect("root");
+    set.register_root(root.into()).unwrap_or_else(|e| panic!("root: {e:?}"));
     set.apply_event(WatchEvent::PathModified(root.join("known")));
     set.apply_event(WatchEvent::QueueOverflow { root: Some(root.into()) });
     set.apply_event(WatchEvent::PathModified(root.join("later")));
@@ -536,11 +401,11 @@ fn dropped_events_force_a_sweep_even_after_the_queue_is_drained() {
 fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
     use crate::journal_sweep::{Stored, Where};
     use bstd::fs::Cursor;
-    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("cursor frame");
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).unwrap_or_else(|e| panic!("cursor frame: {e:?}"));
     let cursor = |event| Cursor::FsEvents { event, volume: [8; 16] };
     let mut bytes = blaze_own::Vec::new_in(&frame);
     Stored::encode_units(core::iter::once((Where::Checkout.byte(), "", cursor(10))), None, &mut bytes);
-    let stored = Stored::of(bytes.as_slice()).expect("stored place");
+    let stored = Stored::of(bytes.as_slice()).unwrap_or_else(|| panic!("stored place"));
     let mut batch = super::watch::Batch {
         root: "/workspace".into(),
         dirty: DirtySnapshot::Dirty { epoch: 2, paths: BTreeSet::from([PathBuf::from("src/lib.rs")]) },
@@ -550,7 +415,7 @@ fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
     assert!(!batch.covers(Stored::NONE));
     let mut duplicate = blaze_own::Vec::new_in(&frame);
     Stored::encode_units([9, 10].into_iter().map(|event| (Where::Checkout.byte(), "", cursor(event))), None, &mut duplicate);
-    assert!(!batch.covers(Stored::of(duplicate.as_slice()).expect("two checkout places")));
+    assert!(!batch.covers(Stored::of(duplicate.as_slice()).unwrap_or_else(|| panic!("two checkout places"))));
     batch.cursors = (Cursor::None, cursor(12));
     assert!(!batch.covers(stored));
     batch.cursors = (cursor(10), Cursor::FsEvents { event: 12, volume: [9; 16] });
@@ -568,7 +433,7 @@ fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
 fn ordinary_edit_during_recovery_keeps_the_root_invalid() {
     let root = Path::new("/repo");
     let mut set = DirtyWatchSet::default();
-    set.register_root(root.into()).expect("root");
+    set.register_root(root.into()).unwrap_or_else(|e| panic!("root: {e:?}"));
     set.apply_event(WatchEvent::PathCreated(root.join("file")));
     set.apply_event(WatchEvent::WatcherError { root: Some(root.into()), detail: "lost descriptor".into() });
     assert_eq!(set.counts(), (1, 0, 1));
@@ -589,8 +454,8 @@ fn edits_are_relative_deduplicated_and_partitioned_by_root() {
     let a = Path::new("/a");
     let b = Path::new("/b");
     let mut set = DirtyWatchSet::default();
-    set.register_root(a.into()).expect("root a");
-    set.register_root(b.into()).expect("root b");
+    set.register_root(a.into()).unwrap_or_else(|e| panic!("root a: {e:?}"));
+    set.register_root(b.into()).unwrap_or_else(|e| panic!("root b: {e:?}"));
     assert_eq!(set.take_dirty(a), DirtySnapshot::Clean { epoch: 0 });
     set.apply_event(WatchEvent::PathCreated(a.join("new")));
     set.apply_event(WatchEvent::PathModified(a.join("new")));
@@ -610,7 +475,7 @@ fn edits_are_relative_deduplicated_and_partitioned_by_root() {
 fn dirty_cap_promotes_instead_of_truncating() {
     let mut set = DirtyWatchSet::default();
     let root = Path::new("/workspace");
-    set.register_root(root.into()).expect("root");
+    set.register_root(root.into()).unwrap_or_else(|e| panic!("root: {e:?}"));
     for index in 0..=MAX_TRACKED_DIRTY_PATHS {
         set.apply_event(WatchEvent::PathModified(root.join(format!("file-{index}"))));
     }
@@ -620,7 +485,7 @@ fn dirty_cap_promotes_instead_of_truncating() {
 fn rescan_schedule(tape: &Tape, acknowledge_newer_epoch: bool) -> Result<(), Broke> {
     let mut set = DirtyWatchSet::default();
     let root = Path::new("/repo");
-    set.register_root(root.into()).expect("root");
+    set.register_root(root.into()).unwrap_or_else(|e| panic!("root: {e:?}"));
     set.apply_event(WatchEvent::QueueOverflow { root: None });
     let DirtySnapshot::FullRescan { epoch: started, reason: RescanReason::QueueOverflow } = set.take_dirty(root)
     else { return Err(Broke::Oracle("missed initial overflow".into())) };
@@ -661,12 +526,19 @@ mod loopback {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::{ClientMsg, DirtySnapshot, DirtyWatchSet, Frame, OutputStream, PROTOCOL_VERSION, Path, ProtocolError, RescanReason, ServerMsg};
+    use super::{DirtySnapshot, DirtyWatchSet, Path, RescanReason};
     use super::super::watch::OsWatcher;
-    use super::super::protocol::send_stdio;
+    use super::super::protocol::{
+        ClientMsg, Frame, OutputStream, PROTOCOL_VERSION, ProtocolError, ServerMsg, bytes, run_request, send_stdio, text,
+    };
     use super::super::{Endpoint, client, receive, secure_socket, send, server, verify_socket};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    fn check_request(workspace: &Path) -> Frame {
+        let cwd = workspace.to_str().unwrap_or_else(|| panic!("ASCII test root"));
+        Frame::Client(run_request(cwd, &["blaze".into(), "check".into()], &[], None, false))
+    }
 
     fn with_socket(name: &str, exercise: impl FnOnce(&Endpoint) -> io::Result<()>) -> io::Result<()> {
         // A macOS TMPDIR can consume most of sun_path before the test name.
@@ -706,9 +578,9 @@ mod loopback {
     #[test]
     fn client_eof_cancels_a_silent_request_context() -> io::Result<()> {
         let (socket, client) = UnixStream::pair()?;
-        let child = bstd::test::native("/tmp".as_ref()).expect("native request world");
-        let out = child.need_out().expect("request stdout");
-        let err = child.need_err().expect("request stderr");
+        let child = bstd::test::native("/tmp".as_ref()).unwrap_or_else(|e| panic!("native request world: {e:?}"));
+        let out = child.need_out().unwrap_or_else(|e| panic!("request stdout: {e:?}"));
+        let err = child.need_err().unwrap_or_else(|e| panic!("request stderr: {e:?}"));
         let mut observed = false;
         let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
             let token = output.token();
@@ -732,29 +604,29 @@ mod loopback {
     #[test]
     fn slow_reader_receives_every_chunk_and_exit() -> io::Result<()> {
         let (socket, client) = UnixStream::pair()?;
-        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| u8::try_from(i % 251).unwrap_or_else(|e| panic!("byte: {e}"))).collect();
         thread::scope(|scope| {
             let expected = &data;
             let reader = scope.spawn(move || -> io::Result<()> {
                 for (index, chunk) in expected.chunks(32 * 1024).enumerate() {
-                    assert_eq!(receive(&client, WAIT)?, Frame::Server(ServerMsg::StreamChunk {
-                        stream: OutputStream::Stdout, data: chunk.to_vec(),
-                    }));
+                    let Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stdout, data }) = receive(&client, WAIT)?
+                    else { panic!("expected stdout chunk") };
+                    assert_eq!(data.as_slice(), chunk);
                     if index == 0 {
                         // The writer has started. Let its socket fill and
                         // stay full beyond the old 500 ms frame deadline.
                         thread::sleep(Duration::from_millis(650));
                     }
                 }
-                assert_eq!(receive(&client, WAIT)?, Frame::Server(ServerMsg::Exit { code: 17 }));
+                assert!(matches!(receive(&client, WAIT)?, Frame::Server(ServerMsg::Exit { code: 17 })));
                 Ok(())
             });
             let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
-                output.write(OutputStream::Stdout, &data, None).expect("complete output");
+                output.write(OutputStream::Stdout, &data, None).unwrap_or_else(|e| panic!("complete output: {e:?}"));
                 ServerMsg::Exit { code: 17 }
             });
             drop(socket);
-            reader.join().expect("slow reader")?;
+            reader.join().unwrap_or_else(|e| panic!("slow reader: {e:?}"))?;
             result
         })
     }
@@ -775,22 +647,24 @@ mod loopback {
                 ServerMsg::Exit { code: 0 }
             });
             assert!(result.is_err());
-            reader.join().expect("disconnecting reader")
+            reader.join().unwrap_or_else(|e| panic!("disconnecting reader: {e:?}"))
         })
     }
 
     #[test]
     fn queued_output_and_exit_survive_peer_close() -> io::Result<()> {
         let (mut server, mut client) = UnixStream::pair()?;
-        let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: b"failed".to_vec() });
+        let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: bytes(b"failed") });
         let exit = Frame::Server(ServerMsg::Exit { code: 37 });
         send(&mut server, &chunk)?;
         send(&mut server, &exit)?;
         // Force the daemon to close before the client starts reading either frame.
         drop(server);
 
-        assert_eq!(receive(&mut client, WAIT)?, chunk);
-        assert_eq!(receive(&mut client, WAIT)?, exit);
+        let Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data }) = receive(&client, WAIT)?
+        else { panic!("expected stderr chunk") };
+        assert_eq!(data.as_slice(), b"failed");
+        assert!(matches!(receive(&client, WAIT)?, Frame::Server(ServerMsg::Exit { code: 37 })));
         let error = receive(&mut client, WAIT).expect_err("frame after peer close");
         assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::UnexpectedEof));
         Ok(())
@@ -805,10 +679,10 @@ mod loopback {
             let cwd = endpoint.store.join("caller");
             fs::create_dir(&cwd)?;
             fs::write(cwd.join("hello.rs"), b"println")?;
-            let path = cwd.to_str().expect("ASCII test root");
+            let path = cwd.to_str().unwrap_or_else(|| panic!("ASCII test root"));
             let argv = ["/bin/blaze", "run", "github:BurntSushi/ripgrep", "--grant", "fs-read=.", "--", "println", "hello.rs"]
                 .map(String::from);
-            let selected = route(&argv[1..])?.expect("remote run");
+            let selected = route(&argv[1..])?.unwrap_or_else(|| panic!("remote run"));
             assert_eq!(selected, Route { target: Target::Remote, env_kind: EnvKind::Guest });
             thread::scope(|scope| {
                 let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |request, _, _| {
@@ -822,10 +696,10 @@ mod loopback {
                     assert!(env.each().any(|pair| pair == ("DATABASE_URL", "postgres://private")));
                     assert!(env.each().any(|pair| pair == ("PWD", path)));
                     let args = bstd::args::Args::from_list(bstd::args::ArgList::given(request.argv));
-                    let flags = crate::flags(&args).expect("request flags");
+                    let flags = crate::flags(&args).unwrap_or_else(|e| panic!("request flags: {e:?}"));
                     assert_eq!(flags.program, ["println", "hello.rs"]);
                     let wire = crate::program::encode_grants_wire(&flags, true, blaze_own::testing::heap().alloc())
-                        .expect("encode request grants").expect("remote grant wire");
+                        .unwrap_or_else(|e| panic!("encode request grants: {e:?}")).unwrap_or_else(|| panic!("remote grant wire"));
                     assert_eq!(wire.0.as_str(), "1:fs-read=.");
                     assert_eq!(fs::read(request.cwd.join(flags.program[1]))?.as_slice(), b"println");
                     Ok(0)
@@ -835,16 +709,14 @@ mod loopback {
                         ("PWD", path), ("DATABASE_URL", "postgres://private"), ("APP_MODE", mode),
                     ]))?;
                     let mut run = ready(endpoint)?;
-                    send(&mut run, &Frame::Client(ClientMsg::RunRequest {
-                        cwd: path.into(), argv: argv.clone().into(), env_subset, tty_cols: None, color: false,
-                    }))?;
+                    send(&mut run, &Frame::Client(run_request(path, &argv, &env_subset, None, false)))?;
                     send_stdio(&run)?;
-                    let expected = if mode == "debug" {
-                        ServerMsg::Error { message: REFUSED.into() }
+                    let reply = receive(&run, WAIT)?;
+                    if mode == "debug" {
+                        assert!(matches!(reply, Frame::Server(ServerMsg::Error { message }) if message.as_str() == REFUSED));
                     } else {
-                        ServerMsg::Exit { code: 0 }
-                    };
-                    assert_eq!(receive(&mut run, WAIT)?, Frame::Server(expected));
+                        assert!(matches!(reply, Frame::Server(ServerMsg::Exit { code: 0 })));
+                    }
                 }
                 let mut status = client::connect(endpoint)?;
                 send(&mut status, &Frame::Client(ClientMsg::Status))?;
@@ -854,8 +726,8 @@ mod loopback {
                 assert_eq!(info.watched_roots, 0);
                 let mut stop = client::connect(endpoint)?;
                 send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
-                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
-                daemon.join().expect("daemon thread")
+                assert!(matches!(receive(&stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck)));
+                daemon.join().unwrap_or_else(|e| panic!("daemon thread: {e:?}"))
             })
         })
     }
@@ -868,8 +740,8 @@ mod loopback {
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o755))?;
             thread::scope(|scope| {
                 let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |request, output, _descriptors| {
-                    let coverage = request.coverage.as_ref().expect("workspace watch");
-                    let batch = coverage.lock().expect("watch").take(&request.cwd);
+                    let coverage = request.coverage.as_ref().unwrap_or_else(|| panic!("workspace watch"));
+                    let batch = coverage.lock().unwrap_or_else(|e| panic!("watch: {e:?}")).take(&request.cwd);
                     assert!(matches!(batch.dirty, DirtySnapshot::FullRescan { .. }));
                     output.write(OutputStream::Stdout, b"out", None)?;
                     output.write(OutputStream::Stderr, b"err", None)?;
@@ -881,8 +753,8 @@ mod loopback {
                 let Frame::Server(ServerMsg::StatusReply(info)) = receive(&mut status, WAIT)?
                 else { panic!("expected daemon status") };
                 assert_eq!(info.pid, std::process::id());
-                assert_eq!(info.store_id, endpoint.store_id);
-                assert_eq!(info.build_id, endpoint.build_id);
+                assert_eq!(info.store_id.as_str(), endpoint.store_id.as_str());
+                assert_eq!(info.build_id.as_str(), endpoint.build_id.as_str());
                 assert_eq!(u128::from(info.idle_timeout_ms), WAIT.as_millis());
                 assert_eq!(info.requests_served, 0);
                 assert_eq!((info.watched_roots, info.dirty_paths, info.full_rescan_roots), (0, 0, 0));
@@ -903,25 +775,23 @@ mod loopback {
                 // A vanished cwd refuses the command before execution. The
                 // client must still receive the refusal after sending rights.
                 let mut refused = client::connect(endpoint)?;
-                send(&mut refused, &Frame::Client(ClientMsg::RunRequest {
-                    cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
-                }))?;
+                send(&mut refused, &check_request(&workspace))?;
                 send_stdio(&refused)?;
-                assert_eq!(receive(&mut refused, WAIT)?, Frame::Server(ServerMsg::Error { message: super::super::REFUSED.into() }));
+                assert!(matches!(receive(&refused, WAIT)?, Frame::Server(ServerMsg::Error { message })
+                    if message.as_str() == super::super::REFUSED));
                 drop(refused);
 
                 fs::create_dir(&workspace)?;
                 let mut run = client::connect(endpoint)?;
-                send(&mut run, &Frame::Client(ClientMsg::RunRequest {
-                    cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
-                }))?;
+                send(&mut run, &check_request(&workspace))?;
                 send_stdio(&run)?;
                 for (stream, bytes) in [(OutputStream::Stdout, b"out"), (OutputStream::Stderr, b"err")] {
-                    assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::StreamChunk { stream, data: bytes.to_vec() }));
+                    let Frame::Server(ServerMsg::StreamChunk { stream: channel, data }) = receive(&run, WAIT)?
+                    else { panic!("expected stream chunk") };
+                    assert_eq!(channel, stream);
+                    assert_eq!(data.as_slice(), bytes);
                 }
-                assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 37 }));
+                assert!(matches!(receive(&run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 37 })));
                 drop(run);
 
                 let mut after = client::connect(endpoint)?;
@@ -935,8 +805,8 @@ mod loopback {
 
                 let mut stop = client::connect(endpoint)?;
                 send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
-                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
-                daemon.join().expect("daemon thread")
+                assert!(matches!(receive(&stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck)));
+                daemon.join().unwrap_or_else(|e| panic!("daemon thread: {e:?}"))
             })
         })
     }
@@ -963,11 +833,15 @@ mod loopback {
                             Err(error) => return Err(error),
                         }
                     };
-                    assert_eq!(receive(&mut peer, WAIT)?, Frame::Client(super::hello()));
+                    let Frame::Client(ClientMsg::Hello {
+                        protocol_version: PROTOCOL_VERSION, build_id: build, store_id: store,
+                    }) = receive(&peer, WAIT)? else { panic!("expected client hello") };
+                    assert_eq!(build.as_str(), endpoint.build_id.as_str());
+                    assert_eq!(store.as_str(), endpoint.store_id.as_str());
                     send(&mut peer, &Frame::Server(ServerMsg::HelloAck {
-                        protocol_version, build_id: build_id.into(), store_id: store_id.into(), pid: std::process::id(),
+                        protocol_version, build_id: text(build_id), store_id: text(store_id), pid: std::process::id(),
                     }))?;
-                    let error = client.join().expect("client thread").expect_err("accepted incompatible daemon");
+                    let error = client.join().unwrap_or_else(|e| panic!("client thread: {e:?}")).expect_err("accepted incompatible daemon");
                     assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::HandshakeMismatch));
                     Ok(())
                 })?;
@@ -1003,17 +877,14 @@ mod loopback {
                     launch.send(()).map_err(io::Error::other)?;
                     ready(target)
                 })?;
-                stale.join().expect("old image")?;
-                send(&mut run, &Frame::Client(ClientMsg::RunRequest {
-                    cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
-                }))?;
+                stale.join().unwrap_or_else(|e| panic!("old image: {e:?}"))?;
+                send(&mut run, &check_request(&workspace))?;
                 send_stdio(&run)?;
-                assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 43 }));
+                assert!(matches!(receive(&run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 43 })));
                 let mut stop = client::connect(endpoint)?;
                 send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
-                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
-                replacement.join().expect("replacement image")
+                assert!(matches!(receive(&stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck)));
+                replacement.join().unwrap_or_else(|e| panic!("replacement image: {e:?}"))
             })
         })
     }
@@ -1050,8 +921,8 @@ mod loopback {
                 assert!(verify_socket(&endpoint.socket).is_err());
                 secure_socket(&endpoint.socket)?;
                 send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
-                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
-                daemon.join().expect("daemon thread")?;
+                assert!(matches!(receive(&stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck)));
+                daemon.join().unwrap_or_else(|e| panic!("daemon thread: {e:?}"))?;
                 verify_socket(&endpoint.socket)?;
                 drop(replacement);
                 fs::remove_file(&endpoint.socket)

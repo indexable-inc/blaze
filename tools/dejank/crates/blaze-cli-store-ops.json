@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H526 moved the binary shelf, code store, usage reporting and remote CAS client into blaze-cli-store-ops.",
-    "H526 used static review only. No builds or tests ran."
+    "H526 used static review only. No builds or tests ran.",
+    "H530 moved clean Git worktree verification and replay here. The CLI supplies command eligibility and identity. CLI callers and stage graphs now reference code_store directly."
   ]
 }

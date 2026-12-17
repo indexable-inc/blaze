@@ -78,13 +78,21 @@ blaze-lir.workspace = true
 blaze-export.workspace = true
 blaze-cli-cmd.workspace = true
 blaze-cli-core.workspace = true
+blaze-cli-daemon-wire.workspace = true
+blaze-cli-fault.workspace = true
+blaze-cli-inputs.workspace = true
 blaze-cli-journal.workspace = true
+blaze-cli-lint.workspace = true
+blaze-cli-peer.workspace = true
 blaze-cli-pgo.workspace = true
+blaze-cli-prebuilt.workspace = true
+blaze-cli-records.workspace = true
 blaze-cli-sandbox.workspace = true
 blaze-cli-source.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
 blaze-cli-store-ops.workspace = true
+blaze-cli-test-cone.workspace = true
 blaze-cli-ui.workspace = true
 # Read and verify the lock for the outdated-version warning.
 blaze-env.workspace = true
@@ -175,6 +183,7 @@ default = ["fetch", "sandbox"]
 fetch = [
     "dep:blaze-http",
     "blaze-proc-macro/clang-fetch",
+    "blaze-cli-prebuilt/fetch",
     "blaze-cli-source/fetch",
     "blaze-cli-store-ops/fetch",
 ]
@@ -187,7 +196,11 @@ sandbox = ["blaze-proc-macro/runtime"]
 publish = ["blaze-remote/sign", "blaze-cli-store-ops/publish"]
 
 [dev-dependencies]
+blaze-cli-inputs = { workspace = true, features = ["test-support"] }
+blaze-cli-lint = { workspace = true, features = ["test-support"] }
+blaze-cli-peer = { workspace = true, features = ["test-support"] }
 blaze-cli-store-ops = { workspace = true, features = ["test-support"] }
+blaze-cli-test-cone = { workspace = true, features = ["test-support"] }
 # native_module_compile.rs compares the exported C names with the runtime.
 blaze-comptime-sys.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.

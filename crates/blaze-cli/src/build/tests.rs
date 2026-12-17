@@ -40,7 +40,7 @@ use bstd::io::Io;
 use bstd::mem::Frame;
 use bstd::path::Path;
 
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::phases::Phases;
 use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 use crate::{CliError, run_package};

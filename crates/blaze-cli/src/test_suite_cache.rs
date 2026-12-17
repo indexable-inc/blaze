@@ -2045,7 +2045,7 @@ fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8]) -> Option<CapScratch<'a, Fronti
     Some(rows)
 }
 
-impl Places for SuiteCache<'_> {
+impl Places<std::boxed::Box<str>> for SuiteCache<'_> {
     fn named(&mut self, symbol: [u8; 32]) -> Named {
         self.name_of(symbol)
     }

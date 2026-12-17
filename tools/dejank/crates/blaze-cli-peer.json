@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-peer",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "LAN discovery, serving and verified segment retrieval share the peer protocol."
+  },
+  "conclusions": [
+    "H530 extracted the peer client and server. The CLI retains error mapping and end-to-end fetch tests.",
+    "H530 used static review only. No builds or tests ran."
+  ]
+}

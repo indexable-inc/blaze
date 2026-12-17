@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-lint",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Rule selection, lint planning and finding records are independent of checkout access and applying fixes."
+  },
+  "conclusions": [
+    "H530 extracted lint configuration, sparse unit planning and record codecs. The CLI retains checkout and fix handling.",
+    "H530 used static review only. No builds or tests ran."
+  ]
+}

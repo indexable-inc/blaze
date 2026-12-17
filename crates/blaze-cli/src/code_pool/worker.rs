@@ -1490,7 +1490,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 }
                 let sealed = PoolGrant::wrap(job.proof);
                 if let Some((root, flight_key, lir_only)) = &job.code_flight {
-                    use crate::code_store::{CodeHandoff, single_flight_code_entry};
+                    use blaze_cli_store_ops::code_store::{CodeHandoff, single_flight_code_entry};
                     use crate::single_flight::FlightRunError;
                     let make = core::cell::RefCell::new(&mut maker);
                     let handed_off = single_flight_code_entry(

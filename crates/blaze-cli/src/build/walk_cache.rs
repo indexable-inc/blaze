@@ -18,7 +18,7 @@ use bstd::mem::Frame;
 
 pub(super) use crate::code_pool::LirKeyCtx;
 use crate::code_pool::{DepBodyIrRecord, PoolGrant, SerialMaker, VerifyCandidate};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::{CliError, run_package};
 
 use super::error::{ExportCliError, Ignore, box_err, owned_fmt, owned_str};
@@ -1338,7 +1338,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         cold_flight_key(key, lir_only_instance, lir_key_ctx).map(|flight_key| (key, flight_key))
     });
     let made = if let Some((root, (key, flight_key))) = codes.flight_root().zip(flight_keys) {
-        use crate::code_store::{CodeHandoff, single_flight_code_entry};
+        use blaze_cli_store_ops::code_store::{CodeHandoff, single_flight_code_entry};
         use crate::single_flight::FlightRunError;
         use blaze_ladder::body_ids::WalkError;
         use blaze_ladder::code_records::reads::Verdict;

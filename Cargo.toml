@@ -397,12 +397,20 @@ blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-cmd = { path = "crates/blaze-cli-cmd" }
 blaze-cli-core = { path = "crates/blaze-cli-core" }
+blaze-cli-daemon-wire = { path = "crates/blaze-cli-daemon-wire" }
+blaze-cli-fault = { path = "crates/blaze-cli-fault" }
+blaze-cli-inputs = { path = "crates/blaze-cli-inputs" }
 blaze-cli-journal = { path = "crates/blaze-cli-journal" }
+blaze-cli-lint = { path = "crates/blaze-cli-lint" }
+blaze-cli-peer = { path = "crates/blaze-cli-peer" }
 blaze-cli-pgo = { path = "crates/blaze-cli-pgo" }
+blaze-cli-prebuilt = { path = "crates/blaze-cli-prebuilt", default-features = false }
+blaze-cli-records = { path = "crates/blaze-cli-records" }
 blaze-cli-sandbox = { path = "crates/blaze-cli-sandbox" }
 blaze-cli-source = { path = "crates/blaze-cli-source", default-features = false }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-cli-store-ops = { path = "crates/blaze-cli-store-ops", default-features = false }
+blaze-cli-test-cone = { path = "crates/blaze-cli-test-cone" }
 blaze-cli-ui = { path = "crates/blaze-cli-ui" }
 blaze-code = { path = "crates/blaze-code" }
 blaze-codemod = { path = "crates/blaze-codemod" }
