@@ -573,8 +573,15 @@ pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Resul
     let mut retries = 0;
     while transferred < expected {
         let at = offset + transferred as u64;
-        match crate::posix::io::pread(fd, &mut dst[transferred..], at) {
+        let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
+            op: BulkOp::ReadFixed,
+            what: "output read position exceeds buffer",
+        })?;
+        match crate::posix::io::pread(fd, remaining, at) {
             Ok(0) => break,
+            Ok(count) if count > remaining.len() => {
+                return Err(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow });
+            }
             Ok(count) => {
                 transferred += count;
                 if transferred == expected {
@@ -702,12 +709,12 @@ mod host {
             match read_at(buf, offset) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let overflow = BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow };
+                    let chunk = buf.get(..n).ok_or(overflow)?;
+                    offset = offset.checked_add(n as u64).ok_or(overflow)?;
                     retries = 0;
                     stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                    if let Some(chunk) = buf.get(..n) {
-                        on_chunk(chunk);
-                    }
-                    offset = offset.saturating_add(n as u64);
+                    on_chunk(chunk);
                 }
                 Err(errno) if matches!(errno, Errno::Intr | Errno::Again) => {
                     if retries >= MAX_SHORT_IO_RETRIES {

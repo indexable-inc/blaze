@@ -56,10 +56,10 @@ macro_rules! fnv_bytes {
         #[must_use]
         pub const fn bytes(self, bytes: &[u8]) -> $hash {
             let mut hash = self;
-            let mut at = 0;
-            while at < bytes.len() {
-                hash = hash.byte(bytes[at]);
-                at += 1;
+            let mut rest = bytes;
+            while let Some((byte, tail)) = rest.split_first() {
+                hash = hash.byte(*byte);
+                rest = tail;
             }
             hash
         }

@@ -287,37 +287,42 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     {
         let hashes = keys.map(|key| <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key));
         self.table.prefetch_all(&hashes);
-        core::array::from_fn(|at| {
-            self.table.find(hashes[at], |(held, _)| keys[at].equivalent(held))
-        })
+        let mut slots = [None; N];
+        for ((slot, key), hash) in slots.iter_mut().zip(keys).zip(hashes) {
+            *slot = self.table.find(hash, |(held, _)| key.equivalent(held));
+        }
+        slots
     }
 
-    /// The slot of each of `keys`, `answer(at, slot)` for `keys[at]` in order, as a pipeline:
+    /// Write one answer per key in order, as a pipeline:
     /// key `at + raw::BATCH` is hashed and its home prefetched as key `at` is probed, so the
     /// misses in flight stay [`raw::BATCH`] deep with no stall between batches.
     #[inline]
-    pub(crate) fn find_each<Q: Equivalent<K>>(
+    pub(crate) fn find_each<Q: Equivalent<K>, R>(
         &self,
         keys: &[Q],
-        mut answer: impl FnMut(usize, Option<usize>),
+        out: &mut [R],
+        mut answer: impl FnMut(Option<usize>) -> R,
     ) where
         S: KeyHash<Q>,
     {
-        let hash = |key: &Q| <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
-        // `ring[at % BATCH]` is key `at`'s hash, from its prefetch to its probe.
+        let mut ahead = keys.iter().map(|key| {
+            let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
+            self.table.prefetch(hash);
+            hash
+        });
         let mut ring = [0u64; raw::BATCH];
-        for (at, key) in keys.iter().take(raw::BATCH).enumerate() {
-            ring[at] = hash(key);
-            self.table.prefetch(ring[at]);
+        for (cached, hash) in ring.iter_mut().zip(&mut ahead) {
+            *cached = hash;
         }
-        for (at, key) in keys.iter().enumerate() {
-            let this = ring[at % raw::BATCH];
-            if let Some(ahead) = keys.get(at + raw::BATCH) {
-                let ahead = hash(ahead);
-                self.table.prefetch(ahead);
-                ring[at % raw::BATCH] = ahead;
+        for (batch, answers) in keys.chunks(raw::BATCH).zip(out.chunks_mut(raw::BATCH)) {
+            for ((key, dest), cached) in batch.iter().zip(answers).zip(&mut ring) {
+                let this = *cached;
+                if let Some(next) = ahead.next() {
+                    *cached = next;
+                }
+                *dest = answer(self.table.find(this, |(held, _)| key.equivalent(held)));
             }
-            answer(at, self.table.find(this, |(held, _)| key.equivalent(held)));
         }
     }
 
@@ -354,7 +359,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         S: KeyHash<Q>,
     {
         assert_eq!(keys.len(), out.len(), "Map::get_many_into: one answer per key");
-        self.find_each(keys, |at, slot| out[at] = slot.map(|index| &self.table.get(index).1));
+        self.find_each(keys, out, |slot| slot.map(|index| &self.table.get(index).1));
     }
 
     #[inline]
@@ -829,7 +834,10 @@ where
 
     #[inline]
     fn index(&self, key: &Q) -> &V {
-        self.get(key).expect("a key the map does not hold")
+        match self.get(key) {
+            Some(value) => value,
+            None => panic!("a key the map does not hold"),
+        }
     }
 }
 

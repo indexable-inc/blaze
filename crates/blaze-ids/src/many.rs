@@ -179,9 +179,10 @@ fn last_blocks_of<const N: usize>(
         let cv: [[u32; N]; 8] = match start {
             Start::Key(key) => broadcast(key),
             Start::After(cvs) => {
-                let Some((previous, rest)) = cvs.split_at_checked(batch.len()) else {
+                if cvs.len() < batch.len() {
                     panic!("missing BLAKE3 chaining values for batch");
-                };
+                }
+                let (previous, rest) = cvs.split_at(batch.len());
                 start = Start::After(rest);
                 let mut cv = [[0; N]; 8];
                 for (lane, words) in previous.iter().enumerate() {
@@ -198,9 +199,10 @@ fn last_blocks_of<const N: usize>(
             let Some(&input) = inputs.get(at as usize) else {
                 panic!("missing BLAKE3 input {at}");
             };
-            let Some((_, last)) = input.split_at_checked(group * BLOCK_LEN) else {
+            let Some(last) = input.get(group * BLOCK_LEN..) else {
                 panic!("invalid BLAKE3 input {at} in block group {group}");
             };
+            // The group is leading(input.len()), leaving at most BLOCK_LEN bytes.
             *len = last.len() as u32;
             *row = padded_words(last);
         }
@@ -428,7 +430,7 @@ fn chunk_and_parent_batches_match_scalar_digests() {
                 } else {
                     b3::subtree::<8>(&blaze_blake3::IV, 0, &[], input, 0, ROOT)
                 };
-                assert_eq!(cv, words_of(&plain), "{width} lanes, {} bytes", input.len());
+                assert_eq!(cv, Some(words_of(&plain)), "{width} lanes, {} bytes", input.len());
             }
         }
     }

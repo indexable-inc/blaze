@@ -96,7 +96,11 @@ impl<T> Column<T> {
             max,
             id: NEXT_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("column IDs exhausted"),
+                .map_err(|_| MemError::TooLarge {
+                    tag,
+                    what: "the number of column IDs",
+                    wanted: usize::MAX,
+                })?,
             _owns: PhantomData,
         })
     }
@@ -128,7 +132,7 @@ impl<T> Column<T> {
     /// Appends `value`; returns its index, readable by every thread from now on.
     pub fn push(&self, value: T) -> Result<u32, MemError> {
         let block = self.claim_with(1, |end| self.prepare(end))?;
-        Ok(self.publish(block.next as usize, value))
+        self.publish(block.next, value)
     }
 
     /// Claims `count` consecutive indices atomically, for the caller to publish one at
@@ -167,7 +171,7 @@ impl<T> Column<T> {
         assert!(!block.is_spent(), "a spent block fills nothing");
         let index = block.next as usize;
         self.prepare(index + 1)?;
-        let id = self.publish(index, value);
+        let id = self.publish(block.next, value)?;
         block.next += 1;
         Ok(id)
     }
@@ -186,18 +190,17 @@ impl<T> Column<T> {
     }
 
     /// Writes `value` at the prepared `index` owned by this claim, and sets its ready byte.
-    fn publish(&self, index: usize, value: T) -> u32 {
+    fn publish(&self, id: u32, value: T) -> Result<u32, MemError> {
+        let index = id as usize;
+        let ready = self.ready(index).ok_or_else(|| self.exhausted(index + 1))?;
         let slot = self.values.at(index * Self::SIZE).cast::<T>();
         // SAFETY: the slot is committed, aligned and owned by one successful atomic claim.
         // A Block names its column and cannot be cloned. Readers wait for the ready byte.
         unsafe { slot.write(value) };
-        let Some(ready) = self.ready(index) else {
-            unreachable!("the ready byte was committed above")
-        };
         // Release: the value's bytes are seen by a reader that sees the byte. The byte is this
         // pusher's alone, so a plain store publishes it.
         ready.store(READY, Ordering::Release);
-        index as u32
+        Ok(id)
     }
 
     /// The value at `index` once it is published.

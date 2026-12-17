@@ -190,7 +190,8 @@ fn invalid(op: BulkOp, what: &'static str) -> BulkError {
 #[blaze::nopanic]
 fn completion(res: i32) -> Result<usize, Errno> {
     if res < 0 {
-        Err(Errno::from_raw(res.unsigned_abs() as u16))
+        let code = u16::try_from(res.unsigned_abs()).map_err(|_| Errno::Overflow)?;
+        Err(Errno::from_raw(code))
     } else {
         Ok(res as usize)
     }
@@ -431,9 +432,8 @@ impl LinuxBulkRing {
         let cq_mask = self.params.cq_entries.wrapping_sub(1);
         let array = self.sq.at::<u32>(self.params.sq_off.array);
         let entries = self.sqes.at::<Sqe>(0);
-        for index in 0..sqes.len() {
+        for (index, mut tagged) in sqes.iter().copied().enumerate() {
             let slot = (start.wrapping_add(index as u32) & sq_mask) as usize;
-            let mut tagged = sqes[index];
             tagged.user_data = index as u64;
             // SAFETY: both mappings cover sq_entries slots. The mask selects a free slot
             // owned solely by this producer until the Release store to sq_tail.

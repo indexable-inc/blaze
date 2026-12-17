@@ -298,7 +298,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
         S: KeyHash<Q>,
     {
         assert_eq!(values.len(), out.len(), "Set::get_many_into: one answer per value");
-        self.0.find_each(values, |at, slot| out[at] = slot.map(|index| &self.0.table.get(index).0));
+        self.0.find_each(values, out, |slot| slot.map(|index| &self.0.table.get(index).0));
     }
 
     /// Removes `value`: whether it was held.
@@ -531,7 +531,7 @@ impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Union<'a, T, S, A> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let (first, _) = self.first.size_hint();
-        (first, first.checked_add(self.rest.size_hint().1.unwrap_or(0)))
+        (first, self.rest.size_hint().1.and_then(|rest| first.checked_add(rest)))
     }
 }
 
@@ -562,7 +562,8 @@ impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.first.size_hint().1.zip(self.second.size_hint().1).map(|(a, b)| a + b))
+        let bounds = self.first.size_hint().1.zip(self.second.size_hint().1);
+        (0, bounds.and_then(|(a, b)| a.checked_add(b)))
     }
 }
 

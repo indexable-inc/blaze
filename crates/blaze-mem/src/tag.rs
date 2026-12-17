@@ -481,7 +481,10 @@ impl Gathered {
     #[inline]
     pub(crate) fn allocated(&self, tag: Tag, bytes: u64) -> u64 {
         let gathered = &self.allocated[tag.index()];
-        let sum = gathered.get() + bytes;
+        // Account for an oversized peak directly, leaving prior bytes for the next fold.
+        let Some(sum) = gathered.get().checked_add(bytes) else {
+            return bytes;
+        };
         if sum < FOLD_AT {
             gathered.set(sum);
             return 0;
@@ -580,7 +583,10 @@ pub fn task_ended(tag: Tag, peak: usize, copied: Copied) {
         line.grow_copied.fetch_add(copied.bytes, Ordering::Relaxed);
         _ = COPIED.try_with(|it| {
             let was = it.get();
-            it.set(Copied { copies: was.copies + copied.copies, bytes: was.bytes + copied.bytes });
+            it.set(Copied {
+                copies: was.copies.saturating_add(copied.copies),
+                bytes: was.bytes.saturating_add(copied.bytes),
+            });
         });
     }
     // The thread's meter (D169): a task's frame reset, and the most it held, by its tag.
@@ -765,18 +771,18 @@ impl Snapshot {
 
     /// What every tag holds, summed.
     pub fn live(&self) -> u64 {
-        self.tags.iter().map(|c| c.live).sum()
+        self.tags.iter().map(|c| c.live).fold(0, u64::saturating_add)
     }
 
     /// The live regions of every tag, summed.
     pub fn regions(&self) -> u64 {
-        self.tags.iter().map(|c| c.regions).sum()
+        self.tags.iter().map(|c| c.regions).fold(0, u64::saturating_add)
     }
 
     /// What every tag holds in the global heap, summed; the global heap's total is this and
     /// [`Snapshot::heap_outside`].
     pub fn heap(&self) -> u64 {
-        self.tags.iter().map(|c| c.heap).sum()
+        self.tags.iter().map(|c| c.heap).fold(0, u64::saturating_add)
     }
 
     /// What blaze-mem has committed less what is purged: its part of the process's footprint.

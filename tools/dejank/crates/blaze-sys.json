@@ -72,6 +72,54 @@
         "crates/blaze-sys/src/windows/threading.rs",
         "crates/blaze-sys/src/windows/whpx.rs"
       ]
+    },
+    {
+      "lane": "H186",
+      "severity": "P1",
+      "summary": "Exhaustive Stage-0, allow-cleanup, alignment-overflow, narrowing-cast, and panic-free sweep across 40 Linux/POSIX/macOS/Windows/bulk_io/HV files",
+      "mechanism": "Replaced windows.rs #![allow(...)] with #![expect(...)] and removed 4 redundant child-module #![allow(...)] attributes plus 2 Stage-0 traps in POSIX/macOS/shared modules; hardened 8 alignment/ring overflow calculations, 45 silent narrowing/signed conversions, 9 reachable panic sites, and 21+ unchecked indexing/procfs/Win32/I/O buffer bounds across 40 files while preserving public signatures, Linux zero-libc (D180), exact tools/ratchets/blaze-sys-libsystem.txt parity, and #4019 Miri/UB hardenings.",
+      "files": [
+        "crates/blaze-sys/src/bulk_io/linux.rs",
+        "crates/blaze-sys/src/bulk_io/macos.rs",
+        "crates/blaze-sys/src/bulk_io/mod.rs",
+        "crates/blaze-sys/src/bulk_io/windows.rs",
+        "crates/blaze-sys/src/fs_watch.rs",
+        "crates/blaze-sys/src/hv_windows_whpx.rs",
+        "crates/blaze-sys/src/linux/block.rs",
+        "crates/blaze-sys/src/linux/fdctl.rs",
+        "crates/blaze-sys/src/linux/fs.rs",
+        "crates/blaze-sys/src/linux/host.rs",
+        "crates/blaze-sys/src/linux/landlock.rs",
+        "crates/blaze-sys/src/linux/mem.rs",
+        "crates/blaze-sys/src/linux/notify.rs",
+        "crates/blaze-sys/src/linux/probe.rs",
+        "crates/blaze-sys/src/linux/process.rs",
+        "crates/blaze-sys/src/linux/sample.rs",
+        "crates/blaze-sys/src/linux/slot.rs",
+        "crates/blaze-sys/src/linux/task.rs",
+        "crates/blaze-sys/src/linux/uring.rs",
+        "crates/blaze-sys/src/linux/vfork.rs",
+        "crates/blaze-sys/src/linux/wait.rs",
+        "crates/blaze-sys/src/macos.rs",
+        "crates/blaze-sys/src/macos_facts.rs",
+        "crates/blaze-sys/src/macos_kernel.rs",
+        "crates/blaze-sys/src/posix.rs",
+        "crates/blaze-sys/src/posix/io/mem.rs",
+        "crates/blaze-sys/src/posix/net.rs",
+        "crates/blaze-sys/src/posix/proc/wait.rs",
+        "crates/blaze-sys/src/posix/signal.rs",
+        "crates/blaze-sys/src/power.rs",
+        "crates/blaze-sys/src/seatbelt.rs",
+        "crates/blaze-sys/src/types.rs",
+        "crates/blaze-sys/src/win_pure.rs",
+        "crates/blaze-sys/src/windows.rs",
+        "crates/blaze-sys/src/windows/confine.rs",
+        "crates/blaze-sys/src/windows/fs.rs",
+        "crates/blaze-sys/src/windows/io.rs",
+        "crates/blaze-sys/src/windows/security.rs",
+        "crates/blaze-sys/src/windows/threading.rs",
+        "crates/blaze-sys/src/windows/whpx.rs"
+      ]
     }
   ],
   "open": [
@@ -93,6 +141,7 @@
     "validate_write_ranges runs in O(N) on sorted non-overlapping slices (#3877).",
     "Linux sampler slot rollback/generation checks, RDMA probe_uverbs_present getdents64 loop/bounds, unaligned CMSG reads, Linux process/uring ownership, macOS Mach send refs, and Windows pending file-lock lifetimes are fixed (#3893).",
     "Cross-crate seam verification (H74): Linux raw negative-to-positive errno conversion (linux/raw.rs), platform errno discrimination (errno.rs), Win32/Winsock and NTSTATUS conversion (win_pure.rs, windows.rs), single-close FD ownership (linux/fs.rs, posix/io/fd.rs), and Linux fdctl CLOEXEC are source-verified clean; blaze-core Effect::TruncateExisting/SyncExisting closed the prior TOCTOU note using existing blaze-sys primitives.",
-    "Miri-grade unsafe audit (H135): 1,408 unsafe sites audited across 105 files, 78 net eliminated (1,408 -> 1,330), Linux/POSIX/macOS/Windows/HV/bulk_io ABI, alignment, lifetime, and FD/HANDLE ownership hardened while preserving exact macOS libSystem ratchet parity and Linux confinement compatibility."
+    "Miri-grade unsafe audit (H135): 1,408 unsafe sites audited across 105 files, 78 net eliminated (1,408 -> 1,330), Linux/POSIX/macOS/Windows/HV/bulk_io ABI, alignment, lifetime, and FD/HANDLE ownership hardened while preserving exact macOS libSystem ratchet parity and Linux confinement compatibility.",
+    "Stage-0, allow, alignment, narrowing-cast, and panic-free sweep (H186): 40 files hardened (7 Stage-0/allow fixes, 0 finite-enum wildcards, 8 alignment/ring checks, 45 narrowing/signed conversions, 9 panic sites, 21+ buffer/indexing bounds) preserving D180 zero-libc and macOS libSystem ratchet parity."
   ]
 }

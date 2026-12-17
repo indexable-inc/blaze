@@ -506,9 +506,11 @@ mod imp {
                 return Err(WatchError::Sys { op: "kevent(invalid receipt)", errno: Errno::Io });
             }
             if data != 0 {
+                let code = u16::try_from(data)
+                    .map_err(|_| WatchError::Sys { op: "kevent(receipt errno)", errno: Errno::Overflow })?;
                 return Err(WatchError::Sys {
                     op: "kevent(EVFILT_VNODE)",
-                    errno: Errno::from_raw(data as u16),
+                    errno: Errno::from_raw(code),
                 });
             }
 
@@ -547,7 +549,8 @@ mod imp {
                     return Err(WatchError::Sys { op: "kevent(invalid vnode event)", errno: Errno::Io });
                 }
                 let fflags = ev.fflags;
-                let udata = ev.udata;
+                let token = u32::try_from(ev.udata)
+                    .map_err(|_| WatchError::Sys { op: "kevent(watch token)", errno: Errno::Overflow })?;
                 let mut kind = WatchEventKind::NONE;
                 if fflags.contains(io::NoteFlags::WRITE) {
                     kind = kind.with(WatchEventKind::WRITE);
@@ -573,7 +576,7 @@ mod imp {
                 let needs_rearm = (fflags.bits() & REARM_NOTES.bits()) != 0 || flags.contains(io::KeventFlags::EOF);
                 let dst = out.get_mut(written)
                     .ok_or(WatchError::Sys { op: "kevent(output full)", errno: Errno::Overflow })?;
-                *dst = WatchEvent { token: WatchToken(udata as u32), kind, needs_rearm };
+                *dst = WatchEvent { token: WatchToken(token), kind, needs_rearm };
                 written = written.saturating_add(1);
             }
             Ok(written)

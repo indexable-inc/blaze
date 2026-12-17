@@ -360,16 +360,20 @@ const CMSG_ALIGNMENT: usize = size_of::<usize>();
 #[cfg(target_os = "macos")]
 const CMSG_ALIGNMENT: usize = 4;
 
-/// `len` rounded up to a control message's alignment. Saturates instead of wrapping: no
-/// control buffer is within an alignment of `usize::MAX`.
+/// Round up only when the aligned length is representable.
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn cmsg_align(len: usize) -> usize {
-    len.saturating_add(CMSG_ALIGNMENT - 1) & !(CMSG_ALIGNMENT - 1)
+const fn cmsg_align(len: usize) -> Option<usize> {
+    let mask = CMSG_ALIGNMENT - 1;
+    match len.checked_add(mask) {
+        Some(padded) => Some(padded & !mask),
+        None => None,
+    }
 }
 
-/// The header's length, aligned: where its data starts.
-const CMSG_HEADER: usize = cmsg_align(size_of::<cmsghdr>());
+/// Both ABIs already pad the header to the control message alignment.
+const CMSG_HEADER: usize = size_of::<cmsghdr>();
+const _: () = assert!(CMSG_HEADER % CMSG_ALIGNMENT == 0);
 
 /// `CMSG_LEN(len)`: a control message's `cmsg_len` for `len` bytes of data.
 /// replaces libc::CMSG_LEN
@@ -380,13 +384,18 @@ pub const fn CMSG_LEN(len: c_uint) -> c_uint {
 }
 
 /// `CMSG_SPACE(len)`: the bytes of control buffer a message of `len` bytes of data takes,
-/// padding included.
+/// padding included. As with `CMSG_LEN`, an unrepresentable size saturates at `c_uint::MAX`.
 /// replaces libc::CMSG_SPACE
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
-    let space = CMSG_HEADER.saturating_add(cmsg_align(len as usize));
-    if space > c_uint::MAX as usize { c_uint::MAX } else { space as c_uint }
+    let Some(aligned) = cmsg_align(len as usize) else {
+        return c_uint::MAX;
+    };
+    match CMSG_HEADER.checked_add(aligned) {
+        Some(space) if space <= c_uint::MAX as usize => space as c_uint,
+        Some(_) | None => c_uint::MAX,
+    }
 }
 
 /// `CMSG_FIRSTHDR(mhdr)`: the first control message of `mhdr`'s buffer, or null when the
@@ -446,7 +455,9 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     if len < size_of::<cmsghdr>() {
         return ptr::null_mut();
     }
-    let step = cmsg_align(len);
+    let Some(step) = cmsg_align(len) else {
+        return ptr::null_mut();
+    };
     let available = remaining.saturating_sub(step);
     if available < CMSG_HEADER {
         return ptr::null_mut();

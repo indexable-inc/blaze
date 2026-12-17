@@ -100,6 +100,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
 
     #[inline]
     pub const fn len(&self) -> usize {
+        // Both counts are bounded by the slab limit validated in usize and u32.
         self.items as usize
     }
 
@@ -110,6 +111,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
 
     #[inline]
     pub const fn capacity(&self) -> usize {
+        // Live and available slots partition the limit with tombstones.
         (self.items + self.growth_left) as usize
     }
 
@@ -137,7 +139,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
         // Guard guarantees the slab is freed even if an entry's `Drop` panics.
         let ctrl = self.ctrl;
-        let groups = self.groups as usize;
+        let groups = self.groups_usize();
         let _slab = DropGuard::new((ctrl, groups), |(c, g)| {
             // SAFETY: clear finishes or unwinds before this guard runs. The brand
             // selects the original allocator for the consumed slab (zero groups is a no-op).
@@ -197,7 +199,8 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         alloc: &BrandedAlloc<'id, A>,
         additional: usize,
     ) -> Result<(), AllocFailure> {
-        match raw::growth_plan(self.len(), self.growth_left as usize, self.groups as usize, additional)? {
+        let left = crate::cap::u32_usize(self.growth_left);
+        match raw::growth_plan(self.len(), left, self.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(alloc, capacity),
         }
@@ -218,19 +221,19 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         alloc: &BrandedAlloc<'id, A>,
         capacity: usize,
     ) -> Result<(), AllocFailure> {
-        debug_assert!(capacity > self.len());
         let overflow = AllocFailure::CapacityOverflow {
             what: WHAT,
             len: self.len(),
-            additional: capacity - self.len(),
+            additional: capacity.saturating_sub(self.len()),
         };
+        if capacity <= self.len() {
+            return Err(overflow);
+        }
         let groups = raw::groups_for(capacity)?;
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
-        let Some(room) = groups32.checked_mul((SLOTS - 1) as u32) else {
-            return Err(overflow);
-        };
+        let growth_left = crate::cap::group_limit(groups32)?.checked_sub(self.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(alloc.alloc(), groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
@@ -253,10 +256,10 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         debug_assert_eq!(moved, self.len());
         let _ = DropGuard::dismiss(fresh_guard);
         let old_ctrl = self.ctrl;
-        let old_groups = self.groups as usize;
+        let old_groups = self.groups_usize();
         self.ctrl = ctrl;
         self.groups = groups32;
-        self.growth_left = room - self.items;
+        self.growth_left = growth_left;
         // SAFETY: the saved pointer and group count describe the old slab in this
         // branded allocator (or zero groups). The new slab now owns every entry.
         unsafe { raw::deallocate::<(K, V), A>(old_ctrl, old_groups, alloc.alloc()) };
@@ -276,7 +279,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
             return Ok(Ok(index));
         }
         self.try_reserve(alloc, 1)?;
-        Ok(Err(blaze_swiss::vacant(hash, self.groups as usize, |group| self.word(group))))
+        Ok(Err(blaze_swiss::vacant(hash, self.groups_usize(), |group| self.word(group))))
     }
 
     /// Inserts `(key, value)`, returning the previous value if `key` was present.

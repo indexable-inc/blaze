@@ -296,7 +296,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
         }
         let last = (end - 1) / 64;
         let mut at = start / 64;
-        let mut word = words[at] & (!0u64 << (start % 64));
+        let mut word = *words.get(at)? & (!0u64 << (start % 64));
         loop {
             if at == last {
                 word &= !0u64 >> (63 - (end - 1) % 64);
@@ -308,7 +308,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
                 return None;
             }
             at += 1;
-            word = words[at];
+            word = *words.get(at)?;
         }
     }
 
@@ -322,7 +322,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
         }
         let first = start / 64;
         let mut at = (end - 1) / 64;
-        let mut word = words[at] & (!0u64 >> (63 - (end - 1) % 64));
+        let mut word = *words.get(at)? & (!0u64 >> (63 - (end - 1) % 64));
         loop {
             if at == first {
                 word &= !0u64 << (start % 64);
@@ -334,16 +334,14 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
                 return None;
             }
             at -= 1;
-            word = words[at];
+            word = *words.get(at)?;
         }
     }
 
     /// The smallest bit below the capacity that is not a member: a free slot of a table.
     pub fn first_absent(&self) -> Option<I> {
-        self.words()
-            .iter()
-            .position(|&word| word != !0)
-            .map(|at| I::from_bit(bit_capacity(at) + self.words()[at].trailing_ones() as usize))
+        let (at, word) = self.words().iter().enumerate().find(|&(_, &word)| word != !0)?;
+        Some(I::from_bit(at.checked_mul(64)? + word.trailing_ones() as usize))
     }
 
     /// Whether every member is one of `other`'s.
@@ -1056,11 +1054,18 @@ pub fn ranks_of(words: &[u64]) -> Option<Box<[u32]>> {
 }
 
 /// How many bits of `words` are set below bit `at`, `ranks` being [`ranks_of`] `words`: one
-/// popcount, for columns held elsewhere (a mapped tree's).
+/// popcount, for columns held elsewhere (a mapped tree's). Count directly if the
+/// requested word or its prefix count is outside the supplied columns.
 #[inline]
 pub fn rank_in(words: &[u64], ranks: &[u32], at: usize) -> usize {
     let word = at / 64;
-    ranks[word] as usize + (words[word] & below(at)).count_ones() as usize
+    if let Some((&rank, &bits)) = ranks.get(word).zip(words.get(word)) {
+        let partial = (bits & below(at)).count_ones() as usize;
+        if let Ok(Some(count)) = usize::try_from(rank).map(|n| n.checked_add(partial)) {
+            return count;
+        }
+    }
+    BitSlice::<usize>::from_words(words).count_below(at)
 }
 
 /// A fixed set of `len` bits that keeps, per word, how many members come before it, so a
@@ -1148,16 +1153,15 @@ impl Ranked {
             return None;
         }
         let (word, mask) = locate(at);
-        (self.words[word] & mask != 0).then(|| rank_in(&self.words, &self.ranks, at))
+        (*self.words.get(word)? & mask != 0).then(|| rank_in(&self.words, &self.ranks, at))
     }
 
     /// How many members it has.
     pub fn count(&self) -> usize {
-        match (self.ranks.last(), self.words.last()) {
-            (Some(&rank), Some(word)) => rank as usize + word.count_ones() as usize,
-            (None, None) => 0,
-            (Some(_), None) | (None, Some(_)) => unreachable!("one rank per word"),
-        }
+        // Construction checks the total population and stores one rank per word.
+        self.ranks.last().zip(self.words.last()).map_or(0, |(&rank, word)| {
+            rank as usize + word.count_ones() as usize
+        })
     }
 
     /// The members, ascending.

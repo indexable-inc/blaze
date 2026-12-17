@@ -61,6 +61,29 @@
         "crates/blaze-hash/src/sip.rs",
         "crates/blaze-hash/src/unmanaged_map.rs"
       ]
+    },
+    {
+      "lane": "H186",
+      "severity": "P1",
+      "summary": "Exhaustive Stage-0, allow-cleanup, alignment/capacity, narrowing-cast, and panic-free sweep across 15 files",
+      "mechanism": "Removed 3 redundant production #[allow(...)] attributes in sip.rs, hardened 15 alignment/capacity/group-rounding computations, eliminated 19 silent narrowing casts, removed 7 expect() and 7 unreachable!() sites, and replaced 68 dynamic indexing/slicing operations across adaptive, cap, digest, fnv, fold, frame_map, hash_map, hash_set, lib, order, plain, raw, shared, sip, and unmanaged_map while preserving all public signatures, #![no_std] compatibility, and #4019 Miri/UB hardenings.",
+      "files": [
+        "crates/blaze-hash/src/adaptive.rs",
+        "crates/blaze-hash/src/cap.rs",
+        "crates/blaze-hash/src/digest.rs",
+        "crates/blaze-hash/src/fnv.rs",
+        "crates/blaze-hash/src/fold.rs",
+        "crates/blaze-hash/src/frame_map.rs",
+        "crates/blaze-hash/src/hash_map.rs",
+        "crates/blaze-hash/src/hash_set.rs",
+        "crates/blaze-hash/src/lib.rs",
+        "crates/blaze-hash/src/order.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/raw.rs",
+        "crates/blaze-hash/src/shared.rs",
+        "crates/blaze-hash/src/sip.rs",
+        "crates/blaze-hash/src/unmanaged_map.rs"
+      ]
     }
   ],
   "open": [
@@ -85,6 +108,7 @@
     "KeyHash::hash_for::<K> guarantees Borrow<Q> hash consistency for FixedState across all table families while keeping PlainKey/slice fast paths intact (H74).",
     "Set::try_replace replaces occupied slots in-place without allocating or losing the previous element on OOM (H74).",
     "FixedState seed-0 determinism, FNV-1a and SipHash streaming/one-shot LE equivalence, Blake3Hasher scalar LE normalization, DigestState LE extraction, KeyHasher first-word LE identity hashing, and #![no_std] / shared feature gating were source-verified clean (H74).",
-    "Miri-grade unsafe audit (H135): 176 unsafe sites audited across 23 files, 13 net eliminated (176 -> 163), shard/entry unwind guards hardened in cap.rs/raw.rs, and epoch-guard lifetime coupling tightened in shared.rs."
+    "Miri-grade unsafe audit (H135): 176 unsafe sites audited across 23 files, 13 net eliminated (176 -> 163), shard/entry unwind guards hardened in cap.rs/raw.rs, and epoch-guard lifetime coupling tightened in shared.rs.",
+    "Stage-0, allow, alignment/capacity, narrowing-cast, and panic-free sweep (H186): 15 files hardened (3 production allows removed, 0 finite-enum wildcards, 15 alignment/capacity fixes, 19 narrowing casts, 14 expect/unreachable sites, 68 indexed accesses); zero open P0/P1 defects."
   ]
 }

@@ -60,7 +60,7 @@ pub(super) const fn arg(fd: Fd) -> usize {
 pub(super) fn owned(result: usize) -> Result<OwnedFd, Errno> {
     let raw = raw::check(result)?;
     // Success transfers a fresh Linux int descriptor.
-    Ok(OwnedFd(raw as i32))
+    i32::try_from(raw).map(OwnedFd).map_err(|_| Errno::Overflow)
 }
 
 /// `AT_FDCWD`: paths are resolved from the process's current directory. For blaze-core's
@@ -341,7 +341,8 @@ pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn copy_file_range(from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64) -> Result<usize, Errno> {
-    let (mut from_at, mut to_at) = (from_at as i64, to_at as i64);
+    let mut from_at = i64::try_from(from_at).map_err(|_| Errno::Inval)?;
+    let mut to_at = i64::try_from(to_at).map_err(|_| Errno::Inval)?;
     // SAFETY: the two offsets are live `loff_t`s of this frame the kernel reads and advances
     // during the call and does not keep; the rest are numbers. Flags are 0, the only value.
     raw::check(unsafe {

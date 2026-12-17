@@ -941,14 +941,21 @@ impl ProbeRing {
         if cq.cqes as usize % align_of::<Cqe>() != 0 {
             return Err(Errno::Fault);
         }
-        let sq_len = (sq.array as usize).saturating_add((params.sq_entries as usize).saturating_mul(size_of::<u32>()));
-        let cq_len = (cq.cqes as usize).saturating_add((params.cq_entries as usize).saturating_mul(size_of::<Cqe>()));
+        // Mapping::word takes a u32 offset. Check the entire array in that domain
+        // before mapping or writing any of its slots.
+        let stride = size_of::<u32>() as u32;
+        let sq_bytes = params.sq_entries.checked_mul(stride).ok_or(Errno::Overflow)?;
+        let sq_len = sq.array.checked_add(sq_bytes).ok_or(Errno::Overflow)? as usize;
+        let cq_bytes = (params.cq_entries as usize).checked_mul(size_of::<Cqe>()).ok_or(Errno::Overflow)?;
+        let cq_len = (cq.cqes as usize).checked_add(cq_bytes).ok_or(Errno::Overflow)?;
+        let sqes_len = (params.sq_entries as usize).checked_mul(size_of::<Sqe>()).ok_or(Errno::Overflow)?;
         let rings = Mapping::new(sq_len.max(cq_len), Some(fd.fd()), OFF_SQ_RING)?;
-        let sqes = Mapping::new((params.sq_entries as usize).saturating_mul(size_of::<Sqe>()), Some(fd.fd()), OFF_SQES)?;
+        let sqes = Mapping::new(sqes_len, Some(fd.fd()), OFF_SQES)?;
         let mut index = 0u32;
         while index < params.sq_entries {
             // The kernel's array of submission indices: slot `n` names entry `n`, once.
-            let at = sq.array.wrapping_add(index.wrapping_mul(size_of::<u32>() as u32));
+            let delta = index.checked_mul(stride).ok_or(Errno::Overflow)?;
+            let at = sq.array.checked_add(delta).ok_or(Errno::Overflow)?;
             rings.word(at).ok_or(Errno::Fault)?.store(index, Ordering::Relaxed);
             index = index.wrapping_add(1);
         }

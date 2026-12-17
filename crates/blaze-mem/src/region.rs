@@ -259,7 +259,8 @@ impl Region {
         if offset > self.reserved {
             self.past_reservation(offset);
         }
-        NonNull::new(self.base.as_ptr().wrapping_add(offset)).expect("region end wrapped to null")
+        // SAFETY: the reservation bound was checked above.
+        unsafe { self.at_unchecked(offset) }
     }
 
     /// [`Region::at`] without its check, for a caller whose own bound already implies it, on a
@@ -272,7 +273,8 @@ impl Region {
     #[inline(always)]
     pub unsafe fn at_unchecked(&self, offset: usize) -> NonNull<u8> {
         debug_assert!(offset <= self.reserved);
-        NonNull::new(self.base.as_ptr().wrapping_add(offset)).expect("region end wrapped to null")
+        NonNull::new(self.base.as_ptr().wrapping_add(offset))
+            .unwrap_or_else(|| self.past_reservation(offset))
     }
 
     #[cold]
@@ -712,7 +714,8 @@ impl Region {
             // SAFETY: every range in `batch` is non-empty, page-aligned, inside [0, limit)
             // of this live reservation, and inaccessible to callers until reuse.
             let given = unsafe { os::purge_batch(self.base, batch) };
-            *total = total.checked_add(given).expect("purged byte count overflow");
+            let Some(sum) = total.checked_add(given) else { return false };
+            *total = sum;
             given == asked
         };
 
@@ -777,9 +780,12 @@ impl Region {
     /// read zeros until written. Its owner reuses a range it does not hold: one held already
     /// would be counted twice.
     ///
+    /// Returns [`MemError::TooLarge`] if the page-rounded end of a non-sparse range
+    /// overflows, or [`MemError::Exhausted`] if sparse accounting would exceed the reservation.
+    ///
     /// # Panics
     ///
-    /// When the range passes what is committed, naming both and the region's tag: only pages
+    /// When the representable range passes what is committed, naming both and the region's tag: only pages
     /// once committed are ever purged. Of a sparse region, when the range is not page-aligned,
     /// passes the reservation, or the region is counted by its prefix ([`Region::ensure`]),
     /// naming the region.
@@ -790,8 +796,13 @@ impl Region {
         }
         let page = os::page_size();
         let start = crate::align::align_down(from, page);
-        let end =
-            crate::align::checked_align_up(from.saturating_add(len), page).unwrap_or(usize::MAX);
+        let end = from.checked_add(len)
+            .and_then(|end| crate::align::checked_align_up(end, page))
+            .ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "the end of a reuse range",
+                wanted: usize::MAX,
+            })?;
         let committed = self.committed();
         assert!(
             end <= committed,
@@ -840,7 +851,11 @@ impl Region {
         self.claim_mode(RANGES, "reusing");
         self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
             held.checked_add(len).filter(|&sum| sum <= self.reserved)
-        }).expect("reusing more bytes than the sparse reservation holds");
+        }).map_err(|held| MemError::Exhausted {
+            tag: self.tag,
+            reserved: self.reserved,
+            wanted: held.saturating_add(len),
+        })?;
         tag::add(self.tag, len);
         tag::committed(len);
         let mut rollback = SparseRelease { region: self, bytes: len };
@@ -876,13 +891,14 @@ impl Region {
     /// [`MemError::Evict`] when this system cannot give the pages back at all, checked once per
     /// process (`os::check_evict`): on Linux a kernel without `process_madvise` of any advice
     /// for its own process. Nothing is given back then.
+    /// Returns [`MemError::TooLarge`] if the sum of the range lengths overflows.
     ///
     /// # Panics
     ///
     /// When the region is not sparse (a committed prefix is given back with
     /// [`Region::purge`] or [`Region::decommit_after`]), is counted by its prefix, a range is
-    /// not page-aligned or passes the reservation, or the ranges come to more than the region
-    /// holds; each names the region.
+    /// not page-aligned or passes the reservation, or the total fits in `usize` but exceeds
+    /// the bytes held by the region.
     ///
     /// # Safety
     ///
@@ -906,7 +922,11 @@ impl Region {
         for range in ranges {
             assert!(range.start <= range.end, "reversed eviction range {range:?} for {:?}", self.tag);
             self.checked_range(range.start, range.len(), "evicting");
-            asked = asked.checked_add(range.len()).expect("sparse eviction length overflow");
+            asked = asked.checked_add(range.len()).ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "a sparse eviction batch",
+                wanted: usize::MAX,
+            })?;
         }
         // An empty batch has no ranges to account for. Like a zero-length reuse,
         // it must leave an untouched reservation available for prefix growth.

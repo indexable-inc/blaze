@@ -170,7 +170,9 @@ impl<const N: usize> Segments<N> {
         let (segment, _) = self.split(local);
         match self.regions.get(segment).and_then(|slot| slot.get()) {
             Some(region) => region,
-            None => unreachable!("chunk {local} was carved before its segment was reserved"),
+            // Carving reserves the segment before publishing its index. A missing
+            // mapping means the shared chunk list can no longer be trusted.
+            None => crate::sync::abort(),
         }
     }
 
@@ -424,7 +426,8 @@ fn space(place: usize) -> Result<&'static Space, MemError> {
 fn made(place: usize) -> &'static Space {
     match SPACES.get(place).and_then(Once::get) {
         Some(space) => space,
-        None => unreachable!("a chunk outlived its space"),
+        // Spaces are permanent. An unowned chunk means shared allocator corruption.
+        None => crate::sync::abort(),
     }
 }
 

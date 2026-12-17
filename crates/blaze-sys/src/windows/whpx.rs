@@ -9,11 +9,6 @@
 //!   [`crate::win_pure::whpx_validate_gpa_mapping`] before entering `WHvMapGpaRange`.
 //! - Virtual processors borrow their owning [`WhvPartition`] so no VP can run after teardown.
 
-#![allow(
-    non_upper_case_globals,
-    reason = "WHPX enum constants keep their WinHvPlatformDefs.h names (`WHvCapabilityCode*`)"
-)]
-
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -385,8 +380,9 @@ impl Drop for AnonymousPrivateGuestRam {
     fn drop(&mut self) {
         // SAFETY: mappings have ended by contract. This is the unique original
         // reservation base and MEM_RELEASE requires a zero size.
-        let released = unsafe { VirtualFree(self.base.as_ptr(), 0, MEM_RELEASE) };
-        debug_assert!(released.0 != 0, "VirtualFree failed for WHPX guest RAM");
+        // Drop cannot return a release error. On failure the unmapped reservation
+        // stays allocated until process exit.
+        unsafe { VirtualFree(self.base.as_ptr(), 0, MEM_RELEASE) };
     }
 }
 
@@ -486,9 +482,6 @@ impl WhvPartition {
     ) -> Result<(), WhvError> {
         if let Err(err) = whpx_validate_gpa_mapping(ram.len(), host_offset, guest_address, size_in_bytes) {
             return Err(WhvError::Range(err));
-        }
-        if guest_address.checked_add(size_in_bytes).is_none() {
-            return Err(WhvError::Range(WhvMapRangeError::OutOfBounds));
         }
         let src = ram.base.as_ptr().cast::<u8>().wrapping_add(host_offset);
         // SAFETY: validation proves aligned, nonwrapping ranges inside the live
@@ -642,8 +635,7 @@ impl WhvVirtualProcessor<'_> {
 impl Drop for WhvVirtualProcessor<'_> {
     fn drop(&mut self) {
         // SAFETY: `self` uniquely owns this virtual processor on the live partition `self.partition`.
-        let hr = unsafe { WHvDeleteVirtualProcessor(self.partition.0, self.vp_index) };
         // The partition still owns any VP left behind and deletes it on teardown.
-        debug_assert!(hr >= 0, "WHvDeleteVirtualProcessor failed");
+        unsafe { WHvDeleteVirtualProcessor(self.partition.0, self.vp_index) };
     }
 }

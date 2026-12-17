@@ -299,7 +299,7 @@ pub mod cold {
         // queries the already-loaded dyld image without loading new libraries.
         let handle = unsafe { super::ffi::dlopen(LIBSYSTEM_PATH.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
         if handle.is_null() {
-            missing(LIBSYSTEM_PATH);
+            binding_failed(LIBSYSTEM_PATH);
         }
         match HANDLE.compare_exchange(ptr::null_mut(), handle, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => handle,
@@ -308,7 +308,7 @@ pub mod cold {
                 // SAFETY: our successful dlopen owns this handle and the literal has a NUL.
                 let close = unsafe { super::ffi::dlsym(handle, c"dlclose".as_ptr()) };
                 if close.is_null() {
-                    missing(c"dlclose");
+                    binding_failed(c"dlclose");
                 }
                 // SAFETY: dyld returned libSystem's non-null int dlclose(void *). Release
                 // only this thread's extra reference, leaving the published handle live.
@@ -317,7 +317,7 @@ pub mod cold {
                     call(handle)
                 };
                 if status != 0 {
-                    panic!("dlclose failed releasing an extra libSystem reference");
+                    binding_failed(c"dlclose (extra libSystem reference)");
                 }
                 winner
             }
@@ -347,19 +347,22 @@ pub mod cold {
     fn resolve_cold(slot: &AtomicPtr<c_void>, name: &'static CStr) -> *mut c_void {
         let found = lookup(name);
         if found.is_null() {
-            missing(name);
+            binding_failed(name);
         }
         slot.store(found, Ordering::Relaxed);
         found
     }
 
-    /// The program asked for a call this macOS does not export: it stops, naming it.
+    /// Required C entry points have no common error return. Report the failed
+    /// binding through directly imported write and abort without unwinding across C.
     #[cold]
-    fn missing(name: &'static CStr) -> ! {
-        panic!(
-            "blaze_sys::macos::cold: libSystem on this macOS has no {name:?}, so the call cannot be made (rule 3: no other is \
-             put in its place)"
-        )
+    fn binding_failed(name: &'static CStr) -> ! {
+        for bytes in [b"blaze_sys: libSystem binding failed for ".as_slice(), name.to_bytes(), b"\n"] {
+            if crate::posix::io::write(crate::Fd::STDERR, bytes) != Ok(bytes.len()) {
+                break;
+            }
+        }
+        crate::posix::signal::abort()
     }
 
     const fn name(text: &'static str) -> &'static CStr {
@@ -404,7 +407,8 @@ pub mod cold {
                 #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
                 pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                     static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-                    let found = resolve(&SLOT, name(concat!(symbol!($name), "\0")));
+                    const SYMBOL: &CStr = name(concat!(symbol!($name), "\0"));
+                    let found = resolve(&SLOT, SYMBOL);
                     // SAFETY: `found` is the address of libSystem's symbol of this name, whose C
                     // type is the one declared here (each entry's header).
                     let call: unsafe extern "C" fn($($ty),*) $(-> $ret)? = unsafe { core::mem::transmute(found) };

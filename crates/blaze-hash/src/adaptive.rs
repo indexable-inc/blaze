@@ -69,7 +69,10 @@ pub use drawn::switch_key_from;
 /// that many share a run: about `k^2 / 2` slots of work before the switch, against `n^2 / 2`
 /// for `n` keys without it.
 pub const fn refused_run(log_slots: u32) -> usize {
-    ((log_slots as usize + 43) * 3589).div_ceil(1000)
+    // Even u32::MAX needs fewer than 45 bits before division. Cap an
+    // unrepresentable walk at the largest addressable slot count.
+    let run = ((log_slots as u64 + 43) * 3589).div_ceil(1000);
+    if run > usize::MAX as u64 { usize::MAX } else { run as usize }
 }
 
 /// Compares of keys that aren't the one asked for, in one lookup of a hashbrown table, that

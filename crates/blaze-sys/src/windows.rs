@@ -39,7 +39,7 @@
 //! | random | `ProcessPrng` (bcryptprimitives) |
 //! | sockets | `\Device\Afd` by `NtDeviceIoControlFile`, as the IOCP driver already does |
 
-#![allow(
+#![expect(
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
@@ -991,6 +991,9 @@ pub fn send(sock: Socket, buf: &[u8], flags: net::SEND_RECV_FLAGS) -> Result<usi
     if sent < 0 {
         return Err(WinError::last_socket());
     }
+    if sent > want {
+        return Err(WinError(foundation::ERROR_INVALID_DATA));
+    }
     Ok(u32_to_usize(sent.cast_unsigned()))
 }
 
@@ -1003,6 +1006,9 @@ pub fn receive(sock: Socket, buf: &mut [u8], flags: net::SEND_RECV_FLAGS) -> Res
     let got = unsafe { net::recv(sock, buf.as_mut_ptr(), want, flags) };
     if got < 0 {
         return Err(WinError::last_socket());
+    }
+    if got > want {
+        return Err(WinError(foundation::ERROR_INVALID_DATA));
     }
     Ok(u32_to_usize(got.cast_unsigned()))
 }

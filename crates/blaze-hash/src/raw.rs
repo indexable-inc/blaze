@@ -47,9 +47,18 @@ type Word = Ctrl<SLOTS>;
 
 /// The values a table of `groups` groups holds before it is made again: seven of every eight
 /// slots, so at least one slot of every eight stays empty and every probe ends.
+/// Only for groups validated by `groups_for`, which bounds even `groups * SLOTS`.
 #[inline]
-pub(crate) const fn limit(groups: usize) -> usize {
-    groups * (SLOTS - 1)
+pub(crate) fn limit(groups: usize) -> usize {
+    match checked_limit(groups) {
+        Some(room) => room,
+        None => fail(AllocFailure::CapacityOverflow { what: WHAT, len: groups, additional: 0 }),
+    }
+}
+
+#[inline]
+fn checked_limit(groups: usize) -> Option<usize> {
+    groups.checked_mul(SLOTS - 1)
 }
 
 /// What a table of values of `T` asks for when it cannot have memory: its name in the message.
@@ -92,7 +101,10 @@ pub(crate) fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> 
 /// dropped, moved out or intentionally abandoned. No access may follow deallocation.
 pub(crate) unsafe fn deallocate<T, A: Allocator>(ctrl: NonNull<u64>, groups: usize, alloc: &A) {
     if groups != 0 {
-        let (layout, _) = layout::<T>(groups).expect("the layout this table was made with");
+        let (layout, _) = match layout::<T>(groups) {
+            Ok(parts) => parts,
+            Err(failure) => fail(failure),
+        };
         // SAFETY: the caller's contract: `ctrl` was made in `alloc` with `layout`.
         unsafe { alloc.deallocate(ctrl.cast(), layout) };
     }
@@ -137,8 +149,11 @@ pub(crate) fn growth_plan(
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: items, additional };
     let wanted = items.checked_add(additional).ok_or(overflow)?;
-    let full = limit(groups);
-    Ok(Some(if wanted <= full / 2 { full } else { wanted.max(full + 1) }))
+    let full = checked_limit(groups).ok_or(overflow)?;
+    if wanted <= full / 2 {
+        return Ok(Some(full));
+    }
+    Ok(Some(wanted.max(full.checked_add(1).ok_or(overflow)?)))
 }
 
 /// Writes `value` of `hash` into the empty slot `at` and tags the slot live. The caller counts
@@ -465,6 +480,11 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Shrinks to the fewest groups that hold `min` and every value held.
     pub(crate) fn shrink_to(&mut self, min: usize, hasher: impl Fn(&T) -> u64) {
+        // A minimum above the current table's limit cannot shrink it, even if
+        // the requested size would overflow when rounded to groups.
+        if min >= limit(self.groups) {
+            return;
+        }
         let groups = match groups_for(min.max(self.items)) {
             Ok(groups) => groups,
             Err(failure) => fail(failure),
@@ -479,8 +499,10 @@ impl<T, A: Allocator> RawTable<T, A> {
     /// Makes the table again with room for `capacity` values, moving every value into the new
     /// allocation by its hash.
     fn resize(&mut self, capacity: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
-        debug_assert!(capacity >= self.items);
         let groups = groups_for(capacity)?;
+        let growth_left = checked_limit(groups)
+            .and_then(|room| room.checked_sub(self.items))
+            .ok_or(AllocFailure::CapacityOverflow { what: WHAT, len: self.items, additional: 0 })?;
         // Install the replacement before calling the allocator. A deallocator
         // can unwind after releasing the block, leaving stale pointers otherwise.
         let (old_ctrl, old_groups) = (self.ctrl, self.groups);
@@ -496,18 +518,18 @@ impl<T, A: Allocator> RawTable<T, A> {
         let (ctrl, slots) = allocate::<T, A>(&self.alloc, groups)?;
         // The new table owns no value until the move is done: if `hasher` panics part way,
         // the guard frees only the new allocation and the old table still owns every value.
-        let mut grown = Moving { table: &mut *self, ctrl, groups, items: 0 };
+        let grown = Moving { table: &mut *self, ctrl, groups };
         let (from, held) = (grown.table.parts(), grown.table.items);
         // SAFETY: `from` is the table, `held` live; the fresh block was just made by `allocate`
-        // for `groups` groups (words empty, `limit(groups) >= capacity >= held`), apart from
+        // for `groups` groups (words empty, checked `limit(groups) >= held`), apart from
         // the table's; the table takes it below only once every value moved.
-        grown.items = unsafe { rehash(from, held, Parts { ctrl, slots, groups }, &hasher) };
-        let items = grown.finish();
-        debug_assert_eq!(items, self.items);
+        let moved = unsafe { rehash(from, held, Parts { ctrl, slots, groups }, &hasher) };
+        debug_assert_eq!(moved, held);
+        grown.finish();
         self.ctrl = ctrl;
         self.slots = slots;
         self.groups = groups;
-        self.growth_left = limit(groups) - items;
+        self.growth_left = growth_left;
         // SAFETY: every value from the old allocation now belongs to the replacement.
         unsafe { deallocate::<T, A>(old_ctrl, old_groups, &self.alloc) };
         Ok(())
@@ -652,13 +674,12 @@ struct Moving<'a, T, A: Allocator> {
     table: &'a mut RawTable<T, A>,
     ctrl: NonNull<u64>,
     groups: usize,
-    items: usize,
 }
 
 impl<T, A: Allocator> Moving<'_, T, A> {
-    /// The move is done: the new allocation is the table's to take, with this many values.
-    fn finish(self) -> usize {
-        mem::ManuallyDrop::new(self).items
+    /// The move is done: the new allocation is the table's to take.
+    fn finish(self) {
+        mem::forget(self);
     }
 }
 

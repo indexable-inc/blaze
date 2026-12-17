@@ -1057,6 +1057,7 @@ mod ffi {
 /// (one read of a thread's word). macOS only, by `__error`, the declaration in
 /// `crate::macos::ffi` (not declared again here: rule 30). Linux has no `errno` here: a raw
 /// call returns its error (`crate::linux` wrappers give `Result<_, Errno>`).
+/// Returns [`Errno::Overflow`] if foreign code stored a value outside the `u16` range.
 /// replaces libc::__error
 /// replaces libc::__errno_location (on macOS; on Linux, by the raw call's own result)
 #[cfg(target_os = "macos")]
@@ -1067,9 +1068,10 @@ pub fn errno() -> Errno {
     // SAFETY: `cell` is the calling thread's `errno`, live and aligned for the thread's life;
     // only this thread writes it.
     let code = unsafe { cell.read() };
-    // An errno is a small non-negative number; `from_raw(n).raw() == n` for every `u16`, so a
-    // value saved here and put back by `set_errno` is the same bits.
-    Errno::from_raw(code as u16)
+    match u16::try_from(code) {
+        Ok(raw) => Errno::from_raw(raw),
+        Err(_) => Errno::Overflow,
+    }
 }
 
 /// The calling thread's `errno` set to `error`: what a C-shaped function returning -1 leaves for

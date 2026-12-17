@@ -436,7 +436,7 @@ impl StartProcess {
                 };
                 match raw::check(result)? {
                     0 => return Ok(Started::Child),
-                    pid => pid as i32,
+                    pid => i32::try_from(pid).map_err(|_| Errno::Overflow)?,
                 }
             }
         };
@@ -544,18 +544,17 @@ impl FileFacts {
             FileFacts::Fstatat => {
                 let it = fstatat(dir, path, flags)?;
                 Ok(FileStat {
-                    // The mode's bits fit 16 (`S_IFMT` and the permissions).
-                    mode: it.st_mode as u16,
+                    mode: u16::try_from(it.st_mode).map_err(|_| Errno::Overflow)?,
                     ino: it.st_ino,
                     dev: decode_dev(it.st_dev),
                     rdev: decode_dev(it.st_rdev),
                     nlink: u64::from(it.st_nlink),
                     uid: it.st_uid,
                     gid: it.st_gid,
-                    size: it.st_size as u64,
-                    blocks: it.st_blocks as u64,
-                    mtime: (it.st_mtime, it.st_mtime_nsec as u32),
-                    ctime: (it.st_ctime, it.st_ctime_nsec as u32),
+                    size: u64::try_from(it.st_size).map_err(|_| Errno::Overflow)?,
+                    blocks: u64::try_from(it.st_blocks).map_err(|_| Errno::Overflow)?,
+                    mtime: (it.st_mtime, u32::try_from(it.st_mtime_nsec).map_err(|_| Errno::Overflow)?),
+                    ctime: (it.st_ctime, u32::try_from(it.st_ctime_nsec).map_err(|_| Errno::Overflow)?),
                 })
             }
         }
@@ -759,12 +758,16 @@ impl CopyRange {
                     return Err(Errno::Inval);
                 }
                 let read = pread(from, room, from_at)?;
-                let bytes = room.get(..read).unwrap_or(&[]);
+                let bytes = room.get(..read).ok_or(Errno::Overflow)?;
                 let mut done = 0usize;
                 while let Some(left) = bytes.get(done..).filter(|left| !left.is_empty()) {
-                    let wrote = pwrite(to, left, to_at.wrapping_add(done as u64))?;
+                    let offset = to_at.checked_add(done as u64).ok_or(Errno::Overflow)?;
+                    let wrote = pwrite(to, left, offset)?;
                     if wrote == 0 {
                         return Err(Errno::NoSpc);
+                    }
+                    if wrote > left.len() {
+                        return Err(Errno::Overflow);
                     }
                     done = done.wrapping_add(wrote);
                 }
@@ -898,7 +901,10 @@ impl ResidentPages {
                 {
                     return Err(Errno::Inval);
                 }
-                let pages = len.get().wrapping_sub(1).checked_div(p).ok_or(Errno::Inval)?.wrapping_add(1);
+                let pages = len.get().checked_sub(1)
+                    .and_then(|last| last.checked_div(p))
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(Errno::Overflow)?;
                 let held = held.get_mut(..pages).ok_or(Errno::Inval)?;
                 // SAFETY: a new shared read-only mapping of `file`; nothing else is replaced
                 // (no hint), and it is only read by the kernel's `mincore` before the unmap.

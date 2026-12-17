@@ -223,10 +223,10 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     // Every offset into the raw mapping, including its alignment padding, must fit isize.
-    if bytes == 0 || bytes > isize::MAX as usize - RESERVE_ALIGN {
+    let padded = bytes.checked_add(RESERVE_ALIGN).ok_or(OsError::Overflow { bytes })?;
+    if bytes == 0 || padded > isize::MAX as usize {
         return Err(OsError::Overflow { bytes });
     }
-    let padded = bytes + RESERVE_ALIGN;
     // SAFETY: a fresh anonymous mapping at an address the kernel picks: it overlaps nothing the
     // program holds.
     let raw_base = timed(Kind::Reserve, || unsafe {
@@ -235,9 +235,13 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     .map_err(|code| refused_reservation(padded, prot, code))?
     .cast::<u8>();
     // blaze-sys rejects both the kernel error sentinel and a null mapping.
-    let head = crate::align::padding_for(raw_base.as_ptr().addr(), RESERVE_ALIGN);
-    let base = NonNull::new(raw_base.as_ptr().wrapping_add(head))
-        .expect("alignment padding stays inside the live mapping");
+    let aligned = crate::align::checked_align_up(raw_base.as_ptr().addr(), RESERVE_ALIGN);
+    let Some(addr) = aligned.and_then(core::num::NonZeroUsize::new) else {
+        // SAFETY: this fresh mapping has not been published or accessed.
+        unsafe { release(Reservation { base: raw_base, raw_base, raw_len: padded }) };
+        return Err(OsError::Overflow { bytes });
+    };
+    let base = raw_base.with_addr(addr);
     #[cfg(target_os = "linux")]
     {
         let promote = huge && bytes > crate::HUGE_PAGE;
@@ -320,9 +324,9 @@ pub(crate) fn read_setting<'b>(path: &core::ffi::CStr, buffer: &'b mut [u8; SETT
     let file = open(blaze_sys::Path::new(path), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).ok()?;
     let mut len = 0;
     while len < buffer.len() {
-        match read(file.fd(), &mut buffer[len..]) {
-            Ok(0) => return core::str::from_utf8(&buffer[..len]).ok(),
-            Ok(n) => len += n,
+        match read(file.fd(), buffer.get_mut(len..)?) {
+            Ok(0) => return core::str::from_utf8(buffer.get(..len)?).ok(),
+            Ok(n) => len = len.checked_add(n)?,
             Err(blaze_sys::Errno::Intr) => {}
             Err(_) => return None,
         }
@@ -532,7 +536,8 @@ pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
     let bits = u64::BITS as usize;
-    let at = node as usize;
+    let at = usize::try_from(node)
+        .map_err(|_| OsError::NumaPastMask { node, most: MASK_WORDS * bits })?;
     let mut mask = [0u64; MASK_WORDS];
     let Some(word) = mask.get_mut(at / bits) else {
         return Err(OsError::NumaPastMask { node, most: MASK_WORDS * bits });
@@ -1151,10 +1156,16 @@ pub(crate) const EVICT_BATCH: usize = 256;
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
     for batch in ranges.chunks(EVICT_BATCH) {
         let mut iov = [[0usize; 2]; EVICT_BATCH];
-        let mut want = 0;
-        for (slot, range) in iov.iter_mut().zip(batch) {
-            *slot = [base.as_ptr().addr() + range.start, range.len()];
-            want += range.len();
+        let Some(entries) = iov.get_mut(..batch.len()) else { break };
+        let mut want = 0usize;
+        for (slot, range) in entries.iter_mut().zip(batch) {
+            let Some(addr) = base.as_ptr().addr().checked_add(range.start) else { return };
+            *slot = [addr, range.len()];
+            let Some(total) = want.checked_add(range.len()) else { return };
+            want = total;
+        }
+        if given.checked_add(want).is_none() {
+            break;
         }
         // `PIDFD_SELF_THREAD_GROUP` (Linux 6.14): the calling process, as a pidfd, with none
         // opened. A forked child that called this would name itself, never its parent, which a
@@ -1165,10 +1176,15 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
         let got = timed(Kind::Purge, || unsafe {
             let result = blaze_sys::linux::process_madvise(
                 blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
-                &iov[..batch.len()],
+                entries,
                 Advice::DontNeed,
             );
             if let Ok(bytes) = result {
+                // The preflight above covers at most the requested bytes. A
+                // larger count cannot identify a released prefix.
+                if bytes > want {
+                    crate::sync::abort();
+                }
                 *given += bytes;
             }
             result
@@ -1187,15 +1203,15 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>], given: &mut usize) {
     for range in ranges {
-        let ptr = NonNull::new(base.as_ptr().wrapping_add(range.start))
-            .expect("a range inside a live reservation cannot start at null");
+        let Some(ptr) = NonNull::new(base.as_ptr().wrapping_add(range.start)) else { break };
+        let Some(total) = given.checked_add(range.len()) else { break };
         // SAFETY: the caller retires all accesses to these whole pages,
         // including optimistic readers, before marking them reusable.
         let success = timed(Kind::Purge, || {
             if unsafe { madvise(ptr, range.len(), Advice::FreeReusable) }.is_err() {
                 return false;
             }
-            *given += range.len();
+            *given = total;
             true
         });
         if !success {
@@ -1214,13 +1230,14 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
     // MEM_DECOMMIT with zero bytes at the reservation base decommits the entire
     // reservation, including pages still owned outside this batch.
     for range in ranges.iter().filter(|range| !range.is_empty()) {
+        let Some(total) = given.checked_add(range.len()) else { break };
         let at = base.as_ptr().wrapping_add(range.start);
         // SAFETY: the filtered range contains only whole owned pages, is nonempty,
         // and the caller excludes even atomic accesses until recommit.
         if !unsafe { VirtualFree(at.cast(), range.len(), MEM_DECOMMIT) }.is_true() {
             break;
         }
-        *given += range.len();
+        *given = total;
     }
 }
 
@@ -1247,10 +1264,8 @@ pub(crate) unsafe fn purge_batch(base: NonNull<u8>, ranges: &[core::ops::Range<u
         return 0;
     }
     #[cfg(target_os = "linux")]
-    if ranges.len() == 1 {
-        let range = &ranges[0];
-        let ptr = NonNull::new(base.as_ptr().wrapping_add(range.start))
-            .expect("a range inside a live reservation cannot start at null");
+    if let [range] = ranges {
+        let Some(ptr) = NonNull::new(base.as_ptr().wrapping_add(range.start)) else { return 0 };
         // SAFETY: caller guarantees `[ptr, ptr + range.len())` is page-aligned inside a live
         // reservation and nothing reads or touches it before reuse.
         return if unsafe { purge(ptr, range.len()) } { range.len() } else { 0 };
@@ -1373,7 +1388,7 @@ fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) 
         *slot = byte;
         len += 1;
     }
-    for chunk in bytes[..len].utf8_chunks() {
+    for chunk in bytes.get(..len).ok_or(core::fmt::Error)?.utf8_chunks() {
         f.write_str(chunk.valid())?;
         if !chunk.invalid().is_empty() {
             f.write_str("\u{FFFD}")?;
@@ -1495,7 +1510,8 @@ pub(crate) unsafe fn release(res: Reservation) {
 /// Pass the original reservation exactly once and exclude every subsequent access.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) unsafe fn release(res: Reservation) {
-    let layout = whole(res.raw_len).expect("a live reservation has a valid allocation layout");
+    // A corrupt reservation cannot be handed to the allocator or safely unwound.
+    let Ok(layout) = whole(res.raw_len) else { crate::sync::abort() };
     // SAFETY: the caller hands over exactly what `reserve` returned for `res.raw_len`, which
     // `reserve` took from the global allocator with this same layout.
     unsafe { std::alloc::dealloc(res.raw_base.as_ptr(), layout) };

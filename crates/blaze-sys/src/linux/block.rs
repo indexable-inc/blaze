@@ -50,7 +50,7 @@ pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
     let mut size: i32 = 0;
     // SAFETY: BLKSSZGET writes one `int` through the pointer given, a live `i32` here.
     raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKSSZGET, core::ptr::from_mut(&mut size) as usize) })?;
-    Ok(size as u32)
+    u32::try_from(size).map_err(|_| Errno::Overflow)
 }
 
 /// The physical block of the block device `fd`, in bytes.
@@ -115,6 +115,10 @@ struct Iovec {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize, Errno> {
+    // pwritev2 treats -1 as a request to use and advance the file position.
+    if i64::try_from(at).is_err() {
+        return Err(Errno::Inval);
+    }
     let one = Iovec { base: bytes.as_ptr() as usize, len: bytes.len() };
     // SAFETY: one live `iovec` naming `bytes`, which the kernel only reads; it keeps neither.
     // The offset is passed as the low and high halves the 64-bit ABI reads as one register

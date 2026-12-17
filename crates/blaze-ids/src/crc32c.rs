@@ -59,17 +59,13 @@ pub fn extend(crc: u32, bytes: &[u8]) -> u32 {
     !portable(!crc, bytes)
 }
 
-fn word(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
-}
-
 /// The register (no initial or final inversion) after `bytes`, starting from `state`: table
 /// lookups only, on every record and page group the store checks (`#[blaze::noalloc]`).
 #[blaze::noalloc]
 fn portable(mut state: u32, bytes: &[u8]) -> u32 {
-    let mut words = bytes.chunks_exact(8);
-    for bytes in &mut words {
-        let v = word(bytes) ^ u64::from(state);
+    let (words, rem) = bytes.as_chunks::<8>();
+    for &bytes in words {
+        let v = u64::from_le_bytes(bytes) ^ u64::from(state);
         let at = |k: u32| ((v >> (8 * k)) & 0xff) as usize;
         state = TABLES[7][at(0)]
             ^ TABLES[6][at(1)]
@@ -80,7 +76,7 @@ fn portable(mut state: u32, bytes: &[u8]) -> u32 {
             ^ TABLES[1][at(6)]
             ^ TABLES[0][at(7)];
     }
-    for &byte in words.remainder() {
+    for &byte in rem {
         state = (state >> 8) ^ TABLES[0][((state ^ u32::from(byte)) & 0xff) as usize];
     }
     state
@@ -185,7 +181,7 @@ fn combine(table: &Shift, a: u32, b: u32, c: u32) -> u32 {
 mod x86 {
     use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
-    use super::{ROUNDS, combine, word};
+    use super::{ROUNDS, combine};
 
     /// The register after `bytes`, starting from `state`.
     #[target_feature(enable = "sse4.2")]
@@ -196,22 +192,25 @@ mod x86 {
                 let (b, rest) = rest.split_at(stream);
                 let (c, rest) = rest.split_at(stream);
                 let (mut x, mut y, mut z) = (u64::from(state), 0, 0);
-                for ((a, b), c) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(c.chunks_exact(8)) {
-                    x = _mm_crc32_u64(x, word(a));
-                    y = _mm_crc32_u64(y, word(b));
-                    z = _mm_crc32_u64(z, word(c));
+                let (a, _) = a.as_chunks::<8>();
+                let (b, _) = b.as_chunks::<8>();
+                let (c, _) = c.as_chunks::<8>();
+                for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
+                    x = _mm_crc32_u64(x, u64::from_le_bytes(a));
+                    y = _mm_crc32_u64(y, u64::from_le_bytes(b));
+                    z = _mm_crc32_u64(z, u64::from_le_bytes(c));
                 }
                 state = combine(table, x as u32, y as u32, z as u32);
                 bytes = rest;
             }
         }
-        let mut words = bytes.chunks_exact(8);
+        let (words, rem) = bytes.as_chunks::<8>();
         let mut wide = u64::from(state);
-        for bytes in &mut words {
-            wide = _mm_crc32_u64(wide, word(bytes));
+        for &bytes in words {
+            wide = _mm_crc32_u64(wide, u64::from_le_bytes(bytes));
         }
         let mut state = wide as u32;
-        for &byte in words.remainder() {
+        for &byte in rem {
             state = _mm_crc32_u8(state, byte);
         }
         state
@@ -222,7 +221,7 @@ mod x86 {
 mod arm {
     use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
 
-    use super::{ROUNDS, combine, word};
+    use super::{ROUNDS, combine};
 
     /// The register after `bytes`, starting from `state`.
     #[target_feature(enable = "crc")]
@@ -233,20 +232,22 @@ mod arm {
                 let (b, rest) = rest.split_at(stream);
                 let (c, rest) = rest.split_at(stream);
                 let (mut x, mut y, mut z) = (state, 0, 0);
-                for ((a, b), c) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(c.chunks_exact(8)) {
-                    x = __crc32cd(x, word(a));
-                    y = __crc32cd(y, word(b));
-                    z = __crc32cd(z, word(c));
+                let (a, _) = a.as_chunks::<8>();
+                let (b, _) = b.as_chunks::<8>();
+                let (c, _) = c.as_chunks::<8>();
+                for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
+                    x = __crc32cd(x, u64::from_le_bytes(a));
+                    y = __crc32cd(y, u64::from_le_bytes(b));
+                    z = __crc32cd(z, u64::from_le_bytes(c));
                 }
                 state = combine(table, x, y, z);
                 bytes = rest;
             }
         }
-        let mut words = bytes.chunks_exact(8);
-        for bytes in &mut words {
-            state = __crc32cd(state, word(bytes));
+        let (words, mut rem) = bytes.as_chunks::<8>();
+        for &bytes in words {
+            state = __crc32cd(state, u64::from_le_bytes(bytes));
         }
-        let mut rem = words.remainder();
         if let Some((w, rest)) = rem.split_first_chunk::<4>() {
             state = __crc32cw(state, u32::from_le_bytes(*w));
             rem = rest;

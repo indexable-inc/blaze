@@ -213,15 +213,17 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 /// One `waitid(P_PID, pid, options)`: the child it found, or `None` where
 /// [`WaitFlags::NO_HANG`] found none ready; with [`WaitFlags::NO_WAIT`] it is left to be
 /// waited for again, else reaped. [`Errno::Child`]; [`Errno::Intr`].
+/// Negative PIDs return [`Errno::Inval`] because Darwin's P_PID takes an unsigned ID.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
+    let id = crate::posix::types::id_t::try_from(pid).map_err(|_| Errno::Inval)?;
     // Zeroed, so that a child still running, of which the call writes nothing, reads as pid 0.
     let mut info = crate::posix::signal::siginfo_t::ZERO;
     // SAFETY: the exclusive output has Darwin siginfo_t size and alignment. waitid
     // retains no pointer. Only SIGCHLD fields are read, after checking for a child.
-    said(unsafe { waitid(P_PID, pid as crate::posix::types::id_t, (&raw mut info).cast(), options.bits()) })?;
+    said(unsafe { waitid(P_PID, id, (&raw mut info).cast(), options.bits()) })?;
     let child = info.si_pid;
     if child == 0 {
         return Ok(None);

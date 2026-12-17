@@ -11,9 +11,9 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 
 use super::foundation::FILETIME;
-use super::io::{LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED};
+use super::io::{LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED, checked_count};
 use super::security::SECURITY_ATTRIBUTES;
-use super::{Bool, GUID, Handle, PCWSTR, PWSTR, WinError};
+use super::{Bool, GUID, Handle, PCWSTR, PWSTR, WinError, clamp_usize_to_u32, u32_to_usize};
 
 // ---- Aliases ---------------------------------------------------------------------------------
 
@@ -853,8 +853,7 @@ pub fn get_file_size(file: Handle) -> Result<u64, WinError> {
     // SAFETY: `size` is a live `i64` the call writes; a handle that is not an open file is the
     // call's own error.
     unsafe { GetFileSizeEx(file, &mut size) }.ok()?;
-    // A length is never negative.
-    Ok(size as u64)
+    u64::try_from(size).map_err(|_| WinError(super::foundation::ERROR_INVALID_DATA))
 }
 
 /// A fixed-size structure `GetFileInformationByHandleEx` and `SetFileInformationByHandle` take
@@ -1066,12 +1065,12 @@ fn synchronous_file(file: Handle) -> Result<super::OwnedHandle, WinError> {
 #[blaze::nopanic]
 pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
     let owned = synchronous_file(file)?;
-    let want = dst.len().min(u32::MAX as usize) as u32;
+    let want = clamp_usize_to_u32(dst.len());
     let mut got = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the writable prefix
     // of dst or the separate count output after this call with null OVERLAPPED.
     unsafe { ReadFile(owned.handle(), dst.as_mut_ptr(), want, &raw mut got, core::ptr::null_mut()) }.ok()?;
-    Ok(got as usize)
+    checked_count(got, want)
 }
 
 /// Synchronous `WriteFile` from `src` (at most `u32::MAX` bytes per call).
@@ -1079,12 +1078,12 @@ pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
 #[blaze::nopanic]
 pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
     let owned = synchronous_file(file)?;
-    let want = src.len().min(u32::MAX as usize) as u32;
+    let want = clamp_usize_to_u32(src.len());
     let mut wrote = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the readable prefix
     // of src or the separate count output after this call with null OVERLAPPED.
     unsafe { WriteFile(owned.handle(), src.as_ptr(), want, &raw mut wrote, core::ptr::null_mut()) }.ok()?;
-    Ok(wrote as usize)
+    checked_count(wrote, want)
 }
 
 /// `GetTempPathW`: writes the system temporary directory path into `buf` (UTF-16 code units,
@@ -1094,7 +1093,7 @@ pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
-    let cap = buf.len().min(u32::MAX as usize) as u32;
+    let cap = clamp_usize_to_u32(buf.len());
     // SAFETY: `buf` holds `cap` writable `u16` units.
     let len = unsafe { GetTempPathW(cap, buf.as_mut_ptr()) };
     if len == 0 {
@@ -1103,39 +1102,7 @@ pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
     if len >= cap {
         return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
     }
-    Ok(len as usize)
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
-    }
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn clamp_usize_to_u32(len: usize) -> u32 {
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = len.to_le_bytes();
-        if (b4 | b5 | b6 | b7) != 0 {
-            u32::MAX
-        } else {
-            u32::from_le_bytes([b0, b1, b2, b3])
-        }
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        u32::from_le_bytes(len.to_le_bytes())
-    }
+    Ok(u32_to_usize(len))
 }
 
 #[blaze::noalloc]
@@ -1293,15 +1260,16 @@ impl<'a> PositionedIo<'a> {
         let mut operation = private_operation(&self.event, offset);
         let operation = &raw mut operation;
         let file = self.file.handle();
+        let want;
         let call = match buffer {
             Transfer::Read(dst) => {
-                let want = clamp_usize_to_u32(dst.len());
+                want = clamp_usize_to_u32(dst.len());
                 // SAFETY: dst is exclusive for want bytes through completion below.
                 // The fixed, tagged OVERLAPPED permits a null count pointer.
                 unsafe { ReadFile(file, dst.as_mut_ptr(), want, core::ptr::null_mut(), operation) }
             }
             Transfer::Write(src) => {
-                let want = clamp_usize_to_u32(src.len());
+                want = clamp_usize_to_u32(src.len());
                 // SAFETY: src remains readable for want bytes through completion
                 // below. The fixed, tagged OVERLAPPED permits a null count pointer.
                 unsafe { WriteFile(file, src.as_ptr(), want, core::ptr::null_mut(), operation) }
@@ -1317,7 +1285,7 @@ impl<'a> PositionedIo<'a> {
         // SAFETY: this exact request succeeded or is pending. The file, exclusive
         // event, buffer and unmoved operation outlive the wait and done is writable.
         unsafe { super::io::GetOverlappedResult(file, operation, &raw mut done, Bool::TRUE) }.ok()?;
-        Ok(u32_to_usize(done))
+        checked_count(done, want)
     }
 
     #[blaze::noalloc]

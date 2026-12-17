@@ -97,6 +97,9 @@ impl<A: Allocator> core::fmt::Debug for Fuse8<A> {
 impl<A: Allocator + Clone> Fuse8<A> {
     /// The filter of `keys`, its fingerprints and a build's scratch in `alloc`; a key given
     /// twice is in it once.
+    ///
+    /// # Panics
+    /// Panics if the filter outgrows its 32-bit slot space or addressable storage.
     pub fn of_in(keys: &[u64], alloc: A) -> Fuse8<A> {
         // alloc: a build's scratch, the keys sorted once per build
         let mut keys = OwnVec::from_slice_in(keys, alloc.clone());
@@ -137,10 +140,11 @@ impl<A: Allocator + Clone> Fuse8<A> {
         let Some((header, fingerprints)) = bytes.split_first_chunk::<HEADER>() else {
             return Err(FuseError::ShortHeader);
         };
-        let word =
-            |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes"));
-        let seed = u64::from_le_bytes(header[..8].try_into().expect("eight bytes"));
-        let (segment_length, segments) = (word(8), word(12));
+        let (seed, rest) = header.split_first_chunk::<8>().ok_or(FuseError::ShortHeader)?;
+        let (length, count) = rest.split_first_chunk::<4>().ok_or(FuseError::ShortHeader)?;
+        let seed = u64::from_le_bytes(*seed);
+        let segment_length = u32::from_le_bytes(*length);
+        let segments = u32::from_le_bytes(count.try_into().map_err(|_| FuseError::ShortHeader)?);
         if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
             return Err(FuseError::SegmentLength);
         }
@@ -175,8 +179,15 @@ impl<A: Allocator> Fuse8<A> {
     #[inline]
     pub fn contains(&self, key: u64) -> bool {
         let hash = mix(key.wrapping_add(self.seed));
-        let [a, b, c] = self.slots(hash);
-        fingerprint(hash) ^ self.fingerprints[a] ^ self.fingerprints[b] ^ self.fingerprints[c] == 0
+        let mut value = fingerprint(hash);
+        for at in self.slots(hash) {
+            let Some(byte) = self.fingerprints.get(at) else {
+                // A missing fingerprint cannot rule out membership.
+                return true;
+            };
+            value ^= *byte;
+        }
+        value == 0
     }
 
     /// The bytes of its encoding.
@@ -191,6 +202,8 @@ impl<A: Allocator> Fuse8<A> {
         let first = ((u128::from(hash) * u128::from(self.first_slots)) >> 64) as u64;
         let length = u64::from(self.segment_length);
         let mask = length - 1;
+        // The high product is below first_slots. XOR changes only the in-segment
+        // offset, so all three indices fit the validated usize fingerprint length.
         [
             first as usize,
             ((first + length) ^ ((hash >> 18) & mask)) as usize,
@@ -216,36 +229,44 @@ impl<A: Allocator> Fuse8<A> {
         // alloc: a build's scratch, once per seed tried
         let mut xor = OwnVec::from_elem_in(0u64, slots, scratch.clone());
         for &hash in hashes.iter() {
-            for (which, at) in self.slots(hash).into_iter().enumerate() {
-                if count[at] >= u8::MAX - 4 {
+            for (which, at) in (0u8..).zip(self.slots(hash)) {
+                let Some(degree) = count.get_mut(at) else { return false };
+                let Some(value) = xor.get_mut(at) else { return false };
+                if *degree >= u8::MAX - 4 {
                     return false;
                 }
-                count[at] = (count[at] + 4) ^ which as u8;
-                xor[at] ^= hash;
+                *degree = (*degree + 4) ^ which;
+                *value ^= hash;
             }
         }
         // alloc: a build's scratch, once per seed tried
         let mut alone = OwnVec::new_in(scratch.clone());
-        for at in 0..u32::try_from(slots).expect("validated filter slot count") {
-            if count[at as usize] >> 2 == 1 {
+        for (at, &degree) in (0..u32::MAX).zip(count.iter()) {
+            if degree >> 2 == 1 {
                 alone.push(at);
             }
         }
         // alloc: a build's scratch, once per seed tried
         let mut peeled: OwnVec<(u64, u8), S> = OwnVec::with_capacity_in(keys.len(), scratch);
         while let Some(at) = alone.pop() {
-            let at = at as usize;
-            if count[at] >> 2 != 1 {
+            let Ok(at) = usize::try_from(at) else { return false };
+            let Some(&degree) = count.get(at) else { return false };
+            if degree >> 2 != 1 {
                 continue;
             }
-            let (hash, found) = (xor[at], count[at] & 3);
+            let Some(&hash) = xor.get(at) else { return false };
+            let found = degree & 3;
             peeled.push((hash, found));
-            for (which, other) in self.slots(hash).into_iter().enumerate() {
-                if which as u8 != found {
-                    count[other] = (count[other] - 4) ^ which as u8;
-                    xor[other] ^= hash;
-                    if count[other] >> 2 == 1 {
-                        alone.push(u32::try_from(other).expect("slot within validated filter"));
+            for (which, other) in (0u8..).zip(self.slots(hash)) {
+                if which != found {
+                    let Some(degree) = count.get_mut(other) else { return false };
+                    let Some(value) = xor.get_mut(other) else { return false };
+                    let Some(next) = degree.checked_sub(4) else { return false };
+                    *degree = next ^ which;
+                    *value ^= hash;
+                    if *degree >> 2 == 1 {
+                        let Ok(index) = u32::try_from(other) else { return false };
+                        alone.push(index);
                     }
                 }
             }
@@ -256,12 +277,15 @@ impl<A: Allocator> Fuse8<A> {
         for &(hash, found) in peeled.iter().rev() {
             let slots = self.slots(hash);
             let mut value = fingerprint(hash);
-            for (which, at) in slots.into_iter().enumerate() {
-                if which as u8 != found {
-                    value ^= self.fingerprints[at];
+            for (which, at) in (0u8..).zip(slots) {
+                if which != found {
+                    let Some(byte) = self.fingerprints.get(at) else { return false };
+                    value ^= *byte;
                 }
             }
-            self.fingerprints[slots[found as usize]] = value;
+            let Some(&at) = slots.get(usize::from(found)) else { return false };
+            let Some(byte) = self.fingerprints.get_mut(at) else { return false };
+            *byte = value;
         }
         true
     }

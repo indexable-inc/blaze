@@ -539,6 +539,16 @@ pub fn associate_completion_port(file: Handle, port: Handle, key: usize) -> Resu
     if bound.is_null() { Err(WinError::last()) } else { Ok(()) }
 }
 
+/// A completed operation cannot report more bytes or entries than it was offered.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(super) fn checked_count(done: u32, requested: u32) -> Result<usize, WinError> {
+    if done > requested {
+        return Err(WinError(super::foundation::ERROR_INVALID_DATA));
+    }
+    Ok(super::u32_to_usize(done))
+}
+
 /// `GetQueuedCompletionStatusEx`, not alertable: fills the front of `entries` and returns how
 /// many it filled; a timeout is `Err(WinError(258))` (`WAIT_TIMEOUT`), as the call reports it.
 /// An empty slice is invalid. More than `u32::MAX` entries are offered as `u32::MAX`.
@@ -548,13 +558,13 @@ pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_m
     if entries.is_empty() {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
     }
-    let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let count = super::clamp_usize_to_u32(entries.len());
     let mut removed = 0u32;
     // SAFETY: count is positive and bounded by the exclusive entry slice. The disjoint
     // removed count is used only on success. Neither output pointer is retained.
     unsafe { GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms, Bool::FALSE) }
         .ok()?;
-    Ok(removed as usize)
+    checked_count(removed, count)
 }
 
 /// `PostQueuedCompletionStatus`: queues a completion of `bytes`, `key` and `overlapped` on

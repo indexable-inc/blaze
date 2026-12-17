@@ -426,7 +426,7 @@ impl<'p, T> Pooled<'p, T> {
     pub unsafe fn from_raw(pool: &'p Pool<T>, ptr: NonNull<T>) -> Pooled<'p, T> {
         let offset = ptr.as_ptr().addr().wrapping_sub(pool.slots.base().as_ptr().addr());
         let index = offset / Pool::<T>::SIZE;
-        debug_assert!(
+        assert!(
             offset % Pool::<T>::SIZE == 0 && index < pool.max as usize,
             "a pointer into another pool"
         );
@@ -508,7 +508,13 @@ impl<'p, E: Clone, const N: usize> Cache<'p, Counted<[E; N]>> {
     /// element is written in place: the array never passes through the stack, so a slot of
     /// megabytes works, and a copy (`head` a whole array) is one pass over the slot.
     pub fn try_share_from(&mut self, head: &[E], fill: &E) -> Result<Shared<'p, [E; N]>, MemError> {
-        assert!(head.len() <= N, "{} elements for a slot of {N}", head.len());
+        if head.len() > N {
+            return Err(MemError::TooLarge {
+                tag: self.pool.tag(),
+                what: "a pool slot's element count",
+                wanted: head.len(),
+            });
+        }
         if self.len == 0 {
             self.refill()?;
         }
@@ -626,10 +632,8 @@ impl<'p, T> Shared<'p, T> {
         if Shared::owners(this) != 1 {
             *this = cache.share(T::clone(this));
         }
-        match Shared::get_mut(this) {
-            Some(value) => value,
-            None => unreachable!("a value just placed has one owner"),
-        }
+        // Failure here means even a fresh slot has conflicting owners.
+        Shared::get_mut(this).unwrap_or_else(|| crate::sync::abort())
     }
 }
 

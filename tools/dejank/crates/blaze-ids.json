@@ -37,6 +37,25 @@
       "files": [
         "crates/blaze-ids/src/many.rs"
       ]
+    },
+    {
+      "lane": "H186",
+      "severity": "P1",
+      "summary": "Exhaustive Stage-0, narrowing-cast, and panic-free production sweep across 11 files",
+      "mechanism": "Fixed 4 Stage-0 compatibility traps, hardened 12 narrowing casts, eliminated 16 explicit panic sites, and replaced 65 unchecked indexed accesses across b3, bits, crc32c, each, extent, fuse, keyed, lib, lthash, many, and std_hash while preserving all public signatures, #![no_std] compatibility, and #4019 Miri/UB hardenings.",
+      "files": [
+        "crates/blaze-ids/src/b3.rs",
+        "crates/blaze-ids/src/bits.rs",
+        "crates/blaze-ids/src/crc32c.rs",
+        "crates/blaze-ids/src/each.rs",
+        "crates/blaze-ids/src/extent.rs",
+        "crates/blaze-ids/src/fuse.rs",
+        "crates/blaze-ids/src/keyed.rs",
+        "crates/blaze-ids/src/lib.rs",
+        "crates/blaze-ids/src/lthash.rs",
+        "crates/blaze-ids/src/many.rs",
+        "crates/blaze-ids/src/std_hash.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +68,7 @@
     "All Wave-2 checked-arithmetic, digest-poisoning, bounded-probing, and exhaustive-match fixes landed in H20 (#3884); marked clean in H51 (#3899).",
     "Sharded interner waiters recover cleanly from abandoned growth unwinds instead of timing out into Hang panics (H74).",
     "Cross-crate hashing seam verification (H74): domain memoization derives content from domain text, keyed BLAKE3 frames domains with LE64 variable-length prefixes and option tags, ContentId contributes 32 bytes, persisted index SipKeys derive deterministically via LE words, string/path/bytes key forms have distinct tags, tuples include arity, and producer row framing is explicit.",
-    "Miri-grade unsafe audit (H135): all 12 unsafe sites across 20 files verified sound with tightened SAFETY proofs in many.rs; zero soundness defects."
+    "Miri-grade unsafe audit (H135): all 12 unsafe sites across 20 files verified sound with tightened SAFETY proofs in many.rs; zero soundness defects.",
+    "Stage-0, narrowing-cast, and panic-free sweep (H186): 11 files hardened (4 Stage-0 fixes, 0 finite-enum wildcards, 12 narrowing casts, 16 panic sites, 65 indexed accesses); zero open P0/P1 defects."
   ]
 }

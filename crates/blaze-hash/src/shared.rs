@@ -62,6 +62,13 @@ const COLLECT_AT: usize = 32;
 /// The smallest table a shard allocates.
 const SMALLEST: usize = 8;
 
+#[cold]
+fn capacity_overflow(len: usize, additional: usize) -> ! {
+    crate::raw::fail(blaze_own::AllocFailure::CapacityOverflow {
+        what: "shared hash table", len, additional,
+    })
+}
+
 mod sync {
     #[cfg(not(blaze_check))]
     pub(super) use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -126,7 +133,7 @@ pub unsafe trait ShardLock {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Plant {
     /// No bug: the control run.
-    #[cfg_attr(not(all(test, blaze_check)), expect(dead_code, reason = "the model tests' control"))]
+    #[cfg(all(test, blaze_check))]
     None,
     /// An entry's slot stored Relaxed: a reader that loads it is not ordered after the
     /// entry's bytes.
@@ -205,12 +212,18 @@ impl<K, V, A: Allocator> Table<K, V, A> {
         Table { mask: capacity - 1, slots: slots.into_boxed_slice() }
     }
 
+    /// The mask is one less than the allocated length. Wrap once at the end.
+    #[inline]
+    fn probe(&self, hash: u64) -> impl Iterator<Item = &AtomicPtr<Entry<K, V>>> {
+        let (head, tail) = self.slots.split_at(hash as usize & self.mask);
+        tail.iter().chain(head)
+    }
+
     /// The entry of `key`, read with no lock.
     fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<&Entry<K, V>> {
-        let mut at = hash as usize & self.mask;
-        loop {
+        for cell in self.probe(hash) {
             // Acquire: the entry's bytes, written before its Release publish.
-            let slot = self.slots[at].load(Ordering::Acquire);
+            let slot = cell.load(Ordering::Acquire);
             if slot.is_null() {
                 return None;
             }
@@ -223,14 +236,16 @@ impl<K, V, A: Allocator> Table<K, V, A> {
                     return Some(entry);
                 }
             }
-            at = (at + 1) & self.mask;
         }
+        None
     }
 
     /// Starts loading the slot a [`Table::find`] of `hash` reads first.
     #[inline]
     fn prefetch_slot(&self, hash: u64) {
-        blaze_swiss::prefetch(ptr::from_ref(&self.slots[hash as usize & self.mask]));
+        if let Some(cell) = self.probe(hash).next() {
+            blaze_swiss::prefetch(ptr::from_ref(cell));
+        }
     }
 
     /// Starts loading the entry the first slot of `hash` points at: a batch's second step,
@@ -239,7 +254,8 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     #[inline]
     fn prefetch_entry(&self, hash: u64) {
         // Relaxed: the pointer only names a line to load; `find` loads it again, Acquire.
-        let slot = self.slots[hash as usize & self.mask].load(Ordering::Relaxed);
+        let Some(cell) = self.probe(hash).next() else { return };
+        let slot = cell.load(Ordering::Relaxed);
         if live(slot) {
             blaze_swiss::prefetch(slot.cast_const());
         }
@@ -249,28 +265,28 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     /// first tombstone of its run, or the empty slot that ends it), and any matching entry.
     fn place<'g, Q: ?Sized + Equivalent<K>>(
         &'g self, hash: u64, key: &Q, _task: &'g Guard,
-    ) -> (usize, Option<&'g Entry<K, V>>) {
-        let mut at = hash as usize & self.mask;
+    ) -> (&'g AtomicPtr<Entry<K, V>>, Option<&'g Entry<K, V>>) {
         let mut free = None;
-        loop {
+        // The load limit guarantees an empty slot on every probe.
+        for cell in self.probe(hash) {
             // Relaxed: under the lock, every store to this table is this thread's or ordered
             // before it by the lock.
-            let slot = self.slots[at].load(Ordering::Relaxed);
+            let slot = cell.load(Ordering::Relaxed);
             if slot.is_null() {
-                return (free.unwrap_or(at), None);
+                return (free.unwrap_or(cell), None);
             }
             if slot == tombstone() {
-                free.get_or_insert(at);
+                free.get_or_insert(cell);
             } else {
                 // SAFETY: the writer lock orders this live slot after initialization.
                 // The borrowed task prevents reclamation even after the lock is released.
                 let entry = unsafe { &*slot };
                 if entry.hash == hash && key.equivalent(&entry.key) {
-                    return (at, Some(entry));
+                    return (cell, Some(entry));
                 }
             }
-            at = (at + 1) & self.mask;
         }
+        capacity_overflow(self.slots.len(), 1)
     }
 }
 
@@ -361,10 +377,11 @@ fn note_remove(approx_len: &AtomicUsize, writer: &mut Writer) {
 /// Removes a cleared shard's exact previously-contributed share from `approx_len`.
 #[inline]
 fn note_clear(approx_len: &AtomicUsize, writer: &mut Writer, old_len: usize) {
+    let delta = writer.pending_delta.unsigned_abs();
     let contributed = if writer.pending_delta >= 0 {
-        old_len.saturating_sub(usize::try_from(writer.pending_delta).unwrap_or(0))
+        old_len.saturating_sub(delta)
     } else {
-        old_len.saturating_add(usize::try_from(writer.pending_delta.unsigned_abs()).unwrap_or(0))
+        old_len.saturating_add(delta)
     };
     if contributed > 0 {
         approx_len.fetch_sub(contributed, Ordering::Relaxed);
@@ -446,7 +463,10 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         // `room` grows a table once `(used + 1) * 4 > slots * 3`: this many slots hold the
         // shard's part with no growth.
         let part = capacity.div_ceil(SHARDS);
-        let slots = (part * 4).div_ceil(3).next_power_of_two().max(SMALLEST);
+        let slots = part.checked_mul(4)
+            .and_then(|n| n.div_ceil(3).checked_next_power_of_two())
+            .unwrap_or_else(|| capacity_overflow(0, capacity))
+            .max(SMALLEST);
         for shard in &*map.shards {
             let table = Table::new(slots, map.alloc.clone());
             let table = Allocation::into_raw(table, map.alloc.clone());
@@ -498,7 +518,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
 
     // Map::new creates exactly SHARDS slots. Taking log2(SHARDS) high bits always fits.
     fn shard_of(&self, hash: u64) -> &Shard<K, V, A, L> {
-        &self.shards[(hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize]
+        let at = (hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
+        self.shards.get(at).unwrap_or_else(|| capacity_overflow(self.shards.len(), 1))
     }
 
     /// `key`'s hash, by the one seam every table hashes at ([`KeyHash`]): a `PlainKey` on
@@ -736,41 +757,35 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
         }
     }
 
-    /// The entry of each of the `count` keys `key(at)` names, handed to `answer(at, entry)` in
-    /// order, by group prefetching `CHUNK` keys at a time in three steps: every key's first
-    /// slot loaded, then the entry each points at, then each probed. A lookup here is two
-    /// dependent misses (the slot, then its boxed entry), so a batch on tables larger than the
-    /// cache waits about two misses in all rather than two per key.
-    fn each_entry<'s, 'k, Q: ?Sized + Equivalent<K> + 'k, const CHUNK: usize>(
+    /// Prefetch slots, then entries, then probe in input order. Each pass
+    /// replays a slice iterator over the same keys.
+    fn each_entry<'s, 'k, Q: ?Sized + Equivalent<K> + 'k, const CHUNK: usize, T: 's>(
         &'s self,
-        count: usize,
-        key: impl Fn(usize) -> &'k Q,
-        mut answer: impl FnMut(usize, Option<&'s Entry<K, V>>),
+        mut keys: impl ExactSizeIterator<Item = &'k Q> + Clone,
+        out: &mut [Option<&'s T>],
+        project: impl Fn(&'s Entry<K, V>) -> &'s T,
     ) where
         S: KeyHash<Q>,
     {
-        let mut start = 0;
-        while start < count {
-            let len = (count - start).min(CHUNK);
-            let mut hashes = [0u64; CHUNK];
-            let mut tables = [None; CHUNK];
-            for at in 0..len {
-                hashes[at] = self.map.hash_of(key(start + at));
-                tables[at] = self.map.shard_of(hashes[at]).current();
-                if let Some(table) = tables[at] {
-                    table.prefetch_slot(hashes[at]);
+        let mut answers = out.iter_mut();
+        while keys.len() != 0 {
+            let mut probes = [(0u64, None); CHUNK];
+            for (probe, key) in probes.iter_mut().zip(keys.clone()) {
+                let hash = self.map.hash_of(key);
+                let table = self.map.shard_of(hash).current();
+                *probe = (hash, table);
+                if let Some(table) = table {
+                    table.prefetch_slot(hash);
                 }
             }
-            for at in 0..len {
-                if let Some(table) = tables[at] {
-                    table.prefetch_entry(hashes[at]);
+            for &(hash, table) in probes.iter().take(keys.len()) {
+                if let Some(table) = table {
+                    table.prefetch_entry(hash);
                 }
             }
-            for at in 0..len {
-                let entry = tables[at].and_then(|table| table.find(hashes[at], key(start + at)));
-                answer(start + at, entry);
+            for (((hash, table), key), slot) in probes.into_iter().zip(keys.by_ref()).zip(answers.by_ref()) {
+                *slot = table.and_then(|table| table.find(hash, key)).map(&project);
             }
-            start += len;
         }
     }
 
@@ -784,11 +799,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
         S: KeyHash<Q>,
     {
         let mut out = [None; N];
-        self.each_entry::<Q, N>(
-            N,
-            |at| keys[at],
-            |at, entry| out[at] = entry.map(|entry| &entry.value),
-        );
+        self.each_entry::<Q, N, _>(keys.iter().copied(), &mut out, |entry| &entry.value);
         out
     }
 
@@ -802,11 +813,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
         S: KeyHash<Q>,
     {
         assert_eq!(keys.len(), out.len(), "Pinned::get_many_into: one answer per key");
-        self.each_entry::<Q, SHARED_BATCH>(
-            keys.len(),
-            |at| &keys[at],
-            |at, entry| out[at] = entry.map(|entry| &entry.value),
-        );
+        self.each_entry::<Q, SHARED_BATCH, _>(keys.iter(), out, |entry| &entry.value);
     }
 
     /// The key and value of `key`, read with no lock.
@@ -835,15 +842,13 @@ enum Held {
 }
 
 /// What [`Pinned::write`] did.
-enum Wrote<'g, K, V> {
-    /// The key was not held; its new entry.
-    Inserted(&'g Entry<K, V>),
-    /// The key was held and replaced: the old entry, retired and still readable in this pin.
-    Replaced(&'g Entry<K, V>),
+enum Wrote<'g, K, V, F = core::convert::Infallible> {
+    /// The new entry and any replaced entry, still readable in this pin.
+    Published(&'g Entry<K, V>, Option<&'g Entry<K, V>>),
     /// The key was held and kept: its entry, and the value not put.
     Kept(&'g Entry<K, V>, V),
-    /// The table's cap was reached before inserting: the value not put.
-    Full(V),
+    /// Only capped writes can supply the witness F.
+    Full(F, V),
 }
 
 impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>
@@ -852,17 +857,18 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     /// Puts `value` for `key`; the value it replaced, readable while this pin lives.
     pub fn insert(&self, key: K, value: V) -> Option<&V> {
         match self.write(key, value, Held::Replace, NoPlant) {
-            Wrote::Replaced(old) => Some(&old.value),
-            Wrote::Inserted(_) | Wrote::Kept(..) | Wrote::Full(_) => None,
+            Wrote::Published(_, old) => old.map(|entry| &entry.value),
+            Wrote::Kept(..) => None,
+            Wrote::Full(never, _) => match never {},
         }
     }
 
     /// Puts `value` for `key` unless it is held; else what is held, and `value` back.
     pub fn try_insert(&self, key: K, value: V) -> Result<&V, OccupiedError<'_, V>> {
         match self.write(key, value, Held::Keep, NoPlant) {
-            Wrote::Inserted(entry) => Ok(&entry.value),
+            Wrote::Published(entry, _) => Ok(&entry.value),
             Wrote::Kept(entry, not_inserted) => Err(OccupiedError { current: &entry.value, not_inserted }),
-            Wrote::Replaced(_) | Wrote::Full(_) => unreachable!("an uncapped write that keeps what is held cannot replace or hit a cap"),
+            Wrote::Full(never, _) => match never {},
         }
     }
 
@@ -884,16 +890,12 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         }
         // A competing insert of this key may fill the last place after the
         // miss. Only report Full after checking for that key under the lock.
-        match self.write_hashed(hash, key, value, Held::Keep, Some(total_cap), NoPlant) {
-            Wrote::Inserted(entry) => Ok(&entry.value),
+        match self.write_hashed(hash, key, value, Held::Keep, Some((total_cap, ())), NoPlant) {
+            Wrote::Published(entry, _) => Ok(&entry.value),
             Wrote::Kept(entry, not_inserted) => {
                 Err(InsertCapped::Occupied(OccupiedError { current: &entry.value, not_inserted }))
             }
-            Wrote::Full(not_inserted) => Err(InsertCapped::Full(not_inserted)),
-            Wrote::Replaced(entry) => {
-                debug_assert!(false, "a write that keeps what is held replaced it");
-                Ok(&entry.value)
-            }
+            Wrote::Full((), not_inserted) => Err(InsertCapped::Full(not_inserted)),
         }
     }
 
@@ -932,9 +934,9 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
             key.equivalent(&owned) && self.map.hash_of::<K>(&owned) == hash,
             "get_or_insert_with: `make` built a key that is not equal to the one asked"
         );
-        match self.write_hashed(hash, owned, value, Held::Keep, None, NoPlant) {
-            Wrote::Inserted(entry) | Wrote::Kept(entry, _) => &entry.value,
-            Wrote::Replaced(_) | Wrote::Full(_) => unreachable!("an uncapped write that keeps what is held cannot replace or hit a cap"),
+        match self.write_hashed(hash, owned, value, Held::Keep, None::<(usize, core::convert::Infallible)>, NoPlant) {
+            Wrote::Published(entry, _) | Wrote::Kept(entry, _) => &entry.value,
+            Wrote::Full(never, _) => match never {},
         }
     }
 
@@ -1040,16 +1042,16 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         let (taken, passed) = {
             let mut writer = lock(shard);
             let taken = shard.current().and_then(|table| {
-                let (at, held) = table.place(hash, key, &self._task);
-                held.map(|entry| (table, at, entry))
+                let (cell, held) = table.place(hash, key, &self._task);
+                held.map(|entry| (cell, entry))
             });
             let taken = match taken {
                 None => Ok(None),
-                Some((table, at, held)) => {
+                Some((cell, held)) => {
                     if should(&held.key, &held.value) {
                         // Keep the allocation pointer for retirement, including its owner tail.
-                        let entry = table.slots[at].load(Ordering::Relaxed);
-                        table.slots[at].store(tombstone(), Ordering::Release);
+                        let entry = cell.load(Ordering::Relaxed);
+                        cell.store(tombstone(), Ordering::Release);
                         shard.len.0.fetch_sub(1, Ordering::Relaxed);
                         note_remove(&self.map.approx_len.0, &mut writer);
                         retire_entry(shard, &mut writer, entry, NoPlant);
@@ -1072,20 +1074,20 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     }
 
     /// [`Pinned::write`] of a key whose hash the caller has: `hash` is `key`'s.
-    fn write_hashed(
+    fn write_hashed<F: Copy>(
         &self,
         hash: u64,
         key: K,
         value: V,
         held: Held,
-        cap: Option<usize>,
+        cap: Option<(usize, F)>,
         plant: impl Planted<Plant>,
-    ) -> Wrote<'_, K, V> {
+    ) -> Wrote<'_, K, V, F> {
         let shard = self.map.shard_of(hash);
         let horizon = self.horizon(shard);
         let (wrote, passed) = {
             let mut writer = lock(shard);
-            let full = cap.is_some_and(|limit| {
+            let full = cap.filter(|&(limit, _)| {
                 if limit == 0 || limit >= SHARDS {
                     return self.map.shard_at_cap(shard, limit);
                 }
@@ -1095,7 +1097,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 let _guard = L::lock(&self.map.small_cap);
                 self.map.len() >= limit
             });
-            let wrote = if full {
+            let wrote = if let Some((_, witness)) = full {
                 let existing = if held == Held::Keep {
                     shard.current().and_then(|table| table.place(hash, &key, &self._task).1)
                 } else {
@@ -1104,20 +1106,20 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 if let Some(entry) = existing {
                     Wrote::Kept(entry, value)
                 } else {
-                    Wrote::Full(value)
+                    Wrote::Full(witness, value)
                 }
             } else {
                 let table = room(shard, &mut writer, &self.map.alloc);
-                let (at, existing) = table.place(hash, &key, &self._task);
+                let (cell, existing) = table.place(hash, &key, &self._task);
                 if let (Some(entry), Held::Keep) = (existing, held) {
                     Wrote::Kept(entry, value)
                 } else {
                     // Different shards could both observe the last free place. Take
                     // this lock after probing, and hold it through the length increment.
-                    let _small_cap = if let Some(limit) = cap.filter(|limit| *limit < SHARDS) {
+                    let _small_cap = if let Some((limit, witness)) = cap.filter(|&(limit, _)| limit < SHARDS) {
                         let guard = L::lock(&self.map.small_cap);
                         if self.map.len() >= limit {
-                            return Wrote::Full(value);
+                            return Wrote::Full(witness, value);
                         }
                         Some(guard)
                     } else {
@@ -1126,21 +1128,20 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     let fresh = Allocation::into_raw(Entry { hash, key, value }, self.map.alloc.clone());
                     sync::wrote(fresh.cast_const());
                     let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
-                    let old = table.slots[at].swap(fresh, publish);
+                    let old = cell.swap(fresh, publish);
                     // The same writer lock covers the probe and the swap.
-                    if let Some(entry) = existing {
+                    if existing.is_some() {
                         retire_entry(shard, &mut writer, old, plant);
-                        Wrote::Replaced(entry)
                     } else {
                         if old.is_null() {
                             writer.used += 1;
                         }
                         shard.len.0.fetch_add(1, Ordering::Relaxed);
                         note_insert(&self.map.approx_len.0, &mut writer);
-                        // SAFETY: into_raw initialized this entry and the pin keeps it
-                        // alive through any later removal.
-                        Wrote::Inserted(unsafe { &*fresh })
                     }
+                    // SAFETY: into_raw initialized this entry and the pin keeps it
+                    // alive through any later removal.
+                    Wrote::Published(unsafe { &*fresh }, existing)
                 }
             };
             (wrote, horizon.map(|horizon| collect(shard, &mut writer, horizon)))
@@ -1153,8 +1154,9 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     #[cfg(test)]
     pub(crate) fn insert_planted(&self, key: K, value: V, plant: impl Planted<Plant>) -> Option<&V> {
         match self.write(key, value, Held::Replace, plant) {
-            Wrote::Replaced(old) => Some(&old.value),
-            Wrote::Inserted(_) | Wrote::Kept(..) | Wrote::Full(_) => None,
+            Wrote::Published(_, old) => old.map(|entry| &entry.value),
+            Wrote::Kept(..) => None,
+            Wrote::Full(never, _) => match never {},
         }
     }
 }
@@ -1175,24 +1177,30 @@ fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + C
     let current = shard.table.load(Ordering::Relaxed);
     // SAFETY: the current table, under the lock: only this writer can retire it.
     let table = (!current.is_null()).then(|| unsafe { &*current });
-    let capacity = table.map_or(0, |it| it.slots.len());
-    if (writer.used + 1) * 4 <= capacity * 3 {
-        return table.expect("a table with room");
+    if let Some(current) = table {
+        let capacity = current.slots.len();
+        if writer.used < capacity - capacity / 4 {
+            return current;
+        }
     }
     let len = shard.len.0.load(Ordering::Relaxed);
-    let grown = Table::new(((len + 1) * 2).next_power_of_two().max(SMALLEST), alloc.clone());
+    let slots = len.checked_add(1)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(usize::checked_next_power_of_two)
+        .unwrap_or_else(|| capacity_overflow(len, 1))
+        .max(SMALLEST);
+    let grown = Table::new(slots, alloc.clone());
     if let Some(table) = table {
         for slot in &*table.slots {
             let entry = slot.load(Ordering::Relaxed);
             if live(entry) {
                 // SAFETY: a live slot of the current table, under the lock.
                 let hash = unsafe { &*entry }.hash;
-                let mut at = hash as usize & grown.mask;
-                while !grown.slots[at].load(Ordering::Relaxed).is_null() {
-                    at = (at + 1) & grown.mask;
-                }
+                let Some(cell) = grown.probe(hash).find(|cell| cell.load(Ordering::Relaxed).is_null()) else {
+                    capacity_overflow(len, 1)
+                };
                 // Relaxed: the table is unpublished; its Release publish below orders these.
-                grown.slots[at].store(entry, Ordering::Relaxed);
+                cell.store(entry, Ordering::Relaxed);
             }
         }
     }
@@ -1359,11 +1367,7 @@ impl<K, S, A: Allocator + Clone, L: ShardLock> PinnedSet<'_, K, S, A, L> {
         S: KeyHash<Q>,
     {
         let mut out = [None; N];
-        self.0.each_entry::<Q, N>(
-            N,
-            |at| keys[at],
-            |at, entry| out[at] = entry.map(|entry| &entry.key),
-        );
+        self.0.each_entry::<Q, N, _>(keys.iter().copied(), &mut out, |entry| &entry.key);
         out
     }
 }

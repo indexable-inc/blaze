@@ -224,7 +224,7 @@ pub unsafe fn io_uring_enter(
             size,
         )
     })
-    .map(|taken| taken as u32)
+    .and_then(|taken| u32::try_from(taken).map_err(|_| Errno::Overflow))
 }
 
 /// `ETIME`: what an [`io_uring_enter`] whose time ran out returns (62 on Linux; not
@@ -418,7 +418,7 @@ pub unsafe fn io_uring_enter_reg_wait(
             size_of::<RegWait>(),
         )
     })
-    .map(|taken| taken as u32)
+    .and_then(|taken| u32::try_from(taken).map_err(|_| Errno::Overflow))
 }
 
 /// `IORING_RSRC_REGISTER_SPARSE`: [`RsrcRegister::flags`]'s bit for a table of empty slots

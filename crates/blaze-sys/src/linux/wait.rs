@@ -64,7 +64,7 @@ pub fn futex_wake(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
     raw::check(unsafe {
         raw::syscall3(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAKE_PRIVATE, most as usize)
     })
-    .map(|woken| woken as u32)
+    .and_then(|woken| u32::try_from(woken).map_err(|_| Errno::Overflow))
 }
 
 /// `FUTEX_WAIT` without `FUTEX_PRIVATE_FLAG`: a shared wait.
@@ -138,7 +138,7 @@ pub fn futex_wake_shared(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
     raw::check(unsafe {
         raw::syscall3(nr::FUTEX, word.as_ptr() as usize, FUTEX_WAKE_SHARED, most as usize)
     })
-    .map(|woken| woken as u32)
+    .and_then(|woken| u32::try_from(woken).map_err(|_| Errno::Overflow))
 }
 
 flag_set! {

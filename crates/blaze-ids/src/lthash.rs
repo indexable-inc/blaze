@@ -42,8 +42,8 @@ impl LtHash16 {
 
     pub fn from_le_bytes(bytes: [u8; LTHASH_BYTES]) -> Self {
         let mut state = Self::ZERO;
-        for (lane, src) in state.0.iter_mut().zip(bytes.chunks_exact(2)) {
-            *lane = u16::from_le_bytes([src[0], src[1]]);
+        for (lane, &src) in state.0.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *lane = u16::from_le_bytes(src);
         }
         state
     }
@@ -72,20 +72,20 @@ impl LtHash16 {
     }
 
     pub fn add_item(&mut self, item: &Self) {
-        for i in 0..Self::LANES {
-            self.0[i] = self.0[i].wrapping_add(item.0[i]);
+        for (lane, &value) in self.0.iter_mut().zip(&item.0) {
+            *lane = lane.wrapping_add(value);
         }
     }
 
     pub fn remove_item(&mut self, item: &Self) {
-        for i in 0..Self::LANES {
-            self.0[i] = self.0[i].wrapping_sub(item.0[i]);
+        for (lane, &value) in self.0.iter_mut().zip(&item.0) {
+            *lane = lane.wrapping_sub(value);
         }
     }
 
     pub fn replace_item(&mut self, old: &Self, new: &Self) {
-        for i in 0..Self::LANES {
-            self.0[i] = self.0[i].wrapping_sub(old.0[i]).wrapping_add(new.0[i]);
+        for ((lane, &before), &after) in self.0.iter_mut().zip(&old.0).zip(&new.0) {
+            *lane = lane.wrapping_sub(before).wrapping_add(after);
         }
     }
 

@@ -354,13 +354,14 @@ pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<()
 pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<(), Errno> {
     use crate::posix::thread::{_SC_PAGESIZE, sysconf};
 
-    let size = sysconf(_SC_PAGESIZE);
-    let page = size as usize;
-    if size <= 0 || !page.is_power_of_two() {
+    let page = usize::try_from(sysconf(_SC_PAGESIZE)).map_err(|_| Errno::Io)?;
+    if !page.is_power_of_two() {
         return Err(Errno::Io);
     }
     let address = at.as_ptr().addr();
-    if address & page.wrapping_sub(1) != 0 || address.checked_add(len).is_none() || held.len().saturating_mul(page) < len {
+    let mask = page - 1;
+    let rounded = len.checked_add(mask).ok_or(Errno::Inval)? & !mask;
+    if address & mask != 0 || address.checked_add(rounded).is_none() || held.len() < rounded / page {
         return Err(Errno::Inval);
     }
     // SAFETY: the kernel inspects page tables only. Alignment and capacity above
