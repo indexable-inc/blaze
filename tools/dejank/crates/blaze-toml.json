@@ -5,6 +5,19 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink TOML parser, dotted key, edit splice and writer state on 64-bit targets.",
+      "mechanism": "Read source bytes from Document, clamp parser limits once, keep the current table and depth local, and bound the key count to a byte. Store source spans in Splice with reserved absent-key and header markers. Derive table depth from the writer stack, unwind path steps on pop and share one byte of string flags between key and value spelling.",
+      "files": [
+        "crates/blaze-toml/src/edit.rs",
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/tests.rs",
+        "crates/blaze-toml/src/write.rs"
+      ]
+    },
+    {
       "pr": 3925,
       "lane": "H43",
       "severity": "P1",
@@ -124,6 +137,7 @@
     "notes": "Self-contained #![no_std] TOML parser/editor/writer; Wave-2 hardening and BrandedAlloc::scope migration complete across H43 (#3925) and H92 (#3947)."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets Parser<NoPlant> goes from 104 to 48 bytes, Key from 1288 to 1284, Splice from 80 to 64, Table<Alloc> from 40 to 24 and Metrics from 24 to 1. Public APIs and persisted formats are unchanged. No internal data macro invocations found. No builds or tests ran.",
     "Zero BrandedAlloc::new or with_brand occurrences remain in crates/blaze-toml/src/** (#3947, H92).",
     "Node limits, linear duplicate-key lookup, implicit-table conflicts, deterministic NaNs, and UTF-8 splice boundary edits are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92).",

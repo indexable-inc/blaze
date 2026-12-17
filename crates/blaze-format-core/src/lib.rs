@@ -101,6 +101,7 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
+use crate::declared::Reflected;
 use crate::derive_record::usize_to_u64 as wire_size;
 use core::{
     fmt,
@@ -201,6 +202,9 @@ pub struct WordTable {
     pub rows: usize,
     pub stride: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<WordTable>() == 24);
 
 /// Why a column walk could not emit all the tables it reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -886,29 +890,73 @@ fn verify(buffer: &[u8], key: ContentId) -> Result<(), FormatError> {
     }
 }
 
-record! {
-    /// A span in a span side table (docs/plan/design/bottom.md section 13): the anchor
-        /// is the content ID of the item the span is relative to, `index` its place in that item's
-    /// table. Never hashed into code: a formatting edit changes the table, not the code that
-    /// names it.
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-    pub struct SpanRef: 1 {
-        pub anchor: ContentId,
-        pub index: u32,
-    }
+/// A span in a span side table (docs/plan/design/bottom.md section 13): the anchor
+/// is the content ID of the item the span is relative to, `index` its place in that item's
+/// table. Never hashed into code: a formatting edit changes the table, not the code that
+/// names it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(C)]
+pub struct SpanRef {
+    pub anchor: ContentId,
+    pub index: u32,
 }
 
-const _: () = assert!(size_of::<SpanRef>() == 32 + 4, "a SpanRef has padding");
+const _: () = assert!(
+    size_of::<SpanRef>() == 36 && size_of::<SpanRef>() == size_of::<ContentId>() + size_of::<u32>()
+);
 
-record! {
-    /// A span of an anchor's span table: bytes from the anchor's start, so an edit that moves
-    /// the anchor in its file moves none of its spans.
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-    pub struct RelSpan: 1 {
-        pub start: u32,
-        pub len: u32,
-    }
+impl crate::declared::Declared for SpanRef {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("SpanRef"),
+        Part::U64(1),
+        Part::Str("anchor"),
+        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
+            Reflected::<SpanRef>::COUNT
+        }>("anchor"))),
+        Part::Schema(<ContentId as Record>::SCHEMA),
+        Part::Str("index"),
+        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
+            Reflected::<SpanRef>::COUNT
+        }>("index"))),
+        Part::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = crate::declared::Fields<(ContentId, (u32, ()))>;
 }
+
+const _: () = crate::declared::assert_declared::<SpanRef>();
+
+/// A span of an anchor's span table: bytes from the anchor's start, so an edit that moves
+/// the anchor in its file moves none of its spans.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(C)]
+pub struct RelSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+const _: () = assert!(
+    size_of::<RelSpan>() == 8 && size_of::<RelSpan>() == size_of::<u32>() + size_of::<u32>()
+);
+
+impl crate::declared::Declared for RelSpan {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("RelSpan"),
+        Part::U64(1),
+        Part::Str("start"),
+        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
+            Reflected::<RelSpan>::COUNT
+        }>("start"))),
+        Part::Schema(<u32 as Record>::SCHEMA),
+        Part::Str("len"),
+        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
+            Reflected::<RelSpan>::COUNT
+        }>("len"))),
+        Part::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = crate::declared::Fields<(u32, (u32, ()))>;
+}
+
+const _: () = crate::declared::assert_declared::<RelSpan>();
 
 /// Why bytes are not a value.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -980,10 +1028,12 @@ mod check_ctx {
         any::TypeId,
         cell::UnsafeCell,
         hint::spin_loop,
+        marker::PhantomData,
+        num::NonZeroU8,
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    use super::{ContentId, FormatError, Record, SchemaHash};
+    use super::{FormatError, Record};
 
     const SLOTS: usize = 64;
     // The total visit budget bounds work, but a linear chain uses one stack frame
@@ -992,30 +1042,29 @@ mod check_ctx {
     const MAX_ACTIVE: usize = 128;
     const MEMO_ENTRIES: usize = 2048;
     const UTF8_RANGES: usize = 64;
-    pub(super) const KIND_REL: u8 = 1;
-    pub(super) const KIND_SLICE: u8 = 2;
+    pub(super) const KIND_REL: NonZeroU8 = NonZeroU8::MIN;
+    pub(super) const KIND_SLICE: NonZeroU8 = KIND_REL.saturating_add(1);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct MemoKey {
-        kind: u8,
         target: usize,
         count: usize,
-        schema: SchemaHash,
-        // Two Record implementations can name the same schema but check different invariants.
+        // T determines its schema and check. Distinct types can share a schema.
         ty: TypeId,
     }
 
+    #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+    const _: () = assert!(core::mem::size_of::<MemoKey>() == 32);
+
     impl MemoKey {
         const EMPTY: Self = Self {
-            kind: 0,
             target: 0,
             count: 0,
-            schema: SchemaHash(ContentId([0; 32])),
             ty: TypeId::of::<()>(),
         };
 
-        fn index(self) -> usize {
-            let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(self.kind);
+        fn index(self, kind: NonZeroU8) -> usize {
+            let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(kind.get());
             let mixed = crate::wire_size(hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             usize::try_from(mixed >> (u64::BITS - MEMO_ENTRIES.ilog2())).unwrap_or(0)
         }
@@ -1029,11 +1078,11 @@ mod check_ctx {
         depth: usize,
         visits_left: usize,
         utf8_bytes_left: usize,
-        // Keep occupancy contiguous so closing a small walk leaves the large keys untouched.
-        occupied: [bool; MEMO_ENTRIES],
         memo: [MemoKey; MEMO_ENTRIES],
         utf8_ranges: [(usize, usize); UTF8_RANGES],
         utf8_count: usize,
+        // A zero byte marks an empty entry. Closing a walk only clears these tags.
+        kinds: [Option<NonZeroU8>; MEMO_ENTRIES],
     }
 
     impl SlotInner {
@@ -1045,10 +1094,10 @@ mod check_ctx {
             depth: 0,
             visits_left: 0,
             utf8_bytes_left: 0,
-            occupied: [false; MEMO_ENTRIES],
             memo: [MemoKey::EMPTY; MEMO_ENTRIES],
             utf8_ranges: [(0, 0); UTF8_RANGES],
             utf8_count: 0,
+            kinds: [None; MEMO_ENTRIES],
         };
 
         fn matches(&self, worker: usize, ptr: usize, len: usize) -> bool {
@@ -1114,8 +1163,8 @@ mod check_ctx {
     }
 
     struct CheckSlot {
-        busy: AtomicBool,
         inner: UnsafeCell<SlotInner>,
+        busy: AtomicBool,
     }
 
     // SAFETY: all access to inner is serialized by busy. No reference to the contents
@@ -1131,7 +1180,7 @@ mod check_ctx {
     }
 
     static POOL: [CheckSlot; SLOTS] = [const {
-        CheckSlot { busy: AtomicBool::new(false), inner: UnsafeCell::new(SlotInner::EMPTY) }
+        CheckSlot { inner: UnsafeCell::new(SlotInner::EMPTY), busy: AtomicBool::new(false) }
     }; SLOTS];
     static ASSIGNING: AtomicBool = AtomicBool::new(false);
     // Separate simultaneous walks of the same bytes so other threads cannot
@@ -1142,8 +1191,12 @@ mod check_ctx {
     pub(super) struct ScopeGuard<'a> {
         slot: Option<&'static CheckSlot>,
         depth_cost: usize,
-        _buffer: &'a [u8],
+        // The slot stores the address and length. Keep the buffer borrowed until drop.
+        _buffer: PhantomData<&'a [u8]>,
     }
+
+    #[cfg(all(target_pointer_width = "64", not(mblaze)))]
+    const _: () = assert!(core::mem::size_of::<ScopeGuard<'_>>() == 16);
 
     pub(super) fn enter(buffer: &[u8], at: u64) -> Result<ScopeGuard<'_>, FormatError> {
         enter_scope(buffer, at, false)
@@ -1164,7 +1217,7 @@ mod check_ctx {
 
     fn enter_scope(buffer: &[u8], at: u64, inline: bool) -> Result<ScopeGuard<'_>, FormatError> {
         let depth_cost = usize::from(!inline);
-        let mut guard = ScopeGuard { slot: None, depth_cost, _buffer: buffer };
+        let mut guard = ScopeGuard { slot: None, depth_cost, _buffer: PhantomData };
         if crate::planted::forward() || crate::planted::not_utf8() {
             return Ok(guard);
         }
@@ -1238,7 +1291,7 @@ mod check_ctx {
                         inner.visits_left = 0;
                         inner.utf8_bytes_left = 0;
                         inner.utf8_count = 0;
-                        inner.occupied.fill(false);
+                        inner.kinds.fill(None);
                     }
                 });
             }
@@ -1260,17 +1313,17 @@ mod check_ctx {
 
         pub(super) fn check<T: Record>(
             &self,
-            kind: u8,
+            kind: NonZeroU8,
             at: u64,
             target: usize,
             count: usize,
             validate: impl FnOnce() -> Result<(), FormatError>,
         ) -> Result<(), FormatError> {
             let Some(slot) = self.slot else { return validate() };
-            let key = MemoKey { kind, target, count, schema: T::SCHEMA, ty: TypeId::of::<T>() };
-            let index = key.index();
+            let key = MemoKey { target, count, ty: TypeId::of::<T>() };
+            let index = key.index(kind);
             let hit = slot.with(|inner| -> Result<bool, FormatError> {
-                if inner.occupied.get(index) == Some(&true) && inner.memo.get(index) == Some(&key) {
+                if inner.kinds.get(index) == Some(&Some(kind)) && inner.memo.get(index) == Some(&key) {
                     return Ok(true);
                 }
                 inner.visits_left = inner.visits_left.checked_sub(count).ok_or(FormatError::Invalid {
@@ -1282,16 +1335,43 @@ mod check_ctx {
             if !hit {
                 validate()?;
                 slot.with(|inner| {
-                    if let (Some(entry), Some(used)) =
-                        (inner.memo.get_mut(index), inner.occupied.get_mut(index))
+                    if let (Some(entry), Some(tag)) =
+                        (inner.memo.get_mut(index), inner.kinds.get_mut(index))
                     {
                         *entry = key;
-                        *used = true;
+                        *tag = Some(kind);
                     }
                 });
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn memo_proofs_require_the_same_type_and_reference_kind() -> Result<(), FormatError> {
+        // A record can claim the same schema as another with weaker validation.
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Flag {
+            value: bool,
+        }
+        impl crate::declared::Declared for Flag {
+            const SCHEMA: crate::SchemaHash = u8::SCHEMA;
+            type Layout = crate::declared::Fields<(bool, ())>;
+        }
+        const _: () = crate::declared::assert_declared::<Flag>();
+
+        let bytes = [2u8];
+        let guard = enter(&bytes, 0)?;
+        guard.check::<u8>(KIND_REL, 0, 0, 1, || u8::check(&bytes, &bytes))?;
+        let miss = || Err(FormatError::OutOfBounds { at: 0 });
+        assert_eq!(guard.check::<u8>(KIND_REL, 0, 0, 1, miss), Ok(()));
+        assert_eq!(guard.check::<u8>(KIND_SLICE, 0, 0, 1, miss), miss());
+        assert!(guard.check::<Flag>(KIND_REL, 0, 0, 1, || Flag::check(&bytes, &bytes)).is_err());
+        drop(guard);
+        let fresh = enter(&bytes, 0)?;
+        assert_eq!(fresh.check::<u8>(KIND_REL, 0, 0, 1, miss), miss());
+        Ok(())
     }
 
     pub(super) fn check_utf8_range(

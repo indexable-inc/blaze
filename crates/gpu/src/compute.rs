@@ -189,11 +189,13 @@ pub enum LaunchError {
 /// and output buffer satisfy all stage and bounds invariants.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LaunchProof {
-    grid: Grid,
     item_count: usize,
     output_len: usize,
-    threads: u64,
+    grid: Grid,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LaunchProof>() == 40);
 
 impl LaunchProof {
     #[inline]
@@ -220,7 +222,7 @@ impl LaunchProof {
     /// Returns `true` when `grid.thread_count()` exceeds `item_count()` (i.e. tail threads exist).
     #[inline]
     pub const fn is_tail_guarded(&self) -> bool {
-        u64_from_usize(self.item_count) < self.threads
+        u64_from_usize(self.item_count) < self.grid.thread_count()
     }
 
     // Construction checked the full volume in u64. Narrow only active indices,
@@ -287,7 +289,7 @@ pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchPr
     if output_len < item_count {
         return Err(LaunchError::OutputTooSmall { required: item_count, actual: output_len });
     }
-    Ok(LaunchProof { grid, item_count, output_len, threads: required })
+    Ok(LaunchProof { grid, item_count, output_len })
 }
 
 /// Verifies a tail-guarded covered launch: `grid` is valid (`threads` non-zero, `<= MAX_THREADS`),
@@ -310,7 +312,7 @@ pub const fn check_launch_covered(
     if output_len < item_count {
         return Err(LaunchError::OutputTooSmall { required: item_count, actual: output_len });
     }
-    Ok(LaunchProof { grid, item_count, output_len, threads })
+    Ok(LaunchProof { grid, item_count, output_len })
 }
 
 /// Verifies that `grid` matches `entry`'s compute workgroup size and satisfies

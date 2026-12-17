@@ -1,6 +1,6 @@
 {
   "crate": "blaze-pack",
-  "lane": "H460",
+  "lane": "H546",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/pack.rs implements Deref for FileBytes. crates/blaze-fetch/examples/read.rs:71-72 and 118-119 use it for len and iter. Those callers need explicit as_slice() before removal."
@@ -10,6 +10,16 @@
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Remove duplicate lengths and row counters from the pack reader and writer",
+      "mechanism": "Derive the file count and stored data length from checked record boundaries. Track whether the last row is open and compare its stored bytes with its declared raw length before sealing. Cover a short write resumed after a refused begin, followed by an in-place slot.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs"
+      ]
+    },
     {
       "pr": 3881,
       "lane": "H18",
@@ -132,6 +142,7 @@
     "notes": "Clean #![no_std] content-addressed pack/tree/plan crate decoupled from network fetch and unpackers. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
+    "H546 static review only. On 64-bit targets PackView shrinks from 80 to 64 bytes and the default heap Builder from 15384 to 15368 bytes. Row stays at 64 bytes. Public signatures, BLZFPK05 encoding and dictionary bytes are unchanged. No internal data macro calls. No builds or tests ran.",
     "H460 static audit and edits only. No local builds, checks or tests ran. Found no caller mismatch for #4292's PackRefused::FileEncoding or PlanRefused::PackageIndex changes.",
     "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881).",
     "All 7 source files audited (blake3.rs, casefold.rs, and cut.rs required no changes); zero remaining in-crate P0/P1 findings (#3941).",

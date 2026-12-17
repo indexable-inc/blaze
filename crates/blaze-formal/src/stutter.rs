@@ -17,6 +17,8 @@
 
 #![blaze::sans_io]
 
+use core::num::NonZeroU32;
+
 use blaze_blake3::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
@@ -238,11 +240,11 @@ pub fn verify_stuttering_simulation(
     );
     let mut dependencies = LinearGuard::new(
         alloc_vec(impl_lts.edges.len()).map_err(StutterError::Domain)?,
-        move |v: CompactVec<(usize, Option<usize>)>| v.drop_with(alloc),
+        move |v: CompactVec<(StateId, Option<NonZeroU32>)>| v.drop_with(alloc),
     );
     let mut ready = LinearGuard::new(
         alloc_vec(n_impl).map_err(StutterError::Domain)?,
-        move |v: CompactVec<usize>| v.drop_with(alloc),
+        move |v: CompactVec<StateId>| v.drop_with(alloc),
     );
 
     let overflow = StutterError::Domain(FormalError::SizeOverflow);
@@ -268,28 +270,31 @@ pub fn verify_stuttering_simulation(
                     )?
                 {
                     let dst_node = nodes.as_mut_slice().get_mut(d).ok_or(overflow)?;
-                    let previous = dst_node.head.replace(dependencies.len());
-                    dependencies.try_push((s, previous))
+                    dependencies.try_push((src, dst_node.head))
                         .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+                    let end = u32::try_from(dependencies.len()).map_err(|_| overflow)?;
+                    dst_node.head = Some(NonZeroU32::new(end).ok_or(overflow)?);
                     let src_node = nodes.as_mut_slice().get_mut(s).ok_or(overflow)?;
                     src_node.pending = src_node.pending.checked_add(1).ok_or(overflow)?;
                 }
             }
             for (s, node) in nodes.as_slice().iter().enumerate() {
                 if node.pending == 0 && *rel.as_slice().get(s * n_spec + t).ok_or(overflow)? {
-                    ready.try_push(s).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+                    let state = StateId(u16::try_from(s).map_err(|_| overflow)?);
+                    ready.try_push(state).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
                 }
             }
             let mut cursor = 0;
             while let Some(&index) = ready.as_slice().get(cursor) {
-                let &node = nodes.as_slice().get(index).ok_or(overflow)?;
+                let &node = nodes.as_slice().get(usize::from(index.0)).ok_or(overflow)?;
                 cursor += 1;
                 round_max = round_max.max(node.rank);
                 let mut link = node.head;
                 while let Some(index) = link {
+                    let index = usize::try_from(index.get() - 1).map_err(|_| overflow)?;
                     let &(src, next) = dependencies.as_slice().get(index).ok_or(overflow)?;
                     link = next;
-                    let parent = nodes.as_mut_slice().get_mut(src).ok_or(overflow)?;
+                    let parent = nodes.as_mut_slice().get_mut(usize::from(src.0)).ok_or(overflow)?;
                     parent.pending = parent.pending.checked_sub(1).ok_or(overflow)?;
                     // Every ranked dependency chain is simple and has at most u16::MAX nodes.
                     parent.rank = parent.rank.max(node.rank + 1);
@@ -371,10 +376,16 @@ fn charge(fuel: &mut u32, steps: usize) -> Result<(), StutterError> {
 
 #[derive(Clone, Copy, Default)]
 struct RankNode {
-    head: Option<usize>,
-    pending: usize,
+    /// One-based dependency index. Each edge was charged against WORK_LIMIT.
+    head: Option<NonZeroU32>,
+    pending: u32,
     rank: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RankNode>() == 12);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<(StateId, Option<NonZeroU32>)>() == 8);
 
 fn row(rel: &[bool], s: usize, width: usize) -> Result<&[bool], StutterError> {
     let overflow = StutterError::Domain(FormalError::SizeOverflow);

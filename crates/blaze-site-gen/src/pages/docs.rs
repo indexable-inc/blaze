@@ -511,21 +511,19 @@ fn render_block<'a>(
         Block::References => {
             if !cites.order.is_empty() {
                 out.push_str("<section id=\"references\"><h2>References</h2><ol class=\"references\">\n");
-                for &key in cites.order.as_slice() {
-                    if let Some(entry) = ALL_REFS.iter().find(|r| r.key == key) {
-                        out.push_str("<li id=\"ref-");
-                        write_escaped(out, entry.key);
-                        out.push_str("\"><a href=\"");
-                        write_href(out, served, entry.href);
-                        out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                        write_escaped(out, entry.label);
-                        out.push_str("</a>");
-                        if !entry.note.is_empty() {
-                            out.push_str(" &mdash; ");
-                            write_escaped(out, entry.note);
-                        }
-                        out.push_str("</li>\n");
+                for &entry in cites.order.as_slice() {
+                    out.push_str("<li id=\"ref-");
+                    write_escaped(out, entry.key);
+                    out.push_str("\"><a href=\"");
+                    write_href(out, served, entry.href);
+                    out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+                    write_escaped(out, entry.label);
+                    out.push_str("</a>");
+                    if !entry.note.is_empty() {
+                        out.push_str(" &mdash; ");
+                        write_escaped(out, entry.note);
                     }
+                    out.push_str("</li>\n");
                 }
                 out.push_str("</ol></section>\n");
             }

@@ -295,10 +295,14 @@ macro_rules! field {
 pub struct Items<'a, T> {
     /// The checked buffer from its start to the last item's end.
     bytes: &'a [u8],
+    // The prefix includes earlier records, and zero-sized items add no bytes.
     len: usize,
     // Keep the element proof invariant in T, just like Verified<T>.
     of: PhantomData<fn(T) -> T>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(size_of::<Items<'static, u8>>() == 24);
 
 impl<'a, T: Record> Items<'a, T> {
     #[inline(always)]

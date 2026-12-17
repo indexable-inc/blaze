@@ -15,7 +15,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, cap,
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 use crate::{
-    doc::{Document, Item, Kind, NONE, Origin, high, low, widen},
+    doc::{Document, Item, Kind, NONE, Origin, Span, high, low, narrow, widen},
     write::{TextSink, WriteError, inline, key_to},
 };
 
@@ -87,12 +87,16 @@ impl<B: Allocator> core::error::Error for EditError<B> {}
 struct Splice {
     /// The order it was asked in, which orders two inserts at one place.
     seq: usize,
-    at: usize,
-    end: usize,
     text: cap::String,
-    /// Canonical written key and the start of its section header, if any.
-    key: Option<(core::ops::Range<usize>, Option<usize>)>,
+    /// Empty only for non-assignments. Even an empty key is written as `""`.
+    key: core::ops::Range<usize>,
+    span: Span,
+    /// A header starts before EOF, leaving NONE free for root and inline keys.
+    header: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Splice>() == 64);
 
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
 pub struct Edit<'d, 't, 'id, B: Allocator + Clone> {
@@ -154,10 +158,13 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         at: usize,
         end: usize,
         #[blaze::consumes] text: cap::String,
-        key: Option<(core::ops::Range<usize>, Option<usize>)>,
+        assignment: Option<(core::ops::Range<usize>, u32)>,
     ) -> Result<(), EditError<B>> {
         let seq = splices.len();
-        let result = with alloc = owner { splices.try_push(Splice { seq, at, end, text, key }) };
+        // Only source offsets are bounded by the document's u32 byte limit.
+        let span = Span { start: narrow(at), end: narrow(end) };
+        let (key, header) = assignment.unwrap_or((0..0, NONE));
+        let result = with alloc = owner { splices.try_push(Splice { seq, text, key, span, header }) };
         if let Err(refused) = result {
             refused.value.text.drop_with(owner);
             return Err(EditError { at, what: EditWhat::Alloc(refused.why) });
@@ -213,7 +220,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 inline(value, &mut TextSink(&mut text, scratch), &[], self.alloc.clone())
                     .map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 with alloc = scratch { text.push('\n') };
-                let header = (table.id != 0).then_some(span.start);
+                let header = if table.id == 0 { NONE } else { narrow(span.start) };
                 Self::splice(&mut self.splices, scratch, at, at, LinearGuard::dismiss(text), Some((written_key, header)))?;
             }
             Origin::Inline => {
@@ -249,7 +256,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 if last == 0 && !bare {
                     with alloc = scratch { text.push_str(self.doc.text().get(at..end).ok_or_else(invalid)?) };
                 }
-                Self::splice(&mut self.splices, scratch, at, end, LinearGuard::dismiss(text), Some((written_key, None)))?;
+                Self::splice(&mut self.splices, scratch, at, end, LinearGuard::dismiss(text), Some((written_key, NONE)))?;
             }
             origin @ (Origin::Value | Origin::Implicit | Origin::Dotted) => {
                 return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
@@ -535,7 +542,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
 
     /// The text with every edit applied, in the edits' allocator.
     pub fn finish(mut self) -> Result<String<B>, EditError<B>> {
-        self.splices.as_mut_slice().sort_unstable_by_key(|s| (s.at, s.seq));
+        self.splices.as_mut_slice().sort_unstable_by_key(|s| (s.span.start, s.seq));
         let source = self.doc.text();
         // Validate ranges and assignments before allocating the result. Two insertions
         // at one position can share bytes but cannot both define the same TOML key.
@@ -545,26 +552,28 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let mut done = 0;
         let mut previous = 0..0;
         for splice in self.splices.as_slice() {
-            if splice.at < done || source.get(splice.at..splice.end).is_none() {
-                return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: done } });
+            let span = splice.span.range();
+            let at = span.start;
+            if at < done || source.get(span.clone()).is_none() {
+                return Err(EditError { at, what: EditWhat::Overlap { at: done } });
             }
-            if let Some((range, header)) = &splice.key {
+            if !splice.key.is_empty() {
                 // A removed section ends exactly where an append would put its new key.
                 // Without the header, that key would belong to the preceding table.
-                if header.is_some_and(|at| previous.contains(&at)) {
-                    return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: previous.start } });
+                if splice.header != NONE && previous.contains(&widen(splice.header)) {
+                    return Err(EditError { at, what: EditWhat::Overlap { at: previous.start } });
                 }
-                let key = splice.text.as_str().get(range.clone())
-                    .ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
+                let key = splice.text.as_str().get(splice.key.clone())
+                    .ok_or(EditError { at, what: EditWhat::Overlap { at: done } })?;
                 with alloc = scratch {
-                    keys.try_push((splice.at, key))
-                        .map_err(|err| EditError { at: splice.at, what: EditWhat::Alloc(err.why) })?;
+                    keys.try_push((at, key))
+                        .map_err(|err| EditError { at, what: EditWhat::Alloc(err.why) })?;
                 }
             }
-            if splice.at < splice.end {
-                previous = splice.at..splice.end;
+            done = span.end;
+            if !span.is_empty() {
+                previous = span;
             }
-            done = splice.end;
         }
         keys.as_mut_slice().sort_unstable();
         for pair in keys.as_slice().windows(2) {
@@ -578,10 +587,11 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let mut out = String::new_in(self.alloc.clone());
         done = 0;
         for splice in self.splices.as_slice() {
-            let gap = source.get(done..splice.at).ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
+            let at = widen(splice.span.start);
+            let gap = source.get(done..at).ok_or(EditError { at, what: EditWhat::Overlap { at: done } })?;
             out.try_push_str(gap).map_err(|error| EditError { at: done, what: EditWhat::Alloc(error) })?;
-            out.try_push_str(splice.text.as_str()).map_err(|error| EditError { at: splice.at, what: EditWhat::Alloc(error) })?;
-            done = splice.end;
+            out.try_push_str(splice.text.as_str()).map_err(|error| EditError { at, what: EditWhat::Alloc(error) })?;
+            done = widen(splice.span.end);
         }
         let tail = source.get(done..).ok_or(EditError { at: done, what: EditWhat::Overlap { at: done } })?;
         out.try_push_str(tail).map_err(|error| EditError { at: done, what: EditWhat::Alloc(error) })?;

@@ -104,6 +104,13 @@ fn inline_insert_cannot_use_a_removed_entry_as_its_separator_anchor() {
 
 #[test]
 fn edit_rejects_duplicate_definitions_and_split_scalars() {
+    with_doc("[a]\n", |doc| {
+        let table = some(doc.root().get("a"));
+        let mut edit = Edit::new_in(doc, heap());
+        ok(edit.remove(table));
+        ok(edit.set(table, "", &Value::from_in(&2, heap())));
+        assert!(matches!(err(edit.finish()).what, EditWhat::Overlap { at: 0 }));
+    });
     with_doc("[a]\n[b]\nx = 1\n", |doc| {
         let table = some(doc.root().get("b"));
         let mut edit = Edit::new_in(doc, heap());
@@ -676,6 +683,8 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     assert_eq!(spelled("'''\"\"\"\n"), "\"\"\"\n'''\"\"\\\"\n\"\"\"");
     assert_eq!(spelled("\"\"\"'''\\"), "\"\\\"\\\"\\\"'''\\\\\"");
     assert_eq!(StringForm::of("a'b"), StringForm::Basic);
+    assert!(StringForm::MultiLineLiteral.holds("''x''"));
+    assert!(!StringForm::MultiLineLiteral.holds(&repeated("'", 256)));
     let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
     let refused = with alloc = heap() { write_string_in_form("a'b", StringForm::Literal, &mut out) };
     assert_eq!(refused, Err(StringForm::Literal));

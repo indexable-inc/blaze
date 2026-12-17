@@ -274,11 +274,16 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
             }
         }
 
+        assert!(!core.is_initialized());
+        let initialized = core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert!(matches!(&initialized, Step::NoReply));
+        initialized.free();
         let next = core.step(
             br#"{"jsonrpc":"2.0","id":"ev-3","method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"x"}}}"#,
         );
         assert!(matches!(&next, Step::CallEval { edition: None, .. }));
         next.free();
+        assert!(core.is_initialized());
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1","bogus":true}}}"#,

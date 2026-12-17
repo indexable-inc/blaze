@@ -14,14 +14,14 @@ use std::vec::Vec;
 
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
 use blaze_sim::{Broke, Config, Tape};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
-use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Verdict};
+use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Reflected, Verdict, assert_declared};
 use crate::planted::{self, Plant};
 use crate::writer_tests::TestHeap;
 use crate::{
     ColumnError, FormatError, HEADER_LEN, Offset, Part, Record, Rel, SchemaHash, Slice,
-    Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, field, must_ok, must_some, open, record,
+    Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, must_ok, must_some, open,
     schema, schema_of,
 };
 
@@ -50,41 +50,175 @@ impl Declared for Kind {
     type Layout = ByteEnum;
 }
 
-record! {
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    struct Leaf: 1 {
-        value: u32,
-        flag: bool,
-        kind: Kind,
-        pad: [u8; 2],
-    }
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+struct Leaf {
+    value: u32,
+    flag: bool,
+    kind: Kind,
+    pad: [u8; 2],
 }
 
-record! {
-    /// Every kind of reference, wide and narrow, each with what it points at written just
-    /// before the node, so the narrow ones fit.
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    struct Node: 1 {
-        words: Slice<u32>,
-        leaves: Slice<Leaf>,
-        name: Text,
-        leaf: Rel<Leaf>,
-        short: Slice<Leaf, i16>,
-        near: Rel<Leaf, i16>,
-        tiny: Slice<u32, i8>,
-        small: Text<i8>,
-        pad: [u8; 2],
-    }
+impl Leaf {
+    const VALUE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("value");
+    const FLAG: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("flag");
+    const KIND: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("kind");
+    const PAD: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("pad");
 }
 
-record! {
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    struct Root: 1 {
-        nodes: Slice<Rel<Node>>,
-        first: Rel<Node>,
-        title: Text,
-    }
+const _: () = assert!(
+    size_of::<Leaf>() == size_of::<u32>()
+        + size_of::<bool>()
+        + size_of::<Kind>()
+        + size_of::<[u8; 2]>(),
+    "Leaf has padding: order its fields by alignment",
+);
+
+impl Declared for Leaf {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("Leaf"),
+        Part::U64(1),
+        Part::Str("value"),
+        Part::U64(crate::wire_size(Self::VALUE)),
+        Part::Schema(<u32 as Record>::SCHEMA),
+        Part::Str("flag"),
+        Part::U64(crate::wire_size(Self::FLAG)),
+        Part::Schema(<bool as Record>::SCHEMA),
+        Part::Str("kind"),
+        Part::U64(crate::wire_size(Self::KIND)),
+        Part::Schema(<Kind as Record>::SCHEMA),
+        Part::Str("pad"),
+        Part::U64(crate::wire_size(Self::PAD)),
+        Part::Schema(<[u8; 2] as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(u32, (bool, (Kind, ([u8; 2], ()))))>;
 }
+
+const _: () = assert_declared::<Leaf>();
+
+/// Every kind of reference, wide and narrow, each with what it points at written just
+/// before the node, so the narrow ones fit.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+struct Node {
+    words: Slice<u32>,
+    leaves: Slice<Leaf>,
+    name: Text,
+    leaf: Rel<Leaf>,
+    short: Slice<Leaf, i16>,
+    near: Rel<Leaf, i16>,
+    tiny: Slice<u32, i8>,
+    small: Text<i8>,
+    pad: [u8; 2],
+}
+
+impl Node {
+    const WORDS: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("words");
+    const LEAVES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("leaves");
+    const NAME: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("name");
+    const LEAF: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("leaf");
+    const SHORT: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("short");
+    const NEAR: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("near");
+    const TINY: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("tiny");
+    const SMALL: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("small");
+    const PAD: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("pad");
+}
+
+const _: () = assert!(
+    size_of::<Node>() == size_of::<Slice<u32>>()
+        + size_of::<Slice<Leaf>>()
+        + size_of::<Text>()
+        + size_of::<Rel<Leaf>>()
+        + size_of::<Slice<Leaf, i16>>()
+        + size_of::<Rel<Leaf, i16>>()
+        + size_of::<Slice<u32, i8>>()
+        + size_of::<Text<i8>>()
+        + size_of::<[u8; 2]>(),
+    "Node has padding: order its fields by alignment",
+);
+
+impl Declared for Node {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("Node"),
+        Part::U64(1),
+        Part::Str("words"),
+        Part::U64(crate::wire_size(Self::WORDS)),
+        Part::Schema(<Slice<u32> as Record>::SCHEMA),
+        Part::Str("leaves"),
+        Part::U64(crate::wire_size(Self::LEAVES)),
+        Part::Schema(<Slice<Leaf> as Record>::SCHEMA),
+        Part::Str("name"),
+        Part::U64(crate::wire_size(Self::NAME)),
+        Part::Schema(<Text as Record>::SCHEMA),
+        Part::Str("leaf"),
+        Part::U64(crate::wire_size(Self::LEAF)),
+        Part::Schema(<Rel<Leaf> as Record>::SCHEMA),
+        Part::Str("short"),
+        Part::U64(crate::wire_size(Self::SHORT)),
+        Part::Schema(<Slice<Leaf, i16> as Record>::SCHEMA),
+        Part::Str("near"),
+        Part::U64(crate::wire_size(Self::NEAR)),
+        Part::Schema(<Rel<Leaf, i16> as Record>::SCHEMA),
+        Part::Str("tiny"),
+        Part::U64(crate::wire_size(Self::TINY)),
+        Part::Schema(<Slice<u32, i8> as Record>::SCHEMA),
+        Part::Str("small"),
+        Part::U64(crate::wire_size(Self::SMALL)),
+        Part::Schema(<Text<i8> as Record>::SCHEMA),
+        Part::Str("pad"),
+        Part::U64(crate::wire_size(Self::PAD)),
+        Part::Schema(<[u8; 2] as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(
+        Slice<u32>,
+        (Slice<Leaf>, (Text, (Rel<Leaf>, (
+            Slice<Leaf, i16>,
+            (Rel<Leaf, i16>, (Slice<u32, i8>, (Text<i8>, ([u8; 2], ())))),
+        )))),
+    )>;
+}
+
+const _: () = assert_declared::<Node>();
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+struct Root {
+    nodes: Slice<Rel<Node>>,
+    first: Rel<Node>,
+    title: Text,
+}
+
+impl Root {
+    const NODES: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("nodes");
+    const FIRST: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("first");
+    const TITLE: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("title");
+}
+
+const _: () = assert!(
+    size_of::<Root>() == size_of::<Slice<Rel<Node>>>()
+        + size_of::<Rel<Node>>()
+        + size_of::<Text>(),
+    "Root has padding: order its fields by alignment",
+);
+
+impl Declared for Root {
+    const SCHEMA: SchemaHash = schema_of(&[
+        Part::Str("Root"),
+        Part::U64(1),
+        Part::Str("nodes"),
+        Part::U64(crate::wire_size(Self::NODES)),
+        Part::Schema(<Slice<Rel<Node>> as Record>::SCHEMA),
+        Part::Str("first"),
+        Part::U64(crate::wire_size(Self::FIRST)),
+        Part::Schema(<Rel<Node> as Record>::SCHEMA),
+        Part::Str("title"),
+        Part::U64(crate::wire_size(Self::TITLE)),
+        Part::Schema(<Text as Record>::SCHEMA),
+    ]);
+    type Layout = Fields<(Slice<Rel<Node>>, (Rel<Node>, (Text, ())))>;
+}
+
+const _: () = assert_declared::<Root>();
 
 /// A value as the tests know it, whoever read it.
 #[derive(Clone, PartialEq, Debug)]
@@ -195,24 +329,24 @@ fn write_node(out: &mut Out, aims: &mut Aims, node: &NodeModel) -> u64 {
     let rel = |offset: usize, target: Option<u64>| rel_to::<i32>(field(offset), target);
     let fit = "a test node's references are written to fit";
     let record = Node {
-        words: must_ok(Slice::between_as(field(offset_of!(Node, words)), words, node.words.len()), fit),
-        leaves: must_ok(Slice::between_as(field(offset_of!(Node, leaves)), leaves, node.leaves.len()), fit),
-        name: must_ok(Text::between_as(field(offset_of!(Node, name)), name, node.name.len()), fit),
-        leaf: must_ok(rel(offset_of!(Node, leaf), leaf), fit),
-        short: must_ok(Slice::between_as(field(offset_of!(Node, short)), short, node.short.len()), fit),
-        near: must_ok(rel_to::<i16>(field(offset_of!(Node, near)), near), fit),
-        tiny: must_ok(Slice::between_as(field(offset_of!(Node, tiny)), tiny, node.tiny.len()), fit),
-        small: must_ok(Text::between_as(field(offset_of!(Node, small)), small, node.small.len()), fit),
+        words: must_ok(Slice::between_as(field(Node::WORDS), words, node.words.len()), fit),
+        leaves: must_ok(Slice::between_as(field(Node::LEAVES), leaves, node.leaves.len()), fit),
+        name: must_ok(Text::between_as(field(Node::NAME), name, node.name.len()), fit),
+        leaf: must_ok(rel(Node::LEAF, leaf), fit),
+        short: must_ok(Slice::between_as(field(Node::SHORT), short, node.short.len()), fit),
+        near: must_ok(rel_to::<i16>(field(Node::NEAR), near), fit),
+        tiny: must_ok(Slice::between_as(field(Node::TINY), tiny, node.tiny.len()), fit),
+        small: must_ok(Text::between_as(field(Node::SMALL), small, node.small.len()), fit),
         pad: [0; 2],
     };
-    aim::<i32>(aims, field(offset_of!(Node, words)), true);
-    aim::<i32>(aims, field(offset_of!(Node, leaves)), true);
-    aim::<i32>(aims, field(offset_of!(Node, name)), true);
-    aim::<i32>(aims, field(offset_of!(Node, leaf)), false);
-    aim::<i16>(aims, field(offset_of!(Node, short)), true);
-    aim::<i16>(aims, field(offset_of!(Node, near)), false);
-    aim::<i8>(aims, field(offset_of!(Node, tiny)), true);
-    aim::<i8>(aims, field(offset_of!(Node, small)), true);
+    aim::<i32>(aims, field(Node::WORDS), true);
+    aim::<i32>(aims, field(Node::LEAVES), true);
+    aim::<i32>(aims, field(Node::NAME), true);
+    aim::<i32>(aims, field(Node::LEAF), false);
+    aim::<i16>(aims, field(Node::SHORT), true);
+    aim::<i16>(aims, field(Node::NEAR), false);
+    aim::<i8>(aims, field(Node::TINY), true);
+    aim::<i8>(aims, field(Node::SMALL), true);
     let written = out.push(&record);
     assert_eq!(written, at);
     at
@@ -249,18 +383,18 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
     let first = match model.first {
         Some(_) => {
             let target = must_some(nodes.first().copied().flatten(), "first node must exist");
-            must_ok(Rel::between_as(field(offset_of!(Root, first)), target), fit)
+            must_ok(Rel::between_as(field(Root::FIRST), target), fit)
         }
         None => Rel::NONE,
     };
     let root = Root {
-        nodes: must_ok(Slice::between_as(field(offset_of!(Root, nodes)), rels_at, rels.len()), fit),
+        nodes: must_ok(Slice::between_as(field(Root::NODES), rels_at, rels.len()), fit),
         first,
-        title: must_ok(Text::between_as(field(offset_of!(Root, title)), title, model.title.len()), fit),
+        title: must_ok(Text::between_as(field(Root::TITLE), title, model.title.len()), fit),
     };
-    aim::<i32>(&mut aims, field(offset_of!(Root, nodes)), true);
-    aim::<i32>(&mut aims, field(offset_of!(Root, first)), false);
-    aim::<i32>(&mut aims, field(offset_of!(Root, title)), true);
+    aim::<i32>(&mut aims, field(Root::NODES), true);
+    aim::<i32>(&mut aims, field(Root::FIRST), false);
+    aim::<i32>(&mut aims, field(Root::TITLE), true);
     out.push(&root);
     let bytes = out.finish(at);
     (Aligned::of(bytes.as_slice()), aims)
@@ -312,7 +446,9 @@ fn a_zero_sized_root_still_needs_a_position_inside_the_buffer() {
     let at = out.push(&[0u64; 0]);
     let mut buffer = Aligned::of(out.finish(at).as_slice());
     let end = must_ok(i64::try_from(buffer.len), "small test buffer");
-    buffer.set_int(offset_of!(crate::Header, root), 8, end);
+    const ROOT: usize =
+        Reflected::<crate::Header>::checked_offset::<{ Reflected::<crate::Header>::COUNT }>("root");
+    buffer.set_int(ROOT, 8, end);
     assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: crate::wire_size(buffer.len) }));
 }
 
@@ -436,6 +572,12 @@ struct DagNode {
     pad: [u8; 3],
 }
 
+impl DagNode {
+    const LEFT: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("left");
+    const RIGHT: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("right");
+    const OK: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("ok");
+}
+
 // Name this recursive schema directly so its hash does not depend on itself.
 impl Declared for DagNode {
     const SCHEMA: SchemaHash = schema("verified_tests DagNode 1");
@@ -511,8 +653,8 @@ fn shared_dag(levels: usize) -> (Aligned, u64) {
     for _ in 0..levels {
         let at = out.next::<DagNode>();
         child = out.push(&DagNode {
-            left: Rel::between(at + crate::wire_size(offset_of!(DagNode, left)), child),
-            right: Rel::between(at + crate::wire_size(offset_of!(DagNode, right)), child),
+            left: Rel::between(at + crate::wire_size(DagNode::LEFT), child),
+            right: Rel::between(at + crate::wire_size(DagNode::RIGHT), child),
             ok: true,
             pad: [0; 3],
         });
@@ -548,7 +690,7 @@ fn shared_dag_targets_are_checked_once_per_open() {
             what: "record reference graph exceeds column budget", ..
         }))
     ));
-    let at = leaf + crate::wire_size(offset_of!(DagNode, ok));
+    let at = leaf + crate::wire_size(DagNode::OK);
     buffer.set(must_ok(usize::try_from(at), "test buffer offset"), 2);
     assert_eq!(
         open::<DagNode>(buffer.bytes()).err(),
@@ -585,30 +727,40 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
 fn leaf_unchecked(leaf: &Verified<Leaf>) -> LeafModel {
     LeafModel {
         value: Verified::get(leaf).value,
-        flag: *Verified::get(field!(leaf, Leaf, flag)),
-        kind: *Verified::get(field!(leaf, Leaf, kind)),
+        flag: *Verified::get(Verified::<Leaf>::field::<_, { Leaf::FLAG }>(leaf, |r: &Leaf| &r.flag)),
+        kind: *Verified::get(Verified::<Leaf>::field::<_, { Leaf::KIND }>(leaf, |r: &Leaf| &r.kind)),
     }
 }
 
 fn node_unchecked(node: &Verified<Node>) -> NodeModel {
     NodeModel {
-        words: field!(node, Node, words).items().as_slice().to_vec(),
-        leaves: field!(node, Node, leaves).items().iter().map(leaf_unchecked).collect(),
-        name: field!(node, Node, name).as_str().to_owned(),
-        leaf: field!(node, Node, leaf).target().map(leaf_unchecked),
-        short: field!(node, Node, short).items().iter().map(leaf_unchecked).collect(),
-        near: field!(node, Node, near).target().map(leaf_unchecked),
-        tiny: field!(node, Node, tiny).items().as_slice().to_vec(),
-        small: field!(node, Node, small).as_str().to_owned(),
+        words: Verified::<Node>::field::<_, { Node::WORDS }>(node, |r: &Node| &r.words)
+            .items().as_slice().to_vec(),
+        leaves: Verified::<Node>::field::<_, { Node::LEAVES }>(node, |r: &Node| &r.leaves)
+            .items().iter().map(leaf_unchecked).collect(),
+        name: Verified::<Node>::field::<_, { Node::NAME }>(node, |r: &Node| &r.name)
+            .as_str().to_owned(),
+        leaf: Verified::<Node>::field::<_, { Node::LEAF }>(node, |r: &Node| &r.leaf)
+            .target().map(leaf_unchecked),
+        short: Verified::<Node>::field::<_, { Node::SHORT }>(node, |r: &Node| &r.short)
+            .items().iter().map(leaf_unchecked).collect(),
+        near: Verified::<Node>::field::<_, { Node::NEAR }>(node, |r: &Node| &r.near)
+            .target().map(leaf_unchecked),
+        tiny: Verified::<Node>::field::<_, { Node::TINY }>(node, |r: &Node| &r.tiny)
+            .items().as_slice().to_vec(),
+        small: Verified::<Node>::field::<_, { Node::SMALL }>(node, |r: &Node| &r.small)
+            .as_str().to_owned(),
     }
 }
 
 fn root_unchecked(root: &Verified<Root>) -> RootModel {
-    let nodes = field!(root, Root, nodes).items();
+    let nodes = Verified::<Root>::field::<_, { Root::NODES }>(root, |r: &Root| &r.nodes).items();
     RootModel {
         nodes: nodes.iter().map(|rel| rel.target().map(node_unchecked)).collect(),
-        first: field!(root, Root, first).target().map(node_unchecked),
-        title: field!(root, Root, title).as_str().to_owned(),
+        first: Verified::<Root>::field::<_, { Root::FIRST }>(root, |r: &Root| &r.first)
+            .target().map(node_unchecked),
+        title: Verified::<Root>::field::<_, { Root::TITLE }>(root, |r: &Root| &r.title)
+            .as_str().to_owned(),
     }
 }
 
@@ -787,9 +939,9 @@ mod reference {
 
 const _: () = {
     assert!(size_of::<Node>() == 40 && align_of::<Node>() == 4);
-    assert!(offset_of!(Node, short) == 28 && offset_of!(Node, near) == 32);
-    assert!(offset_of!(Node, tiny) == 34 && offset_of!(Node, small) == 36);
-    assert!(size_of::<Root>() == 20 && offset_of!(Root, title) == 12);
+    assert!(Node::SHORT == 28 && Node::NEAR == 32);
+    assert!(Node::TINY == 34 && Node::SMALL == 36);
+    assert!(size_of::<Root>() == 20 && Root::TITLE == 12);
 };
 
 #[test]
@@ -947,12 +1099,33 @@ fn an_invalid_text_edge_cannot_be_read_as_empty_text() {
 #[test]
 fn a_narrow_reference_at_its_edge_opens_and_reads() {
     // A `Rel<u32, i8>` exactly 128 bytes back, the farthest an `i8` reaches.
-    record! {
-        #[derive(Clone, Copy)]
-        struct Edge: 1 {
-            word: Rel<u32, i8>,
-        }
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Edge {
+        word: Rel<u32, i8>,
     }
+
+    impl Edge {
+        const WORD: usize = Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>("word");
+    }
+
+    const _: () = assert!(
+        size_of::<Edge>() == size_of::<Rel<u32, i8>>(),
+        "Edge has padding: order its fields by alignment",
+    );
+
+    impl Declared for Edge {
+        const SCHEMA: SchemaHash = schema_of(&[
+            Part::Str("Edge"),
+            Part::U64(1),
+            Part::Str("word"),
+            Part::U64(crate::wire_size(Self::WORD)),
+            Part::Schema(<Rel<u32, i8> as Record>::SCHEMA),
+        ]);
+        type Layout = Fields<(Rel<u32, i8>, ())>;
+    }
+
+    const _: () = assert_declared::<Edge>();
     let mut out = out_of(<Edge as Record>::SCHEMA);
     let word = out.push(&0xfeed_u32);
     out.push_slice(&[0u8; 124]);
@@ -962,7 +1135,8 @@ fn a_narrow_reference_at_its_edge_opens_and_reads() {
     out.push(&root);
     let buffer = Aligned::of(out.finish(at).as_slice());
     let root = must_ok(open::<Edge>(buffer.bytes()), "a buffer just written");
-    assert_eq!(field!(root, Edge, word).target().map(|it| *Verified::get(it)), Some(0xfeed));
+    let reference = Verified::<Edge>::field::<_, { Edge::WORD }>(root, |r: &Edge| &r.word);
+    assert_eq!(reference.target().map(|it| *Verified::get(it)), Some(0xfeed));
     assert_eq!(Rel::<u32, i8>::between_as(at + 1, word), Err(Unfit::Far { field_at: at + 1, target_at: word, offset: "i8" }));
 }
 

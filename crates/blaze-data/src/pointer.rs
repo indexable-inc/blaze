@@ -504,38 +504,27 @@ fn parse_array_index(token: &str) -> Option<usize> {
 
 struct UnescapedBytes<'a> {
     bytes: &'a [u8],
-    pos: usize,
     plant_wrong_order: bool,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<UnescapedBytes<'static>>() == 24);
+
 impl<'a> UnescapedBytes<'a> {
     fn new(raw: &'a str, plant_wrong_order: bool) -> Self {
-        Self { bytes: raw.as_bytes(), pos: 0, plant_wrong_order }
+        Self { bytes: raw.as_bytes(), plant_wrong_order }
     }
 
     fn next_byte(&mut self) -> Option<u8> {
-        let &b = self.bytes.get(self.pos)?;
-        if b == b'~' {
-            if self.plant_wrong_order
-                && self.bytes.get(self.pos + 1) == Some(&b'0')
-                && self.bytes.get(self.pos + 2) == Some(&b'1')
-            {
-                self.pos += 3;
-                return Some(b'/');
-            }
-            if let Some(&next) = self.bytes.get(self.pos + 1) {
-                if next == b'0' {
-                    self.pos += 2;
-                    return Some(b'~');
-                }
-                if next == b'1' {
-                    self.pos += 2;
-                    return Some(b'/');
-                }
-            }
-        }
-        self.pos += 1;
-        Some(b)
+        let (byte, rest) = match self.bytes {
+            [b'~', b'0', b'1', rest @ ..] if self.plant_wrong_order => (b'/', rest),
+            [b'~', b'0', rest @ ..] => (b'~', rest),
+            [b'~', b'1', rest @ ..] => (b'/', rest),
+            [byte, rest @ ..] => (*byte, rest),
+            [] => return None,
+        };
+        self.bytes = rest;
+        Some(byte)
     }
 }
 
@@ -585,19 +574,18 @@ fn unescape_token_to_string<A: Allocator + Copy>(
         return Ok(String::try_from_str_in(raw_token, alloc)?);
     }
     let mut out = String::try_with_capacity_in(raw_token.len().min(INITIAL_ITEMS), alloc)?;
-    let mut iter = UnescapedBytes::new(raw_token, plant_wrong_order);
     // Copy intact UTF-8 spans and decode only ASCII escapes with the lookup decoder.
-    while let Some(rest) = raw_token.get(iter.pos..) {
-        let Some((prefix, _)) = rest.split_once('~') else {
-            out.try_push_str(rest)?;
-            return Ok(out);
-        };
+    let mut rest = raw_token;
+    while let Some(pos) = rest.find('~') {
+        let (prefix, escaped) = rest.split_at(pos);
         out.try_push_str(prefix)?;
-        iter.pos += prefix.len();
-        let escaped = iter.next_byte().ok_or(PointerError::InvalidEscape { offset: iter.pos })?;
-        out.try_push(char::from(escaped))?;
+        let mut iter = UnescapedBytes::new(escaped, plant_wrong_order);
+        let error = PointerError::InvalidEscape { offset: raw_token.len() - escaped.len() };
+        out.try_push(char::from(iter.next_byte().ok_or(error)?))?;
+        rest = escaped.get(escaped.len() - iter.bytes.len()..).ok_or(error)?;
     }
-    Err(PointerError::InvalidEscape { offset: iter.pos })
+    out.try_push_str(rest)?;
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -768,17 +756,22 @@ enum Selector {
     Wildcard,
     Index(isize),
     Slice {
-        start: Option<isize>,
-        end: Option<isize>,
+        start: isize,
+        end: isize,
         step: isize,
     },
 }
 
 #[derive(Clone, Copy)]
 struct PathStep {
-    descendant: bool,
     selector: Selector,
+    descendant: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Selector>() == 32);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PathStep>() == 40);
 
 /// Evaluate a JSONPath expression over `root` within `limits`, returning matched value references.
 ///
@@ -1048,8 +1041,8 @@ fn normalize_slice_bound(bound: isize, len: i128) -> i128 {
 
 fn apply_slice<'a, A: Allocator>(
     items: &'a [Value<A>],
-    start: Option<isize>,
-    end: Option<isize>,
+    start: isize,
+    end: isize,
     step: isize,
     out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
@@ -1066,14 +1059,8 @@ fn apply_slice<'a, A: Allocator>(
     };
 
     if step > 0 {
-        let lower = match start {
-            Some(s) => normalize_slice_bound(s, len_i).clamp(0, len_i),
-            None => 0,
-        };
-        let upper = match end {
-            Some(e) => normalize_slice_bound(e, len_i).clamp(0, len_i),
-            None => len_i,
-        };
+        let lower = normalize_slice_bound(start, len_i).clamp(0, len_i);
+        let upper = normalize_slice_bound(end, len_i).clamp(0, len_i);
         let mut i = lower;
         while i < upper {
             tick_step(steps_used, limits.most_steps)?;
@@ -1085,14 +1072,8 @@ fn apply_slice<'a, A: Allocator>(
             i += step_i;
         }
     } else {
-        let upper = match start {
-            Some(s) => normalize_slice_bound(s, len_i).clamp(-1, len_i - 1),
-            None => len_i - 1,
-        };
-        let lower = match end {
-            Some(e) => normalize_slice_bound(e, len_i).clamp(-1, len_i - 1),
-            None => -1,
-        };
+        let upper = normalize_slice_bound(start, len_i).clamp(-1, len_i - 1);
+        let lower = normalize_slice_bound(end, len_i).clamp(-1, len_i - 1);
         let mut i = upper;
         while i > lower {
             tick_step(steps_used, limits.most_steps)?;
@@ -1403,7 +1384,10 @@ fn parse_index_or_slice(
                 return Err(PointerError::InvalidPathSyntax { offset: *pos });
             }
             *pos += 1;
-            Ok(Selector::Slice { start: first, end, step })
+            // Value is nonzero-sized, so every list length fits isize. After
+            // clipping, MAX reaches the far end and len + MIN is at most -1.
+            let (lo, hi) = if step < 0 { (isize::MAX, isize::MIN) } else { (0, isize::MAX) };
+            Ok(Selector::Slice { start: first.unwrap_or(lo), end: end.unwrap_or(hi), step })
         }
         Some(_) | None => Err(PointerError::InvalidPathSyntax { offset: *pos }),
     }
@@ -1760,6 +1744,19 @@ mod tests {
             assert_eq!(list.len(), 2);
             assert_eq!(list.first().and_then(|v| v.as_i64()), Some(10));
             assert_eq!(list.get(1).and_then(|v| v.as_i64()), Some(20));
+        }
+
+        // A missing reverse stop is before index zero, unlike an explicit -1.
+        for (path, count, first) in [
+            ("$.items[:]", 5, Some(0)),
+            ("$.items[::-1]", 5, Some(40)),
+            ("$.items[:-1:-1]", 0, None),
+            ("$.items[2::-2]", 2, Some(20)),
+            ("$.items[::0]", 0, None),
+        ] {
+            let hits = ok(query(&doc, path, PathLimits::SHIPPED, alloc));
+            assert_eq!(hits.len(), count);
+            assert_eq!(hits.first().and_then(|v| v.as_i64()), first);
         }
 
         // $['a.b']

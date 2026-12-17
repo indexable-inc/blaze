@@ -312,16 +312,21 @@ impl Show for PackRefused {
 
 #[derive(Clone, Copy)]
 struct Row {
+    data_at: u64,
+    /// Bytes appended so far while open, then the final stored size after compression.
+    stored_len: u64,
+    /// Declared size, checked against the appended bytes before compression.
+    raw_len: u64,
     path_at: u32,
     path_len: u16,
     mode: Mode,
     codec: Codec,
-    data_at: u64,
-    stored_len: u64,
-    raw_len: u64,
     /// The file's BLAKE3 over its uncompressed bytes, written when the file is sealed.
     blake3: [u8; 32],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Row>() == 64);
 
 /// Where a record's bytes go as it is made: the heap (a `Vec`, stored by `Put`) or a file's
 /// writable mapping ([`Fixed`], a reservation written in place). The strategy is this type
@@ -457,27 +462,33 @@ impl Drop for IndexBuffers<'_> {
     }
 }
 
+// Only the last row can accept bytes. A failed begin can leave every row sealed.
+enum Tail {
+    Sealed,
+    Open,
+}
+
 /// A record being made: files added in the archive's order, their bytes written straight into
 /// the record, compressed in place as each file closes, then [`Builder::finish`].
 pub struct Builder<'a, S: Sink = Vec<u8, Alloc<'a>>> {
-    kind: Kind,
-    source: [u8; 32],
     limits: Limits,
     index: IndexBuffers<'a>,
     /// Total uncompressed bytes across all files added so far (enforced against `limits.most_bytes`).
     raw_total: u64,
-    /// Number of leading rows already hashed, validated, and compressed in place.
-    sealed: usize,
-    /// Declared byte count for the single open row, checked before sealing.
-    declared_len: u64,
     encoder: Option<ZstdEncoder<Alloc<'a>>>,
     dict: Option<ZstdDict<Alloc<'a>>>,
     comp_buf: Vec<u8, Alloc<'a>>,
+    kind: Kind,
+    tail: Tail,
+    source: [u8; 32],
     /// Control plant: when `true`, trust wire-declared sizes without clamping to `limits.most_bytes`.
     size_from_wire_plant: bool,
     /// The record: its header's room, then the stored data so far.
     out: S,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Builder<'static>>() == 15368);
 
 impl<'a> Builder<'a> {
     /// Reserve up to 1 MiB from the caller's estimate, which may come from a gzip trailer.
@@ -526,8 +537,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             limits,
             index: IndexBuffers { rows: cap::Vec::new(), paths: cap::Vec::new(), alloc },
             raw_total: 0,
-            sealed: 0,
-            declared_len: 0,
+            tail: Tail::Sealed,
             encoder: None,
             dict: None,
             comp_buf: Vec::new_in(alloc),
@@ -543,17 +553,12 @@ impl<'a, S: Sink> Builder<'a, S> {
     /// Hashes, validates symlink containment, and compresses the most recently added file in place
     /// if not already sealed. Compressed bytes are only kept when strictly smaller than raw bytes.
     fn seal_last_file(&mut self) -> Result<(), PackRefused> {
-        if self.sealed >= self.index.rows.len() {
+        if matches!(self.tail, Tail::Sealed) {
             return Ok(());
         }
-        let idx = self.index.rows.len().saturating_sub(1);
-        let (path_at, path_len, mode, data_at, raw_len) = {
-            let Some(row) = self.index.rows.get(idx) else {
-                return Ok(());
-            };
-            (row.path_at, row.path_len, row.mode, row.data_at, row.raw_len)
-        };
-        if raw_len != self.declared_len {
+        let row = self.index.rows.last_mut().ok_or(PackRefused::Form { why: "missing open row" })?;
+        let Row { path_at, path_len, mode, data_at, raw_len, .. } = *row;
+        if row.stored_len != raw_len {
             return Err(PackRefused::Form { why: "file shorter than declared" });
         }
         let start = HEADER
@@ -614,12 +619,10 @@ impl<'a, S: Sink> Builder<'a, S> {
             }
         }
 
-        if let Some(row) = self.index.rows.get_mut(idx) {
-            row.blake3 = blake3;
-            row.codec = codec;
-            row.stored_len = stored_len;
-        }
-        self.sealed = self.index.rows.len();
+        row.blake3 = blake3;
+        row.codec = codec;
+        row.stored_len = stored_len;
+        self.tail = Tail::Sealed;
         Ok(())
     }
 
@@ -665,35 +668,35 @@ impl<'a, S: Sink> Builder<'a, S> {
             codec: Codec::Raw,
             data_at: self.stored_data_len(),
             stored_len: 0,
-            raw_len: 0,
+            raw_len: size,
             blake3: [0; 32],
         };
         with alloc = self.index.alloc {
             self.index.paths.extend_from_slice(path.as_bytes());
             self.index.rows.push(row);
         }
-        self.declared_len = size;
+        self.tail = Tail::Open;
         Ok(())
     }
 
     /// The next bytes of the file begun last.
     pub fn append(&mut self, bytes: &[u8]) -> Result<(), PackRefused> {
         // A failed begin may already have sealed and compressed the preceding row.
-        let Some(row) = self.index.rows.get_mut(self.sealed) else {
+        if matches!(self.tail, Tail::Sealed) {
             return Err(PackRefused::Form { why: "file bytes without an open file" });
-        };
+        }
+        let row = self.index.rows.last_mut().ok_or(PackRefused::Form { why: "missing open row" })?;
         let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let left = self.limits.most_bytes.saturating_sub(self.raw_total);
         if len_u64 > left {
             return Err(PackRefused::BytesOver { most: self.limits.most_bytes });
         }
-        if len_u64 > self.declared_len - row.raw_len {
+        if len_u64 > row.raw_len - row.stored_len {
             return Err(PackRefused::Form { why: "file longer than declared" });
         }
         self.out.room(bytes.len(), false)?;
         self.out.extend(bytes)?;
-        row.raw_len += len_u64;
-        row.stored_len = row.raw_len;
+        row.stored_len += len_u64;
         self.raw_total += len_u64;
         Ok(())
     }
@@ -715,10 +718,8 @@ impl<'a, S: Sink> Builder<'a, S> {
         self.begin_with_room(path, mode, size, size_usize)?;
         let at = self.out.len();
         self.out.zeros(size_usize)?;
-        if let Some(row) = self.index.rows.last_mut() {
-            row.raw_len = size;
-            row.stored_len = size;
-        }
+        let row = self.index.rows.last_mut().ok_or(PackRefused::Form { why: "missing open row" })?;
+        row.stored_len = size;
         self.raw_total = self.raw_total.saturating_add(size);
         self.out.bytes_mut().get_mut(at..).ok_or(PackRefused::Form { why: "slot outside buffer" })
     }
@@ -844,15 +845,16 @@ fn check_link(path: &str, target: &[u8], most: u16) -> Result<(), PackRefused> {
 #[derive(Clone, Copy)]
 pub struct PackView<'b> {
     bytes: &'b [u8],
-    kind: Kind,
     source: &'b [u8; 32],
     tree: &'b [u8; 32],
-    n: usize,
     paths_at: usize,
     rows_at: usize,
-    data_len: u64,
     raw_total: u64,
+    kind: Kind,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PackView<'static>>() == 64);
 
 /// Zero-copy metadata and stored payload slice for one file of a record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1050,7 +1052,7 @@ impl<'b> PackView<'b> {
         };
         let mut balance = LtHash16::ZERO;
         let mut pending = (0, 0);
-        for at in 0..view.n {
+        for at in 0..view.len() {
             let row = view.row(at)?;
             let start = (u64::from(row.path_at), row.data_at);
             if start != pending {
@@ -1075,7 +1077,7 @@ impl<'b> PackView<'b> {
                 len: entry.raw_len,
             });
         }
-        let end = ((view.rows_at - view.paths_at).widen_to::<u64>(), view.data_len);
+        let end = ((view.rows_at - view.paths_at).widen_to::<u64>(), view.data_len());
         if end != pending {
             balance.replace_item(&boundary(pending), &boundary(end));
         }
@@ -1165,10 +1167,9 @@ impl<'b> PackView<'b> {
         }
         let data_usize = usize::try_from(data).map_err(|cause| PackRefused::Integer { field: "data length", cause })?;
         let paths_usize = usize::try_from(paths).map_err(|cause| PackRefused::Integer { field: "paths length", cause })?;
-        let n_usize = usize::try_from(n).map_err(|cause| PackRefused::Integer { field: "file count", cause })?;
         let paths_at = HEADER.checked_add(data_usize).ok_or(form("lengths overflow"))?;
         let rows_at = paths_at.checked_add(paths_usize).ok_or(form("lengths overflow"))?;
-        Ok(PackView { bytes, kind, source, tree, n: n_usize, paths_at, rows_at, data_len: data, raw_total: 0 })
+        Ok(PackView { bytes, kind, source, tree, paths_at, rows_at, raw_total: 0 })
     }
 
     fn rows_checked(mut self) -> Result<Self, PackRefused> {
@@ -1177,13 +1178,14 @@ impl<'b> PackView<'b> {
         // Bound cumulative work before touching variable-length ranges. Individual
         // in-bounds checks alone allow repeated references to amplify a tiny record.
         let mut paths_left = paths;
-        let mut data_left = self.data_len;
+        let data_len = self.data_len();
+        let mut data_left = data_len;
         let mut last: Option<&str> = None;
-        for at in 0..self.n {
+        for at in 0..self.len() {
             let row = self.row(at)?;
             let codec = row.codec;
             if u64::from(row.path_at) + u64::from(row.path_len) > paths
-                || row.data_at.checked_add(row.stored_len).map_or(true, |end| end > self.data_len)
+                || row.data_at.checked_add(row.stored_len).map_or(true, |end| end > data_len)
             {
                 return Err(form("a row outside its record"));
             }
@@ -1226,7 +1228,7 @@ impl<'b> PackView<'b> {
     }
 
     fn row(&self, at: usize) -> Result<Row, PackRefused> {
-        if at >= self.n {
+        if at >= self.len() {
             return Err(PackRefused::Form { why: "file index outside record" });
         }
         let short = || PackRefused::Form { why: "a row outside its record" };
@@ -1273,11 +1275,12 @@ impl<'b> PackView<'b> {
     }
 
     pub fn len(&self) -> usize {
-        self.n
+        // form checked the exact record size, including the footer and all fixed-width rows.
+        (self.bytes.len() - FOOTER - self.rows_at) / ROW
     }
 
     pub fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
     }
 
     // Rows and path byte ranges were checked at open. Binary searches compare bytes
@@ -1329,12 +1332,12 @@ impl<'b> PackView<'b> {
 
     /// Zero-copy metadata iterator over every file in path order (never decompresses payloads).
     pub fn entries(&self) -> impl Iterator<Item = FileEntry<'b>> + '_ {
-        (0..self.n).map(|at| self.entry(at))
+        (0..self.len()).map(|at| self.entry(at))
     }
 
     /// Zero-copy index lookup of `path` by binary search (never decompresses payload).
     pub fn find_index(&self, path: &str) -> Option<usize> {
-        let Ok(index) = self.find_index_before(path, self.n) else { return None };
+        let Ok(index) = self.find_index_before(path, self.len()) else { return None };
         index
     }
 
@@ -1355,7 +1358,7 @@ impl<'b> PackView<'b> {
         // Only rows sharing path[..start] remain. Comparing suffixes keeps the cost
         // O(path.len() * log n) even for thousands of one-byte components.
         let mut low = 0;
-        let mut high = self.n;
+        let mut high = self.len();
         let mut start = 0;
         for end in path.match_indices('/').map(|(i, _)| i).chain(core::iter::once(path.len())) {
             let component = path.as_bytes().get(start..end)?;
@@ -1467,7 +1470,7 @@ impl<'b> PackView<'b> {
 
     /// Stored payload bytes across all files (compressed + raw).
     pub fn data_len(&self) -> u64 {
-        self.data_len
+        (self.paths_at - HEADER).widen_to::<u64>()
     }
 
     /// Sum of uncompressed lengths across all files.
@@ -1683,6 +1686,24 @@ mod bl_source_tests {
         entry.codec = super::Codec::Zstd;
         entry.raw_len = u64::from(u16::MAX) + 1;
         assert!(matches!(entry.read_in(alloc), Err(PackRefused::PathOver { most: u16::MAX })));
+    }
+
+    #[test]
+    fn short_open_row_can_resume_after_a_refused_begin() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.begin("a", Mode::File, 2), "begin");
+        must_ok(builder.append(b"x"), "first byte");
+        assert!(matches!(builder.begin("b", Mode::File, 1), Err(PackRefused::Form { .. })));
+        assert!(matches!(builder.append(b"yz"), Err(PackRefused::Form { .. })));
+        assert_eq!(builder.counts(), (1, 1));
+        must_ok(builder.append(b"y"), "last byte");
+        must_ok(builder.slot("b", Mode::File, 1), "slot").copy_from_slice(b"z");
+        let packed = must_ok(builder.finish(), "finish");
+        let view = must_ok(PackView::open(&packed), "valid pack");
+        assert_eq!((view.len(), view.data_len(), view.raw_data_len()), (2, 3, 3));
+        assert_eq!(view.entry(0).stored, b"xy");
+        assert_eq!(view.entry(1).stored, b"z");
     }
 
     #[test]

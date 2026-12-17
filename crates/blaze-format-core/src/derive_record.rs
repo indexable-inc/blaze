@@ -367,10 +367,13 @@ fn align_up(value: usize, align: usize, field: &'static str) -> Result<usize, De
 /// Verified preamble metadata returned by [`verify_preamble`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedPreamble {
+    pub payload_end: usize,
     pub flags: u32,
     pub has_digest: bool,
-    pub payload_end: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<VerifiedPreamble>() == 16);
 
 /// Writes the 56-byte canonical LE preamble into `out`.
 pub fn write_preamble(
@@ -460,7 +463,7 @@ pub fn verify_preamble(
     } else {
         bytes.len()
     };
-    Ok(VerifiedPreamble { flags, has_digest, payload_end })
+    Ok(VerifiedPreamble { payload_end, flags, has_digest })
 }
 
 /// Verifies the trailing 32-byte BLAKE3 content digest over `bytes[..payload_end]`.
@@ -618,10 +621,13 @@ pub trait SortedPodRow: PodRow {
 
 /// Zero-copy, bounds-checked view over a contiguous slice of [`PodRow`] elements inside a record.
 pub struct RowSlice<'b, R: PodRow> {
+    // Every constructor checks a nonzero wire size and an exact whole-row extent.
     bytes: &'b [u8],
-    count: usize,
     marker: PhantomData<fn() -> R>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowSlice<'static, u32>>() == 16);
 
 impl<'b, R: PodRow> Clone for RowSlice<'b, R> {
     #[inline]
@@ -635,7 +641,7 @@ impl<'b, R: PodRow> Copy for RowSlice<'b, R> {}
 impl<'b, R: PodRow> PartialEq for RowSlice<'b, R> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.bytes == other.bytes
+        self.bytes == other.bytes
     }
 }
 
@@ -644,7 +650,7 @@ impl<'b, R: PodRow> Eq for RowSlice<'b, R> {}
 impl<'b, R: PodRow> fmt::Debug for RowSlice<'b, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowSlice")
-            .field("count", &self.count)
+            .field("count", &self.len())
             .field("wire_size", &R::WIRE_SIZE)
             .finish()
     }
@@ -660,20 +666,20 @@ impl<'b, R: PodRow> RowSlice<'b, R> {
                 field, offset: 0, len: usize_to_u64(count),
             });
         }
-        validate_rows_if_needed::<R>(field, bytes, count)?;
-        Ok(RowSlice { bytes, count, marker: PhantomData })
+        validate_rows_if_needed::<R>(bytes)?;
+        Ok(RowSlice { bytes, marker: PhantomData })
     }
 
     /// Number of rows in O(1).
     #[inline]
     pub const fn len(&self) -> usize {
-        self.count
+        self.bytes.len() / R::WIRE_SIZE
     }
 
     /// Whether the row slice is empty.
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
+        self.bytes.is_empty()
     }
 
     /// Raw contiguous wire bytes of all rows in O(1).
@@ -685,9 +691,6 @@ impl<'b, R: PodRow> RowSlice<'b, R> {
     /// Returns the raw wire bytes of row `index` in O(1), or `None` if out of bounds.
     #[inline]
     pub fn row_bytes(&self, index: usize) -> Option<&'b [u8]> {
-        if index >= self.count {
-            return None;
-        }
         let start = index.checked_mul(R::WIRE_SIZE)?;
         let end = start.checked_add(R::WIRE_SIZE)?;
         self.bytes.get(start..end)
@@ -703,15 +706,17 @@ impl<'b, R: PodRow> RowSlice<'b, R> {
     /// Iterates over all rows with zero heap allocation.
     #[inline]
     pub const fn iter(&self) -> RowIter<'b, R> {
-        RowIter { rows: *self, next_index: 0 }
+        RowIter { rows: *self }
     }
 }
 
 /// Zero-allocation iterator over [`RowSlice`] or [`SortedRowSlice`].
 pub struct RowIter<'b, R: PodRow> {
     rows: RowSlice<'b, R>,
-    next_index: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowIter<'static, u32>>() == 16);
 
 impl<'b, R: PodRow> Clone for RowIter<'b, R> {
     #[inline]
@@ -727,14 +732,15 @@ impl<'b, R: PodRow> Iterator for RowIter<'b, R> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let row = self.rows.get(self.next_index)?;
-        self.next_index += 1;
+        let (raw, rest) = self.rows.bytes.split_at_checked(R::WIRE_SIZE)?;
+        let row = R::decode_row(raw)?;
+        self.rows.bytes = rest;
         Some(row)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.rows.count.saturating_sub(self.next_index);
+        let rem = self.rows.len();
         (rem, Some(rem))
     }
 }
@@ -755,6 +761,9 @@ impl<'b, R: PodRow> IntoIterator for RowSlice<'b, R> {
 pub struct SortedRowSlice<'b, R: SortedPodRow> {
     rows: RowSlice<'b, R>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SortedRowSlice<'static, u32>>() == 16);
 
 impl<'b, R: SortedPodRow> Clone for SortedRowSlice<'b, R> {
     #[inline]
@@ -777,7 +786,7 @@ impl<'b, R: SortedPodRow> Eq for SortedRowSlice<'b, R> {}
 impl<'b, R: SortedPodRow> fmt::Debug for SortedRowSlice<'b, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SortedRowSlice")
-            .field("count", &self.rows.count)
+            .field("count", &self.len())
             .field("wire_size", &R::WIRE_SIZE)
             .finish()
     }
@@ -843,7 +852,7 @@ impl<'b, R: SortedPodRow> SortedRowSlice<'b, R> {
     /// O(log N) binary search by canonical [`SortedPodRow::Key`] with zero heap allocation.
     pub fn binary_search_by_key(&self, target: &R::Key) -> Result<usize, usize> {
         let mut lo = 0usize;
-        let mut hi = self.rows.count;
+        let mut hi = self.rows.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let Some(raw) = self.rows.row_bytes(mid) else {
@@ -1278,7 +1287,7 @@ fn open_slice_full<'b>(
     payload_end: usize,
     elem_size: usize,
     elem_align: usize,
-) -> Result<(&'b [u8], usize), DeriveRecordError> {
+) -> Result<&'b [u8], DeriveRecordError> {
     check_row_layout(field, elem_size, elem_align)?;
     let (offset_u64, count_u64) = read_descriptor(field, bytes, header_cursor)?;
     let (Ok(offset), Ok(count)) = (usize::try_from(offset_u64), usize::try_from(count_u64)) else {
@@ -1309,7 +1318,7 @@ fn open_slice_full<'b>(
         .get(offset..end)
         .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
     *payload_cursor = end;
-    Ok((slice, count))
+    Ok(slice)
 }
 
 fn open_slice_o1<'b>(
@@ -1320,7 +1329,7 @@ fn open_slice_o1<'b>(
     payload_end: usize,
     elem_size: usize,
     elem_align: usize,
-) -> Result<(&'b [u8], usize), DeriveRecordError> {
+) -> Result<&'b [u8], DeriveRecordError> {
     check_row_layout(field, elem_size, elem_align)?;
     let (offset_u64, count_u64) = read_descriptor(field, bytes, header_cursor)?;
     let (Ok(offset), Ok(count)) = (usize::try_from(offset_u64), usize::try_from(count_u64)) else {
@@ -1341,10 +1350,9 @@ fn open_slice_o1<'b>(
     if end > payload_end {
         return Err(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 });
     }
-    let slice = bytes
+    bytes
         .get(offset..end)
-        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })?;
-    Ok((slice, count))
+        .ok_or(DeriveRecordError::InvalidRange { field, offset: offset_u64, len: count_u64 })
 }
 
 impl FieldSpec for Bytes {
@@ -1395,9 +1403,7 @@ impl FieldSpec for Bytes {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, _) =
-            open_slice_full(field, bytes, header_cursor, payload_cursor, payload_end, 1, 1)?;
-        Ok(slice)
+        open_slice_full(field, bytes, header_cursor, payload_cursor, payload_end, 1, 1)
     }
 
     fn open_segment_o1<'b>(
@@ -1407,8 +1413,7 @@ impl FieldSpec for Bytes {
         header_len: usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, _) = open_slice_o1(field, bytes, header_cursor, header_len, payload_end, 1, 1)?;
-        Ok(slice)
+        open_slice_o1(field, bytes, header_cursor, header_len, payload_end, 1, 1)
     }
 
     #[inline]
@@ -1469,7 +1474,7 @@ impl FieldSpec for Str {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, _) =
+        let slice =
             open_slice_full(field, bytes, header_cursor, payload_cursor, payload_end, 1, 1)?;
         let text = core::str::from_utf8(slice).map_err(|err| DeriveRecordError::InvalidUtf8 {
             field,
@@ -1485,7 +1490,7 @@ impl FieldSpec for Str {
         header_len: usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, _) = open_slice_o1(field, bytes, header_cursor, header_len, payload_end, 1, 1)?;
+        let slice = open_slice_o1(field, bytes, header_cursor, header_len, payload_end, 1, 1)?;
         Ok(StrField::Segment { field, bytes: slice })
     }
 
@@ -1539,27 +1544,12 @@ fn write_rows_payload<R: PodRow>(
     Ok(())
 }
 
-fn validate_rows_if_needed<R: PodRow>(
-    field: &'static str,
-    slice: &[u8],
-    count: usize,
-) -> Result<(), DeriveRecordError> {
+fn validate_rows_if_needed<R: PodRow>(slice: &[u8]) -> Result<(), DeriveRecordError> {
     if !R::NEEDS_ROW_VALIDATION {
         return Ok(());
     }
-    let mut idx = 0usize;
-    while idx < count {
-        let start = idx
-            .checked_mul(R::WIRE_SIZE)
-            .ok_or(DeriveRecordError::LengthOverflow { field })?;
-        let end = start
-            .checked_add(R::WIRE_SIZE)
-            .ok_or(DeriveRecordError::LengthOverflow { field })?;
-        let raw = slice
-            .get(start..end)
-            .ok_or(DeriveRecordError::Truncated { needed: end, actual: slice.len() })?;
+    for raw in slice.chunks_exact(R::WIRE_SIZE) {
         R::validate_row(raw)?;
-        idx += 1;
     }
     Ok(())
 }
@@ -1606,7 +1596,7 @@ impl<R: PodRow> FieldSpec for Rows<R> {
         payload_cursor: &mut usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, count) = open_slice_full(
+        let slice = open_slice_full(
             field,
             bytes,
             header_cursor,
@@ -1615,8 +1605,8 @@ impl<R: PodRow> FieldSpec for Rows<R> {
             R::WIRE_SIZE,
             R::ALIGN,
         )?;
-        validate_rows_if_needed::<R>(field, slice, count)?;
-        Ok(RowSlice { bytes: slice, count, marker: PhantomData })
+        validate_rows_if_needed::<R>(slice)?;
+        Ok(RowSlice { bytes: slice, marker: PhantomData })
     }
 
     fn open_segment_o1<'b>(
@@ -1626,7 +1616,7 @@ impl<R: PodRow> FieldSpec for Rows<R> {
         header_len: usize,
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError> {
-        let (slice, count) = open_slice_o1(
+        let slice = open_slice_o1(
             field,
             bytes,
             header_cursor,
@@ -1635,7 +1625,7 @@ impl<R: PodRow> FieldSpec for Rows<R> {
             R::WIRE_SIZE,
             R::ALIGN,
         )?;
-        Ok(RowSlice { bytes: slice, count, marker: PhantomData })
+        Ok(RowSlice { bytes: slice, marker: PhantomData })
     }
 
     #[inline]
@@ -2238,6 +2228,20 @@ mod tests {
             Err(DeriveRecordError::UnsortedRows { field: "rows", index: 1 })
         );
         assert_eq!(SortedRowSlice::<u8>::new(&[1, 1], 2).map(|rows| rows.iter().len()), Ok(2));
+    }
+
+    #[test]
+    fn row_iterator_tracks_remaining_whole_rows() -> Result<(), DeriveRecordError> {
+        let rows = super::SortedRowSlice::<u32>::new(&[1, 0, 0, 0, 2, 0, 0, 0], 2)?;
+        let mut iter = rows.iter();
+        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.next(), Some(1));
+        assert_eq!(iter.len(), 1);
+        assert_eq!(iter.next(), Some(2));
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next(), None);
+        assert_eq!(rows.len(), 2);
+        Ok(())
     }
 
     #[test]

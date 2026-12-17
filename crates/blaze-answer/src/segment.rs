@@ -147,8 +147,7 @@ fn reads_fit(bytes: &[u8], meta: u32, limit: u32) -> bool {
     if n == 0 || u64::from(base) + (1u64 << width) <= u64::from(limit) {
         return true;
     }
-    let Some(packed) = bytes.get(4..) else { return false };
-    base < limit && (0..n).all(|i| unpack(packed, i, 0, width) < limit - base)
+    base < limit && (0..n).all(|i| unpack(bytes, i, 0, width) < limit - base)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,13 +319,6 @@ fn column_layout<const N: usize>(head: usize, columns: &[(usize, usize)]) -> Opt
 #[derive(Clone, Copy)]
 pub struct DictView<'a> {
     bytes: &'a [u8],
-    pub(crate) first_task: u32,
-    pub(crate) tasks: u32,
-    task_words: usize,
-    pub(crate) first_cell: u32,
-    pub(crate) cells: u32,
-    cell_words: usize,
-    kinds: usize,
     subjects: usize,
     task_order: usize,
     task_filter: usize,
@@ -334,7 +326,14 @@ pub struct DictView<'a> {
     selectors: usize,
     cell_order: usize,
     cell_filter: usize,
+    pub(crate) first_task: u32,
+    pub(crate) tasks: u32,
+    pub(crate) first_cell: u32,
+    pub(crate) cells: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DictView<'static>>() == 88);
 
 impl<'a> DictView<'a> {
     pub(crate) fn open(bytes: &'a [u8], segment: u32) -> Result<DictView<'a>, AnswerError> {
@@ -372,9 +371,17 @@ impl<'a> DictView<'a> {
             }
         }
         Ok(DictView {
-            bytes, first_task, tasks, task_words: tw, first_cell, cells, cell_words: cw,
-            kinds, subjects, task_order, task_filter, definers, selectors, cell_order, cell_filter,
+            bytes, subjects, task_order, task_filter, definers, selectors, cell_order, cell_filter,
+            first_task, tasks, first_cell, cells,
         })
+    }
+
+    fn task_words(&self) -> usize {
+        (self.definers - self.task_filter) / 8
+    }
+
+    fn cell_words(&self) -> usize {
+        (self.bytes.len() - self.cell_filter) / 8
     }
 
     fn task_key(&self, local: usize) -> Option<(u8, &'a [u8])> {
@@ -382,7 +389,7 @@ impl<'a> DictView<'a> {
             return None;
         }
         let start = self.subjects + 32 * local;
-        Some((*self.bytes.get(self.kinds + local)?, self.bytes.get(start..start + 32)?))
+        Some((*self.bytes.get(DICT_HEAD + local)?, self.bytes.get(start..start + 32)?))
     }
 
     fn cell_key(&self, local: usize) -> Option<(u32, &'a [u8])> {
@@ -408,7 +415,7 @@ impl<'a> DictView<'a> {
     /// The id of `name`, when this segment gave it.
     pub(crate) fn find_task(&self, name: &Name) -> Option<TaskId> {
         let key = (name.kind.wire_byte(), name.subject.0.as_slice());
-        if !filter_has(self.bytes, self.task_filter, self.task_words, task_hash(key.0, key.1)) {
+        if !filter_has(self.bytes, self.task_filter, self.task_words(), task_hash(key.0, key.1)) {
             return None;
         }
         let n = self.tasks.to_usize();
@@ -428,7 +435,7 @@ impl<'a> DictView<'a> {
     /// The number of `(definer, cell)`, when this segment gave it.
     pub(crate) fn find_cell(&self, definer: TaskId, cell: &Cell) -> Option<CellNo> {
         let key = (definer.0, cell.0.as_slice());
-        if !filter_has(self.bytes, self.cell_filter, self.cell_words, cell_hash(key.0, key.1)) {
+        if !filter_has(self.bytes, self.cell_filter, self.cell_words(), cell_hash(key.0, key.1)) {
             return None;
         }
         let m = self.cells.to_usize();
@@ -450,13 +457,13 @@ impl<'a> DictView<'a> {
         let cells = self.cells.to_usize();
         for local in 0..tasks {
             let (kind, subject) = self.task_key(local).ok_or(AnswerError::Bounds { segment, section: "task key", at: local })?;
-            if !filter_has(self.bytes, self.task_filter, self.task_words, task_hash(kind, subject)) {
+            if !filter_has(self.bytes, self.task_filter, self.task_words(), task_hash(kind, subject)) {
                 return Err(AnswerError::FilterMissing { segment, section: "task", at: local });
             }
         }
         for local in 0..cells {
             let (definer, selector) = self.cell_key(local).ok_or(AnswerError::Bounds { segment, section: "cell key", at: local })?;
-            if !filter_has(self.bytes, self.cell_filter, self.cell_words, cell_hash(definer, selector)) {
+            if !filter_has(self.bytes, self.cell_filter, self.cell_words(), cell_hash(definer, selector)) {
                 return Err(AnswerError::FilterMissing { segment, section: "cell", at: local });
             }
         }
@@ -509,24 +516,33 @@ pub(crate) fn valid_flags(flags: Flags, reads: usize, defines: usize) -> bool {
 /// A row's fixed and cold fields, as a builder takes them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct RowHead {
-    pub(crate) task: u32,
-    pub(crate) key: [u8; 32],
-    pub(crate) out: [u8; 32],
     pub(crate) serial: u64,
+    pub(crate) task: u32,
     pub(crate) file: u32,
+    pub(crate) findings: u32,
+    pub(crate) wave: u16,
     pub(crate) stage: u8,
     pub(crate) flags: u8,
-    pub(crate) wave: u16,
+    pub(crate) key: [u8; 32],
+    pub(crate) out: [u8; 32],
     pub(crate) source: [u8; 32],
-    pub(crate) findings: u32,
     pub(crate) record: [u8; 32],
 }
 
 struct RowRec {
     head: RowHead,
-    meta: u32,
-    reads: (usize, usize),
+    reads_at: usize,
     defines: (usize, usize),
+    meta: u32,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowRec>() == 184);
+
+impl RowRec {
+    fn read_bytes(&self) -> usize {
+        4 + packed_bytes(row_read_count(self.meta), self.meta >> 24)
+    }
 }
 
 /// A segment's rows and tombstones before they are written, in any order.
@@ -563,7 +579,7 @@ impl RowsBuilder {
         self.reads.extend_from_slice(reads);
         let d0 = self.defines.len();
         self.defines.extend_from_iter(defines);
-        self.recs.push(RowRec { head, meta, reads: (r0, self.reads.len()), defines: (d0, self.defines.len()) });
+        self.recs.push(RowRec { head, reads_at: r0, defines: (d0, self.defines.len()), meta });
     }
 
     pub(crate) fn tomb(&mut self, task: TaskId) using alloc: Alloc<'_> {
@@ -583,11 +599,11 @@ impl RowsBuilder {
         }
         self.recs.sort_unstable_by_key(|rec| rec.head.task);
         self.tombs.sort_unstable();
-        let at = rows_layout(n, t, r, d).ok_or(AnswerError::Cap {
+        let (_, size) = rows_layout(n, t, r, d).ok_or(AnswerError::Cap {
             what: "row segment bytes",
             cap: len64(usize::MAX >> 1),
         })?;
-        let mut out = LinearGuard::new(Vec::with_capacity(at.end), |v: Vec<u8>| v.drop_with(alloc));
+        let mut out = LinearGuard::new(Vec::with_capacity(size), |v: Vec<u8>| v.drop_with(alloc));
         put_head(&mut out, SegmentKind::Rows, serial);
         let row_count = u32::from_usize(n).ok_or(size_cap)?;
         let tomb_count = u32::from_usize(t).ok_or(size_cap)?;
@@ -621,7 +637,7 @@ impl RowsBuilder {
         let mut offset = 0usize;
         for rec in recs.iter() {
             put_u32(&mut out, u32::from_usize(offset).ok_or(size_cap)?);
-            offset += rec.reads.1 - rec.reads.0;
+            offset += rec.read_bytes();
         }
         for rec in recs.iter() {
             put_u32(&mut out, rec.meta);
@@ -644,8 +660,8 @@ impl RowsBuilder {
             put_u32(&mut out, *tomb);
         }
         for rec in recs.iter() {
-            let reads = self.reads.as_slice().get(rec.reads.0..rec.reads.1)
-                .ok_or(AnswerError::Bounds { segment: crate::ROOT, section: "reads", at: rec.reads.0 })?;
+            let reads = self.reads.as_slice().get(rec.reads_at..rec.reads_at + rec.read_bytes())
+                .ok_or(AnswerError::Bounds { segment: crate::ROOT, section: "reads", at: rec.reads_at })?;
             out.extend_from_slice(reads);
         }
         for rec in recs.iter() {
@@ -664,7 +680,6 @@ impl RowsBuilder {
 
 #[derive(Clone, Copy)]
 struct RowsLayout {
-    task: usize,
     key: usize,
     out: usize,
     serial: usize,
@@ -680,22 +695,25 @@ struct RowsLayout {
     reads: usize,
     def_cell: usize,
     def_digest: usize,
-    end: usize,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowsLayout>() == 120);
+
 /// Where each rows column starts, and the end (the column order of lib.rs, "The form").
-fn rows_layout(n: usize, t: usize, r: usize, d: usize) -> Option<RowsLayout> {
+fn rows_layout(n: usize, t: usize, r: usize, d: usize) -> Option<(RowsLayout, usize)> {
     let [
-        task, key, out, serial, file, phase, reads_at, reads_meta, defines_end,
+        _, key, out, serial, file, phase, reads_at, reads_meta, defines_end,
         source, findings, record, tomb, reads, def_cell, def_digest, end,
     ] = column_layout::<17>(ROWS_HEAD, &[
         (n, 4), (n, 32), (n, 32), (n, 8), (n, 4), (n, 4), (n, 4), (n, 4),
         (n, 4), (n, 32), (n, 4), (n, 32), (t, 4), (r, 1), (d, 4), (d, DIGEST_BYTES),
     ])?;
-    Some(RowsLayout {
-        task, key, out, serial, file, phase, reads_at, reads_meta, defines_end,
-        source, findings, record, tomb, reads, def_cell, def_digest, end,
-    })
+    let layout = RowsLayout {
+        key, out, serial, file, phase, reads_at, reads_meta, defines_end,
+        source, findings, record, tomb, reads, def_cell, def_digest,
+    };
+    Some((layout, end))
 }
 
 /// One rows segment read in place: rows sorted by task, the tasks it retired, the read lists and
@@ -703,12 +721,12 @@ fn rows_layout(n: usize, t: usize, r: usize, d: usize) -> Option<RowsLayout> {
 #[derive(Clone, Copy)]
 pub struct RowsView<'a> {
     bytes: &'a [u8],
-    n: usize,
-    t: usize,
-    r: usize,
     read_count: usize,
     at: RowsLayout,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowsView<'static>>() == 144);
 
 /// Where a rows segment's bytes go, for the size test and the profile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -730,8 +748,8 @@ impl<'a> RowsView<'a> {
         if n > MAX_ROWS_PER_SEGMENT || t > MAX_ROWS_PER_SEGMENT {
             return Err(AnswerError::Cap { what: "rows a segment", cap: len64(MAX_ROWS_PER_SEGMENT) });
         }
-        let at = rows_layout(n, t, r, d).ok_or(AnswerError::SegmentSize { segment, section: "columns" })?;
-        if at.end != bytes.len() {
+        let (at, end) = rows_layout(n, t, r, d).ok_or(AnswerError::SegmentSize { segment, section: "columns" })?;
+        if end != bytes.len() {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
         let mut read_end = 0usize;
@@ -775,54 +793,62 @@ impl<'a> RowsView<'a> {
         if read_end != r || last_define != d {
             return Err(AnswerError::SegmentSize { segment, section: "row lists" });
         }
-        Ok(RowsView { bytes, n, t, r, read_count, at })
+        Ok(RowsView { bytes, read_count, at })
     }
 
     pub fn len(&self) -> usize {
-        self.n
+        (self.at.key - ROWS_HEAD) / 4
     }
 
     pub fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
+    }
+
+    fn tomb_count(&self) -> usize {
+        (self.at.reads - self.at.tomb) / 4
+    }
+
+    fn read_bytes(&self) -> usize {
+        self.at.def_cell - self.at.reads
     }
 
     /// The index of `task`'s row here.
     pub(crate) fn find(&self, task: TaskId) -> Option<usize> {
-        search_u32(self.bytes, self.at.task, self.n, task.0).ok()
+        search_u32(self.bytes, ROWS_HEAD, self.len(), task.0).ok()
     }
 
     /// Whether this segment retired `task`.
     pub(crate) fn retires(&self, task: TaskId) -> bool {
-        search_u32(self.bytes, self.at.tomb, self.t, task.0).is_ok()
+        search_u32(self.bytes, self.at.tomb, self.tomb_count(), task.0).is_ok()
     }
 
     pub(crate) fn row(&self, i: usize) -> Option<RowView<'_>> {
-        if i >= self.n {
+        if i >= self.len() {
             return None;
         }
         let at = self.at.reads_at + 4 * i;
         let start = count(self.bytes, at);
-        let end = if i + 1 < self.n { count(self.bytes, at + 4) } else { self.r };
+        let end = if i + 1 < self.len() { count(self.bytes, at + 4) } else { self.read_bytes() };
         let reads = self.bytes.get(self.at.reads + start..self.at.reads + end)?;
-        let packed = reads.get(4..)?;
-        Some(RowView { seg: self, i, reads, packed })
+        Some(RowView { seg: self, i, reads })
     }
 
     pub fn bytes(&self) -> RowsBytes {
         RowsBytes {
-            rows: self.n,
-            fixed: self.at.source - self.at.task,
+            rows: self.len(),
+            fixed: self.at.source - ROWS_HEAD,
             cold: self.at.tomb - self.at.source,
-            reads: self.r,
+            reads: self.read_bytes(),
             read_count: self.read_count,
-            defines: self.at.end - self.at.def_cell,
+            defines: self.bytes.len() - self.at.def_cell,
             define_count: (self.at.def_digest - self.at.def_cell) / 4,
             tombs: self.at.reads - self.at.tomb,
         }
     }
 
     pub(crate) fn verify(&self, segment: u32, tasks: u32, cells: u32) -> Result<(), AnswerError> {
-        for i in 0..self.t {
+        let tombs = self.tomb_count();
+        for i in 0..tombs {
             let task = u32_at(self.bytes, self.at.tomb + 4 * i);
             if task >= tasks {
                 return Err(AnswerError::Bounds { segment, section: "tombs", at: i });
@@ -832,19 +858,19 @@ impl<'a> RowsView<'a> {
             }
         }
         let mut tomb = 0;
-        for i in 0..self.n {
+        for i in 0..self.len() {
             let row = self.row(i).ok_or(AnswerError::Bounds { segment, section: "reads", at: i })?;
             let task = row.task();
             if task.0 >= tasks || row.file().0 >= tasks {
                 return Err(AnswerError::Bounds { segment, section: "row task or file", at: i });
             }
-            if i > 0 && u32_at(self.bytes, self.at.task + 4 * (i - 1)) >= task.0 {
+            if i > 0 && u32_at(self.bytes, ROWS_HEAD + 4 * (i - 1)) >= task.0 {
                 return Err(AnswerError::Unsorted { segment, section: "rows", at: i });
             }
-            while tomb < self.t && u32_at(self.bytes, self.at.tomb + 4 * tomb) < task.0 {
+            while tomb < tombs && u32_at(self.bytes, self.at.tomb + 4 * tomb) < task.0 {
                 tomb += 1;
             }
-            if tomb < self.t && u32_at(self.bytes, self.at.tomb + 4 * tomb) == task.0 {
+            if tomb < tombs && u32_at(self.bytes, self.at.tomb + 4 * tomb) == task.0 {
                 return Err(AnswerError::TwoValues { task });
             }
             if !reads_fit(row.reads, row.meta(), cells) {
@@ -871,9 +897,11 @@ impl<'a> RowsView<'a> {
 pub struct RowView<'v> {
     seg: &'v RowsView<'v>,
     reads: &'v [u8],
-    packed: &'v [u8],
     i: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowView<'static>>() == 32);
 
 impl<'v> RowView<'v> {
     fn field(&self, column_start: usize, width: usize) -> usize {
@@ -881,7 +909,7 @@ impl<'v> RowView<'v> {
     }
 
     pub fn task(&self) -> TaskId {
-        TaskId(u32_at(self.seg.bytes, self.field(self.seg.at.task, 4)))
+        TaskId(u32_at(self.seg.bytes, self.field(ROWS_HEAD, 4)))
     }
 
     /// The task's key: its kind's tool, its name and its source.
@@ -946,7 +974,7 @@ impl<'v> RowView<'v> {
 
     /// The cells it read, in the order it read them (a cell read twice is listed twice).
     pub fn reads(&self) -> Reads<'v> {
-        Reads { packed: self.packed, base: u32_at(self.reads, 0), width: self.meta() >> 24, i: 0, n: self.read_count() }
+        Reads { list: self.reads, i: 0, base: u32_at(self.reads, 0), meta: self.meta() }
     }
 
     /// The read list as stored (its count and width, its base and bits): copied whole by
@@ -993,27 +1021,30 @@ impl<'v> RowView<'v> {
 /// A row's reads, unpacked one at a time in read order.
 #[derive(Clone)]
 pub struct Reads<'v> {
-    packed: &'v [u8],
-    base: u32,
-    width: u32,
+    list: &'v [u8],
     i: usize,
-    n: usize,
+    base: u32,
+    meta: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reads<'static>>() == 32);
 
 impl Iterator for Reads<'_> {
     type Item = CellNo;
 
     fn next(&mut self) -> Option<CellNo> {
-        if self.i == self.n {
+        if self.i == row_read_count(self.meta) {
             return None;
         }
-        let cell = unpack(self.packed, self.i, self.base, self.width);
+        let cell = unpack(self.list, self.i, self.base, self.meta >> 24);
         self.i += 1;
         Some(CellNo(cell))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.n - self.i, Some(self.n - self.i))
+        let remaining = row_read_count(self.meta) - self.i;
+        (remaining, Some(remaining))
     }
 }
 
@@ -1045,8 +1076,10 @@ pub(crate) fn encode_cells(kind: SegmentKind, moved: &[(u32, u64)], serial: Seri
 #[derive(Clone, Copy)]
 pub struct CellsView<'a> {
     bytes: &'a [u8],
-    n: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CellsView<'static>>() == 16);
 
 impl<'a> CellsView<'a> {
     pub(crate) fn open(bytes: &'a [u8], kind: SegmentKind, segment: u32) -> Result<CellsView<'a>, AnswerError> {
@@ -1055,7 +1088,7 @@ impl<'a> CellsView<'a> {
         if n.checked_mul(12).and_then(|size| size.checked_add(CELLS_HEAD)) != Some(bytes.len()) {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
-        let cells = CellsView { bytes, n };
+        let cells = CellsView { bytes };
         for (i, (_, moved)) in cells.all().enumerate() {
             if moved.0 == 0 || moved > serial {
                 return Err(AnswerError::Bounds { segment, section: "cell movement serial", at: i });
@@ -1064,18 +1097,24 @@ impl<'a> CellsView<'a> {
         Ok(cells)
     }
 
+    fn len(&self) -> usize {
+        (self.bytes.len() - CELLS_HEAD) / 12
+    }
+
     pub(crate) fn find(&self, cell: CellNo) -> Option<Serial> {
-        let i = search_u32(self.bytes, CELLS_HEAD, self.n, cell.0).ok()?;
-        Some(Serial(u64_at(self.bytes, CELLS_HEAD + 4 * self.n + 8 * i)))
+        let n = self.len();
+        let i = search_u32(self.bytes, CELLS_HEAD, n, cell.0).ok()?;
+        Some(Serial(u64_at(self.bytes, CELLS_HEAD + 4 * n + 8 * i)))
     }
 
     /// Every (cell, serial), ascending by cell.
     pub(crate) fn all(&self) -> impl Iterator<Item = (CellNo, Serial)> + '_ {
-        (0..self.n).map(move |i| (CellNo(u32_at(self.bytes, CELLS_HEAD + 4 * i)), Serial(u64_at(self.bytes, CELLS_HEAD + 4 * self.n + 8 * i))))
+        let n = self.len();
+        (0..n).map(move |i| (CellNo(u32_at(self.bytes, CELLS_HEAD + 4 * i)), Serial(u64_at(self.bytes, CELLS_HEAD + 4 * n + 8 * i))))
     }
 
     pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        for i in 1..self.n {
+        for i in 1..self.len() {
             if u32_at(self.bytes, CELLS_HEAD + 4 * (i - 1)) >= u32_at(self.bytes, CELLS_HEAD + 4 * i) {
                 return Err(AnswerError::Unsorted { segment, section: "cells", at: i });
             }
@@ -1293,8 +1332,10 @@ pub(crate) fn encode_owed(tasks: &[u32], serial: Serial) -> Result<Vec<u8>, Answ
 #[derive(Clone, Copy)]
 pub struct OwedView<'a> {
     bytes: &'a [u8],
-    n: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<OwedView<'static>>() == 16);
 
 impl<'a> OwedView<'a> {
     pub(crate) fn open(bytes: &'a [u8], segment: u32) -> Result<OwedView<'a>, AnswerError> {
@@ -1303,19 +1344,23 @@ impl<'a> OwedView<'a> {
         if n.checked_mul(4).and_then(|size| size.checked_add(IDS_HEAD)) != Some(bytes.len()) {
             return Err(AnswerError::SegmentSize { segment, section: "owed tasks" });
         }
-        Ok(OwedView { bytes, n })
+        Ok(OwedView { bytes })
+    }
+
+    fn len(&self) -> usize {
+        (self.bytes.len() - IDS_HEAD) / 4
     }
 
     pub(crate) fn contains(&self, task: TaskId) -> bool {
-        search_u32(self.bytes, IDS_HEAD, self.n, task.0).is_ok()
+        search_u32(self.bytes, IDS_HEAD, self.len(), task.0).is_ok()
     }
 
     pub(crate) fn all(&self) -> impl Iterator<Item = TaskId> + '_ {
-        (0..self.n).map(move |i| TaskId(u32_at(self.bytes, IDS_HEAD + 4 * i)))
+        (0..self.len()).map(move |i| TaskId(u32_at(self.bytes, IDS_HEAD + 4 * i)))
     }
 
     pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        for i in 1..self.n {
+        for i in 1..self.len() {
             if u32_at(self.bytes, IDS_HEAD + 4 * (i - 1)) >= u32_at(self.bytes, IDS_HEAD + 4 * i) {
                 return Err(AnswerError::Unsorted { segment, section: "owed tasks", at: i });
             }
@@ -1366,10 +1411,17 @@ mod tests {
         bytes[16] = 1;
         bytes[HEAD] = 1;
         bytes[HEAD + 8] = 5;
-        let at = must_some(rows_layout(1, 0, 5, 0), "row layout with reads");
+        let (at, _) = must_some(rows_layout(1, 0, 5, 0), "row layout with reads");
         bytes[at.reads_meta..at.reads_meta + 4].copy_from_slice(&[2, 0, 0, 1]);
         bytes[at.reads + 4] = 2; // reads 0, 1
-        assert!(RowsView::open(&bytes, 0).is_ok());
+        let rows = must_ok(RowsView::open(&bytes, 0), "packed row");
+        let row = must_some(rows.row(0), "first row");
+        let mut reads = row.reads();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads.next(), Some(crate::CellNo(0)));
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads.next(), Some(crate::CellNo(1)));
+        assert_eq!(reads.next(), None);
         bytes[at.reads + 4] |= 4;
         assert!(RowsView::open(&bytes, 0).is_err());
         bytes[at.reads + 4] = 2;
@@ -1389,7 +1441,7 @@ mod tests {
         bytes[HEAD] = 1;
         bytes[HEAD + 8] = 4;
         bytes[HEAD + 12] = 1;
-        let at = must_some(rows_layout(1, 0, 4, 1), "row layout with a definition");
+        let (at, _) = must_some(rows_layout(1, 0, 4, 1), "row layout with a definition");
         bytes[at.defines_end] = 1;
         bytes[at.def_digest] = 1;
         assert!(RowsView::open(&bytes, 0).is_ok());

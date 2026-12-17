@@ -6,6 +6,19 @@
   "last_pr": 3932,
   "fixed": [
     {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Compact CEGAR, size-change termination, stuttering and symbolic validation records.",
+      "mechanism": "Track BFS depth once per FIFO layer. Derive matrix length from checked arities and store compact offsets and order indices. Use one-based nonzero parent, dependency and symbolic IDs. Bound pending counts by charged work and use StateId in the ready queue and dependency list.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/sct.rs",
+        "crates/blaze-formal/src/stutter.rs",
+        "crates/blaze-formal/src/tv.rs"
+      ]
+    },
+    {
       "pr": 3910,
       "lane": "H35",
       "severity": "P0",
@@ -113,6 +126,7 @@
     "notes": "Self-contained #![no_std] formal verification analyses (octagon, SCT, TV, CEGAR, rely-guarantee, stuttering simulation) over blaze-own; clean after H35 (#3910) and H76 BrandedAlloc::scope migration + formal/verify/tool-prove/qtt seam audit (#3932)."
   },
   "conclusions": [
+    "H546 Default 64-bit rustc layout estimates in bytes. BfsNode 24 to 16, GraphHeader 24 to 12, graph order entry 8 to 4, RankNode 32 to 12, dependency 24 to 8, ready entry 8 to 2, Option<SymId> 8 to 4 and GuardedUb 20 to 16 bytes. SymNode and LinearTerm stay at 16. No targeted macro calls found. Public APIs and stored formats are unchanged. Static review only. No builds or tests ran.",
     "Octagon, SCT, TV, CEGAR, rely-guarantee, and stuttering simulation analyses fail closed on overflow, malformed SSA, incomplete prefixes, and bound exhaustion (#3910).",
     "All 11 BrandedAlloc::new call sites in blaze-formal are migrated to sound generative BrandedAlloc::scope, and all 8 formal hash domains are verified distinct from blaze-verify's 15 domains (#3932).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932).",
