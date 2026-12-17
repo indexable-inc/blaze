@@ -46,6 +46,15 @@ impl From<AllocFailure> for ClothError {
     }
 }
 
+/// TryFromIntError carries only the fact of overflow. Keep the field-specific diagnostic.
+#[inline]
+fn checked_int<T, E>(value: impl TryInto<T, Error = core::num::TryFromIntError>, overflow: E) -> Result<T, E> {
+    match value.try_into() {
+        Ok(n) => Ok(n),
+        Err(_) => Err(overflow),
+    }
+}
+
 /// Keep the grant live for cleanup even when a fallible operation returns early.
 /// Nested scratch columns each release their own elements and backing storage.
 struct Scratch<'a, T> {

@@ -107,6 +107,27 @@
         "crates/blaze-cad-mesh/src/vecs.rs",
         "crates/blaze-cad-mesh/src/weld.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Replace five local macros and make conversion and search failures explicit.",
+      "mechanism": "Use explicit From implementations for allocation failures, a traversal closure, typed clipping buffers and plain Rust tests. Check numeric conversions and handle search failures at their call sites.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/lib.rs",
+        "crates/blaze-cad-mesh/src/lod.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/quant.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/tests.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs"
+      ]
     }
   ],
   "open": [
@@ -139,6 +160,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 (P2) Replaced three as_flattened length calls. cache.rs reuses the adjacency length and vecs.rs counts three corners per triangle. In contour.rs and decompose.rs, sort_unstable_by replaces median selection with the same center and ID comparisons. The zone index stores the median and the decomposition index splits at it. Static review only. No builds or tests ran.",
     "H326 reviewed all six safe-by-default rules. Replaced panicking accessors, indexing and casts with checked columns, bounded conversions and explicit invalid-input results. Bounded zone reservations and hierarchy depth. Meshed::verified retains a copy of the original checked geometry for an unverified replacement, while try_verified returns None. Static review only, no builds or tests.",
-    "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran."
+    "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
+    "H364 reviewed contour traversal, clipping and checked conversions. Static review only. No builds or tests ran."
   ]
 }

@@ -92,7 +92,11 @@ pub enum StlError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(StlError);
+impl From<AllocFailure> for StlError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Write `mesh` as a standard binary STL into `opts.alloc`.
 pub fn stl<'a>(mesh: &Verified<'_>, opts: StlOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, StlError> {

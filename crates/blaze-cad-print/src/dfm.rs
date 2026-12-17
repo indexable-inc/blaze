@@ -611,11 +611,14 @@ fn pair_clearance(
     let n = len_u32(groups.len());
     let pairs = u64::from(n) * u64::from(n.saturating_sub(1)) / 2;
     let mut check = empty_clearance(n, req);
-    check.part_pairs_checked = pairs.narrow::<u32>().map_err(|_| PrintError::LimitExceeded {
-        what: "clearance part pairs",
-        got: pairs,
-        most: u64::from(u32::MAX),
-    })?;
+    let Ok(pair_count) = u32::try_from(pairs) else {
+        return Err(PrintError::LimitExceeded {
+            what: "clearance part pairs",
+            got: pairs,
+            most: u64::from(u32::MAX),
+        });
+    };
+    check.part_pairs_checked = pair_count;
 
     let mut nodes = work_vec(0, scratch)?;
     let mut roots = work_vec(0, scratch)?;
@@ -2166,9 +2169,12 @@ pub(crate) fn check_ams_estimate(
     let mut spans = work_vec(geom.len(), scratch)?;
     for (t, (&min_z, &max_z)) in geom.tri_min_z.iter().zip(geom.tri_max_z).enumerate() {
         let role = roles.get(t).ok_or(INVALID_INDEX)?;
-        let r_idx = unique_roles.binary_search(&role.0).map_err(|_| PrintError::Argument {
-            function: "check_ams_estimate", arg: "roles", accepted: "a known material role",
-        })?;
+        let r_idx = unique_roles.partition_point(|&id| id < role.0);
+        if unique_roles.get(r_idx) != Some(&role.0) {
+            return Err(PrintError::Argument {
+                function: "check_ams_estimate", arg: "roles", accepted: "a known material role",
+            });
+        }
         let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
         let hi = f64_floor_to_u32((max_z - geom.min.z) / dz, last_layer).max(lo);
         push(scratch, &mut spans, (len_u32(r_idx), lo, hi))?;
@@ -2346,17 +2352,18 @@ fn convex_hull_2d<'s>(
     ) -> Result<(), AllocFailure> {
         let start = out.len();
         for p in points {
-            while out.len() >= start + 2 {
-                let Some(&[.., a, b]) = out.get(start..) else { break };
+            while let Some(&[.., a, b]) = out.get(start..) {
                 if (b - a).cross(p - a) <= 0.0 {
-                    let _ = out.pop();
+                    out.truncate(out.len() - 1);
                 } else {
                     break;
                 }
             }
             push(scratch, out, p)?;
         }
-        let _ = out.pop();
+        if out.len() > start {
+            out.truncate(out.len() - 1);
+        }
         Ok(())
     }
     append_chain(&mut out, scratch, unique.iter().copied())?;

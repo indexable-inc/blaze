@@ -13,15 +13,17 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, radiance};
 
 pub(crate) fn frame_size(width: u32, height: u32, available: usize) -> Result<(usize, usize, usize), AllocFailure> {
-    let dimension = |value| {
-        usize::try_from(value).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "HDR dimension",
+    // A u32 can fail this conversion only if the named axis exceeds usize::MAX.
+    let dimension = |value: u32, what: &'static str| match usize::try_from(value) {
+        Ok(size) => Ok(size),
+        Err(_) => Err(AllocFailure::CapacityOverflow {
+            what,
             len: 0,
             additional: usize::MAX,
-        })
+        }),
     };
-    let w = dimension(width)?;
-    let h = dimension(height)?;
+    let w = dimension(width, "HDR width exceeds usize")?;
+    let h = dimension(height, "HDR height exceeds usize")?;
     Ok((w, h, frame_len(w, h, available)?))
 }
 

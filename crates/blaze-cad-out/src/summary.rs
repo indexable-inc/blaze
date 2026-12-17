@@ -35,7 +35,11 @@ pub enum SummaryError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(SummaryError);
+impl From<AllocFailure> for SummaryError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// The summary as UTF-8 text in `opts.alloc`.
 pub fn summary<'a>(scene: &Scene<'_>, opts: SummaryOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, SummaryError> {

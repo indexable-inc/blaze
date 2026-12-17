@@ -96,7 +96,11 @@ pub enum SvgError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(SvgError);
+impl From<AllocFailure> for SvgError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Render `grid`'s zero-level cross-section as standalone SVG 1.1 UTF-8 bytes in `opts.alloc`.
 pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, SvgError> {

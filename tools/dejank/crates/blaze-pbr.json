@@ -79,6 +79,16 @@
         "crates/blaze-pbr/src/cc0.rs",
         "crates/blaze-pbr/src/denoise.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P3",
+      "summary": "Identify the overflowing HDR axis during frame validation.",
+      "mechanism": "Report width or height exceeding usize through the existing CapacityOverflow variant before bloom or denoising.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs"
+      ]
     }
   ],
   "open": [
@@ -107,6 +117,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 In the GGX sampling test in lib.rs, replaced fract with x - x.floor(). Stage-0 supports floor and the nonnegative sample inputs make it equivalent to truncation. Static review only. No builds or tests ran.",
     "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran.",
-    "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran."
+    "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran.",
+    "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts remain. The scalar bloom reference is test-only."
   ]
 }

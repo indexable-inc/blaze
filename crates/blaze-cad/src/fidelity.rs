@@ -664,19 +664,19 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let tape = part_tape(g, part, Detail::Full, s)?;
     let mut sc = Scratch::new(s);
 
-    let topo = topology(mesh, s).map_err(|_| ModelError::Alloc { what: "fidelity topology" })?;
+    let topo = topology(mesh, s).map_err(crate::allocation("fidelity topology"))?;
     let ref_topo = match reference {
-        Some(r) => Some(topology(r, s).map_err(|_| ModelError::Alloc { what: "fidelity reference topology" })?),
+        Some(r) => Some(topology(r, s).map_err(crate::allocation("fidelity reference topology"))?),
         None => None,
     };
 
     // Bevel dihedral strip retention when a pre-decimation reference is available.
     let bevel_retention = if let Some(r) = reference.filter(|_| !plant.has(FidelityPlant::IgnoreNormalDeviation)) {
         let ref_prof = crease_profile(r, CreaseProfileOpts { scratch: s, .. })
-            .map_err(|_| ModelError::Alloc { what: "reference crease profile" })?;
+            .map_err(crate::allocation("reference crease profile"))?;
         if ref_prof.bevel_edge_length >= o.min_reference_bevel_length {
             let cur_prof = crease_profile(mesh, CreaseProfileOpts { scratch: s, .. })
-                .map_err(|_| ModelError::Alloc { what: "exported crease profile" })?;
+                .map_err(crate::allocation("exported crease profile"))?;
             let r_m = ref_prof.bevel_edge_length.as_m();
             if r_m > 0.0 {
                 Some(cur_prof.bevel_edge_length.as_m() / r_m)
@@ -705,7 +705,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let base_part_tol = o.hole_tolerance.min(o.surface_tolerance);
     let mut feat_accs: VecGuard<'_, FeatureAcc> = VecGuard::new(s);
     if !skip_features && !o.features.is_empty() {
-        feat_accs.try_reserve(o.features.len()).map_err(|_| ModelError::Alloc { what: "fidelity feature targets" })?;
+        feat_accs.try_reserve(o.features.len()).map_err(crate::allocation("fidelity feature targets"))?;
         for &ft in o.features {
             crate::asset::validate_feature_target(part.name, &ft)?;
             let (fe, fnm, fmin) = ft.resolved(base_part_tol, o.max_normal_error);
@@ -738,7 +738,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     worst_pos: None,
                     worst_norm: None,
                 })
-                .map_err(|_| ModelError::Alloc { what: "fidelity feature targets" })?;
+                .map_err(crate::push_failure("fidelity feature targets"))?;
         }
     }
     let feature_index = crate::check::spatial_index(feat_accs.iter().map(|fa| fa.target.region.aabb()), s)?;
@@ -805,7 +805,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     fa.triangles = fa.triangles.checked_add(1).ok_or(ModelError::Argument {
                         function: "check_mesh_fidelity", arg: "feature triangles", accepted: "a 32-bit triangle count",
                     })?;
-                    active_feats.try_push(fi).map_err(|_| ModelError::Alloc { what: "fidelity active features" })?;
+                    active_feats.try_push(fi).map_err(crate::push_failure("fidelity active features"))?;
                     tri_pos_bound = tri_pos_bound.min(fa.max_err_m * 0.5);
                     tri_surf_bound = tri_surf_bound.min(fa.max_err_m);
                     tri_min_edge = tri_min_edge.min(fa.min_edge_m);
@@ -896,7 +896,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         }
 
         stack.clear();
-        stack.try_push(([a, b, c], 0u8)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
+        stack.try_push(([a, b, c], 0u8)).map_err(crate::push_failure("fidelity subdivision stack"))?;
 
         while let Some(([p0, p1, p2], depth)) = stack.pop() {
             if depth > 0 {
@@ -1030,16 +1030,16 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     let nd = depth + 1;
                     if e01 >= e12 && e01 >= e20 {
                         let m = (p0 + p1) * 0.5;
-                        stack.try_push(([p0, m, p2], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
-                        stack.try_push(([m, p1, p2], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
+                        stack.try_push(([p0, m, p2], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
+                        stack.try_push(([m, p1, p2], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
                     } else if e12 >= e20 {
                         let m = (p1 + p2) * 0.5;
-                        stack.try_push(([p0, p1, m], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
-                        stack.try_push(([p0, m, p2], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
+                        stack.try_push(([p0, p1, m], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
+                        stack.try_push(([p0, m, p2], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
                     } else {
                         let m = (p2 + p0) * 0.5;
-                        stack.try_push(([p0, p1, m], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
-                        stack.try_push(([m, p1, p2], nd)).map_err(|_| ModelError::Alloc { what: "fidelity subdivision stack" })?;
+                        stack.try_push(([p0, p1, m], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
+                        stack.try_push(([m, p1, p2], nd)).map_err(crate::push_failure("fidelity subdivision stack"))?;
                     }
                 }
             }
@@ -1053,7 +1053,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let mut feature_reports: Vec<FeatureReport, Alloc<'a>> = Vec::new_in(alloc);
     feature_reports
         .try_reserve(feat_accs.len())
-        .map_err(|_| ModelError::Alloc { what: "fidelity feature reports" })?;
+        .map_err(crate::allocation("fidelity feature reports"))?;
     let mut features_failed = 0u32;
     let mut first_feature_missed: Option<FidelityFinding> = None;
 
@@ -1122,7 +1122,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 triangles: fa.triangles,
                 verdict: f_verdict,
             })
-            .map_err(|_| ModelError::Alloc { what: "fidelity feature reports" })?;
+            .map_err(crate::push_failure("fidelity feature reports"))?;
     }
 
     let mean_normal_rad = if area_sum > 0.0 { normal_area_sum / area_sum } else { 0.0 };
@@ -1137,9 +1137,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         bevel_retention,
         bridged_void_samples,
         bevel_violation_samples,
-        features_checked: u32::try_from(feat_accs.len()).map_err(|_| ModelError::Argument {
+        features_checked: u32::try_from(feat_accs.len()).map_err(crate::out_of_range(ModelError::Argument {
             function: "check_mesh_fidelity", arg: "features", accepted: "at most u32::MAX entries",
-        })?,
+        }))?,
         features_failed,
         subdivisions,
     };

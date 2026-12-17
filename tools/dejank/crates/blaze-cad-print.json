@@ -62,6 +62,18 @@
         "crates/blaze-cad-print/src/lib.rs",
         "crates/blaze-cad-print/src/orient.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Replace test macros and make DFM bounds and hull edits explicit.",
+      "mechanism": "Use explicit Debug implementations and a printer fixture, retain pair counts on overflow, check AMS role membership, narrow pixels after the byte bound and truncate hull chains directly.",
+      "files": [
+        "crates/blaze-cad-print/src/dfm.rs",
+        "crates/blaze-cad-print/src/heatmap.rs",
+        "crates/blaze-cad-print/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -92,6 +104,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Removed the redundant trailing .. from the thin-wall test's PartOpts in tests.rs. In dfm.rs, Anchor::build and build_nodes use sort_unstable_by with the original comparators. Anchor recursion excludes the median and triangle recursion splits at it, preserving face lookup errors. Static review only. No builds or tests ran.",
     "H326 Replaced indexing in profile tables, orientation, DFM topology and heatmaps. Checked geometry and pixel access and bounded measurements before unit conversion. Six-rule static audit only. No builds or tests ran.",
-    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran."
+    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
+    "H364 Static review only, no builds or tests. No macro_rules!, allow attributes, ignored results, wildcard error mappings or production as casts remain."
   ]
 }

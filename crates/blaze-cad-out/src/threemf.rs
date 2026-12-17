@@ -143,7 +143,11 @@ pub enum ThreeMfError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(ThreeMfError);
+impl From<AllocFailure> for ThreeMfError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Export a single [`Verified`] mesh as a 3MF OPC ZIP archive.
 pub fn threemf_mesh<'a>(
@@ -253,7 +257,7 @@ fn build_model_xml(
             parts: parts.len(),
             most: if has_colors { u32::MAX - 1 } else { u32::MAX },
         };
-        let offset = u32::try_from(pi).map_err(|_| limit)?;
+        let offset: u32 = crate::checked_int(pi, limit)?;
         first_object_id.checked_add(offset).ok_or(limit)
     };
 
@@ -383,7 +387,7 @@ fn write_deterministic_zip<'a>(
     for &(name, data) in entries {
         let local_offset = to_zip_u32(out.len(), max_bytes)?;
         let uncomp_len = to_zip_u32(data.len(), max_bytes)?;
-        let name_len = u16::try_from(name.len()).map_err(|_| ThreeMfError::TooLarge {
+        let name_len: u16 = crate::checked_int(name.len(), ThreeMfError::TooLarge {
             bytes: name.len().widen_to::<u64>(),
             most: u64::from(u16::MAX),
         })?;
@@ -447,7 +451,7 @@ fn write_deterministic_zip<'a>(
 
     let cd_end = to_zip_u32(out.len(), max_bytes)?;
     let cd_size = cd_end - cd_offset;
-    let entry_count = u16::try_from(metas.len()).map_err(|_| ThreeMfError::TooLarge {
+    let entry_count: u16 = crate::checked_int(metas.len(), ThreeMfError::TooLarge {
         bytes: metas.len().widen_to::<u64>(),
         most: u64::from(u16::MAX),
     })?;
@@ -473,7 +477,7 @@ fn to_zip_u32(len: usize, max_bytes: u32) -> Result<u32, ThreeMfError> {
     if u > cap {
         return Err(ThreeMfError::TooLarge { bytes: u, most: cap });
     }
-    u32::try_from(len).map_err(|_| ThreeMfError::TooLarge { bytes: u, most: cap })
+    crate::checked_int(len, ThreeMfError::TooLarge { bytes: u, most: cap })
 }
 
 #[inline]

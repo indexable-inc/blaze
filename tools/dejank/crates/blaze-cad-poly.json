@@ -59,6 +59,18 @@
       "summary": "Audit private vector ownership and production casts",
       "mechanism": "Production vectors already use cap::CompactVec. No private stored-allocator vectors or flagged casts required source changes.",
       "files": []
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Make clipping and face insertion rollback explicit.",
+      "mechanism": "Truncate duplicate closing vertices after checking the ring length. Restore the previous face count if metadata insertion fails and propagate the allocation error.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-poly/src/ops.rs"
+      ]
     }
   ],
   "open": [
@@ -91,6 +103,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 In boolean.rs, build_bvh uses sort_unstable_by on each internal node's index range with the existing center and index comparator. The midpoint split and leaf index ordering are unchanged. Static review only. No builds or tests ran.",
     "H326 Checked mesh, selector, triangulation, modeling and boolean accesses. Bounded polygon, subdivision and BVH work and guarded nonfinite area and volume conversions. Six-rule static audit only. No builds or tests ran.",
-    "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran."
+    "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
+    "H364 replaced four discarded pop results, all Options. Static review only. No builds or tests ran."
   ]
 }

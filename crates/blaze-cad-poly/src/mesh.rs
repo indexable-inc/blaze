@@ -508,7 +508,7 @@ impl PolyMesh {
                 return Err(PolyError::InvalidVertexIndex);
             }
         }
-        let fid = u32_len(self.face_ends.len());
+        let old_faces = self.face_ends.len();
         let old_len = self.face_verts.len();
         with alloc = alloc {
             if let Err(e) = self.face_verts.try_reserve(verts.len()) {
@@ -526,12 +526,12 @@ impl PolyMesh {
                 return Err(PolyError::Alloc(e));
             }
             if let Err(e) = push_cap(&mut self.face_meta, meta) {
-                let _ = self.face_ends.pop();
+                self.face_ends.truncate(old_faces);
                 self.face_verts.truncate(old_len);
                 return Err(PolyError::Alloc(e));
             }
         }
-        Ok(fid)
+        Ok(u32_len(old_faces))
     }
 
     /// Unit outward normal of face `f` via Newell's method.

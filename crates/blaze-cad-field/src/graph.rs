@@ -205,84 +205,299 @@ pub struct GraphOpts<'a> {
     pub limits: Limits = Limits::SHIPPED,
 }
 
-macro_rules! opts {
-    ($($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty $(= $d:expr)?),* $(,)? })*) => {$(
-        $(#[$m])*
-        #[blaze::args]
-        #[derive(Clone, Copy, Debug)]
-        pub struct $name<'n> {
-            $($(#[$fm])* pub $f: $t $(= $d)?,)*
-            /// The author's name for the node, printed in errors and kept beside the graph
-            /// (never hashed).
-            pub name: Option<&'n str> = None,
-        }
-    )*};
+/// A half-space `z <= 0` in its frame.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct HalfSpaceOpts<'n> {
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
 }
 
-opts! {
-    /// A half-space `z <= 0` in its frame.
-    HalfSpaceOpts {}
-    /// A sphere about the origin.
-    SphereOpts { radius: Length }
-    /// A box about the origin with optionally rounded edges.
-    BoxOpts { size: [Length; 3], round: Length = Length::ZERO }
-    /// A cylinder along `z`, centred.
-    CylinderOpts { radius: Length, height: Length }
-    /// A capsule along `z`: `length` between the centres of its end caps.
-    CapsuleOpts { radius: Length, length: Length }
-    /// A cone or frustum along `z`: `bottom` radius at `-height/2`, `top` at `+height/2`.
-    ConeOpts { bottom: Length, top: Length, height: Length }
-    /// A torus in the `xy` plane.
-    TorusOpts { major: Length, minor: Length }
-    /// An ellipsoid with these semi-axes.
-    EllipsoidOpts { radii: [Length; 3] }
-    /// `sum |x_i / r_i|^e = 1` (`exponent >= 1`).
-    SuperellipsoidOpts { radii: [Length; 3], exponent: f64 }
-    /// A triply periodic minimal surface (TPMS) gyroid sheet of spatial `period` and nominal wall `thickness`.
-    GyroidOpts { period: Length, thickness: Length }
-    /// A profile: every form but the superellipse (which is a bound).
-    ProfileOpts { profile: Profile<'n> }
-    /// Extrude along `z`, centred.
-    ExtrudeOpts { height: Length }
-    /// Revolve about `z` a whole turn; the profile's `x` is the distance from the axis.
-    RevolveOpts {}
-    /// Revolve about `z` through `angle` from the `+x` axis counterclockwise.
-    RevolvePartOpts { angle: Angle }
-    /// Sweep along an arc of radius `radius` about `z`, from `+x` through `angle`.
-    SweepArcOpts { radius: Length, angle: Angle }
-    /// Sweep along the polyline through `points` (mitred joints of at most a quarter turn).
-    SweepPolylineOpts { points: &'n [[Length; 3]] }
-    /// Uniform scale about the origin.
-    ScaleOpts { factor: f64 }
-    /// A general affine map `p -> linear p + shift` (a bound).
-    AffineOpts { linear: Mat3, shift: [Length; 3] }
-    /// A copy mirrored across the plane through the origin normal to `axis`.
-    MirrorOpts { axis: Axis }
-    /// `count` copies along `axis`, `step` apart, the first where the operand is.
-    RepeatOpts { axis: Axis, step: Length, count: u32 }
-    /// `count` copies turned about `z`, evenly.
-    CircularOpts { count: u32 }
-    /// A rounded (`round`) or chamfered (`chamfer`) boolean of size `radius`.
-    BlendOpts { radius: Length }
-    /// Grow or erode by `by`.
-    OffsetOpts { by: Length }
-    /// A wall of `thickness` inside the surface.
-    ShellOpts { thickness: Length }
-    /// Round every edge by `radius` (erode, redistance, grow).
-    RoundOpts { radius: Length }
-    /// Turn the `xy` plane by `per_metre` for each metre of `z`.
-    TwistOpts { per_metre: Angle }
-    /// Bend about the axis parallel to `y` at height `radius`.
-    BendOpts { radius: Length }
-    /// Scale `xy` from 1 at the operand's bottom to `top_scale` at its top.
-    TaperOpts { top_scale: f64 }
-    /// A relief of amplitude `amplitude` and period `period`, present only at `Detail::Full`.
-    DetailOpts { amplitude: Length, period: Length }
-    /// A loft through stations (each an exact profile at a height, heights increasing).
-    LoftOpts { stations: &'n [Station] }
-    /// A solved grid for a redistance node: values at `origin + step (i, j, k)`, `i` fastest,
-    /// covering the solid grown by `band`.
-    GridOpts { origin: [Length; 3], step: Length, dims: [u32; 3], values: &'n [f64], band: Length }
+/// A sphere about the origin.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct SphereOpts<'n> {
+    pub radius: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A box about the origin with optionally rounded edges.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct BoxOpts<'n> {
+    pub size: [Length; 3],
+    pub round: Length = Length::ZERO,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A cylinder along `z`, centred.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderOpts<'n> {
+    pub radius: Length,
+    pub height: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A capsule along `z`: `length` between the centres of its end caps.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct CapsuleOpts<'n> {
+    pub radius: Length,
+    pub length: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A cone or frustum along `z`: `bottom` radius at `-height/2`, `top` at `+height/2`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ConeOpts<'n> {
+    pub bottom: Length,
+    pub top: Length,
+    pub height: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A torus in the `xy` plane.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct TorusOpts<'n> {
+    pub major: Length,
+    pub minor: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// An ellipsoid with these semi-axes.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct EllipsoidOpts<'n> {
+    pub radii: [Length; 3],
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// `sum |x_i / r_i|^e = 1` (`exponent >= 1`).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct SuperellipsoidOpts<'n> {
+    pub radii: [Length; 3],
+    pub exponent: f64,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A triply periodic minimal surface (TPMS) gyroid sheet of spatial `period` and nominal wall `thickness`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct GyroidOpts<'n> {
+    pub period: Length,
+    pub thickness: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A profile: every form but the superellipse (which is a bound).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileOpts<'n> {
+    pub profile: Profile<'n>,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Extrude along `z`, centred.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ExtrudeOpts<'n> {
+    pub height: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Revolve about `z` a whole turn; the profile's `x` is the distance from the axis.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct RevolveOpts<'n> {
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Revolve about `z` through `angle` from the `+x` axis counterclockwise.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct RevolvePartOpts<'n> {
+    pub angle: Angle,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Sweep along an arc of radius `radius` about `z`, from `+x` through `angle`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct SweepArcOpts<'n> {
+    pub radius: Length,
+    pub angle: Angle,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Sweep along the polyline through `points` (mitred joints of at most a quarter turn).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct SweepPolylineOpts<'n> {
+    pub points: &'n [[Length; 3]],
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Uniform scale about the origin.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ScaleOpts<'n> {
+    pub factor: f64,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A general affine map `p -> linear p + shift` (a bound).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct AffineOpts<'n> {
+    pub linear: Mat3,
+    pub shift: [Length; 3],
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A copy mirrored across the plane through the origin normal to `axis`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorOpts<'n> {
+    pub axis: Axis,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// `count` copies along `axis`, `step` apart, the first where the operand is.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct RepeatOpts<'n> {
+    pub axis: Axis,
+    pub step: Length,
+    pub count: u32,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// `count` copies turned about `z`, evenly.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct CircularOpts<'n> {
+    pub count: u32,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A rounded (`round`) or chamfered (`chamfer`) boolean of size `radius`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct BlendOpts<'n> {
+    pub radius: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Grow or erode by `by`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct OffsetOpts<'n> {
+    pub by: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A wall of `thickness` inside the surface.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct ShellOpts<'n> {
+    pub thickness: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Round every edge by `radius` (erode, redistance, grow).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct RoundOpts<'n> {
+    pub radius: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Turn the `xy` plane by `per_metre` for each metre of `z`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct TwistOpts<'n> {
+    pub per_metre: Angle,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Bend about the axis parallel to `y` at height `radius`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct BendOpts<'n> {
+    pub radius: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// Scale `xy` from 1 at the operand's bottom to `top_scale` at its top.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct TaperOpts<'n> {
+    pub top_scale: f64,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A relief of amplitude `amplitude` and period `period`, present only at `Detail::Full`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct DetailOpts<'n> {
+    pub amplitude: Length,
+    pub period: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A loft through stations (each an exact profile at a height, heights increasing).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct LoftOpts<'n> {
+    pub stations: &'n [Station],
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+/// A solved grid for a redistance node: values at `origin + step (i, j, k)`, `i` fastest,
+/// covering the solid grown by `band`.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct GridOpts<'n> {
+    pub origin: [Length; 3],
+    pub step: Length,
+    pub dims: [u32; 3],
+    pub values: &'n [f64],
+    pub band: Length,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
 }
 
 /// One loft station.
@@ -578,8 +793,10 @@ pub(crate) fn grid_axis_valid(origin: f64, step: f64, count: f64) -> bool {
 fn table_start(start: usize, len: usize, what: &'static str) -> Result<u32, CadError> {
     let full = || CadError::Full { what, most: u64::from(u32::MAX) };
     let end = start.checked_add(len).ok_or_else(full)?;
-    u32::try_from(end).map_err(|_| full())?;
-    u32::try_from(start).map_err(|_| full())
+    let (Ok(start), Ok(_)) = (u32::try_from(start), u32::try_from(end)) else {
+        return Err(full());
+    };
+    Ok(start)
 }
 
 fn boolean_tag(op: Boolean) -> u8 {
@@ -613,6 +830,32 @@ impl H {
     }
     fn done(&self) -> Digest {
         self.0.finalize()
+    }
+}
+
+/// Common node data contributes the same bytes to both detail levels.
+struct NodeHashes {
+    full: H,
+    coarse: H,
+}
+
+impl NodeHashes {
+    fn u8(&mut self, v: u8) {
+        self.full.u8(v);
+        self.coarse.u8(v);
+    }
+    fn i64(&mut self, v: i64) {
+        self.full.i64(v);
+        self.coarse.i64(v);
+    }
+    fn d(&mut self, digest: &Digest) {
+        self.full.d(digest);
+        self.coarse.d(digest);
+    }
+    fn place(&mut self, placement: &Placement) {
+        for v in placement.key() {
+            self.i64(v);
+        }
     }
 }
 
@@ -671,49 +914,6 @@ impl<'a> Graph<'a, NoPlant> {
     pub fn new(opts: GraphOpts<'a>) -> Graph<'a, NoPlant> {
         Graph::planted(opts, NoPlant)
     }
-}
-
-// Difference uses the intersection level after complementing the right operand.
-macro_rules! sharp_methods {
-    ($($op:ident, $rhs:ident $(::$complement:ident)?, $level:ident, $pair:ident $(, $all:ident)?;)*) => {$(
-        #[doc = concat!(stringify!($op), " of two solids with a sharp edge.")]
-        pub fn $pair<A: Join<$rhs $(::$complement)?>, $rhs: Ex>(&mut self, a: Solid<A>, b: Solid<$rhs>) -> Result<Solid<A::$level>, CadError> {
-            Ok(Solid::new(self.boolean(Boolean::$op, Edge::Sharp, a.id, b.id, None)?))
-        }
-
-        $(
-            #[doc = concat!("Balanced binary tree of ", stringify!($op), " operations, preserving level.")]
-            /// Returns [`CadError::Argument`] when `solids` is empty.
-            pub fn $all<K: Join<K>>(&mut self, solids: &[Solid<K>]) -> Result<Solid<K::$level>, CadError> {
-                Ok(Solid::new(self.boolean_all(Boolean::$op, Edge::Sharp, NodeKind::$op, solids, None)?))
-            }
-        )?
-    )*};
-}
-
-// Keep the fixed and spatially varying APIs paired with the same operation and edge.
-// Only union and intersection have a balanced-tree entry point.
-macro_rules! blend_methods {
-    ($($op:ident, $chamfer:literal, $edge:literal, $pair:ident, $variable:ident $(, $all:ident)?;)*) => {$(
-        #[doc = concat!(stringify!($op), " with a constant ", $edge, ".")]
-        pub fn $pair<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
-            let (_, edge) = Self::blend_edge($chamfer, &o)?;
-            Ok(Solid::new(self.boolean(Boolean::$op, edge, a.id, b.id, o.name)?))
-        }
-
-        #[doc = concat!(stringify!($op), " with a selective, spatially varying ", $edge, ".")]
-        pub fn $variable<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
-            self.variable_boolean(Boolean::$op, $chamfer, a, b, o)
-        }
-
-        $(
-            #[doc = concat!("Balanced binary tree of ", stringify!($op), " operations with a ", $edge, " at every join.")]
-            pub fn $all<K: Ex>(&mut self, solids: &[Solid<K>], o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
-                let (kind, edge) = Self::blend_edge($chamfer, &o)?;
-                Ok(Solid::new(self.boolean_all(Boolean::$op, edge, kind, solids, o.name)?))
-            }
-        )?
-    )*};
 }
 
 impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
@@ -958,104 +1158,94 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     // ---- interning ------------------------------------------------------------------------
 
     fn digests(&self, node: &Node) -> (Digest, Digest) {
-        let mut f = H::new(NODE_CONTEXT);
-        let mut c = H::new(NODE_CONTEXT);
-        macro_rules! both {
-            ($($e:tt)*) => {{ { let h = &mut f; h.$($e)*; } { let h = &mut c; h.$($e)*; } }};
-        }
-        let kid = |f: &mut H, c: &mut H, id: NodeId| {
+        let mut h = NodeHashes { full: H::new(NODE_CONTEXT), coarse: H::new(NODE_CONTEXT) };
+        let kid = |h: &mut NodeHashes, id: NodeId| {
             let r = self.rec(id);
-            f.d(&r.full);
-            c.d(&r.coarse);
-        };
-        let place = |f: &mut H, c: &mut H, p: &Placement| {
-            for v in p.key() {
-                f.i64(v);
-                c.i64(v);
-            }
+            h.full.d(&r.full);
+            h.coarse.d(&r.coarse);
         };
         match *node {
-            Node::Empty => both!(u8(0)),
+            Node::Empty => h.u8(0),
             Node::Primitive { shape, frame } => {
                 let (tag, key) = shape.key();
-                both!(u8(1));
-                both!(u8(tag));
+                h.u8(1);
+                h.u8(tag);
                 let mut n = shape.arity();
                 if self.plant.has(CadPlant::DigestDropsParameter) && n > 0 {
                     n -= 1;
                 }
                 for v in key.iter().take(n) {
-                    both!(i64(*v));
+                    h.i64(*v);
                 }
-                place(&mut f, &mut c, &frame);
+                h.place(&frame);
             }
             Node::Extrude { profile, half_h } => {
-                both!(u8(2));
-                both!(d(&self.profile_rec(profile).digest));
-                both!(i64(half_h));
+                h.u8(2);
+                h.d(&self.profile_rec(profile).digest);
+                h.i64(half_h);
             }
             Node::Revolve { profile, offset } => {
-                both!(u8(3));
-                both!(d(&self.profile_rec(profile).digest));
-                both!(i64(offset));
+                h.u8(3);
+                h.d(&self.profile_rec(profile).digest);
+                h.i64(offset);
             }
             Node::Loft { start, len, lipschitz_ppm } => {
-                both!(u8(4));
-                both!(i64(i64::from(len)));
+                h.u8(4);
+                h.i64(i64::from(len));
                 for i in start..start + len {
                     let (z, p) = self.station(i);
-                    both!(i64(z));
-                    both!(d(&self.profile_rec(p).digest));
+                    h.i64(z);
+                    h.d(&self.profile_rec(p).digest);
                 }
-                both!(i64(lipschitz_ppm));
+                h.i64(lipschitz_ppm);
             }
             Node::Placed { inner, placement } => {
-                both!(u8(5));
-                place(&mut f, &mut c, &placement);
-                kid(&mut f, &mut c, inner);
+                h.u8(5);
+                h.place(&placement);
+                kid(&mut h, inner);
             }
             Node::Scale { inner, factor_pp12 } => {
-                both!(u8(6));
-                both!(i64(factor_pp12));
-                kid(&mut f, &mut c, inner);
+                h.u8(6);
+                h.i64(factor_pp12);
+                kid(&mut h, inner);
             }
             Node::Affine { inner, key, lipschitz_ppm } => {
-                both!(u8(7));
+                h.u8(7);
                 for v in key {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(lipschitz_ppm));
-                kid(&mut f, &mut c, inner);
+                h.i64(lipschitz_ppm);
+                kid(&mut h, inner);
             }
             Node::MirrorFold { inner, axis } => {
-                both!(u8(8));
-                both!(u8(u8::try_from(axis.index()).unwrap_or_default()));
-                kid(&mut f, &mut c, inner);
+                h.u8(8);
+                h.u8(u8::try_from(axis.index()).unwrap_or_default());
+                kid(&mut h, inner);
             }
             Node::Repeat { inner, axis, step, count, extent } => {
-                both!(u8(9));
-                both!(u8(u8::try_from(axis.index()).unwrap_or_default()));
-                both!(i64(step));
-                both!(i64(i64::from(count)));
-                both!(i64(extent));
-                kid(&mut f, &mut c, inner);
+                h.u8(9);
+                h.u8(u8::try_from(axis.index()).unwrap_or_default());
+                h.i64(step);
+                h.i64(i64::from(count));
+                h.i64(extent);
+                kid(&mut h, inner);
             }
             Node::Boolean { op, edge, a, b } => {
-                both!(u8(10));
-                both!(u8(boolean_tag(op)));
+                h.u8(10);
+                h.u8(boolean_tag(op));
                 match edge {
-                    Edge::Sharp => both!(u8(0)),
+                    Edge::Sharp => h.u8(0),
                     Edge::Round { r } => {
-                        both!(u8(1));
-                        both!(i64(r));
+                        h.u8(1);
+                        h.i64(r);
                     }
                     Edge::Chamfer { r } => {
-                        both!(u8(2));
-                        both!(i64(r));
+                        h.u8(2);
+                        h.i64(r);
                     }
                 }
-                kid(&mut f, &mut c, a);
-                kid(&mut f, &mut c, b);
+                kid(&mut h, a);
+                kid(&mut h, b);
             }
             Node::Grow { inner, r } | Node::Erode { inner, r } | Node::Shell { inner, t: r } => {
                 let tag = if matches!(node, Node::Grow { .. }) {
@@ -1065,159 +1255,156 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 } else {
                     13
                 };
-                both!(u8(tag));
-                both!(i64(r));
-                kid(&mut f, &mut c, inner);
+                h.u8(tag);
+                h.i64(r);
+                kid(&mut h, inner);
             }
             Node::Twist { inner, rate, lipschitz_ppm } => {
-                both!(u8(14));
-                both!(i64(rate));
-                both!(i64(lipschitz_ppm));
-                kid(&mut f, &mut c, inner);
+                h.u8(14);
+                h.i64(rate);
+                h.i64(lipschitz_ppm);
+                kid(&mut h, inner);
             }
             Node::Bend { inner, radius, lipschitz_ppm } => {
-                both!(u8(15));
-                both!(i64(radius));
-                both!(i64(lipschitz_ppm));
-                kid(&mut f, &mut c, inner);
+                h.u8(15);
+                h.i64(radius);
+                h.i64(lipschitz_ppm);
+                kid(&mut h, inner);
             }
             Node::Taper { inner, top_ppm, z0, z1, lipschitz_ppm } => {
-                both!(u8(16));
-                both!(i64(top_ppm));
-                both!(i64(z0));
-                both!(i64(z1));
-                both!(i64(lipschitz_ppm));
-                kid(&mut f, &mut c, inner);
+                h.u8(16);
+                h.i64(top_ppm);
+                h.i64(z0);
+                h.i64(z1);
+                h.i64(lipschitz_ppm);
+                kid(&mut h, inner);
             }
             Node::Detail { inner, amp, period } => {
                 // The coarse digest is the operand's: at `Detail::Shape` the relief is absent.
-                f.u8(17);
-                f.i64(amp);
-                f.i64(period);
+                h.full.u8(17);
+                h.full.i64(amp);
+                h.full.i64(period);
                 let r = self.rec(inner);
-                f.d(&r.full);
-                return (f.done(), r.coarse);
+                h.full.d(&r.full);
+                return (h.full.done(), r.coarse);
             }
             Node::Redistance { inner } => {
-                both!(u8(18));
-                kid(&mut f, &mut c, inner);
+                h.u8(18);
+                kid(&mut h, inner);
             }
             Node::GuidedLoft { idx } => {
                 let gl = self.guided_loft_rec(idx);
-                both!(u8(19));
-                both!(i64(i64::from(gl.stations_len)));
+                h.u8(19);
+                h.i64(i64::from(gl.stations_len));
                 for i in gl.stations_start..gl.stations_start + gl.stations_len {
                     let (z, p) = self.station(i);
-                    both!(i64(z));
-                    both!(d(&self.profile_rec(p).digest));
+                    h.i64(z);
+                    h.d(&self.profile_rec(p).digest);
                 }
                 for (start, len) in gl.splines {
-                    both!(i64(i64::from(len)));
+                    h.i64(i64::from(len));
                     for sp in self.spline_slice((start, len)) {
-                        both!(i64(sp.z0_nm));
-                        both!(i64(sp.z1_nm));
+                        h.i64(sp.z0_nm);
+                        h.i64(sp.z1_nm);
                         for coeff in sp.c_pp12 {
-                            both!(i64(coeff));
+                            h.i64(coeff);
                         }
                     }
                 }
                 for v in gl.s_min_pp12 {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(u8(gl.continuity.tag()));
-                both!(i64(gl.cap_round));
-                both!(i64(gl.lipschitz_ppm));
-                both!(u8(u8::from(gl.guarded)));
+                h.u8(gl.continuity.tag());
+                h.i64(gl.cap_round);
+                h.i64(gl.lipschitz_ppm);
+                h.u8(u8::from(gl.guarded));
             }
             Node::VariableBoolean { op, chamfer, a, b, field } => {
                 let vf = *self.var_field_rec(field);
-                both!(u8(20));
-                both!(u8(boolean_tag(op)));
-                both!(u8(u8::from(chamfer)));
-                self.hash_var_field(&mut f, &mut c, &vf);
-                kid(&mut f, &mut c, a);
-                kid(&mut f, &mut c, b);
+                h.u8(20);
+                h.u8(boolean_tag(op));
+                h.u8(u8::from(chamfer));
+                self.hash_var_field(&mut h, &vf);
+                kid(&mut h, a);
+                kid(&mut h, b);
             }
             Node::VariableOffset { inner, erode, field } => {
                 let vf = *self.var_field_rec(field);
-                both!(u8(21));
-                both!(u8(u8::from(erode)));
-                self.hash_var_field(&mut f, &mut c, &vf);
-                kid(&mut f, &mut c, inner);
+                h.u8(21);
+                h.u8(u8::from(erode));
+                self.hash_var_field(&mut h, &vf);
+                kid(&mut h, inner);
             }
         }
-        (f.done(), c.done())
+        (h.full.done(), h.coarse.done())
     }
 
-    fn hash_var_field(&self, f: &mut H, c: &mut H, vf: &VarFieldRec) {
-        macro_rules! both {
-            ($($e:tt)*) => {{ { let h = &mut *f; h.$($e)*; } { let h = &mut *c; h.$($e)*; } }};
-        }
+    fn hash_var_field(&self, h: &mut NodeHashes, vf: &VarFieldRec) {
         match vf.profile {
             CanonProfile::Constant { r_nm } => {
-                both!(u8(0));
-                both!(i64(r_nm));
+                h.u8(0);
+                h.i64(r_nm);
             }
             CanonProfile::Linear { from_nm, to_nm, r0_nm, r1_nm } => {
-                both!(u8(1));
+                h.u8(1);
                 for v in from_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
                 for v in to_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(r0_nm));
-                both!(i64(r1_nm));
+                h.i64(r0_nm);
+                h.i64(r1_nm);
             }
             CanonProfile::Curve { origin_nm, axis_pp12, start, len } => {
-                both!(u8(2));
+                h.u8(2);
                 for v in origin_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
                 for v in axis_pp12 {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(i64::from(len)));
+                h.i64(i64::from(len));
                 for &(at_nm, r_nm) in self.radius_stops_slice(start, len) {
-                    both!(i64(at_nm));
-                    both!(i64(r_nm));
+                    h.i64(at_nm);
+                    h.i64(r_nm);
                 }
             }
         }
         match vf.select {
-            CanonSelect::All => both!(u8(0)),
+            CanonSelect::All => h.u8(0),
             CanonSelect::Box { lo_nm, hi_nm, fade_nm } => {
-                both!(u8(1));
+                h.u8(1);
                 for v in lo_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
                 for v in hi_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(fade_nm));
+                h.i64(fade_nm);
             }
             CanonSelect::Ball { center_nm, radius_nm, fade_nm } => {
-                both!(u8(2));
+                h.u8(2);
                 for v in center_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(radius_nm));
-                both!(i64(fade_nm));
+                h.i64(radius_nm);
+                h.i64(fade_nm);
             }
             CanonSelect::Capsule { a_nm, b_nm, radius_nm, fade_nm } => {
-                both!(u8(3));
+                h.u8(3);
                 for v in a_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
                 for v in b_nm {
-                    both!(i64(v));
+                    h.i64(v);
                 }
-                both!(i64(radius_nm));
-                both!(i64(fade_nm));
+                h.i64(radius_nm);
+                h.i64(fade_nm);
             }
         }
-        both!(i64(vf.r_max_nm));
-        both!(i64(vf.l_r_ppm));
+        h.i64(vf.r_max_nm);
+        h.i64(vf.l_r_ppm);
     }
 
     fn intern(&mut self, node: Node, level: Level, aabb: Aabb3, name: Option<&str>) -> Result<NodeId, CadError> {
@@ -1737,7 +1924,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let f = (i128::from(factor_pp12) * i128::from(pp12) + 500_000_000_000) / 1_000_000_000_000;
                 let invalid = || CadError::argument(NodeKind::Scale, name, "combined factor",
                     Value::Ratio(i64_f64(factor_pp12) * i64_f64(pp12) / 1e24), "a positive scale representable in trillionths");
-                let f = i64::try_from(f).map_err(|_| invalid())?;
+                let Ok(f) = i64::try_from(f) else { return Err(invalid()) };
                 if f <= 0 {
                     return Err(invalid());
                 }
@@ -1897,7 +2084,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(crate::idx(o.count)) };
         for k in 0..o.count {
             let a = (turn * i128::from(k) + i128::from(o.count) / 2) / i128::from(o.count);
-            let angle = i64::try_from(a).map_err(|_| CadError::Full { what: "repeat angle", most: i64::MAX.unsigned_abs() })?;
+            let Ok(angle) = i64::try_from(a) else {
+                return Err(CadError::Full { what: "repeat angle", most: i64::MAX.unsigned_abs() });
+            };
             let p = Placement::rotation(Axis::Z, Angle::microarcsec(angle));
             let copy = self.wrap(s.id, p, None)?;
             with alloc = self.buffers.alloc { layer.push(copy) };
@@ -1997,10 +2186,31 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         self.wrap(id, place, if place.is_identity() { None } else { name })
     }
 
-    sharp_methods! {
-        Union, B, Union, union, union_all;
-        Intersect, B, Intersect, intersect, intersect_all;
-        Difference, B::Complement, Intersect, difference;
+    /// Union of two solids with a sharp edge.
+    pub fn union<A: Join<B>, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>) -> Result<Solid<A::Union>, CadError> {
+        Ok(Solid::new(self.boolean(Boolean::Union, Edge::Sharp, a.id, b.id, None)?))
+    }
+
+    /// Balanced binary tree of union operations, preserving level.
+    /// Returns [`CadError::Argument`] when `solids` is empty.
+    pub fn union_all<K: Join<K>>(&mut self, solids: &[Solid<K>]) -> Result<Solid<K::Union>, CadError> {
+        Ok(Solid::new(self.boolean_all(Boolean::Union, Edge::Sharp, NodeKind::Union, solids, None)?))
+    }
+
+    /// Intersection of two solids with a sharp edge.
+    pub fn intersect<A: Join<B>, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>) -> Result<Solid<A::Intersect>, CadError> {
+        Ok(Solid::new(self.boolean(Boolean::Intersect, Edge::Sharp, a.id, b.id, None)?))
+    }
+
+    /// Balanced binary tree of intersection operations, preserving level.
+    /// Returns [`CadError::Argument`] when `solids` is empty.
+    pub fn intersect_all<K: Join<K>>(&mut self, solids: &[Solid<K>]) -> Result<Solid<K::Intersect>, CadError> {
+        Ok(Solid::new(self.boolean_all(Boolean::Intersect, Edge::Sharp, NodeKind::Intersect, solids, None)?))
+    }
+
+    /// Difference of two solids with a sharp edge.
+    pub fn difference<A: Join<B::Complement>, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>) -> Result<Solid<A::Intersect>, CadError> {
+        Ok(Solid::new(self.boolean(Boolean::Difference, Edge::Sharp, a.id, b.id, None)?))
     }
 
     fn blend_edge(chamfer: bool, o: &BlendOpts<'_>) -> Result<(NodeKind, Edge), CadError> {
@@ -2010,13 +2220,94 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         Ok((kind, edge))
     }
 
-    blend_methods! {
-        Union, false, "rounded fillet (quadratic blend)", round_union, variable_round_union, round_union_all;
-        Intersect, false, "rounded fillet (quadratic blend)", round_intersect, variable_round_intersect, round_intersect_all;
-        Difference, false, "rounded fillet (quadratic blend)", round_difference, variable_round_difference;
-        Union, true, "chamfer", chamfer_union, variable_chamfer_union, chamfer_union_all;
-        Intersect, true, "chamfer", chamfer_intersect, variable_chamfer_intersect, chamfer_intersect_all;
-        Difference, true, "chamfer", chamfer_difference, variable_chamfer_difference;
+    /// Union with a constant rounded fillet (quadratic blend).
+    pub fn round_union<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(false, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Union, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Union with a selective, spatially varying rounded fillet (quadratic blend).
+    pub fn variable_round_union<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Union, false, a, b, o)
+    }
+
+    /// Balanced binary tree of union operations with a rounded fillet (quadratic blend) at every join.
+    pub fn round_union_all<K: Ex>(&mut self, solids: &[Solid<K>], o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (kind, edge) = Self::blend_edge(false, &o)?;
+        Ok(Solid::new(self.boolean_all(Boolean::Union, edge, kind, solids, o.name)?))
+    }
+
+    /// Intersection with a constant rounded fillet (quadratic blend).
+    pub fn round_intersect<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(false, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Intersect, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Intersection with a selective, spatially varying rounded fillet (quadratic blend).
+    pub fn variable_round_intersect<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Intersect, false, a, b, o)
+    }
+
+    /// Balanced binary tree of intersection operations with a rounded fillet (quadratic blend) at every join.
+    pub fn round_intersect_all<K: Ex>(&mut self, solids: &[Solid<K>], o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (kind, edge) = Self::blend_edge(false, &o)?;
+        Ok(Solid::new(self.boolean_all(Boolean::Intersect, edge, kind, solids, o.name)?))
+    }
+
+    /// Difference with a constant rounded fillet (quadratic blend).
+    pub fn round_difference<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(false, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Difference, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Difference with a selective, spatially varying rounded fillet (quadratic blend).
+    pub fn variable_round_difference<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Difference, false, a, b, o)
+    }
+
+    /// Union with a constant chamfer.
+    pub fn chamfer_union<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(true, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Union, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Union with a selective, spatially varying chamfer.
+    pub fn variable_chamfer_union<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Union, true, a, b, o)
+    }
+
+    /// Balanced binary tree of union operations with a chamfer at every join.
+    pub fn chamfer_union_all<K: Ex>(&mut self, solids: &[Solid<K>], o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (kind, edge) = Self::blend_edge(true, &o)?;
+        Ok(Solid::new(self.boolean_all(Boolean::Union, edge, kind, solids, o.name)?))
+    }
+
+    /// Intersection with a constant chamfer.
+    pub fn chamfer_intersect<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(true, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Intersect, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Intersection with a selective, spatially varying chamfer.
+    pub fn variable_chamfer_intersect<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Intersect, true, a, b, o)
+    }
+
+    /// Balanced binary tree of intersection operations with a chamfer at every join.
+    pub fn chamfer_intersect_all<K: Ex>(&mut self, solids: &[Solid<K>], o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (kind, edge) = Self::blend_edge(true, &o)?;
+        Ok(Solid::new(self.boolean_all(Boolean::Intersect, edge, kind, solids, o.name)?))
+    }
+
+    /// Difference with a constant chamfer.
+    pub fn chamfer_difference<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: BlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let (_, edge) = Self::blend_edge(true, &o)?;
+        Ok(Solid::new(self.boolean(Boolean::Difference, edge, a.id, b.id, o.name)?))
+    }
+
+    /// Difference with a selective, spatially varying chamfer.
+    pub fn variable_chamfer_difference<A: Ex, B: Ex>(&mut self, a: Solid<A>, b: Solid<B>, o: VariableBlendOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        self.variable_boolean(Boolean::Difference, true, a, b, o)
     }
 
     // ---- offsets --------------------------------------------------------------------------
@@ -3028,8 +3319,9 @@ fn solve_cubic_spline(
         let dy = i128::from(y1) - i128::from(y0);
         let c2_128 = 3 * dy - 2 * i128::from(m0) - i128::from(m1);
         let c3_128 = -2 * dy + i128::from(m0) + i128::from(m1);
-        let c2 = i64::try_from(c2_128).map_err(|_| overflow())?;
-        let c3 = i64::try_from(c3_128).map_err(|_| overflow())?;
+        let (Ok(c2), Ok(c3)) = (i64::try_from(c2_128), i64::try_from(c3_128)) else {
+            return Err(overflow());
+        };
         out.push(SplineSpan { z0_nm, z1_nm, c_pp12: [y0, m0, c2, c3] });
     }
     Ok((start, table_start(n - 1, 0, "spline span")?))

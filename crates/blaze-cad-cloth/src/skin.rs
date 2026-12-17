@@ -130,7 +130,7 @@ pub fn merge_skinned_mannequin<'a>(
         push(&mut weights_0, w)?;
     }
 
-    let head_base = u32::try_from(positions.len()).map_err(|_| Invalid("head offset"))?;
+    let head_base = crate::checked_int::<u32, _>(positions.len(), Invalid("head offset"))?;
     for &p in head.positions.iter() {
         push(&mut positions, p)?;
     }
@@ -146,11 +146,12 @@ pub fn merge_skinned_mannequin<'a>(
         }
     } else {
         // An unskinned head can only be attached to an explicit head joint.
-        let head_j = u16::try_from(body
+        let head_index = body
             .joints
             .iter()
             .position(|j| j.name.as_slice() == b"head")
-            .ok_or(Invalid("missing head joint"))?).map_err(|_| Invalid("head joint index"))?;
+            .ok_or(Invalid("missing head joint"))?;
+        let head_j = crate::checked_int::<u16, _>(head_index, Invalid("head joint index"))?;
         for _ in 0..head.positions.len() {
             push(&mut joints_0, [head_j, 0, 0, 0])?;
             push(&mut weights_0, [1.0, 0.0, 0.0, 0.0])?;
@@ -299,7 +300,7 @@ pub fn transfer_skin_weights<'a>(
             let rows = dense.chunks_exact(n_joints);
             for (vi, (dest, &anchor)) in next_dense.chunks_exact_mut(n_joints)
                 .zip(garment.rigid_anchor.iter()).enumerate() {
-                let id = u32::try_from(vi).map_err(|_| Invalid("skin vertex index"))?;
+                let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
                 let r = idx(garment.weld_of(id));
                 let source = rows.clone().nth(r).ok_or(Invalid("skin weld root"))?;
                 let start = at(&row_start, vi)?;
@@ -310,7 +311,7 @@ pub fn transfer_skin_weights<'a>(
                     continue;
                 }
                 let neighbors = unique_nbrs.get(start..end).ok_or(Invalid("adjacency range"))?;
-                let degree = u32::try_from(neighbors.len()).map_err(|_| Invalid("skin degree"))?;
+                let degree = crate::checked_int::<u32, _>(neighbors.len(), Invalid("skin degree"))?;
                 let nbr_w = 0.50f32 / crate::narrow_f32(f64::from(degree));
                 for (out, &x) in dest.iter_mut().zip(source) {
                     *out = x * 0.50;
@@ -331,7 +332,7 @@ pub fn transfer_skin_weights<'a>(
     let mut joints_0 = Vec::new_in(alloc);
     let mut weights_0 = Vec::new_in(alloc);
     for vi in 0..n_verts {
-        let id = u32::try_from(vi).map_err(|_| Invalid("skin vertex index"))?;
+        let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
         let r = idx(garment.weld_of(id));
         let row = dense.chunks_exact(n_joints).nth(r).ok_or(Invalid("skin weld root"))?;
         let mut top_j = [0u16; 4];
@@ -341,7 +342,7 @@ pub fn transfer_skin_weights<'a>(
                 continue;
             }
             // Insert into sorted top-4 descending.
-            let mut joint = u16::try_from(ji).map_err(|_| Invalid("joint index"))?;
+            let mut joint = crate::checked_int::<u16, _>(ji, Invalid("joint index"))?;
             let mut weight = w;
             let mut shifting = false;
             for (prior_j, prior_w) in top_j.iter_mut().zip(top_w.iter_mut()) {
@@ -453,11 +454,15 @@ pub(crate) fn clearance_failure(cause: ClothError) -> ClearanceFinding {
         min_clearance: Length::mm(0.0), violating_vertices: 0 }
 }
 
-pub(crate) fn clearance_length(m: f64) -> Result<Length, ClearanceFinding> {
+pub(crate) fn checked_length(m: f64) -> Option<Length> {
     if !m.is_finite() || (m * 1e9).abs() >= 9.223_372_036_854_775e18 {
-        return Err(unchecked_clearance());
+        return None;
     }
-    Ok(Length::m(m))
+    Some(Length::m(m))
+}
+
+pub(crate) fn clearance_length(m: f64) -> Result<Length, ClearanceFinding> {
+    checked_length(m).ok_or_else(unchecked_clearance)
 }
 
 fn check_clearance(
@@ -744,7 +749,7 @@ pub fn unskin_garment_to_bind<'a>(
         push(&mut out.panels, pm)?;
     }
     for i in 0..draped.positions.len() {
-        let rep = draped.weld_of(u32::try_from(i).map_err(|_| Invalid("unskin vertex index"))?);
+        let rep = draped.weld_of(crate::checked_int::<u32, _>(i, Invalid("unskin vertex index"))?);
         let r = idx(rep);
         let m = blended_mat4(at(&weights.joints_0, r)?, at(&weights.weights_0, r)?, &posed.skin_mats)?;
         let p_bind = invert_affine_point(m, at(&draped.positions, r)?)?;
@@ -990,6 +995,8 @@ pub enum GarmentIntegrityFinding {
     SeamWeightMismatch { vertex: u32, rep: u32 },
     SeamMorphSplit { morph_idx: usize, vertex: u32, rep: u32, gap_mm: f64 },
     MeshSpikeDetected { tri: u32, edge_mm: f64, position: Vec3 },
+    /// Exact cause of a failed skin dimension or influence check.
+    Skin(ClothError),
 }
 
 /// Automated SOTA garment verification gate: FAILS HARD with an exact diagnostic if ANY sewn seam
@@ -1004,14 +1011,14 @@ pub fn verify_garment_integrity(
     let n = garment.positions.len();
     if n == 0 || garment.triangles.is_empty() || garment.tri_layer.len() != garment.triangles.len() || !garment.valid_topology() {
         if let Some(i) = garment.positions.iter().position(|&p| !finite(p)) {
-            let vertex = u32::try_from(i).map_err(|_| GarmentIntegrityFinding::InvalidTopology)?;
+            let vertex = crate::checked_int::<u32, _>(i, GarmentIntegrityFinding::InvalidTopology)?;
             return Err(GarmentIntegrityFinding::NonFiniteVertex { vertex });
         }
         return Err(GarmentIntegrityFinding::InvalidTopology);
     }
     if let Some(w) = weights {
         check_skin(n, &w.joints_0, &w.weights_0, usize::from(u16::MAX) + 1)
-            .map_err(|_| GarmentIntegrityFinding::InvalidSkin)?;
+            .map_err(GarmentIntegrityFinding::Skin)?;
     }
     for (morph_idx, deltas) in morph_deltas.iter().enumerate() {
         if deltas.len() != n || !deltas.iter().all(|&p| finite(p)) {
@@ -1028,7 +1035,7 @@ pub fn verify_garment_integrity(
     let mut worst_edge_m = 0.0f64;
 
     for (i, &p) in garment.positions.iter().enumerate() {
-        let vertex = u32::try_from(i).map_err(|_| GarmentIntegrityFinding::InvalidTopology)?;
+        let vertex = crate::checked_int::<u32, _>(i, GarmentIntegrityFinding::InvalidTopology)?;
         let rep = garment.weld_of(vertex);
         let r = idx(rep);
         if r != i {
@@ -1083,7 +1090,7 @@ pub fn verify_garment_integrity(
         }
         if !max_e.is_finite() || max_e > max_edge_m {
             return Err(GarmentIntegrityFinding::MeshSpikeDetected {
-                tri: u32::try_from(ti).map_err(|_| GarmentIntegrityFinding::InvalidTopology)?,
+                tri: crate::checked_int::<u32, _>(ti, GarmentIntegrityFinding::InvalidTopology)?,
                 edge_mm: max_e * 1000.0,
                 position: (pa + pb + pc) * (1.0 / 3.0),
             });

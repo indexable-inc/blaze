@@ -65,14 +65,18 @@ pub enum StlReadError {
     LengthMismatch { declared: u32, actual_bytes: usize },
     Empty,
     NonFinite { triangle: u32, slot: u8 },
-    InvalidUtf8,
     Syntax { line: u32, expected: &'static str },
     BadFloat { line: u32 },
     Weld(WeldError),
     Alloc(AllocFailure),
+    Utf8(core::str::Utf8Error),
 }
 
-alloc_error!(StlReadError);
+impl From<AllocFailure> for StlReadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Auto-detect Binary vs ASCII STL and strictly parse `bytes` into [`LoadedStl`].
 pub fn read_stl<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>, StlReadError> {
@@ -87,8 +91,9 @@ pub fn read_stl<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>
 fn binary_count(bytes: &[u8]) -> Result<u32, StlReadError> {
     let end = HEADER_BYTES + 4;
     let truncated = StlReadError::Truncated { want: end, got: bytes.len() };
-    let count = bytes.get(HEADER_BYTES..end).ok_or(truncated)?;
-    Ok(u32::from_le_bytes(count.try_into().map_err(|_| truncated)?))
+    let mut count = [0u8; 4];
+    count.copy_from_slice(bytes.get(HEADER_BYTES..end).ok_or(truncated)?);
+    Ok(u32::from_le_bytes(count))
 }
 
 /// Parse `bytes` strictly as a standard binary STL file.
@@ -120,8 +125,10 @@ pub fn read_stl_binary<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<Loaded
         // Four triples of binary32 followed by the two attribute bytes.
         let mut vectors = [[0.0f32; 3]; 4];
         let slots = vectors.iter_mut().flatten();
-        for ((slot, dst), word) in (0u8..12).zip(slots).zip(facet.chunks_exact(4)) {
-            let val = f32::from_le_bytes(word.try_into().map_err(|_| mismatch)?);
+        for ((slot, dst), chunk) in (0u8..12).zip(slots).zip(facet.chunks_exact(4)) {
+            let mut word = [0u8; 4];
+            word.copy_from_slice(chunk);
+            let val = f32::from_le_bytes(word);
             if !val.is_finite() {
                 return Err(StlReadError::NonFinite { triangle: t, slot });
             }
@@ -145,7 +152,7 @@ pub fn read_stl_binary<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<Loaded
 /// Parse `bytes` strictly as an ASCII STL file.
 pub fn read_stl_ascii<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>, StlReadError> {
     check_byte_limit(bytes, opts.limits)?;
-    let text = core::str::from_utf8(bytes).map_err(|_| StlReadError::InvalidUtf8)?;
+    let text = core::str::from_utf8(bytes).map_err(StlReadError::Utf8)?;
     let to_m = 1.0 / opts.unit.scale();
 
     let mut corners: Vec<[P3; 3], Alloc<'a>> = Vec::new_in(opts.alloc);
@@ -363,7 +370,9 @@ fn parse_vec3<'a>(tokens: &mut impl Iterator<Item = &'a str>, line: u32) -> Resu
         {
             return Err(StlReadError::BadFloat { line });
         }
-        let v = tok.parse::<f64>().map_err(|_| StlReadError::BadFloat { line })?;
+        let Ok(v) = tok.parse::<f64>() else {
+            return Err(StlReadError::BadFloat { line });
+        };
         if !v.is_finite() {
             return Err(StlReadError::BadFloat { line });
         }

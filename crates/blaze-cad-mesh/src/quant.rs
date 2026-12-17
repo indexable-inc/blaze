@@ -168,8 +168,10 @@ pub fn quantize_positions_planted<'a>(
                 let t = (f64::from(x) - lo) / span * 65535.0;
                 let r = if toward_zero { trunc(t) } else { round_even(t) };
                 // Clamped to the range first, so the conversion is exact.
-                *code = u16::try_from(trunc_i64(r.clamp(0.0, 65535.0)))
-                    .map_err(|_| QuantError::DecodeOverflow { axis })?;
+                let Ok(rounded) = u16::try_from(trunc_i64(r.clamp(0.0, 65535.0))) else {
+                    return Err(QuantError::DecodeOverflow { axis });
+                };
+                *code = rounded;
             }
         }
         push(&mut values, q)?;

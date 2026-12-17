@@ -504,13 +504,21 @@ impl From<AllocFailure> for PictureError {
     }
 }
 
+// TryFromIntError carries no payload. Frame budgets are checked separately
+// so an oversized image retains its pixel count and limit.
+impl From<core::num::TryFromIntError> for PictureError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::Unbounded
+    }
+}
+
 /// Both the RGBA8 and f64 depth slices must fit, even if the caller lifts its budget.
 fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureError> {
     if width == 0 || height == 0 {
         return Err(PictureError::Empty { width, height });
     }
-    let bytes = usize::try_from(isize::MAX).map_err(|_| PictureError::Unbounded)?;
-    let limit = u64::try_from(bytes / core::mem::size_of::<f64>()).map_err(|_| PictureError::Unbounded)?;
+    let bytes = usize::try_from(isize::MAX)?;
+    let limit = u64::try_from(bytes / core::mem::size_of::<f64>())?;
     let most = most.min(MAX_FRAME_PIXELS).min(limit);
     let pixels = u64::from(width).checked_mul(u64::from(height))
         .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most })?;
@@ -518,7 +526,7 @@ fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureErro
         return Err(PictureError::TooManyPixels { pixels, most });
     }
     // The depth buffer limit also bounds every four-byte RGBA offset.
-    usize::try_from(pixels).map_err(|_| PictureError::TooManyPixels { pixels, most })
+    Ok(usize::try_from(pixels)?)
 }
 
 /// What a render did, in work units. SDF point and box counters saturate
@@ -1178,7 +1186,7 @@ fn trace_packet(
         let y = ys.get(..eval_n).ok_or(PictureError::Unbounded)?;
         let z = zs.get(..eval_n).ok_or(PictureError::Unbounded)?;
         let distances = dists.get_mut(..eval_n).ok_or(PictureError::Unbounded)?;
-        stats.points = stats.points.saturating_add(u64::try_from(active_n).map_err(|_| PictureError::Unbounded)?);
+        stats.points = stats.points.saturating_add(u64::try_from(active_n)?);
         match eval_points(t, Points { x, y, z }, distances, lanes, sc) {
             Ok(()) => {}
             Err(EvalError::NonFinite { .. }) => {
@@ -1321,7 +1329,7 @@ fn render_tile_pixels(
 ) -> Result<(), PictureError> {
     let w = idx(cam.width);
     let offsets: &[(f64, f64)] = if o.supersample == 1 { &[(0.5, 0.5)] } else { &RGSS_2X2 };
-    let batch = u32::try_from(PACKET / offsets.len()).map_err(|_| PictureError::Unbounded)?;
+    let batch = u32::try_from(PACKET / offsets.len())?;
     let dummy_job = RayJob {
         origin: Vec3::new(0.0, 0.0, 0.0),
         dir: Vec3::new(0.0, 0.0, 1.0),

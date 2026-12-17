@@ -187,7 +187,9 @@ impl MetalGpuBackend {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 (id != 0).then(|| id.wrapping_add(1))
             })
-            .map_err(|_| invalid("Metal backend identifiers exhausted"))?;
+            .map_err(|id| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal backend identifiers exhausted at reserved ID {id}"
+            ))))?;
         Ok(Self {
             #[blaze::lock_exception(
                 tried = "claimed",
@@ -229,7 +231,9 @@ impl MetalGpuBackend {
             return Err(invalid("Metal kernel ID is already registered"));
         }
         let entry = vacant(&mut state.kernels, "Metal kernels")
-            .map_err(|_| invalid("Metal kernel table is full"))?;
+            .map_err(|error| SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal kernel registration: {error}"
+            ))))?;
         match self.compile_kernel(spec) {
             Ok((kernel, stats)) => {
                 *entry = Some(KernelSlot {
@@ -336,8 +340,10 @@ fn vacant<'a, T>(
 }
 
 fn host_len(byte_len: u64) -> Result<usize, GpuError> {
-    let error = GpuError::OutOfMemory { asked: byte_len };
-    isize::try_from(byte_len).map(isize::unsigned_abs).map_err(|_| error)
+    let Ok(len) = isize::try_from(byte_len) else {
+        return Err(GpuError::OutOfMemory { asked: byte_len });
+    };
+    Ok(len.unsigned_abs())
 }
 
 fn check_length(expected: usize, actual: usize) -> Result<(), GpuError> {
@@ -403,7 +409,8 @@ impl GpuBackend for MetalGpuBackend {
     }
 
     fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError> {
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
         let slot = buffer(&state.buffers, id)?;
         if slot.buffer.has_active_host_borrow() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
@@ -412,14 +419,17 @@ impl GpuBackend for MetalGpuBackend {
             return Err(state.unavailable_buffer(id));
         }
         check_length(slot.buffer.len_bytes(), bytes.len())?;
-        let mut dst = slot.buffer.try_borrow_mut_slice::<u8>()
-            .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+        let mut dst = slot.buffer.try_borrow_mut_slice::<u8>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::BufferHostBorrowed { buf_id: id }
+        })?;
         dst.copy_from_slice(bytes);
         Ok(())
     }
 
     fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError> {
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
         let slot = buffer(&state.buffers, id)?;
         if slot.buffer.is_host_mut_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
@@ -430,8 +440,10 @@ impl GpuBackend for MetalGpuBackend {
         check_length(slot.buffer.len_bytes(), dst.len())?;
         // The copy completes under the backend lock. No host view escapes to
         // require an exclusive reclaim before this buffer's next submission.
-        let bytes = slot.buffer.try_borrow_slice::<u8>()
-            .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+        let bytes = slot.buffer.try_borrow_slice::<u8>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::BufferHostBorrowed { buf_id: id }
+        })?;
         dst.copy_from_slice(&bytes);
         Ok(())
     }
@@ -690,9 +702,9 @@ impl MetalGpuBackend {
             }
             None => None,
         };
-        let table_full = GpuError::BackendTableFull {
+        let table_full = |capacity| GpuError::BackendTableFull {
             table: "Metal dispatch bindings",
-            capacity: MAX_SAFE_BINDINGS,
+            capacity,
         };
         let mut bindings = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
         let mut refs = FixedVec::<_, MAX_SAFE_BINDINGS>::new();
@@ -707,9 +719,9 @@ impl MetalGpuBackend {
             }
             check_length(slot.buffer.len_bytes(), host_len(binding.byte_len)?)?;
             bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
-                .map_err(|_| table_full)?;
+                .map_err(|full| table_full(full.cap))?;
             if !refs.as_slice().contains(&binding.buf_id) {
-                refs.push(binding.buf_id).map_err(|_| table_full)?;
+                refs.push(binding.buf_id).map_err(|full| table_full(full.cap))?;
                 bytes = bytes.saturating_add(slot.buffer.len_bytes().widen_to());
             }
         }

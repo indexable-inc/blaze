@@ -54,7 +54,7 @@ const LEAF_TRIS: usize = 8;
 const INVALID_BVH: ClothError = ClothError::Invalid("collider BVH index");
 
 fn bvh_id(n: usize) -> Result<u32, ClothError> {
-    u32::try_from(n).map_err(|_| INVALID_BVH)
+    crate::checked_int::<u32, _>(n, INVALID_BVH)
 }
 
 /// Deterministic BVH triangle collider with exact closest-point + angle-weighted pseudonormal sign.

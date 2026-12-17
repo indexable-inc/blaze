@@ -146,7 +146,7 @@ pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> 
             sum_cur += (a - b).length();
             sum_rev += (a - br).length();
         }
-        let count = f64::from(u32::try_from(count).map_err(|_| invalid)?);
+        let count = f64::from(crate::checked_int::<u32, _>(count, invalid)?);
         let mean_cur = sum_cur / count;
         let mean_rev = sum_rev / count;
         if !(mean_cur * 1e9 < 9.223_372_036_854_775e18 && mean_rev * 1e9 < 9.223_372_036_854_775e18) {
@@ -913,7 +913,7 @@ fn project_self_collision(
         let cy = cell_coord(p.y, inv_cell)?;
         let cz = cell_coord(p.z, inv_cell)?;
         let key = [cx, cy, cz];
-        push(cells, (key, u32::try_from(i).map_err(|_| Mesh2DError::SizeOverflow)?))?;
+        push(cells, (key, u32::try_from(i)?))?;
     }
     cells.sort_unstable();
 
@@ -988,7 +988,7 @@ fn weld_seams_topologically(
     let n = mesh.pos.len();
     let mut parent = crate::Scratch::new(scratch);
     for i in 0..n {
-        push(&mut parent, u32::try_from(i).map_err(|_| Mesh2DError::SizeOverflow)?)?;
+        push(&mut parent, u32::try_from(i)?)?;
     }
 
     fn find(parent: &mut [u32], mut x: u32) -> Result<u32, Mesh2DError> {
@@ -1032,7 +1032,7 @@ fn weld_seams_topologically(
     }
 
     for i in 0..n {
-        let root = find(&mut parent, u32::try_from(i).map_err(|_| Mesh2DError::SizeOverflow)?)?;
+        let root = find(&mut parent, u32::try_from(i)?)?;
         *mesh.weld_rep.get_mut(i).ok_or(InvalidTopology)? = root;
         let r = idx(root);
         let fixed = pinned.get_mut(r).ok_or(InvalidTopology)?;

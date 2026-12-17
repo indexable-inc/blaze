@@ -32,7 +32,12 @@ pub enum PreviewError {
     Png(PngError),
 }
 
-blaze_own::enum_from!(PreviewError { Alloc(AllocFailure) });
+impl From<AllocFailure> for PreviewError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Camera angle presets for visual garment inspection (glTF Y-up, front = `-Z`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,7 +88,7 @@ pub fn render_studio_preview_png<'a>(
         return Err(PreviewError::Invalid("garment fabric index"));
     }
     // Build combined material table: garment fabrics [0..F], mannequin skin [F], boots [F+1].
-    let skin = u32::try_from(fabrics.len()).map_err(|_| PreviewError::Invalid("fabric count"))?;
+    let skin = crate::checked_int::<u32, _>(fabrics.len(), PreviewError::Invalid("fabric count"))?;
     let skin_role = MaterialRole(skin);
     let boot_role = MaterialRole(skin.checked_add(1).ok_or(PreviewError::Invalid("boot role"))?);
 

@@ -34,7 +34,8 @@ pub struct NodeVaryings {
 
 #[gpu::vertex]
 pub fn edge_vs(vi: VertexIndex, ii: InstanceIndex, cam: &Pod32, edges: &[Pod32]) -> EdgeVaryings {
-    let _ = (vi, ii, cam, edges);
+    // The GPU macro exports the parameter names as WGSL bindings and slots.
+    let _shader_inputs = (vi, ii, cam, edges);
     EdgeVaryings { pos: Position(vec4(0.0, 0.0, 0.0, 1.0)), col: Vec4::splat(1.0), side: 0.0 }
 }
 
@@ -45,7 +46,7 @@ pub fn edge_fs(v: EdgeVaryings) -> Vec4 {
 
 #[gpu::vertex]
 pub fn node_vs(vi: VertexIndex, ii: InstanceIndex, cam: &Pod32, nodes: &[Pod32]) -> NodeVaryings {
-    let _ = (vi, ii, cam, nodes);
+    let _shader_inputs = (vi, ii, cam, nodes);
     NodeVaryings {
         pos: Position(vec4(0.0, 0.0, 0.0, 1.0)),
         uv: vec2(0.0, 0.0),

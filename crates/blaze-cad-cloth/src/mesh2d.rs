@@ -36,16 +36,27 @@ pub enum Mesh2DError {
     SeamSegmentMismatch { seam: &'static str, segs_a: u32, segs_b: u32 },
 }
 
-blaze_own::enum_from!(Mesh2DError { Alloc(AllocFailure) });
+impl From<AllocFailure> for Mesh2DError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<core::num::TryFromIntError> for Mesh2DError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::SizeOverflow
+    }
+}
 
 #[inline]
 pub(crate) fn at<T: Copy>(column: &[T], i: usize) -> Result<T, Mesh2DError> {
-    crate::at(column, i).map_err(|_| Mesh2DError::InvalidTopology)
+    column.get(i).copied().ok_or(Mesh2DError::InvalidTopology)
 }
 
 #[inline]
 pub(crate) fn at_mut<T>(column: &mut [T], i: usize) -> Result<&mut T, Mesh2DError> {
-    crate::at_mut(column, i).map_err(|_| Mesh2DError::InvalidTopology)
+    column.get_mut(i).ok_or(Mesh2DError::InvalidTopology)
 }
 
 /// Indexing metadata for one discretized panel inside a [`ClothMesh`].
@@ -276,7 +287,7 @@ pub fn build_cloth_mesh<'a>(
             .ok_or(Mesh2DError::MissingEdge { panel: seam.panel_a, edge: seam.edge_a })?;
         let (side_b, off_b, eb) = index.edge(pb, seam.edge_b)
             .ok_or(Mesh2DError::MissingEdge { panel: seam.panel_b, edge: seam.edge_b })?;
-        let seam_idx = u32::try_from(seam_idx).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let seam_idx = u32::try_from(seam_idx)?;
         if !seam.fold_angle_rad.is_finite() || !seam.topstitch_depth.as_m().is_finite() {
             return Err(Mesh2DError::InvalidInput { what: "seam fold or depth" });
         }
@@ -329,10 +340,8 @@ pub fn build_cloth_mesh<'a>(
             let f = f64::from(k) / f64::from(segs);
             let hs = (ispec.host_s0 + (ispec.host_s1 - ispec.host_s0) * f).clamp(0.0, 1.0);
             let ht = (ispec.host_t0 + (ispec.host_t1 - ispec.host_t0) * f).clamp(0.0, 1.0);
-            let hi = u32::try_from(crate::trunc_i64(round(hs * f64::from(host_slice.nu))))
-                .map_err(|_| Mesh2DError::SizeOverflow)?;
-            let hj = u32::try_from(crate::trunc_i64(round(ht * f64::from(host_slice.nv))))
-                .map_err(|_| Mesh2DError::SizeOverflow)?;
+            let hi = u32::try_from(crate::trunc_i64(round(hs * f64::from(host_slice.nu))))?;
+            let hj = u32::try_from(crate::trunc_i64(round(ht * f64::from(host_slice.nv))))?;
             let host_v = host_slice.grid_vertex(hi, hj);
             let sk = if ispec.reversed { segs - k } else { k };
             let sub_v = sub_slice.side_vertex(sub_side, sub_off + sk);
@@ -439,15 +448,15 @@ fn add_panel<'a>(mesh: &mut ClothMesh<'a>, panel: &PanelSpec<'_>, scratch: Alloc
     let stride = nu.checked_add(1).ok_or(overflow)?;
     let vert_count = stride.checked_mul(nv.checked_add(1).ok_or(overflow)?).ok_or(overflow)?;
     let tri_count = nu.checked_mul(nv).and_then(|n| n.checked_mul(2)).ok_or(overflow)?;
-    let vert_start = u32::try_from(mesh.pos.len()).map_err(|_| overflow)?;
-    let tri_start = u32::try_from(mesh.triangles.len()).map_err(|_| overflow)?;
+    let vert_start = u32::try_from(mesh.pos.len())?;
+    let tri_start = u32::try_from(mesh.triangles.len())?;
     if idx(vert_start.checked_add(vert_count).ok_or(overflow)?) > MAX_ELEMENTS
         || idx(tri_start.checked_add(tri_count).ok_or(overflow)?) > MAX_ELEMENTS
     {
         return Err(overflow);
     }
-    let panel_idx = u16::try_from(mesh.panels.len()).map_err(|_| overflow)?;
-    let fabric = u16::try_from(panel.fabric_idx).map_err(|_| overflow)?;
+    let panel_idx = u16::try_from(mesh.panels.len())?;
+    let fabric = u16::try_from(panel.fabric_idx)?;
     let b_pts = panel.sample_side(Side::Bottom, scratch)?;
     let t_pts = panel.sample_side(Side::Top, scratch)?;
     let l_pts = panel.sample_side(Side::Left, scratch)?;
@@ -474,7 +483,7 @@ fn add_panel<'a>(mesh: &mut ClothMesh<'a>, panel: &PanelSpec<'_>, scratch: Alloc
                 return Err(Mesh2DError::InvalidInput { what: "panel coordinates" });
             }
             let p3 = panel.wrap.checked_map(uv).ok_or(Mesh2DError::InvalidInput { what: "panel placement" })?;
-            let vid = u32::try_from(mesh.pos.len()).map_err(|_| overflow)?;
+            let vid = u32::try_from(mesh.pos.len())?;
             push(&mut mesh.pos, p3)?;
             push(&mut mesh.init_pos, p3)?;
             push(&mut mesh.normals, Vec3::new(0.0, 0.0, -1.0))?;
@@ -666,7 +675,7 @@ pub(crate) fn collect_half_edges<'s>(
         };
         for (v0, v1, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
             let (lo, hi) = if v0 < v1 { (v0, v1) } else { (v1, v0) };
-            let tri = u32::try_from(ti).map_err(|_| Mesh2DError::SizeOverflow)?;
+            let tri = u32::try_from(ti)?;
             push(&mut edges, HalfEdge { lo, hi, v0, v1, opp, tri })?;
         }
     }

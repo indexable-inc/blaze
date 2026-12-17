@@ -4,7 +4,9 @@
 
 use core::fmt;
 
-use blaze_text::{Put, Show, Shown, Writes};
+use blaze_math::Singular;
+use blaze_own::AllocFailure;
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use blaze_units::{Angle, Length};
 
 use crate::level::Level;
@@ -209,6 +211,14 @@ pub enum CadError {
     Full { what: &'static str, most: u64 },
     /// A node id that is not this graph's.
     Foreign { id: u32 },
+    /// A curve or guide table could not be allocated.
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for CadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
 }
 
 impl CadError {
@@ -250,6 +260,9 @@ impl Show for CadError {
             CadError::Full { what, most } => {
                 out.str("the graph's ").str(what).str(" table is full at ").int(*most).str(" (Limits)");
             }
+            CadError::Alloc(error) => {
+                out.str("NURBS: ").put_display(error);
+            }
             CadError::Foreign { id } => {
                 out.str("node ").int(*id).str(" is not in this graph");
             }
@@ -274,11 +287,27 @@ pub enum CompileError {
     Foreign { id: u32 },
     /// Choices made for another tape: `given` sites where the tape has `sites`.
     WrongChoices { sites: u64, given: u64 },
+    /// A lowered affine map has no finite inverse.
+    Singular(Singular),
+    /// A grid summary could not be allocated.
+    Alloc(AllocFailure),
+}
+
+impl From<core::num::TryFromIntError> for CompileError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::StorageOverflow
+    }
 }
 
 impl Show for CompileError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            CompileError::Singular(error) => {
+                out.str("affine map has no finite inverse, determinant ").float(error.det);
+            }
+            CompileError::Alloc(error) => {
+                out.str("grid summary: ").put_display(error);
+            }
             CompileError::NonFinite => {
                 out.str("field lowering produced a non-finite value");
             }
@@ -338,12 +367,17 @@ pub enum DecodeError {
     Trailing { extra: u64 },
     /// More values are live at once than registers ([`crate::Limits::most_registers`]).
     TooWide { most: u64 },
+    /// A grid summary could not be allocated.
+    Alloc(AllocFailure),
 }
 
 impl Show for DecodeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("tape bytes refused: ");
         match self {
+            DecodeError::Alloc(error) => {
+                out.str("grid summary: ").put_display(error);
+            }
             DecodeError::NonFinite { at } => {
                 out.str("a non-finite value is invalid at byte ").int(*at);
             }
@@ -459,16 +493,42 @@ impl Show for InspectError {
     }
 }
 
-macro_rules! show_errors {
-    ($($error:ident),+) => {$(
-        impl fmt::Display for $error {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&Shown(self), f)
-            }
-        }
-
-        impl core::error::Error for $error {}
-    )+};
+impl fmt::Display for CadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
 }
 
-show_errors!(CadError, CompileError, DecodeError, EvalError, InspectError);
+impl core::error::Error for CadError {}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for CompileError {}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for DecodeError {}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for EvalError {}
+
+impl fmt::Display for InspectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for InspectError {}

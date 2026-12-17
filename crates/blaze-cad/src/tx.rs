@@ -91,33 +91,33 @@ impl ModelTx {
         let features = model.features();
 
         let parts_start = u32::try_from(self.parts_pool.len())
-            .map_err(|_| ModelError::Alloc { what: "tx parts pool" })?;
+            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts pool" }))?;
         let parts_len = u32::try_from(parts.len())
-            .map_err(|_| ModelError::Alloc { what: "tx parts snapshot" })?;
+            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx parts snapshot" }))?;
         let features_start = u32::try_from(self.features_pool.len())
-            .map_err(|_| ModelError::Alloc { what: "tx features pool" })?;
+            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx features pool" }))?;
         let features_len = u32::try_from(features.len())
-            .map_err(|_| ModelError::Alloc { what: "tx features snapshot" })?;
+            .map_err(crate::out_of_range(ModelError::Alloc { what: "tx features snapshot" }))?;
         let parts_end = parts_start.checked_add(parts_len).ok_or(ModelError::Alloc { what: "tx parts pool" })?;
         let features_end = features_start.checked_add(features_len).ok_or(ModelError::Alloc { what: "tx features pool" })?;
 
         let prev_parts_len = self.parts_pool.len();
         let prev_feat_len = self.features_pool.len();
 
-        if self.parts_pool.try_extend_from_slice(parts).is_err() {
+        if let Err(cause) = self.parts_pool.try_extend_from_slice(parts) {
             self.parts_pool.truncate(prev_parts_len);
-            return Err(ModelError::Alloc { what: "tx parts snapshot" });
+            return Err(ModelError::Allocation { what: "tx parts snapshot", cause });
         }
-        if self.features_pool.try_extend_from_slice(features).is_err() {
+        if let Err(cause) = self.features_pool.try_extend_from_slice(features) {
             self.parts_pool.truncate(prev_parts_len);
             self.features_pool.truncate(prev_feat_len);
-            return Err(ModelError::Alloc { what: "tx features snapshot" });
+            return Err(ModelError::Allocation { what: "tx features snapshot", cause });
         }
         let span = CheckpointSpan { id, parts_start, parts_end, features_start, features_end };
-        if self.checkpoints.try_push(span).is_err() {
+        if let Err(cause) = self.checkpoints.try_push(span) {
             self.parts_pool.truncate(prev_parts_len);
             self.features_pool.truncate(prev_feat_len);
-            return Err(ModelError::Alloc { what: "tx checkpoint stack" });
+            return Err(ModelError::Allocation { what: "tx checkpoint stack", cause: cause.why });
         }
         self.next_id = id.0.checked_add(1);
         Ok(id)
@@ -143,8 +143,8 @@ impl ModelTx {
         arg: &'static str,
     ) -> Result<(Range<usize>, Range<usize>), ModelError> {
         let invalid = || ModelError::Argument { function, arg, accepted: "a valid checkpoint slice" };
-        let parts = span.parts().map_err(|_| invalid())?;
-        let features = span.features().map_err(|_| invalid())?;
+        let parts = span.parts().map_err(crate::out_of_range(invalid()))?;
+        let features = span.features().map_err(crate::out_of_range(invalid()))?;
         model.restore_snapshot(
             self.parts_pool.as_slice().get(parts.clone()).ok_or_else(invalid)?,
             self.features_pool.as_slice().get(features.clone()).ok_or_else(invalid)?,
@@ -161,7 +161,7 @@ impl ModelTx {
             arg: "id",
             accepted: "a live CheckpointId",
         };
-        let idx = stack.binary_search_by_key(&id, |span| span.id).map_err(|_| invalid)?;
+        let Ok(idx) = stack.binary_search_by_key(&id, |span| span.id) else { return Err(invalid) };
         let span = *stack.get(idx).ok_or(invalid)?;
         let (parts, features) = self.restore(model, span, "ModelTx::rollback", "id")?;
 

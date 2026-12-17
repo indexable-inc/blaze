@@ -31,13 +31,24 @@ pub enum GltfIoError {
     BadHeader,
     MissingJsonChunk,
     MissingBinChunk,
-    JsonParse,
     MissingMesh { index: usize },
     UnsupportedAccessor,
     OutOfBounds,
+    Json(blaze_json::Error),
+    InvalidJointName(core::str::Utf8Error),
 }
 
-blaze_own::enum_from!(GltfIoError { Alloc(AllocFailure) });
+impl From<AllocFailure> for GltfIoError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+impl From<core::num::TryFromIntError> for GltfIoError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::OutOfBounds
+    }
+}
 
 /// One joint in a glTF skeleton hierarchy.
 pub struct JointDef<'a> {
@@ -75,13 +86,13 @@ pub struct LoadedPanelEntry<'a> {
 
 impl LoadedPanelEntry<'_> {
     #[inline]
-    pub fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name).unwrap_or("")
+    pub fn name_str(&self) -> Result<&str, core::str::Utf8Error> {
+        core::str::from_utf8(&self.name)
     }
 
     #[inline]
-    pub fn host_panel_str(&self) -> Option<&str> {
-        self.host_panel.as_ref().and_then(|v| core::str::from_utf8(v).ok())
+    pub fn host_panel_str(&self) -> Result<Option<&str>, core::str::Utf8Error> {
+        self.host_panel.as_ref().map(|v| core::str::from_utf8(v)).transpose()
     }
 }
 
@@ -101,15 +112,21 @@ impl LoadedPanelMap<'_> {
 }
 
 #[inline]
+fn read_word<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], GltfIoError> {
+    let end = off.checked_add(N).ok_or(GltfIoError::OutOfBounds)?;
+    let mut word = [0u8; N];
+    word.copy_from_slice(bytes.get(off..end).ok_or(GltfIoError::OutOfBounds)?);
+    Ok(word)
+}
+
+#[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, GltfIoError> {
-    let word = bytes.get(off..).and_then(|tail| tail.get(..4)).ok_or(GltfIoError::OutOfBounds)?;
-    Ok(u32::from_le_bytes(word.try_into().map_err(|_| GltfIoError::OutOfBounds)?))
+    Ok(u32::from_le_bytes(read_word(bytes, off)?))
 }
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, GltfIoError> {
-    let word = bytes.get(off..).and_then(|tail| tail.get(..2)).ok_or(GltfIoError::OutOfBounds)?;
-    Ok(u16::from_le_bytes(word.try_into().map_err(|_| GltfIoError::OutOfBounds)?))
+    Ok(u16::from_le_bytes(read_word(bytes, off)?))
 }
 
 #[inline]
@@ -119,8 +136,7 @@ fn read_f32_le(bytes: &[u8], off: usize) -> Result<f32, GltfIoError> {
 }
 
 fn index<A: core::alloc::Allocator>(v: &Value<A>) -> Result<usize, GltfIoError> {
-    usize::try_from(v.as_u64().ok_or(GltfIoError::UnsupportedAccessor)?)
-        .map_err(|_| GltfIoError::OutOfBounds)
+    Ok(usize::try_from(v.as_u64().ok_or(GltfIoError::UnsupportedAccessor)?)?)
 }
 
 fn field<A: core::alloc::Allocator>(v: &Value<A>, key: &str) -> Result<usize, GltfIoError> {
@@ -309,7 +325,7 @@ fn parse_glb<'b, 's>(
     scratch: Alloc<'s>,
 ) -> Result<(Value<Alloc<'s>>, &'b [u8]), GltfIoError> {
     if glb_bytes.len() < 12 || !glb_bytes.starts_with(b"glTF") || read_u32_le(glb_bytes, 4)? != 2
-        || usize::try_from(read_u32_le(glb_bytes, 8)?).map_err(|_| GltfIoError::BadHeader)? != glb_bytes.len() {
+        || blaze_int::idx(read_u32_le(glb_bytes, 8)?) != glb_bytes.len() {
         return Err(GltfIoError::BadHeader);
     }
     let mut off = 12usize;
@@ -337,7 +353,7 @@ fn parse_glb<'b, 's>(
     let bin = bin_chunk.ok_or(GltfIoError::MissingBinChunk)?;
     // The container and the embedded glTF document carry independent versions.
     let root = blaze_json::read_in(json_bytes, blaze_json::Limits::SHIPPED, scratch)
-        .map_err(|_| GltfIoError::JsonParse)?;
+        .map_err(GltfIoError::Json)?;
     let version = root.get("asset").and_then(|asset| asset.get("version")).and_then(Value::as_str);
     if version != Some("2.0") {
         return Err(GltfIoError::BadHeader);
@@ -423,7 +439,7 @@ pub fn read_glb_skeleton_mesh<'a>(
             if pos_acc.component_type != 5126 || pos_acc.components != 3 {
                 return Err(GltfIoError::UnsupportedAccessor);
             }
-            let vertex_count = u32::try_from(pos_acc.count).map_err(|_| GltfIoError::OutOfBounds)?;
+            let vertex_count = u32::try_from(pos_acc.count)?;
             let slot = blocks.partition_point(|entry| entry.0 < key);
             let block = blocks.get_mut(slot).ok_or(GltfIoError::OutOfBounds)?;
             let base_vert = if let Some(base) = block.1 {
@@ -434,7 +450,7 @@ pub fn read_glb_skeleton_mesh<'a>(
                     width += core::mem::size_of::<[u16; 4]>() + core::mem::size_of::<[f32; 4]>();
                 }
                 charge_geometry(&mut remaining, positions.len(), pos_acc.count, width)?;
-                let base_vert = u32::try_from(positions.len()).map_err(|_| GltfIoError::OutOfBounds)?;
+                let base_vert = u32::try_from(positions.len())?;
                 base_vert.checked_add(vertex_count).ok_or(GltfIoError::OutOfBounds)?;
                 for i in 0..pos_acc.count {
                     let o = i * pos_acc.stride;
@@ -548,7 +564,7 @@ pub fn read_glb_skeleton_mesh<'a>(
             if *slot != u32::MAX {
                 return Err(GltfIoError::UnsupportedAccessor);
             }
-            *slot = u32::try_from(ji).map_err(|_| GltfIoError::OutOfBounds)?;
+            *slot = u32::try_from(ji)?;
         }
         // Build child -> parent map from node.children arrays.
         let mut node_parent = Scratch::new(scratch);
@@ -562,7 +578,7 @@ pub fn read_glb_skeleton_mesh<'a>(
                     if *slot != u32::MAX {
                         return Err(GltfIoError::UnsupportedAccessor);
                     }
-                    *slot = u32::try_from(ni).map_err(|_| GltfIoError::OutOfBounds)?;
+                    *slot = u32::try_from(ni)?;
                 }
             }
         }
@@ -649,15 +665,15 @@ pub fn read_glb_panel_metadata<'a>(
     {
         let panel_list = bp.get("panels").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
         for entry in panel_list {
-            let id = u16::try_from(field(entry, "id")?).map_err(|_| GltfIoError::OutOfBounds)?;
+            let id = u16::try_from(field(entry, "id")?)?;
             let name_str = entry.get("name").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
             if usize::from(id) != panels.len() {
                 return Err(GltfIoError::OutOfBounds);
             }
             let kind_str = entry.get("kind").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
             let kind = PanelKind::from_str(kind_str).ok_or(GltfIoError::UnsupportedAccessor)?;
-            let layer = u8::try_from(field(entry, "layer")?).map_err(|_| GltfIoError::OutOfBounds)?;
-            let fabric_idx = u16::try_from(field(entry, "material")?).map_err(|_| GltfIoError::OutOfBounds)?;
+            let layer = u8::try_from(field(entry, "layer")?)?;
+            let fabric_idx = u16::try_from(field(entry, "material")?)?;
 
             let mut name = Vec::new_in(alloc);
             for &b in name_str.as_bytes() {
@@ -725,14 +741,14 @@ impl BytePut<Scratch<'_, u8>> {
         if self.failed.is_some() {
             return;
         }
-        let _ = self.int(v);
+        self.int(v);
     }
     fn f(&mut self, v: f64) {
         if self.failed.is_some() {
             return;
         }
         let clean = if v == 0.0 { 0.0 } else { v };
-        let _ = self.float(clean);
+        self.float(clean);
     }
     fn components(&mut self, values: &[f64]) {
         for (i, &value) in values.iter().enumerate() {
@@ -749,7 +765,7 @@ impl BytePut<Scratch<'_, u8>> {
                 // Keep the writer's six-byte spelling even for tab and newline.
                 '\0'..='\u{1f}' => {
                     self.s("\\u");
-                    let _ = self.hex_fixed(u32::from(ch), 4);
+                    self.hex_fixed(u32::from(ch), 4);
                 }
                 _ => self.s(ch.encode_utf8(&mut [0; 4])),
             }
@@ -1050,7 +1066,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
                 if use_u32 {
                     push_bytes(&mut bin, &vertex.to_le_bytes())?;
                 } else {
-                    let short = u16::try_from(vertex).map_err(|_| GltfIoError::OutOfBounds)?;
+                    let short = u16::try_from(vertex)?;
                     push_bytes(&mut bin, &short.to_le_bytes())?;
                 }
             }
@@ -1144,7 +1160,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     if has_skin {
         for (ji, jt) in joints.iter().enumerate() {
             j.s(",{\"name\":");
-            let name_s = core::str::from_utf8(&jt.name).map_err(|_| GltfIoError::JsonParse)?;
+            let name_s = core::str::from_utf8(&jt.name).map_err(GltfIoError::InvalidJointName)?;
             j.q(name_s);
             if let Some(first) = *first_child.get(ji).ok_or(GltfIoError::OutOfBounds)? {
                 j.s(",\"children\":[");
@@ -1330,15 +1346,15 @@ pub fn write_skinned_glb_with_morphs<'a>(
 
     let total_len = j.buf.len().checked_add(bin.len()).and_then(|n| n.checked_add(28))
         .ok_or(GltfIoError::OutOfBounds)?;
-    let total_len = u32::try_from(total_len).map_err(|_| GltfIoError::OutOfBounds)?;
+    let total_len = u32::try_from(total_len)?;
     let mut out = Vec::new_in(alloc);
     push_bytes(&mut out, b"glTF")?;
     push_bytes(&mut out, &2u32.to_le_bytes())?;
     push_bytes(&mut out, &total_len.to_le_bytes())?;
-    push_bytes(&mut out, &u32::try_from(j.buf.len()).map_err(|_| GltfIoError::OutOfBounds)?.to_le_bytes())?;
+    push_bytes(&mut out, &u32::try_from(j.buf.len())?.to_le_bytes())?;
     push_bytes(&mut out, b"JSON")?;
     push_bytes(&mut out, &j.buf)?;
-    push_bytes(&mut out, &u32::try_from(bin.len()).map_err(|_| GltfIoError::OutOfBounds)?.to_le_bytes())?;
+    push_bytes(&mut out, &u32::try_from(bin.len())?.to_le_bytes())?;
     push_bytes(&mut out, b"BIN\0")?;
     push_bytes(&mut out, &bin)?;
     Ok(out)

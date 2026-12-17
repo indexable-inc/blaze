@@ -807,12 +807,10 @@ pub fn render_mesh_scene_planted<'a>(
         let mut picture = finish_pbr_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
         if let Some(bytes) = alpha {
             for ((pixel, depth), byte) in picture.pixels.chunks_exact_mut(4).zip(picture.depth.iter()).zip(bytes.iter()) {
-                let rgba: &mut [u8; 4] = pixel.try_into().map_err(|_| PictureError::Unbounded)?;
                 if depth.is_finite() {
-                    let [_, _, _, alpha] = rgba;
-                    *alpha = *byte;
+                    *pixel.last_mut().ok_or(PictureError::Unbounded)? = *byte;
                 } else {
-                    *rgba = o.background;
+                    pixel.copy_from_slice(&o.background);
                 }
             }
         }
@@ -1079,7 +1077,6 @@ fn build_bvh<'s>(
 ) -> Result<MeshBvh<'s>, PictureError> {
     // Parts, triangles and sibling node pairs have u32 handles. A binary
     // hierarchy with N triangles needs at most 2*N - 1 nodes.
-    let handle = |n: usize| u32::try_from(n).map_err(|_| PictureError::Unbounded);
     if parts.len() > MAX_EXPANDED_BYTES / (2 * core::mem::size_of::<Matrix>()) {
         return Err(AllocFailure::CapacityOverflow { what: "BVH parts", len: 0, additional: parts.len() }.into());
     }
@@ -1125,7 +1122,7 @@ fn build_bvh<'s>(
     let fb_linear = fallback_colour.map(srgb_to_linear);
 
     for (part_idx, (part, &xf)) in parts.iter().zip(world_xforms.iter()).enumerate() {
-        let part_idx = handle(part_idx)?;
+        let part_idx = u32::try_from(part_idx)?;
         let mirrored = xf.det() < 0.0;
         let mut nmat = cofactors(xf.linear);
         // Negate the cofactor matrix for mirrors so outward normals stay outward.
@@ -1293,7 +1290,7 @@ fn build_bvh<'s>(
     if !(root_bounds.hi - root_bounds.lo).length().is_finite() {
         return Err(PictureError::Unbounded);
     }
-    push(nodes, scratch, BvhNode { bounds: root_bounds, first: 0, count: handle(tris.len())? })?;
+    push(nodes, scratch, BvhNode { bounds: root_bounds, first: 0, count: u32::try_from(tris.len())? })?;
 
     // At most 32 SAH levels, then at most 31 halvings for a u31 count.
     // DFS needs one deferred sibling per level plus the current node.
@@ -1327,7 +1324,7 @@ fn build_bvh<'s>(
         } else {
             let min_c = axis(c_lo);
             let mut bins = [(Aabb3::EMPTY, 0u32); SAH_BINS];
-            let bin_count = f64::from(handle(SAH_BINS)?);
+            let bin_count = f64::from(u32::try_from(SAH_BINS)?);
             let inv_span = bin_count / span;
             for t in range.iter() {
                 let raw = (axis(t.centroid) - min_c) * inv_span;
@@ -1365,7 +1362,7 @@ fn build_bvh<'s>(
             if best_split == 0 {
                 start + count / 2
             } else {
-                let split_val = min_c + span * f64::from(handle(best_split)?) / bin_count;
+                let split_val = min_c + span * f64::from(u32::try_from(best_split)?) / bin_count;
                 let mut i = 0;
                 let mut j = count;
                 for _ in 0..count {
@@ -1384,12 +1381,12 @@ fn build_bvh<'s>(
             }
         };
 
-        let left_idx = handle(nodes.len())?;
+        let left_idx = u32::try_from(nodes.len())?;
         let right_idx = left_idx.checked_add(1).ok_or(PictureError::Unbounded)?;
         let lb = range_bounds(tris.get(start..mid).ok_or(PictureError::Unbounded)?);
         let rb = range_bounds(tris.get(mid..end).ok_or(PictureError::Unbounded)?);
-        push(nodes, scratch, BvhNode { bounds: lb, first: handle(start)?, count: handle(mid - start)? })?;
-        push(nodes, scratch, BvhNode { bounds: rb, first: handle(mid)?, count: handle(end - mid)? })?;
+        push(nodes, scratch, BvhNode { bounds: lb, first: u32::try_from(start)?, count: u32::try_from(mid - start)? })?;
+        push(nodes, scratch, BvhNode { bounds: rb, first: u32::try_from(mid)?, count: u32::try_from(end - mid)? })?;
         let node = nodes.get_mut(crate::idx(node_idx)).ok_or(PictureError::Unbounded)?;
         node.first = left_idx;
         node.count = 0;

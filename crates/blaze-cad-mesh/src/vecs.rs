@@ -197,9 +197,11 @@ impl Spots<'_> {
 }
 
 pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s>, AllocFailure> {
-    let n = u32::try_from(positions.len()).map_err(|_| AllocFailure::CapacityOverflow {
-        what: "mesh spot indices", len: positions.len(), additional: 0,
-    })?;
+    let Ok(n) = u32::try_from(positions.len()) else {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "mesh spot indices", len: positions.len(), additional: 0,
+        });
+    };
     let mut order = counting(n, scratch)?;
     order.sort_unstable_by(|&a, &b| {
         let point = |i| plus_zeros(positions.get(at(i)).copied().unwrap_or_default());

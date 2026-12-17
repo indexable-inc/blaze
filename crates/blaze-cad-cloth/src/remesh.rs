@@ -299,8 +299,8 @@ pub fn adaptive_refine_cloth(
     if !opts.curvature_rad_threshold.is_finite() || !opts.compression_threshold.is_finite() {
         return Err(Mesh2DError::InvalidInput { what: "remesh thresholds" });
     }
-    let orig_verts = u32::try_from(mesh.pos.len()).map_err(|_| Mesh2DError::SizeOverflow)?;
-    let orig_tris = u32::try_from(mesh.triangles.len()).map_err(|_| Mesh2DError::SizeOverflow)?;
+    let orig_verts = u32::try_from(mesh.pos.len())?;
+    let orig_tris = u32::try_from(mesh.triangles.len())?;
 
     if orig_tris == 0 {
         return Ok(RemeshReport::default());
@@ -370,7 +370,7 @@ pub fn adaptive_refine_cloth(
 
         if !candidates.is_empty() {
             // One midpoint and exactly two additional faces per selected manifold edge.
-            let splits = u32::try_from(split_count).map_err(|_| Mesh2DError::SizeOverflow)?;
+            let splits = u32::try_from(split_count)?;
             let added = splits.checked_mul(2).ok_or(Mesh2DError::SizeOverflow)?;
             if idx(orig_verts.checked_add(splits).ok_or(Mesh2DError::SizeOverflow)?) > crate::MAX_ELEMENTS
                 || idx(orig_tris.checked_add(added).ok_or(Mesh2DError::SizeOverflow)?) > crate::MAX_ELEMENTS
@@ -409,7 +409,7 @@ pub fn adaptive_refine_cloth(
                 let key = if u < v { (u, v) } else { (v, u) };
                 match candidates.binary_search_by(|e| (e.lo, e.hi).cmp(&key)) {
                     Ok(i) => {
-                        let offset = u32::try_from(i).map_err(|_| Mesh2DError::SizeOverflow)?;
+                        let offset = u32::try_from(i)?;
                         Ok(Some(orig_verts.checked_add(offset).ok_or(Mesh2DError::SizeOverflow)?))
                     }
                     Err(_) => Ok(None),
@@ -489,7 +489,7 @@ pub fn adaptive_refine_cloth(
                 let r_lo = idx(at(&mesh.weld_rep, lo)?);
                 let r_hi = idx(at(&mesh.weld_rep, hi)?);
 
-                let mid_id = u32::try_from(mesh.pos.len()).map_err(|_| Mesh2DError::SizeOverflow)?;
+                let mid_id = u32::try_from(mesh.pos.len())?;
                 let p_mid = (at(&mesh.pos, r_lo)? + at(&mesh.pos, r_hi)?) * 0.5;
                 let init_mid = (at(&mesh.init_pos, lo)? + at(&mesh.init_pos, hi)?) * 0.5;
                 let n_mid = (at(&mesh.normals, r_lo)? + at(&mesh.normals, r_hi)?)

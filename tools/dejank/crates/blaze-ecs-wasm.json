@@ -64,6 +64,17 @@
       "files": [
         "crates/blaze-ecs-wasm/src/lib.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Handle shader allocation failures by cause and remove ignored tuples.",
+      "mechanism": "Clear partial WGSL on capacity overflow and release storage on allocator refusal. Mark unused host parameters and retain GPU parameter names required by WGSL bindings.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs",
+        "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
     }
   ],
   "open": [
@@ -99,6 +110,7 @@
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 (P2) Replaced five raw pointer addr calls in lib.rs with usize casts for free-list alignment, deallocation and handle decoding. Handle lookup reuses the token bits for the slot and generation. Static review only. No builds or tests ran.",
     "H326 Bound host input allocations and validate arena alignment. Static review of all six production safety rules only. No compilation or tests ran.",
-    "H345 static verification only. No legacy vectors or flagged production casts remain. No compilation or tests ran."
+    "H345 static verification only. No legacy vectors or flagged production casts remain. No compilation or tests ran.",
+    "H364 static review only. No macro_rules, allow attributes, wildcard error mappings, ignored results or production casts remain. No builds or tests ran."
   ]
 }

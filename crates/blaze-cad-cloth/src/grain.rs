@@ -403,7 +403,7 @@ pub fn measure_cloth_strain_planted<'a>(
         let c = idx(ic);
         let panel_id = at(&garment.tri_panel, ti)?;
         let (st, valid) = eval_tri_strain(
-            u32::try_from(ti).map_err(|_| ClothError::Invalid("strain triangle index"))?,
+            crate::checked_int::<u32, _>(ti, ClothError::Invalid("strain triangle index"))?,
             panel_id,
             at(positions, a)?,
             at(positions, b)?,
@@ -620,7 +620,7 @@ pub fn relax_compression_zones<'a>(
             }
 
             let (st, valid) = eval_tri_strain(
-                u32::try_from(ti).map_err(|_| ClothError::Invalid("strain triangle index"))?,
+                crate::checked_int::<u32, _>(ti, ClothError::Invalid("strain triangle index"))?,
                 at(&garment.tri_panel, ti)?,
                 pa,
                 pb,
@@ -757,7 +757,7 @@ pub fn relax_compression_zones<'a>(
 
         // 5. Keep UV-split welded seam twins bit-for-bit coincident.
         for i in 0..n_verts {
-            let r = idx(garment.weld_of(u32::try_from(i).map_err(|_| ClothError::Invalid("compression vertex index"))?));
+            let r = idx(garment.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("compression vertex index"))?));
             if r != i {
                 *at_mut(&mut pos, i)? = at(&pos, r)?;
             }

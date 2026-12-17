@@ -55,7 +55,11 @@ pub enum FlecsError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(FlecsError);
+impl From<AllocFailure> for FlecsError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Emit `scene` as a deterministic Flecs v4.2 `.flecs` prefab script.
 pub fn flecs_prefab<'a>(scene: &Scene<'_>, opts: FlecsOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, FlecsError> {
@@ -93,13 +97,11 @@ fn write_prefab<'a>(
     }
 
     let n = scene.parts.len();
-    if u32::try_from(n).is_err() {
-        return Err(FlecsError::IndexOverflow);
-    }
-    for (i, part) in scene.parts.iter().enumerate() {
+    let part_count: u32 = crate::checked_int(n, FlecsError::IndexOverflow)?;
+    for (i, part) in (0..part_count).zip(scene.parts) {
         if let Some(p) = part.parent {
-            if idx(p) >= i {
-                return Err(FlecsError::ParentOrder { part: u32::try_from(i).map_err(|_| FlecsError::IndexOverflow)?, parent: p });
+            if p >= i {
+                return Err(FlecsError::ParentOrder { part: i, parent: p });
             }
         }
     }
@@ -121,10 +123,10 @@ fn write_prefab<'a>(
         };
         with alloc = opts.scratch { main_mesh_idx.try_push(m).map_err(|r| r.why)? };
         with alloc = opts.scratch { lod_first_idx.try_push(next_mesh).map_err(|r| r.why)? };
-        let lods = u32::try_from(part.lods.len()).map_err(|_| FlecsError::IndexOverflow)?;
+        let lods = crate::checked_int(part.lods.len(), FlecsError::IndexOverflow)?;
         next_mesh = next_mesh.checked_add(lods).and_then(|m| m.checked_add(extra_lods)).ok_or(FlecsError::IndexOverflow)?;
-        let retained = match part.collider {
-            Some(Collider::Hulls(hulls)) => u32::try_from(hulls.len()).map_err(|_| FlecsError::IndexOverflow)?,
+        let retained: u32 = match part.collider {
+            Some(Collider::Hulls(hulls)) => crate::checked_int(hulls.len(), FlecsError::IndexOverflow)?,
             Some(Collider::Box { .. } | Collider::Sphere { .. } | Collider::Mesh) | None => 0,
         };
         let count = retained.checked_add(extra_hulls).ok_or(FlecsError::IndexOverflow)?;
@@ -161,7 +163,7 @@ fn write_prefab<'a>(
                 w.s("cad.MaterialBinding: { role: ");
                 w.quoted(mat.name);
                 w.s(", slot: ");
-                let slot = u32::try_from(mi).map_err(|_| FlecsError::IndexOverflow)?;
+                let slot: u32 = crate::checked_int(mi, FlecsError::IndexOverflow)?;
                 w.u(u64::from(slot));
                 w.s(", cc0_pack: ");
                 w.quoted(mat.cc0_pack.unwrap_or(""));

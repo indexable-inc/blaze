@@ -206,7 +206,11 @@ pub enum GlbError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(GlbError);
+impl From<AllocFailure> for GlbError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// `scene` as one `.glb`, in `opts.alloc`.
 pub fn glb<'a>(scene: &Scene<'_>, opts: GlbOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
@@ -305,7 +309,7 @@ struct PartRec {
 
 /// `n` as a 32-bit count, or the file is too large.
 fn count32(n: usize) -> Result<u32, GlbError> {
-    blaze_int::len32(n).map_err(|_| GlbError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
+    crate::checked_int(n, GlbError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
 }
 
 /// The BIN chunk as it is laid out, with the views, accessors, primitives and meshes in it.
@@ -632,7 +636,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
                     bin.put(&v.to_le_bytes())?;
                 } else {
                     // At most 65,535 vertices: every index fits in 16 bits.
-                    let index = u16::try_from(v).map_err(|_| GlbError::TooLarge {
+                    let index: u16 = crate::checked_int(v, GlbError::TooLarge {
                         bytes: u64::from(v),
                         most: u64::from(u16::MAX),
                     })?;
@@ -777,29 +781,28 @@ fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
     Ok(())
 }
 
-pub(super) fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
+pub(super) fn check_material(m: &Material<'_>) -> Result<(), MaterialField> {
     let unit_range = |x: f64| x.is_finite() && (0.0..=1.0).contains(&x);
-    let bad = |field| GlbError::BadMaterial { material: i, field };
     if !m.base_colour.iter().all(|&x| unit_range(x)) {
-        return Err(bad(MaterialField::BaseColour));
+        return Err(MaterialField::BaseColour);
     }
     if !unit_range(m.metallic) {
-        return Err(bad(MaterialField::Metallic));
+        return Err(MaterialField::Metallic);
     }
     if !unit_range(m.roughness) {
-        return Err(bad(MaterialField::Roughness));
+        return Err(MaterialField::Roughness);
     }
     if !m.emissive.iter().all(|&x| unit_range(x)) {
-        return Err(bad(MaterialField::Emissive));
+        return Err(MaterialField::Emissive);
     }
     if m.emissive_strength.is_some_and(|e| !(e.is_finite() && e >= 0.0)) {
-        return Err(bad(MaterialField::EmissiveStrength));
+        return Err(MaterialField::EmissiveStrength);
     }
     if m.anisotropy.is_some_and(|a| !unit_range(a.strength) || !a.rotation.is_finite()) {
-        return Err(bad(MaterialField::Anisotropy));
+        return Err(MaterialField::Anisotropy);
     }
     if m.sheen.is_some_and(|s| !unit_range(s.roughness) || !s.colour.iter().copied().all(unit_range)) {
-        return Err(bad(MaterialField::Sheen));
+        return Err(MaterialField::Sheen);
     }
     if let Some(t) = m.transmission {
         if !unit_range(t.factor)
@@ -808,21 +811,21 @@ pub(super) fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
             || !t.attenuation_distance.is_finite() || t.attenuation_distance < 0.0
             || !t.attenuation_colour.iter().copied().all(unit_range)
         {
-            return Err(bad(MaterialField::Transmission));
+            return Err(MaterialField::Transmission);
         }
     }
     if m.pbr_textures.normal.is_some_and(|n| !n.scale.is_finite() || n.scale < 0.0) {
-        return Err(bad(MaterialField::NormalScale));
+        return Err(MaterialField::NormalScale);
     }
     if m.pbr_textures.occlusion.is_some_and(|o| !unit_range(o.strength)) {
-        return Err(bad(MaterialField::OcclusionStrength));
+        return Err(MaterialField::OcclusionStrength);
     }
     if let Some(c) = m.clearcoat {
         if !unit_range(c.factor) {
-            return Err(bad(MaterialField::Clearcoat));
+            return Err(MaterialField::Clearcoat);
         }
         if !unit_range(c.roughness) {
-            return Err(bad(MaterialField::ClearcoatRoughness));
+            return Err(MaterialField::ClearcoatRoughness);
         }
     }
     Ok(())
@@ -970,7 +973,8 @@ fn write_glb<'a>(
         return Err(GlbError::TooLarge { bytes: minimum, most });
     }
     for (i, m) in scene.materials.iter().enumerate() {
-        check_material(count32(i)?, m)?;
+        let material = count32(i)?;
+        check_material(m).map_err(|field| GlbError::BadMaterial { material, field })?;
     }
     check_textures(scene, textures)?;
     for (i, part) in parts.iter().enumerate() {
@@ -1056,7 +1060,7 @@ fn write_glb<'a>(
                 .map_err(|r| r.why)?;
         };
     }
-    let image_count = usize::try_from(image_count).map_err(|_| GlbError::TooLarge { bytes: minimum, most })?;
+    let image_count: usize = crate::checked_int(image_count, GlbError::TooLarge { bytes: minimum, most })?;
     let mut image_views = crate::work_vec::<(u32, &'static str, bool)>(image_count, s)?;
     for (i, &img) in textures.png_images.iter().enumerate() {
         let start = bin.begin_view()?;
@@ -1138,8 +1142,8 @@ fn write_glb<'a>(
     }
     text.bytes.finish()?;
     // At most `most_glb_bytes`, a `u32`.
-    let total32 = u32::try_from(total).map_err(|_| GlbError::TooLarge { bytes: total, most })?;
-    let json32 = u32::try_from(json_padded).map_err(|_| GlbError::TooLarge { bytes: json_padded, most })?;
+    let total32: u32 = crate::checked_int(total, GlbError::TooLarge { bytes: total, most })?;
+    let json32: u32 = crate::checked_int(json_padded, GlbError::TooLarge { bytes: json_padded, most })?;
     let mut out = Vec::try_with_capacity_in(idx(total32), opts.alloc)?;
     out.try_extend_from_slice(b"glTF")?;
     out.try_extend_from_slice(&2u32.to_le_bytes())?;

@@ -187,7 +187,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     for &t in body_glb.triangles.iter() {
         push(&mut col_tris, t)?;
     }
-    let hbase = u32::try_from(col_pos.len()).map_err(|_| Invalid("PSD body vertex count"))?;
+    let hbase = crate::checked_int::<u32, _>(col_pos.len(), Invalid("PSD body vertex count"))?;
     pose_head(body_glb, head_glb, &posed, &mut col_pos)?;
     for &[a, b, c] in head_glb.triangles.iter() {
         push(&mut col_tris, [hbase + a, hbase + b, hbase + c])?;
@@ -220,7 +220,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     let mut is_cloth_root = Scratch::new(scratch);
     let mut is_patch_root = Scratch::new(scratch);
     for i in 0..n_verts {
-        let r = idx(bind_garment.weld_of(u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?));
+        let r = idx(bind_garment.weld_of(crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?));
         let m = blended_mat4(at(&weights.joints_0, r)?, at(&weights.weights_0, r)?, &posed.skin_mats)?;
         let p = mul_point(m, at(&bind_garment.positions, r)?);
         if !finite(p) { return Err(Invalid("PSD garment transform")); }
@@ -554,14 +554,14 @@ pub fn compute_psd_corrective_deltas<'a>(
         let coordinate = |x: f64| {
             let cell = blaze_math::floor(x * inv_cell);
             let bounded = cell.clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX - 1));
-            i32::try_from(trunc_i64(bounded)).map_err(|_| Invalid("PSD grid coordinate"))
+            crate::checked_int::<i32, _>(trunc_i64(bounded), Invalid("PSD grid coordinate"))
         };
         Ok((coordinate(p.x)?, coordinate(p.y)?, coordinate(p.z)?))
     };
     let mut cloth_grid = Scratch::new(scratch);
     for i in 0..n_verts {
         if at(&is_cloth_root, i)? {
-            let id = u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?;
+            let id = crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?;
             push(&mut cloth_grid, (cell_key(at(&bind_garment.positions, i)?)?, id))?;
         }
     }
@@ -629,7 +629,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     // Sync deltas bit-for-bit from canonical welded roots to every UV-split seam twin!
     let mut deltas = Vec::new_in(alloc);
     for i in 0..n_verts {
-        let r = idx(bind_garment.weld_of(u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?));
+        let r = idx(bind_garment.weld_of(crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?));
         push(&mut deltas, at(&root_deltas, r)?)?;
     }
 

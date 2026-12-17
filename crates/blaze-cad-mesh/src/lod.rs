@@ -106,8 +106,9 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
         if !target.is_finite() {
             return Err(LodError::BadRatio { ratio: opts.ratio });
         }
-        let want = u32::try_from(crate::geom::trunc_i64(target))
-            .map_err(|_| LodError::BadRatio { ratio: opts.ratio })?;
+        let Ok(want) = u32::try_from(crate::geom::trunc_i64(target)) else {
+            return Err(LodError::BadRatio { ratio: opts.ratio });
+        };
         if want < opts.fewest_triangles || want >= last_count {
             break;
         }

@@ -21,7 +21,7 @@ use blaze_cad_mesh::{FeatureProtect, FeatureRegion, RedistanceOpts, solve_redist
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
 use crate::VecGuard;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, FixedString, Vec};
 use blaze_units::{Angle, Length, Plain};
 
 use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError, i64_f64, trunc_i64};
@@ -563,16 +563,13 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let n_hi = o.flush_offset.max(Length::ZERO).as_m() + sag + pad;
     let panel_aabb = frame_box_aabb(frame, [lo_u - pad, hi_u + pad], [lo_v - pad, hi_v + pad], [n_lo, n_hi]);
 
-    let mut seam_buf = [0u8; Name::CAP];
-    let seam_name = join_name_buf(o.name, "_seam", &mut seam_buf)?;
-
-    let mut cover_buf = [0u8; Name::CAP];
-    let cover_name = join_name_buf(o.name, "_cover", &mut cover_buf)?;
+    let seam_name = join_name(o.name, "_seam")?;
+    let cover_name = join_name(o.name, "_cover")?;
 
     let seam_err = (o.gap / 4.0).max(Length::nm(10_000));
     let seam_min = (o.gap / 2.0).max(Length::nm(20_000));
     let seam_feature = FeatureTarget::new(FeatureTargetOpts {
-        name: seam_name,
+        name: seam_name.as_str(),
         kind: FeatureKind::Detail,
         region: FeatureRegion::Box(panel_aabb),
         max_error: Some(seam_err),
@@ -584,7 +581,7 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let cover_err = (o.gap / 2.0).min(o.cover_thickness / 4.0).max(Length::nm(20_000));
     let cover_min = o.gap.min(o.cover_thickness).max(Length::nm(50_000));
     let cover_feature = FeatureTarget::new(FeatureTargetOpts {
-        name: cover_name,
+        name: cover_name.as_str(),
         kind: FeatureKind::MatingSurface,
         region: FeatureRegion::Box(panel_aabb),
         max_error: Some(cover_err),
@@ -677,7 +674,7 @@ pub fn project_curve_to_surface<'a>(
     let too_many = ModelError::Argument {
         function: "project_curve_to_surface", arg: "control_pts", accepted: "at most 16384 total sampled points",
     };
-    let samples_per_segment = usize::try_from(o.samples_per_segment).map_err(|_| too_many)?;
+    let samples_per_segment = usize::try_from(o.samples_per_segment).map_err(crate::out_of_range(too_many))?;
     let max_out = seg_count
         .saturating_mul(samples_per_segment)
         .saturating_add(usize::from(!o.closed));
@@ -690,7 +687,7 @@ pub fn project_curve_to_surface<'a>(
     }
 
     let mut points: Vec<SurfaceCurvePoint, Alloc<'a>> = Vec::new_in(o.alloc);
-    points.try_reserve(max_out).map_err(|_| ModelError::Alloc { what: "surface curve points" })?;
+    points.try_reserve(max_out).map_err(crate::allocation("surface curve points"))?;
 
     let mut sc = Scratch::new(o.scratch);
     let mut prev_local_n = 0.0f64;
@@ -711,7 +708,7 @@ pub fn project_curve_to_surface<'a>(
                 width: w,
                 depth: d,
             })
-            .map_err(|_| ModelError::Alloc { what: "surface curve points" })
+            .map_err(crate::push_failure("surface curve points"))
     };
 
     let invalid_curve = ModelError::Argument {
@@ -869,7 +866,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     let mut frames: VecGuard<'_, SweepFrame> = VecGuard::new(o.scratch);
     frames
         .try_reserve(curve.points.len())
-        .map_err(|_| ModelError::Alloc { what: "surface sweep frames" })?;
+        .map_err(crate::allocation("surface sweep frames"))?;
 
     let total_m = curve.total_length.as_m();
     let ts_m = o.taper_start.as_m();
@@ -938,7 +935,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
                 width: w,
                 depth: d,
             })
-            .map_err(|_| ModelError::Alloc { what: "surface sweep frames" })?;
+            .map_err(crate::push_failure("surface sweep frames"))?;
     }
 
     let solid = g.sweep_frames(SweepFramesOpts {
@@ -1146,7 +1143,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
                     let placed = g.place(cyl, Placement::shift(checked_m(u)?, checked_m(v)?, Length::ZERO))?;
                     elements
                         .try_push(placed)
-                        .map_err(|_| ModelError::Alloc { what: "pattern elements" })?;
+                        .map_err(crate::push_failure("pattern elements"))?;
                 }
             }
         }
@@ -1562,7 +1559,7 @@ fn surface_patch_aabb(
     )
 }
 
-fn join_name_buf<'a>(base: &str, suffix: &str, buf: &'a mut [u8; Name::CAP]) -> Result<&'a str, ModelError> {
+fn join_name(base: &str, suffix: &str) -> Result<FixedString<{ Name::CAP }>, ModelError> {
     let mut s_len = suffix.len().min(Name::CAP);
     while !suffix.is_char_boundary(s_len) {
         s_len -= 1;
@@ -1572,14 +1569,14 @@ fn join_name_buf<'a>(base: &str, suffix: &str, buf: &'a mut [u8; Name::CAP]) -> 
     while base_end > 0 && !base.is_char_boundary(base_end) {
         base_end -= 1;
     }
-    let bytes = base.bytes().take(base_end).chain(suffix.bytes().take(s_len));
-    for (out, byte) in buf.iter_mut().zip(bytes) {
-        *out = byte;
-    }
     let invalid = ModelError::Argument {
         function: "derive_panel", arg: "name", accepted: "a UTF-8 name fitting the feature buffer",
     };
-    core::str::from_utf8(buf.get(..base_end + s_len).ok_or(invalid)?).map_err(|_| invalid)
+    let mut name = FixedString::new();
+    for text in [base.get(..base_end), suffix.get(..s_len)] {
+        name.try_push_str(text.ok_or(invalid)?).map_err(|blaze_own::Full { .. }| invalid)?;
+    }
+    Ok(name)
 }
 
 #[inline]
@@ -1624,7 +1621,7 @@ fn pattern_radius(steps: f64, arg: &'static str) -> Result<i32, ModelError> {
     if !(0.0..=f64::from(MAX_PATTERN_ELEMENTS)).contains(&steps) {
         return Err(invalid);
     }
-    i32::try_from(trunc_i64(steps)).map_err(|_| invalid)
+    i32::try_from(trunc_i64(steps)).map_err(crate::out_of_range(invalid))
 }
 
 fn append_rib_family<P: Planted<CadPlant>>(
@@ -1655,9 +1652,9 @@ fn append_rib_family<P: Planted<CadPlant>>(
 
     match trim {
         TrimMode::Clip => {
-            let count = usize::try_from(2 * k_max + 1).map_err(|_| ModelError::Argument {
+            let count = usize::try_from(2 * k_max + 1).map_err(crate::out_of_range(ModelError::Argument {
                 function: "fill_region_pattern", arg: "pitch", accepted: "a representable rib count",
-            })?;
+            }))?;
             if elements.len().saturating_add(count) > usize::from(MAX_PATTERN_ELEMENTS) {
                 return Err(ModelError::Argument {
                     function: "fill_region_pattern",
@@ -1675,7 +1672,7 @@ fn append_rib_family<P: Planted<CadPlant>>(
                 let placed = g.place(rib_box, place)?;
                 elements
                     .try_push(placed)
-                    .map_err(|_| ModelError::Alloc { what: "pattern rib elements" })?;
+                    .map_err(crate::push_failure("pattern rib elements"))?;
             }
         }
         TrimMode::CompleteOnly => {
@@ -1776,7 +1773,7 @@ fn push_complete_rib<P: Planted<CadPlant>>(
     let placed = g.place(rib, place)?;
     elements
         .try_push(placed)
-        .map_err(|_| ModelError::Alloc { what: "pattern rib elements" })
+        .map_err(crate::push_failure("pattern rib elements"))
 }
 
 fn profile_max_radius(profile: RadiusProfile<'_>) -> Result<Length, ModelError> {

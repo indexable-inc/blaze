@@ -45,7 +45,15 @@ pub enum StepUnit {
 }
 
 impl StepUnit {
-    metre_scale!(scale_from_metres);
+    /// Multiplier converting metres to this unit.
+    #[inline]
+    pub const fn scale_from_metres(self) -> f64 {
+        match self {
+            Self::Millimeter => crate::MM_PER_M,
+            Self::Meter => 1.0,
+            Self::Inch => crate::MM_PER_M / crate::MM_PER_INCH,
+        }
+    }
 }
 
 /// Right-handed local coordinate frame in metres for placing an analytic STEP primitive.
@@ -134,7 +142,11 @@ pub enum StepError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(StepError);
+impl From<AllocFailure> for StepError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Export a [`Verified`] triangle mesh as one STEP AP214 planar
 /// `MANIFOLD_SOLID_BREP` per connected component.

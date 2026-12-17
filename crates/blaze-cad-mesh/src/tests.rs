@@ -1251,33 +1251,21 @@ fn cluster_case(tape: &Tape, plant: impl Planted<ClusterPlant>) -> Result<(), Br
     Ok(())
 }
 
-macro_rules! mesh_property {
-    ($case:ident, $baseline:ident($runs:literal), $control:ident($checks:literal),
-     $name:ident { $($bugs:tt)* }) => {
-        blaze_sim::plants! {
-            impl $name breaks MeshBroken {
-                None,
-                $($bugs)*
-            }
-        }
-
-        #[test]
-        fn $baseline() {
-            check(Config::cases($runs), |tape| $case(tape, NoPlant));
-        }
-
-        #[test]
-        fn $control() {
-            controls(Config::cases($checks), |tape, plant: $name| $case(tape, plant));
-        }
-    };
-}
-
-mesh_property! {
-    cluster_case, clusters_partition_within_caps(400), cluster_plants_are_caught(400),
-    ClusterPlant {
+blaze_sim::plants! {
+    impl ClusterPlant breaks MeshBroken {
+        None,
         OverCap => MeshBroken::OverCap { .. },
     }
+}
+
+#[test]
+fn clusters_partition_within_caps() {
+    check(Config::cases(400), |tape| cluster_case(tape, NoPlant));
+}
+
+#[test]
+fn cluster_plants_are_caught() {
+    controls(Config::cases(400), |tape, plant: ClusterPlant| cluster_case(tape, plant));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1310,11 +1298,21 @@ fn quant_case(tape: &Tape, plant: impl Planted<QuantPlant>) -> Result<(), Broken
     Ok(())
 }
 
-mesh_property! {
-    quant_case, quantized_positions_round_trip_within_bound(1000), quant_plants_are_caught(1000),
-    QuantPlant {
+blaze_sim::plants! {
+    impl QuantPlant breaks MeshBroken {
+        None,
         TowardZero => MeshBroken::QuantOutOfBound { .. },
     }
+}
+
+#[test]
+fn quantized_positions_round_trip_within_bound() {
+    check(Config::cases(1000), |tape| quant_case(tape, NoPlant));
+}
+
+#[test]
+fn quant_plants_are_caught() {
+    controls(Config::cases(1000), |tape, plant: QuantPlant| quant_case(tape, plant));
 }
 
 #[test]
@@ -1400,11 +1398,21 @@ fn hull_case(tape: &Tape, plant: impl Planted<HullPlant>) -> Result<(), Broken<M
     Ok(())
 }
 
-mesh_property! {
-    hull_case, hull_holds_every_point(1000), hull_plants_are_caught(1000),
-    HullPlant {
+blaze_sim::plants! {
+    impl HullPlant breaks MeshBroken {
+        None,
         SkipVertex => MeshBroken::HullMissing { .. },
     }
+}
+
+#[test]
+fn hull_holds_every_point() {
+    check(Config::cases(1000), |tape| hull_case(tape, NoPlant));
+}
+
+#[test]
+fn hull_plants_are_caught() {
+    controls(Config::cases(1000), |tape, plant: HullPlant| hull_case(tape, plant));
 }
 
 #[test]
@@ -1755,11 +1763,21 @@ fn redistance_case(tape: &Tape, plant: impl Planted<RedistancePlant> + Copy) -> 
     Ok(())
 }
 
-mesh_property! {
-    redistance_case, redistance_grid_matches_exact_field(40), redistance_plants_are_caught(80),
-    RedistancePlant {
+blaze_sim::plants! {
+    impl RedistancePlant breaks MeshBroken {
+        None,
         Unsigned => MeshBroken::GridWrong { .. },
     }
+}
+
+#[test]
+fn redistance_grid_matches_exact_field() {
+    check(Config::cases(40), |tape| redistance_case(tape, NoPlant));
+}
+
+#[test]
+fn redistance_plants_are_caught() {
+    controls(Config::cases(80), |tape, plant: RedistancePlant| redistance_case(tape, plant));
 }
 
 #[test]
@@ -2561,19 +2579,15 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
     )
     .unwrap();
 
-    macro_rules! bracket_surface {
-        () => {
-            BakeSurfaceOpts {
-                ao_radius: Length::mm(60.0),
-                curvature_radius: Length::mm(6.0),
-                cavity_radius: Length::mm(10.0),
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            }
-        };
-    }
-    let baked = bake_sdf_surface(&meshed.mesh.view(), &tape, bracket_surface!()).expect("bake_sdf_surface");
+    let bracket_surface = || BakeSurfaceOpts {
+        ao_radius: Length::mm(60.0),
+        curvature_radius: Length::mm(6.0),
+        cavity_radius: Length::mm(10.0),
+        alloc: heap(),
+        scratch: heap(),
+        ..
+    };
+    let baked = bake_sdf_surface(&meshed.mesh.view(), &tape, bracket_surface()).expect("bake_sdf_surface");
     let cols = baked.view().colours().expect("baked COLOR_0 present");
     let min_ao = cols.iter().map(|c| c[0]).min().unwrap();
     let max_ao = cols.iter().map(|c| c[0]).max().unwrap();
@@ -2589,7 +2603,7 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
     );
 
     // Planted controls: FlatAo destroys contrast.
-    let flat_ao = bake_sdf_surface_planted(&meshed.mesh.view(), &tape, bracket_surface!(), BakePlant::FlatAo).unwrap();
+    let flat_ao = bake_sdf_surface_planted(&meshed.mesh.view(), &tape, bracket_surface(), BakePlant::FlatAo).unwrap();
     assert!(flat_ao.view().colours().unwrap().iter().all(|c| c[0] == 255));
 
     // Non-overlapping BoxAtlas UVs + tangents -> analytic tangent-space normal map!
