@@ -1,6 +1,7 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -40,6 +41,15 @@
         "crates/blaze-ssh/src/known_hosts.rs",
         "crates/blaze-ssh/src/proto.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "severity": "P1",
+      "summary": "Replace both guarded split_at calls in BSH1 decoding.",
+      "mechanism": "Share Cursor::take across frame and payload reads. Checked slice lookups return FrameError::Truncated on short input.",
+      "files": [
+        "crates/blaze-ssh/src/proto.rs"
+      ]
     }
   ],
   "open": [],
@@ -53,6 +63,7 @@
     "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
     "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 covers OpenSSH config and known_hosts plus BSH1 framing. This crate has no SSH transport KEX or AEAD layer.",
-    "H276 static audit. Reviewed configuration, known hosts, BSH1 framing, allocator calls and simulation imports, including bstd test helpers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. Reviewed configuration, known hosts, BSH1 framing, allocator calls and simulation imports, including bstd test helpers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static review. Cursor::take preserves FrameError::Truncated on short reads and advances only on success. No compilation or tests ran."
   ]
 }

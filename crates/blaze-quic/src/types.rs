@@ -173,7 +173,11 @@ impl ConnectionId {
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        // Keep the widening conversion const on every pointer width.
+        let mut bytes = 0usize.to_le_bytes();
+        let [low, ..] = &mut bytes;
+        *low = self.len;
+        usize::from_le_bytes(bytes)
     }
 
     #[inline]
@@ -224,7 +228,7 @@ impl TransportErrorCode {
     #[inline]
     #[must_use]
     pub const fn crypto(alert: u8) -> Self {
-        Self(0x0100 | alert as u64)
+        Self(u64::from_be_bytes([0, 0, 0, 0, 0, 0, 1, alert]))
     }
 
     /// Raw integer code.

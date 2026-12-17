@@ -1,6 +1,7 @@
 {
   "crate": "blaze-quic",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -69,6 +70,17 @@
         "crates/blaze-quic/src/tests.rs",
         "crates/blaze-quic/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "summary": "Replace 29 numeric casts and one guarded transport-parameter split.",
+      "mechanism": "Map packet spaces exhaustively, check the CRYPTO window conversion, preserve const widening with byte conversions and decode parameter slices with get.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/varint.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +95,7 @@
     "Server 0-RTT key retention until first authenticated 1-RTT packet and active_connection_id_limit resumption checks enforce RFC 9001 §4.9.3 and RFC 9000 §7.4.1 (#3957).",
     "All production modules hold zero panics/asserts/unwraps/expects, zero unchecked indexing/slicing, bounded windows/buffers/tables with fallible allocation rollback, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 accounts for ACKs, probes and closes within the pre-validation send limit.",
-    "H276 static audit. Packet sealing handles try_seal_in_place errors. No external TransportParams literals or exhaustive event matches need changes. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. Packet sealing handles try_seal_in_place errors. No external TransportParams literals or exhaustive event matches need changes. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. No production panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire iteration, partial comparisons or finite-enum wildcards found. Unsafe code is forbidden. No listed Stage-0 traps in production or tests. No compilation or tests run."
   ]
 }

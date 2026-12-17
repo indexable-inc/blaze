@@ -279,16 +279,21 @@ impl RecordCipher {
         let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
         let (nonce, next_seq) = self.next_nonce()?;
         let wire = out.get_mut(..total_len).ok_or(RecordError::OutputBufferFull)?;
-        let (wire_header, payload) = wire.split_at_mut(RECORD_HEADER_LEN);
-        let (body, tag) = payload.split_at_mut(inner_len);
+        wire.get_mut(..RECORD_HEADER_LEN)
+            .ok_or(RecordError::OutputBufferFull)?
+            .copy_from_slice(&header);
+        let payload = wire.get_mut(RECORD_HEADER_LEN..).ok_or(RecordError::OutputBufferFull)?;
+        let body = payload.get_mut(..inner_len).ok_or(RecordError::OutputBufferFull)?;
         let (kind, content) = body.split_last_mut().ok_or(RecordError::OutputBufferFull)?;
         if content.len() != plaintext.len() {
             return Err(RecordError::OutputBufferFull);
         }
-        wire_header.copy_from_slice(&header);
         content.copy_from_slice(plaintext);
         *kind = content_type.to_u8();
-        tag.copy_from_slice(&engine.seal_in_place(nonce, &header, body));
+        let tag = engine.seal_in_place(nonce, &header, body);
+        payload.get_mut(inner_len..)
+            .ok_or(RecordError::OutputBufferFull)?
+            .copy_from_slice(&tag);
         self.seq = next_seq;
         Ok(total_len)
     }
@@ -314,15 +319,17 @@ impl RecordCipher {
         let len = payload.len();
         let body_len = len.checked_sub(AEAD_TAG_LEN)
             .ok_or(RecordError::TruncatedCiphertext { len })?;
-        let (body, tag) = payload.split_at_mut(body_len);
-        let tag: &[u8; AEAD_TAG_LEN] = (&*tag).try_into()
+        let tag: [u8; AEAD_TAG_LEN] = payload.get(body_len..)
+            .ok_or(RecordError::TruncatedCiphertext { len })?
+            .try_into()
             .map_err(|_| RecordError::TruncatedCiphertext { len })?;
+        let body = payload.get_mut(..body_len).ok_or(RecordError::TruncatedCiphertext { len })?;
         if body.is_empty() {
             return Err(RecordError::TruncatedCiphertext { len });
         }
         let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
         let (nonce, next_seq) = self.next_nonce()?;
-        engine.open_in_place(nonce, &header, body, tag)?;
+        engine.open_in_place(nonce, &header, body, &tag)?;
         self.seq = next_seq;
 
         // The index of the last nonzero byte is also the plaintext length.
@@ -377,12 +384,14 @@ pub fn write_plaintext_record(
     let [v_hi, v_lo] = legacy_version.to_be_bytes();
     let [l_hi, l_lo] = len_u16.to_be_bytes();
     let wire = out.get_mut(..total).ok_or(RecordError::OutputBufferFull)?;
-    let (header, content) = wire.split_at_mut(RECORD_HEADER_LEN);
+    let content = wire.get_mut(RECORD_HEADER_LEN..).ok_or(RecordError::OutputBufferFull)?;
     if content.len() != payload.len() {
         return Err(RecordError::OutputBufferFull);
     }
-    header.copy_from_slice(&[content_type.to_u8(), v_hi, v_lo, l_hi, l_lo]);
     content.copy_from_slice(payload);
+    wire.get_mut(..RECORD_HEADER_LEN)
+        .ok_or(RecordError::OutputBufferFull)?
+        .copy_from_slice(&[content_type.to_u8(), v_hi, v_lo, l_hi, l_lo]);
     Ok(total)
 }
 
@@ -397,12 +406,10 @@ pub fn inspect_record(
     encrypted: bool,
     max_plaintext: usize,
 ) -> Result<Option<(ContentType, [u8; RECORD_HEADER_LEN], usize)>, RecordError> {
-    let Some(payload) = buf.get(RECORD_HEADER_LEN..) else {
+    let &[kind, v_hi, v_lo, l_hi, l_lo, ref payload @ ..] = buf else {
         return Ok(None);
     };
-    let mut header = [0u8; RECORD_HEADER_LEN];
-    header.copy_from_slice(&buf[..RECORD_HEADER_LEN]);
-    let [kind, v_hi, v_lo, l_hi, l_lo] = header;
+    let header = [kind, v_hi, v_lo, l_hi, l_lo];
     let ct = ContentType::from_u8(kind).ok_or(RecordError::InvalidContentType(kind))?;
     let legacy_version = u16::from_be_bytes([v_hi, v_lo]);
     // RFC 8446 §5.1: legacy_record_version MUST be 0x0303 for all TLS 1.3 records,

@@ -619,13 +619,10 @@ fn seal_server_ticket(
     let alpn_len = u8::try_from(spec.alpn.len()).ok()?;
     const FIXED: usize = 12 + 8 + 2 + 8 + 4 + 4 + 32 + 1 + 1 + AES_GCM_TAG_LEN;
     let total = FIXED.checked_add(spec.psk.len())?.checked_add(spec.alpn.len())?;
-    if total < 12 {
-        return None;
-    }
-    let (prefix, suffix) = out.get_mut(..total)?.split_at_mut(12);
-    copy_prefix(prefix, &spec.aead_nonce).ok()?;
-    let plain_len = suffix.len().checked_sub(AES_GCM_TAG_LEN)?;
-    let (plain, tag_out) = suffix.split_at_mut(plain_len);
+    let blob = out.get_mut(..total)?;
+    let tag_at = total.checked_sub(AES_GCM_TAG_LEN)?;
+    copy_prefix(blob.get_mut(..12)?, &spec.aead_nonce).ok()?;
+    let plain = blob.get_mut(12..tag_at)?;
     let mut w = Writer::new(plain);
     w.push_slice(&spec.replay_nonce).ok()?;
     w.push_u16(spec.suite.wire_code()).ok()?;
@@ -640,7 +637,7 @@ fn seal_server_ticket(
 
     let cipher = Aes256Gcm::new(*ticket_key);
     let tag = cipher.seal_in_place(spec.aead_nonce, SERVER_TICKET_AAD, plain);
-    copy_prefix(tag_out, &tag).ok()?;
+    copy_prefix(blob.get_mut(tag_at..)?, &tag).ok()?;
     Some(total)
 }
 
@@ -666,10 +663,10 @@ fn open_server_ticket(ticket_key: &[u8; 32], blob: &[u8]) -> Option<OpenedServer
     if !(MIN_TICKET_BLOB_LEN..=MAX_OPAQUE_TICKET_LEN).contains(&blob.len()) {
         return None;
     }
-    let (nonce, rest) = blob.split_at(12);
-    let nonce12: [u8; 12] = nonce.try_into().ok()?;
-    let (encrypted, tag_bytes) = rest.split_at(rest.len().checked_sub(AES_GCM_TAG_LEN)?);
-    let tag: [u8; AES_GCM_TAG_LEN] = tag_bytes.try_into().ok()?;
+    let tag_at = blob.len().checked_sub(AES_GCM_TAG_LEN)?;
+    let nonce12: [u8; 12] = blob.get(..12)?.try_into().ok()?;
+    let encrypted = blob.get(12..tag_at)?;
+    let tag: [u8; AES_GCM_TAG_LEN] = blob.get(tag_at..)?.try_into().ok()?;
     let mut scratch = ZeroizeArray([0u8; MAX_OPAQUE_TICKET_LEN]);
     let plain = copy_prefix(&mut scratch.0, encrypted).ok()?;
 
@@ -1465,7 +1462,10 @@ impl QuicTlsClient {
                 }
                 let dk = self.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
                 let sk = self.hybrid_x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let (ct_bytes, x_bytes) = peer_share.split_at(MLKEM768_CT_LEN);
+                let ct_bytes =
+                    peer_share.get(..MLKEM768_CT_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
+                let x_bytes =
+                    peer_share.get(MLKEM768_CT_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
                 let ct = MlKem768Ciphertext::from_bytes(ct_bytes)
                     .map_err(|_| HandshakeError::InvalidKeyShare)?;
                 let pk: [u8; 32] =

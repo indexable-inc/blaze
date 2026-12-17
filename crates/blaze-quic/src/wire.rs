@@ -702,11 +702,8 @@ impl TransportParams {
             seen_count = seen_count.checked_add(1).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             let len_u = usize::try_from(len.into_inner())
                 .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
-            if len_u > bytes.len() {
-                return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
-            }
-            let (val, rest) = bytes.split_at(len_u);
-            bytes = rest;
+            let val = bytes.get(..len_u).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+            bytes = bytes.get(len_u..).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
 
             let read_vi = |b: &[u8]| -> Result<u64, TransportErrorCode> {
                 let (v, used) =

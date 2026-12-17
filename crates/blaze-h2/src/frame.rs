@@ -300,28 +300,22 @@ pub fn write_headers(
 ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let max = usize::try_from(max_frame.min(MOST_FRAME)).unwrap_or(usize::MAX);
     out.try_reserve(framed_len(block.len(), max)?)?;
-    let mut rest = block;
-    let mut first = true;
+    // framed_len rejects zero. Even an empty block needs one HEADERS frame.
+    let mut pieces = block.chunks(max);
+    let mut piece = pieces.next().unwrap_or_default();
+    let mut kind = FrameKind::Headers;
+    let mut f = if end_stream { flags::END_STREAM } else { 0 };
     loop {
-        let take = rest.len().min(max);
-        let (piece, after) = rest.split_at(take);
-        let last = after.is_empty();
-        let mut f = if last { flags::END_HEADERS } else { 0 };
-        let kind = if first {
-            if end_stream {
-                f |= flags::END_STREAM;
-            }
-            FrameKind::Headers
-        } else {
-            FrameKind::Continuation
-        };
-        write_header(out, payload_len(take)?, kind, f, stream)?;
-        out.try_extend_from_slice(piece)?;
-        if last {
-            return Ok(());
+        let next = pieces.next();
+        if next.is_none() {
+            f |= flags::END_HEADERS;
         }
-        rest = after;
-        first = false;
+        write_header(out, payload_len(piece.len())?, kind, f, stream)?;
+        out.try_extend_from_slice(piece)?;
+        let Some(after) = next else { return Ok(()) };
+        piece = after;
+        kind = FrameKind::Continuation;
+        f = 0;
     }
 }
 

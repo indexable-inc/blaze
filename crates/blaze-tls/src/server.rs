@@ -821,7 +821,8 @@ pub(crate) fn server_key_agreement(
             if peer_share.len() != MLKEM768_EK_LEN + 32 {
                 return Err(HandshakeError::InvalidKeyShare);
             }
-            let (ek_bytes, x_bytes) = peer_share.split_at(MLKEM768_EK_LEN);
+            let ek_bytes = peer_share.get(..MLKEM768_EK_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
+            let x_bytes = peer_share.get(MLKEM768_EK_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
             let ek = MlKem768EncapKey::from_bytes(ek_bytes)
                 .map_err(|_| HandshakeError::InvalidKeyShare)?;
             let client_x: [u8; 32] =

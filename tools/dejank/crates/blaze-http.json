@@ -1,6 +1,7 @@
 {
   "crate": "blaze-http",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -119,6 +120,11 @@
         "crates/blaze-http/src/h3/frame.rs",
         "crates/blaze-http/src/h3/tests.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "summary": "Replaced four guarded split_at calls in HTTP/3 ticket and DER parsing with paired slice lookups, preserving truncation errors.",
+      "files": ["crates/blaze-http/src/h3/config.rs"]
     }
   ],
   "open": [],
@@ -133,6 +139,7 @@
     "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
     "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller.",
-    "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. All 21 production modules passed the six checks. No explicit panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire output, partial_cmp unwraps or finite-enum wildcards found. The crate forbids unsafe code. All 27 source files, including tests, were clear of listed Stage-0 traps. No compilation or tests ran."
   ]
 }

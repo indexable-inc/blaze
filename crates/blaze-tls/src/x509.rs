@@ -153,10 +153,8 @@ impl<'a> DerCursor<'a> {
             if num_octets == 0 || num_octets > 4 {
                 return Err(X509Error::InvalidDerLength);
             }
-            if num_octets > rest.len() {
-                return Err(X509Error::UnexpectedEof);
-            }
-            let (len_bytes, tail) = rest.split_at(num_octets);
+            let len_bytes = rest.get(..num_octets).ok_or(X509Error::UnexpectedEof)?;
+            let tail = rest.get(num_octets..).ok_or(X509Error::UnexpectedEof)?;
             // Canonical DER: no leading zero octet in long-form length.
             if len_bytes.first() == Some(&0) {
                 return Err(X509Error::InvalidDerLength);
@@ -175,10 +173,8 @@ impl<'a> DerCursor<'a> {
             (val, tail)
         };
 
-        if len > after_len.len() {
-            return Err(X509Error::UnexpectedEof);
-        }
-        let (value, tail) = after_len.split_at(len);
+        let value = after_len.get(..len).ok_or(X509Error::UnexpectedEof)?;
+        let tail = after_len.get(len..).ok_or(X509Error::UnexpectedEof)?;
         let consumed = start.len().checked_sub(tail.len()).ok_or(X509Error::InvalidDerLength)?;
         let whole = start.get(..consumed).ok_or(X509Error::UnexpectedEof)?;
         self.bytes = tail;
@@ -997,8 +993,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             if seen_count >= seen_oids.len() {
                 return Err(full);
             }
-            let (seen, free) = seen_oids.split_at_mut(seen_count);
-            let slot = free.first_mut().ok_or(full)?;
+            let seen = seen_oids.get(..seen_count).ok_or(full)?;
             let (mut ext, _) = ext_list.read_sequence()?;
             let oid = ext.read_oid()?;
 
@@ -1006,7 +1001,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             if seen.contains(&oid) {
                 return Err(X509Error::DuplicateExtension);
             }
-            *slot = oid;
+            *seen_oids.get_mut(seen_count).ok_or(full)? = oid;
             seen_count = seen_count.checked_add(1).ok_or(full)?;
 
             let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {

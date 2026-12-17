@@ -1,6 +1,7 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -51,6 +52,7 @@
     "Indexed heap-based LPT scheduler rolls back atomically on allocation failure and bounds registries/quarantine/deadlines (#3913).",
     "All production modules hold zero panics, zero unchecked indexing/slicing, fallible bounded allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 drops queued sends that no longer match a live slice and healthy peer.",
-    "H276 static audit. Reviewed BLAKE3 digests, content IDs, allocator ownership, scheduler actions and simulation calls. The verifier and signed response retain their equality implementations. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. Reviewed BLAKE3 digests, content IDs, allocator ownership, scheduler actions and simulation calls. The verifier and signed response retain their equality implementations. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. All six production rules pass review. All five capacity requests are bounded to 4,096 entries. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No source changes, compilation or tests."
   ]
 }

@@ -240,9 +240,11 @@ impl<'a> Tickets<'a> {
         }
         let bytes = ticket.bytes.as_slice();
         let (context, raw): (&[u8], &[u8]) = match bytes.strip_prefix(b"H3T1") {
-            Some(rest) if rest.len() >= 32 => rest.split_at(32),
-            Some(_) => {
-                return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context")));
+            Some(rest) => {
+                let (Some(context), Some(raw)) = (rest.get(..32), rest.get(32..)) else {
+                    return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context")));
+                };
+                (context, raw)
             }
             None => (&[], bytes),
         };
@@ -572,10 +574,11 @@ mod der {
             (usize::from(first), rest)
         } else {
             let n = usize::from(first & 0x7f);
-            if !(1..=4).contains(&n) || n > rest.len() {
+            if !(1..=4).contains(&n) {
                 return Err(DerWhy::LengthForm);
             }
-            let (encoded, tail) = rest.split_at(n);
+            let encoded = rest.get(..n).ok_or(DerWhy::LengthForm)?;
+            let tail = rest.get(n..).ok_or(DerWhy::LengthForm)?;
             let lead = *encoded.first().ok_or(DerWhy::LengthForm)?;
             if lead == 0 || (n == 1 && lead < 128) {
                 return Err(DerWhy::LengthForm);
@@ -585,10 +588,8 @@ mod der {
             }).ok_or(DerWhy::LengthForm)?;
             (len, tail)
         };
-        if len > rest.len() {
-            return Err(DerWhy::PastParent);
-        }
-        let (contents, tail) = rest.split_at(len);
+        let contents = rest.get(..len).ok_or(DerWhy::PastParent)?;
+        let tail = rest.get(len..).ok_or(DerWhy::PastParent)?;
         Ok((tag, contents, tail))
     }
 
@@ -651,10 +652,8 @@ mod der {
             GENERALIZED_TIME => 4,
             _ => return Err(DerWhy::TimeKind),
         };
-        if width > text.len() {
-            return Err(DerWhy::TimeCut);
-        }
-        let (prefix, rest) = text.split_at(width);
+        let prefix = text.get(..width).ok_or(DerWhy::TimeCut)?;
+        let rest = text.get(width..).ok_or(DerWhy::TimeCut)?;
         let year = digits(prefix)?;
         let year = if tag == UTC_TIME {
             year.checked_add(if year < 50 { 2000 } else { 1900 }).ok_or(DerWhy::TimeRange)?
