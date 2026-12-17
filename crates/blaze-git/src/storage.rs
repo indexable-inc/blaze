@@ -289,7 +289,8 @@ pub fn encode_tree<'a>(
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
-        write_tree(entries, |bytes| out.extend_from_slice(bytes))?;
+        write_tree(entries, |bytes| out.try_extend_from_slice(bytes)
+            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why)))?;
     }
     Ok(())
 }
@@ -299,19 +300,19 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
 {
     out.clear();
     write_tree(entries, |bytes| {
-        with alloc = alloc {
-            out.extend_from_slice(bytes);
-        }
+        with alloc = alloc { out.try_extend_from_slice(bytes) }
+            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))
     })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> Result<(), GitError>
+fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
     using alloc: Alloc<'_>
 {
     if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
         return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded });
     }
-    let mut order = Scratch::with_capacity(entries.len());
+    let mut order = Scratch::new();
+    order.try_reserve(entries.len()).map_err(|why| GitError::allocation(GitFile::Worktree, 0, why))?;
     let mut remaining = crate::slab::MAX_OBJECT_BYTES;
     let bad = |i: usize| GitError {
         file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed,
@@ -349,11 +350,11 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> R
             0o120000 => b"120000",
             0o160000 => b"160000",
             _ => return Err(bad(idx)),
-        });
-        write(b" ");
-        write(e.name);
-        write(b"\0");
-        write(&e.oid.0);
+        })?;
+        write(b" ")?;
+        write(e.name)?;
+        write(b"\0")?;
+        write(&e.oid.0)?;
     }
     Ok(())
 }
@@ -641,7 +642,8 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
         let Some(obj) = self.objects.0.get(oid) else {
             return Ok(None);
         };
-        out.extend_from_slice(&obj.body.0);
+        out.try_extend_from_slice(&obj.body.0)
+            .map_err(|why| GitError::allocation(GitFile::LooseObject(*oid), 0, why))?;
         Ok(Some(obj.kind))
     }
 
@@ -663,14 +665,19 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
             return Ok(oid);
         }
         with alloc = self.objects.1 {
-            let body = guard(CapVec::from_slice(body), alloc);
-            self.objects.0.insert(oid, StoredObject { kind, body });
+            let bytes = CapVec::try_from_slice(body)
+                .map_err(|why| GitError::allocation(GitFile::LooseObject(oid), 0, why))?;
+            let body = guard(bytes, alloc);
+            self.objects.0.try_insert(oid, StoredObject { kind, body })
+                .map_err(|err| GitError::allocation(GitFile::LooseObject(oid), 0, err.why))?;
         }
         Ok(oid)
     }
 
     fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
         let start = out.len();
+        out.try_reserve(self.objects.0.len())
+            .map_err(|why| GitError::allocation(GitFile::SlabIndex, start, why))?;
         for oid in self.objects.0.keys() {
             out.push(*oid);
         }

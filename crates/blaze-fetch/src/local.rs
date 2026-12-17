@@ -242,17 +242,6 @@ pub fn adopt_git_db_in<'a, D: blaze_git_fetch::store::ObjectSource<Alloc<'a>>, S
     unpack::git_db_record_in(*commit, packs, source, limits, out, alloc).map_err(AdoptRefused::Unpack)
 }
 
-/// [`adopt_git_db_in`], into the heap.
-pub fn adopt_git_db<'a, D: blaze_git_fetch::store::ObjectSource<Alloc<'a>>>(
-    unit: &Unit<'_, '_>,
-    packs: &[(&[u8], u64)],
-    source: &mut D,
-    limits: &Limits,
-    alloc: Alloc<'a>,
-) -> Result<(Vec<u8, Alloc<'a>>, Made), AdoptRefused> {
-    adopt_git_db_in(unit, packs, source, limits, Vec::new_in(alloc), alloc)
-}
-
 /// What one place gave for a unit.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Miss {
@@ -309,7 +298,7 @@ mod tests {
     use blaze_text::Writes as _;
 
     use super::{
-        AdoptRefused, Miss, Tried, Try, adopt, adopt_git_db, archive_name, crates_io_folder, git_db_folder, git_idx_file,
+        AdoptRefused, Miss, Tried, Try, adopt, adopt_git_db_in, archive_name, crates_io_folder, git_db_folder, git_idx_file,
     };
     use crate::pack::PackView;
     use crate::plan::Unit;
@@ -572,7 +561,7 @@ mod tests {
             (GitKind::Commit, commit_bytes.as_bytes()),
         ]);
         let answer = git_answer_of(commit, full_pack.as_slice());
-        let (network, _) = unpack::git_record(commit, answer.as_slice(), 1 << 20, &limits, alloc)
+        let (network, _) = unpack::git_record_in(commit, answer.as_slice(), 1 << 20, &limits, OwnVec::new_in(alloc), alloc)
             .expect("the network path's record");
 
         // Split the repository across loose objects + 2 packs (including a large unreachable blob
@@ -597,7 +586,7 @@ mod tests {
             (idx0.as_slice(), u64::try_from(pack0.len()).expect("len")),
             (idx1.as_slice(), u64::try_from(pack1.len()).expect("len")),
         ];
-        let (record, made) = adopt_git_db(&unit, &pack_tables, &mut db, &limits, alloc)
+        let (record, made) = adopt_git_db_in(&unit, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc)
             .expect("split loose + multi-pack git db is adopted");
         assert_eq!(record.as_slice(), network.as_slice(), "adopted git db record equals network path byte for byte");
         assert_eq!(made.files, 3);
@@ -614,7 +603,7 @@ mod tests {
         let mut tight = limits;
         tight.git_pack.most_objects = 3;
         assert!(matches!(
-            adopt_git_db(&unit, &pack_tables, &mut db, &tight, alloc),
+            adopt_git_db_in(&unit, &pack_tables, &mut db, &tight, OwnVec::new_in(alloc), alloc),
             Err(AdoptRefused::Unpack(UnpackError::GitStore(StoreWhy::Entry(blaze_git_fetch::PackWhy::ObjectsOver { .. }))))
         ));
 
@@ -622,7 +611,7 @@ mod tests {
         let missing_unit = Unit::Git { repo: "https://github.com/example/g.git", commit: Oid([0x55; 20]), packages: 1 };
         db.pack_bytes_read = 0;
         assert_eq!(
-            adopt_git_db(&missing_unit, &pack_tables, &mut db, &limits, alloc).map(|(_, m)| m),
+            adopt_git_db_in(&missing_unit, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc).map(|(_, m)| m),
             Err(AdoptRefused::Unpack(UnpackError::NoCommit))
         );
         assert_eq!(db.pack_bytes_read, 0, "missing commit must read zero packfile bytes");
@@ -636,7 +625,7 @@ mod tests {
             loose_hits: 0,
         };
         assert!(matches!(
-            adopt_git_db(&unit, &[], &mut tampered_db, &limits, alloc),
+            adopt_git_db_in(&unit, &[], &mut tampered_db, &limits, OwnVec::new_in(alloc), alloc),
             Err(AdoptRefused::Unpack(UnpackError::GitStore(StoreWhy::Id { .. })))
         ));
 
@@ -644,7 +633,7 @@ mod tests {
         version.str("1.0.0");
         let krate = Unit::Crate { package: LockId(0), name: "c", version, sha256: [0; 32] };
         assert_eq!(
-            adopt_git_db(&krate, &pack_tables, &mut db, &limits, alloc).map(|(_, m)| m),
+            adopt_git_db_in(&krate, &pack_tables, &mut db, &limits, OwnVec::new_in(alloc), alloc).map(|(_, m)| m),
             Err(AdoptRefused::NotGit)
         );
     }

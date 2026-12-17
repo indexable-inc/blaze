@@ -196,6 +196,216 @@
         "crates/blaze-fetch/src/tree.rs",
         "crates/blaze-fetch/src/unpack.rs"
       ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Changed 10 legacy vector surfaces, propagated allocation failures through source correction and sparse-index handling, preserved 40 simulation failure causes and removed 50 fixture casts.",
+      "counts": {
+        "legacy_vec_public_surfaces": 10,
+        "guarded_cap_vec": 5,
+        "fixed_vec": 2,
+        "removed_heap_wrappers": 3,
+        "typed_result_conversions": 1,
+        "allocation_error_variants": 3,
+        "shard_reservations_made_fallible": 4,
+        "simulation_causes_preserved": 40,
+        "test_numeric_casts_removed": 50,
+        "remaining_legacy_vec_surfaces": 19,
+        "direct_external_callers": 14,
+        "indirect_or_dependency_constraints": 5,
+        "source_files": 21
+      },
+      "migrated_public_vec": [
+        "submodule::submodules -> LinearGuard<cap::Vec<Submodule>, _>",
+        "submodule::gitmodules -> LinearGuard<cap::Vec<(&str, &str)>, _>",
+        "index::line::parse_in -> LinearGuard<cap::Vec<u8>, _>",
+        "index::machine::IndexEffect::Write.record -> LinearGuard<cap::Vec<u8>, F>",
+        "tree::parse(bytes, alloc) -> LinearGuard<cap::Vec<TreeEntry<'_>>, _> borrowing paths",
+        "fetch::Effect::Http.body -> FixedVec<u8, 256>",
+        "fetch::Effect::PeerProbe.hashes -> FixedVec<[u8; 32], HAVE_MAX_HASHES>",
+        "local::adopt_git_db removed in favor of adopt_git_db_in",
+        "unpack::git_db_record removed in favor of git_db_record_in",
+        "unpack::git_record removed in favor of git_record_in"
+      ],
+      "related_public_changes": [
+        "correct::Row::correct_text -> Result<Corrected<'t, B>, AllocFailure>",
+        "correct::Refused::Alloc",
+        "index::line::Bad::Alloc",
+        "index::machine::Refused::Alloc",
+        "index::machine::IndexEffect<'a, F> and Index::poll now carry the record cleanup function",
+        "submodule::Submodule<'v>.url and resolve_url(parent, written) now use FixedString<520>. Submodule::unit borrows the inline URL."
+      ],
+      "mechanism": "The index queue takes ownership from the parser guard. A failed enqueue frees the rejected record, polling restores the guard and Index::drop drains unconsumed records. Cached validators, ready queue growth, request URLs, conditions, token boxes and deadline registration propagate allocation failures per file. Polling continues after a refused request and authorization diagnostics use inline storage. Inline Git request encoding keeps the Vec required by blaze-git-fetch on the stack. The bounded LAN batch uses the protocol's 32-slot limit. The tree guard releases its rows while paths borrow verified listing bytes. Static review only.",
+      "external_callers": [
+        {
+          "item": "blaze_fetch::unpack::crate_record",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), UnpackError>",
+          "callers": [
+            "crates/blaze-cli/src/toolchain/cut.rs",
+            "crates/blaze-cli/src/fetch_tests.rs",
+            "scripts-release/src/bin/toolchain_cut.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::unpack::git_pack_record",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), UnpackError>",
+          "callers": [
+            "crates/blaze-cli/src/fetch_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::local::adopt",
+          "legacy": "Result<(blaze_own::Vec<u8, Alloc<'a>>, Made), AdoptRefused>",
+          "callers": [
+            "crates/blaze-cli/src/engine_units.rs",
+            "crates/blaze-cli/src/fetch.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::tree::listing",
+          "legacy": "Result<alloc::vec::Vec<u8>, TreeRefused>",
+          "callers": [
+            "crates/blaze-audit/src/tree.rs",
+            "crates/blaze-cli/src/toolchain/cut.rs",
+            "crates/blaze-cli/src/toolchain/ensure.rs",
+            "scripts-release/src/bin/toolchain_cut.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::pkg_index::encode_pkg_index_in",
+          "legacy": "Result<blaze_own::Vec<u8, A>, PkgIndexError>",
+          "callers": [
+            "crates/blaze-cli/src/pkg_picker.rs",
+            "crates/blaze-tool-shell/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEffect::HttpPost.body",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEvent::HttpResponse.body",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::correct::Row::correct_crate",
+          "legacy": "Result<blaze_own::Vec<(&'t str, Corrected<'t, B>), B>, Refused<'t>>",
+          "callers": [
+            "crates/blaze-world/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::correct::Corrected.replaced",
+          "legacy": "blaze_own::Vec<Range<u32>, A>",
+          "callers": [
+            "crates/blaze-world/src/lib.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::Manifest.entries",
+          "legacy": "alloc::vec::Vec<Entry>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::encode_manifest",
+          "legacy": "Result<alloc::vec::Vec<u8>, RemoteShardError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::encode_signed_bundle",
+          "legacy": "Result<alloc::vec::Vec<u8>, RemoteShardError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::fetch_inline_batch",
+          "legacy": "FnOnce(&[Request]) -> Result<Vec<Result<Vec<u8>, RemoteShardError>>, RemoteShardError>, returns Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> using alloc::vec::Vec",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::shard_cas::fetch_batch",
+          "legacy": "FnMut(&[Request]) -> Result<Vec<Vec<u8>>, RemoteShardError>, returns Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> using alloc::vec::Vec",
+          "callers": [
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        }
+      ],
+      "dependency_constraints": [
+        {
+          "item": "blaze_fetch::fetch::Effect::Put.record",
+          "legacy": "blaze_own::Vec<u8, Alloc<'a>>",
+          "reason": "No direct external field access. The record moves from blaze_pack::pack::Sink into Machine::poll without copying. Only the legacy Vec and Fixed implement Sink. The CLI names Machine::poll as a function item.",
+          "paths": [
+            "crates/blaze-pack/src/pack.rs",
+            "crates/blaze-cli/src/producers.rs"
+          ]
+        },
+        {
+          "item": "blaze_fetch::github::RemoteEffect::Done.tarball",
+          "legacy": "Option<blaze_own::Vec<u8, Alloc<'a>>>",
+          "reason": "No direct external field access. Forwards the external RemoteEvent::HttpResponse.body allocation without copying the tarball.",
+          "paths": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "items": {
+            "blaze_fetch::correct::Table.rows": "blaze_own::Vec<Row<A>, A>",
+            "blaze_fetch::correct::Row.files": "blaze_own::Vec<String<A>, A>",
+            "blaze_fetch::correct::Row.digests": "blaze_own::Vec<FileDigest<A>, A>"
+          },
+          "reason": "No direct external field access. blaze_data::fields! needs allocator-generic FromValue and ToValue. External consumers use Table and Row through their APIs.",
+          "paths": [
+            "crates/blaze-data/src/traits.rs",
+            "crates/blaze-proc-macro/src/module.rs",
+            "crates/blaze-proc-macro/src/module_lock_tests.rs",
+            "crates/blaze-world/src/lib.rs",
+            "crates/blaze-world/src/list.rs",
+            "crates/blaze-world/src/tests.rs",
+            "crates/blaze-cli/src/engine_scripts.rs"
+          ]
+        }
+      ],
+      "files": [
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/correct/tests.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/machine.rs",
+        "crates/blaze-fetch/src/native/tests.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tests.rs",
+        "crates/blaze-fetch/src/tests/index.rs",
+        "crates/blaze-fetch/src/tests/local_step.rs",
+        "crates/blaze-fetch/src/tests/peer_race.rs",
+        "crates/blaze-fetch/src/tests/sim.rs",
+        "crates/blaze-fetch/src/tests/submodule.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
     }
   ],
   "open": [

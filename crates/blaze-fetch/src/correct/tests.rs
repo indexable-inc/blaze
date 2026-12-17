@@ -49,7 +49,7 @@ fn syn_1_parser_parse_is_kept_on_wasi_and_pinned_by_content() {
     let table = table();
     let row = table.find_text("syn", "1.0.109").expect("the syn row applies to syn 1.0.109");
     assert!(table.find_text("syn", "1.0.108").is_none() && table.find_text("syn", "2.0.106").is_none());
-    let site = row.correct_text(SYN_PARSE_RS, Cpu::SCALAR, alloc);
+    let site = row.correct_text(SYN_PARSE_RS, Cpu::SCALAR, alloc).expect("correction allocation");
     assert_eq!(site.replaced.len(), 1);
     assert!(site.text.as_str().contains("not(any()),\n        feature = \"proc-macro\"\n    ))]\n    fn parse(self"), "{}", site.text.as_str());
 
@@ -191,7 +191,7 @@ fn synstructure_seven_sites() {
 #[test]
 fn split_over_lines_with_a_comment() {
     let text = "#[cfg(not(all(\n  target_arch = \"wasm32\", // the old gate\n  any(target_os = \"unknown\", /* or */ target_os=\"wasi\")\n)))]\nfn f() {}\n";
-    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
     assert_eq!(corrected.text.as_str(), "#[cfg(not(any()))]\nfn f() {}\n");
     assert_eq!(corrected.replaced.len(), 1);
 }
@@ -199,7 +199,7 @@ fn split_over_lines_with_a_comment() {
 #[test]
 fn cfg_attr_is_corrected() {
     let text = "#![cfg_attr(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"wasi\")), allow(x))]\n";
-    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
     assert_eq!(corrected.text.as_str(), "#![cfg_attr(any(), allow(x))]\n");
 }
 
@@ -209,7 +209,7 @@ fn only_complete_predicates_are_corrected_in_nested_attributes() {
     rule.find.truncate(0);
     rule.find.push_str("feature");
     let text = r#"#[cfg_attr(any(feature, feature = "x"), allow(feature), feature, cfg(feature), cfg_attr(feature, doc(feature)))]"#;
-    let corrected = rule.correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    let corrected = rule.correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
     assert_eq!(
         corrected.text.as_str(),
         r#"#[cfg_attr(any(any(), feature = "x"), allow(feature), feature, cfg(any()), cfg_attr(any(), doc(feature)))]"#,
@@ -239,7 +239,7 @@ fn near_misses_are_untouched() {
         "#[cfg(x::all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"wasi\")))]\n",
     ];
     for text in texts {
-        let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+        let corrected = row().correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("correction allocation");
         assert!(matches!(corrected.text, Text::Same(same) if core::ptr::eq(same, text)), "{text}");
         assert!(corrected.replaced.is_empty());
     }

@@ -14,7 +14,7 @@ const PARENT: &str = "https://github.com/indexable-inc/flecs-opinionated";
 /// A git commit's record with `files`; a `Mode::Submodule` row's bytes are its commit.
 fn record(files: &[(&str, Mode, &[u8])]) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let total: u64 = files.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
+    let total: u64 = files.iter().map(|(_, _, bytes)| u64::try_from(bytes.len()).expect("fixture length")).sum();
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
     let mut builder = Builder::new(Kind::Git, [0x95; 32], limits, total, alloc).expect("a builder");
     for &(path, mode, bytes) in files {
@@ -76,8 +76,7 @@ fn repeated_submodule_keys_report_the_line_of_the_repeat() {
 /// makes it. Prints nothing; passes.
 #[test]
 fn a_submodule_url_is_resolved_against_its_parent_and_held_to_https() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let url = |written: &str| resolve_url(PARENT, written, alloc).map(|it| it.as_str().to_owned());
+    let url = |written: &str| resolve_url(PARENT, written).map(|it| it.as_str().to_owned());
     assert_eq!(url("../flecs.git").as_deref(), Some("https://github.com/indexable-inc/flecs.git"));
     assert_eq!(url("./sub").as_deref(), Some("https://github.com/indexable-inc/flecs-opinionated/sub"));
     assert_eq!(url("../../other/x.git").as_deref(), Some("https://github.com/other/x.git"));

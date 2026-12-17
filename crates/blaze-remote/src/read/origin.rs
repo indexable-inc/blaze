@@ -64,7 +64,7 @@ pub fn fetch<O: Origin + ?Sized>(reader: &mut Reader<'_>, origin: &mut O, clock:
     // `asks_most` asks: the loop is bounded (rule 18).
     loop {
         asks.clear();
-        match reader.poll_with(clock(), |ask| with alloc = alloc { asks.push(ask); }) {
+        match reader.poll(clock(), |ask| with alloc = alloc { asks.try_push(ask).map_err(|error| error.why) }) {
             Poll::Done => return Ok(()),
             Poll::Waiting { .. } => {}
         }
@@ -79,20 +79,34 @@ pub fn fetch<O: Origin + ?Sized>(reader: &mut Reader<'_>, origin: &mut O, clock:
         }
         with alloc = alloc {
             ids.clear();
-            ids.extend_from_iter(asks.iter().map(|ask| ask.id));
             outcomes.clear();
+            if let Err(error) = ids.try_reserve(asks.len()) {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+            if let Err(error) = outcomes.try_reserve(asks.len()) {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+            ids.extend_from_iter(asks.iter().map(|ask| ask.id));
             outcomes.resize(
                 ids.len(),
                 BatchOutcome { result: Err(OriginError::Unreadable), at_ns: clock() },
             );
         }
-        let dispatched = reader.with_pending_buffers(ids.as_slice(), alloc, |batch| {
+        let dispatched = match reader.with_pending_buffers(ids.as_slice(), alloc, |batch| {
             let count = batch.len();
             if let Some(out_slice) = outcomes.as_mut_slice().get_mut(..count) {
                 origin.read_batch(batch, clock, out_slice);
             }
             count
-        });
+        }) {
+            Ok(count) => count,
+            Err(error) => {
+                reader.fail_all(error.into());
+                return Ok(());
+            }
+        };
         for i in 0..dispatched {
             if let (Some(&id), Some(&outcome)) = (ids.as_slice().get(i), outcomes.as_slice().get(i)) {
                 reader.replied(id, outcome.result, outcome.at_ns);

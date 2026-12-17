@@ -88,7 +88,7 @@ pub(crate) enum BgitError {
     CommitParse { oid: Oid, at: u64, why: CommitWhy },
     LooseParse { oid: Oid, at: u64, why: StoreWhy },
     /// A tree entry whose name is not UTF-8 (bgit's index paths are UTF-8 text).
-    NonUtf8TreeEntry { tree: Oid, name: Vec<u8> },
+    NonUtf8TreeEntry { tree: Oid, name: Box<[u8]> },
     /// A tree entry with an invalid path component or a reserved metadata name.
     UnsafeTreeEntry { tree: Oid, name: String },
     /// A blob that is checked out as a symlink but whose target bytes are not UTF-8.

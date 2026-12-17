@@ -325,7 +325,7 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
         let digest = described.digest;
         let raw = segment(seg_idx)?;
         let wire_start = out.len();
-        if let Err(error) = encoder.encode_append(raw, out) {
+        if let Err(error) = encoder.encode(raw, |chunk| out.try_extend_from_slice(chunk)) {
             out.truncate(wire_start);
             return Err(StoreBundleError::Wire { segment: digest, error });
         }
@@ -1414,7 +1414,7 @@ mod tests {
     use blaze_cas::plain::{Namespace, check_segment};
     use blaze_ids::ContentId;
     use blaze_keyed::kind::{CodeRecord, Kind as _, SpanTable, Tag};
-    use blaze_own::Vec as OwnVec;
+    use blaze_own::{Alloc, Vec as OwnVec};
 
     use super::*;
     use crate::wire_segment::tests::make_segment;
@@ -1429,9 +1429,9 @@ mod tests {
             spans.extend_from_slice(&(100 + i * 8).to_le_bytes());
         }
         let mut code = OwnVec::with_capacity_in(2048, alloc);
-        for i in 0..128usize {
+        for i in 0..128u32 {
             let pc = i * 4;
-            let rel = ((0x2000_isize - (pc + 1) as isize) as i32 as u32) & 0x03FF_FFFF;
+            let rel = (0x2000u32 - (pc + 1)) & 0x03FF_FFFF;
             code.extend_from_slice(&0xA9BF_7BFD_u32.to_le_bytes());
             code.extend_from_slice(&(0x9400_0000_u32 | rel).to_le_bytes());
             code.extend_from_slice(&0xA8C1_7BFD_u32.to_le_bytes());
@@ -1459,9 +1459,9 @@ mod tests {
         let summary = pack_store_bundle(meta, &[seg2.as_slice(), seg1.as_slice(), seg1.as_slice()], &mut bundle, alloc)
             .expect("pack_store_bundle");
         assert_eq!(summary.segment_count, 2, "duplicate segments must be deduplicated");
-        assert_eq!(summary.total_raw_bytes, (seg1.len() + seg2.len()) as u64);
+        assert_eq!(summary.total_raw_bytes, crate::wide(seg1.len() + seg2.len()));
         assert!(
-            summary.bundle_bytes * 2 < summary.total_raw_bytes as usize,
+            crate::wide(summary.bundle_bytes) * 2 < summary.total_raw_bytes,
             "sysroot bundle must compress < 0.5x: bundle={} raw={}",
             summary.bundle_bytes,
             summary.total_raw_bytes
@@ -1557,13 +1557,13 @@ mod tests {
             .expect("pack startup graph");
         let bundle = bytes.as_slice();
         let prefix = parse_bundle_prefix(bundle, StoreBundleLimits::DEFAULT, alloc).expect("prefix");
-        let manifest = UnifiedExtentManifest::decode(&bundle[..prefix.dir_end as usize]).expect("verified prefix");
+        let manifest = UnifiedExtentManifest::decode(&bundle[..usize::try_from(prefix.dir_end).expect("directory end")]).expect("verified prefix");
         assert_eq!(summary.digest.0, manifest.header.root);
         let raw_segments = [hot.as_slice(), cold.as_slice()];
         for ((entry, edge), raw) in prefix.entries.as_slice().iter().zip(manifest.entries()).zip(raw_segments) {
             assert_eq!(edge.startup, entry.index == 0);
             assert_eq!(edge.extent, ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, raw));
-            let wire = &bundle[entry.wire_offset as usize..entry.wire_end() as usize];
+            let wire = &bundle[usize::try_from(entry.wire_offset).expect("wire offset")..usize::try_from(entry.wire_end()).expect("wire offset")];
             assert_eq!(entry.decode_raw(wire, alloc).expect("materialize extent").as_slice(), raw);
         }
         let mut decoder = StreamBundleDecoder::new(StoreBundleLimits::DEFAULT, alloc);
@@ -1795,13 +1795,13 @@ mod tests {
                         Ok(())
                     })
                     .expect("feed_with");
-                if progress.bytes_fed >= BUNDLE_HEADER_LEN as u64 {
+                if progress.bytes_fed >= crate::wide(BUNDLE_HEADER_LEN) {
                     assert!(progress.header_ready);
                     saw_early_header = true;
                 }
-                if progress.bytes_fed >= (BUNDLE_HEADER_LEN + 2 * BUNDLE_DIR_ENTRY) as u64 {
+                if progress.bytes_fed >= crate::wide(BUNDLE_HEADER_LEN + 2 * BUNDLE_DIR_ENTRY) {
                     assert!(progress.directory_ready);
-                    assert_eq!(progress.total_wire_bytes, Some(bundle.len() as u64));
+                    assert_eq!(progress.total_wire_bytes, Some(crate::wide(bundle.len())));
                     saw_early_dir = true;
                 }
             }
@@ -1921,25 +1921,27 @@ mod tests {
         assert_eq!(empty_hdr.digest, empty_sum.digest);
     }
 
-    fn make_multi_segment_bundle<A: Allocator + Copy>(
+    fn make_multi_segment_bundle<'a>(
         count: usize,
-        alloc: A,
-    ) -> (StoreBundleMeta<'static>, StoreBundleSummary, OwnVec<u8, A>) {
-        let mut segs: OwnVec<OwnVec<u8, A>, A> = OwnVec::with_capacity_in(count, alloc);
-        for i in 0..count {
+        alloc: Alloc<'a>,
+    ) -> (StoreBundleMeta<'static>, StoreBundleSummary, OwnVec<u8, Alloc<'a>>) {
+        let mut segs = LinearGuard::new(with alloc = alloc { CapVec::with_capacity(count) }, |v| v.drop_with(alloc));
+        for i in 0..u32::try_from(count).expect("fixture count") {
             let mut spans = OwnVec::with_capacity_in(512, alloc);
             for j in 0..128u32 {
-                spans.extend_from_slice(&((i as u32) * 10_000 + j * 8).to_le_bytes());
+                spans.extend_from_slice(&(i * 10_000 + j * 8).to_le_bytes());
             }
             let mut body = OwnVec::with_capacity_in(512, alloc);
             for _ in 0..16 {
                 body.extend_from_slice(b"pub mod sysroot_seg_");
-                body.extend_from_slice(&(i as u32).to_le_bytes());
+                body.extend_from_slice(&i.to_le_bytes());
                 body.extend_from_slice(b" { pub fn item() {} }\n");
             }
-            segs.push(make_segment(&[(SpanTable::TAG, spans.as_slice()), (Tag(3), body.as_slice())], alloc));
+            let segment = make_segment(&[(SpanTable::TAG, spans.as_slice()), (Tag(3), body.as_slice())], alloc);
+            with alloc = alloc { segs.push(segment); }
         }
-        let refs = OwnVec::from_iter_in(segs.iter().map(|s| s.as_slice()), alloc);
+        let mut refs = LinearGuard::new(with alloc = alloc { CapVec::with_capacity(count) }, |v| v.drop_with(alloc));
+        with alloc = alloc { refs.extend_from_iter(segs.iter().map(|s| s.as_slice())); }
         let meta = StoreBundleMeta {
             namespace: Namespace::PUBLIC,
             toolchain: "nightly-2026-12-11",
@@ -1967,10 +1969,10 @@ mod tests {
         .expect("parse_bundle_prefix exact");
         assert_eq!(prefix.header.segment_count, 10);
         assert_eq!(prefix.header.digest, summary.digest);
-        assert_eq!(prefix.dir_end, exact_prefix_len as u64);
-        assert_eq!(prefix.total_wire_bytes, bundle.len() as u64);
+        assert_eq!(prefix.dir_end, crate::wide(exact_prefix_len));
+        assert_eq!(prefix.total_wire_bytes, crate::wide(bundle.len()));
         assert_eq!(prefix.entries.len(), 10);
-        assert_eq!(bundle_prefix_len(&prefix.header).expect("prefix len"), exact_prefix_len as u64);
+        assert_eq!(bundle_prefix_len(&prefix.header).expect("prefix len"), crate::wide(exact_prefix_len));
 
         // 2) Prefix buffer larger than `dir_end` (e.g. initial 64 KiB HTTP Range probe) also parses cleanly.
         let oversized_prefix_len = (exact_prefix_len + 128).min(bundle.len());
@@ -2039,7 +2041,7 @@ mod tests {
         // Decode the two range-fetched slices and verify exact match with full unpack.
         let mut range_records: OwnVec<(ContentId, Tag, OwnVec<u8, _>), _> = OwnVec::new_in(alloc);
         for range in plan.ranges.as_slice() {
-            let fetched = &bundle.as_slice()[range.start_offset as usize..range.end_offset as usize];
+            let fetched = &bundle.as_slice()[usize::try_from(range.start_offset).expect("wire offset")..usize::try_from(range.end_offset).expect("wire offset")];
             for segment in range.split_response(prefix.entries.as_slice(), fetched).expect("exact range") {
                 let (_, entry, wire) = segment.expect("directory boundary");
                 let verified = verify_and_decode_range_segment(entry, wire, StoreBundleLimits::DEFAULT, alloc)
@@ -2144,7 +2146,7 @@ mod tests {
         let prefix = parse_bundle_prefix(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc)
             .expect("parse_bundle_prefix");
         let entry = prefix.entries.as_slice()[1];
-        let seg_slice = &bundle.as_slice()[entry.wire_offset as usize..entry.wire_end() as usize];
+        let seg_slice = &bundle.as_slice()[usize::try_from(entry.wire_offset).expect("wire offset")..usize::try_from(entry.wire_end()).expect("wire offset")];
 
         // Control: unmodified wire slice verifies cleanly.
         let ok = verify_and_decode_range_segment(entry, seg_slice, StoreBundleLimits::DEFAULT, alloc)
@@ -2174,7 +2176,7 @@ mod tests {
         // 3) Valid `BZS1` wire segment for a DIFFERENT segment substituted into entry[1]'s range:
         //    must be rejected by directory digest mismatch!
         let other_entry = prefix.entries.as_slice()[2];
-        let other_wire = &bundle.as_slice()[other_entry.wire_offset as usize..other_entry.wire_end() as usize];
+        let other_wire = &bundle.as_slice()[usize::try_from(other_entry.wire_offset).expect("wire offset")..usize::try_from(other_entry.wire_end()).expect("wire offset")];
         let forged_entry = BundleDirEntry {
             wire_len: other_entry.wire_len,
             extent: other_entry.extent,

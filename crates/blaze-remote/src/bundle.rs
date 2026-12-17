@@ -18,10 +18,9 @@ use blaze_ids::ContentId;
 use blaze_own::{Alloc, BTreeSet, FixedString, Vec};
 
 #[cfg(feature = "sign")]
-use crate::{
-    trust::Signer,
-    wire::{put_u32, put_u64},
-};
+use crate::trust::Signer;
+#[cfg(feature = "sign")]
+use blaze_own::{DropWith, LinearGuard, cap};
 use crate::{
     name::{self, BadName, ObjectName, PART_MOST, Toolchain},
     segment::SegmentRef,
@@ -81,7 +80,7 @@ pub(crate) fn checked_segments<'a>(segments: Vec<SegmentRef, Alloc<'a>>, alloc: 
     let segments = Bounded::new(segments)?;
     let mut named = BTreeSet::new_in(alloc);
     for segment in &segments {
-        if !named.insert(segment.digest()) {
+        if !named.try_insert(segment.digest()).map_err(|failure| Why::Allocation(failure.why))? {
             return Err(Why::Malformed("a bundle names one segment twice"));
         }
     }
@@ -89,7 +88,7 @@ pub(crate) fn checked_segments<'a>(segments: Vec<SegmentRef, Alloc<'a>>, alloc: 
 }
 
 #[cfg(feature = "sign")]
-fn padded(out: &mut Vec<u8, Alloc<'_>>, text: &str) {
+fn padded(out: &mut cap::Vec<u8>, text: &str) using alloc: Alloc<'_> {
     // All three names are held in FixedString<PART_MOST>.
     let end = out.len() + PART_MOST;
     out.extend_from_slice(text.as_bytes());
@@ -106,36 +105,40 @@ fn unpadded(field: &[u8]) -> Option<&str> {
 
 impl<'a> Bundle<'a> {
     #[cfg(feature = "sign")]
-    pub fn encode<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+    /// Release the signed manifest with `drop_with(alloc)`.
+    pub fn encode(&self, signer: &Signer, alloc: Alloc<'_>) -> Result<cap::Vec<u8>, Why> {
         self.encode_manifest(signer, false, alloc)
     }
 
     #[cfg(feature = "sign")]
-    pub(crate) fn encode_with_sketch<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+    pub(crate) fn encode_with_sketch(&self, signer: &Signer, alloc: Alloc<'_>) -> Result<cap::Vec<u8>, Why> {
         self.encode_manifest(signer, true, alloc)
     }
 
     #[cfg(feature = "sign")]
-    fn encode_manifest<'o>(&self, signer: &Signer, sketch: bool, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
-        let mut out = Vec::with_capacity_in(HEADER + self.segments.len() * ROW + 96, alloc);
-        out.extend_from_slice(b"BLRB");
-        put_u32(&mut out, 1);
-        put_u64(&mut out, self.namespace.0);
-        put_u64(&mut out, self.issued);
-        put_u64(&mut out, self.keys_serial);
-        // Bounded limits the count to SEGMENTS_MOST. An overflow marker is invalid on decode.
-        put_u32(&mut out, u32::try_from(self.segments.len()).unwrap_or(SEGMENTS_MOST_WIRE + 1));
-        put_u32(&mut out, if sketch { SKETCH_FORMAT } else { 0 });
-        padded(&mut out, self.id.toolchain.as_str());
-        padded(&mut out, self.id.target.as_str());
-        padded(&mut out, self.id.cfg.as_str());
-        for segment in &self.segments {
-            out.extend_from_slice(&segment.encode());
+    fn encode_manifest(&self, signer: &Signer, sketch: bool, alloc: Alloc<'_>) -> Result<cap::Vec<u8>, Why> {
+        let mut out = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            out.try_reserve_exact(HEADER + self.segments.len() * ROW + 96).map_err(Why::Allocation)?;
+            out.extend_from_slice(b"BLRB");
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&self.namespace.0.to_le_bytes());
+            out.extend_from_slice(&self.issued.to_le_bytes());
+            out.extend_from_slice(&self.keys_serial.to_le_bytes());
+            // Bounded limits the count to SEGMENTS_MOST. An overflow marker is invalid on decode.
+            out.extend_from_slice(&u32::try_from(self.segments.len()).unwrap_or(SEGMENTS_MOST_WIRE + 1).to_le_bytes());
+            out.extend_from_slice(&(if sketch { SKETCH_FORMAT } else { 0 }).to_le_bytes());
+            padded(&mut out, self.id.toolchain.as_str());
+            padded(&mut out, self.id.target.as_str());
+            padded(&mut out, self.id.cfg.as_str());
+            for segment in &self.segments {
+                out.extend_from_slice(&segment.encode());
+            }
+            out.extend_from_slice(&signer.public().0);
+            let signature = signer.sign(DOMAIN, &out, alloc);
+            out.extend_from_slice(&signature);
         }
-        out.extend_from_slice(&signer.public().0);
-        let signature = signer.sign(DOMAIN, &out, alloc);
-        out.extend_from_slice(&signature);
-        out
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// The manifest in `bytes`, its signature checked under the key it names, and its
@@ -172,7 +175,7 @@ impl<'a> Bundle<'a> {
         if names != (Some(id.toolchain.as_str()), Some(id.target.as_str()), Some(id.cfg.as_str())) {
             return Err(refuse(Why::Malformed("a bundle manifest for other coordinates than where it lies")));
         }
-        let mut segments = Vec::with_capacity_in(count, alloc);
+        let mut segments = Vec::try_with_capacity_in(count, alloc).map_err(|error| refuse(Why::Allocation(error)))?;
         let rows = signed.get(HEADER..body - 32).ok_or_else(|| refuse(Why::Malformed("truncated bundle segment list")))?;
         for row in rows.chunks_exact(ROW) {
             segments.push(SegmentRef::decode(row).map_err(|why| refuse(Why::Wire(why)))?);

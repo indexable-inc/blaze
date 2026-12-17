@@ -40,7 +40,7 @@ use blaze_git::{
     storage::{ObjectStore, RefStore, RefTarget, RefUpdate, encode_commit_into},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString};
 use bstd::cli::{Matches, ParseOutcome, format_help_with_path_in, parse_in};
 use bstd::int::Int;
 
@@ -156,13 +156,10 @@ pub(crate) struct IoStreams<'w> {
 
 /// Check repository bytes before native path parsing can fold separators or dots.
 pub(crate) fn valid_path(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/').all(|part| {
-        !part.is_empty()
-            && !part.ends_with(b".")
-            && !part.ends_with(b" ")
-            && !part.iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
-            && !part.eq_ignore_ascii_case(b".git")
-            && !part.eq_ignore_ascii_case(b".bgit")
+    let Ok(text) = core::str::from_utf8(path) else { return false };
+    let Ok(rel) = bstd::safety::SafeRelPath::parse(text) else { return false };
+    rel.segments().all(|part| {
+        !part.eq_ignore_ascii_case(".git") && !part.eq_ignore_ascii_case(".bgit")
     })
 }
 
@@ -936,7 +933,8 @@ fn collect_log_entries<'a>(
         ));
     }
     let mut buf = Scratch::new_in(alloc);
-    let mut entries = Vec::with_capacity(limit.min(256));
+    let mut entries = Vec::new();
+    entries.try_reserve(limit.min(256)).map_err(io::Error::other)?;
     let shallow = shallow_boundaries(&store.bgit_dir)?;
     let mut visited = BTreeSet::new();
     while let Some(oid) = cur {
@@ -960,6 +958,7 @@ fn collect_log_entries<'a>(
             .and_then(|(_, msg)| msg.lines().next())
             .unwrap_or("")
             .to_string();
+        entries.try_reserve(1).map_err(io::Error::other)?;
         entries.push(LogEntry {
             oid: format!("{oid}"),
             short_oid: format!("{}", ShortOid::from_oid(oid, 7)),
@@ -1189,7 +1188,7 @@ fn dispatch<'a>(
                 let root = find_repo_root(cwd).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
                 })?;
-                let cfg = index_io::GitConfig::load_merged(&root)?;
+                let cfg = index_io::GitConfig::load_merged(&root, alloc)?;
                 cfg.get(&format!("remote.{raw}.url"))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no such remote '{raw}'"))
@@ -1304,7 +1303,7 @@ fn cmd_push<'a>(
     let url = if looks_like_remote_url(remote) {
         remote.to_owned()
     } else {
-        let cfg = index_io::GitConfig::load_merged(&root)?;
+        let cfg = index_io::GitConfig::load_merged(&root, alloc)?;
         cfg.get(&format!("remote.{remote}.url"))
             .ok_or_else(|| {
                 io::Error::new(
@@ -1761,7 +1760,7 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
     }
 
     if !oids.is_empty() {
-        let mut pack_out = OwnVec::new_in(alloc);
+        let mut pack_out = Scratch::new_in(alloc);
         let t0 = Instant::now();
         let written = store
             .write_pack_parallel(&oids, blaze_git::pack_write::PackWriteOpts::FAST, &mut pack_out)?;

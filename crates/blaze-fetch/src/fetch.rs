@@ -43,7 +43,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use blaze_git_fetch::PktWhy;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Box, FixedString, Int as _, String, Vec};
+use blaze_own::{Alloc, Box, FixedString, FixedVec, Inline, Int as _, String, Vec};
 use blaze_own::cap::{Vec as CapVec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
@@ -203,7 +203,7 @@ pub enum Effect<'a> {
         url: String<Alloc<'a>>,
         headers: &'static [(&'static str, &'static str)],
         authorization: Option<Box<AuthToken, Alloc<'a>>>,
-        body: Vec<u8, Alloc<'a>>,
+        body: FixedVec<u8, 256>,
         most: u64,
         deadline_ns: u64,
         https_only: bool,
@@ -212,7 +212,7 @@ pub enum Effect<'a> {
     /// Broadcast/multicast a `BLZP` `HAVE` datagram asking LAN peers which of `hashes`
     /// (at most 32 SHA-256 digests) they hold, tagged with `nonce`. Fire-and-forget at `t = 0`:
     /// never delays `static.crates.io`, and a driver without UDP simply ignores it.
-    PeerProbe { nonce: u64, hashes: Vec<[u8; 32], Alloc<'a>> },
+    PeerProbe { nonce: u64, hashes: FixedVec<[u8; 32], HAVE_MAX_HASHES> },
     /// Cancel an in-flight HTTP request (`ask`) after a race loss, a ban or a deadline.
     Cancel { ask: Ask },
     /// Keep `record` at `key`, whole or not at all: answer with [`Machine::stored`].
@@ -793,8 +793,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// into one [`Effect::PeerProbe`].
     fn next_peer_probe(&mut self) -> Option<Effect<'a>> {
         let first = self.buffers.probe_units.len();
-        let mut hashes = Vec::new_in(self.buffers.alloc);
-        while hashes.len() < HAVE_MAX_HASHES {
+        let mut hashes = FixedVec::<[u8; 32], HAVE_MAX_HASHES>::new();
+        while !hashes.is_full() {
             let Some(unit) = self.buffers.unprobed.pop_front() else { break };
             let idx = unit.widen_to::<usize>();
             // Never broadcast private / authenticated registry crate checksums over LAN UDP.
@@ -802,8 +802,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 continue;
             }
             if let Some(&Unit::Crate { sha256, .. }) = self.units.get(idx) {
+                if hashes.try_push(sha256).is_err() { break; }
                 with alloc = self.buffers.alloc { self.buffers.probe_units.push(unit); }
-                hashes.push(sha256);
             }
         }
         if hashes.is_empty() {
@@ -864,7 +864,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 url,
                 headers: &[],
                 authorization: None,
-                body: Vec::new_in(self.buffers.alloc),
+                body: FixedVec::new(),
                 most,
                 deadline_ns: deadline,
                 https_only: false,
@@ -1519,7 +1519,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         let alloc = self.buffers.alloc;
         let idx = unit.widen_to::<usize>();
         let mut url = String::new_in(alloc);
-        let mut body = Vec::new_in(alloc);
+        let mut body = FixedVec::new();
         let mut authorization: Option<Box<AuthToken, Alloc<'a>>> = None;
         let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (self.units.get(idx), step) {
             (Some(Unit::Crate { name, version, sha256, .. }), Step::Crate | Step::Advert | Step::GitFetch) => {
@@ -1558,7 +1558,15 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 match step {
                     Step::Advert => (Method::Get, ADVERTISE.as_slice()),
                     Step::Crate | Step::GitFetch => {
-                        blaze_git_fetch::fetch_request(*commit, 1, &mut body).map_err(Why::Git)?;
+                        // Protocol v2 sends ten packet lines including one SHA-1 want and depth 1.
+                        // The external encoder requires a legacy Vec. Keep that adapter on the stack.
+                        let scratch = Inline::<256>::new();
+                        let mut encoded = Vec::try_with_capacity_in(body.capacity(), &scratch)
+                            .map_err(|why| Why::Git(PktWhy::Alloc(why)))?;
+                        blaze_git_fetch::fetch_request(*commit, 1, &mut encoded).map_err(Why::Git)?;
+                        if body.try_extend(encoded.as_slice().iter().copied()).is_err() {
+                            return Err(Why::Git(PktWhy::Length));
+                        }
                         (Method::Post, UPLOAD.as_slice())
                     }
                 }

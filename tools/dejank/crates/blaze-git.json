@@ -167,6 +167,131 @@
         "crates/blaze-git/src/wire.rs",
         "crates/blaze-git/src/worktree.rs"
       ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Changed 28 public functions. Migrated 13 vector outputs, made 14 operations fallible and removed one scratch argument. Extended one error enum. Preserved four legacy outputs for blaze-cli.",
+      "counts": {
+        "production_files_scanned": 23,
+        "source_files_changed": 19,
+        "legacy_public_vec_outputs_migrated": 13,
+        "new_public_result_signatures": 14,
+        "public_scratch_arguments_removed": 1,
+        "public_error_variants_added": 2,
+        "public_legacy_vec_outputs_external": 4,
+        "production_buffer_sites_migrated": 5,
+        "test_buffer_sites_migrated": 20,
+        "test_numeric_casts_removed": 113,
+        "production_unwrap_expect_panic": 0,
+        "production_numeric_casts": 0,
+        "macro_rules": 0,
+        "allow_attributes": 0,
+        "wildcard_map_err": 0
+      },
+      "cap_vec_outputs": [
+        "blaze_git::pack_write::assemble_pack_from_chunks",
+        "blaze_git::pack_write::write_pack_from_store_planted",
+        "blaze_git::pack_write::encode_loose_object",
+        "blaze_git::pack_write::export_pack_from_dual_store",
+        "blaze_git::wire::UploadPackServer::advertise",
+        "blaze_git::wire::UploadPackServer::handle_request",
+        "blaze_git::wire::UploadPackServer::handle_request_planted",
+        "blaze_git::wire::ReceivePackServer::advertise",
+        "blaze_git::wire::ReceivePackServer::handle_push",
+        "blaze_git::wire::ReceivePackServer::handle_push_planted",
+        "blaze_git::wire::WireClient::encode_ls_refs",
+        "blaze_git::wire::WireClient::encode_fetch_with_opts",
+        "blaze_git::wire::WireClient::encode_push_request"
+      ],
+      "new_results": [
+        "blaze_git::pack_write::encode_delta",
+        "blaze_git::wire::WireClient::unique_tips",
+        "blaze_git::wal::write_slab_v2_header",
+        "blaze_git::wal::SlabV2Writer::new",
+        "blaze_git::wal::write_wal_header",
+        "blaze_git::worktree::encode_worktrees",
+        "blaze_git::commit_graph::CommitGraph::parents_into",
+        "blaze_git::objects::StagedDiff::needed_trees",
+        "blaze_git::slab::write_slab_header",
+        "blaze_git::slab::SlabWriter::new",
+        "blaze_git::merkle::encode_b3_tag",
+        "blaze_git::ssh_sign::Ed25519SigningKey::encode_openssh_public_key",
+        "blaze_git::ssh_sign::Ed25519SigningKey::encode_openssh_private_key",
+        "blaze_git::ssh_sign::sign_sshsig_git"
+      ],
+      "other_public_changes": [
+        "blaze_git::objects::CommitInfo::from_graph visits parent positions without a scratch vector",
+        "blaze_git::ssh_sign::SshKeyError gains Allocation and Encoding"
+      ],
+      "external_callers": [
+        {
+          "item": "blaze_git::storage::encode_tree",
+          "signature": "fn encode_tree<'a>(entries: &[TreeBuildEntry<'_>], alloc: Alloc<'a>, out: &mut blaze_own::Vec<u8, impl Allocator>) -> Result<(), GitError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_git::storage::encode_commit",
+          "signature": "fn encode_commit(tree: Oid, parents: &[Oid], author: Signature<'_>, committer: Signature<'_>, message: &str, out: &mut blaze_own::Vec<u8, impl Allocator>)",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_git::wire::WireClient::encode_fetch",
+          "signature": "fn encode_fetch(wants: &[Oid], haves: &[Oid], deepen: Option<u32>, out: &mut blaze_own::Vec<u8, impl Allocator>) -> Result<(), GitError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs"
+          ]
+        },
+        {
+          "item": "blaze_git::pack_write::write_pack_from_store",
+          "signature": "fn write_pack_from_store<'a, S: ObjectStore<'a> + ?Sized>(store: &S, oids: &[Oid], opts: PackWriteOpts, alloc: Alloc<'a>, out: &mut blaze_own::Vec<u8, impl Allocator>) -> Result<Scratch<'a, WrittenPackEntry>, GitError>",
+          "callers": [
+            "crates/blaze-cli/src/remote_checkout.rs",
+            "crates/blaze-cli/src/source_tree.rs",
+            "crates/blaze-cli/src/sweep.rs"
+          ]
+        }
+      ],
+      "mechanism": "Scratch owns cap buffers via LinearGuard and DropWith. The zlib encoder reuses one codec block. The packet codec drains sideband data per packet. External write_pack_from_store copies the completed pack into the caller's legacy output. External codec and store dependencies still require local allocator-generic vectors. Counts of migrated buffer sites refer to previous constructions, excluding newly introduced codec scratch.",
+      "additional_external_allocation_apis": [
+        {
+          "item": "blaze_git::guarded::Scratch::with_capacity_in",
+          "signature": "fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self",
+          "callers": ["crates/blaze-std/src/git.rs"]
+        },
+        {
+          "item": "blaze_git::guarded::Scratch::from_slice_in",
+          "signature": "fn from_slice_in(values: &[T], alloc: Alloc<'a>) -> Self where T: Clone",
+          "callers": ["crates/blaze-std/src/git.rs"]
+        }
+      ],
+      "review": "Removed the unused guard dismissal method, replaced three Stage-0 div_ceil calls with exact chunk counts and retained whole-output offsets for zlib errors. No additional external caller required a signature rollback.",
+      "limitations": "Static source review only. No compilation, execution or allocator fault injection. Infallible operations remain in shared Scratch and Text helpers and other paths. This is not a proof of allocation safety across the crate.",
+      "files": [
+        "crates/blaze-git/src/commit_graph.rs",
+        "crates/blaze-git/src/engine_tests.rs",
+        "crates/blaze-git/src/guarded.rs",
+        "crates/blaze-git/src/infect.rs",
+        "crates/blaze-git/src/lib.rs",
+        "crates/blaze-git/src/machine.rs",
+        "crates/blaze-git/src/merge.rs",
+        "crates/blaze-git/src/merkle.rs",
+        "crates/blaze-git/src/merkle_tests.rs",
+        "crates/blaze-git/src/merkle_vfs.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/pack_write.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs",
+        "crates/blaze-git/src/storage.rs",
+        "crates/blaze-git/src/tests.rs",
+        "crates/blaze-git/src/wal.rs",
+        "crates/blaze-git/src/wire.rs",
+        "crates/blaze-git/src/worktree.rs"
+      ]
     }
   ],
   "open": [

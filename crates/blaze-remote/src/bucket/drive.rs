@@ -5,20 +5,20 @@
 
 #![blaze::driver]
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
-use super::{Bucket, Failure, Machine, Misuse, STEPS_MOST, Step};
+use super::{Bucket, Failure, Machine, Misuse, Replies, STEPS_MOST, Step};
 
 /// Drives `machine` on `bucket` to its end, handing each item to `sink`. A sink's refusal ends
 /// the drive with the sink's [`Failure`] (a [`Failure::Sink`] in its own words, or the typed
 /// refusal it met). `alloc` holds the answers between steps.
 pub fn drive<'a, M: Machine<'a>>(machine: &mut M, bucket: &mut dyn Bucket<'a>, sink: &mut dyn FnMut(M::Item) -> Result<(), Failure<'a>>, alloc: Alloc<'a>) -> Result<M::Out, Failure<'a>> {
-    let mut replies = Vec::new_in(alloc);
+    let mut replies = Replies::new(alloc);
     // Bounded: STEPS_MOST steps, each waiting at most until the deadline of an ask in flight.
     let result = 'drive: {
         for _ in 0..STEPS_MOST {
             let now = bucket.now_ms();
-            let step = machine.step(now, core::mem::replace(&mut replies, Vec::new_in(alloc)));
+            let step = machine.step(now, core::mem::replace(&mut replies, Replies::new(alloc)));
             while let Some(item) = machine.take() {
                 if let Err(why) = sink(item) {
                     break 'drive Err(why);

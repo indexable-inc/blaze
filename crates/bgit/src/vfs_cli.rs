@@ -21,7 +21,7 @@ use blaze_git::{
         B3CommitView, B3Id, DualId, DualObjectStore, blob_dual_id, empty_tree_b3, empty_tree_dual,
     },
     merkle_vfs::{MerkleDiffKind, MerkleVfs, VfsTx},
-    pack_write::{PackWriteOpts, write_pack_from_store},
+    pack_write::{PackWriteOpts, write_pack_from_store_planted},
     slab::SlabPayload,
     ssh_sign::{Ed25519SigningKey, SshKeyError},
     storage::{ObjectStore, RefStore, RefTarget},
@@ -29,9 +29,11 @@ use blaze_git::{
     wal::{BGWS_FLAG_TRANSACTION, WorkspaceSuperblock},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of, store::Commit};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, planted::NoPlant};
 use bstd::cli::Matches;
 use bstd::int::Int;
+use bstd::safety::ScopeGuard;
+use bstd::secret::{SecretBytes, zeroize_slice_volatile};
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,
@@ -100,7 +102,7 @@ pub(crate) fn resolve_non_interactive_signing_key<'a>(
 
     // 1. Inspect merged Git config for interactive signing requirements or explicit SSH key.
     {
-        let cfg = GitConfig::load_merged(repo_root)?;
+        let cfg = GitConfig::load_merged(repo_root, alloc)?;
         if let Some(prog) = cfg.get("gpg.ssh.program") {
             let lower = prog.to_ascii_lowercase();
             if lower.contains("1password")
@@ -144,7 +146,9 @@ pub(crate) fn resolve_non_interactive_signing_key<'a>(
                 key_path.set_extension("");
             }
             {
-                let pem = read_bounded(&key_path, 1 << 20)?;
+                let pem = ScopeGuard::new(read_bounded(&key_path, 1 << 20)?, |mut bytes| {
+                    zeroize_slice_volatile(&mut bytes);
+                });
                 match Ed25519SigningKey::parse_openssh_private_key(&pem, alloc) {
                     Ok(key) => return Ok(Some(key)),
                     Err(SshKeyError::EncryptedPassphraseRequired) => {
@@ -191,7 +195,9 @@ pub(crate) fn resolve_non_interactive_signing_key<'a>(
     if let Some((priv_path, _)) = blaze_signing_key_paths() {
         if priv_path.try_exists()? {
             {
-                let pem = read_bounded(&priv_path, 1 << 20)?;
+                let pem = ScopeGuard::new(read_bounded(&priv_path, 1 << 20)?, |mut bytes| {
+                    zeroize_slice_volatile(&mut bytes);
+                });
                 match Ed25519SigningKey::parse_openssh_private_key(&pem, alloc) {
                     Ok(key) => return Ok(Some(key)),
                     Err(SshKeyError::EncryptedPassphraseRequired) => {
@@ -245,18 +251,20 @@ pub(crate) fn cmd_key<'a>(
                 )?;
                 return Ok(());
             }
-            let mut seed = [0u8; 32];
+            let mut seed = SecretBytes::<32>::zeroed();
             let mut checkint_b = [0u8; 4];
             let mut urandom = fs::File::open("/dev/urandom")?;
-            urandom.read_exact(&mut seed)?;
+            seed.expose_mut_with(|bytes| urandom.read_exact(bytes))?;
             urandom.read_exact(&mut checkint_b)?;
             let checkint = u32::from_be_bytes(checkint_b);
 
-            let key = Ed25519SigningKey::from_seed(seed);
+            let key = seed.expose_with(|bytes| Ed25519SigningKey::from_seed(*bytes));
+            seed.zeroize_now();
             let comment = "blaze-bgit-signing";
-            let (priv_pem, pub_line) = with alloc = alloc {
-                (key.encode_openssh_private_key(comment, checkint), key.encode_openssh_public_key(comment))
-            };
+            let priv_pem = with alloc = alloc { key.encode_openssh_private_key(comment, checkint) }
+                .map_err(|e| io::Error::other(format!("encode OpenSSH private key: {e:?}")))?;
+            let pub_line = with alloc = alloc { key.encode_openssh_public_key(comment) }
+                .map_err(|e| io::Error::other(format!("encode OpenSSH public key: {e:?}")))?;
 
             if let Some(parent) = priv_path.parent() {
                 ensure_directory(parent)?;
@@ -920,8 +928,8 @@ fn populate_import<'a>(
         with alloc = alloc { builder.store().list_oids_into(&mut all_oids) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if !all_oids.is_empty() {
-            let mut pack_buf = OwnVec::new_in(alloc);
-            write_pack_from_store(builder.store(), &all_oids, PackWriteOpts::FAST, alloc, &mut pack_buf)
+            let mut pack_buf = Scratch::new_in(alloc);
+            write_pack_from_store_planted(builder.store(), &all_oids, PackWriteOpts::FAST, alloc, &mut pack_buf, NoPlant)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let stats = store.import_pack_bytes(&pack_buf)?;
             imported_git_objects = stats.objects_unpacked;

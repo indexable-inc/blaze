@@ -191,7 +191,7 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
     store.list_oids_into(&mut oids)?;
     oids.sort_unstable();
 
-    let mut slab = SlabWriter::new(0, compression, alloc);
+    let mut slab = SlabWriter::new(0, compression, alloc)?;
     let mut obj_buf = Scratch::new();
     for oid in oids.iter() {
         let kind = store.read_object_into(oid, &mut obj_buf)?.ok_or(GitError {
@@ -268,7 +268,7 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
     store.list_oids_into(&mut oids)?;
     oids.sort_unstable();
 
-    let mut pack_bytes = OutputVec::new_in(alloc);
+    let mut pack_bytes = Scratch::new();
     let written = write_pack_from_store_planted(
         store, oids.as_slice(), pack_opts, alloc, &mut pack_bytes, blaze_own::planted::NoPlant,
     )?;
@@ -330,7 +330,7 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
     build_commit_graph_from_store(store, &mut commit_graph_bytes)?;
 
     Ok(DisinfectedGit {
-        pack_bytes: Scratch::from_slice_in(&pack_bytes, alloc),
+        pack_bytes,
         idx_bytes,
         head_bytes: Text::from_guard(head),
         packed_refs_bytes: Text::from_guard(packed),

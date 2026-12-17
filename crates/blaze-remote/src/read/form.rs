@@ -39,7 +39,7 @@ use blaze_ids::ContentId;
 use blaze_ids::fuse::Fuse8;
 use blaze_hex::Hex;
 use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
-use blaze_own::{Alloc, DropWith, LinearGuard, TextHead, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead, Vec, cap, replace_linear};
 
 use crate::trust::{Ledger, PublicKey};
 use crate::wire::{id_at, key_at, sig_at, u32_at, u64_at};
@@ -159,6 +159,7 @@ impl fmt::Display for Object {
 /// Why a fetched object was refused: each names the object (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
+    Allocation(AllocFailure),
     /// Its bytes are not the ones its digest (from the object that names it) says.
     Digest { object: Object },
     /// Not of this form: what is wrong, and at which byte.
@@ -176,6 +177,7 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refused::Allocation(error) => write!(f, "reading remote metadata: {error}"),
             Refused::Digest { object } => write!(f, "{object}: its bytes are not the ones its digest names (torn, cut or forged)"),
             Refused::Malformed { object, what, at } => write!(f, "{object} at byte {at}: {what}"),
             Refused::Format { object, found, wanted } => write!(f, "{object}: format {found}, this blaze reads {wanted}"),
@@ -328,17 +330,17 @@ impl Row {
         self.count.saturating_sub(page.saturating_mul(self.page_entries)).min(self.page_entries)
     }
 
-    fn encode_into(&self, out: &mut Vec<u8, Alloc<'_>>) {
-        out.extend_from_slice(&self.segment.0);
-        out.extend_from_slice(&self.len.to_le_bytes());
-        out.extend_from_slice(&self.index_at.to_le_bytes());
-        out.extend_from_slice(&self.count.to_le_bytes());
-        out.extend_from_slice(&self.pages.to_le_bytes());
-        out.extend_from_slice(&self.page_entries.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&self.summary.0);
-        out.extend_from_slice(&self.summary_len.to_le_bytes());
-        out.extend_from_slice(&self.wire_len.to_le_bytes());
+    fn encode_into(&self, emit: &mut impl FnMut(&[u8]) -> Result<(), AllocFailure>) -> Result<(), AllocFailure> {
+        emit(&self.segment.0)?;
+        emit(&self.len.to_le_bytes())?;
+        emit(&self.index_at.to_le_bytes())?;
+        emit(&self.count.to_le_bytes())?;
+        emit(&self.pages.to_le_bytes())?;
+        emit(&self.page_entries.to_le_bytes())?;
+        emit(&0u32.to_le_bytes())?;
+        emit(&self.summary.0)?;
+        emit(&self.summary_len.to_le_bytes())?;
+        emit(&self.wire_len.to_le_bytes())
     }
 
     /// The row at `bytes[..ROW]`, every field held to what a sealed segment can be.
@@ -386,35 +388,40 @@ impl Row {
     }
 }
 
-/// A manifest's bytes: `rows` sorted by segment, each once.
-pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
-    out.clear();
+/// Encoding rejected the supplied dimensions or could not grow a buffer.
+#[derive(Debug)]
+pub enum EncodeError {
+    Invalid(&'static str),
+    Allocation(AllocFailure),
+}
+
+impl From<AllocFailure> for EncodeError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+/// Append a manifest's bytes to an empty sink: `rows` sorted by segment, each once.
+pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>) -> Result<(), EncodeError> {
     let count = match u32::try_from(rows.len()) {
         Ok(count) if count <= ROWS_MOST => count,
-        Ok(_) | Err(_) => return Err("manifest exceeds the row limit"),
+        Ok(_) | Err(_) => return Err(EncodeError::Invalid("manifest exceeds the row limit")),
     };
-    out.extend_from_slice(&MANIFEST_MAGIC);
-    out.extend_from_slice(&FORMAT.to_le_bytes());
-    out.extend_from_slice(&namespace.0.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&generation.to_le_bytes());
+    emit(&MANIFEST_MAGIC)?;
+    emit(&FORMAT.to_le_bytes())?;
+    emit(&namespace.0.to_le_bytes())?;
+    emit(&count.to_le_bytes())?;
+    emit(&0u32.to_le_bytes())?;
+    emit(&generation.to_le_bytes())?;
     for row in rows {
-        row.encode_into(out);
+        row.encode_into(&mut emit)?;
     }
     Ok(())
 }
 
 /// The rows of the manifest `head` names, its bytes checked against the head's digest first.
-pub fn decode_manifest(bytes: &[u8], head: &Head, into: &mut Vec<Row, Alloc<'_>>) -> Result<(), Refused> {
-    let mut decoded = Vec::new_in(*into.allocator());
-    visit_manifest(bytes, head, |row| decoded.push(row))?;
-    *into = decoded;
-    Ok(())
-}
-
-/// Validate in wire order. The caller commits the collected rows only on success.
-pub(super) fn visit_manifest(bytes: &[u8], head: &Head, mut emit: impl FnMut(Row)) -> Result<(), Refused> {
+/// Rows are provisional until the complete manifest passes validation.
+pub fn decode_manifest(bytes: &[u8], head: &Head, mut emit: impl FnMut(Row) -> Result<(), AllocFailure>) -> Result<(), Refused> {
     let object = Object::Manifest(head.manifest);
     if bytes.len() < MANIFEST_HEADER || crate::wide(bytes.len()) != head.manifest_len || head.manifest_len > MANIFEST_MOST {
         return Err(Refused::Malformed { object, what: "not the length its head says", at: crate::wide(bytes.len()) });
@@ -460,7 +467,7 @@ pub(super) fn visit_manifest(bytes: &[u8], head: &Head, mut emit: impl FnMut(Row
             return Err(Refused::Malformed { object, what: "its rows are not sorted by segment, each once", at: crate::wide(at) });
         }
         previous = Some(row.segment);
-        emit(row);
+        emit(row).map_err(Refused::Allocation)?;
     }
     Ok(())
 }
@@ -496,52 +503,65 @@ fn fences_offset(filter_len: u32) -> u64 {
 }
 
 /// A summary's bytes for the segment `segment` of `entries` (each its key), cut in pages of
-/// `page_entries`, whose page digests are `pages`. The filter is built in `out`'s allocator.
-pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
-    out.clear();
+/// `page_entries`, whose page digests are `pages`. Encode the filter directly into the sealed object.
+#[cfg(feature = "sign")]
+pub fn encode_summary<'a>(
+    segment: ContentId,
+    keys: &[ContentId],
+    page_entries: u32,
+    pages: &[ContentId],
+    alloc: Alloc<'a>,
+) -> Result<super::Sealed<'a>, EncodeError> {
     let page_size = crate::index(page_entries);
     if keys.len() > crate::index(COUNT_MOST) || !(1..=PAGE_ENTRIES_MOST).contains(&page_entries)
         || pages.len() != keys.chunks(page_size).len()
     {
-        return Err("invalid summary record or page count");
+        return Err(EncodeError::Invalid("invalid summary record or page count"));
     }
-    let Ok(records) = u32::try_from(keys.len()) else { return Err("too many summary records") };
-    let Ok(page_count) = u32::try_from(pages.len()) else { return Err("too many summary pages") };
+    let Ok(records) = u32::try_from(keys.len()) else { return Err(EncodeError::Invalid("too many summary records")) };
+    let Ok(page_count) = u32::try_from(pages.len()) else { return Err(EncodeError::Invalid("too many summary pages")) };
     let fences = u64::from(page_count) * crate::wide(FENCE);
     if crate::wide(SUMMARY_HEADER) + fences > SUMMARY_MOST {
-        return Err("summary fences exceed the reader limit");
+        return Err(EncodeError::Invalid("summary fences exceed the reader limit"));
     }
-    let alloc = *out.allocator();
-    let filter = (!keys.is_empty()).then(|| {
+    let filter = if keys.is_empty() {
+        None
+    } else {
         let mut words = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(alloc));
-        with alloc = alloc { words.extend_from_iter(keys.iter().map(filter_word)); }
-        Fuse8::of_in(words.as_slice(), alloc)
-    });
+        with alloc = alloc { words.try_extend_from_iter(keys.iter().map(filter_word))?; }
+        Some(Fuse8::of_in(words.as_slice(), alloc))
+    };
     let Ok(filter_len) = u32::try_from(filter.as_ref().map_or(0, |filter| filter.encoded_len())) else {
-        return Err("summary filter length exceeds u32");
+        return Err(EncodeError::Invalid("summary filter length exceeds u32"));
     };
     let fences_at = fences_offset(filter_len);
     if fences_at + fences > SUMMARY_MOST {
-        return Err("summary exceeds the reader limit");
+        return Err(EncodeError::Invalid("summary exceeds the reader limit"));
     }
-    out.extend_from_slice(&SUMMARY_MAGIC);
-    out.extend_from_slice(&FORMAT.to_le_bytes());
-    out.extend_from_slice(&segment.0);
-    out.extend_from_slice(&records.to_le_bytes());
-    out.extend_from_slice(&page_count.to_le_bytes());
-    out.extend_from_slice(&page_entries.to_le_bytes());
-    out.extend_from_slice(&filter_len.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
+    let Ok(len) = usize::try_from(fences_at + fences) else {
+        return Err(EncodeError::Invalid("summary exceeds address space"));
+    };
+    let Ok(offset) = usize::try_from(fences_at) else {
+        return Err(EncodeError::Invalid("summary offset exceeds address space"));
+    };
+    let mut bytes = Vec::try_with_capacity_in(len, alloc)?;
+    bytes.extend_from_slice(&SUMMARY_MAGIC);
+    bytes.extend_from_slice(&FORMAT.to_le_bytes());
+    bytes.extend_from_slice(&segment.0);
+    bytes.extend_from_slice(&records.to_le_bytes());
+    bytes.extend_from_slice(&page_count.to_le_bytes());
+    bytes.extend_from_slice(&page_entries.to_le_bytes());
+    bytes.extend_from_slice(&filter_len.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
     if let Some(filter) = &filter {
-        filter.encode_into(out);
+        filter.encode_into(&mut bytes);
     }
-    let Ok(offset) = usize::try_from(fences_at) else { return Err("summary offset exceeds address space") };
-    out.resize(offset, 0);
+    bytes.resize(offset, 0);
     for (first, digest) in keys.iter().step_by(page_size).zip(pages) {
-        out.extend_from_slice(&first.0);
-        out.extend_from_slice(&digest.0);
+        bytes.extend_from_slice(&first.0);
+        bytes.extend_from_slice(&digest.0);
     }
-    Ok(())
+    Ok(super::Sealed { object: Object::Summary(segment), bytes })
 }
 
 impl<'a> Summary<'a> {
@@ -596,7 +616,7 @@ impl<'a> Summary<'a> {
                 return Err(bad("its pages' first keys are not ascending", fences_at + crate::wide(page * FENCE)));
             }
         }
-        let fences = with alloc = alloc { cap::Vec::from_slice(fences) };
+        let fences = with alloc = alloc { cap::Vec::try_from_slice(fences).map_err(Refused::Allocation)? };
         Ok(Summary { filter, fences, alloc })
     }
 
@@ -702,7 +722,14 @@ pub fn lookup(page: &[u8], row: &Row, page_no: u32, key: &ContentId) -> Result<O
 pub struct Prefixed<'a> {
     pub head: Head,
     pub rows: Vec<Row, Alloc<'a>>,
-    pub summaries: Vec<Summary<'a>, Alloc<'a>>,
+    pub(super) summaries: cap::Vec<Summary<'a>>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for Prefixed<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.summaries, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// The prefix `bytes` are, read by a reader that takes at most `most` bytes of one (and never
@@ -724,7 +751,7 @@ pub fn decode_prefix<'a>(bytes: &[u8], most: u64, namespace: Namespace, check: &
     let cut = Refused::Malformed { object, what: "cut inside its manifest", at: got };
     let Ok(mut at) = usize::try_from(manifest_end) else { return Err(cut) };
     let mut rows = Vec::new_in(alloc);
-    decode_manifest(bytes.get(HEAD_LEN..at).ok_or(cut)?, &head, &mut rows)?;
+    decode_manifest(bytes.get(HEAD_LEN..at).ok_or(cut)?, &head, |row| rows.try_push(row).map_err(|error| error.why))?;
     // At most ROWS_MOST rows of at most SUMMARY_MOST each (`Row::decode`): no overflow.
     let total = rows.iter().fold(manifest_end, |sum, row| sum + row.summary_len);
     if total > most {
@@ -733,13 +760,17 @@ pub fn decode_prefix<'a>(bytes: &[u8], most: u64, namespace: Namespace, check: &
     if got != total {
         return Err(Refused::Malformed { object, what: "not the length its head and rows say", at: got });
     }
-    let mut summaries = Vec::with_capacity_in(rows.len(), alloc);
+    let mut summaries = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<Summary<'a>>::try_with_capacity(rows.len()).map_err(Refused::Allocation)? },
+        |v| v.drop_with(alloc),
+    );
     for row in rows.iter() {
         let cut = Refused::Malformed { object, what: "cut inside a summary", at: crate::wide(at) };
         let Ok(len) = usize::try_from(row.summary_len) else { return Err(cut) };
         let end = at.checked_add(len).ok_or(cut)?;
-        summaries.push(Summary::decode(bytes.get(at..end).ok_or(cut)?, row, alloc)?);
+        let summary = Summary::decode(bytes.get(at..end).ok_or(cut)?, row, alloc)?;
+        with alloc = alloc { summaries.push(summary); }
         at = end;
     }
-    Ok(Prefixed { head, rows, summaries })
+    Ok(Prefixed { head, rows, summaries: LinearGuard::dismiss(summaries), alloc })
 }

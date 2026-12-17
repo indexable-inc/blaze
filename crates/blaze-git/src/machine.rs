@@ -1790,7 +1790,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     &mut needed,
                     &mut requested.0,
                     |oid| self.objects.0.contains_key(oid),
-                );
+                )?;
                 if !needed.is_empty() {
                     break;
                 }

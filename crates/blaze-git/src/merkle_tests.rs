@@ -7,7 +7,7 @@
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
 use blaze_own::{
-    Alloc, Vec,
+    Alloc,
     cap::{String as CapString, Vec as CapVec},
     planted::{NoPlant, Planted},
     testing::heap,
@@ -26,7 +26,7 @@ use crate::{
     objects::TreeIter,
     pack_write::{
         PackWriteOpts, export_pack_from_dual_store, unpack_pack_into_dual_store_planted,
-        unpack_pack_into_store, write_pack_from_store,
+        unpack_pack_into_store, write_pack_from_store_planted,
     },
     plant::GitEnginePlant,
     slab::{SlabCompression, SlabPayload},
@@ -131,15 +131,15 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut all_src_oids = with alloc = alloc { Scratch::new() };
 
         // Build tricky blobs (empty, text, binary, symlink target).
-        let n_blobs = tape.int_in(3..=6, "blobs") as usize;
+        let n_blobs = tape.int_in(3usize..=6, "blobs");
         let mut blob_oids = with alloc = alloc { Scratch::new() };
         let mut blob_bodies = with alloc = alloc { Scratch::new() };
         for i in 0..n_blobs {
-            let len = if i == 0 { 0 } else { tape.int_in(1..=120, "blob_len") as usize };
+            let len = if i == 0 { 0 } else { tape.int_in(1usize..=120, "blob_len") };
             with alloc = alloc {
                 let mut body = Scratch::with_capacity(len);
                 for j in 0..len {
-                    body.push(((i * 37 + j * 13 + tape.below(16, "b") as usize) & 0xff) as u8);
+                    body.push((i * 37 + j * 13 + tape.index(16, "b")).to_le_bytes()[0]);
                 }
                 let oid = git_src.write_object(ObjectKind::Blob, &body).expect("write blob");
                 blob_oids.push(oid);
@@ -232,8 +232,8 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
 
         // Emit Git PACK v2 in reverse order (tag -> commits -> trees -> blobs) to stress 2-pass ingest!
         all_src_oids.reverse();
-        let mut pack_in = Vec::new_in(alloc);
-        write_pack_from_store(&git_src, &all_src_oids, PackWriteOpts::FAST, alloc, &mut pack_in)
+        let mut pack_in = Scratch::new_in(alloc);
+        write_pack_from_store_planted(&git_src, &all_src_oids, PackWriteOpts::FAST, alloc, &mut pack_in, NoPlant)
             .expect("write src pack");
 
         // 2-pass streaming ingest into DualObjectStore!
@@ -310,8 +310,8 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
 
         // Also test linear VfsTx + native Ed25519 SSHSIG commit signing!
         let mut seed = [0u8; 32];
-        for (idx, b) in seed.iter_mut().enumerate() {
-            *b = (idx as u8).wrapping_mul(7).wrapping_add(tape.below(255, "k") as u8);
+        for (idx, b) in (0u8..).zip(seed.iter_mut()) {
+            *b = idx.wrapping_mul(7).wrapping_add(u8::try_from(tape.below(255, "k")).expect("draw below 255"));
         }
         let signing_key = Ed25519SigningKey::from_seed(seed);
         let c3_b3 = dual_store.sha1_to_b3(&c3_oid).expect("c3 b3");
@@ -354,7 +354,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             oids.extend_from_iter(dual_ids.iter().map(|d| d.sha1));
             oids
         };
-        let mut pack_out = Vec::new_in(alloc);
+        let mut pack_out = Scratch::new_in(alloc);
         export_pack_from_dual_store(&dual_store, &export_oids, PackWriteOpts::FAST, alloc, &mut pack_out)
             .expect("export pack");
 
@@ -421,20 +421,20 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
     let alloc = test_alloc();
     with alloc = alloc {
         let key = Ed25519SigningKey::from_seed([0x5au8; 32]);
-        let pem = key.encode_openssh_private_key("blaze@test", 0x1122_3344);
+        let pem = key.encode_openssh_private_key("blaze@test", 0x1122_3344).expect("encode private key");
         let parsed = Ed25519SigningKey::parse_openssh_private_key(pem.as_str().as_bytes(), alloc)
             .expect("round-trip unencrypted openssh key");
         assert_eq!(parsed.public_key(), key.public_key());
         assert_eq!(parsed.seed(), key.seed());
 
-        let pub_line = key.encode_openssh_public_key("blaze@test");
+        let pub_line = key.encode_openssh_public_key("blaze@test").expect("encode public key");
         assert!(pub_line.as_str().starts_with("ssh-ed25519 AAAA"));
 
         // Encrypted private key header (`aes256-ctr` + `bcrypt`) must be refused without blocking!
         let mut enc_raw = Scratch::new();
         enc_raw.extend_from_slice(b"openssh-key-v1\0");
         for s in [b"aes256-ctr".as_slice(), b"bcrypt".as_slice(), b"".as_slice()] {
-            enc_raw.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            enc_raw.extend_from_slice(&u32::try_from(s.len()).expect("small blob").to_be_bytes());
             enc_raw.extend_from_slice(s);
         }
         enc_raw.extend_from_slice(&1u32.to_be_bytes());
@@ -443,7 +443,7 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
         pub_blob.extend_from_slice(b"ssh-ed25519");
         pub_blob.extend_from_slice(&(32u32).to_be_bytes());
         pub_blob.extend_from_slice(key.public_key());
-        enc_raw.extend_from_slice(&(pub_blob.len() as u32).to_be_bytes());
+        enc_raw.extend_from_slice(&u32::try_from(pub_blob.len()).expect("small blob").to_be_bytes());
         enc_raw.extend_from_slice(&pub_blob);
         enc_raw.extend_from_slice(&0u32.to_be_bytes());
 
@@ -455,7 +455,6 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
                 core::str::from_utf8(&b64).expect("ASCII base64"),
             ),
         );
-        b64.free();
         assert_eq!(
             Ed25519SigningKey::parse_openssh_private_key(enc_pem.0.as_str().as_bytes(), alloc),
             Err(SshKeyError::EncryptedPassphraseRequired)
@@ -521,15 +520,15 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
         let mut root_a = empty_tree_dual();
 
         // Populate tree A.
-        let n_init = tape.int_in(1..=6, "init_ops") as usize;
+        let n_init = tape.int_in(1usize..=6, "init_ops");
         for _ in 0..n_init {
-            let p = PATHS[tape.below(PATHS.len() as u64, "init_path") as usize];
+            let p = PATHS[tape.index(PATHS.len(), "init_path")];
             let mode = match tape.below(3, "init_mode") {
                 0 => 0o100644,
                 1 => 0o100755,
                 _ => 0o120000,
             };
-            let content_id = tape.below(8, "init_content") as u8;
+            let content_id = u8::try_from(tape.below(8, "init_content")).expect("draw below 8");
             let body = [b'a' + content_id, b'\n'];
             if let Ok(next) = MerkleVfs::put_file(&mut store, root_a.b3, p, mode, &body, alloc) {
                 root_a = next;
@@ -538,14 +537,14 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
 
         // Mutate tree A into tree B with random edits, mode changes, deletes, renames, file<->dir swaps!
         let mut root_b = root_a;
-        let n_mut = tape.int_in(1..=8, "mut_ops") as usize;
+        let n_mut = tape.int_in(1usize..=8, "mut_ops");
         for _ in 0..n_mut {
             match tape.below(4, "op") {
                 0 => {
                     // Put or modify content / mode (including pure mode-only flip on identical content!).
-                    let p = PATHS[tape.below(PATHS.len() as u64, "put_path") as usize];
+                    let p = PATHS[tape.index(PATHS.len(), "put_path")];
                     let mode = if tape.coin("exec") { 0o100755 } else { 0o100644 };
-                    let content_id = tape.below(8, "mut_content") as u8;
+                    let content_id = u8::try_from(tape.below(8, "mut_content")).expect("draw below 8");
                     let body = [b'a' + content_id, b'\n'];
                     if let Ok(next) = MerkleVfs::put_file(&mut store, root_b.b3, p, mode, &body, alloc) {
                         root_b = next;
@@ -553,7 +552,7 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
                 }
                 1 => {
                     // Explicit mode-only flip on an existing file (guarantees planted bug control hits!).
-                    let p = PATHS[tape.below(PATHS.len() as u64, "flip_path") as usize];
+                    let p = PATHS[tape.index(PATHS.len(), "flip_path")];
                     let mut existing = Scratch::new_in(alloc);
                     let result = with alloc = alloc {
                         MerkleVfs::read_file(&store, root_b.b3, p, &mut existing)
@@ -567,15 +566,15 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
                 }
                 2 => {
                     // Delete path (triggers empty-dir pruning!).
-                    let p = PATHS[tape.below(PATHS.len() as u64, "rm_path") as usize];
+                    let p = PATHS[tape.index(PATHS.len(), "rm_path")];
                     if let Ok(next) = MerkleVfs::remove_path(&mut store, root_b.b3, p, true, alloc) {
                         root_b = next;
                     }
                 }
                 _ => {
                     // Rename path!
-                    let src = PATHS[tape.below(PATHS.len() as u64, "mv_src") as usize];
-                    let dst = PATHS[tape.below(PATHS.len() as u64, "mv_dst") as usize];
+                    let src = PATHS[tape.index(PATHS.len(), "mv_src")];
+                    let dst = PATHS[tape.index(PATHS.len(), "mv_dst")];
                     if let Ok(next) = MerkleVfs::rename_path(&mut store, root_b.b3, src, dst, alloc) {
                         root_b = next;
                     }
@@ -857,7 +856,7 @@ struct SimCrashDisk<'a> {
 
 impl<'a> SimCrashDisk<'a> {
     fn new(alloc: Alloc<'a>) -> SimCrashDisk<'a> {
-        let empty_ws = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64, alloc);
+        let empty_ws = WorkspaceSuperblock::empty("refs/heads/main", crate::offset(WAL_HEADER_LEN), alloc);
         let mut bgws = Scratch::new_in(alloc);
         empty_ws.encode(&mut bgws).expect("encode init bgws");
 
@@ -1058,20 +1057,20 @@ const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "b
 fn workspace_superblock_checks_ref_and_committed_alignment() {
     let alloc = test_alloc();
     let mut bytes = Scratch::new_in(alloc);
-    let mut ws = WorkspaceSuperblock::empty("refs/heads/topic.lock", WAL_HEADER_LEN as u64, alloc);
+    let mut ws = WorkspaceSuperblock::empty("refs/heads/topic.lock", crate::offset(WAL_HEADER_LEN), alloc);
     assert!(ws.encode(&mut bytes).is_err());
-    ws = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64 + 1, alloc);
+    ws = WorkspaceSuperblock::empty("refs/heads/main", crate::offset(WAL_HEADER_LEN) + 1, alloc);
     assert!(ws.encode(&mut bytes).is_err());
-    ws.wal_valid_len = WAL_HEADER_LEN as u64;
+    ws.wal_valid_len = crate::offset(WAL_HEADER_LEN);
     ws.encode(&mut bytes).expect("valid workspace");
     let end = bytes.len() - 4;
-    bytes[234] |= crate::wal::BGWS_FLAG_DETACHED as u8;
+    bytes[234] |= u8::try_from(crate::wal::BGWS_FLAG_DETACHED).expect("flag in low byte");
     let crc = blaze_deflate::crc32(&bytes[..end]);
     bytes[end..].copy_from_slice(&crc.to_le_bytes());
     assert!(WorkspaceSuperblock::decode(&bytes, alloc).is_err());
 
     // Legacy v1 writers left DETACHED unset when head_ref was empty.
-    let detached = WorkspaceSuperblock::empty("", WAL_HEADER_LEN as u64, alloc);
+    let detached = WorkspaceSuperblock::empty("", crate::offset(WAL_HEADER_LEN), alloc);
     detached.encode(&mut bytes).unwrap();
     bytes[234] = 0;
     let end = bytes.len() - 4;
@@ -1099,10 +1098,10 @@ fn wal_replay_verifies_identity_and_rolls_back_partial_results() {
         let crc = blaze_deflate::crc32(&covered);
         wal[second + 64..second + 68].copy_from_slice(&crc.to_le_bytes());
         let mut entries = Scratch::new();
-        let reader = WalReader::parse(&wal, end as u64).expect("WAL header");
+        let reader = WalReader::parse(&wal, crate::offset(end)).expect("WAL header");
         assert!(matches!(reader.scan_records(&mut entries), Err(e) if e.kind == ErrorKind::ChecksumMismatch));
         assert!(entries.is_empty());
-        let prefix = WalReader::parse(&wal, second as u64).expect("committed prefix");
+        let prefix = WalReader::parse(&wal, crate::offset(second)).expect("committed prefix");
         prefix.scan_records(&mut entries).expect("ignore unsynced bytes");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, id);
@@ -1118,7 +1117,7 @@ fn dual_index_rejects_rebound_proofs_and_invalid_row_numbers() {
             crate::merkle::blob_dual_id(b"a"), ObjectKind::Blob, b"a",
             SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
         ).expect("append blob");
-        let reader = WalReader::parse(&wal, wal.len() as u64).expect("WAL");
+        let reader = WalReader::parse(&wal, crate::offset(wal.len())).expect("WAL");
         let mut bytes = compact_wal_to_slab_v2(None, reader, 1, alloc).expect("compact").index_bytes;
         let proof = DualIndex::parse(&bytes, 1).expect("index").proof();
         let end = bytes.len() - 4;
@@ -1141,7 +1140,7 @@ fn wal_compaction_rejects_reuse_of_last_indexed_slab() {
             crate::merkle::blob_dual_id(b"first"), ObjectKind::Blob, b"first",
             SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
         ).expect("append first blob");
-        let reader = WalReader::parse(&wal, wal.len() as u64).expect("first WAL");
+        let reader = WalReader::parse(&wal, crate::offset(wal.len())).expect("first WAL");
         let first = compact_wal_to_slab_v2(None, reader, u16::MAX, alloc).expect("last free slab");
         let index = DualIndex::parse(&first.index_bytes, 1).expect("first index");
         let mut next = first.fresh_wal_bytes;
@@ -1149,7 +1148,7 @@ fn wal_compaction_rejects_reuse_of_last_indexed_slab() {
             crate::merkle::blob_dual_id(b"second"), ObjectKind::Blob, b"second",
             SlabCompression::RawOnly, crate::GitFile::Wal, &mut next,
         ).expect("append second blob");
-        let reader = WalReader::parse(&next, next.len() as u64).expect("second WAL");
+        let reader = WalReader::parse(&next, crate::offset(next.len())).expect("second WAL");
         let result = compact_wal_to_slab_v2(Some(index), reader, u16::MAX, alloc);
         assert!(matches!(result, Err(e) if e.kind == ErrorKind::CasMismatch));
     }
@@ -1169,14 +1168,14 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
         let mut committed_gen = 0u64;
         let mut next_slab_id = 0u16;
 
-        let n_steps = tape.int_in(2..=8, "steps") as usize;
+        let n_steps = tape.int_in(2usize..=8, "steps");
         for step in 0..n_steps {
-            let path = FILES[tape.below(FILES.len() as u64, "path") as usize];
-            let len = tape.int_in(4..=200, "len") as usize;
+            let path = FILES[tape.index(FILES.len(), "path")];
+            let len = tape.int_in(4usize..=200, "len");
             let mut body = Scratch::with_capacity_in(len, alloc);
             with alloc = alloc {
                 for j in 0..len {
-                    body.push(b'a' + (((step * 17 + j) % 26) as u8));
+                    body.push(b'a' + u8::try_from((step * 17 + j) % 26).expect("alphabet index"));
                 }
             }
             let mode = if path.ends_with(".sh") { 0o100755 } else { 0o100644 };
@@ -1214,7 +1213,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                         .expect("wal append");
                 }
             }
-            let new_wal_len = disk.live_wal.len() as u64;
+            let new_wal_len = crate::offset(disk.live_wal.len());
 
             // Decide whether power cuts BEFORE wal sync!
             let crash_before_sync = tape.coin("crash_before_sync");
@@ -1228,7 +1227,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 ws.encode(&mut enc).expect("encode");
                 disk.commit_bgws_atomic(&enc);
                 if crash_before_sync {
-                    let tear = tape.below(32, "tear") as usize;
+                    let tear = tape.index(32, "tear");
                     disk.crash_and_tear(tear, true);
                     let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
                         .expect("recovery must not fail after crash");
@@ -1240,7 +1239,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 committed_gen += 1;
             } else if crash_before_sync {
                 // Proper order: WAL not synced yet -> BGWS NOT updated yet! Power cuts mid-append!
-                let tear = tape.below(64, "tear") as usize;
+                let tear = tape.index(64, "tear");
                 disk.crash_and_tear(tear, true);
                 let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
                     .expect("recovery after pre-sync crash must succeed");
@@ -1248,7 +1247,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 assert_eq!(rec_ws.generation, committed_gen);
                 verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
                 // Truncate torn unsynced tail back to `wal_valid_len` before continuing (as driver does).
-                disk.live_wal.truncate(rec_ws.wal_valid_len as usize);
+                disk.live_wal.truncate(usize::try_from(rec_ws.wal_valid_len).expect("WAL length inside fixture"));
                 disk.sync_wal();
                 continue;
             } else {
@@ -1284,7 +1283,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 disk.live_wal = with alloc = alloc { copy_bytes(&compacted.fresh_wal_bytes) };
                 disk.sync_wal();
                 let mut next_ws = ws_cur;
-                next_ws.wal_valid_len = WAL_HEADER_LEN as u64;
+                next_ws.wal_valid_len = crate::offset(WAL_HEADER_LEN);
                 let mut enc = Scratch::new_in(alloc);
                 next_ws.encode(&mut enc).expect("encode");
                 disk.commit_bgws_atomic(&enc);
@@ -1299,7 +1298,7 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
         // Finally, inject a 1-bit silent bitflip inside a committed WAL record (if WAL non-empty)
         // and assert CRC-32 refuses it loudly!
         let ws_end = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
-        if ws_end.wal_valid_len >= (WAL_HEADER_LEN + crate::wal::RECORD_V2_HEADER_LEN) as u64 {
+        if ws_end.wal_valid_len >= crate::offset(WAL_HEADER_LEN + crate::wal::RECORD_V2_HEADER_LEN) {
             // Flip the CRC itself so the independent dual-ID check cannot mask the plant.
             disk.live_wal[WAL_HEADER_LEN + 64] ^= 0x01;
             let res = RecoveredCrashStore::open(&disk, alloc, plant);

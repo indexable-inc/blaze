@@ -548,13 +548,14 @@ mod tests {
             },
             ScriptFetchAnswer(FetchUnitAnswer::HttpsGet(HttpsGetAnswer::Ok(VALID_ARCHIVE))),
         );
+        let bytes_len = u64::try_from(VALID_ARCHIVE.len()).expect("fixture length");
         script.expect_answer(
-            FetchUnitReq::StorePut { key: spec.key, bytes_len: VALID_ARCHIVE.len() as u64 },
+            FetchUnitReq::StorePut { key: spec.key, bytes_len },
             ScriptFetchAnswer(FetchUnitAnswer::StorePut(Ok(()))),
         );
 
         let res = drive(&mut script, &mut (), FetchUnitMachine::new(spec), DriveOpts { max_steps: 8 });
-        assert_eq!(res, Ok(FetchUnitOutcome::Fetched { bytes_len: VALID_ARCHIVE.len() as u64 }));
+        assert_eq!(res, Ok(FetchUnitOutcome::Fetched { bytes_len }));
         assert_eq!(script.finish(), Ok(()));
     }
 
@@ -629,7 +630,7 @@ mod tests {
                 step: 3,
                 actual: FetchUnitReq::StorePut {
                     key: spec.key,
-                    bytes_len: CORRUPT_HTTPS.len() as u64,
+                    bytes_len: u64::try_from(CORRUPT_HTTPS.len()).expect("fixture length"),
                 },
             }))
         );
@@ -690,7 +691,7 @@ mod tests {
         assert_eq!(
             big_res,
             Err(DriveError::Machine(FetchUnitError::PayloadTooLarge {
-                actual: VALID_ARCHIVE.len() as u64,
+                actual: u64::try_from(VALID_ARCHIVE.len()).expect("fixture length"),
                 max: 8,
             }))
         );

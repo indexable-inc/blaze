@@ -19,7 +19,7 @@
 use core::fmt;
 
 use crate::bloom::{BLOOM_FRAGMENT_MAX_BYTES, BloomAssembler, BloomError, RecordBloom};
-use crate::fec::{FecError, MAX_STRIPE_DATA_SLICES, PARITY_SLICE_COUNT, ceil_div, fec_recover_contiguous};
+use crate::fec::{FecError, PARITY_SLICE_COUNT, ceil_div, fec_recover_contiguous};
 use crate::trust::{
     SignedRecordStatement, TrustError, TrustedNamespacePolicy, VerifiedArtifactBytes,
     VerifiedStatement, verify_bytes_against_statement, verify_statement_only,
@@ -591,14 +591,10 @@ impl P2pMeshCore {
         fec_max_k: u16,
         now_us: u64,
     ) -> Result<(), MeshError> {
-        let clamped_k = if fec_max_k == 0 || usize::from(fec_max_k) > MAX_STRIPE_DATA_SLICES {
-            DEFAULT_STRIPE_DATA_SLICES
-        } else {
-            fec_max_k
-        };
+        crate::wire::validate_fec_max_k(fec_max_k).map_err(MeshError::Wire)?;
         if let Some(idx) = self.find_peer_index(peer_id) {
             let peer = self.peers.get_mut(idx).ok_or(MeshError::PeerTableFull)?;
-            peer.fec_max_k = clamped_k;
+            peer.fec_max_k = fec_max_k;
             peer.score.last_seen_us = now_us;
             if initial_rtt_us > 0 {
                 peer.score.record_rtt_sample(initial_rtt_us);
@@ -622,7 +618,7 @@ impl P2pMeshCore {
         *self.peers.get_mut(idx).ok_or(MeshError::PeerTableFull)? = PeerEntry {
             active: true,
             peer_id,
-            fec_max_k: clamped_k,
+            fec_max_k,
             max_slice_bytes: None,
             score: PeerScore::new(initial_rtt_us, now_us),
             bloom: BloomAssembler::new(*self.policy.namespace_hash()),
@@ -1661,34 +1657,22 @@ struct StripeLayout {
 }
 
 impl P2pPeerResponder {
-    /// Creates a new peer responder configured with stripe width `stripe_data_slices` and slice
-    /// payload length `slice_len` (<= [`MAX_SLICE_DATA_BYTES`]).
-    #[must_use]
+    /// Rejects stripe widths and slice lengths that cannot be advertised on the wire.
     pub fn new(
         peer_id: PeerId,
         session_id: u32,
         stripe_data_slices: u16,
         slice_len: u16,
-    ) -> Self {
-        let clamped_k = if stripe_data_slices == 0
-            || usize::from(stripe_data_slices) > MAX_STRIPE_DATA_SLICES
-        {
-            DEFAULT_STRIPE_DATA_SLICES
-        } else {
-            stripe_data_slices
-        };
-        let clamped_sl = if slice_len == 0 || usize::from(slice_len) > MAX_SLICE_DATA_BYTES {
-            u16::try_from(MAX_SLICE_DATA_BYTES).unwrap_or(u16::MAX)
-        } else {
-            slice_len
-        };
-        Self {
+    ) -> Result<Self, WireError> {
+        crate::wire::validate_fec_max_k(stripe_data_slices)?;
+        crate::wire::validate_max_slice_bytes(slice_len)?;
+        Ok(Self {
             peer_id,
             session_id,
-            stripe_data_slices: clamped_k,
-            slice_len: clamped_sl,
+            stripe_data_slices,
+            slice_len,
             sends: [ActiveResponderSend::empty(); MAX_RESPONDER_SENDS],
-        }
+        })
     }
 
     /// Configured peer ID.
@@ -1765,11 +1749,12 @@ impl P2pPeerResponder {
         encode_frame(self.session_id, &frame, out)
     }
 
-    /// Registers all `(transfer_id, digest)` pairs from an inbound [`RecordWantBatchFrame`].
-    pub fn register_want_batch(&mut self, batch: &RecordWantBatchFrame<'_>) -> usize {
-        if crate::wire::validate_want_batch(batch).is_err() {
-            return 0;
-        }
+    /// Validates the whole batch before registering new pairs up to the available send capacity.
+    pub fn register_want_batch(
+        &mut self,
+        batch: &RecordWantBatchFrame<'_>,
+    ) -> Result<usize, WireError> {
+        crate::wire::validate_want_batch(batch)?;
         let mut registered = 0usize;
         for bytes in batch.digests_bytes.chunks_exact(32) {
             let mut digest = [0; 32];
@@ -1787,7 +1772,7 @@ impl P2pPeerResponder {
                 registered += 1;
             }
         }
-        registered
+        Ok(registered)
     }
 
     /// Releases a completed or cancelled send entry so its slot can be reused immediately.

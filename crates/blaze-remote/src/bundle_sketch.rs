@@ -85,7 +85,10 @@ pub(crate) fn frame_len(symbols: usize) -> Result<usize, Error> {
 }
 
 #[cfg(feature = "sign")]
-pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), Error> {
+pub(crate) fn encode_frame(
+    batch: &[u8],
+    mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+) -> Result<(), Error> {
     if batch.len() > batch_len(FRAME_SYMBOLS_MOST)? {
         return Err(Error::Capacity);
     }
@@ -93,6 +96,8 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
     let mut payload = [0; WIDTH];
     let mut row = [0; SOURCES];
     let mut expanded = [0; SOURCES];
+    // A dense row (tag and at most SOURCES coefficients) bounds a systematic header too.
+    let mut packet_bytes = [0; 1 + SOURCES + WIDTH];
     for bytes in batch.chunks(GROUP_BYTES) {
         let group = Group::new(bytes.len())?;
         let source = padded.get_mut(..group.count * group.width).ok_or(Error::Frame)?;
@@ -106,15 +111,12 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
             },
             expanded: expanded.get_mut(..group.count).ok_or(Error::Frame)?,
         }).map_err(coding_error)?;
-        for (packet, slot) in encoder.systematics().chain(core::iter::once(parity)).zip(group.slots()) {
-            out.try_reserve(slot).map_err(capacity)?;
-            let start = out.len();
-            let end = start.checked_add(packet.wire_len()).ok_or(Error::Capacity)?;
-            out.resize(end, 0);
-            let wire = out.as_mut_slice().get_mut(start..).ok_or(Error::Frame)?;
+        for packet in encoder.systematics().chain(core::iter::once(parity)) {
+            let wire = packet_bytes.get_mut(..packet.wire_len()).ok_or(Error::Frame)?;
             packet.encode(wire).map_err(coding_error)?;
             let checksum = crc32c(wire);
-            out.extend_from_slice(&checksum.to_le_bytes());
+            emit(wire).map_err(capacity)?;
+            emit(&checksum.to_le_bytes()).map_err(capacity)?;
         }
     }
     Ok(())
@@ -175,12 +177,16 @@ pub(crate) fn frame_symbols(at: usize) -> usize {
 }
 
 #[cfg(feature = "sign")]
-pub(crate) fn encode<'a>(keys: &[[u8; 32]], segments: usize, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, Error> {
+pub(crate) fn encode(
+    keys: &[[u8; 32]],
+    segments: usize,
+    alloc: Alloc<'_>,
+    mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+) -> Result<(), Error> {
     if segments > SEGMENTS_MOST || keys.len() > segments {
         return Err(Error::Capacity);
     }
     let mut encoder = Encoder::new(keys, alloc)?;
-    let mut bytes = Vec::new_in(alloc);
     let mut frame = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<blaze_cas::iblt::CodedSymbol>| v.drop_with(alloc));
     let mut batch = Vec::new_in(alloc);
     let mut at = 0;
@@ -195,8 +201,8 @@ pub(crate) fn encode<'a>(keys: &[[u8; 32]], segments: usize, alloc: Alloc<'a>) -
         }
         batch.clear();
         encode_batch(frame.as_slice(), &mut batch)?;
-        encode_frame(&batch, &mut bytes)?;
+        encode_frame(&batch, &mut emit)?;
         at += count;
     }
-    Ok(bytes)
+    Ok(())
 }

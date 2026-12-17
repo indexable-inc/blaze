@@ -37,7 +37,7 @@ use crate::{
         walk_working_tree, write_blob_to_worktree, write_index,
     },
     net_driver::{FetchParams, remote_fetch},
-    remote_transport::looks_like_remote_url,
+    remote_transport::{looks_like_remote_url, remote_label},
     required_positional,
     worktree_driver::{on_branch_merged, refresh_bgit_if_git_refs_newer},
 };
@@ -373,35 +373,7 @@ pub(crate) fn cmd_branch<'a>(
 
     // List branches (narrow prefix for O(log R + K) lookup over mmap `BGRF` v2!).
     let active = current_head_branch(&store, alloc)?;
-    let ref_prefix = if all {
-        "refs/"
-    } else if remotes_only {
-        "refs/remotes/"
-    } else {
-        "refs/heads/"
-    };
-    let mut refs = Scratch::new_in(alloc);
-    with alloc = alloc { store.list_refs_into(ref_prefix, &mut refs) }
-        .map_err(|e| io::Error::other(format!("{e}")))?;
-
-    let mut local = Scratch::new_in(alloc);
-    let mut remote = Scratch::new_in(alloc);
-    for r in &refs {
-        let oid = match &r.target {
-            RefTarget::Direct(o) => Some(*o),
-            RefTarget::Symbolic(_) => store.resolve_ref(r.name.as_str()).map_err(|e| io::Error::other(format!("{e}")))?,
-        };
-        let Some(oid) = oid else {
-            continue;
-        };
-        if let Some(short) = r.name.as_str().strip_prefix("refs/heads/") {
-            local.push_in((short.to_owned(), oid));
-        } else if let Some(short) = r.name.as_str().strip_prefix("refs/remotes/") {
-            remote.push_in((short.to_owned(), oid));
-        }
-    }
-    local.sort_by(|a, b| a.0.cmp(&b.0));
-    remote.sort_by(|a, b| a.0.cmp(&b.0));
+    let (local, remote) = branch_rows(&store, all, remotes_only, alloc)?;
 
     let (green, red, dim, reset) = if use_color {
         ("\x1b[32m", "\x1b[31m", "\x1b[2m", "\x1b[0m")
@@ -2057,14 +2029,14 @@ pub(crate) fn cmd_show_ref<'a>(
 pub(crate) fn cmd_remote<'a>(
     matches: &Matches<'_, Alloc<'a>>,
     cwd: &Path,
-    _alloc: Alloc<'a>,
+    alloc: Alloc<'a>,
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
     let cfg_path = GitConfig::config_path_for(&repo_root)?;
-    let mut cfg = GitConfig::load_file(&cfg_path)?;
+    let mut cfg = GitConfig::load_file(&cfg_path, alloc)?;
 
     let sub = matches.command_path().get(2).copied();
     match sub {
@@ -2072,6 +2044,7 @@ pub(crate) fn cmd_remote<'a>(
             let verbose = matches.flag("verbose");
             for (name, url) in cfg.remotes() {
                 if verbose {
+                    let url = remote_label(url);
                     writeln!(io.out, "{name}\t{url} (fetch)")?;
                     writeln!(io.out, "{name}\t{url} (push)")?;
                 } else {
@@ -2149,7 +2122,7 @@ pub(crate) fn cmd_remote<'a>(
 pub(crate) fn cmd_config<'a>(
     matches: &Matches<'_, Alloc<'a>>,
     cwd: &Path,
-    _alloc: Alloc<'a>,
+    alloc: Alloc<'a>,
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     let list = matches.flag("list");
@@ -2171,11 +2144,11 @@ pub(crate) fn cmd_config<'a>(
 
     if list {
         let cfg = if global || local {
-            GitConfig::load_file(&target_path)?
+            GitConfig::load_file(&target_path, alloc)?
         } else if let Some(root) = find_repo_root(cwd) {
-            GitConfig::load_merged(&root)?
+            GitConfig::load_merged(&root, alloc)?
         } else {
-            GitConfig::load_file(&target_path)?
+            GitConfig::load_file(&target_path, alloc)?
         };
         for (k, v) in cfg.format_list() {
             writeln!(io.out, "{k}={v}")?;
@@ -2188,7 +2161,7 @@ pub(crate) fn cmd_config<'a>(
     })?;
 
     if unset {
-        let mut cfg = GitConfig::load_file(&target_path)?;
+        let mut cfg = GitConfig::load_file(&target_path, alloc)?;
         if !cfg.unset(key)? {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("key '{key}' not found")));
         }
@@ -2196,16 +2169,16 @@ pub(crate) fn cmd_config<'a>(
     }
 
     if let Some(&val) = pos.get(1) {
-        let mut cfg = GitConfig::load_file(&target_path)?;
+        let mut cfg = GitConfig::load_file(&target_path, alloc)?;
         cfg.set(key, val)?;
         cfg.save_file(&target_path)
     } else {
         let cfg = if global || local {
-            GitConfig::load_file(&target_path)?
+            GitConfig::load_file(&target_path, alloc)?
         } else if let Some(root) = find_repo_root(cwd) {
-            GitConfig::load_merged(&root)?
+            GitConfig::load_merged(&root, alloc)?
         } else {
-            GitConfig::load_file(&target_path)?
+            GitConfig::load_file(&target_path, alloc)?
         };
         let val = cfg.get(key).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("config key '{key}' not set"))
@@ -2681,7 +2654,7 @@ pub(crate) fn cmd_fetch<'a>(
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
-    let cfg = GitConfig::load_merged(&repo_root)?;
+    let cfg = GitConfig::load_merged(&repo_root, alloc)?;
     let url = if looks_like_remote_url(remote_name) {
         remote_name.to_owned()
     } else {
@@ -2709,7 +2682,7 @@ pub(crate) fn cmd_pull<'a>(
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
-    let cfg = GitConfig::load_merged(&repo_root)?;
+    let cfg = GitConfig::load_merged(&repo_root, alloc)?;
     let url = cfg
         .get(&format!("remote.{remote_name}.url"))
         .ok_or_else(|| {
@@ -2838,16 +2811,13 @@ pub(crate) fn cmd_pull<'a>(
 // Structured query helpers for `blaze-shell` rich tables (`branch`, `diff --stat`)
 // ============================================================================
 
-/// Returns structured branch rows (sorted, current branch marked, commit subject populated)
-/// directly from `.bgit` mmap slabs (`BGRF` v2 O(log R + K)).
-pub(crate) fn query_branches_in_repo<'a>(
+fn branch_rows<'a>(
     store: &BgitDiskStore<'a>,
-    include_all: bool,
+    all: bool,
     remotes_only: bool,
     alloc: Alloc<'a>,
-) -> io::Result<Vec<crate::BranchInfo>> {
-    let active = current_head_branch(store, alloc)?;
-    let ref_prefix = if include_all {
+) -> io::Result<(Scratch<'a, (String, Oid)>, Scratch<'a, (String, Oid)>)> {
+    let ref_prefix = if all {
         "refs/"
     } else if remotes_only {
         "refs/remotes/"
@@ -2869,15 +2839,33 @@ pub(crate) fn query_branches_in_repo<'a>(
             continue;
         };
         if let Some(short) = r.name.as_str().strip_prefix("refs/heads/") {
-            local.push_in((short.to_owned(), oid));
+            with alloc = alloc { local.try_push((short.to_owned(), oid)) }
+                .map_err(|failure| io::Error::other(failure.why))?;
         } else if let Some(short) = r.name.as_str().strip_prefix("refs/remotes/") {
-            remote.push_in((short.to_owned(), oid));
+            with alloc = alloc { remote.try_push((short.to_owned(), oid)) }
+                .map_err(|failure| io::Error::other(failure.why))?;
         }
     }
     local.sort_by(|a, b| a.0.cmp(&b.0));
     remote.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((local, remote))
+}
 
-    let mut out = Vec::with_capacity(local.len() + remote.len());
+/// Returns structured branch rows (sorted, current branch marked, commit subject populated)
+/// directly from `.bgit` mmap slabs (`BGRF` v2 O(log R + K)).
+pub(crate) fn query_branches_in_repo<'a>(
+    store: &BgitDiskStore<'a>,
+    include_all: bool,
+    remotes_only: bool,
+    alloc: Alloc<'a>,
+) -> io::Result<Vec<crate::BranchInfo>> {
+    let active = current_head_branch(store, alloc)?;
+    let (mut local, remote) = branch_rows(store, include_all, remotes_only, alloc)?;
+
+    // Each ref contributes at most one row, plus a possible detached HEAD.
+    let mut out = Vec::new();
+    out.try_reserve_exact(local.len().saturating_add(remote.len()).saturating_add(1))
+        .map_err(io::Error::other)?;
     if !remotes_only {
         if active.is_none() {
             if let Some(detached) = store.resolve_commit("HEAD").map_err(|e| io::Error::other(format!("{e}")))? {
@@ -2934,6 +2922,7 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
     let mut rows = Vec::new();
     if !staged {
         let mut dirty = dirty_worktree(repo_root, &[], alloc)?;
+        rows.try_reserve_exact(dirty.len()).map_err(io::Error::other)?;
         for (entry, new_opt) in dirty.as_mut_slice() {
             let old = read_blob_bytes(store, entry.oid, alloc)?;
             let status = if new_opt.is_none() { 'D' } else { 'M' };
@@ -2974,6 +2963,7 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
             old_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
             new_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
         );
+        rows.try_reserve(1).map_err(io::Error::other)?;
         rows.push(crate::DiffStatEntry {
             path: path.to_owned(),
             status,

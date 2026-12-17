@@ -173,7 +173,12 @@ fn weak_unknown_and_malformed_digests_are_refused_by_name() {
 
 #[test]
 fn a_listing_is_sorted_and_refuses_escapes() {
-    let entry = |path: &str, kind| Entry { path: path.to_owned(), kind, blake3: Blake3::of(path.as_bytes()), len: path.len() as u64 };
+    let entry = |path: &str, kind| Entry {
+        path: path.to_owned(),
+        kind,
+        blake3: Blake3::of(path.as_bytes()),
+        len: u64::try_from(path.len()).expect("path length"),
+    };
     let mut one = [entry("b/c", Kind::File), entry("a", Kind::Exec), entry("b/a", Kind::Link)];
     let mut two = [entry("b/a", Kind::Link), entry("b/c", Kind::File), entry("a", Kind::Exec)];
     let listing = tree::listing(&mut one).unwrap();
@@ -181,7 +186,7 @@ fn a_listing_is_sorted_and_refuses_escapes() {
     let text = String::from_utf8(listing.clone()).unwrap();
     let paths: Vec<_> = text.lines().skip(1).map(|it| it.rsplit(' ').next().unwrap()).collect();
     assert_eq!(paths, ["a", "b/a", "b/c"]);
-    assert_eq!(tree::parse(&listing).unwrap().len(), 3);
+    assert_eq!(tree::parse(&listing, blaze_own::testing::heap().alloc()).unwrap().len(), 3);
     for bad in ["../x", "/x", "a//b", ".git/config", "a\nb"] {
         assert!(tree::listing(&mut [entry(bad, Kind::File)]).is_err(), "{bad:?}");
     }
@@ -220,10 +225,11 @@ fn a_listing_is_sorted_and_refuses_escapes() {
         format!("blaze tree 3\nfile {hex} 01 a\n"),
         format!("blaze tree 3\nfile {hex} a\n"),
     ] {
-        assert!(tree::parse(bad.as_bytes()).is_err(), "{bad:?}");
+        assert!(tree::parse(bad.as_bytes(), blaze_own::testing::heap().alloc()).is_err(), "{bad:?}");
     }
-    assert_eq!(tree::parse(format!("blaze tree 3\nfile {hex} 1 a b\n").as_bytes()).unwrap()[0].path, "a b");
-    let sub_parsed = tree::parse(format!("blaze tree 3\nsubmodule {hex} 20 third_party/v8\n").as_bytes()).unwrap();
+    assert_eq!(tree::parse(format!("blaze tree 3\nfile {hex} 1 a b\n").as_bytes(), blaze_own::testing::heap().alloc()).unwrap()[0].path, "a b");
+    let sub_listing = format!("blaze tree 3\nsubmodule {hex} 20 third_party/v8\n");
+    let sub_parsed = tree::parse(sub_listing.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
     assert_eq!(sub_parsed.len(), 1);
     assert_eq!(sub_parsed[0].kind, Kind::Submodule);
     assert_eq!(sub_parsed[0].path, "third_party/v8");
@@ -237,7 +243,7 @@ fn listing_and_parse_require_portable_components() {
         let entry = Entry { path: path.into(), kind: Kind::File, blake3, len: 0 };
         assert!(matches!(tree::listing(&mut [entry]), Err(tree::TreeRefused::Path { .. })));
         let bytes = alloc::format!("blaze tree 3\nfile {hex} 0 {path}\n");
-        assert!(matches!(tree::parse(bytes.as_bytes()), Err(tree::TreeRefused::Line { line: 2, .. })));
+        assert!(matches!(tree::parse(bytes.as_bytes(), blaze_own::testing::heap().alloc()), Err(tree::TreeRefused::Line { line: 2, .. })));
     }
 }
 
@@ -251,7 +257,11 @@ fn listing_shares_deep_directories_and_reports_both_sides_of_file_conflicts() {
         file(alloc::format!("{prefix}a/other")),
     ];
     let bytes = tree::listing(&mut entries).unwrap();
-    assert_eq!(tree::parse(&bytes).unwrap().as_slice(), &entries[..]);
+    let parsed = tree::parse(&bytes, blaze_own::testing::heap().alloc()).unwrap();
+    assert_eq!(parsed.len(), entries.len());
+    for (row, entry) in parsed.iter().zip(&entries) {
+        assert_eq!((row.path, row.kind, row.blake3, row.len), (entry.path.as_str(), entry.kind, entry.blake3, entry.len));
+    }
 
     for (path, under) in [("x/SS", "x/ß/y"), ("x/ß", "x/SS/y")] {
         assert_eq!(
@@ -310,7 +320,7 @@ fn blzfpk04_compresses_small_and_large_rust_files_and_round_trips() {
         crate::pack::Kind::Tree,
         [7u8; 32],
         crate::pack::Limits { most_files: 16, most_bytes: 4 << 20, most_path: 256 },
-        (small_rs.len() + large_rs.len() + tiny.len()) as u64,
+        u64::try_from(small_rs.len() + large_rs.len() + tiny.len()).expect("source length"),
         alloc,
     )
     .expect("builder");
@@ -397,7 +407,7 @@ fn submodule_entries_commit_to_tree_digest_and_fail_closed_on_reads() {
     ));
     let bad_listing = alloc::format!("blaze tree 3\nsubmodule {} 1 v8\n", crate::Blake3::of(&oid_a).hex());
     assert!(matches!(
-        crate::tree::parse(bad_listing.as_bytes()),
+        crate::tree::parse(bad_listing.as_bytes(), blaze_own::testing::heap().alloc()),
         Err(crate::tree::TreeRefused::Line { line: 2, .. })
     ));
 }

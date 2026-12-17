@@ -3316,16 +3316,16 @@ mod tests {
                     64,
                     alloc,
                 )
-                .map_err(|_| oracle("pack failed"))?,
+                .map_err(|cause| Broke::Oracle(format!("pack failed because {}", blaze_text::Shown(cause))))?,
                 |b| b.free(alloc),
             );
             let hdr = verify_stream_header(bundle.header_bytes(), true, alloc)
-                .map_err(|_| oracle("verify hdr failed"))?;
+                .map_err(|cause| Broke::Oracle(format!("verify hdr failed because {}", blaze_text::Shown(cause))))?;
             let origin_rtt = tape.int_in(20_000..=40_000, "origin_rtt_us");
             let slow_origin = PeerStats::new(10_000_000, origin_rtt, 8);
             let mut started = LinearGuard::new(
                 SwarmPeerScheduler::start_planted(hdr, |_| false, slow_origin, plant, alloc)
-                    .map_err(|_| oracle("start failed"))?,
+                    .map_err(|cause| Broke::Oracle(format!("start failed because {}", blaze_text::Shown(cause))))?,
                 |s| s.free(alloc),
             );
 
@@ -3335,7 +3335,7 @@ mod tests {
             started
                 .scheduler
                 .register_peer_full(PeerId(1), true, "http://10.0.0.1:41729", fast_lan, alloc)
-                .map_err(|_| oracle("reg lan"))?;
+                .map_err(|cause| Broke::Oracle(format!("reg lan because {}", blaze_text::Shown(cause))))?;
 
             // Scenario selector: sudden silent LAN peer death mid-stream vs malicious peer vs normal race.
             let lan_dies_silently = tape.coin("lan_dies_silently");
@@ -3351,7 +3351,7 @@ mod tests {
                         evil_stats,
                         alloc,
                     )
-                    .map_err(|_| oracle("reg evil"))?;
+                    .map_err(|cause| Broke::Oracle(format!("reg evil because {}", blaze_text::Shown(cause))))?;
             }
 
             let mut actions = LinearGuard::new(
@@ -3376,7 +3376,7 @@ mod tests {
                 let _ = started
                     .scheduler
                     .plan_next_fetches(now_us, &mut *actions, alloc)
-                    .map_err(|_| oracle("plan failed"))?;
+                    .map_err(|cause| Broke::Oracle(format!("plan failed because {}", blaze_text::Shown(cause))))?;
                 for act in actions.as_slice() {
                     match *act {
                         StreamAction::FetchChunkFrom { source, chunk_id, hedged, .. } => {
@@ -3392,7 +3392,7 @@ mod tests {
                                 ChunkSource::OriginCdn => origin_rtt,
                             });
                             with alloc = grant { pending.try_push((source, chunk_id, arrival)) }
-                                .map_err(|_| oracle("push pending failed"))?;
+                                .map_err(|cause| Broke::Oracle(format!("push pending failed because {}", cause.why)))?;
                         }
                         StreamAction::CancelTransfer { source, chunk_id } => {
                             // Remove cancelled transfer from in-flight network queue!
@@ -3440,7 +3440,7 @@ mod tests {
                     let _ = started
                         .scheduler
                         .on_tick(now_us, &mut *actions, alloc)
-                        .map_err(|_| oracle("on_tick failed"))?;
+                        .map_err(|cause| Broke::Oracle(format!("on_tick failed because {}", blaze_text::Shown(cause))))?;
                     for act in actions.as_slice() {
                         match *act {
                             StreamAction::CancelTransfer { source, chunk_id } => {
@@ -3461,7 +3461,7 @@ mod tests {
                                     ChunkSource::OriginCdn => origin_rtt,
                                 });
                                 with alloc = grant { pending.try_push((source, chunk_id, arrival)) }
-                                    .map_err(|_| oracle("push stolen failed"))?;
+                                    .map_err(|cause| Broke::Oracle(format!("push stolen failed because {}", cause.why)))?;
                             }
                             StreamAction::StartSequentialStream { .. }
                             | StreamAction::MapChunkAndPatchSlots { .. }
@@ -3510,7 +3510,7 @@ mod tests {
                         &mut *actions,
                         alloc,
                     )
-                    .map_err(|_| oracle("deliver failed"))?;
+                    .map_err(|cause| Broke::Oracle(format!("deliver failed because {}", blaze_text::Shown(cause))))?;
 
                 if had_in_flight_loser {
                     let cancelled_this = actions.as_slice().iter().any(|a| {
@@ -3558,7 +3558,7 @@ mod tests {
                                 ChunkSource::OriginCdn => origin_rtt,
                             });
                             with alloc = grant { pending.try_push((source, chunk_id, arrival)) }
-                                .map_err(|_| oracle("push redispatch failed"))?;
+                                .map_err(|cause| Broke::Oracle(format!("push redispatch failed because {}", cause.why)))?;
                         }
                         StreamAction::StartSequentialStream { .. }
                         | StreamAction::MapChunkAndPatchSlots { .. }
@@ -3706,7 +3706,7 @@ mod tests {
         let res = with alloc = erased.handle() {
             const FETCH_COUNT: usize = 12;
             const RETRANSMIT_PENALTY_US: u64 = 120_000;
-            let org = RecordNamespace::org_private("race-org").map_err(|_| oracle("org"))?;
+            let org = RecordNamespace::org_private("race-org").map_err(|cause| Broke::Oracle(format!("org because {}", blaze_text::Shown(cause))))?;
             let RecordNamespace::OrgPrivate { org_id } = org else {
                 return Err(oracle("expected org"));
             };
@@ -3724,14 +3724,14 @@ mod tests {
                     RaceTransport::LanIxtp01UdpFec,
                     PeerStats::new(1_000_000_000, 400, 16),
                 )
-                .map_err(|_| oracle("register lan"))?;
+                .map_err(|cause| Broke::Oracle(format!("register lan because {}", blaze_text::Shown(cause))))?;
             coord
                 .register_source(
                     r2_src,
                     RaceTransport::CloudflareR2Http3,
                     PeerStats::new(100_000_000, 20_000, 16),
                 )
-                .map_err(|_| oracle("register r2"))?;
+                .map_err(|cause| Broke::Oracle(format!("register r2 because {}", blaze_text::Shown(cause))))?;
 
             // Asymmetric regime drawn per seed: either LAN is faster or R2 is faster (congested LAN).
             let lan_congested = tape.coin("lan_congested");
@@ -3743,7 +3743,7 @@ mod tests {
                         RaceTransport::LanIxtp01UdpFec,
                         PeerStats::new(2_000_000_000, 100, 16),
                     )
-                    .map_err(|_| oracle("register evil lan"))?;
+                    .map_err(|cause| Broke::Oracle(format!("register evil lan because {}", blaze_text::Shown(cause))))?;
             }
 
             let mut race_latencies = [0u64; FETCH_COUNT];
@@ -3796,7 +3796,7 @@ mod tests {
                         byte_len: 64,
                         now_us: base_t,
                     })
-                    .map_err(|_| oracle("race_fetch failed"))?;
+                    .map_err(|cause| Broke::Oracle(format!("race_fetch failed because {}", blaze_text::Shown(cause))))?;
                 if !matches!(status, RaceStartStatus::Dispatched { .. }) {
                     return Err(oracle("expected dispatched race"));
                 }
@@ -3851,7 +3851,7 @@ mod tests {
                             clock_us = clock_us.saturating_add(DEAD_BACKOFF_INITIAL_US);
                             let _ = coord
                                 .on_tick(clock_us)
-                                .map_err(|_| oracle("on_tick failed"))?;
+                                .map_err(|cause| Broke::Oracle(format!("on_tick failed because {}", blaze_text::Shown(cause))))?;
                             let retry_acts = LinearGuard::new(
                                 coord.drain_actions(),
                                 move |v: CapVec<RaceAction>| v.drop_with(alloc),
@@ -3904,7 +3904,7 @@ mod tests {
                         tape.reached("asymmetric_packet_loss");
                         coord
                             .on_leg_failed(ev.source_id, ev.req_id, ev.arrive_us, false)
-                            .map_err(|_| oracle("on_leg_failed failed"))?;
+                            .map_err(|cause| Broke::Oracle(format!("on_leg_failed failed because {}", blaze_text::Shown(cause))))?;
                     } else {
                         let mut bytes = slot.buf;
                         if ev.tampered {
@@ -3921,7 +3921,7 @@ mod tests {
                                 require_signed_public: false,
                                 now_us: ev.arrive_us,
                             })
-                            .map_err(|_| oracle("on_payload_received failed"))?;
+                            .map_err(|cause| Broke::Oracle(format!("on_payload_received failed because {}", blaze_text::Shown(cause))))?;
                         if ev.tampered && committed {
                             unverified_bytes_mapped = unverified_bytes_mapped.saturating_add(64);
                         }

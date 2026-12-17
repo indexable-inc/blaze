@@ -34,17 +34,17 @@ use core::{fmt::Write as _, mem};
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, BTreeMap, CollectIn, DropWith, FixedString, LinearGuard, String, Vec, cap, replace_linear};
+use blaze_own::{Alloc, BTreeMap, DropWith, FixedString, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{
-    bucket::{Asks, Cond, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, failed},
+    bucket::{Asks, Cond, Failure, Machine, Misuse, Op, Payload, Pending, Replies, Reply, Step, failed},
     bundle::{self, Bundle, BundleId},
     bundle_sketch,
     find::{Answer, Cache, Find, RootSeen},
     name::{self, BadName, ObjectName, Toolchain},
     segment::{self, SegmentId, SegmentRef},
     shard::{self, Entry, Root, Run, SHARD_MOST, ShardRef},
-    trust::{About, KeyList, Ledger, Refusal, Roles, Signer, Statement, Tier, Trusted, Why},
+    trust::{About, Ledger, Refusal, Roles, Signer, Statement, Tier, Trusted, Why},
     wire::Bounded,
 };
 
@@ -61,7 +61,7 @@ pub const IN_FLIGHT: usize = 16;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BundleOut<'a> {
     pub id: BundleId,
-    pub segments: Vec<SegmentId, Alloc<'a>>,
+    pub segments: &'a [SegmentId],
 }
 
 /// Everything a push needs: what it borrows at `'p`, what it owns in the allocator `'a` (kept
@@ -76,7 +76,7 @@ pub struct Plan<'p, 'a> {
     /// The namespace's anchors and the toolchain pushed for.
     pub trusted: Trusted<'a>,
     pub segments: &'p [&'p [u8]],
-    pub bundles: Vec<BundleOut<'a>, Alloc<'a>>,
+    pub bundles: &'p [BundleOut<'p>],
     /// (key, value digest) of a second, independent build: compared before anything is sent.
     pub rebuilt: &'p [([u8; 32], ContentId)],
     /// Pushed keys checked against the bucket, per 1024.
@@ -187,7 +187,7 @@ pub struct Push<'p, 'a> {
     key_serial: u64,
     segs: cap::Vec<Seg<'p>>,
     entries: cap::Vec<Entry>,
-    bundles: cap::Vec<(Bundle<'a>, Vec<u8, Alloc<'a>>)>,
+    bundles: cap::Vec<(Bundle<'a>, cap::Vec<u8>)>,
     cas: bool,
     now_s: u64,
     trusted: Trusted<'a>,
@@ -216,7 +216,7 @@ impl Drop for Push<'_, '_> {
     fn drop(&mut self) {
         replace_linear(&mut self.segs, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.entries, cap::Vec::new()).drop_with(self.alloc);
-        replace_linear(&mut self.bundles, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.bundles, cap::Vec::new()).drop_with_fn(self.alloc, |(_, manifest)| manifest.drop_with(self.alloc));
         replace_linear(&mut self.queue, cap::VecDeque::new()).drop_with(self.alloc);
         replace_linear(&mut self.runs, cap::Vec::new()).drop_with(self.alloc);
     }
@@ -235,15 +235,13 @@ impl<'p, 'a> Push<'p, 'a> {
         if tier == Tier::Fast && namespace == Namespace::PUBLIC {
             return Err(refused(&root_object, None, Why::Tier));
         }
-        let list: KeyList<'a> = trusted.take_list("the key list to push", namespace, key_list, ledger)?.clone();
+        let list = trusted.take_list("the key list to push", namespace, key_list, ledger)?;
         let keys_object = name::keys(namespace, list.serial)?;
         list.allows(&keys_object, &signer.public(), Roles::BUILD, now_s)?;
         list.allows(&keys_object, &signer.public(), Roles::ROOT, now_s)?;
 
-        let mut segs = LinearGuard::new(
-            with alloc = alloc { cap::Vec::with_capacity(segments.len().min(bundle::SEGMENTS_MOST)) },
-            |v| v.drop_with(alloc),
-        );
+        let mut segs = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc { segs.try_reserve_exact(segments.len()).map_err(Failure::Allocation)?; }
         let mut entries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for (i, bytes) in segments.iter().copied().enumerate() {
             let mut object = FixedString::<48>::new();
@@ -256,9 +254,9 @@ impl<'p, 'a> Push<'p, 'a> {
                 return Err(refused(&object, None, Why::Private { segment: read.namespace.0, wanted: namespace.0 }));
             }
             let at = read.segment;
-            for rec in &read.records {
+            for rec in read.records() {
                 let entry = Entry::new(rec.key, rec.value, at, rec.at, rec.len).map_err(|why| refused(object, Some(About::Record(rec.key)), why))?;
-                with alloc = alloc { entries.push(entry); }
+                with alloc = alloc { entries.try_push(entry).map_err(|failure| Failure::Allocation(failure.why))?; }
             }
             with alloc = alloc { segs.push(Seg { bytes, at, records: at.count() }); }
         }
@@ -279,15 +277,21 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
             }
         }
-        let sample: Vec<[u8; 32], Alloc<'a>> = entries.iter().map(|it| it.key).filter(|&[lo, hi, ..]| {
-            u32::from(u16::from_le_bytes([lo, hi])) % 1024 < sample_per_1024
-        }).collect_in(alloc);
+        let mut sample = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            sample.try_extend_from_iter(entries.iter().map(|it| it.key).filter(|&[lo, hi, ..]| {
+                u32::from(u16::from_le_bytes([lo, hi])) % 1024 < sample_per_1024
+            })).map_err(Failure::Allocation)?;
+        }
 
         let mut by_digest = BTreeMap::new_in(alloc);
         for seg in segs.iter() {
-            by_digest.insert(seg.at.digest(), seg.at);
+            by_digest.try_insert(seg.at.digest(), seg.at).map_err(|failure| Failure::Allocation(failure.why))?;
         }
-        let mut outs = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        let mut outs = LinearGuard::new(cap::Vec::<(Bundle<'a>, cap::Vec<u8>)>::new(), |v| {
+            v.drop_with_fn(alloc, |(_, manifest)| manifest.drop_with(alloc));
+        });
+        with alloc = alloc { outs.try_reserve_exact(bundles.len()).map_err(Failure::Allocation)?; }
         for out in bundles {
             let object = out.id.object(namespace)?;
             if out.id.toolchain != toolchain {
@@ -296,22 +300,22 @@ impl<'p, 'a> Push<'p, 'a> {
             if out.segments.len() > bundle::SEGMENTS_MOST {
                 return Err(refused(&object, None, Why::TooMany { count: crate::wide(out.segments.len()), most: crate::wide(bundle::SEGMENTS_MOST) }));
             }
-            let mut refs = Vec::with_capacity_in(out.segments.len(), alloc);
-            for digest in &out.segments {
+            let mut refs = Vec::try_with_capacity_in(out.segments.len(), alloc).map_err(Failure::Allocation)?;
+            for digest in out.segments {
                 let Some(&at) = by_digest.get(digest) else {
                     return Err(refused(&object, Some(About::Segment(digest.0)), Why::Malformed("a bundle names a segment this push does not hold")));
                 };
                 refs.push(at);
             }
             let segments = bundle::checked_segments(refs, alloc).map_err(|why| refused(&object, None, why))?;
-            let bundle = Bundle { namespace, id: out.id, issued: now_s, keys_serial: list.serial, segments };
-            let manifest = bundle.encode_with_sketch(signer, alloc);
+            let bundle = Bundle { namespace, id: out.id.clone(), issued: now_s, keys_serial: list.serial, segments };
+            let manifest = bundle.encode_with_sketch(signer, alloc).map_err(|why| refused(&object, None, why))?;
             with alloc = alloc { outs.push((bundle, manifest)); }
         }
 
         let report = Report { records: crate::wide(entries.len()), sampled: crate::wide(sample.len()), ..Report::default() };
         // Step 2's find, of the sample: the push's first phase.
-        let find = Find::new(namespace, root_name, sample, toolchain.clone(), alloc)?;
+        let find = Find::new(namespace, root_name, &sample, toolchain.clone(), alloc)?;
         Ok(Push {
             alloc,
             ledger,
@@ -383,22 +387,24 @@ impl<'p, 'a> Push<'p, 'a> {
     }
 
     /// The runs of a root put now: this push's run, then the runs of the root seen.
-    fn reset_runs(&mut self) {
+    fn reset_runs(&mut self) -> Result<(), Failure<'a>> {
         self.runs.clear();
-        with alloc = self.alloc {
-            self.runs.extend_from_iter(self.new_run.iter().cloned());
-            self.runs.extend_from_iter(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned()));
+        let previous = self.seen.iter().flat_map(|seen| seen.root.runs.iter());
+        for run in self.new_run.iter().chain(previous) {
+            let copy = Run::new(run.generation, run.shards(), self.alloc).map_err(|why| refused(&self.root_object, None, why))?;
+            with alloc = self.alloc { self.runs.try_push(copy).map_err(|failure| Failure::Allocation(failure.why))?; }
         }
+        Ok(())
     }
 
     /// The op for a queued `doing`, its bytes copied only now.
     fn op_for(&self, doing: &Doing) -> Result<Op<'a>, Failure<'a>> {
         let alloc = self.alloc;
         Ok(match *doing {
-            Doing::KeyList => Op::Put { name: self.keys_object()?, bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
+            Doing::KeyList => Op::Put { name: self.keys_object()?, bytes: Payload::from_slice(self.key_list, alloc).map_err(Failure::Allocation)?, cond: Cond::Absent },
             Doing::ReadKeyList => Op::Get { name: self.keys_object()?, range: None, most: crate::trust::KEY_LIST_MOST },
             Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i)? },
-            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i)?, bytes: Vec::from_slice_in(self.segment(i)?.bytes, alloc), cond: Cond::Absent },
+            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i)?, bytes: Payload::from_slice(self.segment(i)?.bytes, alloc).map_err(Failure::Allocation)?, cond: Cond::Absent },
             Doing::Begin(i, _) => Op::Begin { name: self.seg_object(i)? },
             Doing::Part(i, n) => {
                 let bytes = self.segment(i)?.bytes;
@@ -407,17 +413,22 @@ impl<'p, 'a> Push<'p, 'a> {
                     .and_then(|index| index.checked_mul(self.part))
                     .and_then(|at| bytes.get(at..at.saturating_add(self.part).min(bytes.len())))
                     .ok_or_else(|| refused(&name, None, Why::Malformed("invalid multipart range")))?;
-                let upload = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?.id.clone();
-                Op::Part { name, upload, number: n, bytes: Vec::from_slice_in(part, alloc) }
+                let upload = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?.id.try_clone_in(alloc).map_err(Failure::Allocation)?;
+                Op::Part { name, upload, number: n, bytes: Payload::from_slice(part, alloc).map_err(Failure::Allocation)? }
             }
             Doing::Finish(i) => {
                 let name = self.seg_object(i)?;
                 let Upload { id: upload, etags, .. } = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
-                let mut parts = Vec::with_capacity_in(etags.len(), alloc);
+                let mut parts = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+                with alloc = alloc { parts.try_reserve_exact(etags.len()).map_err(Failure::Allocation)?; }
                 for (n, etag) in (1..=u32::MAX).zip(etags.iter()) {
-                    parts.push((n, etag.clone().ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart etag")))?));
+                    let etag = etag.as_ref().ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart etag")))?;
+                    let copied = etag.try_clone_in(alloc).map_err(Failure::Allocation)?;
+                    with alloc = alloc { parts.push((n, copied)); }
                 }
-                Op::Finish { name, upload: upload.clone(), parts, cond: Cond::Absent }
+                let upload = upload.try_clone_in(alloc).map_err(Failure::Allocation)?;
+                let parts = Payload::seal(LinearGuard::dismiss(parts), alloc);
+                Op::Finish { name, upload, parts, cond: Cond::Absent }
             }
             Doing::PutStatement(i) => {
                 let seg = self.segment(i)?;
@@ -433,13 +444,13 @@ impl<'p, 'a> Push<'p, 'a> {
                     signature: [0; 64],
                 };
                 self.signer.sign_statement(&mut statement);
-                Op::Put { name: self.statement_object(i)?, bytes: Vec::from_slice_in(&statement.encode(), alloc), cond: Cond::Absent }
+                Op::Put { name: self.statement_object(i)?, bytes: Payload::from_slice(&statement.encode(), alloc).map_err(Failure::Allocation)?, cond: Cond::Absent }
             }
             Doing::PutBundle(i) => {
                 let (bundle, manifest) = self.bundles.get(i)
                     .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing upload bundle")))?;
                 let name = bundle.id.object(self.namespace)?;
-                Op::Put { name, bytes: manifest.clone(), cond: Cond::Any }
+                Op::Put { name, bytes: Payload::from_slice(manifest, alloc).map_err(Failure::Allocation)?, cond: Cond::Any }
             }
             Doing::PutShard | Doing::PutSketch(..) | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => {
                 return Err(refused(&self.root_object, None, Why::Malformed("direct request in upload queue")));
@@ -451,32 +462,33 @@ impl<'p, 'a> Push<'p, 'a> {
         while self.pending.len() < IN_FLIGHT {
             let Some(doing) = self.queue.pop_front() else { break };
             let op = self.op_for(&doing)?;
-            self.ask(now, out, op, doing);
+            self.ask(now, out, op, doing)?;
         }
         Ok(())
     }
 
-    fn ask(&mut self, now: u64, out: &mut Asks<'a>, op: Op<'a>, doing: Doing) {
+    fn ask(&mut self, now: u64, out: &mut Asks<'a>, op: Op<'a>, doing: Doing) -> Result<(), Failure<'a>> {
         self.report.bytes_put = self.report.bytes_put.saturating_add(op.sends());
-        self.pending.ask(out, now, op, doing);
+        self.pending.ask(out, now, op, doing)
     }
 
-    fn queue_segments(&mut self) {
+    fn enqueue(&mut self, doing: Doing) -> Result<(), Failure<'a>> {
+        with alloc = self.alloc { self.queue.try_push_back(doing).map_err(|failure| Failure::Allocation(failure.why)) }
+    }
+
+    fn queue_segments(&mut self) -> Result<(), Failure<'a>> {
         for i in 0..self.segs.len() {
-            with alloc = self.alloc { self.queue.push_back(Doing::HeadSeg(i)); }
+            self.enqueue(Doing::HeadSeg(i))?;
         }
+        Ok(())
     }
 
     fn on(&mut self, doing: Doing, reply: Reply<'a>) -> Result<(), Failure<'a>> {
         match doing {
             Doing::KeyList => match reply {
-                Reply::Done { .. } => {
-                    self.queue_segments();
-                    Ok(())
-                }
+                Reply::Done { .. } => self.queue_segments(),
                 Reply::Precondition => {
-                    with alloc = self.alloc { self.queue.push_back(Doing::ReadKeyList); }
-                    Ok(())
+                    self.enqueue(Doing::ReadKeyList)
                 }
                 other => Err(failed(self.keys_object()?, other)),
             },
@@ -487,8 +499,7 @@ impl<'p, 'a> Push<'p, 'a> {
                     if bytes.as_slice() != self.key_list {
                         return Err(refused(&self.keys_object()?, None, Why::Malformed("conflicting key lists under one serial")));
                     }
-                    self.queue_segments();
-                    Ok(())
+                    self.queue_segments()
                 }
                 other => Err(failed(self.keys_object()?, other)),
             },
@@ -505,8 +516,7 @@ impl<'p, 'a> Push<'p, 'a> {
                     } else {
                         Doing::PutSeg(i)
                     };
-                    with alloc = self.alloc { self.queue.push_back(next); }
-                    Ok(())
+                    self.enqueue(next)
                 }
                 Reply::Exists { len } => {
                     let wanted = self.segment(i)?.at.size();
@@ -514,8 +524,7 @@ impl<'p, 'a> Push<'p, 'a> {
                         return Err(refused(&self.seg_object(i)?, None, Why::Length { len, wanted }));
                     }
                     self.report.segments_present += 1;
-                    with alloc = self.alloc { self.queue.push_back(Doing::PutStatement(i)); }
-                    Ok(())
+                    self.enqueue(Doing::PutStatement(i))
                 }
                 other => Err(failed(self.seg_object(i)?, other)),
             },
@@ -523,8 +532,7 @@ impl<'p, 'a> Push<'p, 'a> {
                 // Another pusher put the same digest: the same bytes.
                 Reply::Done { .. } | Reply::Precondition => {
                     self.report.segments_put += 1;
-                    with alloc = self.alloc { self.queue.push_back(Doing::PutStatement(i)); }
-                    Ok(())
+                    self.enqueue(Doing::PutStatement(i))
                 }
                 other => Err(failed(self.seg_object(i)?, other)),
             },
@@ -532,10 +540,10 @@ impl<'p, 'a> Push<'p, 'a> {
                 Reply::Begun { upload } => {
                     // The bucket may own a different allocator. Pair these slots with
                     // the upload ID, whose allocator remains available to Upload::drop.
-                    let etags = with alloc = *upload.allocator() { cap::Vec::from_elem(None, crate::index(parts)) };
-                    self.uploads.insert(i, Upload { id: upload, etags, remaining: parts });
+                    let etags = with alloc = *upload.allocator() { cap::Vec::try_from_elem(None, crate::index(parts)).map_err(Failure::Allocation)? };
+                    self.uploads.try_insert(i, Upload { id: upload, etags, remaining: parts }).map_err(|failure| Failure::Allocation(failure.why))?;
                     for n in 1..=parts {
-                        with alloc = self.alloc { self.queue.push_back(Doing::Part(i, n)); }
+                        self.enqueue(Doing::Part(i, n))?;
                     }
                     Ok(())
                 }
@@ -552,7 +560,7 @@ impl<'p, 'a> Push<'p, 'a> {
                         .ok_or_else(|| refused(&name, None, Why::Malformed("excess multipart reply")))?;
                     *slot = Some(etag);
                     if *remaining == 0 {
-                        with alloc = self.alloc { self.queue.push_back(Doing::Finish(i)); }
+                        self.enqueue(Doing::Finish(i))?;
                     }
                     Ok(())
                 }
@@ -572,8 +580,7 @@ impl<'p, 'a> Push<'p, 'a> {
             },
             Doing::PutSketch(i, name) => match reply {
                 Reply::Done { .. } | Reply::Precondition => {
-                    with alloc = self.alloc { self.queue.push_back(Doing::PutBundle(i)); }
-                    Ok(())
+                    self.enqueue(Doing::PutBundle(i))
                 }
                 other => Err(failed(name, other)),
             },
@@ -588,12 +595,10 @@ impl<'p, 'a> Push<'p, 'a> {
                 match reply {
                     Reply::Got { bytes, .. } => {
                         let alloc = *merging.loaded.allocator();
-                        let mut entries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
-                        shard::decode_whole_into(
-                            &object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache,
-                            self.alloc, self.ledger, shard::EntryOutput::Internal(&mut entries, alloc),
+                        let entries = shard::decode_whole_for(
+                            &object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache, alloc, self.ledger,
                         )?;
-                        shard::keep_entries(&mut merging.loaded, (older, shard.digest), LinearGuard::dismiss(entries));
+                        shard::keep_entries(&mut merging.loaded, (older, shard.digest), entries)?;
                         Ok(())
                     }
                     other => Err(failed(object, other)),
@@ -625,20 +630,20 @@ impl<'p, 'a> Push<'p, 'a> {
 
     /// The root moved under this push: a find of no keys reads it again, in place of the last.
     fn reread_root(&mut self) -> Result<(), Failure<'a>> {
-        self.find = Find::new(self.namespace, &self.root_name, Vec::new_in(self.alloc), self.toolchain.clone(), self.alloc)?;
+        self.find = Find::new(self.namespace, &self.root_name, &[], self.toolchain.clone(), self.alloc)?;
         self.rereading = true;
         self.phase = Phase::Finding;
         Ok(())
     }
 
-    fn after_find(&mut self, answer: Answer<'a>) -> Result<(), Failure<'a>> {
+    fn after_find(&mut self, mut answer: Answer<'a>) -> Result<(), Failure<'a>> {
         if let Some(seen) = &answer.root {
             if seen.root.keys_serial > self.key_serial {
                 return Err(refused(&self.keys_object()?, None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
             }
         }
         if !self.rereading {
-            for theirs in &answer.found {
+            for theirs in answer.found() {
                 if let Ok(at) = self.entries.binary_search_by(|it| it.key.cmp(&theirs.key)) {
                     let ours = self.entries.get(at)
                         .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing sampled entry")))?.value;
@@ -648,17 +653,17 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
             }
         }
-        self.seen = answer.root;
+        self.seen = answer.root.take();
         self.generation = self.seen.as_ref().map_or(0, |it| it.root.generation)
             .checked_add(1)
             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("root generation exhausted")))?;
         if self.rereading {
-            self.reset_runs();
+            self.reset_runs()?;
             self.merging = None;
             self.phase = Phase::Merge;
         } else {
             self.phase = Phase::Upload;
-            with alloc = self.alloc { self.queue.push_back(Doing::KeyList); }
+            self.enqueue(Doing::KeyList)?;
         }
         Ok(())
     }
@@ -666,19 +671,26 @@ impl<'p, 'a> Push<'p, 'a> {
     fn put_shard(&mut self, now: u64, out: &mut Asks<'a>, generation: u64, entries: &[Entry]) -> Result<ShardRef, Failure<'a>> {
         let (digest, bytes) = shard::encode(self.namespace, generation, entries, self.alloc)
             .map_err(|why| refused(&self.root_object, None, why))?;
+        let bytes = Payload::seal(bytes, self.alloc);
         let name = self.shard_object(generation, &digest)?;
         let first = entries.first().ok_or_else(|| refused(&name, None, Why::Malformed("empty shard")))?.key;
         let Ok(count) = u32::try_from(entries.len()) else {
             return Err(refused(&name, None, Why::TooMany { count: crate::wide(entries.len()), most: crate::wide(SHARD_MOST) }));
         };
-        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutShard);
+        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutShard)?;
         Ok(ShardRef { first, digest, count })
     }
 
     /// Puts the root over `self.runs`, or refuses when they are more than a root holds
     /// ([`shard::RUNS_MOST`]): the merge keeps them under it, so this names a broken merge.
     fn put_root(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
-        let runs = Bounded::new(Vec::from_slice_in(self.runs.as_slice(), self.alloc)).map_err(|why| refused(&self.root_object, None, why))?;
+        // A lost compare-and-swap reconstructs runs from the fresh root and new_run.
+        let mut runs = Vec::try_with_capacity_in(self.runs.len(), self.alloc).map_err(Failure::Allocation)?;
+        while let Some(run) = self.runs.pop() {
+            runs.push(run);
+        }
+        runs.reverse();
+        let runs = Bounded::new(runs).map_err(|why| refused(&self.root_object, None, why))?;
         self.report.tries += 1;
         self.report.generation = self.generation;
         let root = Root {
@@ -689,14 +701,15 @@ impl<'p, 'a> Push<'p, 'a> {
             previous: self.seen.as_ref().map_or(ContentId([0; 32]), |it| it.digest),
             runs,
         };
-        let bytes = root.encode(self.signer, self.alloc);
+        let bytes = root.encode(self.signer, self.alloc).map_err(|why| refused(&self.root_object, None, why))?;
+        let bytes = Payload::seal(bytes, self.alloc);
         self.root_digest = Some(shard::root_digest(&bytes));
         let cond = match (&self.seen, self.cas && !crate::planted(crate::Plant::IgnoreCas)) {
             (Some(_) | None, false) => Cond::Any,
-            (Some(seen), true) => Cond::Matches(seen.etag.clone()),
+            (Some(seen), true) => Cond::Matches(seen.etag.try_clone_in(self.alloc).map_err(Failure::Allocation)?),
             (None, true) => Cond::Absent,
         };
-        self.ask(now, out, Op::Put { name: self.root_object, bytes, cond }, Doing::PutRoot);
+        self.ask(now, out, Op::Put { name: self.root_object, bytes, cond }, Doing::PutRoot)?;
         self.phase = Phase::Root;
         Ok(())
     }
@@ -710,9 +723,9 @@ impl<'p, 'a> Push<'p, 'a> {
             let carry = LinearGuard::new(replace_linear(&mut m.carry, cap::Vec::new()), |v| v.drop_with(alloc));
             let mut shards = mem::replace(&mut m.out, Vec::new_in(alloc));
             if !carry.is_empty() {
-                shards.push(self.put_shard(now, out, generation, &carry)?);
+                shards.try_push(self.put_shard(now, out, generation, &carry)?).map_err(|failure| Failure::Allocation(failure.why))?;
             }
-            let merged = Run::new(generation, shards).map_err(|why| refused(&self.root_object, None, why))?;
+            let merged = Bounded::new(shards).and_then(|shards| Run::from_bounded(generation, shards)).map_err(|why| refused(&self.root_object, None, why))?;
             // The two runs merged (newest first) become the one.
             let [_, older, ..] = self.runs.as_mut_slice() else {
                 return Err(refused(&self.root_object, None, Why::Malformed("missing merge runs")));
@@ -731,29 +744,30 @@ impl<'p, 'a> Push<'p, 'a> {
         // cache, its check carried, never fetched and checked again (decision 18).
         let cache = &self.cache;
         let (older_gen, newer_gen) = (m.older.generation, m.newer.generation);
-        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut Loaded<'a>| {
+        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut Loaded<'a>| -> Result<(), Failure<'a>> {
             if loaded.contains_key(&(is_older, shard.digest)) {
-                return;
+                return Ok(());
             }
-            match cache.whole(&shard, self.namespace, if is_older { older_gen } else { newer_gen }, *loaded.allocator()) {
+            match cache.whole(&shard, self.namespace, if is_older { older_gen } else { newer_gen }, *loaded.allocator())? {
                 Some(entries) => {
-                    shard::keep_entries(loaded, (is_older, shard.digest), entries);
+                    shard::keep_entries(loaded, (is_older, shard.digest), entries)?;
                 }
-                None => with alloc = alloc { wanted.push((shard, is_older)); },
+                None => with alloc = alloc { wanted.try_push((shard, is_older)).map_err(|failure| Failure::Allocation(failure.why))?; },
             }
+            Ok(())
         };
-        want(older, true, &mut m.loaded);
+        want(older, true, &mut m.loaded)?;
         let first = lo.and_then(|key| m.newer.shard_of(&key)).unwrap_or(0);
         let end = hi.map_or(m.newer.shards().len(), |key| m.newer.shards().partition_point(|s| s.first < key));
         let newer = m.newer.shards().get(first..end)
             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid newer shard range")))?;
         for &shard in newer {
-            want(shard, false, &mut m.loaded);
+            want(shard, false, &mut m.loaded)?;
         }
         if !wanted.is_empty() {
             for &(shard, is_older) in wanted.iter() {
                 let name = self.shard_object(if is_older { older_gen } else { newer_gen }, &shard.digest)?;
-                self.ask(now, out, Op::Get { name, range: None, most: crate::wide(shard::shard_len(shard.count)) }, Doing::Load(shard, is_older));
+                self.ask(now, out, Op::Get { name, range: None, most: crate::wide(shard::shard_len(shard.count)) }, Doing::Load(shard, is_older))?;
             }
             return Ok(());
         }
@@ -779,8 +793,8 @@ impl<'p, 'a> Push<'p, 'a> {
             let start = lo.map_or(0, |k| entries.partition_point(|it| it.key < k));
             let stop = hi.map_or(entries.len(), |k| entries.partition_point(|it| it.key < k));
             with alloc = alloc {
-                newer_entries.extend_from_slice(entries.as_slice().get(start..stop)
-                    .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge entry range")))?);
+                newer_entries.try_extend_from_slice(entries.as_slice().get(start..stop)
+                    .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge entry range")))?).map_err(Failure::Allocation)?;
             }
             if hi.map_or(true, |upper| next.is_some_and(|k| k <= upper)) {
                 if let Some(done) = m.loaded.remove(&key) {
@@ -813,7 +827,7 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
                 (None, None) => break,
             };
-            with alloc = alloc { m.carry.push(*entry); }
+            with alloc = alloc { m.carry.try_push(*entry).map_err(|failure| Failure::Allocation(failure.why))?; }
         }
         m.i += 1;
         // A single older range may intersect many full newer shards. Leave only
@@ -822,12 +836,12 @@ impl<'p, 'a> Push<'p, 'a> {
             let full_len = m.carry.len() / SHARD_MOST * SHARD_MOST;
             let tail = m.carry.as_slice().get(full_len..)
                 .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge tail")))?;
-            let tail = with alloc = alloc { cap::Vec::from_slice(tail) };
+            let tail = with alloc = alloc { cap::Vec::try_from_slice(tail).map_err(Failure::Allocation)? };
             let mut full = LinearGuard::new(replace_linear(&mut m.carry, tail), |v| v.drop_with(alloc));
             full.truncate(full_len);
             for part in shard::cut(&full) {
                 let shard = self.put_shard(now, out, generation, part)?;
-                self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?.out.push(shard);
+                self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?.out.try_push(shard).map_err(|failure| Failure::Allocation(failure.why))?;
             }
         }
         Ok(())
@@ -849,10 +863,10 @@ impl<'p, 'a> Push<'p, 'a> {
                         let entries = LinearGuard::new(replace_linear(&mut self.entries, cap::Vec::new()), |v| v.drop_with(alloc));
                         let mut shards = Vec::new_in(self.alloc);
                         for part in shard::cut(&entries) {
-                            shards.push(self.put_shard(now, out, self.generation, part)?);
+                            shards.try_push(self.put_shard(now, out, self.generation, part)?).map_err(|failure| Failure::Allocation(failure.why))?;
                         }
                         replace_linear(&mut self.entries, LinearGuard::dismiss(entries)).drop_with(alloc);
-                        self.new_run = Some(Run::new(self.generation, shards).map_err(|why| refused(&self.root_object, None, why))?);
+                        self.new_run = Some(Bounded::new(shards).and_then(|shards| Run::from_bounded(self.generation, shards)).map_err(|why| refused(&self.root_object, None, why))?);
                     }
                     for i in 0..self.bundles.len() {
                         let (bundle, manifest) = self.bundles.get(i)
@@ -861,17 +875,18 @@ impl<'p, 'a> Push<'p, 'a> {
                         let alloc = self.alloc;
                         let mut keys = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
                         with alloc = alloc {
-                            keys.extend_from_iter(bundle.segments.iter().map(|it| it.digest().0.0));
+                            keys.try_extend_from_iter(bundle.segments.iter().map(|it| it.digest().0.0)).map_err(Failure::Allocation)?;
                         }
                         keys.sort_unstable();
                         keys.dedup();
-                        let bytes = bundle_sketch::encode(&keys, bundle.segments.len(), self.alloc)
+                        let mut bytes = Payload::new(alloc);
+                        bundle_sketch::encode(&keys, bundle.segments.len(), alloc, |chunk| bytes.try_extend_from_slice(chunk))
                             .map_err(|error| refused(&name, None, crate::pull::sketch_error(error)))?;
-                        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutSketch(i, name));
+                        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutSketch(i, name))?;
                     }
                     if crate::planted(crate::Plant::RootBeforeShards) {
                         self.phase = Phase::Merge;
-                        self.reset_runs();
+                        self.reset_runs()?;
                         self.put_root(now, out)?;
                         return Ok(false);
                     }
@@ -881,7 +896,7 @@ impl<'p, 'a> Push<'p, 'a> {
                         // Nothing to index: the bundles are written, the root stays.
                         return Ok(true);
                     }
-                    self.reset_runs();
+                    self.reset_runs()?;
                     self.phase = Phase::Merge;
                 }
                 Phase::Merge => {
@@ -895,8 +910,8 @@ impl<'p, 'a> Push<'p, 'a> {
                             return Err(refused(&self.root_object, None, Why::Malformed("missing merge runs")));
                         };
                         self.merging = Some(Merging {
-                            newer: newer.clone(),
-                            older: older.clone(),
+                            newer: Run::new(newer.generation, newer.shards(), alloc).map_err(|why| refused(&self.root_object, None, why))?,
+                            older: Run::new(older.generation, older.shards(), alloc).map_err(|why| refused(&self.root_object, None, why))?,
                             i: 0,
                             loaded: BTreeMap::new_in(alloc),
                             carry: cap::Vec::new(),
@@ -908,7 +923,7 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
                 Phase::Root => return Err(Failure::Misused(Misuse::RootAnswerStalled)),
                 Phase::ReadBack => {
-                    self.ask(now, out, Op::Get { name: self.root_object, range: None, most: shard::ROOT_MOST }, Doing::ReadBack);
+                    self.ask(now, out, Op::Get { name: self.root_object, range: None, most: shard::ROOT_MOST }, Doing::ReadBack)?;
                     self.phase = Phase::Root;
                 }
                 Phase::Over => return Ok(true),
@@ -927,15 +942,18 @@ impl<'a> Machine<'a> for Push<'_, 'a> {
     type Item = ();
 
     fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Report> {
+        if let Some(cause) = replies.failure() {
+            return Step::Done(Err(Failure::Allocation(cause)));
+        }
         let alloc = self.alloc;
-        let mut out = Vec::new_in(alloc);
+        let mut out = Asks::new(alloc);
         let mut replies = replies;
         loop {
             if self.phase == Phase::Finding {
-                match self.step_find(now_ms, mem::replace(&mut replies, Vec::new_in(alloc))) {
+                match self.step_find(now_ms, mem::replace(&mut replies, Replies::new(alloc))) {
                     Step::Ask(asked) => {
                         out.extend(asked);
-                        return Step::Ask(out);
+                        return Step::ask(out);
                     }
                     Step::Done(Err(failure)) => return Step::Done(Err(failure)),
                     Step::Done(Ok(answer)) => {
@@ -945,7 +963,7 @@ impl<'a> Machine<'a> for Push<'_, 'a> {
                     }
                 }
             } else {
-                for (ticket, reply) in mem::replace(&mut replies, Vec::new_in(alloc)) {
+                for (ticket, reply) in mem::replace(&mut replies, Replies::new(alloc)) {
                     let doing = match self.pending.take(ticket) {
                         Ok(it) => it,
                         Err(failure) => return Step::Done(Err(failure)),
@@ -962,16 +980,16 @@ impl<'a> Machine<'a> for Push<'_, 'a> {
             match self.advance(now_ms, &mut out) {
                 Err(failure) => return Step::Done(Err(failure)),
                 Ok(true) => return Step::Done(Ok(self.report)),
-                Ok(false) if self.phase == Phase::Finding => match self.step_find(now_ms, Vec::new_in(alloc)) {
+                Ok(false) if self.phase == Phase::Finding => match self.step_find(now_ms, Replies::new(alloc)) {
                     // A find with nothing asked yet (the first): its first asks join these.
                     Step::Ask(asked) => {
                         out.extend(asked);
-                        return Step::Ask(out);
+                        return Step::ask(out);
                     }
                     Step::Done(Err(failure)) => return Step::Done(Err(failure)),
                     Step::Done(Ok(_)) => return Step::Done(Err(Failure::Misused(Misuse::FindEndedBeforeAsking))),
                 },
-                Ok(false) => return Step::Ask(out),
+                Ok(false) => return Step::ask(out),
             }
         }
     }

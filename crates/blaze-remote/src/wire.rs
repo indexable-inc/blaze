@@ -10,8 +10,11 @@ use blaze_own::Vec;
 
 use crate::trust::Why;
 
-fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..)?.first_chunk::<N>().copied()
+pub(crate) fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let source = bytes.get(at..)?.get(..N)?;
+    let mut field = [0; N];
+    field.copy_from_slice(source);
+    Some(field)
 }
 
 pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -34,10 +37,12 @@ pub(crate) fn sig_at(bytes: &[u8], at: usize) -> Option<[u8; 64]> {
     field(bytes, at)
 }
 
+#[cfg(feature = "sign")]
 pub(crate) fn put_u32<A: Allocator>(out: &mut Vec<u8, A>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "sign")]
 pub(crate) fn put_u64<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -67,10 +72,6 @@ impl<T, const MOST: usize, A: Allocator> Bounded<T, MOST, A> {
     /// No items, in `alloc`.
     pub fn empty(alloc: A) -> Bounded<T, MOST, A> {
         Bounded(Vec::new_in(alloc))
-    }
-
-    pub fn into_vec(self) -> Vec<T, A> {
-        self.0
     }
 }
 

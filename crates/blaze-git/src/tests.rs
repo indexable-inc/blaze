@@ -57,7 +57,7 @@ impl MemRepo {
     }
 
     fn put_git(&mut self, path: &str, bytes: &[u8], mtime_sec: i64) {
-        let st = file_stat(bytes.len() as u64, mtime_sec, 0, 1000, false);
+        let st = file_stat(crate::offset(bytes.len()), mtime_sec, 0, 1000, false);
         self.gitdir.insert(StdString::from(path), (st, bytes.to_vec()));
         if self.worktree_kind != WorktreeKind::LinkedWorktree {
             self.commondir.insert(StdString::from(path), (st, bytes.to_vec()));
@@ -65,19 +65,19 @@ impl MemRepo {
     }
 
     fn put_common(&mut self, path: &str, bytes: &[u8]) {
-        let st = file_stat(bytes.len() as u64, 100, 0, 2000, false);
+        let st = file_stat(crate::offset(bytes.len()), 100, 0, 2000, false);
         self.commondir.insert(StdString::from(path), (st, bytes.to_vec()));
     }
 
     fn put_work(&mut self, path: &str, bytes: &[u8], mtime_sec: i64, ino: u64, exec: bool) {
-        let st = file_stat(bytes.len() as u64, mtime_sec, 0, ino, exec);
+        let st = file_stat(crate::offset(bytes.len()), mtime_sec, 0, ino, exec);
         self.worktree.insert(StdString::from(path), (st, bytes.to_vec()));
     }
 
     fn put_link(&mut self, path: &str, target: &[u8], mtime_sec: i64, ino: u64) {
         let st = FileStat {
             kind: FileKind::Symlink,
-            size: target.len() as u64,
+            size: crate::offset(target.len()),
             mtime_sec,
             mtime_nsec: 0,
             ctime_sec: mtime_sec,
@@ -176,7 +176,7 @@ impl MemRepo {
                 Step::Need(want) => {
                     let got = match want {
                         Want::ReadFiles(paths) => {
-                            self.file_reads += paths.len() as u32;
+                            self.file_reads += u32::try_from(paths.len()).expect("small request batch");
                             let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((_, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
@@ -188,7 +188,7 @@ impl MemRepo {
                             Got::Files(out)
                         }
                         Want::ReadWithStat(paths) => {
-                            self.file_reads += paths.len() as u32;
+                            self.file_reads += u32::try_from(paths.len()).expect("small request batch");
                             let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((st, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
@@ -203,7 +203,7 @@ impl MemRepo {
                             Got::FilesWithStat(out)
                         }
                         Want::ListDirs(dirs) => {
-                            self.dir_lists += dirs.len() as u32;
+                            self.dir_lists += u32::try_from(dirs.len()).expect("small request batch");
                             let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
                             for sp in dirs.iter() {
                                 if let Some(list) = self.list_dir(sp.scope, sp.path.as_str()) {
@@ -219,7 +219,7 @@ impl MemRepo {
                             Got::Dirs(out)
                         }
                         Want::StatPaths(paths) => {
-                            self.stat_calls += paths.len() as u32;
+                            self.stat_calls += u32::try_from(paths.len()).expect("small request batch");
                             let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 out.push_in(StatEntry { stat: self.stat_path(sp.scope, sp.path.as_str()) });
@@ -241,8 +241,8 @@ impl MemRepo {
                             let mut out = Scratch::with_capacity_in(reads.len(), alloc);
                             for rr in reads.iter() {
                                 if let Some((_, data)) = self.lookup_file(rr.scope, rr.path.as_str()) {
-                                    let s = rr.offset as usize;
-                                    let e = (s + rr.len as usize).min(data.len());
+                                    let s = usize::try_from(rr.offset).unwrap_or(usize::MAX);
+                                    let e = s.saturating_add(usize::try_from(rr.len).unwrap_or(usize::MAX)).min(data.len());
                                     if s <= e {
                                         out.push_in(RangeData {
                                             bytes: Some(Scratch::from_slice_in(&data[s..e], alloc)),
@@ -301,7 +301,7 @@ fn zlib_compress(data: &[u8]) -> StdVec<u8> {
         let chunk_len = (data.len() - at).min(65535);
         let is_last = at + chunk_len == data.len();
         out.push(if is_last { 0x01 } else { 0x00 });
-        let len16 = chunk_len as u16;
+        let len16 = u16::try_from(chunk_len).expect("at most 65535 bytes");
         let nlen16 = !len16;
         out.extend_from_slice(&len16.to_le_bytes());
         out.extend_from_slice(&nlen16.to_le_bytes());
@@ -441,7 +441,7 @@ fn staged_diff_batches_shared_trees_once_in_directory_order() {
     diff.step(index, |_| Some(root.as_slice())).expect("root diff");
     with alloc = alloc {
         let mut needed = Scratch::new();
-        diff.needed_trees(&mut needed);
+        diff.needed_trees(&mut needed).unwrap();
         assert_eq!(needed.as_slice(), &[first, second]);
     }
 }
@@ -488,7 +488,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
     let mut out = StdVec::new();
     out.extend_from_slice(b"DIRC");
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&(sorted.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(sorted.len()).expect("small test index").to_be_bytes());
 
     let mut prev_path = StdVec::<u8>::new();
     for e in &sorted {
@@ -504,7 +504,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
         out.extend_from_slice(&0u32.to_be_bytes()); // gid
         out.extend_from_slice(&e.size.to_be_bytes()); // size
         out.extend_from_slice(&e.oid.0); // oid
-        let name_len = (e.path.len().min(0x0fff)) as u16;
+        let name_len = u16::try_from(e.path.len().min(0x0fff)).expect("12-bit name length");
         let flags = (u16::from(e.stage) << 12) | name_len;
         out.extend_from_slice(&flags.to_be_bytes());
 
@@ -514,12 +514,12 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
             let drop = prev_path.len() - common;
             // Encode drop as Git varint.
             let mut varint = StdVec::new();
-            let mut val = drop as u64;
-            varint.push((val & 0x7f) as u8);
+            let mut val = drop;
+            varint.push(val.to_le_bytes()[0] & 0x7f);
             val >>= 7;
             while val > 0 {
                 val -= 1;
-                varint.push(((val & 0x7f) as u8) | 0x80);
+                varint.push((val.to_le_bytes()[0] & 0x7f) | 0x80);
                 val >>= 7;
             }
             varint.reverse();
@@ -543,7 +543,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
         ext.extend_from_slice(format!("{} 0\n", sorted.len()).as_bytes());
         ext.extend_from_slice(&root_oid.0);
         out.extend_from_slice(b"TREE");
-        out.extend_from_slice(&(ext.len() as u32).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(ext.len()).expect("small test index").to_be_bytes());
         out.extend_from_slice(&ext);
     }
 
@@ -604,7 +604,7 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
     sorted.sort_by_key(|c| c.0);
 
     let find_pos = |target: Oid| -> u32 {
-        sorted.binary_search_by_key(&target, |c| c.0).expect("parent in graph") as u32
+        u32::try_from(sorted.binary_search_by_key(&target, |c| c.0).expect("parent in graph")).expect("small test graph")
     };
 
     let n = sorted.len();
@@ -626,7 +626,7 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
             0 | 1 => 0x7000_0000,
             2 => find_pos(parents[1]),
             _ => {
-                let edge_idx = (edge.len() / 4) as u32;
+                let edge_idx = u32::try_from(edge.len() / 4).expect("small test graph");
                 for (i, &p) in parents[1..].iter().enumerate() {
                     let mut val = find_pos(p);
                     if i + 1 == parents.len() - 1 {
@@ -649,11 +649,11 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
     let has_edge = !edge.is_empty();
     let num_chunks: u8 = if has_edge { 4 } else { 3 };
     let header_len = 8 + (usize::from(num_chunks) + 1) * 12;
-    let oidf_off = header_len as u64;
+    let oidf_off = crate::offset(header_len);
     let oidl_off = oidf_off + 1024;
-    let cdat_off = oidl_off + (oidl.len() as u64);
-    let edge_off = cdat_off + (cdat.len() as u64);
-    let end_off = edge_off + (edge.len() as u64);
+    let cdat_off = oidl_off + crate::offset(oidl.len());
+    let edge_off = cdat_off + crate::offset(cdat.len());
+    let end_off = edge_off + crate::offset(edge.len());
 
     let mut out = StdVec::new();
     out.extend_from_slice(b"CGPH");
@@ -692,7 +692,7 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
 
 #[test]
 fn status_verifies_pack_ranges_before_using_a_commit() {
-    use crate::pack_write::{PackWriteOpts, write_pack_from_store, write_pack_index_v2};
+    use crate::pack_write::{PackWriteOpts, write_pack_from_store_planted, write_pack_index_v2};
     use crate::storage::{MemStore, ObjectStore};
 
     let alloc = test_alloc();
@@ -700,8 +700,8 @@ fn status_verifies_pack_ranges_before_using_a_commit() {
     let tree = store.write_object(ObjectKind::Tree, &[]).unwrap();
     let body = make_commit_body(tree, &[], 42);
     let head = store.write_object(ObjectKind::Commit, &body).unwrap();
-    let mut pack = blaze_own::Vec::new_in(alloc);
-    let rows = write_pack_from_store(&store, &[head, tree], PackWriteOpts::FAST, alloc, &mut pack).unwrap();
+    let mut pack = Scratch::new_in(alloc);
+    let rows = write_pack_from_store_planted(&store, &[head, tree], PackWriteOpts::FAST, alloc, &mut pack, NoPlant).unwrap();
     let mut index = Scratch::new_in(alloc);
     write_pack_index_v2(&pack, &rows, &mut index).unwrap();
     let id = Oid(pack[pack.len() - 20..].try_into().unwrap());
@@ -819,7 +819,7 @@ fn split_graph_rejects_an_oid_already_in_the_base() {
         }
         tip[table_end - 12..table_end - 8].copy_from_slice(b"BASE");
         let mut sentinel = [0u8; 12];
-        sentinel[4..].copy_from_slice(&(tip.len() as u64 + 12).to_be_bytes());
+        sentinel[4..].copy_from_slice(&(crate::offset(tip.len()) + 12).to_be_bytes());
         drop(tip.splice(table_end..table_end, sentinel));
         // Reuse the former trailer for the base hash, then hash the new layer.
         let end = tip.len() - 20;
@@ -1171,15 +1171,15 @@ fn ref_ahead_behind(
     };
     let h = reachable(head);
     let u = reachable(upstream);
-    let ahead = h.difference(&u).count() as u32;
-    let behind = u.difference(&h).count() as u32;
+    let ahead = u32::try_from(h.difference(&u).count()).expect("small test graph");
+    let behind = u32::try_from(u.difference(&h).count()).expect("small test graph");
     (ahead, behind)
 }
 
 fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
     let alloc = test_alloc();
 
-    let n = tape.int_in(2..=24, "commits") as usize;
+    let n = tape.int_in(2usize..=24, "commits");
     let use_graph = tape.coin("use commit-graph");
     let t = oid_of(ObjectKind::Tree, &[]);
 
@@ -1192,10 +1192,10 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
     for i in 0..n {
         let mut ps = StdVec::new();
         if i > 0 {
-            let p1_idx = tape.below(i as u64, "p1") as usize;
+            let p1_idx = tape.index(i, "p1");
             ps.push(oids[p1_idx]);
             if i > 1 && tape.coin("merge") {
-                let p2_idx = tape.below(i as u64, "p2") as usize;
+                let p2_idx = tape.index(i, "p2");
                 if p2_idx != p1_idx {
                     ps.push(oids[p2_idx]);
                     tape.reached("merge commit");
@@ -1206,7 +1206,7 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
             let idx = oids.iter().position(|x| x == p).unwrap();
             gens[idx]
         }).max().unwrap_or(0) + 1;
-        let ts = 1_700_000_000 + (i as i64) * 10;
+        let ts = 1_700_000_000 + i64::try_from(i).expect("at most 24 commits") * 10;
         let body = make_commit_body(t, &ps, ts);
         let oid = if use_graph {
             oid_of(ObjectKind::Commit, &body)
@@ -1216,11 +1216,11 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
         oids.push(oid);
         gens.push(generation);
         parents_map.insert(oid, ps.clone());
-        cg_rows.push((oid, t, ps, generation, ts as u64));
+        cg_rows.push((oid, t, ps, generation, u64::try_from(ts).expect("positive commit timestamp")));
     }
 
-    let head_idx = tape.below(n as u64, "head") as usize;
-    let up_idx = tape.below(n as u64, "upstream") as usize;
+    let head_idx = tape.index(n, "head");
+    let up_idx = tape.index(n, "upstream");
     let head_oid = oids[head_idx];
     let up_oid = oids[up_idx];
 
@@ -1263,7 +1263,7 @@ fn the_oracle_catches_skip_merge_second_parent() {
 fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
     let alloc = test_alloc();
 
-    let n_files = tape.int_in(1..=8, "files") as usize;
+    let n_files = tape.int_in(1usize..=8, "files");
     let mut repo = MemRepo::new();
     let mut idx_entries = StdVec::new();
     let mut tree_entries = StdVec::new();
@@ -1281,6 +1281,8 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
     for (i, name) in names.iter().enumerate() {
         let base_bytes = format!("base_{i}_len");
         let base_oid = oid_of(ObjectKind::Blob, base_bytes.as_bytes());
+        let base_size = u32::try_from(base_bytes.len()).expect("small test file");
+        let ino = 10 + u32::try_from(i).expect("at most 8 files");
         tree_entries.push((0o100644, name.as_str(), base_oid));
 
         let kind = tape.below(5, "file state");
@@ -1290,13 +1292,13 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: base_oid,
-                    size: base_bytes.len() as u32,
+                    size: base_size,
                     mtime_sec: 50,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 0,
                 });
-                repo.put_work(name, base_bytes.as_bytes(), 50, 10 + i as u64, false);
+                repo.put_work(name, base_bytes.as_bytes(), 50, u64::from(ino), false);
             }
             1 => {
                 // Racy same-size edit in same second as index (mtime == index_mtime == 100)!
@@ -1306,13 +1308,13 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: base_oid,
-                    size: base_bytes.len() as u32,
+                    size: base_size,
                     mtime_sec: 100,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 0,
                 });
-                repo.put_work(name, edited.as_bytes(), 100, 10 + i as u64, false);
+                repo.put_work(name, edited.as_bytes(), 100, u64::from(ino), false);
                 expect_modified += 1;
             }
             2 => {
@@ -1320,9 +1322,9 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: base_oid,
-                    size: base_bytes.len() as u32,
+                    size: base_size,
                     mtime_sec: 50,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 0,
                 });
@@ -1336,13 +1338,13 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: staged_oid,
-                    size: staged_bytes.len() as u32,
+                    size: u32::try_from(staged_bytes.len()).expect("small test file"),
                     mtime_sec: 50,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 0,
                 });
-                repo.put_work(name, staged_bytes.as_bytes(), 50, 10 + i as u64, false);
+                repo.put_work(name, staged_bytes.as_bytes(), 50, u64::from(ino), false);
                 expect_staged += 1;
             }
             _ => {
@@ -1352,9 +1354,9 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: base_oid,
-                    size: base_bytes.len() as u32,
+                    size: base_size,
                     mtime_sec: 50,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 2,
                 });
@@ -1363,7 +1365,7 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                     oid: other_oid,
                     size: 6,
                     mtime_sec: 50,
-                    ino: 10 + i as u32,
+                    ino,
                     mode: 0o100644,
                     stage: 3,
                 });
@@ -1449,10 +1451,10 @@ fn hostile_truncated_inputs_refuse_without_panic() {
     let alloc = test_alloc();
 
     blaze_sim::check(Config::cases(100), |tape| {
-        let len = tape.int_in(0..=128, "len") as usize;
+        let len = tape.int_in(0usize..=128, "len");
         let mut buf = StdVec::with_capacity(len);
         for _ in 0..len {
-            buf.push(tape.int_in(0..=255, "b") as u8);
+            buf.push(tape.int_in(0u8..=255, "b"));
         }
         let _ = parse_index(&buf, Limits::SHIPPED, alloc, NoPlant);
         let _ = CommitGraphLayer::parse(&buf, 0);

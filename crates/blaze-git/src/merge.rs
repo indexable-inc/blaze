@@ -196,7 +196,7 @@ fn load_commit_meta<'a, S: ObjectStore<'a> + ?Sized>(
     }) {
         let mut parents = Scratch::new();
         let mut p_positions = Scratch::new();
-        g.parents_into(layer_idx, &c, &mut p_positions);
+        g.parents_into(layer_idx, &c, &mut p_positions)?;
         *remaining_edges = remaining_edges.checked_sub(p_positions.len()).ok_or(GitError {
             file: GitFile::Merge, at: crate::offset(discovered), kind: ErrorKind::BudgetExceeded,
         })?;

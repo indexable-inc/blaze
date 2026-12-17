@@ -80,22 +80,30 @@ fn valid_record(name: &str, path: &str, branch: &str, track: &str) -> bool {
 }
 
 /// Encode `records` into `BGWT` v1 binary format protected by a trailing CRC-32 checksum.
-/// Returns an empty (invalid) manifest for invalid or oversized records.
-pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    if records.len() > MAX_WORKTREES || records.iter().any(|r| {
-        !valid_record(&r.name, &r.path, &r.branch, &r.track_branch)
-    }) {
-        return Scratch::new();
+pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Result<Scratch<'a, u8>, GitError>
+using alloc: Alloc<'a> {
+    let budget = GitError { file: GitFile::Worktree, at: 8, kind: ErrorKind::BudgetExceeded };
+    if records.len() > MAX_WORKTREES {
+        return Err(budget);
     }
+    let count: u32 = crate::narrow(records.len(), budget)?;
     let mut out = Scratch::new();
+    out.try_reserve(16).map_err(|why| GitError::allocation(GitFile::Worktree, 0, why))?;
     out.extend_from_slice(BGWT_MAGIC);
     out.extend_from_slice(&BGWT_VERSION.to_le_bytes());
-    let Ok(count) = u32::try_from(records.len()) else { return Scratch::new() };
     out.extend_from_slice(&count.to_le_bytes());
 
     for r in records {
-        for field in [&r.name, &r.path, &r.branch, &r.track_branch] {
-            let Ok(len) = u32::try_from(field.len()) else { return Scratch::new() };
+        if !valid_record(&r.name, &r.path, &r.branch, &r.track_branch) {
+            return Err(GitError { file: GitFile::Worktree, at: crate::offset(out.len()), kind: ErrorKind::Malformed });
+        }
+        // Four lengths, three OIDs, flags, and room for the final checksum.
+        let fields = [&r.name, &r.path, &r.branch, &r.track_branch];
+        let bytes = fields.iter().try_fold(4 * 4 + 3 * 20 + 1 + 4usize, |n, field| n.checked_add(field.len()))
+            .ok_or(budget)?;
+        out.try_reserve(bytes).map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))?;
+        for field in fields {
+            let len: u32 = crate::narrow(field.len(), budget)?;
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(field.as_bytes());
         }
@@ -114,7 +122,7 @@ pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Scratch<'a, u8> u
 
     let crc = blaze_deflate::crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());
-    out
+    Ok(out)
 }
 
 /// Decode and CRC-32 verify a `BGWT` v1 worktree registry manifest (`verify-once`).

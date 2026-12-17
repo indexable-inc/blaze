@@ -19,9 +19,7 @@ use blaze_cas::plain::{self, ENTRY, FOOTER, HEADER, Namespace, Segment};
 use blaze_ids::ContentId;
 pub use blaze_keyed::store::{SegmentId, SegmentLen, SegmentRef};
 use blaze_keyed::{exec::RecordRef, kind::Tag, store::StoreError};
-use blaze_own::{Alloc, AllocFailure, Vec};
-#[cfg(any(feature = "sign", test))]
-use blaze_own::{DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 
 use crate::trust::{Check, Ledger};
 
@@ -44,11 +42,33 @@ impl Rec {
 }
 
 /// A whole segment, checked by the store's `check_segment`, and its records.
-#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Read<'a> {
     pub namespace: Namespace,
     pub segment: SegmentRef,
-    pub records: Vec<Rec, Alloc<'a>>,
+    records: cap::Vec<Rec>,
+    alloc: Alloc<'a>,
+}
+
+impl Read<'_> {
+    pub fn records(&self) -> &[Rec] {
+        self.records.as_slice()
+    }
+}
+
+impl core::fmt::Debug for Read<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Read")
+            .field("namespace", &self.namespace)
+            .field("segment", &self.segment)
+            .field("records", &self.records())
+            .finish()
+    }
+}
+
+impl Drop for Read<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.records, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// The digest of a record's value as the index carries it: the tag (u16, little-endian), then
@@ -81,11 +101,13 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
     if described.count > crate::read::form::COUNT_MOST {
         return Err(StoreError::Layout { segment: id, what: "too many records for a remote segment", at: described.index_at });
     }
-    let mut records = Vec::try_with_capacity_in(run.chunks(ENTRY).len(), alloc)
-        .map_err(|cause| StoreError::Other { what: match cause {
-            AllocFailure::CapacityOverflow { .. } => "remote segment record capacity overflow",
-            AllocFailure::Refused { .. } => "allocator refused the remote segment's records",
-        } })?;
+    let allocation = |cause| StoreError::Other { what: match cause {
+        AllocFailure::CapacityOverflow { .. } => "remote segment record capacity overflow",
+        AllocFailure::Refused { .. } => "allocator refused the remote segment's records",
+    } };
+    let records = with alloc = alloc { cap::Vec::try_with_capacity(run.chunks(ENTRY).len()) }
+        .map_err(allocation)?;
+    let mut records = LinearGuard::new(records, |v| v.drop_with(alloc));
     // The store checks each range independently. Bound total work as well, so
     // repeated references to one large payload cannot amplify value hashing.
     let mut remaining = described.index_at - crate::wide(HEADER);
@@ -113,9 +135,10 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
         if plain::record_crc(&entry.key, entry.tag, payload) != entry.crc {
             return Err(StoreError::Layout { segment: id, what: "record CRC-32C mismatch", at });
         }
-        records.push(Rec { key: entry.key.0, at: entry.at, len: entry.len, tag: entry.tag, value: value_digest(entry.tag, payload) });
+        let record = Rec { key: entry.key.0, at: entry.at, len: entry.len, tag: entry.tag, value: value_digest(entry.tag, payload) };
+        with alloc = alloc { records.try_push(record) }.map_err(|refused| allocation(refused.why))?;
     }
-    Ok(Read { namespace: described.namespace, segment, records })
+    Ok(Read { namespace: described.namespace, segment, records: LinearGuard::dismiss(records), alloc })
 }
 
 /// A segment of `namespace` holding `records` (each record's kind and key, its payload), written

@@ -743,7 +743,11 @@ fn serve_vfs_mount<'a>(
             while let Some((stream, conn)) = conns.get_mut(i) {
                 let mut drop_conn = false;
                 loop {
-                    match stream.read(rx_chunk.as_mut_slice()) {
+                    match bstd::safety::eintr_retry(
+                        64,
+                        || stream.read(rx_chunk.as_mut_slice()),
+                        |e| e.kind() == io::ErrorKind::Interrupted,
+                    ) {
                         Ok(0) => {
                             drop_conn = true;
                             break;
@@ -789,7 +793,6 @@ fn serve_vfs_mount<'a>(
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
                             log(format_args!("bgit vfs: client read failed: {e}"));
                             drop_conn = true;

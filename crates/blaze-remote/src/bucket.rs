@@ -15,7 +15,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, FixedVec, String, cap, replace_linear};
 
 use crate::{name::ObjectName, trust::Refusal};
 
@@ -24,6 +24,70 @@ pub mod drive;
 /// Names one ask of a machine.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ticket(pub u64);
+
+/// An object body or ordered part list transferred with a bucket operation.
+/// Only the receiving transport can append chunks before handing off a reply.
+pub struct Payload<'a, T> {
+    data: cap::Vec<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, T> Payload<'a, T> {
+    pub(crate) fn seal(#[blaze::consumes] data: cap::Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self { data, alloc }
+    }
+
+    pub fn from_slice(items: &[T], alloc: Alloc<'a>) -> Result<Self, AllocFailure>
+    where
+        T: Clone,
+    {
+        let data = with alloc = alloc { cap::Vec::try_from_slice(items)? };
+        Ok(Self::seal(data, alloc))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+}
+
+#[cfg(feature = "sign")]
+impl<'a> Payload<'a, u8> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self::seal(cap::Vec::new(), alloc)
+    }
+
+    pub(crate) fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.data.try_extend_from_slice(bytes) }
+    }
+}
+
+impl<T> core::ops::Deref for Payload<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq for Payload<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for Payload<'_, T> {}
+
+impl<T: fmt::Debug> fmt::Debug for Payload<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T> Drop for Payload<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.data, cap::Vec::new()).drop_with(self.alloc);
+    }
+}
 
 /// A put's precondition.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -36,17 +100,17 @@ pub enum Cond<'a> {
     Matches(String<Alloc<'a>>),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum Op<'a> {
     /// The object, or `len` bytes of it at `at`. More than `most` bytes is a failure.
     Get { name: ObjectName, range: Option<(u64, u64)>, most: u64 },
     /// Whether the object exists, and its length.
     Head { name: ObjectName },
-    Put { name: ObjectName, bytes: Vec<u8, Alloc<'a>>, cond: Cond<'a> },
+    Put { name: ObjectName, bytes: Payload<'a, u8>, cond: Cond<'a> },
     /// Starts a multipart upload.
     Begin { name: ObjectName },
-    Part { name: ObjectName, upload: String<Alloc<'a>>, number: u32, bytes: Vec<u8, Alloc<'a>> },
-    Finish { name: ObjectName, upload: String<Alloc<'a>>, parts: Vec<(u32, String<Alloc<'a>>), Alloc<'a>>, cond: Cond<'a> },
+    Part { name: ObjectName, upload: String<Alloc<'a>>, number: u32, bytes: Payload<'a, u8> },
+    Finish { name: ObjectName, upload: String<Alloc<'a>>, parts: Payload<'a, (u32, String<Alloc<'a>>)>, cond: Cond<'a> },
 }
 
 impl Op<'_> {
@@ -74,9 +138,9 @@ impl Op<'_> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum Reply<'a> {
-    Got { bytes: Vec<u8, Alloc<'a>>, etag: String<Alloc<'a>> },
+    Got { bytes: Payload<'a, u8>, etag: String<Alloc<'a>> },
     Missing,
     Exists { len: u64 },
     /// A put, part or finish took effect.
@@ -91,7 +155,7 @@ pub enum Reply<'a> {
 }
 
 /// One ask: the op and the time (ms on the machine's clock) it must be answered by.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Asked<'a> {
     pub ticket: Ticket,
     pub op: Op<'a>,
@@ -99,9 +163,92 @@ pub struct Asked<'a> {
 }
 
 /// The asks of one step, in the machine's allocator.
-pub type Asks<'a> = Vec<Asked<'a>, Alloc<'a>>;
+pub type Asks<'a> = Messages<'a, Asked<'a>>;
 /// The answers handed to one step, in the machine's allocator.
-pub type Replies<'a> = Vec<(Ticket, Reply<'a>), Alloc<'a>>;
+pub type Replies<'a> = Messages<'a, (Ticket, Reply<'a>)>;
+
+/// A step transfers a whole FIFO. Keep the first refusal until the step boundary
+/// so a failed enqueue cannot silently turn into a missing ticket. Count even
+/// refused replies as delivered when retiring the transport's in-flight work.
+pub struct Messages<'a, T> {
+    pending: cap::VecDeque<T>,
+    alloc: Alloc<'a>,
+    failure: Option<AllocFailure>,
+    delivered: usize,
+}
+
+impl<'a, T> Messages<'a, T> {
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        Self { pending: cap::VecDeque::new(), alloc, failure: None, delivered: 0 }
+    }
+
+    pub fn failure(&self) -> Option<AllocFailure> {
+        self.failure
+    }
+
+    pub fn len(&self) -> usize {
+        self.delivered
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.delivered == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.pending.iter()
+    }
+
+    #[cfg(feature = "bucket")]
+    pub(crate) fn refuse(&mut self, cause: AllocFailure) {
+        self.failure = self.failure.or(Some(cause));
+        self.delivered = self.delivered.saturating_add(1);
+    }
+
+    /// Enqueue an item, retaining any refusal for the consumer of this step.
+    pub fn push(&mut self, item: T) {
+        self.delivered = self.delivered.saturating_add(1);
+        if self.failure.is_none() {
+            let result = with alloc = self.alloc { self.pending.try_push_back(item) };
+            if let Err(refused) = result {
+                self.failure = Some(refused.why);
+            }
+        }
+    }
+
+    #[cfg(feature = "sign")]
+    pub(crate) fn extend(&mut self, other: Self) {
+        if let Some(cause) = other.failure {
+            self.failure = self.failure.or(Some(cause));
+            self.delivered = self.delivered.saturating_add(other.delivered);
+        } else {
+            for item in other {
+                self.push(item);
+            }
+        }
+    }
+}
+
+impl<T> Iterator for Messages<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let item = self.pending.pop_front()?;
+        self.delivered -= 1;
+        Some(item)
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Messages<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Messages").field("count", &self.delivered).field("failure", &self.failure).finish()
+    }
+}
+
+impl<T> Drop for Messages<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.pending, cap::VecDeque::new()).drop_with(self.alloc);
+    }
+}
 
 /// A request's base allowance.
 pub const BASE_MS: u64 = 15_000;
@@ -116,6 +263,8 @@ pub fn deadline(now_ms: u64, op: &Op<'_>) -> u64 {
 /// What a machine ended with when it did not succeed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Failure<'a> {
+    /// A request or response allocation was refused.
+    Allocation(AllocFailure),
     /// An object was refused.
     Refused(Refusal),
     /// The bucket did not answer a request for `object`: why, as the driver said it.
@@ -129,7 +278,7 @@ pub enum Failure<'a> {
     /// Without compare-and-swap, the root read back is not the one put.
     LostRace { root: ObjectName },
     /// What a command needs and is not set: each by its setting's name.
-    NotConfigured { missing: Vec<String<Alloc<'a>>, Alloc<'a>> },
+    NotConfigured { missing: FixedVec<String<Alloc<'a>>, 5> },
     /// A sink refused what was handed to it: why, in the sink's words.
     Sink(String<Alloc<'a>>),
     /// A machine or driver was used against its contract.
@@ -165,6 +314,25 @@ pub enum Misuse<'a> {
     Driver { what: &'static str, why: String<Alloc<'a>> },
 }
 
+#[cfg(feature = "sign")]
+impl<'a> Failure<'a> {
+    pub(crate) fn not_configured(why: String<Alloc<'a>>) -> Self {
+        let mut missing = FixedVec::new();
+        match missing.push(why) {
+            Ok(()) => Self::NotConfigured { missing },
+            Err(full) => Self::Allocation(AllocFailure::CapacityOverflow {
+                what: "missing cache settings", len: full.cap, additional: 1,
+            }),
+        }
+    }
+}
+
+impl From<AllocFailure> for Failure<'_> {
+    fn from(why: AllocFailure) -> Self {
+        Self::Allocation(why)
+    }
+}
+
 impl<'a> From<Refusal> for Failure<'a> {
     fn from(refusal: Refusal) -> Failure<'a> {
         Failure::Refused(refusal)
@@ -174,6 +342,7 @@ impl<'a> From<Refusal> for Failure<'a> {
 impl fmt::Display for Failure<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Failure::Allocation(why) => write!(f, "{why}"),
             Failure::Refused(refusal) => write!(f, "{refusal}"),
             Failure::Unreachable { object, why } => write!(f, "{object}: the bucket did not answer: {why} (not asked again)"),
             Failure::TimedOut { object } => write!(f, "{object}: no answer by its deadline (not asked again)"),
@@ -249,6 +418,15 @@ pub enum Step<'a, T> {
     Done(Result<T, Failure<'a>>),
 }
 
+impl<'a, T> Step<'a, T> {
+    pub(crate) fn ask(asks: Asks<'a>) -> Self {
+        match asks.failure() {
+            Some(cause) => Self::Done(Err(Failure::Allocation(cause))),
+            None => Self::Ask(asks),
+        }
+    }
+}
+
 /// A sans-IO machine over a bucket, in the allocator `'a`.
 pub trait Machine<'a> {
     type Out;
@@ -300,11 +478,19 @@ impl<'a, P> Pending<'a, P> {
         Pending { next: 0, asked: BTreeMap::new_in(alloc) }
     }
 
-    pub(crate) fn ask(&mut self, out: &mut Asks<'a>, now_ms: u64, op: Op<'a>, what: P) {
+    pub(crate) fn ask(&mut self, out: &mut Asks<'a>, now_ms: u64, op: Op<'a>, what: P) -> Result<(), Failure<'a>> {
         let ticket = Ticket(self.next);
-        self.next += 1;
-        self.asked.insert(ticket.0, what);
+        let Some(next) = self.next.checked_add(1) else {
+            return Err(AllocFailure::CapacityOverflow { what: "bucket tickets", len: self.asked.len(), additional: 1 }.into());
+        };
+        self.asked.try_insert(ticket.0, what).map_err(|error| error.why)?;
         out.push(Asked { ticket, deadline_ms: deadline(now_ms, &op), op });
+        if let Some(cause) = out.failure() {
+            self.asked.remove(&ticket.0);
+            return Err(cause.into());
+        }
+        self.next = next;
+        Ok(())
     }
 
     pub(crate) fn take(&mut self, ticket: Ticket) -> Result<P, Failure<'a>> {

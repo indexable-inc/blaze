@@ -152,7 +152,7 @@ impl fmt::Display for WireSegmentError {
 impl core::error::Error for WireSegmentError {}
 
 fn read_u16(bytes: &[u8], at: usize) -> Result<u16, WireSegmentError> {
-    bytes.get(at..).and_then(|tail| tail.first_chunk::<2>()).copied().map(u16::from_le_bytes)
+    crate::wire::field(bytes, at).map(u16::from_le_bytes)
         .ok_or(WireSegmentError::Malformed { what: "truncated u16", at: crate::wide(at) })
 }
 
@@ -208,7 +208,7 @@ fn compress_column<A: Allocator + Copy>(
     raw: &[u8],
     stream_name: &'static str,
     scratch: &mut Vec<u8, A>,
-    out: &mut Vec<u8, A>,
+    emit: &mut impl FnMut(&[u8]) -> Result<(), AllocFailure>,
 ) -> Result<(), WireSegmentError> {
     scratch.clear();
     let use_bzwc = if raw.len() > wire_codec::HEADER_LEN {
@@ -222,9 +222,9 @@ fn compress_column<A: Allocator + Copy>(
     let Ok(wire_len) = u32::try_from(bytes.len()) else {
         return Err(WireSegmentError::TooLarge { what: "compressed column length", len: crate::wide(bytes.len()), most: u64::from(u32::MAX) });
     };
-    out.try_push(codec.to_byte()).map_err(|r| r.why)?;
-    out.try_extend_from_slice(&wire_len.to_le_bytes())?;
-    out.try_extend_from_slice(bytes)?;
+    emit(&[codec.to_byte()])?;
+    emit(&wire_len.to_le_bytes())?;
+    emit(bytes)?;
     Ok(())
 }
 
@@ -323,21 +323,21 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     /// bytes.
     ///
     /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
-    pub fn encode(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
-        self.encode_into(raw_blps, out, true)
-    }
-
-    pub(crate) fn encode_append(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
-        self.encode_into(raw_blps, out, false)
-    }
-
-    fn encode_into(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>, clear: bool) -> Result<(), WireSegmentError> {
+    /// The sink receives successive slices in wire order. Discard partial output on failure.
+    pub fn encode(
+        &mut self,
+        raw_blps: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+    ) -> Result<(), WireSegmentError> {
         let erased = Erased::new(*self.scratch.allocator());
-        with alloc = erased.handle() { self.encode_columns(raw_blps, out, clear) }
+        with alloc = erased.handle() { self.encode_columns(raw_blps, &mut emit) }
     }
 
-    fn encode_columns(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>, clear: bool) -> Result<(), WireSegmentError>
-    using alloc: Alloc<'_> {
+    fn encode_columns(
+        &mut self,
+        raw_blps: &[u8],
+        emit: &mut impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+    ) -> Result<(), WireSegmentError> using alloc: Alloc<'_> {
         let described = check_segment(raw_blps)?;
         if described.count > COUNT_MOST {
             return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(described.count), most: u64::from(COUNT_MOST) });
@@ -502,31 +502,28 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         }
 
         // Emit header + keys + framed tags + framed lens.
-        if clear {
-            out.clear();
-        }
         let Ok(stream_count_u32) = u32::try_from(stream_count) else {
             return Err(WireSegmentError::TooLarge { what: "stream count", len: crate::wide(stream_count), most: u64::from(u32::MAX) });
         };
         let raw_len = crate::wide(raw_blps.len());
 
-        out.try_extend_from_slice(&MAGIC)?;
-        out.try_extend_from_slice(&VERSION.to_le_bytes())?;
-        out.try_extend_from_slice(&described.namespace.0.to_le_bytes())?;
-        out.try_extend_from_slice(&described.count.to_le_bytes())?;
-        out.try_extend_from_slice(&stream_count_u32.to_le_bytes())?;
-        out.try_extend_from_slice(&raw_len.to_le_bytes())?;
-        out.try_extend_from_slice(&described.digest.0)?;
-        out.try_push(match temperature {
+        emit(&MAGIC)?;
+        emit(&VERSION.to_le_bytes())?;
+        emit(&described.namespace.0.to_le_bytes())?;
+        emit(&described.count.to_le_bytes())?;
+        emit(&stream_count_u32.to_le_bytes())?;
+        emit(&raw_len.to_le_bytes())?;
+        emit(&described.digest.0)?;
+        emit(&[match temperature {
             Temperature::Cold => 0,
             Temperature::Warm => 1,
             Temperature::Hot => 2,
-        }).map_err(|r| r.why)?;
+        }])?;
 
-        out.try_extend_from_slice(self.keys_raw.as_slice())?;
+        emit(self.keys_raw.as_slice())?;
         let backing = *self.scratch.allocator();
-        compress_column(backing, PayloadKind::Tags, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
-        compress_column(backing, PayloadKind::SymbolIds, self.lens_raw.as_slice(), "lens", &mut self.scratch, out)?;
+        compress_column(backing, PayloadKind::Tags, self.tags_raw.as_slice(), "tags", &mut self.scratch, emit)?;
+        compress_column(backing, PayloadKind::SymbolIds, self.lens_raw.as_slice(), "lens", &mut self.scratch, emit)?;
 
         // Compress each homogeneous tag stream with schema-aware `BZWC01` and record its directory entry.
         self.dir_bytes.clear();
@@ -561,8 +558,8 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
             self.stream_blobs.try_extend_from_slice(blob)?;
         }
 
-        out.try_extend_from_slice(self.dir_bytes.as_slice())?;
-        out.try_extend_from_slice(self.stream_blobs.as_slice())?;
+        emit(self.dir_bytes.as_slice())?;
+        emit(self.stream_blobs.as_slice())?;
         Ok(())
     }
 }
@@ -572,7 +569,8 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
 /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
 pub fn encode_wire_segment<A: Allocator + Copy>(raw_blps: &[u8], out: &mut Vec<u8, A>, alloc: A) -> Result<(), WireSegmentError> {
     let mut encoder = WireSegmentEncoder::new_in(alloc);
-    encoder.encode(raw_blps, out)
+    out.clear();
+    encoder.encode(raw_blps, |chunk| out.try_extend_from_slice(chunk))
 }
 
 struct Columns<'w, A: Allocator> {
@@ -1126,20 +1124,24 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) fn make_segment<A: Allocator + Copy>(records: &[(Tag, &[u8])], alloc: A) -> OwnVec<u8, A> {
-        let mut refs: OwnVec<(RecordRef, &[u8]), A> = OwnVec::with_capacity_in(records.len(), alloc);
+    pub(crate) fn make_segment<'a>(
+        records: &[(Tag, &[u8])],
+        alloc: Alloc<'a>,
+    ) -> LinearGuard<CapVec<u8>, impl FnOnce(CapVec<u8>) + use<'a>> {
+        let mut refs = LinearGuard::new(
+            with alloc = alloc { CapVec::with_capacity(records.len()) },
+            |v| v.drop_with(alloc),
+        );
         for (i, &(tag, payload)) in records.iter().enumerate() {
             let mut seed = [0u8; 10];
-            seed[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            seed[0..8].copy_from_slice(&crate::wide(i).to_le_bytes());
             seed[8..10].copy_from_slice(&tag.0.to_le_bytes());
             let key = ContentId::of("wire segment test key", &seed);
-            refs.push((RecordRef { key, tag }, payload));
+            with alloc = alloc { refs.push((RecordRef { key, tag }, payload)); }
         }
         let mut raw = std::vec::Vec::new_in(alloc);
         seal_segment(Namespace::PUBLIC, refs.as_slice(), &mut raw).expect("seal segment");
-        let mut out = OwnVec::with_capacity_in(raw.len(), alloc);
-        out.extend_from_slice(&raw);
-        out
+        LinearGuard::new(with alloc = alloc { CapVec::from_slice(&raw) }, move |v| v.drop_with(alloc))
     }
 
     #[test]
@@ -1150,7 +1152,8 @@ pub(crate) mod tests {
         let mut decoded = OwnVec::new_in(alloc);
         for tag in [Tag(u16::MAX), Tag(0), Tag(u16::MAX)] {
             let raw = make_segment(&[(tag, b"a"), (Tag(1), b"b"), (tag, b"c")], alloc);
-            encoder.encode(raw.as_slice(), &mut wire).unwrap();
+            wire.clear();
+            encoder.encode(raw.as_slice(), |chunk| wire.try_extend_from_slice(chunk)).unwrap();
             decode_wire_segment(wire.as_slice(), SEGMENT_MOST, &mut decoded, alloc).unwrap();
             assert_eq!(decoded.as_slice(), raw.as_slice());
             wire.as_mut_slice().copy_within(WIRE_HEADER..WIRE_HEADER + 32, WIRE_HEADER + 32);
@@ -1179,7 +1182,7 @@ pub(crate) mod tests {
         assert_eq!(raw.len(), HEADER + FOOTER);
         let mut wire = OwnVec::new_in(alloc);
         encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode empty");
-        assert_eq!(wire.len() as u64, WIRE_MIN_LEN);
+        assert_eq!(crate::wide(wire.len()), WIRE_MIN_LEN);
         let mut decoded = OwnVec::new_in(alloc);
         decode_wire_segment(wire.as_slice(), SEGMENT_MOST, &mut decoded, alloc).expect("decode empty");
         assert_eq!(decoded.as_slice(), raw.as_slice());
@@ -1203,11 +1206,15 @@ pub(crate) mod tests {
 
                 let mut wire = OwnVec::new_in(alloc);
                 encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode temperature");
-                assert_eq!(wire.as_slice()[64], temperature as u8);
+                assert_eq!(wire.as_slice()[64], match temperature {
+                    Temperature::Cold => 0,
+                    Temperature::Warm => 1,
+                    Temperature::Hot => 2,
+                });
                 let mut decoded = OwnVec::new_in(alloc);
-                decode_wire_segment(wire.as_slice(), raw.len() as u64, &mut decoded, alloc).expect("decode temperature");
+                decode_wire_segment(wire.as_slice(), crate::wide(raw.len()), &mut decoded, alloc).expect("decode temperature");
                 assert_eq!(decoded.as_slice(), raw.as_slice());
-                let verified = decode_wire_segment_verified(wire.as_slice(), raw.len() as u64, alloc).expect("verify temperature");
+                let verified = decode_wire_segment_verified(wire.as_slice(), crate::wide(raw.len()), alloc).expect("verify temperature");
                 assert_eq!(verified.described(), described);
 
                 wire.as_mut_slice()[64] = 3;
@@ -1272,10 +1279,10 @@ pub(crate) mod tests {
             payloads.push((SpanTable::TAG, b));
             // Schema C: AArch64 `CodeRecord` instructions (`CodeRecord::TAG` -> BCJ + transpose + LZ+rANS).
             let mut c = OwnVec::with_capacity_in(64, alloc);
-            let base_pc = (i as usize) * 16;
-            for k in 0..4usize {
+            let base_pc = i * 16;
+            for k in 0..4u32 {
                 let pc = base_pc + k * 4;
-                let rel_bl = ((0x4000_isize - (pc + 1) as isize) as i32 as u32) & 0x03FF_FFFF;
+                let rel_bl = (0x4000u32 - (pc + 1)) & 0x03FF_FFFF;
                 c.extend_from_slice(&0xA9BF_7BFD_u32.to_le_bytes());
                 c.extend_from_slice(&(0x9400_0000_u32 | rel_bl).to_le_bytes());
                 c.extend_from_slice(&0xA8C1_7BFD_u32.to_le_bytes());
@@ -1306,21 +1313,21 @@ pub(crate) mod tests {
     fn random_multi_tag_segments_round_trip_deterministically_and_refuse_bounds() {
         let alloc = blaze_own::testing::heap().alloc();
         blaze_sim::check(Config::cases(48), |tape| {
-            let n = tape.below(32, "record count") as usize;
+            let n = usize::try_from(tape.below(32, "record count")).expect("bounded draw");
             let mut owned: OwnVec<(Tag, OwnVec<u8, _>), _> = OwnVec::with_capacity_in(n, alloc);
             for _ in 0..n {
-                let tag = Tag(tape.below(6, "tag") as u16);
-                let len = tape.below(256, "payload len") as usize;
+                let tag = Tag(u16::try_from(tape.below(6, "tag")).expect("bounded draw"));
+                let len = usize::try_from(tape.below(256, "payload len")).expect("bounded draw");
                 let structured = tape.one_in(2, "structured payload");
                 let mut bytes = OwnVec::with_capacity_in(len, alloc);
                 if structured {
                     let pat = b"blaze::items::record::column::";
                     for k in 0..len {
-                        bytes.push(pat[k % pat.len()] ^ (tag.0 as u8));
+                        bytes.push(pat[k % pat.len()] ^ u8::try_from(tag.0).expect("small tag"));
                     }
                 } else {
                     for _ in 0..len {
-                        bytes.push(tape.below(256, "byte") as u8);
+                        bytes.push(u8::try_from(tape.below(256, "byte")).expect("bounded draw"));
                     }
                 }
                 owned.push((tag, bytes));
@@ -1338,21 +1345,21 @@ pub(crate) mod tests {
             assert_eq!(wire_a.as_slice(), wire_b.as_slice(), "encoding must be deterministic");
 
             let mut decoded = OwnVec::new_in(alloc);
-            decode_wire_segment(wire_a.as_slice(), raw.len() as u64, &mut decoded, alloc).expect("decode");
+            decode_wire_segment(wire_a.as_slice(), crate::wide(raw.len()), &mut decoded, alloc).expect("decode");
             assert_eq!(decoded.as_slice(), raw.as_slice());
 
             // Caller max_raw_len bound is enforced before allocating.
             if !raw.is_empty() {
                 let mut too_small = OwnVec::new_in(alloc);
                 assert!(matches!(
-                    decode_wire_segment(wire_a.as_slice(), (raw.len() - 1) as u64, &mut too_small, alloc),
+                    decode_wire_segment(wire_a.as_slice(), crate::wide(raw.len() - 1), &mut too_small, alloc),
                     Err(WireSegmentError::TooLarge { what: "raw segment length", .. })
                 ));
             }
 
             // Truncated wire is always refused.
             if wire_a.len() > 1 {
-                let cut = tape.below(wire_a.len() as u64, "truncation point") as usize;
+                let cut = usize::try_from(tape.below(crate::wide(wire_a.len()), "truncation point")).expect("wire offset");
                 let mut trunc_out = OwnVec::new_in(alloc);
                 assert!(decode_wire_segment(&wire_a.as_slice()[..cut], SEGMENT_MOST, &mut trunc_out, alloc).is_err());
             }
@@ -1409,20 +1416,21 @@ pub(crate) mod tests {
         encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode");
         let want_desc = check_segment(raw.as_slice()).expect("raw check");
 
-        let verified = decode_wire_segment_verified(wire.as_slice(), raw.len() as u64, alloc).expect("verified decode");
+        let verified = decode_wire_segment_verified(wire.as_slice(), crate::wide(raw.len()), alloc).expect("verified decode");
         assert_eq!(verified.described(), want_desc);
-        assert_eq!(verified.len(), want_desc.count as usize);
+        assert_eq!(verified.len(), crate::index(want_desc.count));
 
         // Compare every record byte-for-byte with reconstructed BLPS.
         let mut blps = OwnVec::new_in(alloc);
-        decode_wire_segment(wire.as_slice(), raw.len() as u64, &mut blps, alloc).expect("decode");
+        decode_wire_segment(wire.as_slice(), crate::wide(raw.len()), &mut blps, alloc).expect("decode");
         assert_eq!(blps.as_slice(), raw.as_slice());
         for (i, (key, tag, payload)) in verified.iter().enumerate() {
-            let at = want_desc.index_at as usize + i * ENTRY;
+            let at = usize::try_from(want_desc.index_at).expect("index offset") + i * ENTRY;
             let entry = Entry::decode(&blps.as_slice()[at..at + ENTRY]).expect("entry");
             assert_eq!(key, entry.key);
             assert_eq!(tag, entry.tag);
-            assert_eq!(payload, &blps.as_slice()[entry.at as usize..entry.at as usize + entry.len as usize]);
+            let start = usize::try_from(entry.at).expect("entry offset");
+            assert_eq!(payload, &blps.as_slice()[start..start + crate::index(entry.len)]);
         }
 
         // Flip every byte of `wire`: `decode_wire_segment_verified` must reject every single one.

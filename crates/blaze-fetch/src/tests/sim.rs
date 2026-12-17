@@ -142,7 +142,7 @@ struct Git {
 
 fn limits(tape: &Tape) -> Limits {
     let mut limits = Limits::REAL;
-    limits.in_flight_most = 1 + tape.below(4, "in flight") as u32;
+    limits.in_flight_most = 1 + u32::try_from(tape.below(4, "in flight")).expect("draw below 4");
     limits.ask_ns = 1_000_000_000;
     limits.crate_most = 256 << 10;
     // Small enough that some answers pass a first request's `most` and some requests wait.
@@ -168,7 +168,7 @@ fn limits(tape: &Tape) -> Limits {
 /// states no length, so one past its first request's `most` is asked again with the limit held
 /// to the budget, and one past that fails by name (`Limits::git_first_most`).
 fn fits(unit: &Crate, limits: &Limits) -> bool {
-    let len = unit.archive.len() as u64;
+    let len = u64::try_from(unit.archive.len()).expect("archive length");
     unit.git.is_none() || len <= limits.git_first_most || len <= limits.git_most.min(limits.bytes_most)
 }
 
@@ -184,7 +184,7 @@ fn zlib(bytes: &[u8]) -> std::vec::Vec<u8> {
 fn pack_of(objects: &[(GitKind, &[u8])]) -> std::vec::Vec<u8> {
     let mut out = b"PACK".to_vec();
     out.extend_from_slice(&2u32.to_be_bytes());
-    out.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(objects.len()).expect("pack object count").to_be_bytes());
     for (kind, bytes) in objects {
         let number: u8 = match kind {
             GitKind::Commit => 1,
@@ -192,12 +192,14 @@ fn pack_of(objects: &[(GitKind, &[u8])]) -> std::vec::Vec<u8> {
             GitKind::Blob => 3,
             GitKind::Tag => 4,
         };
-        let mut size = bytes.len() as u64;
-        let mut byte = (number << 4) | (size & 15) as u8;
+        let mut size = bytes.len();
+        let [low, ..] = size.to_le_bytes();
+        let mut byte = (number << 4) | (low & 15);
         size >>= 4;
         while size > 0 {
             out.push(byte | 0x80);
-            byte = (size & 0x7f) as u8;
+            let [low, ..] = size.to_le_bytes();
+            byte = low & 0x7f;
             size >>= 7;
         }
         out.push(byte);
@@ -262,7 +264,7 @@ fn build_commit(
 ) -> (Oid, std::vec::Vec<u8>, std::vec::Vec<u8>, std::vec::Vec<(std::string::String, Oid)>) {
     let mut blobs: std::vec::Vec<(std::string::String, std::vec::Vec<u8>, u32)> = (0..1 + tape.below(3, "git files"))
         .map(|f| {
-            let mut bytes = vec![0u8; tape.below(600, "git file len") as usize];
+            let mut bytes = vec![0u8; tape.index(600, "git file len")];
             tape.fill(&mut bytes, "git file bytes");
             let mode = if tape.one_in(5, "git exec") { 0o100755 } else { 0o100644 };
             (format!("f{f}.rs"), bytes, mode)
@@ -321,7 +323,8 @@ fn draw_git(tape: &Tape, at: usize, limits: &Limits) -> Crate {
     let (commit, archive, tampered, submodules) = build_commit(tape, &name, hostile);
     let (_, decoy, _, _) = build_commit(tape, "decoy", Hostile::No);
     let truth = (hostile == Hostile::No).then(|| {
-        let (record, _) = unpack::git_record(commit, &archive, limits.git_most, &limits.unpack, blaze_own::testing::heap().alloc()).unwrap();
+        let alloc = blaze_own::testing::heap().alloc();
+        let (record, _) = unpack::git_record_in(commit, &archive, limits.git_most, &limits.unpack, OwnVec::new_in(alloc), alloc).unwrap();
         record.as_slice().to_vec()
     });
     let repo = format!("https://git.example.test/{name}.git");
@@ -378,7 +381,7 @@ fn draw_crate(tape: &Tape, at: usize, unpack: &unpack::Limits) -> Crate {
     };
     let files: std::vec::Vec<_> = (0..1 + tape.below(4, "files"))
         .map(|f| {
-            let mut bytes = vec![0u8; tape.below(3000, "file len") as usize];
+            let mut bytes = vec![0u8; tape.index(3000, "file len")];
             tape.fill(&mut bytes, "file bytes");
             (format!("src/f{f}.rs"), bytes, tape.one_in(5, "exec"))
         })
@@ -476,7 +479,7 @@ fn run(
     };
     let mut unwanted: std::vec::Vec<u32> = match staggered {
         false => std::vec::Vec::new(),
-        true => (0..units.len() as u32).rev().collect(),
+        true => (0..u32::try_from(units.len()).expect("unit count")).rev().collect(),
     };
     let mut now = 0u64;
     // Bodies a reservation may ask for, by unit (the last answer given).
@@ -525,16 +528,17 @@ fn run(
                         _ = machine.reserved(unit, &body, Err(StoreFailure::Full));
                         continue;
                     }
-                    let mut reserved = vec![0u8; room as usize];
+                    let mut reserved = vec![0u8; usize::try_from(room).expect("bounded reservation")];
                     if let Some(len) = machine.reserved(unit, &body, Ok(&mut reserved)) {
-                        reserved.truncate(len as usize);
+                        reserved.truncate(usize::try_from(len).expect("record length"));
                         store.insert(key, reserved);
                         machine.stored(unit, Ok(()));
                     }
                 }
                 Effect::Http { ask, url, most, deadline_ns, .. } => {
                     asked += 1;
-                    let (form, limit, advert) = match &crates[ask.unit as usize].git {
+                    let index = usize::try_from(ask.unit).expect("unit index");
+                    let (form, limit, advert) = match &crates[index].git {
                         None => (url.as_str().starts_with(crate::fetch::CRATES), limits.crate_most, false),
                         Some(git) => {
                             let advert = url.as_str() == format!("{}/info/refs?service=git-upload-pack", git.repo);
@@ -596,7 +600,8 @@ fn run(
                 continue;
             }
             let (_, ask, fate, most, advert) = wire.swap_remove(at);
-            let unit = &crates[ask.unit as usize];
+            let index = usize::try_from(ask.unit).expect("unit index");
+            let unit = &crates[index];
             let (mut body, limit) = match (&unit.git, advert) {
                 (None, _) => (unit.archive.clone(), limits.crate_most),
                 (Some(git), true) => (git.advert.clone(), limits.advert_most),
@@ -604,12 +609,13 @@ fn run(
             };
             // A git `fetch` answer is sent in chunks: it states no length.
             let chunked = unit.git.is_some() && !advert;
-            let stated = |len: usize| (!chunked).then_some(len as u64);
+            let body_len = u64::try_from(body.len()).expect("response length");
+            let stated = (!chunked).then_some(body_len);
             // As blaze-http does: a body past the request's `most` is not read, its stated
             // length said.
             let fate = match fate {
-                Fate::Calm | Fate::Late if body.len() as u64 > most => {
-                    machine.answered(ask, Reply::Failed(NetFailure::TooBig { said: stated(body.len()) }));
+                Fate::Calm | Fate::Late if body_len > most => {
+                    machine.answered(ask, Reply::Failed(NetFailure::TooBig { said: stated }));
                     continue;
                 }
                 fate => fate,
@@ -622,7 +628,7 @@ fn run(
                 Fate::Busy => Reply::Body { status: 503, bytes: b"busy" },
                 Fate::Missing => Reply::Body { status: 404, bytes: b"no such crate" },
                 Fate::Short => {
-                    let keep = tape.below(body.len() as u64, "cut at") as usize;
+                    let keep = tape.index(body.len(), "cut at");
                     body.truncate(keep);
                     Reply::Body { status: 200, bytes: &body }
                 }
@@ -635,7 +641,7 @@ fn run(
                 // request too).
                 Fate::Wrong => {
                     body = match &unit.git {
-                        None => crates[(ask.unit as usize + 1) % crates.len()].archive.clone(),
+                        None => crates[(index + 1) % crates.len()].archive.clone(),
                         Some(git) => git.decoy.clone(),
                     };
                     Reply::Body { status: 200, bytes: &body }
@@ -649,12 +655,12 @@ fn run(
                 Fate::TooBig => Reply::Failed(NetFailure::TooBig {
                     said: match tape.below(3, "said") {
                         0 => None,
-                        1 => stated(body.len()),
+                        1 => stated,
                         _ => Some(limit + 1),
                     },
                 }),
                 Fate::TooBigBody => {
-                    body.resize(limit as usize + 1, 0);
+                    body.resize(usize::try_from(limit).expect("body limit") + 1, 0);
                     Reply::Body { status: 200, bytes: &body }
                 }
             };
@@ -733,7 +739,8 @@ fn case_inner(tape: &Tape, crates: &[Crate], limits: Limits) -> Result<(), Broke
             None => {
                 let mut version = OwnString::new_in(alloc);
                 version.str(&c.version);
-                Unit::Crate { package: LockId(at as u32), name: &c.name, version, sha256: c.sha256 }
+                let package = LockId(u32::try_from(at).expect("lock index"));
+                Unit::Crate { package, name: &c.name, version, sha256: c.sha256 }
             }
         })
         .collect();
@@ -744,7 +751,8 @@ fn case_inner(tape: &Tape, crates: &[Crate], limits: Limits) -> Result<(), Broke
             store.insert(unit.key(), truth.clone());
         }
     }
-    let crash_at = tape.one_in(3, "crash").then(|| 1 + tape.below(12, "crash at") as u32);
+    let crash_at = tape.one_in(3, "crash")
+        .then(|| 1 + u32::try_from(tape.below(12, "crash at")).expect("draw below 12"));
     let first = run(tape, &units, crates, &mut store, limits, false, crash_at, alloc)?;
     judge_store(&units, crates, &store)?;
     // One try (D172): whatever the origin's fates, no unit is asked more than its resized asks
@@ -917,21 +925,22 @@ fn a_record_is_the_same_bytes_in_the_heap_or_in_place() {
         let Some(truth) = &krate.truth else { return Ok(()) };
         let alloc = blaze_own::testing::heap().alloc();
         let room = unpack::crate_room(&krate.archive, &unpack);
-        if room.most < truth.len() as u64 {
+        if room.most < u64::try_from(truth.len()).expect("record length") {
             return Err(Broke::Oracle(format!("a bound of {} under a record of {}", room.most, truth.len())));
         }
-        let mut reserved = vec![0xa5u8; room.most as usize];
+        let mut reserved = vec![0xa5u8; usize::try_from(room.most).expect("bounded reservation")];
         let fixed = crate::pack::Fixed::new(&mut reserved);
         let (fixed, _) = unpack::crate_record_in(&krate.name, &krate.version, krate.sha256, &krate.archive, &unpack, fixed, alloc)
             .map_err(|e| Broke::Oracle(format!("in place: {e:?}")))?;
-        let len = fixed.written() as usize;
+        let len = usize::try_from(fixed.written()).expect("bytes written");
         if reserved[..len] != truth[..] {
             return Err(Broke::Oracle(format!("in place, {len} bytes unlike the heap's {}", truth.len())));
         }
-        let short = tape.below(truth.len() as u64, "short room") as usize;
+        let short = tape.index(truth.len(), "short room");
         let mut small = vec![0u8; short];
         match unpack::crate_record_in(&krate.name, &krate.version, krate.sha256, &krate.archive, &unpack, crate::pack::Fixed::new(&mut small), alloc) {
-            Err(unpack::UnpackError::Pack(crate::pack::PackRefused::RoomOver { room })) if room == short as u64 => Ok(()),
+            Err(unpack::UnpackError::Pack(crate::pack::PackRefused::RoomOver { room }))
+                if room == u64::try_from(short).expect("short reservation") => Ok(()),
             other => Err(Broke::Oracle(format!("{short} bytes of room for a record of {}: {:?}", truth.len(), other.map(|(_, m)| m)))),
         }
     });

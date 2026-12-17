@@ -62,7 +62,7 @@ fn draw(tape: &Tape, at: usize, limits: &unpack::Limits) -> Drawn {
     let folder = format!("{name}-{version}");
     let mut files: std::vec::Vec<(std::string::String, std::vec::Vec<u8>)> = (0..1 + tape.below(3, "files"))
         .map(|f| {
-            let mut bytes = vec![0u8; tape.below(20_000, "file len") as usize];
+            let mut bytes = vec![0u8; tape.index(20_000, "file len")];
             tape.fill(&mut bytes, "file bytes");
             (format!("src/f{f}.rs"), bytes)
         })
@@ -110,7 +110,7 @@ impl FetchIo for CargoIo<'_> {
 
     fn send(&mut self, ask: Ask, method: Method, url: &str, _headers: &[(&str, &str)], _body: &[u8], _most: u64, _deadline_ns: u64) {
         self.http.push(ask.unit);
-        let Some(krate) = self.crates.get(ask.unit as usize) else {
+        let Some(krate) = self.crates.get(usize::try_from(ask.unit).expect("unit index")) else {
             self.broke.get_or_insert(format!("a request for unit {} of none", ask.unit));
             return;
         };
@@ -130,7 +130,7 @@ impl FetchIo for CargoIo<'_> {
             }
             return Woke::Due;
         };
-        let body = self.crates[ask.unit as usize].archive.clone();
+        let body = self.crates[usize::try_from(ask.unit).expect("unit index")].archive.clone();
         let (_, body) = self.last.insert((ask.unit, body));
         Woke::Answer { ask, reply: Reply::Body { status: 200, bytes: body.as_slice() } }
     }
@@ -154,10 +154,10 @@ impl FetchIo for CargoIo<'_> {
             _ = write(&body, Err(StoreFailure::Io));
             return Reserved::Abandoned;
         }
-        let mut bytes = vec![0u8; room as usize];
+        let mut bytes = vec![0u8; usize::try_from(room).expect("bounded reservation")];
         match write(&body, Ok(&mut bytes)) {
             Some(len) => {
-                bytes.truncate(len as usize);
+                bytes.truncate(usize::try_from(len).expect("record length"));
                 self.store.insert(*key, bytes);
                 Reserved::Kept
             }
@@ -220,7 +220,8 @@ fn case_inner(crates: &[Drawn], tampered: usize, limits: Limits) -> Result<(), B
         .map(|(at, c)| {
             let mut version = OwnString::new_in(blaze_own::testing::heap().alloc());
             version.str(&c.version);
-            Unit::Crate { package: LockId(at as u32), name: &c.name, version, sha256: c.sha256 }
+            let package = LockId(u32::try_from(at).expect("lock index"));
+            Unit::Crate { package, name: &c.name, version, sha256: c.sha256 }
         })
         .collect();
     let cache = crates
@@ -242,19 +243,20 @@ fn case_inner(crates: &[Drawn], tampered: usize, limits: Limits) -> Result<(), B
     };
     let machine = command(&units, &mut io, limits)?;
     for (at, (unit, krate)) in units.iter().zip(crates).enumerate() {
+        let is_tampered = at == tampered;
+        let at = u32::try_from(at).expect("unit index");
         // First: what a reader would map. A tampered archive taken is caught here.
         match io.store.get(&unit.key()) {
             Some(held) if *held == krate.truth => {}
             Some(_) => return Err(Broke::Oracle(format!("wrong bytes: the record of {} is not its lock's crate", krate.name))),
-            None => return Err(Broke::Oracle(format!("{} has no record: {:?}", krate.name, machine.outcome(at as u32)))),
+            None => return Err(Broke::Oracle(format!("{} has no record: {:?}", krate.name, machine.outcome(at)))),
         }
-        let asked = io.http.iter().filter(|it| **it as usize == at).count();
+        let asked = io.http.iter().filter(|it| **it == at).count();
         let local = io.local.iter().filter(|it| **it == krate.name).count();
         if local != 1 {
             return Err(Broke::Oracle(format!("{}: its local archive asked {local} times, not once", krate.name)));
         }
-        let at = at as u32;
-        match at as usize == tampered {
+        match is_tampered {
             true => {
                 if machine.adopted(at) {
                     return Err(Broke::Oracle(format!("a tampered archive adopted: {}", krate.name)));
@@ -267,7 +269,8 @@ fn case_inner(crates: &[Drawn], tampered: usize, limits: Limits) -> Result<(), B
                 if !mismatch {
                     return Err(Broke::Oracle(format!("{}: the refusal not kept as the lock's mismatch: {:?}", krate.name, machine.tried(at))));
                 }
-                if asked != 1 || !matches!(machine.outcome(at), Outcome::Fetched { down, .. } if *down == krate.archive.len() as u64) {
+                let archive_len = u64::try_from(krate.archive.len()).expect("fixture length");
+                if asked != 1 || !matches!(machine.outcome(at), Outcome::Fetched { down, .. } if *down == archive_len) {
                     return Err(Broke::Oracle(format!("{}: refused locally, then {asked} HTTP asks, {:?}", krate.name, machine.outcome(at))));
                 }
             }

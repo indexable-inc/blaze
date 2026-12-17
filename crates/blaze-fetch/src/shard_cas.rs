@@ -147,7 +147,8 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, RemoteShardError>
     let capacity = manifest.entries.len().checked_mul(ROW)
         .and_then(|n| n.checked_add(HEADER + SIGNATURE))
         .ok_or(Security(Refusal::InvalidLength))?;
-    let mut out = Vec::with_capacity(capacity);
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity).map_err(|why| Local(alloc::format!("shard out: {why}")))?;
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -191,7 +192,8 @@ pub fn decode_manifest(mut bytes: &[u8]) -> Result<Manifest, RemoteShardError> {
     if !(1..=MAX_ENTRIES).contains(&count) || count.checked_mul(ROW) != Some(bytes.len()) {
         return Err(Security(Refusal::InvalidLength));
     }
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|why| Local(alloc::format!("shard entries: {why}")))?;
     for _ in 0..count {
         let shard_key = take(&mut bytes)?;
         let api_shard_digest = take(&mut bytes)?;
@@ -383,7 +385,8 @@ pub fn fetch_inline_batch(
 ) -> Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> {
     let requested = requested_keys(keys, pins)?;
     let trusted = pin_index(pins)?;
-    let mut rows = Vec::with_capacity(requested.len());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(requested.len()).map_err(|why| Local(alloc::format!("shard rows: {why}")))?;
     let mut remaining = MAX_BATCH_BYTES;
     let mut expiry = u64::MAX;
     if requested.is_empty() {
@@ -507,7 +510,8 @@ pub fn fetch_batch(
     }
     // Each requested key was found in its own manifest. Claims includes
     // exactly these keys in the original sorted, deduplicated order.
-    let mut rows = Vec::with_capacity(claims.len());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(claims.len()).map_err(|why| Local(alloc::format!("shard rows: {why}")))?;
     for entry in claims.into_values() {
         let object = verified.get(&entry.extent_digest).ok_or(Security(Refusal::InvalidExtent))?;
         rows.push((entry, Arc::clone(object)));
