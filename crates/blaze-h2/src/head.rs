@@ -299,7 +299,18 @@ pub fn check_regular(name: &[u8], value: &[u8]) -> Result<(), HeadWhy> {
         b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"http2-settings" => {
             Err(HeadWhy::ConnectionSpecific)
         }
-        b"te" if !value.eq_ignore_ascii_case(b"trailers") => Err(HeadWhy::TeNotTrailers),
+        // TE is a list (RFC 9110 section 10.1.4). Each member on each
+        // request field line must be trailers (RFC 9113 section 8.2.2).
+        b"te" => {
+            let mut members = value.split(|&b| b == b',')
+                .map(<[u8]>::trim_ascii)
+                .filter(|item| !item.is_empty())
+                .peekable();
+            if members.peek().is_none() || !members.all(|item| item.eq_ignore_ascii_case(b"trailers")) {
+                return Err(HeadWhy::TeNotTrailers);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -523,7 +534,10 @@ fn check_regulars<'a, E>(
 ) -> Result<Option<u64>, E> {
     let mut length = None;
     let mut host = None;
-    const SINGLETONS: [&[u8]; 4] = [b"range", b"content-range", b"etag", b"location"];
+    const SINGLETONS: [&[u8]; 8] = [
+        b"range", b"content-range", b"etag", b"location", b"content-type",
+        b"content-location", b"authorization", b"proxy-authorization",
+    ];
     let mut seen = [false; SINGLETONS.len()];
     for (i, field) in fields.enumerate() {
         let fault = |why| report(Some(i), why);
@@ -546,7 +560,10 @@ fn check_regulars<'a, E>(
             *present = true;
         }
         match field.name {
-            b"content-type" | b"content-encoding" | b"trailer" if matches!(section, Section::Trailers) => {
+            b"content-encoding" | b"trailer" | b"expect" | b"if-match" | b"if-none-match"
+            | b"if-modified-since" | b"if-unmodified-since" | b"if-range"
+                if matches!(section, Section::Trailers) =>
+            {
                 return Err(fault(HeadWhy::ForbiddenTrailer));
             }
             b"te" if matches!(section, Section::Response(_) | Section::Trailers) => {

@@ -68,11 +68,11 @@ fn a_long_block_is_split_into_continuations() {
     with alloc = out.alloc() { frame::write_headers(out.vec_mut(), StreamId(1), &block, true, 16).unwrap(); }
     let want = cat(&[
         &hex("000010 01 01 00000001"),
-        &block[..16],
+        block.get(..16).unwrap(),
         &hex("000010 09 00 00000001"),
-        &block[16..32],
+        block.get(16..32).unwrap(),
         &hex("000008 09 04 00000001"),
-        &block[32..],
+        block.get(32..).unwrap(),
     ]);
     assert_eq!(bytes(out.as_slice()), want);
 }
@@ -81,9 +81,9 @@ fn a_long_block_is_split_into_continuations() {
 #[test]
 fn padding_is_stripped_and_checked() {
     let h = |len| Header { len, kind: FrameKind::Data, flags: flags::PADDED, stream: StreamId(1) };
-    assert_eq!(frame::unpad(h(6), &[2, b'a', b'b', b'c', 0, 0]), Ok(&b"abc"[..]));
-    assert_eq!(frame::unpad(h(1), &[0]), Ok(&b""[..]));
-    assert_eq!(frame::unpad(h(3), &[2, 0, 0]), Ok(&b""[..]));
+    assert_eq!(frame::unpad(h(6), &[2, b'a', b'b', b'c', 0, 0]), Ok(b"abc".as_slice()));
+    assert_eq!(frame::unpad(h(1), &[0]), Ok(b"".as_slice()));
+    assert_eq!(frame::unpad(h(3), &[2, 0, 0]), Ok(b"".as_slice()));
     assert_eq!(frame::unpad(h(3), &[3, 0, 0]), Err(crate::Rule::Padding { pad: 3, len: 3 }));
     assert_eq!(frame::unpad(h(0), &[]), Err(crate::Rule::Length { len: 0 }));
     assert_eq!(frame::unpad(h(2), &[0]), Err(crate::Rule::Length { len: 2 }));
@@ -95,7 +95,7 @@ fn headers_padding_cannot_cover_priority() {
         len, kind: FrameKind::Headers, flags: flags::PADDED | flags::PRIORITY, stream: StreamId(3),
     };
     let p = Priority { exclusive: true, depends_on: StreamId(1), weight: 15 };
-    assert_eq!(frame::headers_payload(h(7), &[1, 128, 0, 0, 1, 15, 0]), Ok((Some(p), &b""[..])));
+    assert_eq!(frame::headers_payload(h(7), &[1, 128, 0, 0, 1, 15, 0]), Ok((Some(p), b"".as_slice())));
     assert_eq!(frame::headers_payload(h(5), &[0; 5]), Err(crate::Rule::Length { len: 5 }));
     assert_eq!(frame::headers_payload(h(6), &[1, 0, 0, 0, 0, 0]), Err(crate::Rule::Padding { pad: 1, len: 6 }));
 }
@@ -132,6 +132,70 @@ fn frame_sizes_are_checked_before_output() {
 }
 
 #[test]
+fn stream_frame_writers_reject_zero_after_masking() {
+    let mut out = Buffer::new_in(alloc());
+    let priority = Priority { exclusive: false, depends_on: StreamId::ZERO, weight: 15 };
+    with alloc = out.alloc() {
+        for id in [StreamId::ZERO, StreamId(0x8000_0000)] {
+            assert!(frame::write_data(out.vec_mut(), id, b"x", false).is_err());
+            assert!(frame::write_headers(out.vec_mut(), id, b"", true, 16_384).is_err());
+            assert!(frame::write_rst(out.vec_mut(), id, crate::ErrorCode::CANCEL).is_err());
+            assert!(frame::write_priority(out.vec_mut(), id, priority).is_err());
+        }
+        frame::write_data(out.vec_mut(), StreamId(0x8000_0001), b"", true).unwrap();
+    }
+    assert_eq!(bytes(out.as_slice()), hex("000000 00 01 00000001"));
+}
+
+#[test]
+fn window_update_rejects_unrepresentable_credit_before_writing() {
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() {
+        for increment in [0, 0x8000_0000, 0x8000_0001, u32::MAX] {
+            assert!(frame::write_window_update(out.vec_mut(), StreamId::ZERO, increment).is_err());
+        }
+        frame::write_window_update(out.vec_mut(), StreamId(1), frame::MAX_31).unwrap();
+    }
+    assert_eq!(bytes(out.as_slice()), hex("000004 08 00 00000001 7fffffff"));
+}
+
+#[test]
+fn reset_budget_requires_a_representable_nonzero_window() {
+    use core::time::Duration;
+    let mut limits = Limits { peer_resets: 2, ..Limits::DEFAULT };
+    let max = u64::MAX / 2;
+    for window in [Duration::ZERO, Duration::from_nanos(max + 1), Duration::MAX] {
+        limits.peer_resets_window = window;
+        assert!(limits.check().is_err());
+    }
+    for nanos in [1, max] {
+        limits.peer_resets_window = Duration::from_nanos(nanos);
+        assert_eq!(limits.check(), Ok(()));
+        assert_eq!(limits.reset_window_nanos(), Ok(nanos));
+    }
+}
+
+#[test]
+fn local_and_peer_frame_and_window_bounds() {
+    use crate::settings::{DEFAULT_FRAME, DEFAULT_WINDOW, MOST_FRAME};
+    let mut peer = crate::Settings::INITIAL;
+    for value in [DEFAULT_FRAME - 1, DEFAULT_FRAME, MOST_FRAME, MOST_FRAME + 1] {
+        let valid = value == DEFAULT_FRAME || value == MOST_FRAME;
+        let local = Limits { frame_size: value, ..Limits::DEFAULT };
+        let entry = frame::SettingEntry { id: frame::setting::MAX_FRAME_SIZE, value };
+        assert_eq!(local.check().is_ok(), valid);
+        assert_eq!(peer.apply(entry, crate::Role::Server).is_ok(), valid);
+    }
+    // We reserve the initial window before SETTINGS arrives. Peers may advertise zero.
+    for value in [0, DEFAULT_WINDOW - 1, DEFAULT_WINDOW, frame::MAX_31, frame::MAX_31 + 1] {
+        let local = Limits { stream_window: value, ..Limits::DEFAULT };
+        let entry = frame::SettingEntry { id: frame::setting::INITIAL_WINDOW_SIZE, value };
+        assert_eq!(local.check().is_ok(), value == DEFAULT_WINDOW || value == frame::MAX_31);
+        assert_eq!(peer.apply(entry, crate::Role::Server).is_ok(), value <= frame::MAX_31);
+    }
+}
+
+#[test]
 fn enable_push_depends_on_the_receiver() {
     let push = |value| frame::SettingEntry { id: frame::setting::ENABLE_PUSH, value };
     for role in [crate::Role::Client, crate::Role::Server] {
@@ -159,7 +223,7 @@ fn the_client_preface_is_exact() {
         &hex("0001 00001000 0002 00000000 0003 00000080 0004 00040000 0005 00004000 0006 00010000"),
         &hex("000004 08 00 00000000 003f0001"),
     ]);
-    assert_eq!(&out[..n], &want[..]);
+    assert_eq!(out.get(..n), Some(want.as_slice()));
 }
 
 /// Section 5.1's figure as edges; every other (state, step) pair has no edge.

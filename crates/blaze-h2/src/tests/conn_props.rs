@@ -80,14 +80,15 @@ fn pump(from: &mut Connection<'_>, to: &mut Connection<'_>, tape: &Tape, buf: &m
             return Ok(moved);
         }
         moved = true;
-        let mut rest = &buf[..n];
+        let mut rest = buf.get(..n).ok_or_else(|| Broke::Oracle(format!("transmit returned {n}")))?;
         while !rest.is_empty() {
             let size = if tape.one_in(4, "tiny piece") {
                 tape.int_in(1usize..=16, "piece")
             } else {
                 tape.int_in(1usize..=40_000, "piece")
             };
-            let (piece, after) = rest.split_at(size.min(rest.len()));
+            let cut = size.min(rest.len());
+            let (piece, after) = rest.get(..cut).zip(rest.get(cut..)).ok_or_else(|| Broke::Harness(format!("bad piece {size}")))?;
             to.received(piece, now).map_err(|e| broke(what, e))?;
             rest = after;
         }
@@ -100,10 +101,11 @@ fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut Vec<u8>, tape: 
     let mut total = 0;
     while total < budget {
         let want = (budget - total).min(buf.len());
-        match conn.read(id, &mut buf[..want]) {
+        let dst = buf.get_mut(..want).ok_or_else(|| Broke::Harness(format!("bad read budget {want}")))?;
+        match conn.read(id, dst) {
             Ok(0) => break,
             Ok(n) => {
-                into.extend_from_slice(&buf[..n]);
+                into.extend_from_slice(dst.get(..n).ok_or_else(|| Broke::Oracle(format!("read returned {n}")))?);
                 total += n;
             }
             Err(H2Error::Refused(Refusal::NoSuchStream { .. })) => break,
@@ -172,11 +174,10 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let now = Instant::from_nanos(round * 1_000_000);
         let mut progress = false;
 
-        for (k, req) in reqs.iter().enumerate() {
-            let c = &mut cs[k];
+        for (req, c) in reqs.iter().zip(&mut cs) {
             if c.id.is_none() {
                 let length = [Field::new(b"content-length", req.body_len.as_bytes()), Field::new(b"x-k", b"v")];
-                let fields: &[Field<'_>] = if req.length_field { &length } else { &length[1..] };
+                let fields = length.get(usize::from(!req.length_field)..).ok_or_else(|| Broke::Harness(String::from("missing field")))?;
                 let head = RequestHead {
                     method: if req.post { &b"POST"[..] } else { &b"GET"[..] },
                     scheme: Some(&b"https"[..]),
@@ -188,7 +189,8 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 progress = true;
             }
             if let Some(id) = c.id.filter(|_| c.sent < req.body.len()) {
-                let n = client.send_body(id, &req.body[c.sent..], true).map_err(|e| broke("client send_body", e))?;
+                let rest = req.body.get(c.sent..).ok_or_else(|| Broke::Oracle(String::from("request overrun")))?;
+                let n = client.send_body(id, rest, true).map_err(|e| broke("client send_body", e))?;
                 c.sent += n;
                 progress |= n > 0;
             }
@@ -219,7 +221,7 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
         for s in &mut ss {
             progress |= read_some(&mut server, s.id, &mut s.body, tape, &mut buf)?;
-            let req = &reqs[s.req];
+            let req = reqs.get(s.req).ok_or_else(|| Broke::Harness(String::from("missing request")))?;
             if s.req_ended && !s.responded {
                 let length = [Field::new(b"content-length", req.response_len.as_bytes())];
                 let fields: &[Field<'_>] = if req.length_field { &length } else { &[] };
@@ -230,7 +232,8 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 progress = true;
             }
             if s.responded && s.sent < req.response.len() {
-                let n = server.send_body(s.id, &req.response[s.sent..], true).map_err(|e| broke("server send_body", e))?;
+                let rest = req.response.get(s.sent..).ok_or_else(|| Broke::Oracle(String::from("response overrun")))?;
+                let n = server.send_body(s.id, rest, true).map_err(|e| broke("server send_body", e))?;
                 s.sent += n;
                 progress |= n > 0;
             }

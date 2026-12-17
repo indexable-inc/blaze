@@ -28,7 +28,7 @@ pub enum FrameError {
     BadMagic,
     /// A payload, receive backlog, or completion count exceeded its limit.
     PayloadTooLarge { len: usize, max: usize },
-    /// Payload does not match the exact field layout (including flag values).
+    /// Payload does not match the exact field layout (including flags and text controls).
     Truncated,
     UnknownTag(u8),
     InvalidUtf8(core::str::Utf8Error),
@@ -126,7 +126,7 @@ impl<'a> FrameCodec<'a> {
             .and_then(|n| n.checked_mul(2))
             .ok_or(FrameError::Truncated)?;
         loop {
-            let frame = self.rx.get(self.ready..).ok_or(FrameError::Truncated)?;
+            let frame = self.rx.as_slice().get(self.ready..).ok_or(FrameError::Truncated)?;
             let have = frame.len();
             let target = if have < 4 {
                 4
@@ -181,7 +181,7 @@ impl<'a> FrameCodec<'a> {
                 None => Ok(None),
             };
         }
-        let frame = self.rx.get(self.head..self.ready).ok_or(FrameError::Truncated)?;
+        let frame = self.rx.as_slice().get(self.head..self.ready).ok_or(FrameError::Truncated)?;
         let total = HEADER.checked_add(payload_len(frame)?).ok_or(FrameError::Truncated)?;
         let tag = *frame.get(8).ok_or(FrameError::Truncated)?;
         let payload = frame.get(HEADER..total).ok_or(FrameError::Truncated)?;
@@ -240,6 +240,33 @@ struct Payload<'a> {
     len: Option<usize>,
 }
 
+// BSH1 carries single-line commands and display text. Paths may contain
+// newlines but cannot contain NUL. ExecOutput is an opaque binary field.
+enum Field {
+    Host,
+    ShellLine,
+    Line,
+    Path,
+}
+
+impl Field {
+    #[blaze::pure]
+    fn validate(self, value: &str) -> Result<&str, FrameError> {
+        let invalid = match self {
+            Self::Host => value.is_empty() || value.starts_with('-')
+                || value.chars().any(|c| c.is_control() || c.is_whitespace()),
+            // A horizontal tab is a shell word separator, including before the cursor.
+            Self::ShellLine => value.chars().any(|c| c.is_control() && c != '\t'),
+            Self::Line => value.chars().any(char::is_control),
+            Self::Path => value.contains('\0'),
+        };
+        if invalid {
+            return Err(FrameError::Truncated);
+        }
+        Ok(value)
+    }
+}
+
 impl Payload<'_> {
     fn extend_from_slice(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         if let Some(out) = &mut self.out {
@@ -268,7 +295,7 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameE
                 return Err(FrameError::BadMagic);
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            buf.push_field(client_id.as_bytes())?;
+            buf.push_field(Field::Line.validate(client_id.as_str())?.as_bytes())?;
             TAG_HELLO
         }
         Message::Welcome { version, remote_host, cwd } => {
@@ -276,19 +303,19 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameE
                 return Err(FrameError::BadMagic);
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            buf.push_field(remote_host.as_bytes())?;
-            buf.push_field(cwd.as_bytes())?;
+            buf.push_field(Field::Host.validate(remote_host.as_str())?.as_bytes())?;
+            buf.push_field(Field::Path.validate(cwd.as_str())?.as_bytes())?;
             TAG_WELCOME
         }
         Message::Exec { job_id, command } => {
             buf.extend_from_slice(&job_id.to_le_bytes());
-            buf.push_field(command.as_bytes())?;
+            buf.push_field(Field::ShellLine.validate(command.as_str())?.as_bytes())?;
             TAG_EXEC
         }
         Message::ExecOutput { job_id, is_stderr, chunk } => {
             buf.extend_from_slice(&job_id.to_le_bytes());
             buf.push(u8::from(*is_stderr));
-            buf.push_field(chunk)?;
+            buf.push_field(chunk.as_slice())?;
             TAG_EXEC_OUTPUT
         }
         Message::ExecDone { job_id, exit_code, duration_ms } => {
@@ -307,7 +334,7 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameE
                 return Err(FrameError::InvalidCursor(*cursor));
             }
             buf.extend_from_slice(&req_id.to_le_bytes());
-            buf.push_field(line.as_bytes())?;
+            buf.push_field(Field::ShellLine.validate(line.as_str())?.as_bytes())?;
             buf.extend_from_slice(&cursor.to_le_bytes());
             TAG_COMPLETE_REQ
         }
@@ -319,8 +346,8 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameE
             let count = u32::try_from(items.len()).map_err(FrameError::IntegerRange)?;
             buf.extend_from_slice(&count.to_le_bytes());
             for item in items.iter() {
-                buf.push_field(item.label.as_bytes())?;
-                buf.push_field(item.detail.as_bytes())?;
+                buf.push_field(Field::Line.validate(item.label.as_str())?.as_bytes())?;
+                buf.push_field(Field::Line.validate(item.detail.as_str())?.as_bytes())?;
                 buf.push(u8::from(item.is_dir));
             }
             TAG_COMPLETE_RESP
@@ -331,8 +358,8 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameE
         }
         Message::PromptResp { req_id, summary } => {
             buf.extend_from_slice(&req_id.to_le_bytes());
-            buf.push_field(summary.cwd.as_bytes())?;
-            buf.push_field(summary.branch.as_bytes())?;
+            buf.push_field(Field::Path.validate(summary.cwd.as_str())?.as_bytes())?;
+            buf.push_field(Field::Line.validate(summary.branch.as_str())?.as_bytes())?;
             buf.extend_from_slice(&summary.dirty_count.to_le_bytes());
             buf.extend_from_slice(&summary.stashed.to_le_bytes());
             TAG_PROMPT_RESP
@@ -384,11 +411,11 @@ impl<'b> Cursor<'b> {
         usize::try_from(u32::from_le_bytes(self.bytes()?)).map_err(FrameError::IntegerRange)
     }
 
-    fn string<'a>(&mut self) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
+    fn string<'a>(&mut self, field: Field) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
         let n = self.length()?;
         let b = self.take(n)?;
         let s = core::str::from_utf8(b).map_err(FrameError::InvalidUtf8)?;
-        Text::try_from_str(s).map_err(FrameError::Allocation)
+        Text::try_from_str(field.validate(s)?).map_err(FrameError::Allocation)
     }
 }
 
@@ -398,13 +425,13 @@ fn decode_payload<'a>(
 ) -> Result<Message<'a>, FrameError> using alloc: Alloc<'a> {
     let mut c = Cursor { data: payload };
     let message = match tag {
-        TAG_HELLO => Message::Hello { version: c.version()?, client_id: c.string()? },
+        TAG_HELLO => Message::Hello { version: c.version()?, client_id: c.string(Field::Line)? },
         TAG_WELCOME => Message::Welcome {
             version: c.version()?,
-            remote_host: c.string()?,
-            cwd: c.string()?,
+            remote_host: c.string(Field::Host)?,
+            cwd: c.string(Field::Path)?,
         },
-        TAG_EXEC => Message::Exec { job_id: u64::from_le_bytes(c.bytes()?), command: c.string()? },
+        TAG_EXEC => Message::Exec { job_id: u64::from_le_bytes(c.bytes()?), command: c.string(Field::ShellLine)? },
         TAG_EXEC_OUTPUT => {
             let job_id = u64::from_le_bytes(c.bytes()?);
             let is_stderr = c.flag()?;
@@ -422,7 +449,7 @@ fn decode_payload<'a>(
         TAG_CANCEL => Message::Cancel { job_id: u64::from_le_bytes(c.bytes()?) },
         TAG_COMPLETE_REQ => {
             let req_id = u64::from_le_bytes(c.bytes()?);
-            let line = c.string()?;
+            let line = c.string(Field::ShellLine)?;
             let cursor = u32::from_le_bytes(c.bytes()?);
             let offset = usize::try_from(cursor).map_err(FrameError::IntegerRange)?;
             if !line.as_str().is_char_boundary(offset) {
@@ -445,8 +472,8 @@ fn decode_payload<'a>(
             let mut items = List::guard(storage);
             for _ in 0..count {
                 items.try_push(RemoteCompletion {
-                    label: c.string()?,
-                    detail: c.string()?,
+                    label: c.string(Field::Line)?,
+                    detail: c.string(Field::Line)?,
                     is_dir: c.flag()?,
                 }).map_err(FrameError::Allocation)?;
             }
@@ -456,8 +483,8 @@ fn decode_payload<'a>(
         TAG_PROMPT_RESP => Message::PromptResp {
             req_id: u64::from_le_bytes(c.bytes()?),
             summary: RemoteGitSummary {
-                cwd: c.string()?,
-                branch: c.string()?,
+                cwd: c.string(Field::Path)?,
+                branch: c.string(Field::Line)?,
                 dirty_count: u32::from_le_bytes(c.bytes()?),
                 stashed: u32::from_le_bytes(c.bytes()?),
             },

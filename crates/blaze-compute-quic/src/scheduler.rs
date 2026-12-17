@@ -1591,6 +1591,16 @@ impl ComputeCluster {
             return Ok(());
         };
 
+        let slice_id = self.next_slice_id;
+        let next_slice_id = slice_id.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: "compute slice IDs", len: usize::MAX, additional: 1,
+        })?;
+        let next_in_flight = peer.in_flight.checked_add(1)
+            .filter(|&count| count <= usize::from(peer.desc.max_in_flight))
+            .ok_or(AllocFailure::CapacityOverflow {
+                what: "compute peer in-flight slices", len: peer.in_flight, additional: 1,
+            })?;
+
         // Reserve all three destinations before publishing the dispatch. Once ownership
         // starts moving, none of the pushes can allocate or require a partial rollback.
         self.slices.try_reserve(1)?;
@@ -1609,10 +1619,6 @@ impl ComputeCluster {
             }
         }
 
-        let slice_id = self.next_slice_id;
-        let next_slice_id = slice_id.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
-            what: "compute slice IDs", len: usize::MAX, additional: 1,
-        })?;
         let peer_id = peer.desc.peer_id;
         let task_indices = LinearGuard::new(Vec::try_from_slice(&[task_idx])?, |v| v.drop_with(alloc));
         let (phase, frame) = if missing.is_empty() {
@@ -1640,7 +1646,7 @@ impl ComputeCluster {
         actions.push(ClusterAction::SendFrame { peer_id, frame: LinearGuard::dismiss(frame) });
         task.active_slices.push(slice_id);
         task.last_peer = Some(peer_id);
-        peer.in_flight = peer.in_flight.saturating_add(1);
+        peer.in_flight = next_in_flight;
         self.next_slice_id = next_slice_id;
         self.stats.blobs_offered = self.stats.blobs_offered.saturating_add(offered_count);
         self.stats.blobs_dedup_saved = self.stats.blobs_dedup_saved.saturating_add(saved_count);

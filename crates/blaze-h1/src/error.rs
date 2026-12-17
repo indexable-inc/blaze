@@ -11,7 +11,8 @@ pub enum Why {
     // The request.
     /// A method that is no token.
     Method,
-    /// A request target that is empty, holds a space or a control byte, or does not start at `/`.
+    /// Invalid origin-form target or absolute HTTP proxy target, including a proxy
+    /// authority that disagrees with `Host`.
     Target,
     /// A host that is empty or holds a byte no host has.
     Host,
@@ -42,9 +43,12 @@ pub enum Why {
     /// Both `Content-Length` and `Transfer-Encoding`: a framing two readers may take apart
     /// differently, which is refused, not guessed.
     LengthAndChunked,
-    /// A `Transfer-Encoding` other than `chunked` alone.
+    /// Invalid or forbidden `Transfer-Encoding`. Only `chunked` alone is
+    /// decoded. HEAD and 304 metadata may list other codings before a final `chunked`
+    /// or omit `chunked` entirely.
     TransferEncoding,
-    /// A chunk size that is no hex number or overflows.
+    /// A malformed chunk-size line, including an invalid extension or a size
+    /// outside the range of a u64.
     ChunkSize,
     /// A chunk-size line longer than the caller allows ([`Limits::most_chunk_line`]).
     ///
@@ -102,7 +106,7 @@ impl fmt::Display for Error {
         write!(f, "blaze_h1: at byte {} of the response: ", self.at)?;
         match self.why {
             Why::Method => f.write_str("the method is no token"),
-            Why::Target => f.write_str("the request target is no `/path?query`"),
+            Why::Target => f.write_str("expected /path?query or an absolute http:// proxy target matching Host"),
             Why::Host => f.write_str("the host is no host"),
             Why::HeaderName { index } => write!(f, "request header {index} has an invalid or reserved name or repeats a singleton"),
             Why::HeaderValue { index } => write!(f, "request header {index} has a control byte in its value"),
@@ -114,8 +118,10 @@ impl fmt::Display for Error {
             Why::HeaderLine => f.write_str("an invalid header line, forbidden trailer or repeated singleton"),
             Why::ContentLength => f.write_str("an invalid, repeated or forbidden Content-Length"),
             Why::LengthAndChunked => f.write_str("both Content-Length and Transfer-Encoding"),
-            Why::TransferEncoding => f.write_str("a Transfer-Encoding other than `chunked`"),
-            Why::ChunkSize => f.write_str("a chunk size that is no hex number"),
+            Why::TransferEncoding => f.write_str(
+                "invalid or forbidden Transfer-Encoding (only chunked alone is supported outside HEAD and 304 metadata)",
+            ),
+            Why::ChunkSize => f.write_str("invalid chunk-size line, expected a hexadecimal u64 and optional chunk extensions"),
             Why::ChunkLineOver { most } => write!(f, "a chunk-size line past the most allowed, {most} bytes"),
             Why::ChunkEnd => f.write_str("a chunk not ended by CRLF"),
             Why::BodyOver { most } => write!(f, "a body longer than the most allowed, {most} bytes"),

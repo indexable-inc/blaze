@@ -1,13 +1,25 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "lane": "H433",
+  "lane": "H462",
   "edition_2026_11_ready": false,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
+    {
+      "lane": "H462",
+      "summary": "Validate BSH1 text in both directions, redact guarded data, validate SSH aliases and jump endpoints, and bound known_hosts suggestion parsing.",
+      "mechanism": "Allow horizontal tabs in single-line shell input while rejecting other controls in single-line text, invalid remote host text and NUL paths while retaining binary output. Replace Guarded dereferencing with explicit borrows. Validate host delimiters, quoted include controls and each ProxyJump hop including SSH URIs and scoped IPv6 addresses. Limit known_hosts to 8 MiB, 65536 scanned lines and 65536 suggestions and require complete concrete host lists with valid DNS labels or IPv6 literals. Add parser and redaction tests. This crate does not implement SSH transport or host-key verification.",
+      "files": [
+        "crates/blaze-ssh/src/config.rs",
+        "crates/blaze-ssh/src/known_hosts.rs",
+        "crates/blaze-ssh/src/lib.rs",
+        "crates/blaze-ssh/src/proto.rs",
+        "crates/blaze-ssh/src/tests.rs"
+      ]
+    },
     {
       "pr": 3913,
       "lane": "H47",

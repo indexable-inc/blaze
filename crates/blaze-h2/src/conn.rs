@@ -142,17 +142,20 @@ const SECOND_NS: u64 = 1_000_000_000;
 struct FrameBudget {
     tokens: u64,
     refilled: Instant,
+    rate: u64,
+    window: u64,
 }
 
 impl FrameBudget {
     fn new(now: Instant, most: u16, window: u64) -> Self {
-        Self { tokens: u64::from(most).saturating_mul(window), refilled: now }
+        let rate = u64::from(most);
+        Self { tokens: rate.saturating_mul(window), refilled: now, rate, window }
     }
 
-    fn charge(&mut self, now: Instant, most: u16, window: u64) -> bool {
+    fn charge(&mut self, now: Instant) -> bool {
+        let (rate, window) = (self.rate, self.window);
         let elapsed = now.nanos().saturating_sub(self.refilled.nanos()).min(window);
         self.refilled = self.refilled.max(now);
-        let rate = u64::from(most);
         self.tokens = self.tokens.saturating_add(elapsed.saturating_mul(rate)).min(rate.saturating_mul(window));
         let Some(left) = self.tokens.checked_sub(window) else { return false };
         self.tokens = left;
@@ -189,6 +192,8 @@ pub struct Connection<'a> {
     peer: Settings,
     /// When our SETTINGS went out, while unacknowledged.
     settings_sent_at: Option<Instant>,
+    /// Unsent bytes through the end of our initial SETTINGS.
+    settings_left: usize,
 
     conn_send: i64,
     conn_recv: i64,
@@ -215,7 +220,8 @@ pub struct Connection<'a> {
     /// leaving DATA queued indefinitely.
     acks_pending: VecDeque<usize>,
     resets_pending: VecDeque<usize>,
-    pings_out: u16,
+    /// Opaque payload and end offset. Only fully transmitted PINGs can be acknowledged.
+    pings_out: Buffer<'a, ([u8; 8], usize)>,
     resets: FrameBudget,
     controls: FrameBudget,
 
@@ -320,6 +326,7 @@ impl<'a> Connection<'a> {
             scratch: Buffer::new_in(alloc),
             peer: Settings::INITIAL,
             settings_sent_at: Some(now),
+            settings_left: 0,
             conn_send: i64::from(DEFAULT_WINDOW),
             conn_recv: i64::from(limits.conn_window),
             conn_unacked: 0,
@@ -336,8 +343,8 @@ impl<'a> Connection<'a> {
             out_at: 0,
             acks_pending: VecDeque::new(),
             resets_pending: VecDeque::new(),
-            pings_out: 0,
-            resets: FrameBudget::new(now, limits.peer_resets, window_nanos(&limits)),
+            pings_out: Buffer::new_in(alloc),
+            resets: FrameBudget::new(now, limits.peer_resets, limits.reset_window_nanos().map_err(Refusal::Limits)?),
             controls: FrameBudget::new(now, CONTROL_BURST, SECOND_NS),
             events: VecDeque::new(),
             settings_told: false,
@@ -348,6 +355,7 @@ impl<'a> Connection<'a> {
                 conn.out.vec_mut().try_extend_from_slice(PREFACE)?;
             }
             frame::write_settings(conn.out.vec_mut(), &limits.entries())?;
+            conn.settings_left = conn.out.as_slice().len();
             let raise = limits.conn_window.saturating_sub(DEFAULT_WINDOW);
             if raise > 0 {
                 frame::write_window_update(conn.out.vec_mut(), StreamId::ZERO, raise)?;
@@ -442,6 +450,7 @@ impl<'a> Connection<'a> {
     pub fn transmit(&mut self, out: &mut [u8]) -> usize {
         let Some(pending) = self.out.as_slice().get(self.out_at..) else { return 0 };
         let n = copy_prefix(pending, out);
+        self.settings_left = self.settings_left.saturating_sub(n);
         self.out_at = self.out_at.saturating_add(n);
         let compact = self.out_at >= 64 << 10 && self.out_at >= self.pending_out();
         for pending in [&mut self.acks_pending, &mut self.resets_pending] {
@@ -452,6 +461,11 @@ impl<'a> Connection<'a> {
                 for end in pending.iter_mut() {
                     *end = (*end).saturating_sub(self.out_at);
                 }
+            }
+        }
+        if compact || self.out_at == self.out.as_slice().len() {
+            for (_, end) in self.pings_out.as_mut_slice() {
+                *end = (*end).saturating_sub(self.out_at);
             }
         }
         if self.out_at == self.out.as_slice().len() {
@@ -710,12 +724,16 @@ impl<'a> Connection<'a> {
     /// Sends a PING with `data`; its answer is an [`Event::Pong`].
     pub fn ping(&mut self, data: [u8; 8]) -> Result<(), H2Error> {
         self.open_for_calls()?;
-        if self.pings_out >= self.limits.pings {
+        if self.pings_out.as_slice().len() >= usize::from(self.limits.pings) {
             return Err(Refusal::PingsFull { most: self.limits.pings }.into());
         }
         self.check_output(HEADER_LEN + 8)?;
-        with alloc = self.alloc { frame::write_ping(self.out.vec_mut(), data, false) }?;
-        self.pings_out = self.pings_out.saturating_add(1);
+        with alloc = self.alloc {
+            self.pings_out.vec_mut().try_reserve(1)?;
+            frame::write_ping(self.out.vec_mut(), data, false)?;
+            self.pings_out.vec_mut().try_push((data, self.out.as_slice().len()))
+                .map_err(|refused| H2Error::Alloc(refused.why))?;
+        }
         Ok(())
     }
 
@@ -899,7 +917,7 @@ impl<'a> Connection<'a> {
 
     /// Bound queued bytes even when DATA is empty or PINGs are acknowledged before
     /// transmission. Allow the DATA budget, one window of control bytes and one
-    /// header block. ACKs, resets and the final GOAWAY have separate count bounds.
+    /// header block. ACKs and resets also have count bounds. Reserve the final GOAWAY separately.
     fn output_cap(&self) -> u64 {
         u64::from(self.limits.out_buffer)
             .saturating_add(u64::from(self.limits.conn_window))
@@ -943,6 +961,14 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn check_reply(&self, kind: FrameKind, id: StreamId, payload: usize) -> Result<(), H2Error> {
+        if !self.fits_output(HEADER_LEN.saturating_add(payload)) {
+            let rule = Rule::OutputOverCap { most: self.output_cap() };
+            return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, Some(kind), id, rule));
+        }
+        Ok(())
+    }
+
     /// Queues a RST_STREAM owed to the peer, within the cap.
     fn owe_reset(&mut self, id: StreamId, code: ErrorCode) -> Result<(), H2Error> {
         if self.resets_pending.len() >= usize::from(self.limits.pending_resets) {
@@ -953,6 +979,7 @@ impl<'a> Connection<'a> {
                 Rule::ResetsOverCap { most: self.limits.pending_resets },
             ));
         }
+        self.check_reply(FrameKind::RstStream, id, 4)?;
         with alloc = self.alloc {
             self.resets_pending.try_reserve(1)?;
             frame::write_rst(self.out.vec_mut(), id, code)?;
@@ -1011,10 +1038,7 @@ impl<'a> Connection<'a> {
 
     fn grant_credit(&mut self, id: StreamId, increment: u32) -> Result<(), H2Error> {
         // Padding and discarded data can trigger credit without an application read.
-        if !self.fits_output(HEADER_LEN + 4) {
-            let rule = Rule::OutputOverCap { most: self.output_cap() };
-            return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, Some(FrameKind::WindowUpdate), id, rule));
-        }
+        self.check_reply(FrameKind::WindowUpdate, id, 4)?;
         with alloc = self.alloc { frame::write_window_update(self.out.vec_mut(), id, increment) }?;
         Ok(())
     }
@@ -1068,7 +1092,39 @@ impl<'a> Connection<'a> {
                 Rule::FrameOverMax { len: header.len, most: self.limits.frame_size },
             ));
         }
+        // Reject invalid sequences and lengths before buffering any payload, even
+        // when the frame header arrives one byte at a time.
+        let fault = |code, rule| conn_fault(code, Some(header.kind), header.stream, rule);
+        if !self.got_settings && (header.kind != FrameKind::Settings || header.has(flags::ACK)) {
+            return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::FirstNotSettings));
+        }
+        if let Some(open) = self.block_stream {
+            if header.kind != FrameKind::Continuation || header.stream != open {
+                return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::ContinuationExpected));
+            }
+            if self.block_frames >= self.limits.continuations {
+                let rule = Rule::ContinuationsOverCap { most: self.limits.continuations };
+                return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, rule));
+            }
+        } else if header.kind == FrameKind::Continuation {
+            return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::ContinuationUnexpected));
+        }
+        let valid = match header.kind {
+            FrameKind::WindowUpdate | FrameKind::RstStream => header.len == 4,
+            FrameKind::Ping => header.len == 8,
+            FrameKind::GoAway => header.len >= 8,
+            FrameKind::Settings => header.len % 6 == 0 && (!header.has(flags::ACK) || header.len == 0),
+            // A wrong PRIORITY length on an active stream is a stream error.
+            FrameKind::Priority | FrameKind::Data | FrameKind::Headers
+            | FrameKind::Continuation | FrameKind::PushPromise | FrameKind::Unknown(_) => true,
+        };
+        if !valid {
+            return Err(bad_length(header));
+        }
         let Ok(len) = usize::try_from(header.len) else { return Err(bad_length(header)) };
+        if header.kind == FrameKind::Continuation {
+            self.check_fragment(header, len)?;
+        }
         HEADER_LEN.checked_add(len).ok_or_else(|| bad_length(header))
     }
 
@@ -1126,13 +1182,7 @@ impl<'a> Connection<'a> {
 
     fn frame(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
         let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
-        if !self.got_settings && (h.kind != FrameKind::Settings || h.has(flags::ACK)) {
-            return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::FirstNotSettings));
-        }
-        if self.block_stream.is_some_and(|open| h.kind != FrameKind::Continuation || h.stream != open) {
-            return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::ContinuationExpected));
-        }
-        if matches!(h.kind, FrameKind::Ping | FrameKind::Settings | FrameKind::WindowUpdate | FrameKind::Priority) {
+        if matches!(h.kind, FrameKind::Ping | FrameKind::Settings | FrameKind::WindowUpdate | FrameKind::Priority | FrameKind::GoAway) {
             self.charge_control(h)?;
         }
         match h.kind {
@@ -1157,7 +1207,7 @@ impl<'a> Connection<'a> {
     }
 
     fn charge_control(&mut self, h: Header) -> Result<(), H2Error> {
-        if !self.controls.charge(self.now, CONTROL_BURST, SECOND_NS) {
+        if !self.controls.charge(self.now) {
             let rule = Rule::ControlFlood { most: CONTROL_BURST };
             return Err(conn_fault(ErrorCode::ENHANCE_YOUR_CALM, Some(h.kind), h.stream, rule));
         }
@@ -1257,26 +1307,19 @@ impl<'a> Connection<'a> {
         self.block_stream = Some(h.stream);
         self.block_end_stream = h.has(flags::END_STREAM);
         self.block_frames = 0;
+        self.check_fragment(h, fragment.len())?;
         self.gather(h, fragment)
     }
 
     fn on_continuation(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
-        let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
-        if self.block_stream.is_none() {
-            return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::ContinuationUnexpected));
-        }
-        if self.block_frames >= self.limits.continuations {
-            return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::ContinuationsOverCap { most: self.limits.continuations }));
-        }
         self.block_frames = self.block_frames.saturating_add(1);
         self.gather(h, payload)
     }
 
-    /// Adds a fragment to the block, within the cap; decodes it at END_HEADERS.
-    fn gather(&mut self, h: Header, fragment: &[u8]) -> Result<(), H2Error> {
+    fn check_fragment(&self, h: Header, len: usize) -> Result<(), H2Error> {
         let most = self.limits.header_block;
         let cap = usize::try_from(most).unwrap_or(usize::MAX);
-        if self.block.as_slice().len().checked_add(fragment.len()).map_or(true, |size| size > cap) {
+        if self.block.as_slice().len().checked_add(len).map_or(true, |size| size > cap) {
             return Err(conn_fault(
                 ErrorCode::ENHANCE_YOUR_CALM,
                 Some(h.kind),
@@ -1284,6 +1327,11 @@ impl<'a> Connection<'a> {
                 Rule::HeaderBlockOverCap { most },
             ));
         }
+        Ok(())
+    }
+
+    /// Adds a checked fragment to the block and decodes it at END_HEADERS.
+    fn gather(&mut self, h: Header, fragment: &[u8]) -> Result<(), H2Error> {
         with alloc = self.alloc { self.block.vec_mut().try_extend_from_slice(fragment) }?;
         if !h.has(flags::END_HEADERS) {
             return Ok(());
@@ -1475,10 +1523,7 @@ impl<'a> Connection<'a> {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamZero));
         }
         let state = self.stream_state(h.stream);
-        if state == Some(State::Closed) {
-            return Ok(());
-        }
-        let known = state.is_some();
+        let known = state.is_some() && state != Some(State::Closed);
         let Ok(five) = <[u8; 5]>::try_from(payload) else {
             // Section 6.3: a stream error FRAME_SIZE_ERROR; on a stream we hold no record of
             // (idle or closed) a RST_STREAM may not be sent (section 5.1), so the connection's.
@@ -1487,6 +1532,9 @@ impl<'a> Connection<'a> {
             }
             return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
         };
+        if state == Some(State::Closed) {
+            return Ok(());
+        }
         if frame::parse_priority(five).depends_on == h.stream {
             if known {
                 return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::SelfDependency);
@@ -1502,13 +1550,11 @@ impl<'a> Connection<'a> {
         if h.stream.is_zero() {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamZero));
         }
-        if payload.len() != 4 {
-            return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
-        }
+
         if self.is_idle(h.stream) {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::Idle));
         }
-        if !self.resets.charge(self.now, self.limits.peer_resets, window_nanos(&self.limits)) {
+        if !self.resets.charge(self.now) {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::RapidReset { most: self.limits.peer_resets }));
         }
         let code = ErrorCode(frame::checked_be32(payload, 0).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule))?);
@@ -1528,21 +1574,17 @@ impl<'a> Connection<'a> {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamNotZero));
         }
         if h.has(flags::ACK) {
-            if !payload.is_empty() {
-                return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
-            }
-            if self.settings_sent_at.take().is_none() {
+            if self.settings_left != 0 || self.settings_sent_at.take().is_none() {
                 return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::SettingsAckUnasked));
             }
             self.decoder.set_allowed(self.limits.hpack_table);
             return self.push_event(Event::SettingsAcked);
         }
-        if payload.len() % 6 != 0 {
-            return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
-        }
+
         if self.acks_pending.len() >= usize::from(self.limits.pending_acks) {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: self.limits.pending_acks }));
         }
+        self.check_reply(h.kind, h.stream, 0)?;
         let mut new = self.peer;
         let mut peak = new.initial_window_size;
         let mut smallest = new.header_table_size;
@@ -1597,8 +1639,8 @@ impl<'a> Connection<'a> {
         if h.has(flags::ACK) {
             // Section 6.7: "Receivers of a PING frame that has the ACK flag set MUST NOT respond";
             // one we did not ask for is told to nobody.
-            if self.pings_out > 0 {
-                self.pings_out = self.pings_out.saturating_sub(1);
+            if let Some(i) = self.pings_out.as_slice().iter().position(|&(sent, end)| sent == data && end <= self.out_at) {
+                let _ = self.pings_out.vec_mut().remove_shift(i);
                 return self.push_event(Event::Pong { data });
             }
             return Ok(());
@@ -1606,6 +1648,7 @@ impl<'a> Connection<'a> {
         if self.acks_pending.len() >= usize::from(self.limits.pending_acks) {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: self.limits.pending_acks }));
         }
+        self.check_reply(h.kind, h.stream, 8)?;
         with alloc = self.alloc {
             self.acks_pending.try_reserve(1)?;
             frame::write_ping(self.out.vec_mut(), data, true)?;
@@ -1618,9 +1661,7 @@ impl<'a> Connection<'a> {
         if !h.stream.is_zero() {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamNotZero));
         }
-        if payload.len() < 8 {
-            return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
-        }
+
         let word = |at| frame::checked_be32(payload, at).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule));
         let last = StreamId(word(0)? & MAX_31);
         let code = ErrorCode(word(4)?);
@@ -1643,9 +1684,7 @@ impl<'a> Connection<'a> {
 
     fn on_window_update(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
         let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
-        if payload.len() != 4 {
-            return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
-        }
+
         let increment = frame::checked_be32(payload, 0).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule))? & MAX_31;
         if h.stream.is_zero() {
             if increment == 0 {
@@ -1662,6 +1701,10 @@ impl<'a> Connection<'a> {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::Idle));
         }
         if increment == 0 {
+            // A late invalid update must not discard a completed body's unread bytes.
+            if self.stream_state(h.stream) == Some(State::Closed) {
+                return self.owe_reset(h.stream, ErrorCode::PROTOCOL_ERROR);
+            }
             return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::WindowIncrementZero);
         }
         let Some(named) = self.find(h.stream) else {
@@ -1680,11 +1723,6 @@ impl<'a> Connection<'a> {
         s.send_window = moved;
         self.wake(i)
     }
-}
-
-/// The rapid-reset window in nanoseconds, at least 1.
-fn window_nanos(limits: &Limits) -> u64 {
-    u64::try_from(limits.peer_resets_window.as_nanos()).unwrap_or(u64::MAX / 2).clamp(1, u64::MAX / (1 << 17))
 }
 
 /// Moves `s` along `step`. Every caller checked [`stream::sends`] or [`stream::receives`] first,

@@ -153,6 +153,20 @@ fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
         X509Error::InvalidCaConstraints
     );
     assert!(verify_server_chain(&chain[0], &[&ca], &roots, &name, now).is_ok());
+    let leaf = chain.first().unwrap();
+    assert_eq!(
+        verify_server_chain(leaf, &[&ca, &[0x30, 0, 0]], &roots, &name, now).unwrap_err(),
+        X509Error::TrailingData
+    );
+
+    // An unsupported critical extension disqualifies only paths using this certificate.
+    opts.extra_extensions = &[0x30, 9, 6, 2, 0x2a, 1, 1, 1, 0xff, 4, 0];
+    let unsupported = build_cert_der(&inter, &root, &opts);
+    assert_eq!(
+        crate::x509::parse_certificate(&unsupported).unwrap_err(),
+        X509Error::UnsupportedCriticalExtension
+    );
+    assert!(verify_server_chain(leaf, &[&unsupported, &ca], &roots, &name, now).is_ok());
 
     // ExtendedKeyUsage containing only id-kp-clientAuth.
     opts.extra_extensions = &[
@@ -1806,6 +1820,29 @@ mod client_hello {
     }
 
     #[test]
+    fn client_hello_requires_exact_length_and_one_dns_name() {
+        use crate::handshake::{EXT_OID_FILTERS, EXT_SERVER_NAME};
+
+        let mut raw = hello(&[X25519], &[(EXT_SERVER_NAME, &[0, 4, 0, 0, 1, b'a'])]);
+        assert_eq!(parse(&raw).unwrap().sni, Some("a"));
+        raw.push(0);
+        rejects(&raw, HandshakeError::MalformedMessage("ClientHello trailing bytes"));
+        for bad in [
+            &[0, 0][..],
+            &[0, 3, 0, 0, 0],
+            &[0, 4, 0, 0, 1, 0xff],
+            &[0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b'],
+            b"\x00\x0c\x00\x00\x09127.0.0.1",
+        ] {
+            assert!(parse(&hello(&[X25519], &[(EXT_SERVER_NAME, bad)])).is_err());
+        }
+        rejects(
+            &hello(&[X25519], &[(EXT_OID_FILTERS, &[0, 0])]),
+            HandshakeError::UnexpectedExtension(EXT_OID_FILTERS),
+        );
+    }
+
+    #[test]
     fn checks_version_duplicate_groups_and_extension_capacity() {
         let mut raw = hello(&[X25519], &[]);
         assert!(parse(&raw).is_ok());
@@ -2003,7 +2040,7 @@ mod handshake_validation {
 
     fn receive(machine: &mut HandshakeMachine, msg: &[u8]) -> Result<Vec<u8>, TlsError> {
         let mut wire = [0u8; 2560];
-        let step = machine.handle_message(
+        let emit_len = machine.handle_message(
             msg,
             &crate::RootStoreVerifier(&RootCertStore::empty()),
             &mut None,
@@ -2011,7 +2048,7 @@ mod handshake_validation {
             crate::MAX_PLAINTEXT_LEN,
             &mut wire,
         )?;
-        Ok(wire[..step.emit_len].to_vec())
+        Ok(wire.get(..emit_len).unwrap().to_vec())
     }
 
     fn client_fields(record: &[u8]) -> (&[u8], &[u8]) {
@@ -2116,6 +2153,64 @@ mod handshake_validation {
     }
 
     #[test]
+    fn key_changes_require_record_alignment_before_dispatch() {
+        use crate::handshake::{HT_CLIENT_HELLO, HT_SERVER_HELLO, HT_FINISHED, HT_KEY_UPDATE};
+
+        for kind in [HT_CLIENT_HELLO, HT_SERVER_HELLO, HT_FINISHED, HT_KEY_UPDATE] {
+            let mut buf = crate::ByteBuf::<16>::new();
+            let mut scratch = [0; 16];
+            assert!(buf.try_extend(&[kind, 0, 0, 1]));
+            assert_eq!(buf.pop_record_handshake(&mut scratch), Ok(None));
+            assert!(buf.try_extend(&[0, 1]));
+            assert_eq!(
+                buf.pop_record_handshake(&mut scratch),
+                Err(HandshakeError::MalformedMessage(
+                    "coalesced handshake bytes across key-change boundary"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn tickets_require_nonempty_identity_and_unique_extensions() {
+        use crate::handshake::{HT_NEW_SESSION_TICKET, ticket_early_data};
+
+        let (mut machine, _) = start(TlsPolicy::ClassicalOnly);
+        machine.phase = Phase::Connected;
+        assert!(receive(&mut machine, &wrap_hs(HT_NEW_SESSION_TICKET, &[0; 13])).is_err());
+        let valid = [0, 42, 0, 4, 0, 0, 0, 1];
+        assert_eq!(ticket_early_data(&valid), Ok(Some(1)));
+        assert!(ticket_early_data(&valid.repeat(2)).is_err());
+        assert!(ticket_early_data(&[0, 42, 0, 3, 0, 0, 0]).is_err());
+        assert!(ticket_early_data(&[0, 42, 0, 5, 0, 0, 0, 1, 2]).is_err());
+        assert!(ticket_early_data(&[0, 51, 0, 0]).is_err());
+        assert!(ticket_early_data(&[0xfa, 0xfa, 0, 0].repeat(2)).is_err());
+        let mut unknown = Vec::new();
+        for code in 0xff00u16..0xff40 {
+            unknown.extend_from_slice(&code.to_be_bytes());
+            unknown.extend_from_slice(&[0, 0]);
+        }
+        assert_eq!(ticket_early_data(&unknown), Ok(None));
+        unknown.extend_from_slice(&valid);
+        assert_eq!(ticket_early_data(&unknown), Ok(Some(1)));
+        unknown.extend_from_slice(&[0xff, 0, 0, 0]);
+        assert_eq!(ticket_early_data(&unknown), Err(HandshakeError::UnexpectedExtension(0xff00)));
+    }
+
+    #[test]
+    fn certificate_entries_reject_unsolicited_extensions_before_verification() {
+        use crate::handshake::HT_CERTIFICATE;
+
+        let (mut machine, _) = start(TlsPolicy::ClassicalOnly);
+        machine.phase = Phase::ExpectCertificate;
+        let body = [0, 0, 0, 10, 0, 0, 1, 42, 0, 4, 0, 51, 0, 0];
+        assert_eq!(
+            receive(&mut machine, &wrap_hs(HT_CERTIFICATE, &body)),
+            Err(HandshakeError::UnexpectedExtension(EXT_KEY_SHARE).into())
+        );
+    }
+
+    #[test]
     fn initial_certificate_request_requires_empty_context_and_unique_extensions() {
         let request = |body: &[u8]| {
             let (mut machine, _) = start(TlsPolicy::ClassicalOnly);
@@ -2124,6 +2219,12 @@ mod handshake_validation {
         };
         let sig = [0, 13, 0, 4, 0, 2, 8, 7];
         assert!(request(&[&[0, 0, 8][..], &sig].concat()).is_ok());
+        assert_eq!(
+            request(&[&[0, 0, 12][..], &sig, &[0, 51, 0, 0]].concat()),
+            Err(HandshakeError::UnexpectedExtension(EXT_KEY_SHARE).into())
+        );
+        assert!(request(&[&[0, 0, 14][..], &sig, &[0, 47, 0, 2, 0, 0]].concat()).is_err());
+        assert!(request(&[&[0, 0, 14][..], &sig, &[0, 48, 0, 2, 0, 1]].concat()).is_err());
         assert!(request(&[&[1, 9, 0, 8][..], &sig].concat()).is_err());
         assert_eq!(
             request(&[0, 0, 0]),

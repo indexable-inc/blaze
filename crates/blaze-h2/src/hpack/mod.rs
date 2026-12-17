@@ -27,6 +27,10 @@ pub use int::{get_int, put_int};
 /// Local memory ceiling per dynamic table, independent of peer SETTINGS.
 pub(crate) const MAX_TABLE_SIZE: u32 = 64 << 10;
 
+/// Local caps independent of the configured list budget, using section 4.1 sizes.
+pub(crate) const MAX_FIELD_SIZE: u64 = 64 << 10;
+pub(crate) const MAX_FIELDS: usize = 256;
+
 fn low_byte(value: impl Into<u64>) -> u8 {
     let [low, ..] = value.into().to_le_bytes();
     low

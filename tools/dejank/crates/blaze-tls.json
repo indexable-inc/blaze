@@ -145,6 +145,21 @@
         "crates/blaze-tls/src/lib.rs",
         "crates/blaze-tls/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H462",
+      "summary": "Validate TLS record headers, fragment shape and padded inner length, handshake boundaries and extension contexts. Bound DER sequences and chain bytes.",
+      "mechanism": "Reject malformed protected records, empty handshake fragments, invalid alerts and protected CCS. Check record alignment before key changes, exact ClientHello framing, DNS names, certificate requests, certificate entries and ticket extensions in TLS and QUIC. Limit sequence nesting to 16 and chain bytes to 32768, reject malformed OIDs and propagate malformed intermediate errors. Permit unsupported extra certificates alongside a trusted path. Check ticket extension uniqueness across all u16 values. Handle Ed25519 key errors in path validation.",
+      "files": [
+        "crates/blaze-tls/src/fuzz_tests.rs",
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
     }
   ],
   "open": [],

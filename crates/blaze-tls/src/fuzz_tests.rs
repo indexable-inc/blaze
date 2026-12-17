@@ -439,15 +439,12 @@ fn fuzz_der_cursor_and_x509_regression_seeds() {
     for nested in [nested_64.as_slice(), nested_180.as_slice()] {
         exercise_der_cursor_all(nested);
         assert!(parse_certificate(nested).is_err());
-        // Iteratively peel every layer to verify strict monotonic progress.
+        // Both seeds exceed the cursor's per-branch nesting limit.
         let mut cur = DerCursor::new(nested);
-        let mut depth = 0usize;
-        while let Ok((inner, _)) = cur.read_sequence() {
-            cur = inner;
-            depth += 1;
-            assert!(depth <= 256);
+        for _ in 0..usize::from(crate::x509::MAX_SEQUENCE_DEPTH) {
+            cur = cur.read_sequence().unwrap().0;
         }
-        assert!(depth >= 64);
+        assert!(matches!(cur.read_sequence(), Err(X509Error::InvalidDerLength)));
     }
 
     // Malformed validity times inside an otherwise structured certificate template.
@@ -642,14 +639,14 @@ fn fuzz_tls13_record_framing_and_aead_open() {
     // Targeted framing regression seeds: zero-length, truncated, oversized, bad version/type.
     assert!(matches!(inspect_record(&[], false, MAX_PLAINTEXT_LEN), Ok(None)));
     assert!(matches!(inspect_record(&[22, 0x03, 0x03, 0x00], false, MAX_PLAINTEXT_LEN), Ok(None)));
-    // Zero-length records parse at framing layer as `payload_len == 0` (rejected by handshake/AEAD).
+    // Reject impossible lengths immediately, even before processing the fragment.
     assert!(matches!(
         inspect_record(&[22, 0x03, 0x03, 0x00, 0x00], false, MAX_PLAINTEXT_LEN),
-        Ok(Some((ContentType::Handshake, _, 0)))
+        Err(RecordError::InvalidContentType(22))
     ));
     assert!(matches!(
         inspect_record(&[23, 0x03, 0x03, 0x00, 0x00], true, MAX_PLAINTEXT_LEN),
-        Ok(Some((ContentType::ApplicationData, _, 0)))
+        Err(RecordError::TruncatedCiphertext { len: 0 })
     ));
     // Oversized plaintext (16385) and oversized ciphertext (16641, 65535).
     assert!(matches!(

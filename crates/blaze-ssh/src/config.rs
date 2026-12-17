@@ -112,7 +112,7 @@ pub struct SshConfig<'a> {
 
 impl<'a> SshConfig<'a> {
     /// Resolve effective OpenSSH parameters for `alias` (first matching directive wins per OpenSSH).
-    /// An overlong alias yields an empty alias and no resolved fields.
+    /// An invalid or overlong alias yields an empty alias and no resolved fields.
     pub fn resolve(&self, alias: &str) -> Result<ResolvedHost<'a>, AllocFailure>
     using alloc: Alloc<'a> {
         self.resolve_fields(alias, true)
@@ -134,13 +134,10 @@ impl<'a> SshConfig<'a> {
     fn resolve_fields(&self, alias: &str, full: bool) -> Result<ResolvedHost<'a>, AllocFailure>
     using alloc: Alloc<'a> {
         let mut out = Self::unresolved();
-        if alias.len() > MAX_HOST_BYTES {
+        if !valid_host(alias, false) {
             return Ok(out);
         }
         out.alias = Text::try_from_str(alias)?;
-        if !valid_atom(alias, false) {
-            return Ok(out);
-        }
         for blk in self.blocks.iter() {
             if !blk.matches(alias) {
                 continue;
@@ -259,7 +256,7 @@ using alloc: Alloc<'a> {
         if key_raw.eq_ignore_ascii_case("include") {
             // A detached fragment cannot inherit conditional Host or Match scope.
             if in_match_block || current.as_ref().is_some_and(|blk| {
-                blk.patterns.len() != 1 || !blk.patterns.first().is_some_and(|pat| {
+                blk.patterns.len() != 1 || !blk.patterns.as_slice().first().is_some_and(|pat| {
                     !pat.negated && pat.pattern.as_str() == "*"
                 })
             }) {
@@ -269,7 +266,8 @@ using alloc: Alloc<'a> {
                 let path = tok.as_str();
                 if includes.len() < usize::from(limits.max_files)
                     && !path.contains('\\') && !path.split('/').any(|part| part == "..")
-                    && !path.starts_with('-') && path.len() <= 4096
+                    && !path.starts_with('-') && !path.chars().any(char::is_control)
+                    && path.len() <= 4096
                 {
                     includes.try_push(Text::try_from_str(tok.as_str())?)?;
                 }
@@ -290,7 +288,7 @@ using alloc: Alloc<'a> {
             for tok in split_ssh_tokens(val_raw)?.iter() {
                 let s = tok.as_str();
                 let pattern = s.strip_prefix('!').unwrap_or(s);
-                if !valid_atom(pattern, true) || pattern.len() > MAX_HOST_BYTES {
+                if !valid_host(pattern, true) {
                     in_match_block = true;
                     break;
                 }
@@ -330,7 +328,7 @@ using alloc: Alloc<'a> {
             continue;
         }
         if key_raw.eq_ignore_ascii_case("hostname") {
-            if blk.hostname.is_none() && val.len() <= MAX_HOST_BYTES {
+            if blk.hostname.is_none() && valid_host(val, false) {
                 blk.hostname = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("user") {
@@ -345,7 +343,7 @@ using alloc: Alloc<'a> {
             // Each retained identity consumes at least one byte of the checked file.
             blk.identity_files.try_push(Text::try_from_str(val)?)?;
         } else if key_raw.eq_ignore_ascii_case("proxyjump") {
-            if blk.proxy_jump.is_none() && blk.proxy_command.is_none() {
+            if blk.proxy_jump.is_none() && blk.proxy_command.is_none() && valid_jump_chain(val) {
                 blk.proxy_jump = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("proxycommand") {
@@ -537,6 +535,63 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
 const MAX_HOST_BYTES: usize = 1024;
 
+fn valid_host(value: &str, pattern: bool) -> bool {
+    value.len() <= MAX_HOST_BYTES && valid_atom(value, pattern)
+        && !value.contains(['@', ',', '/', '~'])
+}
+
+#[blaze::pure]
+pub(crate) fn valid_ipv6(value: &str) -> bool {
+    // A link-local address can include a numeric scope or an interface name.
+    let address = if let Some((address, zone)) = value.split_once('%') {
+        if zone.is_empty() || !zone.bytes().all(|b| b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            return false;
+        }
+        address
+    } else {
+        value
+    };
+    address.parse::<core::net::Ipv6Addr>().is_ok()
+}
+
+// Validate each hop independently. A user or URI prefix must never hide an
+// option-like hostname. IPv6 addresses with a port require brackets.
+fn valid_jump_chain(value: &str) -> bool {
+    value.split(',').all(|hop| {
+        let target = if let Some((scheme, authority)) = hop.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("ssh") {
+                return false;
+            }
+            authority.strip_suffix('/').unwrap_or(authority)
+        } else {
+            hop
+        };
+        let endpoint = if let Some((user, endpoint)) = target.split_once('@') {
+            if !valid_atom(user, false) || user.contains([':', '/', '[', ']']) {
+                return false;
+            }
+            endpoint
+        } else {
+            target
+        };
+        if let Some(rest) = endpoint.strip_prefix('[') {
+            let Some((ip, suffix)) = rest.split_once(']') else { return false };
+            return valid_ipv6(ip)
+                && (suffix.is_empty() || suffix.strip_prefix(':').and_then(parse_port).is_some());
+        }
+        if endpoint.contains(['[', ']']) {
+            return false;
+        }
+        if let Some((host, port)) = endpoint.split_once(':') {
+            return (valid_host(host, false) && parse_port(port).is_some())
+                || valid_ipv6(endpoint);
+        }
+        valid_host(endpoint, false)
+    })
+}
+
 fn valid_atom(value: &str, pattern: bool) -> bool {
     !value.is_empty() && !value.starts_with('-')
         && value.chars().all(|c| {
@@ -642,4 +697,37 @@ using alloc: Alloc<'a> {
         out.try_push(cur)?;
     }
     Ok(out)
+}
+
+#[test]
+fn invalid_aliases_and_directives_never_reach_resolved_fields() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let cfg = parse_config(
+        "Include \"bad\tpath\"\nHost *\n User ops\n IdentityFile \"bad\tkey\"\n HostName user@host\n",
+        ConfigLimits::SHIPPED,
+        alloc,
+    );
+    assert!(cfg.includes.is_empty());
+    for alias in ["a\0b", "a\rb", "a\nb", "a\tb", "user@host", "a,b", "-option"] {
+        let Ok(host) = (with alloc = alloc { cfg.resolve(alias) }) else { panic!("allocation") };
+        assert!(host.alias.is_empty() && host.user.is_none());
+    }
+    let Ok(host) = (with alloc = alloc { cfg.resolve("api") }) else { panic!("allocation") };
+    assert!(host.identity_files.is_empty() && host.hostname.is_none());
+    assert_eq!(host.user.as_ref().map(|u| u.as_str()), Some("ops"));
+}
+
+#[test]
+fn proxy_jump_checks_each_user_host_and_port() {
+    assert!(valid_jump_chain("ssh://ops@relay:22,admin@[::1]:2222,db"));
+    assert!(valid_jump_chain("SSH://relay:22/,admin@[fe80::1%en0]:2222"));
+    assert!(!valid_jump_chain("[fe80::1%]:22"));
+    for bad in ["relay,-option", "ops@-option", "jump,,db", "@db", "u@v@db", "db:0",
+        "db:65536", "db:", "[bad]:22", "db/path", "relay,db\0"] {
+        assert!(!valid_jump_chain(bad));
+    }
+    let alloc = blaze_own::testing::heap().alloc();
+    let cfg = parse_config("Host *\n ProxyJump relay,-option", ConfigLimits::SHIPPED, alloc);
+    let Ok(host) = (with alloc = alloc { cfg.resolve("api") }) else { panic!("allocation") };
+    assert!(host.proxy_jump.is_none());
 }

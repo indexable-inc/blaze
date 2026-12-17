@@ -20,6 +20,9 @@ use crate::error::{TlsError, X509Error};
 /// Maximum certificate chain depth verified (leaf + intermediates -> root).
 pub const MAX_CHAIN_DEPTH: usize = 8;
 
+// Bound nested sub-cursors independently of the number of peer certificates.
+pub(crate) const MAX_SEQUENCE_DEPTH: u8 = 16;
+
 /// Maximum RSA SPKI DER size accepted (8192-bit modulus + DER wrapper overhead).
 pub const MAX_RSA_SPKI_LEN: usize = MAX_RSA_BYTES + 64;
 
@@ -103,6 +106,7 @@ const OID_EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 #[derive(Clone, Copy, Debug)]
 pub struct DerCursor<'a> {
     bytes: &'a [u8],
+    remaining_depth: u8,
 }
 
 impl<'a> DerCursor<'a> {
@@ -110,7 +114,7 @@ impl<'a> DerCursor<'a> {
     #[inline]
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
+        Self { bytes, remaining_depth: MAX_SEQUENCE_DEPTH }
     }
 
     /// Whether all bytes have been consumed.
@@ -192,14 +196,27 @@ impl<'a> DerCursor<'a> {
 
     /// Read a `SEQUENCE` and return a sub-cursor over its inner contents plus its full TLV slice.
     pub fn read_sequence(&mut self) -> Result<(DerCursor<'a>, &'a [u8]), X509Error> {
+        let remaining_depth = self.remaining_depth.checked_sub(1).ok_or(X509Error::InvalidDerLength)?;
         let (value, whole) = self.expect_tag(TAG_SEQUENCE)?;
-        Ok((DerCursor::new(value), whole))
+        Ok((Self { bytes: value, remaining_depth }, whole))
     }
 
     /// Read an `OBJECT IDENTIFIER` value slice (raw DER OID content bytes).
     pub fn read_oid(&mut self) -> Result<&'a [u8], X509Error> {
         let (value, _) = self.expect_tag(TAG_OID)?;
         if value.is_empty() {
+            return Err(X509Error::InvalidOid);
+        }
+        // Each base-128 subidentifier must be minimal and terminated, including
+        // the combined first two arcs. No integer conversion is needed.
+        let mut at_start = true;
+        for &octet in value {
+            if at_start && octet == 0x80 {
+                return Err(X509Error::InvalidOid);
+            }
+            at_start = octet & 0x80 == 0;
+        }
+        if !at_start {
             return Err(X509Error::InvalidOid);
         }
         Ok(value)
@@ -904,6 +921,9 @@ fn parse_eku_allows_server_auth(bytes: &[u8]) -> Result<bool, X509Error> {
 
 /// Parse a DER-encoded X.509 certificate without heap allocation.
 pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
+    if der.len() > crate::HS_REASSEMBLY_CAP {
+        return Err(X509Error::InvalidDerLength);
+    }
     let mut root = DerCursor::new(der);
     let (mut cert_seq, _) = root.read_sequence()?;
     root.expect_empty()?;
@@ -1292,6 +1312,7 @@ fn verify_path_recursive(
             | X509Error::UnsupportedSignatureAlgorithm
             | X509Error::UnsupportedPublicKey
             | X509Error::InvalidPublicKey
+            | X509Error::Ed25519Key(_)
             | X509Error::InvalidValidityTime
             | X509Error::NotYetValid { .. }
             | X509Error::Expired { .. }
@@ -1316,6 +1337,7 @@ fn verify_path_recursive(
 ///
 /// Returns the verified leaf certificate's [`OwnedPublicKey`] on success.
 /// More than [`MAX_CHAIN_DEPTH`] supplied intermediates yields [`X509Error::ChainTooDeep`].
+/// The complete DER chain must fit the TLS handshake reassembly budget.
 pub fn verify_server_chain(
     leaf_der: &[u8],
     intermediate_ders: &[&[u8]],
@@ -1325,6 +1347,10 @@ pub fn verify_server_chain(
 ) -> Result<OwnedPublicKey, X509Error> {
     if intermediate_ders.len() > MAX_CHAIN_DEPTH {
         return Err(X509Error::ChainTooDeep);
+    }
+    let mut remaining = crate::HS_REASSEMBLY_CAP;
+    for der in core::iter::once(leaf_der).chain(intermediate_ders.iter().copied()) {
+        remaining = remaining.checked_sub(der.len()).ok_or(X509Error::InvalidDerLength)?;
     }
     if roots.is_empty() {
         return Err(X509Error::UnknownIssuer);
@@ -1348,13 +1374,20 @@ pub fn verify_server_chain(
 
     // Parse up to MAX_CHAIN_DEPTH intermediates on the stack (zero allocation).
     let mut inter_buf = [leaf; MAX_CHAIN_DEPTH];
-    let mut inter_count = 0usize;
+    let mut count = 0usize;
+    let mut unsupported = None;
     for &der in intermediate_ders {
-        // Ignore unparseable extraneous intermediates sent by misconfigured servers,
-        // only failing if the needed path cannot be built.
-        if let Ok(parsed) = parse_certificate(der) {
-            *inter_buf.get_mut(inter_count).ok_or(X509Error::ChainTooDeep)? = parsed;
-            inter_count = inter_count.checked_add(1).ok_or(X509Error::ChainTooDeep)?;
+        // RFC 8446 §4.4.2 allows extraneous certificates. Never use an
+        // unsupported candidate, but let an independent trusted path succeed.
+        match parse_certificate(der) {
+            Ok(cert) => {
+                *inter_buf.get_mut(count).ok_or(X509Error::ChainTooDeep)? = cert;
+                count = count.checked_add(1).ok_or(X509Error::ChainTooDeep)?;
+            }
+            Err(e @ (X509Error::UnsupportedSignatureAlgorithm
+                | X509Error::UnsupportedPublicKey
+                | X509Error::UnsupportedCriticalExtension)) => unsupported = Some(e),
+            Err(e) => return Err(e),
         }
     }
 
@@ -1362,14 +1395,67 @@ pub fn verify_server_chain(
     let mut sig_budget = 32;
     verify_path_recursive(
         &leaf,
-        inter_buf.get(..inter_count).ok_or(X509Error::ChainTooDeep)?,
+        inter_buf.get(..count).ok_or(X509Error::ChainTooDeep)?,
         0,
         0,
         roots,
         now_unix_secs,
         &mut sig_budget,
-    )?;
+    ).map_err(|error| {
+        if error == X509Error::UnknownIssuer {
+            unsupported.unwrap_or(error)
+        } else {
+            error
+        }
+    })?;
     OwnedPublicKey::from_borrowed(leaf.public_key)
+}
+
+#[cfg(test)]
+#[test]
+fn der_sequence_depth_is_per_branch() {
+    let mut cursor = DerCursor::new(&[
+        0x30, 32, 0x30, 30, 0x30, 28, 0x30, 26, 0x30, 24, 0x30, 22, 0x30, 20, 0x30, 18,
+        0x30, 16, 0x30, 14, 0x30, 12, 0x30, 10, 0x30, 8, 0x30, 6, 0x30, 4, 0x30, 2, 0x30, 0,
+        0x30, 0,
+    ]);
+    let (mut child, _) = cursor.read_sequence().unwrap();
+    for _ in 1..MAX_SEQUENCE_DEPTH {
+        child = child.read_sequence().unwrap().0;
+    }
+    assert_eq!(child.read_sequence().unwrap_err(), X509Error::InvalidDerLength);
+    assert_eq!(child.remaining(), &[0x30, 0]);
+    assert!(cursor.read_sequence().is_ok());
+    assert!(cursor.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn der_oid_requires_minimal_terminated_arcs() {
+    for encoded in [[6, 3, 0x80, 1, 2], [6, 3, 42, 0x80, 1], [6, 3, 42, 1, 0x81]] {
+        assert_eq!(DerCursor::new(&encoded).read_oid(), Err(X509Error::InvalidOid));
+    }
+    assert!(DerCursor::new(&[6, 3, 0x81, 0, 0]).read_oid().is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn certificate_chain_byte_budget_includes_leaf_and_intermediates() {
+    let roots = RootCertStore::empty();
+    let name = ServerName::try_from_str("test.org").unwrap();
+    let half = &[0u8; crate::HS_REASSEMBLY_CAP / 2];
+    assert_eq!(
+        verify_server_chain(half, &[half], &roots, &name, 0).unwrap_err(),
+        X509Error::UnknownIssuer
+    );
+    assert_eq!(
+        verify_server_chain(half, &[half, &[0]], &roots, &name, 0).unwrap_err(),
+        X509Error::InvalidDerLength
+    );
+    assert_eq!(
+        parse_certificate(&[0; crate::HS_REASSEMBLY_CAP + 1]).unwrap_err(),
+        X509Error::InvalidDerLength
+    );
 }
 
 #[cfg(test)]

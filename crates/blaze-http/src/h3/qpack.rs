@@ -238,7 +238,8 @@ impl QpackError {
         match self {
             Self::Allocation(_) | Self::Huffman(HuffmanError::Allocation(_))
             | Self::InvalidRange { .. } => code::H3_INTERNAL_ERROR,
-            Self::TooManyFields | Self::SectionTooLarge => code::H3_EXCESSIVE_LOAD,
+            Self::TooManyFields | Self::SectionTooLarge
+            | Self::Huffman(HuffmanError::OutputLimit) => code::H3_EXCESSIVE_LOAD,
             Self::UppercaseName { .. } | Self::NotUtf8 { .. } => code::H3_MESSAGE_ERROR,
             Self::Dynamic(_) | Self::NegativeBase | Self::StaticIndex { .. }
             | Self::CutInteger | Self::IntegerPast64Bits | Self::StringPastSection { .. }
@@ -309,7 +310,7 @@ impl<'b, 'a> Section<'b, 'a> {
 
 impl fmt::Debug for Section<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        f.debug_struct("Section").field("fields", &self.lines.len()).finish()
     }
 }
 
@@ -333,10 +334,9 @@ pub(crate) fn decode<'b, 'a>(
     if sign != 0 {
         return Err(QpackError::NegativeBase);
     }
-    let mut remaining = limit;
     let mut strings = Strings {
         block,
-        limit,
+        remaining: limit,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
         scratch: Scratch::new(alloc),
         section: Section { lines: cap::Vec::new(), decoded: cap::String::new(), grant: alloc },
@@ -346,6 +346,9 @@ pub(crate) fn decode<'b, 'a>(
         if line == MOST_FIELDS {
             return Err(QpackError::TooManyFields);
         }
+        // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
+        // Charge each part before allocating space for the next.
+        strings.charge(32)?;
         let first = *block.get(at).ok_or(QpackError::CutInteger)?;
         let field = if first & 0b1000_0000 != 0 {
             if first & 0b0100_0000 == 0 {
@@ -353,6 +356,8 @@ pub(crate) fn decode<'b, 'a>(
             }
             let (_, index) = get_int(block, &mut at, 6)?;
             let (name, value) = entry(index)?;
+            strings.charge(name.len())?;
+            strings.charge(value.len())?;
             (Text::Borrowed(name), Text::Borrowed(value))
         } else if first & 0b0100_0000 != 0 {
             if first & 0b0001_0000 == 0 {
@@ -360,6 +365,7 @@ pub(crate) fn decode<'b, 'a>(
             }
             let (_, index) = get_int(block, &mut at, 4)?;
             let (name, _) = entry(index)?;
+            strings.charge(name.len())?;
             let value = strings.get(&mut at, 7, line)?;
             (Text::Borrowed(name), value)
         } else if first & 0b0010_0000 != 0 {
@@ -373,15 +379,9 @@ pub(crate) fn decode<'b, 'a>(
         } else {
             return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
-        // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
         let decoded = strings.section.decoded.as_str();
-        let name = field.0.of(decoded).ok_or(QpackError::InvalidRange { line })?;
-        let value = field.1.of(decoded).ok_or(QpackError::InvalidRange { line })?;
-        remaining = remaining
-            .checked_sub(32)
-            .and_then(|left| left.checked_sub(name.len()))
-            .and_then(|left| left.checked_sub(value.len()))
-            .ok_or(QpackError::SectionTooLarge)?;
+        field.0.of(decoded).ok_or(QpackError::InvalidRange { line })?;
+        field.1.of(decoded).ok_or(QpackError::InvalidRange { line })?;
         with alloc = strings.section.grant.local() {
             strings.section.lines.try_push(field).map_err(|e| QpackError::Allocation(e.why))?;
         }
@@ -416,7 +416,7 @@ fn put_int(out: &mut Scratch<'_, u8>, n: u32, flags: u8, value: u64) {
 }
 
 /// The integer with an `n`-bit prefix at `*at`, and its first byte's bits above the prefix.
-fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError> {
+pub(super) fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError> {
     let first = *block.get(*at).ok_or(QpackError::CutInteger)?;
     *at = at.checked_add(1).ok_or(QpackError::CutInteger)?;
     let most = u64::from(!u8::MAX.checked_shl(n).unwrap_or(0));
@@ -448,12 +448,17 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError
 /// where the Huffman-coded ones go.
 struct Strings<'b, 'a> {
     block: &'b [u8],
-    limit: usize,
+    remaining: usize,
     scratch: Scratch<'a, u8>,
     section: Section<'b, 'a>,
 }
 
 impl<'b, 'a> Strings<'b, 'a> {
+    fn charge(&mut self, bytes: usize) -> Result<(), QpackError> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or(QpackError::SectionTooLarge)?;
+        Ok(())
+    }
+
     /// The string of field line `line` with an `n`-bit length prefix at `*at`, its Huffman bit
     /// just above the prefix: borrowed from the block when it is written as it is, else decoded
     /// onto [`Section::decoded`].
@@ -467,16 +472,14 @@ impl<'b, 'a> Strings<'b, 'a> {
         *at = end;
         let invalid = |why| QpackError::NotUtf8 { line, why };
         if flags & 1 == 0 {
+            self.charge(raw.len())?;
             return str::from_utf8(raw).map(Text::Borrowed).map_err(invalid);
         }
         self.scratch.clear();
-        // Each symbol takes at least five bits. Grow scratch only for emitted symbols.
-        huffman::decode(raw, &mut self.scratch).map_err(QpackError::Huffman)?;
+        huffman::decode(raw, &mut self.scratch, self.remaining).map_err(QpackError::Huffman)?;
+        self.charge(self.scratch.len())?;
         let text = str::from_utf8(self.scratch.as_slice()).map_err(invalid)?;
         let start = self.section.decoded.len();
-        if text.len() > self.limit.saturating_sub(start) {
-            return Err(QpackError::SectionTooLarge);
-        }
         with alloc = self.section.grant.local() {
             self.section.decoded.try_push_str(text).map_err(QpackError::Allocation)?;
         }
@@ -536,6 +539,42 @@ mod tests {
         at = 0;
         assert_eq!(get_int(block.as_slice(), &mut at, 6), Err(QpackError::IntegerPast64Bits));
         assert_eq!(decode(&[0, 0x80], alloc).unwrap_err(), QpackError::NegativeBase);
+    }
+
+    #[test]
+    fn huffman_budget_counts_static_and_literal_fields() {
+        let alloc = testing::heap().shared();
+        // Indexed age: 0 (36), literal x (33 + len), indexed name cookie and
+        // Huffman value "0" (39). At the limit the final symbol still fits.
+        for extra in [0usize, 1] {
+            let mut block = Scratch::from_slice_in(&[0, 0, 0xc2, 0x21, b'x'], alloc);
+            let len = usize::try_from(MOST_FRAME).expect("frame limit") - 108 + extra;
+            put_int(&mut block, 7, 0, u64::try_from(len).expect("field length"));
+            block.try_resize(block.len() + len, b'a').expect("allocate field");
+            block.extend_from_slice(&[0x55, 0x81, 0x07]);
+            let result = decode(block.as_slice(), alloc);
+            if extra == 0 {
+                assert_eq!(result.unwrap().get("cookie"), Some("0"));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error, QpackError::Huffman(HuffmanError::OutputLimit));
+                assert_eq!(error.code(), code::H3_EXCESSIVE_LOAD);
+            }
+        }
+    }
+
+    #[test]
+    fn section_debug_omits_credentials() {
+        use core::fmt::Write as _;
+
+        let alloc = testing::heap().shared();
+        let mut block = Scratch::new(alloc);
+        encode(&[("authorization", "Bearer secret"), ("cookie", "id=secret")], &mut block);
+        let fields = decode(block.as_slice(), alloc).unwrap();
+        let mut debug = blaze_own::FixedString::<128>::new();
+        write!(&mut debug, "{fields:?}").unwrap();
+        assert!(!debug.as_str().contains("secret"));
+        assert_eq!(fields.get("authorization"), Some("Bearer secret"));
     }
 
     #[test]

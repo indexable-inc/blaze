@@ -71,6 +71,16 @@
       "files": [
         "crates/blaze-compute-quic/src/protocol.rs"
       ]
+    },
+    {
+      "lane": "H462",
+      "summary": "Reject duplicate blob and task identifiers and empty task requests. Prevent slice ID, simulation sequence and peer credit overflow. Redact signed responses.",
+      "mechanism": "Check cursor splits and validate blob lists and task requests on encode and decode. Validate empty and duplicate signed results in the verifier so the scheduler can quarantine the peer. Check counters before dispatch or enqueue. Limit signed response Debug to the slice ID and record count.",
+      "files": [
+        "crates/blaze-compute-quic/src/protocol.rs",
+        "crates/blaze-compute-quic/src/scheduler.rs",
+        "crates/blaze-compute-quic/src/sim_tests.rs"
+      ]
     }
   ],
   "open": [],

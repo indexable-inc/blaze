@@ -145,7 +145,7 @@ fn any_connect(asked: &[Io<'static>]) -> bool {
 #[test]
 fn a_chunked_body_is_read_whole_however_it_is_cut() {
     let answer_bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
-        4;ext=1\r\nWiki\r\n6\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\nTrailer: x\r\n\r\n";
+        4;ext=1\r\nWiki\r\n6\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\nX-Checksum: x\r\n\r\n";
     for cut in 1..=answer_bytes.len() {
         let mut client = client();
         let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
@@ -163,8 +163,8 @@ fn a_chunked_body_is_read_whole_however_it_is_cut() {
     let error = failed(&got);
     let Kind::Io { step: Step::Body, host, port: 80, why } = &error.kind else { panic!("{error:?}") };
     assert_eq!(host, "example.test");
-    let why = said(why);
-    assert!(why.contains("no hex"), "{why}");
+    assert!(matches!(why, IoWhy::Answer(blaze_h1::Error { why: blaze_h1::Why::ChunkSize, .. })));
+    assert!(said(why).contains("chunk-size line"), "{why}");
     assert!(ios(&mut client).contains(&Io::Close { conn }));
 }
 
@@ -391,6 +391,75 @@ fn conflicting_locations_fail_without_following_either_target() {
 }
 
 #[test]
+fn post_redirects_rewrite_only_for_301_302_and_303() {
+    for status in [301, 302, 303, 307, 308] {
+        let mut client = client();
+        let mut post = Request { method: Method::Post, ..get("http://example.test/a") };
+        post.body.extend_from_slice(b"payload");
+        post.headers.push((s("ConTent-TyPe"), s("text/plain")));
+        post.headers.push((s("Content-ENCODING"), s("identity")));
+        post.headers.push((s("aUtHoRiZaTiOn"), s("Bearer retained")));
+        let (conn, _) = open(&mut client, 1, post);
+        let response = format_in!(alloc(),
+            "HTTP/1.1 {status} Redirect\r\nLocation: http://example.test:80/b\r\nContent-Length: 0\r\n\r\n");
+        received(&mut client, conn, response.as_bytes());
+        let sent = sent(&mut client, conn);
+        let wire = text(&sent);
+        assert!(wire.contains("Bearer retained"));
+        if matches!(status, 307 | 308) {
+            assert!(wire.starts_with("POST /b HTTP/1.1\r\n"));
+            assert!(wire.ends_with("\r\n\r\npayload"));
+            assert!(wire.contains("text/plain") && wire.contains("identity"));
+        } else {
+            assert!(wire.starts_with("GET /b HTTP/1.1\r\n"));
+            assert!(wire.ends_with("\r\n\r\n"));
+            for name in wire.lines().filter_map(|line| line.split_once(':').map(|(name, _)| name)) {
+                assert!(!["content-type", "content-encoding", "content-length", "transfer-encoding"]
+                    .iter().any(|field| name.eq_ignore_ascii_case(field)));
+            }
+        }
+    }
+}
+
+#[test]
+fn self_redirects_and_cycles_stop_at_the_hard_limit() {
+    for cycle in [false, true] {
+        let mut client = Client::new(Config { redirects: usize::MAX, ..config(no_roots()) });
+        let (conn, _) = open(&mut client, 1, get("http://one.test/a"));
+        for hop in 0..=crate::REDIRECTS {
+            let path = if cycle && hop % 2 == 0 { "/b" } else { "/a" };
+            let response = format_in!(alloc(),
+                "HTTP/1.1 302 Found\r\nLocation: {path}\r\nContent-Length: 0\r\n\r\n");
+            received(&mut client, conn, response.as_bytes());
+            let written = sent(&mut client, conn);
+            assert_eq!(written.is_empty(), hop == crate::REDIRECTS);
+        }
+        assert_eq!(failed(&events(&mut client)).kind, Kind::Redirects { most: crate::REDIRECTS });
+    }
+}
+
+#[test]
+fn debug_omits_credentials_urls_and_wire_bytes() {
+    let mut request = get("http://private:secret@example.test/");
+    assert!(!format_in!(alloc(), "{request:?}").contains("secret"));
+    request.headers.push((s("AuThoRization"), s("Bearer secret")));
+    assert!(!format_in!(alloc(), "{request:?}").contains("secret"));
+    let mut bytes = crate::Scratch::new(alloc());
+    bytes.try_extend_from_iter(b"secret".iter().copied()).unwrap();
+    let send = Io::Send { conn: ConnId(1), bytes };
+    assert!(!format_in!(alloc(), "{send:?}").contains("115, 101"));
+    let error = Error { url: s("https://example.test/?secret"), kind: Kind::Downgraded {
+        to: s("http://example.test/?secret"),
+    }};
+    assert!(!format_in!(alloc(), "{error:?} {error} {:?}", error.kind).contains("secret"));
+    let head = Event::Head { request: RequestId(1), status: 200, url: request.url, headers: request.headers };
+    assert!(!format_in!(alloc(), "{head:?}").contains("secret"));
+    let Event::Head { status, url, headers, .. } = head else { panic!("missing head") };
+    let fetched = crate::driver::Fetched::Answered { status, url, headers, body: request.body };
+    assert!(!format_in!(alloc(), "{fetched:?}").contains("secret"));
+}
+
+#[test]
 fn a_port_change_strips_credentials_and_see_other_drops_the_post_body() {
     let mut client = client();
     let mut post = Request { method: Method::Post, ..get("http://example.test/a") };
@@ -448,10 +517,9 @@ fn a_request_past_its_redirects_fails() {
     assert_eq!(*failed(&got), Error { url: s("http://one.test/b"), kind: Kind::Redirects { most: 1 } });
 }
 
-/// With HTTPS only a redirect may move within HTTPS but never off it, to an absolute or a
-/// scheme-relative `http:` address; without it, any redirect is followed.
+/// Once a request reaches HTTPS even an initially plain request cannot downgrade.
 #[test]
-fn an_https_only_redirect_to_plain_http_is_refused() {
+fn an_https_redirect_to_plain_http_is_always_refused() {
     let from = blaze_url::Url::parse("https://github.com/o/r/releases/download/v1/a.tar.gz").unwrap();
     let to = |location: &str, https_only: bool| {
         redirect_to(&from, location, https_only, alloc()).map(|(url, joined)| {
@@ -472,7 +540,8 @@ fn an_https_only_redirect_to_plain_http_is_refused() {
             "{location}"
         );
     }
-    assert_eq!(to("http://objects.example/a", false), Ok(s("http://objects.example/a")));
+    assert_eq!(to("http://objects.example/a", false),
+        Err(Kind::Downgraded { to: s("http://objects.example/a") }));
 }
 
 /// No answer within the timeout fails the request at its deadline, naming the host; a body
@@ -855,6 +924,30 @@ fn connected(client: &mut Client<'static>, host: &str, port: u16) -> ConnId {
     assert_eq!((to.as_str(), at), (host, port), "{asked:?}");
     client.complete(Completion::Connected { conn });
     conn
+}
+
+#[test]
+fn redirects_reselect_the_proxy_by_port_and_strip_caller_credentials() {
+    let proxies = from_vars(&[("http_proxy", "http://proxy.test:3128"),
+        ("NO_PROXY", "two.test:8080")], false).unwrap();
+    let mut client = proxied(proxies);
+    let mut request = get("http://one.test/a");
+    for name in ["pRoXy-AuThOrIzAtIoN", "AUTHORIZATION", "cOokie"] {
+        request.headers.push((s(name), s("private-value")));
+    }
+    client.request(RequestId(1), request).unwrap();
+    let first = connected(&mut client, "proxy.test", 3128);
+    assert_eq!(text(&sent(&mut client, first)).matches("private-value").count(), 3);
+    received(&mut client, first, b"HTTP/1.1 307 Redirect\r\nLocation: http://two.test/b\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(client.next_io(), Some(Io::Recv { conn: first }));
+    let second = connected(&mut client, "proxy.test", 3128);
+    let wire = sent(&mut client, second);
+    assert!(wire.starts_with(b"GET http://two.test/b "));
+    assert!(!text(&wire).contains("private-value"));
+    received(&mut client, second, b"HTTP/1.1 307 Redirect\r\nLocation: http://two.test:8080/c\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(client.next_io(), Some(Io::Recv { conn: second }));
+    let direct = connected(&mut client, "two.test", 8080);
+    assert!(sent(&mut client, direct).starts_with(b"GET /c "));
 }
 
 /// An `http` origin through an HTTP proxy is asked of the proxy in absolute form, with the

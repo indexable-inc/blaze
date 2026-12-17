@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H433",
+  "lane": "H462",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -153,6 +153,26 @@
         "crates/blaze-h2/src/tests/conn_props.rs",
         "crates/blaze-h2/src/tests/frames.rs",
         "crates/blaze-h2/src/tests/hpack_props.rs",
+        "crates/blaze-h2/src/tests/hpack_rfc.rs",
+        "crates/blaze-h2/src/tests/mod.rs"
+      ]
+    },
+    {
+      "lane": "H462",
+      "severity": "P1",
+      "summary": "Bound individual HPACK fields and queued control replies, validate acknowledgments, frame lengths and stream identifiers, and close duplicate-field and trailer validation gaps.",
+      "mechanism": "Limit decoded fields to 64 KiB including overhead while maintaining HPACK synchronization. Allow repeated TE request lines and lists containing only trailers. Reject duplicate Content-Type, Content-Location, Authorization and Proxy-Authorization, and exclude credentials, Content-Location, Expect and preconditions from trailers. Check control lengths and continuation sequencing and bounds before buffering payloads. Validate PRIORITY length on retained closed streams and preserve unread data after a late zero window increment. Reject zero stream IDs in stream-specific writers and invalid outbound window increments. Validate reset refill intervals instead of silently clamping. Count GOAWAY against the control budget and ACKs and resets against queued bytes. Require transmitted SETTINGS and matching transmitted PING data before accepting acknowledgments. Correct the queue test that exceeded the field count cap. Static review only.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/error.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/head.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/mod.rs",
+        "crates/blaze-h2/src/settings.rs",
+        "crates/blaze-h2/src/tests/attacks.rs",
+        "crates/blaze-h2/src/tests/conn_props.rs",
+        "crates/blaze-h2/src/tests/frames.rs",
         "crates/blaze-h2/src/tests/hpack_rfc.rs",
         "crates/blaze-h2/src/tests/mod.rs"
       ]

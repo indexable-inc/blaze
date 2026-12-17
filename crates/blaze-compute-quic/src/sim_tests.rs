@@ -1150,8 +1150,14 @@ fn enqueue_net(
     #[blaze::consumes] msg: NetMessage,
 ) -> Result<(), OracleBroken> using alloc: Alloc<'_> {
     let seq = *seq_counter;
-    *seq_counter = seq.saturating_add(1);
+    let Some(next) = seq.checked_add(1) else {
+        msg.drop_with(alloc);
+        return Err(OracleBroken::Alloc(AllocFailure::CapacityOverflow {
+            what: "compute simulation sequence", len: usize::MAX, additional: 1,
+        }));
+    };
     try_push_linear(queue, ScheduledEvent { deliver_at_ms, seq, msg })?;
+    *seq_counter = next;
     Ok(())
 }
 
@@ -1919,6 +1925,138 @@ fn dst_planted_bug_controls_catch_disabled_verification() {
     controls(Config::cases(64), |tape, plant: ClusterPlant| {
         run_cluster_dst(tape, plant, false).map_err(Broken::Oracle)
     });
+}
+
+#[test]
+fn network_sequence_exhaustion_preserves_queue() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut queue = LinearGuard::new(Vec::<ScheduledEvent>::new(), |v| v.drop_with_alloc_elems(alloc));
+        let mut seq = u64::MAX;
+        let msg = NetMessage::ToWorker { peer_id: PeerId(1), wire_bytes: Vec::from_slice(&[1]) };
+        assert!(matches!(enqueue_net(&mut queue, 0, &mut seq, msg),
+            Err(OracleBroken::Alloc(AllocFailure::CapacityOverflow { .. }))));
+        assert_eq!(seq, u64::MAX);
+        assert!(queue.is_empty());
+    }
+    assert_eq!(counting.live(), 0);
+}
+
+#[test]
+fn signed_response_debug_only_reports_metadata() {
+    struct Expected(&'static str);
+    impl fmt::Write for Expected {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
+    let alloc = heap().alloc();
+    let response = LinearGuard::new(SignedSliceResponse {
+        slice_id: 7,
+        records: Vec::new(),
+        worker_key_id: [17; WORKER_KEY_ID_LEN],
+        auth_tag: [42; AUTH_TAG_LEN],
+    }, |v| v.drop_with(alloc));
+    let mut expected = Expected("SignedSliceResponse { slice_id: 7, record_count: 0, .. }");
+    assert_eq!(fmt::write(&mut expected, format_args!("{:?}", &*response)), Ok(()));
+    assert!(expected.0.is_empty());
+}
+
+#[test]
+fn wire_rejects_duplicate_blob_lists_and_transports_empty_replies() -> Result<(), ProtocolError> {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        for tag in [1u8, 2] {
+            let mut bytes = LinearGuard::new(Vec::from_slice(&WIRE_MAGIC), |v| v.drop_with(alloc));
+            bytes.push(tag);
+            bytes.extend_from_slice(&u32::try_from(12 + 3 * DIGEST_LEN)?.to_le_bytes());
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            for seed in [1u8, 2, 1] {
+                bytes.extend_from_slice(&make_digest(seed));
+            }
+            let rejection = match decode_frame(bytes.as_slice()) {
+                Ok(frame) => {
+                    frame.drop_with(alloc);
+                    None
+                }
+                Err(err) => Some(err),
+            };
+            assert_eq!(rejection, Some(ProtocolError::TooManyBlobs { count: 3, limit: 2 }));
+        }
+        let reply = LinearGuard::new(WireFrame::WantBlobsReply(WantBlobsReply {
+            slice_id: 1, missing_digests: Vec::new(),
+        }), |v| v.drop_with(alloc));
+        let encoded = LinearGuard::new(reply.encode()?, |v| v.drop_with(alloc));
+        let decoded = LinearGuard::new(decode_frame(encoded.as_slice())?, |v| v.drop_with(alloc));
+        assert_eq!(*decoded, *reply);
+
+        // blaze-remote's OmitTaskResult signs an empty response for a single task.
+        let key_id = make_key_id(PeerId(1));
+        let key = make_worker_key(PeerId(1));
+        let mut verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
+        assert_eq!(verifier.try_insert_key(key_id, key), Ok(None));
+        let mut response = LinearGuard::new(SignedSliceResponse {
+            slice_id: 1, records: Vec::new(), worker_key_id: key_id, auth_tag: [0; AUTH_TAG_LEN],
+        }, |v| v.drop_with(alloc));
+        let tag = sign_slice_response_keyed_blake3(&key, &response)?;
+        response.auth_tag = tag;
+        let frame = LinearGuard::new(
+            WireFrame::SignedSliceResponse(LinearGuard::dismiss(response)),
+            |v| v.drop_with(alloc),
+        );
+        let wire = LinearGuard::new(frame.encode()?, |v| v.drop_with(alloc));
+        let rejection = match decode_frame(wire.as_slice())? {
+            WireFrame::SignedSliceResponse(signed) => match verify_slice_response(signed, &*verifier) {
+                Ok(verified) => {
+                    verified.drop_with(alloc);
+                    None
+                }
+                Err(err) => Some(err),
+            },
+            other @ (WireFrame::HaveBlobsOffer(_) | WireFrame::WantBlobsReply(_)
+            | WireFrame::BlobChunk(_) | WireFrame::TaskSliceRequest(_)) => {
+                other.drop_with(alloc);
+                None
+            }
+        };
+        assert!(matches!(rejection, Some(VerifyError::MalformedResponse(
+            ProtocolError::Truncated { remaining: 0, .. }
+        ))));
+    }
+    assert_eq!(counting.live(), 0);
+    Ok(())
+}
+
+#[test]
+fn wire_rejects_empty_and_duplicate_task_requests_atomically() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let spec = make_task_spec(TaskKind::Heads, 1, make_digest(1), make_digest(2));
+        let mut out = LinearGuard::new(Vec::from_slice(&[42u8]), |v| v.drop_with(alloc));
+        for duplicate in [false, true] {
+            let tasks = if duplicate { Vec::from_slice(&[spec, spec]) } else { Vec::new() };
+            let req = LinearGuard::new(WireFrame::TaskSliceRequest(TaskSliceRequest {
+                slice_id: 1, tasks,
+            }), |v| v.drop_with(alloc));
+            let expected = if duplicate {
+                ProtocolError::TooManyTasks { count: 2, limit: 1 }
+            } else {
+                ProtocolError::Truncated { needed: crate::TASK_SPEC_WIRE_LEN, remaining: 0 }
+            };
+            assert_eq!(req.encode_into(&mut out), Err(expected));
+            assert_eq!(out.as_slice(), &[42u8]);
+        }
+    }
+    assert_eq!(counting.live(), 0);
 }
 
 #[test]

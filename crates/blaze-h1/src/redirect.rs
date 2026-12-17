@@ -88,22 +88,51 @@ impl Follow {
     }
 }
 
+/// RFC 3986 sections 3.3–3.5. Path, query and fragment together admit `pchar`,
+/// slash and question mark. Leave encoded delimiters encoded.
+pub(crate) fn valid_path_query(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            if !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit())
+            {
+                return false;
+            }
+        } else if !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Separate an authority from the path and query after the URI's double slash.
+pub(crate) fn split_authority(rest: &str) -> Option<(&str, &str)> {
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    rest.get(..end).zip(rest.get(end..))
+}
+
 fn parse<'a>(from: Origin<'a>, location: &'a [u8]) -> Result<Hop<'a>, Why> {
     let text = core::str::from_utf8(location).map_err(Why::LocationEncoding)?;
-    if !text.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
-        return Err(Why::Location);
-    }
-    let text = text.split_once('#').map_or(text, |(url, _)| url);
+    let text = match text.split_once('#') {
+        Some((url, fragment)) if valid_path_query(fragment) => url,
+        Some(_) => return Err(Why::Location),
+        None => text,
+    };
     let (scheme, rest) = match text.strip_prefix("//") {
         Some(rest) => (from.scheme, rest),
-        None if text.starts_with('/') => return Ok(Hop { origin: from, target: text }),
+        None if text.starts_with('/') => {
+            if !valid_path_query(text) {
+                return Err(Why::Location);
+            }
+            return Ok(Hop { origin: from, target: text });
+        }
         None => text.split_once("://").ok_or(Why::Location)?,
     };
-    let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = rest.get(..end).ok_or(Why::Location)?;
-    let target = match rest.get(end..).ok_or(Why::Location)? {
+    let (authority, tail) = split_authority(rest).ok_or(Why::Location)?;
+    let target = match tail {
         "" => "/",
-        t if t.starts_with('?') => return Err(Why::Location),
+        t if t.starts_with('?') || !valid_path_query(t) => return Err(Why::Location),
         t => t,
     };
     Ok(Hop { origin: Origin { scheme, authority }, target })
@@ -177,4 +206,23 @@ pub(crate) fn endpoint<'a>(origin: Origin<'a>) -> Option<Endpoint<'a>> {
         }
     };
     Some(Endpoint { host, port })
+}
+
+#[test]
+fn redirect_checks_uri_bytes_before_discarding_the_fragment() {
+    let mut follow = Follow::new(Redirects { most: 2, cross_scheme: false, cross_origin: false });
+    let from = Origin { scheme: "HTTP", authority: "example.test:80" };
+    for bad in ["/a%", "//example.test/%0", "/%gg", "/x#%", "/x#f#f", "/x#f\r", "/x\n", "/x|y"] {
+        assert_eq!(follow.next(from, 302, Some(bad.as_bytes())), Err(Why::Location));
+    }
+    assert_eq!(follow.hops(), 0);
+    assert!(matches!(
+        follow.next(from, 302, Some(b"http://EXAMPLE.TEST/%2F?q=%3F#%23")),
+        Ok(Some(Hop { target: "/%2F?q=%3F", .. }))
+    ));
+    let v6 = Origin { scheme: "https", authority: "[::1]" };
+    assert!(matches!(
+        follow.next(v6, 307, Some(b"//[0:0:0:0:0:0:0:1]:443/")),
+        Ok(Some(_))
+    ));
 }

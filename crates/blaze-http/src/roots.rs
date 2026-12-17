@@ -39,6 +39,7 @@ impl core::error::Error for RootError {}
 pub struct RootCertStore {
     bytes: std::vec::Vec<u8>,
     anchors: std::vec::Vec<StoredAnchor>,
+    remaining_der: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -62,11 +63,16 @@ impl RootCertStore {
     /// Create an empty root store that refuses every TLS server certificate.
     #[must_use]
     pub fn empty() -> Self {
-        Self { bytes: std::vec::Vec::new(), anchors: std::vec::Vec::new() }
+        Self {
+            bytes: std::vec::Vec::new(),
+            anchors: std::vec::Vec::new(),
+            remaining_der: blaze_core::trust::MOST_FILE,
+        }
     }
 
     /// Validate and append a single DER-encoded X.509 root certificate.
     /// Explicit stores use the same per-root size and count limits as system roots.
+    /// The combined DER size also cannot exceed one system bundle (16 MiB).
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), RootError> {
         use blaze_core::trust::{MOST_DER, MOST_ROOTS};
 
@@ -76,6 +82,10 @@ impl RootCertStore {
         if !u32::try_from(self.anchors.len()).is_ok_and(|n| n < MOST_ROOTS) {
             return Err(RootError::Certificate(X509Error::RootStoreFull));
         }
+        let len = u64::try_from(der.len())
+            .map_err(|_| RootError::Certificate(X509Error::InvalidDerLength))?;
+        let remaining_der = self.remaining_der.checked_sub(len)
+            .ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
         let anchor = parse_trust_anchor(der).map_err(RootError::Certificate)?;
         // The leaf verifier's fixed-size RSA buffer is narrower than parse_trust_anchor.
         // Keep the parsed bytes so adding a root preserves the parser's acceptance set.
@@ -109,6 +119,7 @@ impl RootCertStore {
             not_after: anchor.not_after,
             cert_sha256: anchor.cert_sha256,
         });
+        self.remaining_der = remaining_der;
         Ok(())
     }
 
@@ -250,4 +261,28 @@ pub(crate) fn os_random<const N: usize>() -> Result<[u8; N], blaze_sys::Errno> {
 /// Current Unix timestamp for X.509 validity checks.
 pub(crate) fn wall_clock_unix_secs() -> Result<u64, std::time::SystemTimeError> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RootCertStore, RootError, X509Error};
+
+    #[test]
+    fn root_bundle_charges_only_accepted_der_and_stops_at_limit() {
+        let der = crate::test_cert::self_signed_localhost_now().cert_der;
+        let mut roots = RootCertStore::empty();
+        assert_eq!(roots.remaining_der, blaze_core::trust::MOST_FILE);
+        // Exercise the last certificate without building a full-sized bundle.
+        roots.remaining_der = u64::try_from(der.len()).unwrap();
+        assert!(roots.add_der(b"invalid").is_err());
+        assert!(roots.add_der(&der).is_ok());
+        assert_eq!(roots.remaining_der, 0);
+        let stored = roots.bytes.len();
+        assert!(matches!(
+            roots.add_der(&der),
+            Err(RootError::Certificate(X509Error::RootStoreFull))
+        ));
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots.bytes.len(), stored);
+    }
 }

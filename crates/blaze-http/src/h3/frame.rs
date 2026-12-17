@@ -74,6 +74,8 @@ pub(crate) mod code {
     pub(crate) const H3_REQUEST_CANCELLED: u64 = 0x10c;
     pub(crate) const H3_MESSAGE_ERROR: u64 = 0x10e;
     pub(crate) const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
+    pub(crate) const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
+    pub(crate) const QPACK_DECODER_STREAM_ERROR: u64 = 0x202;
     pub(crate) const H3_DATAGRAM_ERROR: u64 = 0x33;
     pub(crate) const WEBTRANSPORT_BUFFERED_STREAM_REJECTED: u64 = 0x3994_bd84;
     pub(crate) const WEBTRANSPORT_SESSION_GONE: u64 = 0x170d_7b68;

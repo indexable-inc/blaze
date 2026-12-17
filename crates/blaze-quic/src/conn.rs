@@ -299,8 +299,10 @@ impl<'a> CryptoRecv<'a> {
         } else {
             (offset, data)
         };
+        let mut available = MAX_REASSEMBLY_CHUNKS.saturating_sub(self.chunks.len());
         insert_disjoint_chunk(
             &mut self.chunks,
+            &mut available,
             &mut self.buffered_bytes,
             MAX_CRYPTO_BUFFER_BYTES,
             TransportErrorCode::CRYPTO_BUFFER_EXCEEDED,
@@ -339,6 +341,7 @@ impl<'a> CryptoRecv<'a> {
 /// preventing overlapping retransmits from duplicating buffered memory.
 fn insert_disjoint_chunk<'a>(
     chunks: &mut BTreeMap<u64, Buffer<'a, u8>, SharedAlloc<'a>>,
+    available: &mut usize,
     buffered_bytes: &mut usize,
     max_bytes: usize,
     limit_error: TransportErrorCode,
@@ -357,11 +360,10 @@ fn insert_disjoint_chunk<'a>(
         usize::try_from(delta).map_err(TransportFailure::from)
     };
     let mut retained = *buffered_bytes;
-    let available = MAX_REASSEMBLY_CHUNKS.saturating_sub(chunks.len());
     let mut stage = |start: u64, end: u64| {
         let bytes = data.get(relative(start, offset)?..relative(end, offset)?)
             .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-        if to_add.len() >= available {
+        if to_add.len() >= *available {
             return Err(limit_error.into());
         }
         retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
@@ -399,6 +401,7 @@ fn insert_disjoint_chunk<'a>(
         stage(cur, total_end)?;
     }
 
+    let remaining = available.checked_sub(to_add.len()).ok_or(limit_error)?;
     for (committed, &(seg_off, bytes)) in to_add.iter().enumerate() {
         let mut segment = Buffer::new(alloc);
         if let Err(error) = segment.try_extend_from_slice(bytes)
@@ -410,6 +413,7 @@ fn insert_disjoint_chunk<'a>(
             return Err(error.into());
         }
     }
+    *available = remaining;
     *buffered_bytes = retained;
     Ok(())
 }
@@ -687,6 +691,7 @@ impl<'a> RecvStreamState<'a> {
         data: &[u8],
         fin: bool,
         conn_credit: u64,
+        available_chunks: &mut usize,
     ) -> Result<(u64, bool), TransportFailure> {
         let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
         let end = offset.checked_add(len)
@@ -720,6 +725,7 @@ impl<'a> RecvStreamState<'a> {
             let cap = usize::try_from(window.min(MAX_RECEIVE_WINDOW))?;
             insert_disjoint_chunk(
                 &mut self.chunks,
+                available_chunks,
                 &mut self.buffered_bytes,
                 cap,
                 TransportErrorCode::INTERNAL_ERROR,
@@ -735,7 +741,16 @@ impl<'a> RecvStreamState<'a> {
         Ok((delta, !was_readable && self.has_readable()))
     }
 
-    fn take_readable(&mut self, max_len: usize) -> Result<Chunk<'a>, TransportFailure> {
+    fn discard_chunks(&mut self, available: &mut usize) -> Result<(), TransportErrorCode> {
+        *available = available.checked_add(self.chunks.len())
+            .filter(|&n| n <= MAX_REASSEMBLY_CHUNKS)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        self.chunks.clear();
+        self.buffered_bytes = 0;
+        Ok(())
+    }
+
+    fn take_readable(&mut self, max_len: usize, slots: &mut usize) -> Result<Chunk<'a>, TransportFailure> {
         let invalid = TransportErrorCode::INTERNAL_ERROR;
         let (&off, first) = self.chunks.first_key_value().ok_or(invalid)?;
         let skip = usize::try_from(self.read_offset.checked_sub(off).ok_or(invalid)?)?;
@@ -749,7 +764,9 @@ impl<'a> RecvStreamState<'a> {
             chunk.try_extend_from_slice(available.get(..take).ok_or(invalid)?)?;
             chunk
         } else {
+            let released = slots.checked_add(1).filter(|&n| n <= MAX_REASSEMBLY_CHUNKS).ok_or(invalid)?;
             let (_, mut chunk) = self.chunks.pop_first().ok_or(invalid)?;
+            *slots = released;
             if skip > 0 {
                 chunk.as_slice().get(skip..).ok_or(invalid)?;
                 chunk.as_mut_slice().copy_within(skip.., 0);
@@ -992,6 +1009,8 @@ pub struct Connection<'a> {
     pending_streams: BTreeSet<StreamId, SharedAlloc<'a>>,
     send_streams: BTreeMap<StreamId, SendStreamState<'a>, SharedAlloc<'a>>,
     recv_streams: BTreeMap<StreamId, RecvStreamState<'a>, SharedAlloc<'a>>,
+    // Flow control bounds payload bytes. Bound metadata across all streams too.
+    available_stream_chunks: usize,
     next_accept_bidi: u64,
     next_accept_uni: u64,
     pending_controls: VecDeque<RetransmitControl>,
@@ -1247,6 +1266,7 @@ impl<'a> Connection<'a> {
             pending_streams: BTreeSet::new_in(alloc),
             send_streams: BTreeMap::new_in(alloc),
             recv_streams: BTreeMap::new_in(alloc),
+            available_stream_chunks: MAX_REASSEMBLY_CHUNKS,
             next_accept_bidi: 0,
             next_accept_uni: 0,
             pending_controls: VecDeque::new(),
@@ -1793,9 +1813,10 @@ impl<'a> Connection<'a> {
             return None;
         }
         if let CloseState::Closing { ref mut next, ref mut rx_count, .. } = self.close_state {
-            if matches!(inspect_packet(datagram, self.local_cid.len()), Ok(PacketHeader::Long {
-                version: QUIC_VERSION_1, ty: LongPacketType::Retry, ..
-            })) {
+            if matches!(inspect_packet(datagram, self.local_cid.len()),
+                Ok(PacketHeader::Long { version: 0, .. }
+                    | PacketHeader::Long { version: QUIC_VERSION_1, ty: LongPacketType::Retry, .. }))
+            {
                 return None;
             }
             // Rate-limit CONNECTION_CLOSE replies exponentially (RFC 9000 §10.2.1).
@@ -1820,6 +1841,26 @@ impl<'a> Connection<'a> {
             };
             // Every coalesced packet in the datagram MUST address this connection's CID.
             if !self.cid_matches_local(&dcid, &hdr) {
+                break;
+            }
+            if let PacketHeader::Long { version: 0, scid, pn_offset, .. } = hdr {
+                // RFC 9000 §§6.2, 12.2. Only a standalone response to our
+                // first flight can negotiate a version. inspect_packet has
+                // already checked the list is nonempty and a multiple of four.
+                if self.side == Side::Client
+                    && slice.len() == datagram.len()
+                    && self.spaces.first().is_some_and(|space| space.next_pn != 0)
+                    && !self.has_authenticated_pkt
+                    && self.retry.is_none()
+                    && scid == self.orig_dcid
+                    && slice.get(pn_offset..).is_some_and(|versions| {
+                        !versions.chunks_exact(4).any(|v| v == QUIC_VERSION_1.to_be_bytes())
+                    })
+                {
+                    self.close_state = CloseState::Drained;
+                    self.emit_lost(ConnectionError::VersionMismatch);
+                    self.queue_endpoint_event(EndpointEvent::Drained);
+                }
                 break;
             }
             if let PacketHeader::Long {
@@ -1855,22 +1896,6 @@ impl<'a> Connection<'a> {
 
             match hdr {
                 PacketHeader::Long { ty, version, scid, pn_offset, .. } => {
-                    if version == 0 {
-                        // Version Negotiation packet (RFC 9000 §17.2.1): ignore once any packet authenticated.
-                        if self.side == Side::Client
-                            && !self.has_authenticated_pkt
-                            && self.retry.is_none()
-                            && scid == self.orig_dcid
-                            && packet.get(pn_offset..).is_some_and(|versions| {
-                                !versions.chunks_exact(4).any(|v| v == QUIC_VERSION_1.to_be_bytes())
-                            })
-                        {
-                            self.close_state = CloseState::Drained;
-                            self.emit_lost(ConnectionError::VersionMismatch);
-                            self.queue_endpoint_event(EndpointEvent::Drained);
-                        }
-                        break;
-                    }
                     if version != QUIC_VERSION_1 {
                         // Ignore unknown versions without terminating an established/unvalidated connection.
                         continue;
@@ -2692,6 +2717,14 @@ impl<'a> Connection<'a> {
                 self.pending_streams.retain(|id| id.initiator() != side);
                 self.send_streams.retain(|id, _| id.initiator() != side);
                 self.recv_streams.retain(|id, _| id.initiator() != side);
+                let Some(available) = self.recv_streams.iter().try_fold(
+                    MAX_REASSEMBLY_CHUNKS,
+                    |slots, (_, stream)| slots.checked_sub(stream.chunks.len()),
+                ) else {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"stream chunk accounting");
+                    return;
+                };
+                self.available_stream_chunks = available;
                 // Rotate the original queue once. Each kept control reuses its vacated slot.
                 for _ in 0..self.pending_controls.len() {
                     let Some(control) = self.pending_controls.pop_front() else { break };
@@ -3085,7 +3118,7 @@ impl<'a> Connection<'a> {
         self.ensure_peer_stream(id)?;
         let st = self.recv_streams.get_mut(&id).ok_or(TransportErrorCode::STREAM_STATE_ERROR)?;
         let credit = self.local_max_data.saturating_sub(self.total_recv_data);
-        let (delta, readable) = st.insert(offset, data, fin, credit)?;
+        let (delta, readable) = st.insert(offset, data, fin, credit, &mut self.available_stream_chunks)?;
         self.total_recv_data = self.total_recv_data.checked_add(delta)
             .ok_or(TransportErrorCode::FLOW_CONTROL_ERROR)?;
         if st.stopped_code.is_some() {
@@ -3131,8 +3164,7 @@ impl<'a> Connection<'a> {
             let discarded_credit = final_size.saturating_sub(st.read_offset);
             st.read_offset = final_size;
             st.reset_code = Some(error_code);
-            st.chunks.clear();
-            st.buffered_bytes = 0;
+            st.discard_chunks(&mut self.available_stream_chunks)?;
             if st.stopped_code.is_none() {
                 self.queue_event(Event::Stream(StreamEvent::Readable { id }));
             }
@@ -4054,10 +4086,12 @@ impl<'c, 'a> RecvStream<'c, 'a> {
             return Err(ClosedStream);
         }
         let discarded = st.highest_recv.checked_sub(st.read_offset).ok_or(ClosedStream)?;
+        if let Err(error) = st.discard_chunks(&mut self.conn.available_stream_chunks) {
+            self.conn.close_transport(self.conn.last_activity, error, b"stream chunk accounting");
+            return Err(ClosedStream);
+        }
         st.stopped_code = Some(error_code);
         st.read_offset = st.highest_recv;
-        st.chunks.clear();
-        st.buffered_bytes = 0;
         if discarded > 0 {
             self.conn.maybe_replenish_conn_window(discarded);
         }
@@ -4099,7 +4133,7 @@ impl<'a> Chunks<'_, 'a> {
         if max_len == 0 || !st.has_readable() {
             return Err(ReadError::Blocked);
         }
-        st.take_readable(max_len).map(Some).map_err(|error| {
+        st.take_readable(max_len, &mut self.conn.available_stream_chunks).map(Some).map_err(|error| {
             // A failed copy cannot generate another readability edge. Wake via ConnectionLost.
             self.conn.close_transport(self.conn.last_activity, error, b"stream read buffer");
             ReadError::Blocked
@@ -4243,6 +4277,51 @@ fn tls_error_code(err: TlsError, side: Side, level: QuicEncryptionLevel) -> Tran
         TlsError::ConnectionClosed | TlsError::BufferFull => AlertDescription::InternalError,
     };
     TransportErrorCode::crypto(alert.to_u8())
+}
+
+#[test]
+fn stream_reassembly_slots_are_shared_and_released_once() {
+    let alloc = blaze_own::testing::heap().shared();
+    let mut first = RecvStreamState::new(16, alloc);
+    let mut second = RecvStreamState::new(16, alloc);
+    let mut slots = 2;
+    assert_eq!(first.insert(0, b"ab", false, 16, &mut slots), Ok((2, true)));
+    assert_eq!(second.insert(1, b"y", false, 14, &mut slots), Ok((2, false)));
+    assert_eq!(slots, 0);
+    assert_eq!(second.insert(1, b"y", false, 12, &mut slots), Ok((0, false)));
+    assert_eq!(first.take_readable(1, &mut slots).unwrap().bytes.as_slice(), b"a");
+    assert_eq!(slots, 0);
+    assert_eq!(first.take_readable(1, &mut slots).unwrap().bytes.as_slice(), b"b");
+    assert_eq!(slots, 1);
+    // Two holes need two slots. Failing to stage the second commits neither.
+    assert!(second.insert(0, b"xyz", true, 12, &mut slots).is_err());
+    assert_eq!(second.final_size, None);
+    assert_eq!(second.buffered_bytes, 1);
+    assert_eq!(slots, 1);
+    assert_eq!(second.insert(0, b"x", false, 12, &mut slots), Ok((0, true)));
+    assert_eq!(slots, 0);
+    second.discard_chunks(&mut slots).unwrap();
+    second.discard_chunks(&mut slots).unwrap();
+    assert_eq!(slots, 2);
+}
+
+#[test]
+fn receive_credit_stops_at_the_varint_limit() {
+    let alloc = blaze_own::testing::heap().shared();
+    let mut stream = RecvStreamState::new(16, alloc);
+    let mut slots = 1;
+    stream.read_offset = crate::VARINT_MAX - 1;
+    stream.highest_recv = stream.read_offset;
+    stream.max_stream_data = stream.read_offset;
+    assert_eq!(stream.maybe_replenish_window(), Some(crate::VARINT_MAX));
+    assert_eq!(stream.maybe_replenish_window(), None);
+    assert_eq!(stream.insert(crate::VARINT_MAX, b"x", true, 1, &mut slots),
+        Err(TransportErrorCode::FRAME_ENCODING_ERROR.into()));
+    let offset = stream.read_offset;
+    assert_eq!(stream.insert(offset, b"x", true, 0, &mut slots),
+        Err(TransportErrorCode::FLOW_CONTROL_ERROR.into()));
+    assert_eq!(stream.insert(offset, b"x", true, 1, &mut slots), Ok((1, true)));
+    assert_eq!(stream.final_size, Some(crate::VARINT_MAX));
 }
 
 #[test]

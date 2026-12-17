@@ -437,3 +437,26 @@ impl<'a> Endpoint<'a> {
         }
     }
 }
+
+#[test]
+fn initial_refusal_spends_amplification_budget_once() {
+    let alloc = blaze_own::testing::heap().shared();
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, [7; 32], alloc);
+    let remote = SocketAddr::from(([127, 0, 0, 1], 4433));
+    // A syntactically valid Initial envelope suffices to exercise refusal
+    // before authentication. Its 18-byte header leaves 1182 packet bytes.
+    let header = [0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x44, 0x9e];
+    let mut packet = [0; 1200];
+    packet.get_mut(..header.len()).unwrap().copy_from_slice(&header);
+    let Some(DatagramEvent::NewConnection(incoming)) = endpoint.handle(Duration::ZERO, remote, &packet)
+    else {
+        panic!("expected an unrouted Initial");
+    };
+    assert_eq!(incoming.refusal_budget.get(), Some(3600));
+    let mut output = Buffer::new(alloc);
+    let tx = endpoint.refuse(&incoming, &mut output);
+    assert!((1..=3600).contains(&tx.size));
+    assert_eq!(output.len(), tx.size);
+    assert_eq!(endpoint.refuse(&incoming, &mut output).size, 0);
+    assert_eq!(output.len(), tx.size);
+}

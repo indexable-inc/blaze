@@ -141,6 +141,18 @@
         "crates/blaze-quic/src/types.rs",
         "crates/blaze-quic/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H462",
+      "summary": "Bound ACK decoding and connection-wide stream reassembly, filter premature and coalesced Version Negotiation, and redact frame, datagram and ticket nonce diagnostics.",
+      "mechanism": "Bound ACK and ACK_ECN ranges by available packet bytes and packet numbers and share 65536 receive chunks across streams. Restore slots on consumption, discard or early-data rollback. Require a standalone negotiation response after sending an Initial. Cover echoed versions, refusal amplification credit, flow limits and redaction.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/tests.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],

@@ -83,6 +83,10 @@ pub(crate) const EXT_EARLY_DATA: u16 = 0x002A;
 pub(crate) const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
 pub(crate) const EXT_COOKIE: u16 = 0x002C;
 pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002D;
+pub(crate) const EXT_CERTIFICATE_AUTHORITIES: u16 = 47;
+pub(crate) const EXT_OID_FILTERS: u16 = 48;
+pub(crate) const EXT_POST_HANDSHAKE_AUTH: u16 = 49;
+pub(crate) const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
 pub(crate) const EXT_KEY_SHARE: u16 = 0x0033;
 pub(crate) const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 
@@ -585,6 +589,84 @@ impl SeenExtensions {
     }
 }
 
+/// Neither client offers any extension requesting a CertificateEntry response.
+pub(crate) fn check_certificate_extensions(exts: &[u8]) -> Result<(), HandshakeError> {
+    let mut r = Reader::new(exts);
+    if r.is_empty() {
+        return Ok(());
+    }
+    let ty = r.read_u16("CertificateEntry extension type")?;
+    let _data = r.read_vec_u16("CertificateEntry extension data")?;
+    Err(HandshakeError::UnexpectedExtension(ty))
+}
+
+/// RFC 8446 §4.2. Unknown request extensions can be ignored, but recognized
+/// extensions are only legal in the messages that define them.
+fn hello_extension(ty: u16) -> bool {
+    matches!(
+        ty,
+        EXT_SERVER_NAME | EXT_SUPPORTED_GROUPS | EXT_ALPN | EXT_PRE_SHARED_KEY
+            | EXT_SUPPORTED_VERSIONS | EXT_COOKIE | EXT_PSK_KEY_EXCHANGE_MODES
+            | EXT_POST_HANDSHAKE_AUTH | EXT_KEY_SHARE | EXT_QUIC_TRANSPORT_PARAMETERS
+            | 1 | 14 | 15 | 19 | 20 | 21 // MFL, SRTP, heartbeat, certificate types, padding
+    )
+}
+
+/// Track the entire u16 code space in one pass, including unknown values.
+pub(crate) fn mark_codepoint(
+    seen: &mut [u8; 65536 / 8],
+    code: u16,
+    duplicate: HandshakeError,
+) -> Result<(), HandshakeError> {
+    let slot = seen.get_mut(usize::from(code >> 3)).ok_or(duplicate)?;
+    let bit = 1u8.checked_shl(u32::from(code & 7)).ok_or(duplicate)?;
+    if *slot & bit != 0 {
+        return Err(duplicate);
+    }
+    *slot |= bit;
+    Ok(())
+}
+
+pub(crate) fn ticket_early_data(exts: &[u8]) -> Result<Option<u32>, HandshakeError> {
+    let mut r = Reader::new(exts);
+    let mut seen = [0u8; 65536 / 8];
+    let mut limit = None;
+    while !r.is_empty() {
+        let ty = r.read_u16("NewSessionTicket extension type")?;
+        let data = r.read_vec_u16("NewSessionTicket extension data")?;
+        mark_codepoint(&mut seen, ty, HandshakeError::UnexpectedExtension(ty))?;
+        match ty {
+            EXT_EARLY_DATA => {
+                let mut value = Reader::new(data);
+                limit = Some(value.read_u32("NewSessionTicket early_data")?);
+                value.expect_empty("NewSessionTicket early_data trailing")?;
+            }
+            EXT_SIGNATURE_ALGORITHMS | EXT_SIGNATURE_ALGORITHMS_CERT
+            | EXT_CERTIFICATE_AUTHORITIES | EXT_OID_FILTERS | 5 | 18 => {
+                return Err(HandshakeError::UnexpectedExtension(ty));
+            }
+            other if hello_extension(other) => return Err(HandshakeError::UnexpectedExtension(ty)),
+            _unknown => {}
+        }
+    }
+    Ok(limit)
+}
+
+pub(crate) fn validate_authorities(data: &[u8]) -> Result<(), HandshakeError> {
+    let mut r = Reader::new(data);
+    let mut names = Reader::new(r.read_vec_u16("certificate_authorities")?);
+    r.expect_empty("certificate_authorities trailing")?;
+    if names.is_empty() {
+        return Err(HandshakeError::MalformedMessage("empty certificate_authorities"));
+    }
+    while !names.is_empty() {
+        if names.read_vec_u16("distinguished name")?.is_empty() {
+            return Err(HandshakeError::MalformedMessage("empty distinguished name"));
+        }
+    }
+    Ok(())
+}
+
 /// RFC 8446 §4.1.3 forbids either downgrade marker in a TLS 1.3 ServerHello.
 pub(crate) fn check_downgrade_sentinel(random: &[u8]) -> Result<(), HandshakeError> {
     if random.len() != 32 {
@@ -597,7 +679,7 @@ pub(crate) fn check_downgrade_sentinel(random: &[u8]) -> Result<(), HandshakeErr
 }
 
 /// Validate an extension containing a single non-empty vector of u16 codepoints.
-fn validate_codepoints(data: &[u8], what: &'static str) -> Result<(), HandshakeError> {
+pub(crate) fn validate_codepoints(data: &[u8], what: &'static str) -> Result<(), HandshakeError> {
     let mut r = Reader::new(data);
     let list = r.read_vec_u16(what)?;
     if list.len() < 2 || list.len() % 2 != 0 {
@@ -616,14 +698,6 @@ pub(crate) enum Phase {
     ExpectCertificateVerify,
     ExpectServerFinished,
     Connected,
-}
-
-/// Result of processing one complete handshake message.
-pub(crate) struct HandshakeStep {
-    /// Whether encryption boundary changed (requires empty reassembly buffer per RFC 8446 §5.1).
-    pub key_change_boundary: bool,
-    /// Optional bytes to emit directly onto the wire (e.g. ClientHello2, middlebox CCS, Client Finished, KeyUpdate).
-    pub emit_len: usize,
 }
 
 /// Complete sans-IO TLS 1.3 client handshake + key-schedule state.
@@ -929,7 +1003,7 @@ impl HandshakeMachine {
         Ok(w.written().len())
     }
 
-    /// Process one complete handshake message (`raw_msg = type(1) || len(3) || body`).
+    /// Process one complete handshake message and return the number of bytes emitted.
     pub(crate) fn handle_message(
         &mut self,
         raw_msg: &[u8],
@@ -938,7 +1012,7 @@ impl HandshakeMachine {
         recv_cipher: &mut Option<RecordCipher>,
         max_plaintext: usize,
         wire_out: &mut [u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut header = Reader::new(raw_msg);
         let msg_type = header.read_u8("handshake header")?;
         let body = header.read_vec_u24("handshake header")?;
@@ -1024,7 +1098,7 @@ impl HandshakeMachine {
         send_cipher: &mut Option<RecordCipher>,
         recv_cipher: &mut Option<RecordCipher>,
         wire_out: &mut [u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let legacy_version = r.read_u16("ServerHello.legacy_version")?;
         if legacy_version != LEGACY_VERSION_TLS12 {
@@ -1160,7 +1234,7 @@ impl HandshakeMachine {
         self.server_hs_secret = Some(server_hs);
         self.phase = Phase::ExpectEncryptedExtensions;
 
-        Ok(HandshakeStep { key_change_boundary: true, emit_len: 0 })
+        Ok(0)
     }
 
     fn handle_hello_retry_request(
@@ -1170,7 +1244,7 @@ impl HandshakeMachine {
         key_share_ext: Option<&[u8]>,
         cookie_ext: Option<&[u8]>,
         wire_out: &mut [u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         if self.hrr_received {
             return Err(HandshakeError::SecondHelloRetryRequest.into());
         }
@@ -1249,7 +1323,7 @@ impl HandshakeMachine {
         )?;
         pos = pos.checked_add(rec_len).ok_or(HandshakeError::BufferTooSmall)?;
 
-        Ok(HandshakeStep { key_change_boundary: true, emit_len: pos })
+        Ok(pos)
     }
 
     fn generate_hrr_key_share(
@@ -1336,7 +1410,7 @@ impl HandshakeMachine {
         &mut self,
         raw_msg: &[u8],
         body: &[u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let exts = r.read_vec_u16("EncryptedExtensions.extensions")?;
         r.expect_empty("EncryptedExtensions trailing")?;
@@ -1388,14 +1462,14 @@ impl HandshakeMachine {
 
         self.transcript.update(raw_msg);
         self.phase = Phase::ExpectCertificateOrRequest;
-        Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
+        Ok(0)
     }
 
     fn handle_certificate_request(
         &mut self,
         raw_msg: &[u8],
         body: &[u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let ctx = r.read_vec_u8("CertificateRequest.context")?;
         if !ctx.is_empty() {
@@ -1410,8 +1484,26 @@ impl HandshakeMachine {
             let ty = er.read_u16("CertificateRequest extension type")?;
             let data = er.read_vec_u16("CertificateRequest extension data")?;
             seen.insert(ty, "too many CertificateRequest extensions")?;
-            if ty == EXT_SIGNATURE_ALGORITHMS {
-                validate_codepoints(data, "signature_algorithms")?;
+            match ty {
+                EXT_SIGNATURE_ALGORITHMS | EXT_SIGNATURE_ALGORITHMS_CERT => {
+                    validate_codepoints(data, "signature_algorithms")?;
+                }
+                EXT_CERTIFICATE_AUTHORITIES => validate_authorities(data)?,
+                EXT_OID_FILTERS => {
+                    let mut fields = Reader::new(data);
+                    let mut filters = Reader::new(fields.read_vec_u16("oid_filters")?);
+                    fields.expect_empty("oid_filters trailing")?;
+                    while !filters.is_empty() {
+                        if filters.read_vec_u8("filter OID")?.is_empty() {
+                            return Err(HandshakeError::MalformedMessage("empty filter OID").into());
+                        }
+                        let _values = filters.read_vec_u16("filter values")?;
+                    }
+                }
+                other if other == EXT_EARLY_DATA || hello_extension(other) => {
+                    return Err(HandshakeError::UnexpectedExtension(other).into());
+                }
+                _unknown => {}
             }
         }
         if !seen.contains(EXT_SIGNATURE_ALGORITHMS) {
@@ -1421,7 +1513,7 @@ impl HandshakeMachine {
         self.cert_requested = true;
         self.transcript.update(raw_msg);
         self.phase = Phase::ExpectCertificate;
-        Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
+        Ok(0)
     }
 
     fn handle_certificate(
@@ -1429,7 +1521,7 @@ impl HandshakeMachine {
         raw_msg: &[u8],
         body: &[u8],
         verifier: &dyn CertVerifier,
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let ctx = r.read_vec_u8("Certificate.request_context")?;
         // RFC 8446 §4.4.2: server Certificate MUST have empty certificate_request_context.
@@ -1448,7 +1540,7 @@ impl HandshakeMachine {
 
         while !lr.is_empty() {
             let cert_data = lr.read_vec_u24("CertificateEntry.cert_data")?;
-            let _cert_exts = lr.read_vec_u16("CertificateEntry.extensions")?;
+            check_certificate_extensions(lr.read_vec_u16("CertificateEntry.extensions")?)?;
             if cert_data.is_empty() {
                 return Err(HandshakeError::MalformedMessage("empty CertificateEntry").into());
             }
@@ -1471,14 +1563,14 @@ impl HandshakeMachine {
         self.leaf_public_key = Some(verified_leaf_pk);
         self.transcript.update(raw_msg);
         self.phase = Phase::ExpectCertificateVerify;
-        Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
+        Ok(0)
     }
 
     fn handle_certificate_verify(
         &mut self,
         raw_msg: &[u8],
         body: &[u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let scheme_code = r.read_u16("CertificateVerify.algorithm")?;
         let sig = r.read_vec_u16("CertificateVerify.signature")?;
@@ -1505,7 +1597,7 @@ impl HandshakeMachine {
         self.leaf_public_key = None;
         self.transcript.update(raw_msg);
         self.phase = Phase::ExpectServerFinished;
-        Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
+        Ok(0)
     }
 
     fn handle_server_finished(
@@ -1516,7 +1608,7 @@ impl HandshakeMachine {
         recv_cipher: &mut Option<RecordCipher>,
         max_plaintext: usize,
         wire_out: &mut [u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         let suite = self
             .negotiated_suite
             .ok_or(HandshakeError::MalformedMessage("missing suite"))?;
@@ -1606,7 +1698,7 @@ impl HandshakeMachine {
         self.server_app_secret = Some(server_app);
         self.phase = Phase::Connected;
 
-        Ok(HandshakeStep { key_change_boundary: true, emit_len: pos })
+        Ok(pos)
     }
 
     fn handle_post_handshake(
@@ -1617,7 +1709,7 @@ impl HandshakeMachine {
         recv_cipher: &mut Option<RecordCipher>,
         max_plaintext: usize,
         wire_out: &mut [u8],
-    ) -> Result<HandshakeStep, TlsError> {
+    ) -> Result<usize, TlsError> {
         match msg_type {
             HT_NEW_SESSION_TICKET => {
                 // Validate framing strictly and ignore ticket (stateless 1-RTT client).
@@ -1625,10 +1717,12 @@ impl HandshakeMachine {
                 let _lifetime = r.read_exact(4, "NewSessionTicket.lifetime")?;
                 let _age_add = r.read_exact(4, "NewSessionTicket.age_add")?;
                 let _nonce = r.read_vec_u8("NewSessionTicket.nonce")?;
-                let _ticket = r.read_vec_u16("NewSessionTicket.ticket")?;
-                let _exts = r.read_vec_u16("NewSessionTicket.extensions")?;
+                if r.read_vec_u16("NewSessionTicket.ticket")?.is_empty() {
+                    return Err(HandshakeError::MalformedMessage("empty NewSessionTicket ticket").into());
+                }
+                let _early_data = ticket_early_data(r.read_vec_u16("NewSessionTicket.extensions")?)?;
                 r.expect_empty("NewSessionTicket trailing")?;
-                Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
+                Ok(0)
             }
             HT_KEY_UPDATE => {
                 // RFC 8446 §4.6.3 KeyUpdate: 1 byte (0 = update_not_requested, 1 = update_requested).
@@ -1673,7 +1767,7 @@ impl HandshakeMachine {
                     *send_cipher = Some(RecordCipher::from_traffic_secret(suite, &next_client));
                     self.client_app_secret = Some(next_client);
                 }
-                Ok(HandshakeStep { key_change_boundary: true, emit_len })
+                Ok(emit_len)
             }
             other => Err(HandshakeError::UnexpectedMessage {
                 expected: "NewSessionTicket or KeyUpdate",
