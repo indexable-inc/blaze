@@ -1700,7 +1700,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
             let env_mark = self.envs.len();
             let seen_mark = self.impl_seen.len();
-            let depth = u32::try_from(seen_len).map_err(|_| self.malformed(s.ty, Bad::StepBound))?;
+            let depth = blaze_own::blaze_int::len32(seen_len).map_err(|cause| self.malformed(s.ty, Bad::Narrowed(cause)))?;
             match self.normalize(s, n, depth) {
                 Ok(next) => {
                     (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
@@ -1796,7 +1796,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             for k in 1..kids.len() {
                 let (arg, r) = self.kid(s, &kids, rem, k)?;
                 rem = r;
-                let index = usize::try_from(k).map_err(|_| self.malformed(arg.ty, Bad::StepBound))?;
+                let index = usize::try_from(k).map_err(|cause| self.malformed(arg.ty, Bad::Index { value: k, cause }))?;
                 let Some(slot) = norm_args.get_mut(index) else { continue };
                 let Resolved::Side(arg_s) = self.resolve(arg)? else { continue };
                 let (n, changed) = self.try_normalize_subject_flag(arg_s, depth)?;
@@ -4025,7 +4025,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             for k in 1..last {
                 let (arg, r) = self.kid(proj, &kids, rem, k)?;
                 rem = r;
-                let index = usize::try_from(k).map_err(|_| self.malformed(arg.ty, Bad::StepBound))?;
+                let index = usize::try_from(k).map_err(|cause| self.malformed(arg.ty, Bad::Index { value: k, cause }))?;
                 let Some(slot) = norm_args.get_mut(index) else { continue };
                 let Resolved::Side(arg_s) = self.resolve(arg)? else { continue };
                 let (n, changed) = self.try_normalize_subject_flag(arg_s, 0)?;
@@ -4127,7 +4127,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     Resolved::Side(s) => {
                         let (n, changed) = self.try_normalize_subject_flag(s, 0)?;
                         if changed {
-                            let index = usize::try_from(k).map_err(|_| self.malformed(arg.ty, Bad::StepBound))?;
+                            let index = usize::try_from(k).map_err(|cause| self.malformed(arg.ty, Bad::Index { value: k, cause }))?;
                             if let Some(slot) = norm_args.get_mut(index) {
                                 *slot = Some(n);
                             }
@@ -4149,7 +4149,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 for k in 1..kids.len() {
                     let (raw_arg, r) = self.kid(trait_ref, &kids, irest, k)?;
                     irest = r;
-                    let index = usize::try_from(k).map_err(|_| self.malformed(raw_arg.ty, Bad::StepBound))?;
+                    let index = usize::try_from(k).map_err(|cause| self.malformed(raw_arg.ty, Bad::Index { value: k, cause }))?;
                     let arg = match norm_args.get(index).copied().flatten() {
                         Some(n) => n,
                         None => match self.resolve(raw_arg)? {
@@ -4318,7 +4318,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let mut fn_ex_len = 0usize;
                 let mut early = 0u32;
                 for i in 0..params.count() {
-                    let is_late = params.is_late(i).map_err(|_| self.malformed(node, Bad::LifetimePast { index: i }))?;
+                    let is_late = params.is_late(i).map_err(|cause| self.malformed(node, Bad::LifetimeRead { index: i, cause }))?;
                     // Portable FnDef columns have zero own slots (region_arity).
                     // A body column can supply early arguments; otherwise this
                     // instantiation must solve them together with the predicates.
@@ -5894,7 +5894,7 @@ pub(crate) fn prove_operator_impl<'c, 'k: 'c, A: Allocator + Copy>(
     let PNode::ExTrait(trait_, _) = w.node(header)? else { return Err(w.malformed(ty, Bad::NotOfKind)) };
     w.fits(header)?;
     let kids = w.kids_of(header)?;
-    let alias = u32::try_from(args.len()).map_err(|_| w.malformed(ty, Bad::StepBound))?;
+    let alias = blaze_own::blaze_int::len32(args.len()).map_err(|cause| w.malformed(ty, Bad::Narrowed(cause)))?;
     if w.own(header)? != SlotCount::ZERO {
         return Err(w.malformed(ty, Bad::NotOfKind));
     }

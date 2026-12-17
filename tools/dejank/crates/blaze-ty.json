@@ -79,6 +79,19 @@
         "crates/blaze-ty/src/unsafe_cap.rs",
         "crates/blaze-ty/src/view_ty.rs"
       ]
+    },
+    {
+      "lane": "H566c",
+      "severity": "P2",
+      "summary": "Preserve literal decoding causes and make transmute sizes infallible by construction.",
+      "mechanism": "LiteralUnionError carries Utf8Error and ParseIntError and loses Copy. LayoutByteMap constructors bound the private byte vector by MAX_LAYOUT_BYTES (65,536). Its length always fits u32, so check_safe_transmute compares sizes directly. Exact reference members inject without retagging their referents. Tag bounds report member counts. Index tests read checked words and the quantization oracle reports the conversion cause. Static review only.",
+      "files": [
+        "crates/blaze-ty/src/impl_index.rs",
+        "crates/blaze-ty/src/lit_union.rs",
+        "crates/blaze-ty/src/pod_ty.rs",
+        "crates/blaze-ty/src/quant_ty.rs",
+        "crates/blaze-ty/src/union_ty.rs"
+      ]
     }
   ],
   "open": [
@@ -132,15 +145,6 @@
         "crates/blaze-ty/src/union_ty.rs"
       ],
       "blocked_by": "crates/blaze-typeck/src/infer/terms.rs:903 passes &mut self.goals to take_goals. crates/blaze-typeck/src/rules/unsafe_contracts.rs:499–501 accepts &SafetyContract<A> in discharge_safety_contract. crates/blaze-typeck/src/rules/union_try.rs:57,135 stores TryWidenPlan<Alloc<'a>> and MatchExhaustiveness<Alloc<'a>>. Lines 338, 474 and 490 inspect RemapTags and MissingMembers as slices."
-    },
-    {
-      "severity": "P2",
-      "summary": "Public unit errors still collapse invalid UTF-8 and integer parsing into LiteralUnionError::InvalidWireValue and unrepresentable layout sizes into TransmuteViolation::UnsizedOrOpaque.",
-      "files": [
-        "crates/blaze-ty/src/lit_union.rs",
-        "crates/blaze-ty/src/pod_ty.rs"
-      ],
-      "blocked_by": "Retaining detailed causes requires changing the public error variants."
     }
   ],
   "placement": {
@@ -149,6 +153,9 @@
     "notes": "Cohesive type representation, inference, unification, layout/domain type rules, and reflection descriptors shared across typeck, effects, consteval, bootstrap, and ladder."
   },
   "conclusions": [
+    "H566c Round 8 distinguishes restricted scalar ranges from NonZero. Both overlap walks return UnionError::StepLimitExceeded when the shared step budget runs out. Static review only.",
+    "H566c Round 6 makes union construction and tag remapping for question-mark widening fallible. UnionError::AllocationRefused preserves the allocator's failure reason. Static review only.",
+    "H566c Added explicit PtrBytes and TargetLayout in layout.rs and re-exported both in lib.rs. blaze-typeck POD layout uses the target pointer width. Pattern domains still use host width. After exact membership checks, plan_try_widen reports RefCannotWiden only when a destination reference of matching mutability would require widening the pointee into a union. Unrelated references report NotSubset. Static review only.",
     "H557 Paired type storage and scratch buffers with allocator teardown, including pending SoA work during unwinding. Replaced unwrap and expect calls and glob imports in tests and examples.",
     "Full core and domain type-system hardening cleared all P0/P1 handle, rollback, memoization, layout, pattern, region, union, and capability defects (#3922).",
     "Cross-crate seam audit in #3944 confirmed alignment bounds, discriminants/niches, and Tuple #7 syscall bitmasks match blaze-code, blaze-whole-opt, and blaze-sys with zero mismatches.",

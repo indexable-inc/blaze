@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SwallowedErrorCause,
     name: "swallowed-error-cause",
     lint: "swallowed_error_cause",
-    version: 5,
+    version: 47,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -30,17 +30,23 @@ pub(crate) const RULE: Module = Module {
 pub(crate) fn err_arm<'u>(
     v: &View<'u, '_>, i: usize, brace: Option<usize>, bindings: &mut Bindings<'u>,
 ) using alloc: Alloc<'_> {
-    let Some(name) = v.path_ident(i + 2) else { return };
-    if !v.punct(i + 1, b'(')
-        || !v.punct(i + 3, b')')
-        || !v.pair(i + 4, b'=', b'>')
+    if !v.punct(i + 1, b'(') {
+        return;
+    }
+    let mut binding = i + 2;
+    binding += usize::from(v.is_ident(binding, "ref"));
+    binding += usize::from(v.is_ident(binding, "mut"));
+    let Some(name) = v.path_ident(binding) else { return };
+    let pattern_end = binding + 1 + usize::from(v.punct(binding + 1, b','));
+    if !v.punct(pattern_end, b')')
+        || !v.pair(pattern_end + 1, b'=', b'>')
         // A bare upper-case path can be a constant pattern, not a binding.
-        || !name.starts_with('_') && !name.chars().next().is_some_and(char::is_lowercase)
+        || binding == i + 2 && !name.starts_with('_') && !name.chars().next().is_some_and(char::is_lowercase)
         || in_match_of_not_an_error(v, brace)
     {
         return;
     }
-    let body = i + 6;
+    let body = pattern_end + 3;
     let mut at = body;
     // Accept a direct error expression, an early return, or either inside a block.
     while v.punct(at, b'{') {
@@ -51,17 +57,17 @@ pub(crate) fn err_arm<'u>(
     if v.colons(at) {
         at += 2;
     }
-    while v.ident(at).is_some() && v.colons(at + 1) {
+    while v.path_ident(at).is_some() && v.colons(at + 1) {
         at += 3;
     }
-    if !v.is_ident(at, "Err") || !v.punct(at + 1, b'(') {
+    if v.path_ident(at) != Some("Err") || !v.punct(at + 1, b'(') {
         return;
     }
     let Some(close) = v.closing(at + 1) else { return };
     if returns && matches!(v.kind(close + 1), Some(K::P(b';' | b',' | b'}')))
         || !returns && is_arm_value(v, body, close + 1)
     {
-        bindings.track(name, v.span(i, i + 3), Template::SwallowedErrorCause, 1, at + 2, close);
+        bindings.track(v, binding..binding + 1, v.span(i, pattern_end), Template::SwallowedErrorCause, 1, at + 2, close);
     }
 }
 

@@ -111,12 +111,14 @@ pub(crate) mod writeback;
 #[derive(Clone, Copy)]
 enum AdtMarker {
     Drop(ItemKey),
+    Try(ItemKey),
     NegativeFreeze(ItemKey),
 }
 
 #[derive(Clone, Copy)]
 enum HeaderPolicy {
     Promotion,
+    Exact,
     Pod,
 }
 
@@ -132,7 +134,8 @@ pub(crate) fn has_capture_destructor<W: World>(
 
 /// Explicit impls only. Drop glue in a field says nothing about the ADT's own destructor.
 /// Promotion rejects missing headers and blanket candidates, and propagates malformed
-/// self types. Pod counts only readable, exact nominal matches. Both propagate cold reads.
+/// self types. Exact requires a nominal match and propagates malformed self types.
+/// Pod counts only readable, exact nominal matches. All propagate cold reads.
 fn has_adt_marker<W: World>(
     reads: &mut Reads<'_, '_, W>,
     adt: ItemKey,
@@ -140,7 +143,7 @@ fn has_adt_marker<W: World>(
     policy: HeaderPolicy,
 ) -> Result<bool, Stop> {
     let (tr, positive) = match marker {
-        AdtMarker::Drop(tr) => (tr, true),
+        AdtMarker::Drop(tr) | AdtMarker::Try(tr) => (tr, true),
         AdtMarker::NegativeFreeze(tr) => (tr, false),
     };
     for &imp in reads.impls_of(tr, Shape::Adt(adt))? {
@@ -156,7 +159,7 @@ fn has_adt_marker<W: World>(
         match h.types.node(h.self_ty) {
             Ok(PNode::Adt(k, _)) if k == adt => return Ok(true),
             Ok(PNode::Param(_)) if matches!(policy, HeaderPolicy::Promotion) => return Ok(true),
-            Err(e) if matches!(policy, HeaderPolicy::Promotion) => return Err(e.into()),
+            Err(e) if matches!(policy, HeaderPolicy::Promotion | HeaderPolicy::Exact) => return Err(e.into()),
             Ok(_) | Err(_) => {}
         }
     }

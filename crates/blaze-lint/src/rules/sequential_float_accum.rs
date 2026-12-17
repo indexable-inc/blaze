@@ -25,7 +25,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 4,
+    version: 14,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",

@@ -315,6 +315,7 @@ pub enum ComptimeTypeError {
     ExpectedStructResult { expr: TextHead<64> },
     /// Direct ZIR slab registration failed.
     ZirRegistrationFailed,
+    ZirItemIndex(blaze_own::blaze_int::Narrowed),
     ZirLowering { operation: &'static str, reason: TextHead<96> },
     /// Invalid descriptor, inconsistent call identity, or refused storage.
     Air(SynthTypeError),
@@ -395,6 +396,7 @@ impl fmt::Display for ComptimeTypeError {
             Self::ZirRegistrationFailed => {
                 f.write_str("failed to register comptime-synthesized item directly into ZIR")
             }
+            Self::ZirItemIndex(cause) => write!(f, "invalid ZIR item index: {cause}"),
             Self::Air(reason) => write!(f, "comptime type resolution failed: {reason:?}"),
             Self::NotSynthesized { ty } => write!(f, "{ty:?} has no synthesized definition"),
             Self::AliasTooLong { stored, additional } => {
@@ -619,7 +621,7 @@ impl SiblingIndex {
                 let key = (parent, Name::of(view.item_name_text(i)));
                 // Preserve the first declaration in each parent namespace.
                 if !map.contains_key(&key) {
-                    let index = u32::try_from(i).map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
+                    let index = blaze_own::blaze_int::len32(i).map_err(ComptimeTypeError::ZirItemIndex)?;
                     let _ = map.try_insert(key, ItemIdx(index)).map_err(|e| e.why)?;
                 }
             }
@@ -2987,7 +2989,9 @@ mod tests {
                     let ComptimeTypeArg::Int(value) = arg(2)? else {
                         return Err(Failure::ExpectedInteger { index: 2 });
                     };
-                    let disc = u16::try_from(value).map_err(|_| Failure::InvalidDiscriminant { index: 2, value })?;
+                    let Ok(disc) = u16::try_from(value) else {
+                        return Err(Failure::InvalidDiscriminant { index: 2, value });
+                    };
                     let variants = [EnumVariantDesc::unit(name, disc)];
                     Ok(arena.enum_from(instance, &[], EnumDesc::with_repr("Choice", EnumRepr::U16, &variants))?)
                 }
@@ -3399,7 +3403,7 @@ mod tests {
             // 4. `comptime for f in User::FIELDS { ... }` expands directly into validated ZirSlab!
             let impl_idx = view.item_kind.iter().rposition(|&k| k == ItemKind::Impl.byte())
                 .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
-            let impl_idx = u32::try_from(impl_idx).map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
+            let impl_idx = blaze_own::blaze_int::len32(impl_idx).map_err(ComptimeTypeError::ZirItemIndex)?;
             let expanded = LinearGuard::new(
                 resolver.resolve_impl_for_block(view, ItemIdx(impl_idx))?,
                 move |r: ResolvedImplFor| r.drop_with(alloc),

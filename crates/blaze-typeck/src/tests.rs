@@ -588,7 +588,7 @@ fn a_diagnostic_with_no_place_is_an_internal_error() {
         };
         let unit = m.common.unit;
         m.diag(code, At::Body, crate::diag::About::found(unit));
-        match m.writeback() {
+        match m.writeback(&mut None) {
             Ok(crate::Outcome::Done(c)) => Ok(c.diags.len()),
             Ok(crate::Outcome::Need(n)) => panic!("writeback met a hole: {:?}", n.missing),
             Err(e) => Err(e),
@@ -1676,7 +1676,7 @@ fn match_exhaust_checks_structural_unions_and_nested_union_patterns() {
 fn inferred_return_type_holes_and_result_error_union() {
     use crate::body::{IntSuffix, Lit};
     use crate::columns::AdjustKind;
-    use crate::fixture::{Bb, Fx};
+    use crate::fixture::{Bb, rung_7c};
     use crate::ids::UintTy;
     use crate::portable::{PNode, PortableTys};
 
@@ -1702,7 +1702,8 @@ fn inferred_return_type_holes_and_result_error_union() {
 
     // 2. `fn f(flag: bool) -> Result<u32, _>` with `Err(ErrA)` and `Err(ErrB)` -> `Result<u32, ErrA | ErrB>`.
     {
-        let mut fx = Fx::new();
+        let (mut fx, items) = rung_7c();
+        let result = items.result;
         let u32_t = fx.u32();
         let err_a = fx.tuple_strukt("ErrA", 0, &[u32_t]);
         let err_b = fx.tuple_strukt("ErrB", 0, &[u32_t]);
@@ -1710,9 +1711,6 @@ fn inferred_return_type_holes_and_result_error_union() {
         fx.use_path("ErrB", crate::world::Def::Ctor { adt: err_b, variant: 0, kind: crate::world::CtorKind::Tuple });
         let err_a_t = fx.adt(err_a, &[]);
         let err_b_t = fx.adt(err_b, &[]);
-        let p0 = fx.param(0);
-        let p1 = fx.param(1);
-        let (result, _vars) = fx.enum_("Result", 2, &[("Ok", &[p0]), ("Err", &[p1])]);
         let bool_t = fx.ty(PNode::Bool);
         let hole_t = fx.ty(PNode::Infer);
         let res_infer = fx.adt(result, &[u32_t, hole_t]);

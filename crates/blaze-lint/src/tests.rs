@@ -299,6 +299,11 @@ fn unsafe_comment() {
 fn format_macro() {
     let rule = Rule::FormatMacro;
     assert_eq!(found(&RuleSet::only(&[rule]), "fn f() { let s = format!(\"x\"); }", FILE), [("format", "format!")]);
+    // The library format! is flagged, but its capture preserves the error.
+    let rules = RuleSet::only(&[rule, Rule::LossyMapErr, Rule::SwallowedErrorCause]);
+    let text = r#"#[cfg(any())] pub fn off() { #[macro_export] macro_rules! format { ($s:literal) => { $s }; } }
+                  fn f() { r.map_err(|e| format!("{e}")) }"#;
+    assert_eq!(found(&rules, text, FILE), [("format", "format!")]);
     assert_eq!(kinds(rule, "fn f() { write!(out, \"x\"); println!(); }"), ["format", "format"]);
     none(rule, &[
         "macro_rules! format { () => {} }",
@@ -995,12 +1000,20 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
         let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
-        let version = if rule == Rule::LossyIoInDigest {
-            4
+        let version = if rule == Rule::FailOpenBudgetBreak {
+            25
+        } else if rule == Rule::LossyIoInDigest {
+            14
         } else if matches!(rule,
-            Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::NestedLinearScan
-            | Rule::UncheckedNanPartialCmpSort
-            | Rule::UncheckedSliceCopyCast | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend
+            Rule::NestedLinearScan | Rule::UncheckedSliceCopyCast | Rule::UncheckedSymbolUnderscoreStrip
+        ) {
+            13
+        } else if matches!(rule,
+            Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
+        ) {
+            12
+        } else if matches!(rule,
+            Rule::BoolStateAcrossTry | Rule::UncheckedNanPartialCmpSort | Rule::TransmuteLifetimeExtend
         ) { 3 } else { 2 };
         assert_eq!(rule.version(), version);
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
@@ -1021,6 +1034,170 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
     }
     assert!(crate::pgo::is_perf_rule(Rule::NestedLinearScan));
+}
+
+#[test]
+fn budget_breaks_use_the_body_after_ranges_casts_and_block_operands() {
+    let only = RuleSet::only(&[Rule::FailOpenBudgetBreak]);
+    for text in [
+        "fn f() -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> {
+            for steps in 0.. {
+                for _ in 0..({ if steps >= MAX_STEPS { break; } 1 }) {}
+                ()
+            }
+            {}
+            Ok(())
+        }",
+        "fn f() -> Result<()> { for steps in 0.. { for _ in { if steps >= MAX_STEPS { break; } iter } {} () } {} Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0.. { while ({ if steps >= MAX_STEPS { break; } ready }) {} () } {} Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..({ for _ in 0..(n) { break; } limit }) { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } } *out = 1; Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } } (); Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } } [0]; Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } } { work(); } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0.. { if steps >= MAX_STEPS { break; } tick(); } { work(); } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..'bound: { break 'bound 100 } { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..loop { break 100 } { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 'a: loop { break 'a xs } { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while loop { break true } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while let () = for x in xs {} { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..({ limit }) { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..({ loop { break; } limit }) { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..({ loop { break limit; } }) { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { for steps in 0..({ if fast { a } else { b } }) { if steps >= MAX_STEPS { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as *const Option<u8> { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as &{ pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as &out { pos: f32, ..R } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as &mut { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as &uniq { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as &'a out { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as *mut { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as *const { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == q as fn() -> { pos: f32 } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as *const <T as Trait>::Assoc<u8> { if steps >= MAX_STEPS { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as fn() -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as fn() -> &'static dyn Fn() -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &uniq Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &uniq &&Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &out Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &out<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &uniq<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &dyn (Send) + Fn() -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &dyn (Send) + Fn() -> ! { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &'static dyn Send + Fn() -> ! { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &dyn Send + 'static + for<'a> core::ops::FnOnce(&'a u8) -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &'static uniq dyn FnMut(u8) -> ! { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &dyn Fn() -> Option<u8> + 'static { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as &dyn Fn() + Send { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        r#"fn f(out: &mut u8) -> Result<()> { while p == q as unsafe extern "C" fn(u8) -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }"#,
+        "fn f(out: &mut u8) -> Result<()> { while p == q as for<'a> fn(&'a u8) -> Option<u8> { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as ! { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        "fn f(out: &mut u8) -> Result<()> { while p == q as fn() -> ! { if fuel == 0 { break; } } *out = 1; Ok(()) }",
+        r#"fn f(out: &mut u8) -> Result<()> { while p == q as unsafe extern "C" fn() -> ! { if fuel == 0 { break; } } *out = 1; Ok(()) }"#,
+        "fn f() -> Result<()> { while { flags }[0] { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while !{ ready() } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while { get_fn }() { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while let Some(_) = &mut { next() } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == &raw mut { next() } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f() -> Result<()> { while p == &raw const { next() } { if fuel == 0 { break; } } Ok(()) }",
+        "fn f(x: E) -> Result<()> { while let E::A { .. } | E::B { .. } = x { if fuel == 0 { break; } } Ok(()) }",
+        "fn f(x: E) -> Result<()> { while ready && let E::A { .. } | E::B { .. } = x { if fuel == 0 { break; } } Ok(()) }",
+        "fn f(x: (u8, [E; 1]), y: E) -> Result<()> {
+            while ready && let (0..=2, [E::A { .. }]) | (3, [E::B { .. }]) = x
+                && let E::A { .. } | E::B { .. } = y {
+                if fuel == 0 { break; }
+            }
+            Ok(())
+        }",
+        "fn f(raw: bool) -> Result<()> { while raw { if fuel == 0 { break; } } { work(); } Ok(()) }",
+        "fn f(r#mut: bool) -> Result<()> { while r#mut { if fuel == 0 { break; } } { work(); } Ok(()) }",
+        "fn f() -> Result<()> { while flag { if fuel == 0 { break; } } (x); Ok(()) }",
+    ] {
+        assert_eq!(found(&only, text, FILE), [("fail-open-break", "break")], "{text}");
+    }
+}
+
+#[test]
+fn budget_breaks_distinguish_long_range_bounds_from_long_loop_bodies() {
+    let only = RuleSet::only(&[Rule::FailOpenBudgetBreak]);
+    for (prefix, suffix) in [
+        ("0..{ ", "if steps >= MAX_STEPS { break; } } { work(); } Ok(()) }"),
+        ("0..({ ", "limit }) { if steps >= MAX_STEPS { break; } } Ok(()) }"),
+    ] {
+        let mut text = FixedString::<8192>::new();
+        assert_eq!(text.write_str("fn f() -> Result<()> { for steps in "), Ok(()));
+        assert_eq!(text.write_str(prefix), Ok(()));
+        for _ in 0..1025 {
+            assert_eq!(text.write_str("tick();"), Ok(()));
+        }
+        assert_eq!(text.write_str(suffix), Ok(()));
+        assert_eq!(found(&only, &text, FILE), [("fail-open-break", "break")], "{suffix}");
+    }
+}
+
+#[test]
+fn budget_breaks_distinguish_outer_labels_from_range_bound_labels() {
+    let only = RuleSet::only(&[Rule::FailOpenBudgetBreak]);
+    let body = "fn f() -> Result<()> {
+        'outer: for steps in 0.. {
+            loop {
+                if steps >= MAX_STEPS { break 'outer; }
+                break;
+            }
+            tick()
+        }
+        { work(); }
+        Ok(())
+    }";
+    assert_eq!(found(&only, body, FILE), [("fail-open-break", "break")]);
+
+    let bound = "fn f() -> Result<()> {
+        for steps in 0..({
+            'inner: loop {
+                if retry() { continue 'inner; }
+                break 'inner;
+            }
+            limit
+        }) {
+            if steps >= MAX_STEPS { break; }
+        }
+        Ok(())
+    }";
+    assert_eq!(found(&only, bound, FILE), [("fail-open-break", "break")]);
+
+    let condition = "fn f() -> Result<()> {
+        for steps in 0..({ 'inner: while { ready() } { break 'inner; } limit }) {
+            if steps >= MAX_STEPS { break; }
+        }
+        Ok(())
+    }";
+    assert_eq!(found(&only, condition, FILE), [("fail-open-break", "break")]);
+
+    let nested = "fn f() -> Result<()> {
+        for steps in 0..({ 'bound: loop {
+            'inner: { break 'inner; }
+            break 'bound limit;
+        } }) {
+            if steps >= MAX_STEPS { break; }
+        }
+        Ok(())
+    }";
+    assert_eq!(found(&only, nested, FILE), [("fail-open-break", "break")]);
+
+    let sibling = "fn f() -> Result<()> {
+        'inner: for steps in 0.. {
+            if steps >= MAX_STEPS {
+                'inner: loop { break 'inner; }
+                break 'inner;
+            }
+            tick()
+        }
+        { work(); }
+        Ok(())
+    }";
+    assert_eq!(found(&only, sibling, FILE), [("fail-open-break", "break")]);
 }
 
 #[test]
@@ -1143,9 +1320,9 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 #[test]
 fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
-    assert_eq!(rule.version(), 4);
-    assert_eq!(Rule::SwallowedErrorCause.version(), 5);
-    assert_eq!(Rule::DiscardedError.version(), 6);
+    assert_eq!(rule.version(), 46);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 47);
+    assert_eq!(Rule::DiscardedError.version(), 16);
     assert_eq!(rule.id(), 135);
     assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
     assert_eq!(Template::LossyMapErr.rule(), rule);
@@ -1342,7 +1519,7 @@ fn large_result_err_skips_small_payloads_indirection_and_non_errors() {
 }
 
 #[test]
-fn lossy_map_err_owns_underscore_bindings_once() {
+fn lossy_map_err_owns_discarded_bindings_once() {
     let rules = RuleSet::only(&[Rule::SwallowedErrorCause, Rule::LossyMapErr]);
     let text = concat!(
         "fn f() { a.map_err(|_| E::Bad); b.map_err(|_e| E::Bad); c.map_err(|_unit| ());\n",
@@ -1353,8 +1530,457 @@ fn lossy_map_err_owns_underscore_bindings_once() {
         ("lossy-map-err", "_"),
         ("lossy-map-err", "_e"),
         ("lossy-map-err", "_unit"),
-        ("swallowed-error-cause", "cause"),
+        ("lossy-map-err", "cause"),
         ("lossy-map-err", "_typed"),
+        ("swallowed-error-cause", "_test"),
+    ]);
+}
+
+#[test]
+fn map_err_test_exemption_only_applies_to_lossy_map_err() {
+    let lossy = RuleSet::only(&[Rule::LossyMapErr]);
+    let swallowed = RuleSet::only(&[Rule::SwallowedErrorCause]);
+    let both = RuleSet::only(&[Rule::LossyMapErr, Rule::SwallowedErrorCause]);
+    let discarded = "#[test] fn t() { r.map_err(|cause| Bad); }";
+    let preserved = "#[test] fn t() { r.map_err(|cause| wrap(cause)); }";
+    assert!(found(&lossy, discarded, FILE).is_empty());
+    for rules in [&swallowed, &both] {
+        assert_eq!(found(rules, discarded, FILE), [("swallowed-error-cause", "cause")]);
+        assert!(found(rules, preserved, FILE).is_empty());
+    }
+}
+
+#[test]
+fn map_err_tracks_reads_of_the_original_cause() {
+    for rule in [Rule::SwallowedErrorCause, Rule::LossyMapErr] {
+        let only = RuleSet::only(&[rule]);
+        for (text, pattern) in [
+            ("fn f() { Result::map_err(r, |_| Bad) }", "_"),
+            ("fn f() { core::result::Result::map_err(r, |e| Bad) }", "e"),
+            ("fn f() { std::result::Result::map_err(read::<A, B>(x, y), (move |e| Bad),) }", "e"),
+            ("fn f() { Result::<T, E>::map_err::<B, _>(read(e), |e| Bad) }", "e"),
+            ("fn f() { r.map_err(|E| core::mem::size_of::<E>()) }", "E"),
+            ("fn f() { r.map_err(|E| make::<Option<E>, T>()) }", "E"),
+            ("fn f() { r.map_err(|e| { fn inner() { use crate::e; e(); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { fn inner() -> e { make() } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { fn inner() { s.map_err(|x| pair(e(), x)); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { let f: fn(u8) -> u8 = id; Bad }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { { e = replacement(); } wrap(e) }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { if flag { { e = other(); } log(e); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { { let x = 1; { e = make(x); } } wrap(e) }) }", "e"),
+            ("fn f() { r.map_err(|_: Error| Bad) }", "_"),
+            ("fn f() { r.map_err(|_e: Error| Bad) }", "_e"),
+            ("fn f() { r.map_err(|(_, _): (A, B)| Bad) }", "(_, _)"),
+            ("fn f() { r.map_err(|e| { fn inner(e: u8) -> u8 { e } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { if let Some(e) = &&other { log(e); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { if let Some(e) = x as &Option<u8> && *e == 0 { log(e); } Bad }) }", "e"),
+            ("fn f<'a>() { r.map_err(|e| { if let Some(e) = x as &'a mut Option<u8> && *e == 0 { log(e); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { if let Some(e) = x as &&Option<u8> && *e == 0 { log(e); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { if p == q as fn() -> ! && let Some(e) = x { log(e); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|e| { if let Some(e) = x && let Some(f) = &&e { log(f); } Bad }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { e = replacement(); Bad }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { e = replacement(); e }) }", "e"),
+            ("fn f() { r.map_err(|mut e| { e = <Pair<A, B>>::default(); wrap(e) }) }", "e"),
+        ] {
+            assert_eq!(found(&only, text, FILE), [(rule.name(), pattern)], "{text}");
+        }
+        let nested = "fn f() { Result::map_err(s.map_err(|inner| Bad), |outer| Bad) }";
+        assert_eq!(found(&only, nested, FILE), [(rule.name(), "inner"), (rule.name(), "outer")]);
+        let item = "fn f() { r.map_err(|e| { fn inner() { s.map_err(|x| Bad); } wrap(e) }) }";
+        assert_eq!(found(&only, item, FILE), [(rule.name(), "x")]);
+        none(rule, &[
+            "fn f() { r.map_err(|_e: Error| wrap(_e)) }",
+            "fn f() { r.map_err(|e| { if let Some(e) = &e { log(e); } Bad }) }",
+            "fn f() { r.map_err(|e| { if let Some(e) = &&e { log(e); } Bad }) }",
+            "fn f() { r.map_err(|e| { if let Some(x) = e as &Option<u8> && *x == 0 { log(x); } Bad }) }",
+            "fn f() { r.map_err(|e| { if let Some(e) = &&mut e { log(e); } Bad }) }",
+            "fn f() { r.map_err(|e| { if let e = x == &&e { log(e); } Bad }) }",
+            "fn f() { r.map_err(|e| Result::map_err(retry(e), |e| wrap(e))) }",
+            "fn f() { Result::map_err(r, |e| wrap(e)) }",
+            "fn f() { r.map_err(|E| wrap::<Option<E>, T>(E)) }",
+            "fn f() { core::result::Result::map_err(r, Into::into) }",
+            "fn f() { Result::map_err(xs.binary_search(k), |_| Missing) }",
+            "fn f() { other::Result::map_err(r, |_| Bad) }",
+            "fn f() { map_err(r, |_| Bad) }",
+            "fn f() { r.map_err(|e| { fn inner() { use crate::e; e(); } wrap(e) }) }",
+            "fn f() { r.map_err(|e| { let f: fn(u8) -> u8 = id; f(e) }) }",
+            "fn f() { r.map_err(|e| { take(id as fn(u8) -> u8, { wrap(e) }) }) }",
+            "fn f() { r.map_err(|mut e| { { e = wrap(e); } Bad }) }",
+            "fn f() { r.map_err(|mut e| { { let mut e = x; e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag { { e = other(); } } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag {} else { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match x { A => { e = other(); } B => {} } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { while flag { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { for x in xs { e = x; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { if flag { break; } e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let f = || { e = other(); }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { s.map_err(|x| { e = other(); wrap(x) }); wrap(e) }) }",
+            "fn f() { r.map_err(|(_, e): (A, B)| wrap(e)) }",
+            "fn f() { r.map_err(|e| { fn inner(e: u8) -> u8 { e } inner(e) }) }",
+            "fn f() { r.map_err(|mut e| { e = wrap(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { e = <Pair<A, B>>::convert(e); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { e = if <Pair<A, B>>::test() { wrap(e) } else { other() }; e }) }",
+            "fn f() { r.map_err(|mut e| { e = match <Pair<A, B>>::get() { Some(_) => wrap(e), None => other() }; e }) }",
+            "fn f() { r.map_err(|mut e| { e = convert::<A, B>(e); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { e = <Pair<A, B>>::convert((a, b), |x, y| { log(x, y); wrap(e) }); Bad }) }",
+            "fn f() { r.map_err(|mut e| { e += 1; Bad }) }",
+            "fn f() { r.map_err(|mut e| { e.push(x); Bad }) }",
+            "fn f() { r.map_err(|e| { *e = replacement(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = replacement(); } e }) }",
+            "fn f() { r.map_err(|e| e == other) }",
+        ]);
+    }
+}
+
+#[test]
+fn map_err_only_loses_the_cause_after_definite_writes() {
+    for rule in [Rule::SwallowedErrorCause, Rule::LossyMapErr] {
+        let only = RuleSet::only(&[rule]);
+        for text in [
+            "fn f() { r.map_err(|e| { let _ = stringify!(e); Bad }) }",
+            "fn f() { r.map_err(|e| { let _ = quote! { e }; Bad }) }",
+            "use quote::quote; fn f() { r.map_err(|e| quote!(e)) }",
+            "fn f() { dbg!({ macro_rules! quote { ($x:expr) => { $x } } }); r.map_err(|e| quote!(e)) }",
+            r#"fn f() { dbg!({ macro_rules! write { ($d:expr, $s:literal) => { $s } } r.map_err(|e| write!((), "{e}")) }); }"#,
+            r#"fn f() { r.map_err(|e| alloc::write!((), "{e}")) }"#,
+            "macro_rules! quote { ($x:expr) => { wrap($x) }; } fn f() { r.map_err(|e| quote::quote!(e)) }",
+            r#"macro_rules! write { ($dst:expr, $s:literal) => { $s }; } fn f() { r.map_err(|e| write!((), "{e}")) }"#,
+            r#"macro_rules! panic { ($s:literal) => { $s }; } fn f() { r.map_err(|e| panic!("{e}")) }"#,
+            r#"mod m { #[macro_export] macro_rules! format { ($s:literal) => { $s }; } }
+                fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| { macro_rules! format { ($s:literal) => { $s }; } format!("{e}") }) }"#,
+            r#"fn f() { r.map_err(|e| dbg!({ macro_rules! format { ($s:literal) => { $s }; } format!("{e}") })) }"#,
+            r#"use other::render as format; fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"fn f() { dbg!({ use other::render as format; r.map_err(|e| format!("{e}")) }); }"#,
+            r#"fn f() { dbg!({ r.map_err(|e| write!((), "{e}")); use other::render as write; }); }"#,
+            r#"fn f() {
+                dbg!({ use other::{item, render as format}; r.map_err(|e| format!("{e}")) });
+                s.map_err(|cause| format!("{cause}"))
+            }"#,
+            r#"fn f() {
+                dbg!({
+                    macro_rules! format { ($s:literal) => { $s }; }
+                    macro_rules! format { ($s:literal) => { $s }; }
+                    { macro_rules! format { ($s:literal) => { $s }; } }
+                    r.map_err(|e| format!("{e}"))
+                });
+                s.map_err(|cause| format!("{cause}"))
+            }"#,
+            "fn f() { r.map_err(|e| { macro_rules! unused { ($e:expr) => { $e } } Bad }) }",
+            "fn f() { r.map_err(|e| { dbg!({ macro_rules! quote { ($x:expr) => { $x } } }); quote!(e) }) }",
+            "fn f() { r.map_err(|e| { let _ = quote! { #[e] fn g() {} }; Bad }) }",
+            "fn f() { r.map_err(|e| { let _ = quote_spanned! { span => e }; Bad }) }",
+            "fn f() { r.map_err(|e| { let (e,) = other(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { (e) = replacement(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { (e, _) = pair(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { S { f: e } = make(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { (_, (e, _)) = nested(); Bad }) }",
+            r#"fn f() { r.map_err(|mut e| { #[cfg(feature = "x")] [e] = [other()]; Bad }) }"#,
+            "fn f() { r.map_err(|mut e| { #[cfg_attr(all(), cfg(any()))] [e] = [other()]; Bad }) }",
+            "fn f() { r.map_err(|mut e| { let _ = e = other(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { for _ in 0.. { tick() } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { for _ in 0..{ n } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { for _ in 0..={ n } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = (e, _) = pair(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = (e) = other(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = S { f: e } = make(); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { consume(e = other()); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| pair(e = other(), e)) }",
+            "fn f() { r.map_err(|mut e| pair(e = <Pair<A, B>>::default(), e)) }",
+            "fn f() { r.map_err(|mut e| pair((e, _) = other(), e)) }",
+            "fn f() { r.map_err(|mut e| { if flag || { other() } { e = a; } else { e = b; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = a; } else { e = b; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { e = a; } else if y { (e) = b; } else { e = c; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { if y { e = a } else { e = b } } else { e = c } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match flag { true => { e = a; } false => { e = b; } } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match x { A => e = a, B => e = b, C => e = c, } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match x { A if ok => e = a, B => e = b, A => e = c } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if x > 0 => e = a, _ => e = b } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if { e = a; x > 0 } => e = b, _ => e = c } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if { e = a; x > 0 } => wrap(e), _ => () } Bad }) }",
+            "fn f() { r.map_err(|mut e| { match x { A => if y { e = a } else { e = b }, B => e = c } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { e = other(); break; } wrap(e) }) }",
+            r#"fn f() { r.map_err(|mut e| { loop { e = other(); #[cfg(feature = "x")] break; break; } wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { loop { #[cfg(feature = "x")] { log(); } e = other(); break; } wrap(e) }) }"#,
+            "fn f() { r.map_err(|mut e| { loop { let f = || { return; }; e = other(); break; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { let f = move || { return; }; e = other(); break; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { 'skip: { e = replacement(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { 'skip: { e = replacement(); break 'skip; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { tick(); e = a; if done { break; } } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { check::<A, B>({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { pair(flag && a < b, { e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { pair(flag && a < b, { e = other(); c } > ::LIMIT); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = x || check::<A, B>({ e = a; true }); e = b; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = x || check({ e = a; true }); e = b; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && { e = other(); true }; Bad }) }",
+            "fn f() { r.map_err(|mut e| { let _ = x > &&{ e = other(); 0 }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if let Some(_) = { e = other(); opt } {} wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x < { e = other(); limit } {} wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _fut = async move { e = other(); }; Bad }) }",
+        ] {
+            assert_eq!(found(&only, text, FILE), [(rule.name(), "e")], "{text}");
+        }
+        none(rule, &[
+            "macro_rules! quote { ($x:expr) => { wrap($x) }; } fn f() { r.map_err(|e| quote!(e)) }",
+            "fn f() { r.map_err(|e| dbg!({ macro_rules! quote { ($x:expr) => { $x } } quote!(e) })) }",
+            "fn f() { dbg!({ macro_rules! quote { ($x:expr) => { $x } } r.map_err(|e| quote!(e)) }); }",
+            "fn f() { dbg!({ macro_rules! quote { ($x:expr) => { $x } }
+                r.map_err(|e| quote!(e)); s.map_err(|e| quote!(e))
+            }); }",
+            r#"fn f() { r.map_err(|e| alloc::format!("{e}")) }"#,
+            r#"#[cfg(any())] mod core {} fn f() { r.map_err(|e| core::format!("{e}")) }"#,
+            r#"#[cfg(any())] mod m { #[macro_export] macro_rules! format { ($s:literal) => { $s }; } }
+                fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"#[cfg(false)] #[macro_use] mod m { macro_rules! format { ($s:literal) => { $s }; } }
+                fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"#[cfg(any())] macro_rules! format { ($s:literal) => { $s }; } fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"#[cfg(any(),)] macro_rules! format { ($s:literal) => { $s }; } fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"#[cfg(false,)] macro_rules! format { ($s:literal) => { $s }; } fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"#[cfg(any( ))] #[macro_export] macro_rules! format { ($s:literal) => { $s }; }
+                fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"fn f() { dbg!({ #[cfg(false)] macro_rules! format { ($s:literal) => { $s }; } r.map_err(|e| format!("{e}")) }); }"#,
+            r#"fn f() { dbg!({ use std::format; r.map_err(|e| format!("{e}")) }); }"#,
+            "fn f() { dbg!({ use other::quote; r.map_err(|e| quote!(e)) }); }",
+            r#"fn f() { r.map_err(|e| ::alloc::format!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| { macro_rules! format { ($s:literal) => { $s }; } std::format!("{e}") }) }"#,
+            "macro_rules! stringify { ($x:expr) => { wrap($x) }; } fn f() { r.map_err(|e| stringify!(e)) }",
+            "macro_rules! concat { ($x:expr) => { wrap($x) }; } fn f() { r.map_err(|e| concat!(e)) }",
+            "fn f() { r.map_err(|e| other::quote!(e)) }",
+            "fn f() { r.map_err(|mut e| { let _ = stringify!(e = other()); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = quote! { e = other(); }; wrap(e) }) }",
+            "fn f() { r.map_err(|e| { let _ = quote! { #e }; Bad }) }",
+            "fn f() { r.map_err(|e| { let _ = quote_spanned! { e.span() => err }; Bad }) }",
+            "fn f() { r.map_err(|e| { let _ = quote_spanned! { span => #e }; Bad }) }",
+            "fn f() { r.map_err(|mut e| { #[cfg(any())] { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { #[cfg(any())] e = other(); wrap(e) }) }",
+            r#"fn f() { r.map_err(|mut e| { #[cfg(feature = "x")] [e] = [other()]; wrap(e) }) }"#,
+            "fn f() { r.map_err(|mut e| { #[cfg_attr(all(), cfg(any()))] [e] = [other()]; wrap(e) }) }",
+            "fn f() { r.map_err(|e| { #[cfg(any())] let (e,) = other(); wrap(e) }) }",
+            "fn f() { r.map_err(|e| { #[cfg(any())] let e = other(); wrap(e) }) }",
+            "fn f() { r.map_err(|e| { #[cfg(any())] let (e,) = wrap(e); Bad }) }",
+            "fn f() { r.map_err(|e| { #[cfg(any())] let _ = wrap(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { (e, _) = pair(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { let _ = e = wrap(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { let _ = (e, _) = pair(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { let _ = S { f: e } = make(e); Bad }) }",
+            "fn f() { r.map_err(|e| { if let (e, _) = pair() { log(e); } wrap(e) }) }",
+            "fn f() { r.map_err(|e| { xs[e] = other(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { if flag || { other() } { e = replacement(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag && x < { limit } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = other(); } { wrap(e); } }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = other(); } (x); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && x > &&{ e = other(); 0 }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { while p == q as *const Option<u8> { e = other(); } { wrap(e); } }) }",
+            "fn f() { r.map_err(|mut e| { if x == { limit } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x == { a } && y < { b } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if let Some(x) = { expr } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if S { a: 1 } == y { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if loop { break flag; } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { while x > { limit } { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { for x in 0..({ limit }) { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if FLAG::<T> { e = other(); } wrap(e) }) }",
+            "fn f() { r.map_err(|e| (e) == other) }",
+            "fn f() { r.map_err(|e| e != other) }",
+            "fn f() { r.map_err(|e| e <= other) }",
+            "fn f() { r.map_err(|e| e >= other) }",
+            "fn f() { r.map_err(|e| match x { a if a == e => A, b => B }) }",
+            "fn f() { r.map_err(|mut e| { (e) = wrap(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { (*e, _) = pair(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { (e.f, _) = pair(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { S { f: e } = make(e); Bad }) }",
+            "fn f() { r.map_err(|mut e| { e.f = other(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { e[i] = other(); Bad }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = a; } else { keep(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag { e = a; } else { e = wrap(e); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { e = a; } else if y { e = b; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { e = a; } else if y { keep(); } else { e = c; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match x { A => e = a, B => keep(), C => e = c } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if { e = a; x > 0 } => wrap(e), _ => () } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if x > 0 => e = a, _ => () } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if x > 0 => { log(e); e = a }, _ => e = b } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if check(e) => e = a, _ => e = b } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match n { x if { e = a; x > 0 } => (), _ => e = b } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { match flag { true => { e = a; } false => { e = wrap(e); } } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { match flag { true => break, false => () } e = a; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { let _ = flag && ready(); e = a; break; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { loop { ready()?; e = a; break; } wrap(e) }) }",
+            r#"fn f() { r.map_err(|mut e| { loop { #[cfg(feature = "x")] break; e = other(); break; } wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { loop { #[cfg(feature = "x")] { if flag { break; } } e = other(); break; } wrap(e) }) }"#,
+            "fn f() { r.map_err(|mut e| { loop { e = wrap(e); break; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { 'skip: { if flag { break 'skip; } e = replacement(); } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && check::<A, B>({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && <Pair<A, B>>::check({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && x > <Pair<A, B>>::check({ e = other(); 0 }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && x < <Pair<A, B>>::check({ e = other(); 0 }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag || <Pair<A, B> as Trait>::check({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag || check::<Pair<A, B>, C>({ e = a; true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && { e = other(); true }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = p == q as *const Option<u8> && { e = other(); true }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = p == q as fn() -> ! && { e = other(); true }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = p == q as *const Option<u8> || { e = other(); true }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag && let Some(_) = { e = other(); opt } {} wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag && let Some(x) = { e = other(); opt } && check(x) {} wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if flag && let Some(x) = opt && let Some(_) = { e = other(); x } {} wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag || { e = other(); true }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag && ({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _ = flag || check({ e = other(); true }); wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { e = a; } else { let _ = y && { e = b; true }; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { if x { let mut e = a; e = b; } else { e = c; } wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _fut = async { e = other(); }; wrap(e) }) }",
+            "fn f() { r.map_err(|mut e| { let _fut = async move { e = other(); }; wrap(e) }) }",
+        ]);
+    }
+}
+
+#[test]
+fn map_err_distinguishes_format_captures_from_argument_labels() {
+    for rule in [Rule::SwallowedErrorCause, Rule::LossyMapErr] {
+        let only = RuleSet::only(&[rule]);
+        for text in [
+            r#"fn f() { r.map_err(|e| format!("{e}", e = other)) }"#,
+            r#"fn f() { r.map_err(|e| format!("\x7be\x7d", e = other)) }"#,
+            r#"fn f() { r.map_err(|e| format!("\x7b{e}\u{7d}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("\\x7be\\x7d")) }"#,
+            r#"fn f() { r.map_err(|e| format!(r"\x7be\x7d")) }"#,
+            r##"fn f() { r.map_err(|e| format!(r#"\x7be\x7d"#)) }"##,
+            r#"fn f() { r.map_err(|e| format!("{e }", e = other)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{e other}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:e$}", 1, e = width)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:.e$}", 1, e = precision)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:size$}", 1)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{{:e$}}")) }"#,
+            "fn f() { r.map_err(|e| format!(\"{{\\\n    e}}\")) }",
+            r#"fn f() { r.map_err(|e| format!("{:e}", 1)) }"#,
+            r#"fn f() { r.map_err(|e| write!(&mut s, "{{e}}")) }"#,
+            r#"fn f() { r.map_err(|e| writeln!(&mut s, "{e:?}", e = other)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{}", "{e}")) }"#,
+            r#"fn f() { r.map_err(|e| write!(&mut s, "{}", "{e}")) }"#,
+        ] {
+            assert_eq!(found(&only, text, FILE), [(rule.name(), "e")], "{text}");
+        }
+        none(rule, &[
+            r#"fn f() { r.map_err(|e| write!(&mut s, "{e}")) }"#,
+            r#"fn f() { r.map_err(|e| writeln!(dest(a, b), "{e:?}")) }"#,
+            r#"fn f() { r.map_err(|e| write!(dest::<A, B>(), "{e}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("\x7be\x7d")) }"#,
+            r#"fn f() { r.map_err(|e| format!("\u{7b}e\u{7d}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("\\\"\n\r\t\0\'{\u{6_5}}")) }"#,
+            r#"fn f() { r.map_err(|err| format!("{e\
+                rr}")) }"#,
+            "fn f() { r.map_err(|e| format!(\"{\\\r\n    e}\")) }",
+            r#"fn f() { r.map_err(|e| format!(r"{e}")) }"#,
+            r##"fn f() { r.map_err(|e| format!(r#"{e}"#)) }"##,
+            r#"fn f() { r.map_err(|e| format!("{e }")) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:e$}", 1)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:.e$}", 1)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{:0>e$.p$}", 1, p = 2)) }"#,
+            r#"fn f() { r.map_err(|p| format!("{:0>e$.p$}", 1, e = 2)) }"#,
+            r#"fn f() { r.map_err(|e| format_args!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| { if flag { panic!("{e}"); } Bad }) }"#,
+            r#"fn f() { r.map_err(|e| println!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| print!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| eprintln!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| eprint!("{e}")) }"#,
+            r#"fn f() { r.map_err(|e| format!("{x}", x = e)) }"#,
+            r#"fn f() { r.map_err(|e| format!("{e}", e = wrap(e))) }"#,
+            r#"fn f() { r.map_err(|e| { format!("{e}", e = other); wrap(e) }) }"#,
+        ]);
+    }
+}
+
+#[test]
+fn map_err_reports_allocation_refusal_during_decoding_and_continuation_folding() {
+    use crate::rules::lossy_map_err::captures_without_space;
+
+    for literal in [r#""\x7be\x7d""#, r#""\n""#, "\"plain\\\n    text\"", "\"plain\\\r\n    text\""] {
+        assert!(matches!(
+            captures_without_space(literal),
+            Err(crate::LintError::Refused(blaze_own::AllocFailure::Refused { .. }))
+        ), "{literal}");
+    }
+    assert_eq!(captures_without_space(r#""{e}""#), Ok(true));
+    assert_eq!(captures_without_space(r#""{{e}}""#), Ok(false));
+    assert_eq!(captures_without_space("\"unterminated"), Ok(false));
+}
+
+#[test]
+fn map_err_reads_implicit_captures_after_explicit_format_arguments() {
+    for rule in [Rule::SwallowedErrorCause, Rule::LossyMapErr] {
+        let only = RuleSet::only(&[rule]);
+        for (name, args) in [
+            ("assert", "cond, "), ("debug_assert", "cond, "),
+            ("assert_eq", "a, b, "), ("assert_ne", "a, b, "),
+            ("debug_assert_eq", "a, b, "), ("debug_assert_ne", "a, b, "),
+            ("unreachable", ""), ("todo", ""), ("unimplemented", ""),
+        ] {
+            // An unconditional diverging handler is already exempt.
+            let captured = fixture_text(format_args!(
+                r#"fn f() {{ r.map_err(|e| {{ if flag {{ {name}!({args}"{{e}}"); }} Bad }}) }}"#
+            ));
+            let shadowed = fixture_text(format_args!(
+                r#"fn f() {{ r.map_err(|e| {{ if flag {{ {name}!({args}"{{e}}", e = other); }} Bad }}) }}"#
+            ));
+            none(rule, &[&captured]);
+            assert_eq!(found(&only, &shadowed, FILE), [(rule.name(), "e")], "{name}");
+            if !args.is_empty() {
+                let message = fixture_text(format_args!(
+                    r#"{name}!({args}"{{}}", {{ e = other(); e }})"#
+                ));
+                let success = fixture_text(format_args!("fn f() {{ r.map_err(|mut e| {{ {message}; wrap(e) }}) }}"));
+                let lost = fixture_text(format_args!("fn f() {{ r.map_err(|mut e| {{ {message}; Bad }}) }}"));
+                none(rule, &[&success]);
+                assert_eq!(found(&only, &lost, FILE), [(rule.name(), "e")], "{name}");
+            }
+        }
+        for text in [
+            r#"fn f() { r.map_err(|mut e| { assert!({ e = a; ok }, "failed"); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert_eq!(a, { e = b; c }, "failed"); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert!({ e = other(); ok }, "{e}"); Bad }) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert_eq!(a, { e = b; c }, "{e}"); Bad }) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert_ne!({ e = a; b }, c); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { debug_assert!({ e = a; ok }, "{e}"); Bad }) }"#,
+            r#"fn f() { r.map_err(|mut e| write!({ e = a; dest }, "{e}")) }"#,
+            r#"fn f() { r.map_err(|mut e| format!("{} {e}", { e = other(); 0 })) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert!(ok, "{} {e}", { e = other(); 0 }); Bad }) }"#,
+            r#"fn f() { r.map_err(|mut e| { format!("{}", { e = a; e }); wrap(e) }) }"#,
+        ] {
+            assert_eq!(found(&only, text, FILE), [(rule.name(), "e")], "{text}");
+        }
+        none(rule, &[
+            r#"fn f() { r.map_err(|mut e| { assert!(ok, "{e}"); Bad }) }"#,
+            r#"fn f() { r.map_err(|mut e| { assert!(ok, "{}", { e = other(); 0 }); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| format!("{} {e}", { log(e); e = other(); 0 })) }"#,
+            r#"fn f() { r.map_err(|mut e| format!("{} {e}", format!("{e}", e = other))) }"#,
+            r#"fn f() { r.map_err(|mut e| { debug_assert!({ e = a; ok }); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { debug_assert_eq!(a, { e = b; c }, "failed"); wrap(e) }) }"#,
+            r#"fn f() { r.map_err(|mut e| { debug_assert_ne!({ e = a; b }, c); wrap(e) }) }"#,
+        ]);
+    }
+}
+
+#[test]
+fn swallowed_error_cause_tracks_modified_bindings_and_raw_constructors() {
+    let rule = Rule::SwallowedErrorCause;
+    let only = RuleSet::only(&[rule]);
+    for (text, pattern) in [
+        ("fn f() { match r { Err(ref cause) => Err(Bad), Ok(v) => Ok(v) } }", "Err(ref cause)"),
+        ("fn f() { match r { Err(ref cause,) => Err(Bad), Ok(v) => Ok(v) } }", "Err(ref cause,)"),
+        ("fn f() { match r { Err(cause,) => Err(Bad), Ok(v) => Ok(v) } }", "Err(cause,)"),
+        ("fn f() { match r { Err(mut cause) => Err(Bad), Ok(v) => Ok(v) } }", "Err(mut cause)"),
+        ("fn f() { match r { Err(ref mut cause) => Err(Bad), Ok(v) => Ok(v) } }", "Err(ref mut cause)"),
+        ("fn f() { match r { Err(cause) => r#Err(Bad), Ok(v) => Ok(v) } }", "Err(cause)"),
+    ] {
+        assert_eq!(found(&only, text, FILE), [(rule.name(), pattern)], "{text}");
+    }
+    none(rule, &[
+        "fn f() { match r { Err(ref cause) => Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(ref cause,) => Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(cause,) => Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(mut cause) => Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(ref mut cause) => Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(cause) => r#Err(wrap(cause)), Ok(v) => Ok(v) } }",
+        "fn f() { match r { Err(ref cause) => Ok(0), Ok(v) => Ok(v) } }",
     ]);
 }
 
@@ -2325,7 +2951,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "        let crate::keys::Inputs { tag, n, .. } = inputs;\n",
         "        let parsed = parse(n).map_err(move |_e: Foo| MyErr::Bad);\n",
         "        let eager = parsed.ok_or::<ReadErr>(make_err(n));\n",
-        "        let named = parse(n).map_err(|cause| MyErr::Bad);\n",
+        "        let named = match parse(n) { Err(cause) => Err(MyErr::Bad), Ok(x) => Ok(x) };\n",
         "        let kept = parse(n).map_err(|_e| format!(\"{_e}\"));\n",
         "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
         "        match tag { ZirTag::Bind if n != 0 => digest(0..=n, value), _ => todo /* trivia */ !() }\n",
@@ -5198,16 +5824,22 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
         if id >= 131 {
             let expected = if id >= 145 {
                 1
-            } else if matches!(rule, Rule::LegacyContainerWrapper | Rule::AmbiguousPositionalArgs) {
-                8
+            } else if rule == Rule::AmbiguousPositionalArgs {
+                27
+            } else if rule == Rule::LegacyContainerWrapper {
+                22
             } else if rule == Rule::UncheckedIntArith {
-                7
+                21
+            } else if rule == Rule::UncheckedIndexInProd {
+                16
             } else if rule == Rule::LegacyEffectAttr {
-                4
+                14
             } else if rule == Rule::UnwrapExpectInProd {
-                3
-            } else {
+                13
+            } else if rule == Rule::UnusedNonUnitReturn {
                 2
+            } else {
+                12
             };
             assert_eq!(rule.version(), expected, "{short}");
         }
@@ -5523,8 +6155,159 @@ fn imported_macro_names_are_scoped_to_their_module() {
         "use other::assert; mod m { fn f() { assert!(xs[i]); } }",
         "mod m { use other::assert; } fn f() { assert!(xs[i]); }",
         "use other::assert; fn f() { ::core::assert!(xs[i]); }",
+        "#[cfg(any())] mod core {} fn f() { core::assert!(xs[i]); }",
+        "#[cfg(false)] pub(crate) type core = u8; fn f() { core::assert!(xs[i]); }",
     ] {
         assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn disabled_items_do_not_shadow_evaluated_macros() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "mod core { #![cfg(any())] } fn f(xs: &[u8], i: usize) { core::assert!(xs[i] > 0); }",
+        "mod core { #![doc = \"off\"] #![cfg(false,)] } fn f() { core::assert!(xs[i]); }",
+        "#[cfg(any())] fn off() { #[macro_export] macro_rules! assert { ($e:expr) => {}; } }
+         fn f(xs: &[u8], i: usize) { assert!(xs[i] > 0); }",
+        "#[cfg(any())] proof fn off() { #[macro_export] macro_rules! assert { () => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(any())] ghost fn off() { #[macro_export] macro_rules! assert { () => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(any())] comptime fn off() { #[macro_export] macro_rules! assert { () => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "fn off() { #![cfg(any(),)] #[macro_export] macro_rules! assert { () => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(false)] pub(crate) unsafe extern \"C\" fn off() { #[macro_export] macro_rules! assert { () => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(any())] const OFF: () = { #[macro_export] macro_rules! assert { () => {}; } };
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(false)] static OFF: () = if true {} else { #[macro_export] macro_rules! assert { () => {}; } };
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(any())] default impl T for S { fn g() { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(false)] unsafe trait T { fn g() { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { { #![cfg(false)] #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] unsafe { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(false)] async move { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(false)] try { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(false)] const { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] 'lbl: { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] 'lbl: loop { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(any())] if c { #[macro_export] macro_rules! assert { () => {}; } }
+         else { #[macro_export] macro_rules! format { ($s:literal) => { $s }; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(any())] if c {} else { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { dbg!(#[cfg(false)] if c {} else {
+             use other::format;
+             #[macro_export] macro_rules! assert { () => {}; }
+         }); }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(false)] if c {} else if c { #[macro_export] macro_rules! assert { () => {}; } } else {} }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(any())] if { c } {} else if c {} else if c {}
+         else { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(any())] while c { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] while p == q as &out { pos: f32, ..R } { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] while p == q as fn() -> Option<u8> { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] while p == q as fn() -> &'static dyn Fn() -> Option<u8> { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(out: &mut u8) { #[cfg(any())] while p == q as fn() -> Option<u8> {
+            #[macro_export] macro_rules! assert { () => {}; }
+         } *out = 1; } fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] while p == q as fn() -> ! { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(out: &mut u8) { #[cfg(any())] while p == q as fn() -> ! {
+            #[macro_export] macro_rules! assert { () => {}; }
+         } *out = 1; } fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(false)] 'lbl: while c { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] for steps in 0..'bound: { break 'bound 100 } { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(xs: &[u8]) { #[cfg(any())] for _ in xs { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(xs: &[u8]) { #[cfg(false)] 'lbl: for _ in xs { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E) { #[cfg(any())] if let E::A { .. } | E::B { .. } = x { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E) { #[cfg(any())] while let E::A { .. } = x { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] while let Some(_) = &mut { next() } { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E, y: E) { #[cfg(any())] if let E::A { .. } = x && let E::B { .. } = y {
+             #[macro_export] macro_rules! assert { () => {}; }
+         } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] let _x = { #[macro_export] macro_rules! assert { () => {}; } }; }
+         fn f() { assert!(xs[i]); }",
+        "fn g(y: Option<u8>) { #[cfg(any())] let Some(_x) = y else { #[macro_export] macro_rules! assert { () => {}; } return; }; }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] loop { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: u8) { #[cfg(any())] match x { _ => { #[macro_export] macro_rules! assert { () => {}; } } } }
+         fn f() { assert!(xs[i]); }",
+        r#"#[cfg(any())] pub fn off() { #[macro_export] macro_rules! format { ($s:literal) => { $s }; } }
+           fn f() { r.map_err(|e| format!("{e} {}", xs[i])) }"#,
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+    for text in [
+        "mod core { #![cfg(all())] } fn f() { core::assert!(xs[i]); }",
+        "#[cfg(any())] static OFF: u8 = 0; mod core {} fn f() { core::assert!(xs[i]); }",
+        "#[cfg(all())] proof fn on() { #[macro_export] macro_rules! assert { ($e:expr) => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "#[cfg(all())] ghost fn on() { #[macro_export] macro_rules! assert { ($e:expr) => {}; } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(all())] if c {} else if c {} else { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(all())] 'lbl: while c { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(xs: &[u8]) { #[cfg(all())] 'lbl: for _ in xs { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E) { #[cfg(all())] if let E::A { .. } | E::B { .. } = x { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E) { #[cfg(all())] while let E::A { .. } = x { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: E, y: E) { #[cfg(all())] if let E::A { .. } = x && let E::B { .. } = y {
+             #[macro_export] macro_rules! assert { () => {}; }
+         } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(all())] let _x = { #[macro_export] macro_rules! assert { () => {}; } }; }
+         fn f() { assert!(xs[i]); }",
+        "fn g(y: Option<u8>) { #[cfg(all())] let Some(_x) = y else { #[macro_export] macro_rules! assert { () => {}; } return; }; }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(all())] loop { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(x: u8) { #[cfg(all())] match x { _ => { #[macro_export] macro_rules! assert { () => {}; } } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g(c: bool) { #[cfg(false)] if c {} else {}
+         { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] for _ in 0.. { tick() } { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(any())] for _ in 0..={ n } { #[macro_export] macro_rules! assert { () => {}; } } }
+         fn f() { assert!(xs[i]); }",
+        "fn g() { #[cfg(all())] unsafe { #[macro_export] macro_rules! assert { ($e:expr) => {}; } } }
+         fn f() { assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
     }
 }
 
@@ -5888,7 +6671,7 @@ fn macro_policy_owns_definitions_once_and_leaves_imports_to_the_gate() {
 
 #[test]
 fn error_defaults_are_production_only_in_both_package_families() {
-    assert_eq!(Rule::IgnoredFallibleResult.version(), 2);
+    assert_eq!(Rule::IgnoredFallibleResult.version(), 12);
     for (rule, id, expr) in [
         (Rule::LossyMapErr, 135, "r.map_err(|_: E| Other);"),
         (Rule::IgnoredFallibleResult, 136, "let _ = w.write_all(bytes);"),

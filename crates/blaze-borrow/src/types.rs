@@ -145,6 +145,7 @@ pub enum Why {
     Hole,
     /// The table could not be read at the node.
     Table,
+    Read(blaze_typeck::CheckError),
     /// The walk passed its bound (rule 18).
     Bound,
     /// The count passed `u32::MAX`.
@@ -375,7 +376,7 @@ impl<'a> Columns<'a> {
 
 impl RegionTypes for Columns<'_> {
     fn node(&self, ty: PTy) -> Result<PNode, Unknown> {
-        self.tys.node(ty).map_err(|_| Unknown { node: ty, why: Why::Table })
+        self.tys.node(ty).map_err(|cause| Unknown { node: ty, why: Why::Read(cause) })
     }
 
     fn own(&self, ty: PTy) -> Result<SlotCount, Unknown> {
@@ -396,7 +397,7 @@ impl RegionTypes for Columns<'_> {
 
     fn kids(&self, ty: PTy) -> Result<Kids<'_>, Unknown> {
         let node = self.node(ty)?;
-        let list = |l| self.tys.list(l).map_err(|_| Unknown { node: ty, why: Why::Table });
+        let list = |l| self.tys.list(l).map_err(|cause| Unknown { node: ty, why: Why::Read(cause) });
         Ok(match node {
             PNode::Tuple(l)
             | PNode::Record(_, l)

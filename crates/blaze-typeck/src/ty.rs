@@ -221,6 +221,12 @@ pub trait TypeCtx {
     /// (`InferCtxt::start_snapshot`).
     type Snapshot;
 
+    /// Plan all (expression, success type, source error) sites for one destination.
+    /// Each input has one result in order, including incompatible conversions.
+    fn union_try_adjustments<'s>(
+        &mut self, target: TyList, sites: &[(ExprId, Ty, Ty)], alloc: blaze_own::Alloc<'s>,
+    ) -> Result<blaze_own::Vec<Result<Option<crate::AdjustKind>, blaze_ty::union_ty::UnionError>, blaze_own::Alloc<'s>>, CheckError>;
+
     /// The interned type of `v`.
     fn mk(&mut self, v: TyView) -> Result<Ty, CheckError>;
     /// Rebuild after replacing children, retaining any region metadata held

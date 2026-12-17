@@ -689,8 +689,7 @@ pub struct TypeckBody {
     pub asm_operands: Vec<tc::AsmOperand>,
     pub asm_clobbers: Vec<(u32, u32)>,
     pub asm_text: String,
-    /// Unsigned literal magnitudes in expression order, shared by checked arithmetic
-    /// and legacy const argument lowering.
+    /// Integer magnitudes and character code points in BodyView::call_arg_ints order.
     pub call_arg_ints: Vec<(ExprId, u128)>,
     /// The const term of each call argument that is an anonymous constant at a
     /// `#[rustc_legacy_const_generics]` position ([`Types::legacy_term`]), keyed by the
@@ -1851,7 +1850,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // literals inside parentheses or beneath unary negation.
                 if matches!(l, Lit::Int(_)) {
                     if let Some((value, _)) = int_literal(self.v.text_at(r)?.trim()) {
-                        self.out.call_arg_ints.push((e, value));
+                        self.out.call_arg_ints.try_push((e, value)).map_err(|r| crate::error::table_alloc(r.why))?;
                     }
                 }
                 tc::Expr::Lit(self.lit(l, r)?)
@@ -2050,7 +2049,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     let schema = tc::RecordSchema::of_sorted_names(&sorted_names);
                     self.tys
                         .register_record_schema(schema, &sorted_names)
-                        .map_err(|crate::portable::Full| Refused::Check(CheckError::Limit(tc::Limit::Table)))?;
+                        .map_err(Refused::Check)?;
                     self.out.record_expr_schemas.push((e, schema));
                 }
                 tc::Expr::Record { fields: list, base }
@@ -2220,7 +2219,19 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     fn pat(&mut self, p: PatId) -> Result<tc::Pat, Refused> using alloc: Alloc<'_> {
         let r = self.v.pat_range(p)?;
-        Ok(match self.v.pat(p)? {
+        let pat = self.v.pat(p)?;
+        if matches!(pat, Pat::Lit(Lit::Int(_) | Lit::Byte | Lit::Char) | Pat::NegLit(Lit::Int(_))) {
+            let value = match pat_end(self.v.text_at(r)?) {
+                Some(PatEnd::Int { magnitude, .. }) => Some(magnitude),
+                Some(PatEnd::Char(code)) => Some(u128::from(code)),
+                Some(PatEnd::Path(_)) | None => None,
+            };
+            if let Some(value) = value {
+                let key = crate::body::pat_int_key(p)?;
+                self.out.call_arg_ints.try_push((key, value)).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
+        }
+        Ok(match pat {
             Pat::Missing => tc::Pat::Missing,
             Pat::Wild => tc::Pat::Wild,
             Pat::Bind { ann, name, sub, ty, .. } => tc::Pat::Bind { ann, name: self.name(name)?, sub, ty: self.opt_ty(ty)? },
@@ -2826,6 +2837,9 @@ pub fn to_typeck<'a>(
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(c.out)?;
     }
+    if c.out.exprs.len() > idx(crate::body::PAT_INT_BASE) {
+        return Err(CheckError::Limit(crate::Limit::Table).into());
+    }
     if c.has_reflected_field {
         for i in 0..view.exprs.len() {
             if matches!(view.expr(ExprId(len(i)?))?, Expr::ReflectedField { .. })
@@ -3362,10 +3376,13 @@ fn word_at(text: &str, word: &str) -> Option<usize> {
     None
 }
 
-/// One range end: an integer literal (any radix, `_`s, a type suffix), a `char` literal, or a
-/// path; `None` for anything else.
+/// Range ends are integer, byte or character literals, or constant paths.
 fn pat_end(text: &str) -> Option<PatEnd<'_>> {
     let text = text.trim();
+    if let Some(body) = text.strip_prefix("b'") {
+        let byte = byte_value(body.strip_suffix('\'')?)?;
+        return Some(PatEnd::Int { neg: false, magnitude: u128::from(byte) });
+    }
     if let Some(body) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
         return char_value(body).map(PatEnd::Char);
     }
@@ -3401,29 +3418,39 @@ fn unicode_escape(chars: &mut impl Iterator<Item = char>) -> Option<char> {
     None
 }
 
-/// A `char` literal's body (between the quotes): one character, a `\u{..}` escape or a simple
-/// escape.
+/// Byte literals share character escapes, but allow all 256 hex values and no Unicode escapes.
+fn byte_value(body: &str) -> Option<u8> {
+    if let Some(hex) = body.strip_prefix("\\x") {
+        let mut digits = hex.chars();
+        let value = digits.next()?.to_digit(16)? * 16 + digits.next()?.to_digit(16)?;
+        let Ok(byte) = u8::try_from(value) else { return None };
+        return digits.next().is_none().then_some(byte);
+    }
+    match body.as_bytes() {
+        b"\\n" => Some(b'\n'),
+        b"\\r" => Some(b'\r'),
+        b"\\t" => Some(b'\t'),
+        b"\\0" => Some(b'\0'),
+        b"\\\\" => Some(b'\\'),
+        b"\\'" => Some(b'\''),
+        b"\\\"" => Some(b'"'),
+        &[byte] if byte.is_ascii() && !matches!(byte, b'\n' | b'\r' | b'\t' | b'\'' | b'\\') => Some(byte),
+        _ => None,
+    }
+}
+
 fn char_value(body: &str) -> Option<u32> {
     if let Some(hex) = body.strip_prefix("\\u{") {
         let mut chars = hex.chars();
         let scalar = unicode_escape(&mut chars)?;
         return chars.next().is_none().then_some(u32::from(scalar));
     }
-    let simple = match body {
-        "\\n" => Some('\n'),
-        "\\r" => Some('\r'),
-        "\\t" => Some('\t'),
-        "\\0" => Some('\0'),
-        "\\\\" => Some('\\'),
-        "\\'" => Some('\''),
-        _ => None,
-    };
-    if let Some(c) = simple {
-        return Some(u32::from(c));
+    if body.is_ascii() {
+        return byte_value(body).filter(u8::is_ascii).map(u32::from);
     }
     let mut chars = body.chars();
     let c = chars.next()?;
-    (chars.next().is_none() && c != '\\').then_some(u32::from(c))
+    chars.next().is_none().then_some(u32::from(c))
 }
 
 /// The pattern type `base is PAT` from what [`parse_pattern_type`] read, `base` already lowered
@@ -3798,7 +3825,7 @@ fn lower_record_type_in(
         None => tc::RecordSchema::of_sorted_names(&sorted_names),
     };
     tys.register_record_schema(schema, &sorted_names)
-        .map_err(|crate::portable::Full| Refused::Check(CheckError::Limit(tc::Limit::Table)))?;
+        .map_err(Refused::Check)?;
     let list = tys.intern_list(&sorted_tys)?;
     Ok(tys.intern(tc::PNode::Record(schema, list))?)
 }
@@ -3808,7 +3835,7 @@ mod record_ops_tests {
     use super::{
         Alloc, BadRow, ConstIdx, DropWith, ExprId, FnMode, IntTy, Name, PTy, PatEnd, PatRange,
         PortableTys, Refused, TypeId, TypeRef, Types, UintTy, ZirBodyView, collect_type_regions,
-        head, lower_record_type_ref, parse_pattern_type, pattern_alternatives, scratch_vec, tc,
+        head, lower_record_type_ref, parse_pattern_type, pat_end, pattern_alternatives, scratch_vec, tc,
         to_typeck, verification_mode,
     };
     use crate::tests::{present, success};
@@ -3818,12 +3845,29 @@ mod record_ops_tests {
     #[test]
     fn only_unquoted_pipes_separate_pattern_alternatives() {
         let range = blaze_surface::Range { start: 0, end: 0 };
-        let parsed = success(parse_pattern_type(r"char is '\'' | '|' | '\\'", range));
-        for (slot, ch) in parsed.ranges.iter().zip(['\'', '|', '\\']) {
+        let parsed = success(parse_pattern_type(r#"char is '\'' | '|' | '\\' | '\x7c' | '\"'"#, range));
+        for (slot, ch) in parsed.ranges.iter().zip(['\'', '|', '\\', '|', '"']) {
             let end = Some(PatEnd::Char(u32::from(ch)));
             assert_eq!(*slot, Some(PatRange { start: end, end, inclusive: true }));
         }
         assert!(pattern_alternatives(r#""a\"|b"|'|'"#).eq([r#""a\"|b""#, "'|'"]));
+    }
+
+    #[test]
+    fn byte_pattern_ends_require_one_byte_and_valid_escapes() {
+        for (text, byte) in [
+            ("b'a'", b'a'), (r"b'\x00'", 0), (r"b'\xFf'", 255),
+            (r"b'\n'", b'\n'), (r"b'\r'", b'\r'), (r"b'\t'", b'\t'), (r"b'\0'", 0),
+            (r"b'\''", b'\''), (r#"b'\"'"#, b'"'), (r"b'\\'", b'\\'),
+        ] {
+            assert_eq!(pat_end(text), Some(PatEnd::Int { neg: false, magnitude: u128::from(byte) }));
+        }
+        for text in [
+            "b''", "b'ab'", "b'é'", "b'''", "b'\t'", r"b'\q'", r"b'\u{41}'",
+            r"b'\x0'", r"b'\x000'", r"b'\xgg'", r"'\xff'",
+        ] {
+            assert_eq!(pat_end(text), None, "{text}");
+        }
     }
 
     struct TestCfg;
@@ -4041,27 +4085,24 @@ mod record_ops_tests {
         fx.finish();
 
         let alloc = blaze_own::testing::heap().alloc();
-        let lowered = blaze_zir::body::lower_body_with_extensions(
+        let lowered = success(blaze_zir::body::lower_body_with_extensions(
             src,
             blaze_surface::Edition::E2024,
             blaze_zir::Extensions::ALL_BLAZE,
             &mut VerifyCfg,
             &mut blaze_zir::body::NoModule,
             alloc,
-        ).map_err(|_| "verification body lowering")?;
+        ));
         let view = lowered.view();
         assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
         let mut tys = PortableTys::new_in(alloc);
         let mut env = RecordTestTypes::new(alloc);
-        let body = with alloc = alloc { to_typeck(&view, owner, &mut tys, &mut env) }
-            .map_err(|_| "verification body conversion")?;
+        let body = success(with alloc = alloc { to_typeck(&view, owner, &mut tys, &mut env) });
         let body = with alloc = alloc { body.copy_in() };
         assert_eq!(body.fn_mode, mode, "{src}");
         let mut cx = tc::InferCtx::new_in(alloc);
         let input = body.view(tys.view());
-        let checked = match tc::check(&input, &fx, &mut cx, &tc::Needs::new_in(alloc), alloc)
-            .map_err(|_| "verification type checking")?
-        {
+        let checked = match success(tc::check(&input, &fx, &mut cx, &tc::Needs::new_in(alloc), alloc)) {
             tc::Outcome::Done(checked) => checked,
             tc::Outcome::Need(_) => return Err("unexpected verification dependency"),
         };
@@ -4070,7 +4111,7 @@ mod record_ops_tests {
             match mode {
                 FnMode::Spec | FnMode::Proof => assert!(matches!(projection, Ok(None)), "{src}"),
                 FnMode::Exec if checked.diags.is_empty() => {
-                    let exec = projection.map_err(|_| "project clean body")?.ok_or("executable owner")?;
+                    let exec = success(projection).ok_or("executable owner")?;
                     let runtime = exec.body();
                     assert!(!runtime.needs_erasure(), "{src}");
                     assert_eq!(runtime.exprs.len(), exec.checked().expr_ty.len(), "{src}");
@@ -4084,6 +4125,54 @@ mod record_ops_tests {
             }
         }
         Ok(checked)
+    }
+
+    #[test]
+    fn byte_range_exhausts_u8_and_narrows_union() -> Result<(), &'static str> {
+        let direct = check_modes(r"fn f() { match b'a' { b'\x00'..=b'\xff' => () } }", FnMode::Exec)?;
+        assert!(direct.diags.is_empty(), "{:?}", direct.diags);
+
+        let mut fx = tc::fixture::Fx::new();
+        let byte = fx.u8();
+        let flag = fx.ty(tc::PNode::Bool);
+        let members = fx.list(&[byte, flag]);
+        let union = fx.ty(tc::PNode::Union(members));
+        let unit = fx.unit();
+        let owner = fx.func("f", 0, &[union], unit, Default::default());
+        fx.finish();
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let lowered = success(blaze_zir::body::lower_body_with_extensions(
+            r"fn f(x: u8 | bool) { match x { byte @ b'\x00'..=b'\xff' => (), rest => () } }",
+            blaze_surface::Edition::E2024,
+            blaze_zir::Extensions::ALL_BLAZE,
+            &mut TestCfg,
+            &mut blaze_zir::body::NoModule,
+            alloc,
+        ));
+        let view = lowered.view();
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+        let mut body = success(with alloc = alloc { to_typeck(&view, owner, &mut tys, &mut env) });
+        let [first, rest] = body.arms.as_slice() else { return Err("expected two match arms") };
+        let (first, rest) = (first.pat, rest.pat);
+        // The parser accepts either a type annotation or an @ payload. Supply only the
+        // union member annotation here, keeping the parsed payload and its evidence intact.
+        let Some(tc::Pat::Bind { sub: Some(_), ty, .. }) = body.value_mut().pats.get_mut(first.ix()) else {
+            return Err("expected a byte binding with a range payload");
+        };
+        *ty = Some(success(tys.intern(tc::PNode::Uint(UintTy::U8))));
+        let input = body.view(tys.view());
+        let mut cx = tc::InferCtx::new_in(alloc);
+        let tc::Outcome::Done(checked) = success(tc::check(&input, &fx, &mut cx, &tc::Needs::new_in(alloc), alloc)) else {
+            return Err("unexpected union dependency");
+        };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(checked.union_pat_of(rest), Some(tc::UnionPat::Variant(1)));
+        let residual = present(checked.local_ty.get(rest.ix()).copied());
+        assert_eq!(checked.types.view().node(residual), Ok(tc::PNode::Bool));
+        Ok(())
     }
 
     #[test]

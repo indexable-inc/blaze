@@ -19,7 +19,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_ty::product_row::{RowPlanError, RowSide, plan_row_unify};
 
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{Name, RecordSchema};
 use crate::machine::Machine;
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
@@ -190,12 +190,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for (i, &nm) in names.iter().enumerate() {
                 let field_idx = crate::table_index(i)?;
                 let fty = self.ty.list_get(list, field_idx);
-                if !seen.insert(nm) {
+                if seen.try_replace(nm).map_err(|r| table_alloc(r.why))?.is_some() {
                     if duplicate.is_none() {
                         duplicate = Some(nm);
                     }
                 } else {
-                    fields.push((nm, fty));
+                    fields.try_push((nm, fty)).map_err(|r| table_alloc(r.why))?;
                 }
             }
 
@@ -210,7 +210,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         tail = Some(cur);
                         break;
                     };
-                    if cur == root || !tails.insert(cur) {
+                    if cur == root || tails.try_replace(cur).map_err(|r| table_alloc(r.why))?.is_some() {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
                     schema = next_schema;

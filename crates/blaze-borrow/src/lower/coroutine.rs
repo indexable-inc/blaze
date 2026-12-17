@@ -129,6 +129,7 @@ impl<A: Allocator + Copy> Cancellation<A> {
 
 /// An async block's body lowered as its own flow.
 pub struct LoweredAsync<A: Allocator + Copy> {
+    pub owner: ItemKey,
     pub flow: Flow<A>,
     /// Per local of `flow`, its type in `ck.types` (`PTy`).
     pub local_ty: Vec<PTy, A>,
@@ -168,7 +169,9 @@ impl<A: Allocator + Copy> LoweredAsync<A> {
     /// Check it against the actual columns before allocating those bitsets.
     pub(super) fn flow_for_suspension(&self) -> Result<&Flow<A>, Refusal> {
         let malformed = Refusal { form: Form::Malformed, range: self.range };
-        let locals = usize::try_from(self.flow.locals).map_err(|_| malformed)?;
+        let locals = usize::try_from(self.flow.locals).map_err(|cause| {
+            Refusal::failure(self.owner, self.range, crate::lower::LowerCause::LocalCount { count: self.flow.locals, cause })
+        })?;
         if self.flow.args >= self.flow.locals || self.local_ty.len() != locals || self.local_wrap.len() != locals {
             return Err(malformed);
         }
@@ -212,7 +215,9 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
         let sig = *ck.closures.column::<2>().get(row).ok_or(malformed)?;
         let tys = ck.types.view();
         let Ok(PNode::FnPtr(l, _)) = tys.node(sig) else { return Err(malformed) };
-        let all = tys.list(l).map_err(|_| malformed)?;
+        let all = tys.list(l).map_err(|cause| {
+            Refusal::failure(body.owner, range, crate::lower::LowerCause::ClosureInputs { node: sig, cause })
+        })?;
         let Some((&output, inputs)) = all.split_last() else { return Err(malformed) };
         if inputs.len() != params.len() {
             return Err(malformed);
@@ -245,7 +250,7 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
     let point_of = core::mem::replace(&mut l.points, Vec::new_in(alloc));
     let identity = core::mem::replace(&mut l.identity, Vec::new_in(alloc));
     let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
-    Ok(LoweredAsync { flow, local_ty, point_of, local_wrap, identity, range, externals, params, coarse: l.coarse.get() })
+    Ok(LoweredAsync { owner: body.owner, flow, local_ty, point_of, local_wrap, identity, range, externals, params, coarse: l.coarse.get() })
 }
 
 /// An `async fn`'s root block (`body.root`) lowered as [`lower_async`] lowers it, with the
@@ -314,9 +319,11 @@ impl<A: Allocator + Copy> AsyncWitness<A> {
         self.lowered.flow.args
     }
     /// The locals saved at some suspension: `blaze_flow::saved`, the one rule of what a state
-    /// stores. Past its bound, refused by name (`Form::Bound`).
+    /// stores. The refusal retains the flow bound in `LowerCause::Saved`.
     pub fn saved(&self, alloc: A) -> Result<blaze_flow::Saved<A>, Refusal> {
-        blaze_flow::suspend::saved(&self.lowered.flow, alloc).map_err(|_| Refusal { form: Form::Bound, range: self.lowered.range })
+        blaze_flow::suspend::saved(&self.lowered.flow, alloc).map_err(|cause| {
+            Refusal::failure(self.lowered.owner, self.lowered.range, crate::lower::LowerCause::Saved(cause))
+        })
     }
     /// The exact interior's elements ([`interior_parts`] over the witness).
     pub fn interior_parts(&self, ck: &Checked<'_>, block: ExprId, alloc: A) -> Result<Vec<InteriorPart, A>, Refusal> {
@@ -421,7 +428,9 @@ fn parts_with<A: Allocator + Copy>(
     let range = lowered.range;
     let refuse = |form: Form| Refusal { form, range };
     let flow = lowered.flow_for_suspension()?;
-    let saved = blaze_flow::suspend::saved(flow, alloc).map_err(|_| refuse(Form::Bound))?;
+    let saved = blaze_flow::suspend::saved(flow, alloc).map_err(|cause| {
+        Refusal::failure(lowered.owner, range, crate::lower::LowerCause::Saved(cause))
+    })?;
     let record = ck.types.view();
     let mut parts: Vec<InteriorPart, A> = Vec::new_in(alloc);
     // run_async lays the Places captures as arguments with exactly the wrap
@@ -478,14 +487,20 @@ fn interior_with<A: Allocator + Copy>(
         if !seen.insert(ty) {
             continue;
         }
-        let node = record.node(ty).map_err(|_| refuse(Form::InteriorTable))?;
+        let node = record.node(ty).map_err(|cause| {
+            Refusal::failure(lowered.owner, range, crate::lower::LowerCause::InteriorNode { node: ty, cause })
+        })?;
         if target.get(ty) != Some(&node) {
             return Err(refuse(Form::InteriorTable));
         }
         let start = todo.len();
-        record.children_of(node, &mut todo).map_err(|_| refuse(Form::InteriorTable))?;
+        record.children_of(node, &mut todo).map_err(|cause| {
+            Refusal::failure(lowered.owner, range, crate::lower::LowerCause::RecordChildren { node: ty, cause })
+        })?;
         children.clear();
-        target.children_of(node, &mut children).map_err(|_| refuse(Form::InteriorTable))?;
+        target.children_of(node, &mut children).map_err(|cause| {
+            Refusal::failure(lowered.owner, range, crate::lower::LowerCause::TargetChildren { node: ty, cause })
+        })?;
         if todo.get(start..) != Some(children.as_slice()) {
             return Err(refuse(Form::InteriorTable));
         }
@@ -493,15 +508,21 @@ fn interior_with<A: Allocator + Copy>(
     let mut tys: ScratchVec<PTy, A> = ScratchVec::with_capacity_in(parts.len(), alloc);
     for p in parts.iter() {
         let t = match p.wrap {
-            Some(m) => out.intern(PNode::Ref(m, p.ty)).map_err(|_| refuse(Form::Bound))?,
+            Some(m) => out.intern(PNode::Ref(m, p.ty)).map_err(|cause| {
+                Refusal::failure(lowered.owner, range, crate::lower::LowerCause::InteriorRef { node: p.ty, cause })
+            })?,
             None => p.ty,
         };
         tys.push(t);
     }
     tys.sort_unstable();
     tys.dedup();
-    let list = out.intern_list(&tys).map_err(|_| refuse(Form::Bound))?;
-    out.intern(PNode::Tuple(list)).map_err(|_| refuse(Form::Bound))
+    let list = out.intern_list(&tys).map_err(|cause| {
+        Refusal::failure(lowered.owner, range, crate::lower::LowerCause::InteriorList(cause))
+    })?;
+    out.intern(PNode::Tuple(list)).map_err(|cause| {
+        Refusal::failure(lowered.owner, range, crate::lower::LowerCause::InteriorTuple(cause))
+    })
 }
 
 impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'_, '_, F, A, R> {

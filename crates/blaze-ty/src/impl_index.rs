@@ -645,7 +645,8 @@ mod tests {
         let bytes = index.encode_flat_aligned(alloc)?;
         assert_eq!(bytes.as_slice(), index.encode_flat_aligned(alloc)?.as_slice());
         // The first trait's BOOL run starts at the fifth column's offset.
-        let members = ix(u32::from_le_bytes(bytes[48..52].try_into().map_err(|_| ImplIndexError::Bounds)?));
+        let words = bytes.as_slice().as_chunks::<4>().0;
+        let members = ix(u32::from_le_bytes(*words.get(12).ok_or(ImplIndexError::Bounds)?));
         let mut page = Page([0; 512]);
         for shift in [0, 1, 2, 3, 7] {
             let image = &mut page.0[shift..shift + bytes.len()];
@@ -687,8 +688,8 @@ mod tests {
             (116, u32::MAX, ImplIndexError::Bounds), (128, 2, ImplIndexError::Order),
             (148, u32::MAX, ImplIndexError::Radix),
         ] {
-            let saved: [u8; 4] = bytes[at..at + 4].try_into().map_err(|_| ImplIndexError::Bounds)?;
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let word = bytes.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<4>).ok_or(ImplIndexError::Bounds)?;
+            let saved = core::mem::replace(word, value.to_le_bytes());
             assert_eq!(TraitImplIndexView::from_bytes(&bytes).unwrap_err(), error);
             bytes[at..at + 4].copy_from_slice(&saved);
         }
@@ -701,13 +702,15 @@ mod tests {
         let mut builder = TraitImplIndexBuilder::new_in(alloc);
         builder.insert(TraitId(0), Shape::int(IntTy::I32), ImplId(7));
         let mut bytes = builder.build().encode_flat_aligned(alloc)?;
-        let at = ix(u32::from_le_bytes(bytes[48..52].try_into().map_err(|_| ImplIndexError::Bounds)?));
+        let words = bytes.as_slice().as_chunks::<4>().0;
+        let at = ix(u32::from_le_bytes(*words.get(12).ok_or(ImplIndexError::Bounds)?));
         bytes[at + 4..at + 8].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(TraitImplIndexView::from_bytes(&bytes).unwrap_err(), ImplIndexError::Order);
         let mut builder = TraitImplIndexBuilder::new_in(alloc);
         builder.insert(TraitId(0), Shape::BOOL, ImplId(7));
         let mut bytes = builder.build().encode_flat_aligned(alloc)?;
-        let at = ix(u32::from_le_bytes(bytes[32..36].try_into().map_err(|_| ImplIndexError::Bounds)?));
+        let words = bytes.as_slice().as_chunks::<4>().0;
+        let at = ix(u32::from_le_bytes(*words.get(8).ok_or(ImplIndexError::Bounds)?));
         bytes[at..at + 4].copy_from_slice(&0x5000_0000u32.to_le_bytes());
         assert_eq!(TraitImplIndexView::from_bytes(&bytes).unwrap_err(), ImplIndexError::Order);
         Ok(())

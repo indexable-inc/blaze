@@ -120,7 +120,7 @@ impl Stream {
             Trait::Body { close, next } if i >= *next => match token.k {
                 K::P(b'{' | b'(' | b'[') => *next = v.closing(i).map_or(*close, |end| end + 1),
                 K::Ident if token.word() == W_FN => {
-                    let mut trait_sink = Sink { cands, template: Template::QueryOption, alloc: sink.alloc };
+                    let mut trait_sink = Sink { refused: sink.refused, cands, template: Template::QueryOption, alloc: sink.alloc };
                     fact(v, i, &mut trait_sink);
                 }
                 K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}

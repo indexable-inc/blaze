@@ -27,7 +27,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualAnyAllFind,
     name: "manual-any-all-find",
     lint: "manual_any_all_find",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

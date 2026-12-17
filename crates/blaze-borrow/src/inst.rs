@@ -1047,7 +1047,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
     };
     let malformed = |node: PTy, what: Bad| Refused::Malformed { item, node, what };
     let step_bound = || malformed(output.ty, Bad::StepBound);
-    let types_len = u32::try_from(generics.types.len()).map_err(|_| step_bound())?;
+    let types_len = blaze_own::blaze_int::len32(generics.types.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?;
     pool_end(0, types_len).ok_or_else(step_bound)?;
     // This is the first environment after clear. No pool has a prefix.
     let (regs_start, late_start, types_start) = (0, 0, 0);
@@ -1067,7 +1067,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             let mut early = 0u32;
             for i in 0..count {
                 let late = match l {
-                    Lifetimes::Params(p) => p.is_late(i).map_err(|_| malformed(output.ty, Bad::LifetimePast { index: i }))?,
+                    Lifetimes::Params(p) => p.is_late(i).map_err(|cause| malformed(output.ty, Bad::LifetimeRead { index: i, cause }))?,
                     Lifetimes::Early(_) => false,
                 };
                 if late {
@@ -1086,7 +1086,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for a in generics.types {
                 envs.types.push(Some(Side::caller(*a)));
             }
-            let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
+            let id = EnvId(blaze_own::blaze_int::len32(envs.envs.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Item { bindable: false, gat_base: count },
                 delta: None,
@@ -1122,11 +1122,11 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for t in inputs.iter().chain(core::iter::once(&output)) {
                 for r in t.col {
                     if let Region::Late { binder: b, var } = *r {
-                        let dense = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
+                        let dense = blaze_own::blaze_int::len32(envs.late.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?;
                         if b != binder || var < dense {
                             continue;
                         }
-                        let suffix = u32::try_from(sparse.len()).map_err(|_| step_bound())?;
+                        let suffix = blaze_own::blaze_int::len32(sparse.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?;
                         if dense.saturating_add(suffix) >= MOST_WALK_STEPS {
                             if sparse.contains_key(&var) {
                                 continue;
@@ -1144,8 +1144,8 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for (var, origin) in sparse {
                 envs.late.push((binder, var, origin));
             }
-            let late_len = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
-            let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
+            let late_len = blaze_own::blaze_int::len32(envs.late.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?;
+            let id = EnvId(blaze_own::blaze_int::len32(envs.envs.len()).map_err(|cause| malformed(output.ty, Bad::Narrowed(cause)))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Owner { binder: Some(binder) },
                 delta: None,

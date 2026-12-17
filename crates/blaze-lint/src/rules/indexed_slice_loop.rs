@@ -26,7 +26,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IndexedSliceLoop,
     name: "indexed-slice-loop",
     lint: "indexed_slice_loop",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

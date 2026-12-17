@@ -23,7 +23,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BranchDivergentInnerLoop,
     name: "branch-divergent-inner-loop",
     lint: "branch_divergent_inner_loop",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "branch-divergent-inner-loop",

@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionManualFuture,
     name: "blaze-edition-manual-future",
     lint: "blaze_edition_manual_future",
-    version: 1,
+    version: 11,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "blaze-edition-manual-future",

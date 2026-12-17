@@ -430,7 +430,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if norm != x_res {
                     if let TyView::Record(ns, _) = self.ty.view(norm) {
                         if let Some(names) = self.record_names(ns) {
-                            ex.out.register_record_schema(ns, names).map_err(|crate::portable::Full| CheckError::Limit(Limit::Table))?;
+                            ex.out.register_record_schema(ns, names)?;
                         }
                     }
                     x_res = norm;
@@ -709,8 +709,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 crate::body::slice("record_names", &self.record_names, list)?
             };
             ex.out
-                .register_record_schema(schema, names)
-                .map_err(|crate::portable::Full| CheckError::Limit(Limit::Table))?;
+                .register_record_schema(schema, names)?;
         }
         Ok(())
     }
@@ -786,7 +785,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok((expr_ty, pat_ty, local_ty))
     }
 
-    /// Stage 3: exports adjustments, stably sorted by expression.
+    /// Stage 3: exports adjustments by expression, preserving each coercion chain.
     #[inline(never)]
     fn wb_adjusts(&mut self, ex: &mut Export<'a>) -> Result<Adjusts<'a>, CheckError> {
         let mut adjusts: Adjusts<'a> = Soa::try_with_capacity_in(self.adjust.len().min(MAX_INITIAL_CAPACITY), self.alloc).map_err(table_alloc)?;
@@ -796,6 +795,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             adjusts.try_push((e, kind, p)).map_err(|r| table_alloc(r.why))?;
         }
         adjusts.sort_by_key(|rows, i| rows.column::<0>().get(i).copied());
+        // Each desugared '?' consumes its pending residual site once. Sort those
+        // unique keys in place before splitting the rows into output columns.
+        self.try_adjusts.sort_unstable_by_key(|row| row.0);
+        for i in 0..self.try_adjusts.len() {
+            let &(expr, kind, target) = self.try_adjusts.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            let ty = self.export(ex, target, At::Expr(expr))?;
+            ex.out.try_adjusts.try_push((expr, kind, ty)).map_err(|r| table_alloc(r.why))?;
+        }
         Ok(adjusts)
     }
 
@@ -1301,7 +1308,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `resolve_type_vars_in_body`: the record, or the needs when writeback's own reads met a
     /// hole (a run past a hole makes no record: world.rs `Hole`).
-    pub(crate) fn writeback(mut self) -> Result<crate::Outcome<'a>, CheckError> {
+    pub(crate) fn writeback(
+        mut self, log: &mut Option<crate::zir::Guarded<'a, crate::AskLog>>,
+    ) -> Result<crate::Outcome<'a>, CheckError> {
         let alloc = self.alloc;
         let mut ex = Export {
             out: PortableTys::new_in(alloc),
@@ -1311,6 +1320,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         self.wb_register_record_schemas(&mut ex)?;
         let (expr_ty, pat_ty, local_ty) = self.wb_node_tys(&mut ex)?;
+        // Use the same concrete ADT instantiations as the checked record.
+        let layout = self.pod_zeroable_adts(&ex.out, &expr_ty, &pat_ty);
+        *log = self.reads.take_log();
+        match layout {
+            Err(crate::error::Stop::Need(q)) => {
+                return Ok(crate::Outcome::Need(self.reads.finish_need(Some(q), alloc)));
+            }
+            Ok(()) | Err(crate::error::Stop::Error(_)) if self.reads.holed() => {
+                return Ok(crate::Outcome::Need(self.reads.finish_need(None, alloc)));
+            }
+            Err(crate::error::Stop::Error(err)) => return Err(err),
+            Ok(()) => {}
+        }
         let adjusts = self.wb_adjusts(&mut ex)?;
         let callees = self.wb_callees(&mut ex)?;
         let (const_args, pat_const_args) = self.wb_const_args(&mut ex)?;

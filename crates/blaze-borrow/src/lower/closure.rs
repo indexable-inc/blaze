@@ -406,8 +406,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             };
             let Some(next) = remaining.checked_sub(children) else { return self.refuse(Form::Bound, e) };
             remaining = next;
-            heads.children_of(dn, &mut left).map_err(|_| Refusal { form: Form::SigColumnType, range: range_of(self.body, e) })?;
-            self.tys.children_of(bn, &mut right).map_err(|_| Refusal { form: Form::TypeNode, range: range_of(self.body, e) })?;
+            heads.children_of(dn, &mut left).map_err(|cause| {
+                Refusal::failure(self.body.owner, range_of(self.body, e), crate::lower::LowerCause::CaptureDeclared { node: d, cause })
+            })?;
+            self.tys.children_of(bn, &mut right).map_err(|cause| {
+                Refusal::failure(self.body.owner, range_of(self.body, e), crate::lower::LowerCause::CaptureValue { node: b, cause })
+            })?;
             if left.len() != right.len() {
                 return Ok(false);
             }

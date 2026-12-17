@@ -188,7 +188,9 @@ impl<'a> BucketIndex<'a> {
             prefilter::filter(goal, columns, out);
             return Ok(());
         }
-        if self.tree.get().is_none() {
+        let tree = if let Some(tree) = self.tree.get() {
+            tree
+        } else {
             let tree = ImplTree::compile(columns, alloc)?;
             let owned = with alloc = alloc { blaze_own::cap::Box::try_new(tree) }
                 .map_err(|r| crate::error::table_alloc(r.why))?;
@@ -198,9 +200,10 @@ impl<'a> BucketIndex<'a> {
                 let alloc = tree.alloc();
                 blaze_own::DropWith::drop_with(tree, alloc);
             };
-            self.tree.set(blaze_own::LinearGuard::new(owned, release)).map_err(|_| CheckError::Limit(Limit::Table))?;
-        }
-        self.tree.get().ok_or(CheckError::Limit(Limit::Table))?.filter(goal, columns, out)
+            let guarded = blaze_own::LinearGuard::new(owned, release);
+            self.tree.get_or_init(|| guarded)
+        };
+        tree.filter(goal, columns, out)
     }
 }
 

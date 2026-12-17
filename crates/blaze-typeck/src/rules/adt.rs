@@ -613,7 +613,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.diag(DiagCode::ArgCount, At::Expr(e), count);
             }
             for init in inits {
-                if self.find_adt_field(k, variant, fields, init.name).is_some() && !self.reads.member_visible(k, init.name)? {
+                if self.find_adt_field(k, variant, fields, init.name)?.is_some() && !self.reads.member_visible(k, init.name)? {
                     self.diag(DiagCode::PrivateField, At::Expr(init.expr), About::found_named(ty, init.name));
                 }
             }
@@ -1300,7 +1300,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
         let Some(v) = adt.variants.get(crate::u32_to_usize(variant)) else { return Ok(None) };
         let declared = adt.checked_fields(v)?;
-        match self.find_adt_field(k, variant, declared, name).and_then(|i| declared.get(crate::u32_to_usize(i))) {
+        match self.find_adt_field(k, variant, declared, name)?.and_then(|i| declared.get(crate::u32_to_usize(i))) {
             Some(d) => Ok(Some(self.lower(adt.types, d.ty, Lower::Args(args), cause)?)),
             None => Ok(None),
         }

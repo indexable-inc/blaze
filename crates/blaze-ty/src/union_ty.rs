@@ -100,6 +100,10 @@ pub enum WidenMode {
 /// Errors produced by union construction, widening, narrowing, impl checks, or branch inference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnionError {
+    /// Union construction or tag remapping could not allocate its storage.
+    AllocationRefused(blaze_own::AllocFailure),
+    /// The overlap walk exhausted its budget before reaching a decision.
+    StepLimitExceeded,
     /// Local tags and widening maps can address at most 65,536 distinct members.
     TooManyMembers { count: usize },
     /// Two members have the same lifetime-erased key under [`DuplicatePolicy::RejectDuplicate`].
@@ -121,6 +125,14 @@ pub enum UnionError {
     /// Unannotated heterogeneous branches (`if c { 1u8 } else { "x" }`) do not implicitly infer a
     /// union type.
     NoImplicitUnion { lhs: Ty, rhs: Ty },
+}
+
+blaze_own::enum_from!(UnionError { AllocationRefused(blaze_own::AllocFailure) });
+
+impl<T: Copy> From<blaze_own::Refused<T>> for UnionError {
+    fn from(refused: blaze_own::Refused<T>) -> Self {
+        Self::AllocationRefused(refused.why)
+    }
 }
 
 /// Niche availability of a single union member payload.
@@ -389,8 +401,8 @@ pub fn may_overlap(
     b: Ty,
     disjoint_bounds: &[DisjointBound],
     scratch: Alloc<'_>,
-) -> bool {
-    let mut stack = guard(with alloc = scratch { cap::Vec::with_capacity(8) }, scratch);
+) -> Result<bool, UnionError> {
+    let mut stack = guard(cap::Vec::new(), scratch);
     with alloc = scratch { may_overlap_with_stack(tys, a, b, disjoint_bounds, &mut stack.0) }
 }
 
@@ -400,23 +412,25 @@ fn may_overlap_with_stack(
     b: Ty,
     disjoint_bounds: &[DisjointBound],
     stack: &mut cap::Vec<(Ty, Ty)>,
-) -> bool using alloc: Alloc<'_> {
+) -> Result<bool, UnionError> using alloc: Alloc<'_> {
     stack.clear();
-    stack.push((a, b));
-    let mut steps: usize = 0;
+    // Charge work when scheduled, including pending siblings. Each list slot
+    // pays for at most one child, even when the argument has no type to push.
+    let mut remaining = MAX_OVERLAP_STEPS;
+    let mut charge = |count: usize| -> Result<(), UnionError> {
+        remaining = remaining.checked_sub(count).ok_or(UnionError::StepLimitExceeded)?;
+        Ok(())
+    };
+    charge(1)?;
+    stack.try_push((a, b))?;
 
     while let Some((x, y)) = stack.pop() {
-        steps += 1;
-        if steps > MAX_OVERLAP_STEPS {
-            // Fail closed: conservatively report overlap rather than looping or risking unsoundness.
-            return true;
-        }
         if x == y {
             continue;
         }
         let bound = DisjointBound::from_erased(x, y);
         if disjoint_bounds.binary_search(&bound).is_ok() {
-            return false;
+            return Ok(false);
         }
 
         let kx = tys.ty_kind(x);
@@ -431,14 +445,12 @@ fn may_overlap_with_stack(
                 let other = if matches!(kx, TyKind::Union(_)) { y } else { x };
                 if !may_be_polymorphic(tys, other) && !matches!(tys.ty_kind(other), TyKind::Union(_)) {
                     // Every rigid, inhabited alternative survives substitution.
-                    for arg in tys.list(args) {
-                        if steps == MAX_OVERLAP_STEPS {
-                            return true;
-                        }
-                        steps += 1;
+                    let members = tys.list(args);
+                    charge(members.len())?;
+                    for arg in members {
                         if let Some(member) = arg.ty() {
                             if member != Ty::NEVER && member != other && !may_be_polymorphic(tys, member) {
-                                return false;
+                                return Ok(false);
                             }
                         }
                     }
@@ -473,11 +485,11 @@ fn may_overlap_with_stack(
 
             (TyKind::IntVar(_), TyKind::Int(_) | TyKind::Uint(_) | TyKind::SubByteInt(_) | TyKind::IntVar(_))
             | (TyKind::Int(_) | TyKind::Uint(_) | TyKind::SubByteInt(_), TyKind::IntVar(_)) => {}
-            (TyKind::IntVar(_), _) | (_, TyKind::IntVar(_)) => return false,
+            (TyKind::IntVar(_), _) | (_, TyKind::IntVar(_)) => return Ok(false),
 
             (TyKind::FloatVar(_), TyKind::Float(_) | TyKind::SmallFloat(_) | TyKind::FloatVar(_))
             | (TyKind::Float(_) | TyKind::SmallFloat(_), TyKind::FloatVar(_)) => {}
-            (TyKind::FloatVar(_), _) | (_, TyKind::FloatVar(_)) => return false,
+            (TyKind::FloatVar(_), _) | (_, TyKind::FloatVar(_)) => return Ok(false),
 
             (TyKind::Adt(d1, args1), TyKind::Adt(d2, args2))
             | (TyKind::FnDef(d1, args1), TyKind::FnDef(d2, args2))
@@ -486,99 +498,75 @@ fn may_overlap_with_stack(
             | (TyKind::Coroutine(d1, args1), TyKind::Coroutine(d2, args2))
             | (TyKind::CoroutineWitness(d1, args1), TyKind::CoroutineWitness(d2, args2)) => {
                 if d1 != d2 {
-                    return false;
+                    return Ok(false);
                 }
                 let (l1, l2) = (tys.list(args1), tys.list(args2));
                 if l1.len() != l2.len() {
-                    return false;
+                    return Ok(false);
                 }
+                charge(l1.len())?;
                 for (a1, a2) in l1.iter().zip(l2.iter()) {
                     if let (Some(t1), Some(t2)) = (a1.ty(), a2.ty()) {
-                        stack.push((t1, t2));
+                        stack.try_push((t1, t2))?;
                     } else if let (Some(c1), Some(c2)) = (a1.konst(), a2.konst()) {
                         if let (ConstKind::Value(t1, v1), ConstKind::Value(t2, v2)) =
                             (tys.const_kind(c1), tys.const_kind(c2))
                         {
                             if v1 != v2 {
-                                return false;
+                                return Ok(false);
                             }
-                            stack.push((t1, t2));
+                            stack.try_push((t1, t2))?;
                         }
                     }
                 }
             }
-            (TyKind::Ref(_, t1, m1), TyKind::Ref(_, t2, m2)) => {
+            (TyKind::Ref(_, t1, m1), TyKind::Ref(_, t2, m2))
+            | (TyKind::RawPtr(t1, m1), TyKind::RawPtr(t2, m2)) => {
                 if m1 != m2 {
-                    return false;
+                    return Ok(false);
                 }
-                stack.push((t1, t2));
+                charge(1)?;
+                stack.try_push((t1, t2))?;
             }
-            (TyKind::OutRef(_, t1), TyKind::OutRef(_, t2)) => {
-                stack.push((t1, t2));
-            }
-            (TyKind::RawPtr(t1, m1), TyKind::RawPtr(t2, m2)) => {
-                if m1 != m2 {
-                    return false;
-                }
-                stack.push((t1, t2));
-            }
-            (TyKind::Slice(t1), TyKind::Slice(t2)) => {
-                stack.push((t1, t2));
+            (TyKind::OutRef(_, t1), TyKind::OutRef(_, t2))
+            | (TyKind::Slice(t1), TyKind::Slice(t2)) => {
+                charge(1)?;
+                stack.try_push((t1, t2))?;
             }
             (TyKind::Pat(b1, r1), TyKind::Pat(b2, r2)) => {
                 let rigid = |f: Flags| f.is_ground() && !f.has(Flags::ALIAS | Flags::ERROR);
                 if r1 != r2 && rigid(tys.node_flags(r1.node())) && rigid(tys.node_flags(r2.node())) {
-                    return false;
+                    return Ok(false);
                 }
-                stack.push((b1, b2));
+                charge(1)?;
+                stack.try_push((b1, b2))?;
             }
             (TyKind::Array(t1, c1), TyKind::Array(t2, c2)) => {
                 if let (ConstKind::Value(a, v1), ConstKind::Value(b, v2)) =
                     (tys.const_kind(c1), tys.const_kind(c2))
                 {
                     if v1 != v2 {
-                        return false;
+                        return Ok(false);
                     }
-                    stack.push((a, b));
+                    charge(1)?;
+                    stack.try_push((a, b))?;
                 }
-                stack.push((t1, t2));
+                charge(1)?;
+                stack.try_push((t1, t2))?;
             }
-            (TyKind::Tuple(l1), TyKind::Tuple(l2)) => {
+            (TyKind::Record(h1, _), TyKind::Record(h2, _)) if h1 != h2 => return Ok(false),
+            (TyKind::FnPtr(_, h1), TyKind::FnPtr(_, h2)) if h1 != h2 => return Ok(false),
+            (TyKind::Tuple(l1), TyKind::Tuple(l2))
+            | (TyKind::Record(_, l1), TyKind::Record(_, l2))
+            | (TyKind::FnPtr(l1, _), TyKind::FnPtr(l2, _)) => {
                 let (s1, s2) = (tys.list(l1), tys.list(l2));
                 if s1.len() != s2.len() {
-                    return false;
+                    return Ok(false);
                 }
+                charge(s1.len())?;
                 for (a1, a2) in s1.iter().zip(s2.iter()) {
                     if let (Some(t1), Some(t2)) = (a1.ty(), a2.ty()) {
-                        stack.push((t1, t2));
-                    }
-                }
-            }
-            (TyKind::Record(h1, l1), TyKind::Record(h2, l2)) => {
-                if h1 != h2 {
-                    return false;
-                }
-                let (s1, s2) = (tys.list(l1), tys.list(l2));
-                if s1.len() != s2.len() {
-                    return false;
-                }
-                for (a1, a2) in s1.iter().zip(s2.iter()) {
-                    if let (Some(t1), Some(t2)) = (a1.ty(), a2.ty()) {
-                        stack.push((t1, t2));
-                    }
-                }
-            }
-            (TyKind::FnPtr(l1, h1), TyKind::FnPtr(l2, h2)) => {
-                if h1 != h2 {
-                    return false;
-                }
-                let (s1, s2) = (tys.list(l1), tys.list(l2));
-                if s1.len() != s2.len() {
-                    return false;
-                }
-                for (a1, a2) in s1.iter().zip(s2.iter()) {
-                    if let (Some(t1), Some(t2)) = (a1.ty(), a2.ty()) {
-                        stack.push((t1, t2));
+                        stack.try_push((t1, t2))?;
                     }
                 }
             }
@@ -587,7 +575,7 @@ fn may_overlap_with_stack(
                     && !may_be_polymorphic(tys, x)
                     && !may_be_polymorphic(tys, y)
                 {
-                    return false;
+                    return Ok(false);
                 }
             }
             // Any other distinct rigid heads are provably disjoint.
@@ -648,11 +636,11 @@ fn may_overlap_with_stack(
                 | TyKind::Record(..)
                 | TyKind::Union(_)
                 | TyKind::NotAType,
-            ) => return false,
+            ) => return Ok(false),
         }
     }
 
-    true
+    Ok(true)
 }
 
 /// Canonical, order-independent, lifetime-erased union type (`A | B | C`).
@@ -711,22 +699,22 @@ impl<'a> UnionTy<'a> {
     ) -> Result<Self, UnionError> {
         let mut union = Self::empty(alloc);
         let disjoint_bounds = &mut union.disjoint_bounds;
-        with alloc = alloc { disjoint_bounds.reserve(raw_bounds.len()); }
+        with alloc = alloc { disjoint_bounds.try_reserve(raw_bounds.len()) }?;
         for &b in raw_bounds {
-            with alloc = alloc { disjoint_bounds.push(DisjointBound::new(cx, b.lhs, b.rhs, alloc)); }
+            with alloc = alloc { disjoint_bounds.try_push(DisjointBound::new(cx, b.lhs, b.rhs, alloc)) }?;
         }
         disjoint_bounds.sort_unstable();
         disjoint_bounds.dedup();
 
         let members = &mut union.members;
-        with alloc = alloc { members.reserve(raw_members.len()); }
+        with alloc = alloc { members.try_reserve(raw_members.len()) }?;
         for &ty in raw_members {
             if ty == Ty::NEVER {
                 // `!` is the algebraic identity element of union (`A | ! == A`).
                 continue;
             }
             let key = erase_regions(cx, ty, alloc);
-            with alloc = alloc { members.push(UnionMember { key, ty }); }
+            with alloc = alloc { members.try_push(UnionMember { key, ty }) }?;
         }
         // Use a deterministic representative when two members differ only by lifetime.
         members.sort_unstable_by_key(|m| (m.key, m.ty));
@@ -748,27 +736,33 @@ impl<'a> UnionTy<'a> {
         if members.len() > usize::from(u16::MAX) + 1 {
             return Err(UnionError::TooManyMembers { count: members.len() });
         }
+        union.check_disjointness(&cx.tys)?;
+        Ok(union)
+    }
 
+    fn check_disjointness(&self, tys: &Tys<'_>) -> Result<(), UnionError> {
+        let members = &self.members;
+        let alloc = self.alloc;
         // Distinct concrete keys cannot overlap. Only polymorphic members need a scan,
         // even if a single generic appears in a large otherwise concrete union.
         let mut stack = guard(cap::Vec::new(), alloc);
-        for ma in members.iter().filter(|m| may_be_polymorphic(&cx.tys, m.key)) {
+        for ma in members.iter().filter(|m| may_be_polymorphic(tys, m.key)) {
             for mb in members.iter() {
-                if ma.key == mb.key || (mb.key < ma.key && may_be_polymorphic(&cx.tys, mb.key)) {
+                if ma.key == mb.key || (mb.key < ma.key && may_be_polymorphic(tys, mb.key)) {
                     continue;
                 }
                 let lhs = ma.key.min(mb.key);
                 let rhs = ma.key.max(mb.key);
                 let overlap = with alloc = alloc {
-                    may_overlap_with_stack(&cx.tys, lhs, rhs, disjoint_bounds, &mut stack.0)
-                };
+                    may_overlap_with_stack(tys, lhs, rhs, &self.disjoint_bounds, &mut stack.0)
+                }?;
                 if overlap {
                     return Err(UnionError::ParamOverlap { lhs, rhs });
                 }
             }
         }
 
-        Ok(union)
+        Ok(())
     }
 
     /// Canonical sorted member slice; each member's slice index is its local tag.
@@ -850,17 +844,23 @@ impl<'a> UnionTy<'a> {
 
     /// Checks whether `self` can widen by value into `target` (`self ⊆ target`) in O(N + M) time.
     pub fn can_widen(&self, target: &UnionTy<'_>) -> Result<(), UnionError> {
-        self.remap(target, |_| {})
+        self.remap(target, |_| Ok(()))
     }
 
-    fn remap(&self, target: &UnionTy<'_>, mut emit: impl FnMut(u16)) -> Result<(), UnionError> {
+    fn remap(
+        &self,
+        target: &UnionTy<'_>,
+        mut emit: impl FnMut(u16) -> Result<(), UnionError>,
+    ) -> Result<(), UnionError> {
         let (mut i, mut j) = (0, 0);
         while let (Some(sm), Some(tm)) = (self.members.get(i), target.members.get(j)) {
             let s = sm.key;
             let t = tm.key;
             if s == t {
-                let tag = u16::try_from(j).map_err(|_| UnionError::TooManyMembers { count: target.len() })?;
-                emit(tag);
+                let Ok(tag) = u16::try_from(j) else {
+                    return Err(UnionError::TooManyMembers { count: target.len() });
+                };
+                emit(tag)?;
                 i += 1;
                 j += 1;
             } else if s < t {
@@ -903,13 +903,13 @@ impl<'a> UnionTy<'a> {
 
     /// Computes the compile-time by-value re-tag mapping `map[source_tag] = target_tag` from
     /// subset `self` to superset `target` in O(N + M) sorted merge.
-    pub fn widen_tag_map(
+    pub fn widen_tag_map<A: Allocator>(
         &self,
         target: &UnionTy<'_>,
-        alloc: Alloc<'a>,
-    ) -> Result<Vec<u16, Alloc<'a>>, UnionError> {
-        let mut map = Vec::with_capacity_in(self.members.len(), alloc);
-        self.remap(target, |tag| map.push(tag))?;
+        alloc: A,
+    ) -> Result<Vec<u16, A>, UnionError> {
+        let mut map = Vec::try_with_capacity_in(self.len(), alloc)?;
+        self.remap(target, |tag| map.try_push(tag).map_err(UnionError::from))?;
         Ok(map)
     }
 
@@ -1184,9 +1184,6 @@ impl<'a> UnionTy<'a> {
 // First-class `?` widening plans (`TryWidenPlan`) & exhaustive `match` narrowing
 // -------------------------------------------------------------------------------------------------
 
-/// Maximum reference indirection depth inspected when checking `&Union` widening refusal (Rule 18).
-const MAX_REF_PEEL_DEPTH: usize = 32;
-
 /// Compile-time coercion / re-tagging plan for `?` error propagation from an incoming error
 /// `src_err` into a target structural error union `dst_union`.
 #[derive(Debug)]
@@ -1240,9 +1237,31 @@ pub fn plan_try_widen_union<A: Allocator>(
         return Ok(TryWidenPlan::InjectMember { target_tag });
     }
 
-    let mut map = Vec::with_capacity_in(src_union.len(), alloc);
-    src_union.remap(dst_union, |tag| map.push(tag))?;
-    Ok(TryWidenPlan::RemapTags(map))
+    src_union.widen_tag_map(dst_union, alloc).map(TryWidenPlan::RemapTags)
+}
+
+/// An interned member list carries no disjointness evidence.
+fn raw_union_members<'a>(
+    tys: &Tys<'_>,
+    ty: Ty,
+    alloc: Alloc<'a>,
+) -> Result<crate::GuardedVec<'a, Ty>, UnionError> {
+    let TyKind::Union(list) = tys.ty_kind(ty) else {
+        let mut single = crate::GuardedVec::new_in(alloc);
+        if ty != Ty::NEVER {
+            single.try_push(ty)?;
+        }
+        return Ok(single);
+    };
+    let args = tys.list(list);
+    let mut raw = crate::GuardedVec::try_with_capacity_in(args.len(), alloc)?;
+    for &arg in args {
+        let member = arg.ty().ok_or(UnionError::UnknownMember { key: ty })?;
+        if member != Ty::NEVER {
+            raw.try_push(member)?;
+        }
+    }
+    Ok(raw)
 }
 
 /// Computes the compile-time `?` widening plan for propagating `src_err` (`Result<T, src_err>?`)
@@ -1252,7 +1271,8 @@ pub fn plan_try_widen_union<A: Allocator>(
 /// - `!` (never) or canonically identical error types -> [`TryWidenPlan::Identity`].
 /// - Single concrete error injection `A -> A | B | C` -> [`TryWidenPlan::InjectMember`].
 /// - Subset union widening `A | B -> A | B | C` in O(N + M) -> [`TryWidenPlan::RemapTags`].
-/// - Refuses reference widening (`&(A | B)` / `&mut (A | B)`) with [`UnionError::RefCannotWiden`].
+/// - A reference can be injected as a member, but the referent cannot be retagged.
+///   The caller must still prove lifetime compatibility through `FromResidual`.
 /// - Refuses non-subset errors with [`UnionError::NotSubset`].
 pub fn plan_try_widen<A: Allocator>(
     cx: &mut TyCx<'_>,
@@ -1264,42 +1284,57 @@ pub fn plan_try_widen<A: Allocator>(
         return Ok(TryWidenPlan::Identity);
     }
 
-    // Refuse reference widening of a union (`&(A | B)` or `&mut (A | B)`): local tag encodings
-    // differ across distinct unions so widening is by-value only.
-    let mut cur = src_err;
-    let mut depth = 0;
-    while let TyKind::Ref(_, inner, _) | TyKind::OutRef(_, inner) = cx.tys.ty_kind(cur) {
-        if depth == MAX_REF_PEEL_DEPTH {
-            return Err(UnionError::RefCannotWiden);
-        }
-        depth += 1;
-        cur = inner;
-    }
-    if depth > 0 && matches!(cx.tys.ty_kind(cur), TyKind::Union(_)) {
-        return Err(UnionError::RefCannotWiden);
-    }
-
     let scratch = cx.tys.allocator();
-    if let TyKind::Union(src_list) = cx.tys.ty_kind(src_err) {
-        let args = cx.tys.list(src_list);
-        let mut raw_src = guard(with alloc = scratch { cap::Vec::with_capacity(args.len()) }, scratch);
-        for &arg in args {
-            let m = arg.ty().ok_or(UnionError::UnknownMember { key: src_err })?;
-            with alloc = scratch { raw_src.0.push(m); }
-        }
-        let src_union = UnionTy::from_members(cx, &raw_src.0, scratch)?;
+    if let TyKind::Union(_) = cx.tys.ty_kind(src_err) {
+        let raw = raw_union_members(&cx.tys, src_err, scratch)?;
+        let src_union = UnionTy::from_members_with_policy(
+            cx,
+            raw.as_slice(),
+            dst_union.disjoint_bounds(),
+            DuplicatePolicy::CollapseIdentical,
+            scratch,
+        )?;
         return plan_try_widen_union(&src_union, dst_union, WidenMode::ByValue, alloc);
     }
 
     let key = erase_regions(cx, src_err, scratch);
-    let Some(target_tag) = dst_union.tag_of_key(key) else {
-        return Err(UnionError::NotSubset { missing_member: key });
-    };
-    if dst_union.members.len() == 1 {
-        Ok(TryWidenPlan::Identity)
-    } else {
-        Ok(TryWidenPlan::InjectMember { target_tag })
+    if let Some(target_tag) = dst_union.tag_of_key(key) {
+        return if dst_union.members.len() == 1 {
+            Ok(TryWidenPlan::Identity)
+        } else {
+            Ok(TryWidenPlan::InjectMember { target_tag })
+        };
     }
+
+    // Both reference keys already have regions erased. Their referents' member sets
+    // can diagnose a strict subset, but cannot authorize a widening.
+    if let TyKind::Ref(_, src, mutability) = cx.tys.ty_kind(key) {
+        let referent_keys = |ty| {
+            let mut keys = raw_union_members(&cx.tys, ty, scratch)?;
+            keys.sort_unstable();
+            keys.dedup_by(|a, b| *a == *b);
+            Ok::<_, UnionError>(keys)
+        };
+        let mut source = None;
+        for member in dst_union.members.iter() {
+            let TyKind::Ref(_, dst, dst_mutability) = cx.tys.ty_kind(member.key) else {
+                continue;
+            };
+            if mutability != dst_mutability || !matches!(cx.tys.ty_kind(dst), TyKind::Union(_)) {
+                continue;
+            }
+            let src_keys = match &source {
+                Some(keys) => keys,
+                None => source.insert(referent_keys(src)?),
+            };
+            let target = referent_keys(dst)?;
+            let mut remaining = target.iter();
+            if src_keys.len() < target.len() && src_keys.iter().all(|s| remaining.any(|t| t == s)) {
+                return Err(UnionError::RefCannotWiden);
+            }
+        }
+    }
+    Err(UnionError::NotSubset { missing_member: key })
 }
 
 /// Pattern kind of one arm in a `match` expression over a structural [`UnionTy`].
@@ -1573,12 +1608,40 @@ impl<'a> ErrorSetInfer<'a> {
 mod tests {
     use super::{
         AUTO_TRAITS, AutoTrait, BranchCheck, DisjointBound, DuplicatePolicy, ErrorSetInfer, InstMember,
-        MAX_REF_PEEL_DEPTH, MatchArm, MatchExhaustiveness, MemberLayout, NarrowResult, NicheKind,
+        MatchArm, MatchExhaustiveness, MemberLayout, NarrowResult, NicheKind,
         ParametricUnionTy, TryWidenPlan, Ty, TyCx, UnionError, UnionTy, WidenMode, cap,
         check_branch_against_expected, check_impl_allowed, check_match_exhaustiveness, erase_regions,
         guard, infer_branch_union, may_overlap, niche_for_ty, plan_try_widen, plan_try_widen_union,
     };
     use crate::ids::{Def, IntTy, List, Mutability, Region, UintTy};
+
+    #[test]
+    fn construction_and_remapping_preserve_allocator_refusals() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let fail = blaze_own::testing::FailAt::at(alloc, 0);
+        let owner = blaze_own::Erased::new(&fail);
+        let members = [Ty::BOOL, Ty::CHAR];
+        assert!(matches!(
+            UnionTy::from_members(&mut cx, &members, owner.handle()),
+            Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+        let param = cx.tys.param(0);
+        fail.fail_at(fail.seen());
+        assert!(matches!(
+            may_overlap(&cx.tys, param, Ty::BOOL, &[], owner.handle()),
+            Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+
+        let src = UnionTy::from_members(&mut cx, &members, alloc)?;
+        let dst = UnionTy::from_members(&mut cx, &[Ty::UNIT, Ty::BOOL, Ty::CHAR], alloc)?;
+        fail.fail_at(fail.seen());
+        assert!(matches!(
+            plan_try_widen_union(&src, &dst, WidenMode::ByValue, owner.handle()),
+            Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn tags_use_every_u16_value_once_after_deduplication() -> Result<(), UnionError> {
@@ -1692,24 +1755,87 @@ mod tests {
     }
 
     #[test]
-    fn widening_rejects_uninspected_references_and_non_type_arguments() -> Result<(), UnionError> {
+    fn reference_injection_distinguishes_exact_widening_and_unrelated_members() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let ab = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::uint(UintTy::U8)], alloc)?;
+        let ab_ty = ab.to_ty(&mut cx);
+        let ref_ab = cx.tys.reference(Region::STATIC, ab_ty, Mutability::Not);
+        let ref_a = cx.tys.reference(Region::STATIC, Ty::BOOL, Mutability::Not);
+        let ref_char = cx.tys.reference(Region::STATIC, Ty::CHAR, Mutability::Not);
+        let mut_ref_a = cx.tys.reference(Region::STATIC, Ty::BOOL, Mutability::Mut);
+        let dst = UnionTy::from_members(&mut cx, &[ref_ab, Ty::int(IntTy::I32)], alloc)?;
+        let target_tag = dst.tag_of(&mut cx, ref_ab, alloc).ok_or(UnionError::UnknownMember { key: ref_ab })?;
+        assert_eq!(
+            plan_try_widen(&mut cx, ref_ab, &dst, alloc),
+            Ok(TryWidenPlan::InjectMember { target_tag })
+        );
+        assert_eq!(plan_try_widen(&mut cx, ref_a, &dst, alloc), Err(UnionError::RefCannotWiden));
+        for src in [ref_char, mut_ref_a] {
+            let missing_member = erase_regions(&mut cx, src, alloc);
+            assert_eq!(plan_try_widen(&mut cx, src, &dst, alloc), Err(UnionError::NotSubset { missing_member }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn widening_rejects_absent_references_and_non_type_arguments() -> Result<(), UnionError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
         let u = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::UNIT], alloc)?;
         let ty = u.to_ty(&mut cx);
         let out = cx.tys.out_ref(Region::STATIC, ty);
         let mut deep = ty;
-        for _ in 0..MAX_REF_PEEL_DEPTH {
+        for _ in 0..33 {
             deep = cx.tys.reference(Region::STATIC, deep, Mutability::Not);
         }
         for src in [deep, out] {
-            let dst = UnionTy::from_members(&mut cx, &[src], alloc)?;
-            assert_eq!(plan_try_widen(&mut cx, src, &dst, alloc), Err(UnionError::RefCannotWiden));
+            let missing_member = erase_regions(&mut cx, src, alloc);
+            assert_eq!(plan_try_widen(&mut cx, src, &u, alloc), Err(UnionError::NotSubset { missing_member }));
         }
         let list = cx.tys.mk_list(&[Region::STATIC.arg()]);
         let bad = cx.tys.union(list);
         assert_eq!(plan_try_widen(&mut cx, bad, &u, alloc), Err(UnionError::UnknownMember { key: bad }));
         Ok(())
+    }
+
+    #[test]
+    fn wide_tuple_exhausts_overlap_budget_before_stack_growth() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let param = cx.tys.param(0);
+        let generic = cx.tys.tuple_of(&[param; super::MAX_OVERLAP_STEPS]);
+        let rigid = cx.tys.tuple_of(&[Ty::BOOL; super::MAX_OVERLAP_STEPS]);
+
+        // The root spends one step. Permit its allocation and refuse the first growth.
+        let fail = blaze_own::testing::FailAt::at(alloc, 1);
+        let owner = blaze_own::Erased::new(&fail);
+        assert_eq!(
+            may_overlap(&cx.tys, generic, rigid, &[], owner.handle()),
+            Err(UnionError::StepLimitExceeded)
+        );
+        assert_eq!(fail.seen(), 1);
+    }
+
+    #[test]
+    fn overlap_budget_exhaustion_is_not_param_overlap() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let mark = cx.tys.list_mark();
+        for index in (0u32..).take(super::MAX_OVERLAP_STEPS) {
+            let param = cx.tys.param(index);
+            cx.tys.list_push(param.arg());
+        }
+        let params = cx.tys.list_finish(mark);
+        // The root comparison spends one step, leaving the final member unvisited.
+        let poly = cx.tys.union(params);
+        assert_eq!(may_overlap(&cx.tys, poly, Ty::BOOL, &[], alloc), Err(UnionError::StepLimitExceeded));
+        let generic = cx.tys.tuple(params);
+        let rigid = cx.tys.tuple_of(&[Ty::BOOL; super::MAX_OVERLAP_STEPS]);
+        assert!(matches!(
+            UnionTy::from_members(&mut cx, &[generic, rigid], alloc),
+            Err(UnionError::StepLimitExceeded)
+        ));
     }
 
     #[test]
@@ -1721,21 +1847,21 @@ mod tests {
         let b = cx.tys.mk_ty_list(&[Ty::BOOL, Ty::CHAR]);
         let poly = cx.tys.union(a);
         let concrete = cx.tys.union(b);
-        assert!(may_overlap(&cx.tys, poly, concrete, &[], alloc));
-        assert!(may_overlap(&cx.tys, poly, Ty::CHAR, &[], alloc));
-        assert!(may_overlap(&cx.tys, Ty::CHAR, poly, &[], alloc));
-        assert!(!may_overlap(&cx.tys, Ty::BOOL, poly, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, poly, concrete, &[], alloc), Ok(true));
+        assert_eq!(may_overlap(&cx.tys, poly, Ty::CHAR, &[], alloc), Ok(true));
+        assert_eq!(may_overlap(&cx.tys, Ty::CHAR, poly, &[], alloc), Ok(true));
+        assert_eq!(may_overlap(&cx.tys, Ty::BOOL, poly, &[], alloc), Ok(false));
         let n = cx.tys.const_value(t, 1);
         let m = cx.tys.const_value(Ty::uint(UintTy::Usize), 1);
         let a = cx.tys.array(Ty::BOOL, n);
         let b = cx.tys.array(Ty::BOOL, m);
-        assert!(may_overlap(&cx.tys, a, b, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, a, b, &[], alloc), Ok(true));
         let n = cx.tys.const_bound(0, 0);
         let r1 = cx.tys.mk_list(&[n.arg(), n.arg()]);
         let r2 = cx.tys.mk_list(&[m.arg(), m.arg()]);
         let a = cx.tys.pat(Ty::uint(UintTy::Usize), r1);
         let b = cx.tys.pat(Ty::uint(UintTy::Usize), r2);
-        assert!(may_overlap(&cx.tys, a, b, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, a, b, &[], alloc), Ok(true));
     }
 
     #[test]
@@ -2151,6 +2277,76 @@ mod tests {
         Ok(())
     }
 
+    fn verified_generic_unions<'a>(
+        cx: &mut TyCx<'_>,
+        alloc: super::Alloc<'a>,
+    ) -> Result<(UnionTy<'a>, UnionTy<'a>), UnionError> {
+        let t = cx.tys.param(0);
+        let u = cx.tys.param(1);
+        let word = Ty::uint(UintTy::U32);
+        let distinct = DisjointBound::new(cx, t, u, alloc);
+        let policy = DuplicatePolicy::CollapseIdentical;
+        let pair = UnionTy::from_members_with_policy(cx, &[t, u], &[distinct], policy, alloc)?;
+        let bounds = [
+            distinct,
+            DisjointBound::new(cx, t, word, alloc),
+            DisjointBound::new(cx, u, word, alloc),
+        ];
+        let wider = UnionTy::from_members_with_policy(cx, &[t, u, word], &bounds, policy, alloc)?;
+        Ok((pair, wider))
+    }
+
+    #[test]
+    fn try_widen_rejects_unproven_generic_source_before_subset_check() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let t = cx.tys.param(0);
+        let u = cx.tys.param(1);
+        let members = cx.tys.mk_list(&[t.arg(), u.arg()]);
+        let src = cx.tys.union(members);
+        let dst = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::CHAR], alloc)?;
+        assert_eq!(
+            plan_try_widen(&mut cx, src, &dst, alloc),
+            Err(UnionError::ParamOverlap { lhs: t, rhs: u })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn try_widen_verified_generic_union_is_identity() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let (pair, _) = verified_generic_unions(&mut cx, alloc)?;
+        let src = pair.to_ty(&mut cx);
+        assert_eq!(plan_try_widen(&mut cx, src, &pair, alloc), Ok(TryWidenPlan::Identity));
+        Ok(())
+    }
+
+    #[test]
+    fn try_widen_verified_generic_union_remaps_tags() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let (pair, wider) = verified_generic_unions(&mut cx, alloc)?;
+        let src = pair.to_ty(&mut cx);
+        let plan = plan_try_widen(&mut cx, src, &wider, alloc)?;
+        assert!(matches!(plan, TryWidenPlan::RemapTags(tags) if tags.as_slice() == &[1, 2]));
+        Ok(())
+    }
+
+    #[test]
+    fn try_widen_verified_generic_union_rejects_reference_retagging() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let (pair, wider) = verified_generic_unions(&mut cx, alloc)?;
+        let pair_ty = pair.to_ty(&mut cx);
+        let wider_ty = wider.to_ty(&mut cx);
+        let src = cx.tys.reference(Region::STATIC, pair_ty, Mutability::Not);
+        let target = cx.tys.reference(Region::STATIC, wider_ty, Mutability::Not);
+        let dst = UnionTy::from_members(&mut cx, &[target], alloc)?;
+        assert_eq!(plan_try_widen(&mut cx, src, &dst, alloc), Err(UnionError::RefCannotWiden));
+        Ok(())
+    }
+
     #[test]
     fn plan_try_widen_identity_inject_remap_nonsubset_and_ref_rejection() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -2239,21 +2435,22 @@ mod tests {
             Err(UnionError::NotSubset { missing_member: d })
         );
 
-        // 5. Reference widening (`&(A | C)`, `&mut (A | C)`, `&&(A | C)`) is strictly refused.
+        // 5. Only same-mutability references to a strict superset require retagging.
         let ref_ac = cx.tys.reference(Region::STATIC, ac_ty, Mutability::Not);
         let mut_ref_ac = cx.tys.reference(Region::STATIC, ac_ty, Mutability::Mut);
         let ref_ref_ac = cx.tys.reference(Region::STATIC, ref_ac, Mutability::Not);
+        let ref_abc = cx.tys.reference(Region::STATIC, abc_ty, Mutability::Not);
+        let mut_ref_abc = cx.tys.reference(Region::STATIC, abc_ty, Mutability::Mut);
+        let Ok(refs) = UnionTy::from_members(&mut cx, &[ref_abc, mut_ref_abc], alloc) else {
+            panic!("invalid reference union fixture");
+        };
+        for src in [ref_ac, mut_ref_ac] {
+            assert_eq!(plan_try_widen(&mut cx, src, &refs, alloc), Err(UnionError::RefCannotWiden));
+        }
+        let missing_member = erase_regions(&mut cx, ref_ref_ac, alloc);
         assert_eq!(
-            plan_try_widen(&mut cx, ref_ac, &abc, alloc),
-            Err(UnionError::RefCannotWiden)
-        );
-        assert_eq!(
-            plan_try_widen(&mut cx, mut_ref_ac, &abc, alloc),
-            Err(UnionError::RefCannotWiden)
-        );
-        assert_eq!(
-            plan_try_widen(&mut cx, ref_ref_ac, &abc, alloc),
-            Err(UnionError::RefCannotWiden)
+            plan_try_widen(&mut cx, ref_ref_ac, &refs, alloc),
+            Err(UnionError::NotSubset { missing_member })
         );
         assert_eq!(
             plan_try_widen_union(&ac, &abc, WidenMode::ByRef(Mutability::Not), alloc),
@@ -2388,8 +2585,8 @@ mod tests {
         let out_t = cx.tys.out_ref(Region::STATIC, param_t);
         let out_u32 = cx.tys.out_ref(Region::STATIC, u32_ty);
         let out_i32 = cx.tys.out_ref(Region::STATIC, i32_ty);
-        assert!(may_overlap(&cx.tys, out_t, out_u32, &[], alloc));
-        assert!(!may_overlap(&cx.tys, out_u32, out_i32, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, out_t, out_u32, &[], alloc), Ok(true));
+        assert_eq!(may_overlap(&cx.tys, out_u32, out_i32, &[], alloc), Ok(false));
         assert!(matches!(
             UnionTy::from_members(&mut cx, &[out_t, out_u32], alloc),
             Err(UnionError::ParamOverlap { .. })
@@ -2407,7 +2604,7 @@ mod tests {
         // 2. Pattern types `T is ..` and `u32 is ..` with the same range list MAY overlap!
         let pat_t = cx.tys.pat(param_t, List::EMPTY);
         let pat_u32 = cx.tys.pat(u32_ty, List::EMPTY);
-        assert!(may_overlap(&cx.tys, pat_t, pat_u32, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, pat_t, pat_u32, &[], alloc), Ok(true));
         assert!(matches!(
             UnionTy::from_members(&mut cx, &[pat_t, pat_u32], alloc),
             Err(UnionError::ParamOverlap { .. })
@@ -2419,7 +2616,7 @@ mod tests {
         let fn_t = cx.tys.fn_def(Def(700), args_t);
         let fn_u32 = cx.tys.fn_def(Def(700), args_u32);
         let fn_other = cx.tys.fn_def(Def(701), args_u32);
-        assert!(may_overlap(&cx.tys, fn_t, fn_u32, &[], alloc));
-        assert!(!may_overlap(&cx.tys, fn_t, fn_other, &[], alloc));
+        assert_eq!(may_overlap(&cx.tys, fn_t, fn_u32, &[], alloc), Ok(true));
+        assert_eq!(may_overlap(&cx.tys, fn_t, fn_other, &[], alloc), Ok(false));
     }
 }

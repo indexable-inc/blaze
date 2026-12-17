@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CollectThenIter,
     name: "collect-then-iter",
     lint: "collect_then_iter",
-    version: 5,
+    version: 15,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

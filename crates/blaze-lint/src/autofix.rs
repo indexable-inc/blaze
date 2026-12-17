@@ -56,6 +56,10 @@ impl IoRefs {
     pub(crate) const fn new() -> Self {
         Self { local_io: false, in_use: false, skip_until: 0, bare: Vec::new() }
     }
+
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.bare.free();
+    }
 }
 
 #[derive(Default)]
@@ -145,6 +149,11 @@ impl<'u> Imports<'u> {
             top_level, attr_end: 0, ref_use: false, ref_first: false, last_hole: None,
             current: None, completed: Vec::new(), references: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.completed.free();
+        self.references.free();
     }
 
     fn used(&self, tree: &UseTree, name: &'u str) -> bool {
@@ -536,7 +545,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.emit_io_ref(range);
             }
         }
-        state.bare.free();
+        state.free();
     }
 
     pub(crate) fn import_event(
@@ -695,8 +704,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     pub(crate) fn finish_imports(&mut self, mut state: Imports<'u>) using alloc: Alloc<'_> {
         self.close_import_scope(self.toks.len(), &mut state);
-        state.completed.free();
-        state.references.free();
+        state.free();
     }
 
     fn finish_use_tree(&mut self, tree: UseTree, refs: &Imports<'u>) using alloc: Alloc<'_> {

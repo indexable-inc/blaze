@@ -5,14 +5,14 @@ use super::{Kind, MAX_HEADER_STEPS, Module, View, buffered_text, item_terminator
 use super::scope_track::matching_angle_close;
 use crate::engine::{Cand, K, Plan, is_fn_modifier};
 use crate::redundant_auto_derive::full_attr_delete_span;
-use crate::{Arg, Rule, Span, Template, TestBits};
+use crate::{Arg, LintError, Rule, Span, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::LegacyEffectAttr,
     template: Template::LegacyEffectAttr,
     name: "legacy-effect-attr",
     lint: "legacy_effect_attr",
-    version: 4,
+    version: 14,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -35,20 +35,21 @@ pub(super) fn check_at(
     cands: &mut Vec<Cand>,
     fix_buf: &mut Vec<u8>,
     i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if view.safety_allowed(i, RULE.rule) {
-        return;
+        return Ok(());
     }
     let hit = if view.is_ident(i, "fn") {
         clause(view, i)
     } else if view.punct(i, b'#') {
-        attribute(view, fix_buf, i)
+        attribute(view, fix_buf, i)?
     } else {
         None
     };
     if let Some((range, kind, plan)) = hit {
-        cands.push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan });
+        cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan })?;
     }
+    Ok(())
 }
 
 /// Start after the parameters, skipping any generic declaration as one group.
@@ -142,38 +143,35 @@ fn attribute(
     view: &View<'_, '_>,
     fix_buf: &mut Vec<u8>,
     hash: usize,
-) -> Option<(Span, u32, Plan)> using alloc: Alloc<'_> {
+) -> Result<Option<(Span, u32, Plan)>, LintError> using alloc: Alloc<'_> {
     let inner = view.punct(hash + 1, b'!');
     let open = hash + 1 + usize::from(inner);
     if !view.punct(open, b'[') || !view.is_ident(open + 1, "blaze") || !view.colons(open + 2) {
-        return None;
+        return Ok(None);
     }
-    let close = view.closing(open)?;
+    let Some(close) = view.closing(open) else { return Ok(None) };
     let range = view.span(hash, close);
-    let delete = full_attr_delete_span(view.text, range)?;
+    let Some(delete) = full_attr_delete_span(view.text, range) else { return Ok(None) };
     let name = open + 4;
     if close == name + 1 && matches!(view.ident(name), Some("pure" | "noalloc" | "nopanic" | "nonblocking")) {
-        return Some((range, 0, Plan::Replace { range: delete, text: "" }));
+        return Ok(Some((range, 0, Plan::Replace { range: delete, text: "" })));
     }
-    if !view.is_ident(name, "expect") || !view.punct(name + 1, b'(') || view.closing(name + 1)? + 1 != close {
-        return None;
+    if !view.is_ident(name, "expect") || !view.punct(name + 1, b'(') || view.closing(name + 1) != close.checked_sub(1) {
+        return Ok(None);
     }
     let plan = if inner || !effect_list(view, name + 2, close - 1) {
         Plan::None
-    } else {
+    } else if let Some((at, gap)) = effect_insertion(view, close + 1) {
         let effects = view.span(name + 2, close - 2).of(view.text);
-        move_effects(view, close + 1, delete, effects, fix_buf).unwrap_or(Plan::None)
+        buffered_text(fix_buf, &[" / { ", effects, " }", gap])?
+            .map_or(Plan::None, |text| Plan::MoveEffects { delete, at, text })
+    } else {
+        Plan::None
     };
-    Some((range, 1, plan))
+    Ok(Some((range, 1, plan)))
 }
 
-fn move_effects(
-    view: &View<'_, '_>,
-    mut at: usize,
-    delete: Span,
-    effects: &str,
-    fix_buf: &mut Vec<u8>,
-) -> Option<Plan> using alloc: Alloc<'_> {
+fn effect_insertion(view: &View<'_, '_>, mut at: usize) -> Option<(u32, &'static str)> {
     while view.punct(at, b'#') && view.punct(at + 1, b'[') {
         // Two migrations must never insert competing rows at the same offset.
         if view.is_ident(at + 2, "blaze") && view.colons(at + 3) && view.is_ident(at + 5, "expect") {
@@ -218,8 +216,7 @@ fn move_effects(
     }
     let last = view.tok(insert - 1)?.end;
     let gap = if !view.punct(insert, b';') && view.touching(insert - 1) { " " } else { "" };
-    let text = buffered_text(fix_buf, &[" / { ", effects, " }", gap])?;
-    Some(Plan::MoveEffects { delete, at: last, text })
+    Some((last, gap))
 }
 
 #[cfg(test)]

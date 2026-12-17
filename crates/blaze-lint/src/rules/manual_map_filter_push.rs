@@ -27,7 +27,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualMapFilterPush,
     name: "manual-map-filter-push",
     lint: "manual_map_filter_push",
-    version: 4,
+    version: 14,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

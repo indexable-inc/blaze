@@ -3,7 +3,7 @@
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{Expr, FnPtrHeader, Mutbl, PNode, PatId};
 
-use crate::lower::{Form, Lower, Plant, Region, one_call::Production};
+use crate::lower::{Form, Lower, LowerCause, OneRuleWhy, Plant, Refusal, Region, one_call::Production};
 use super::adversarial_soundness_tests::AdvFacts;
 use super::region_fixture::{Decls, FnHead, P0, WithRegions, alloc, checked, run};
 
@@ -44,6 +44,15 @@ fn straight_line_parameter_calls_leave_field_sources_lazy() {
     assert_eq!(lower.stats.calls_unified, 0);
     assert!(lower.pat_fields.get().is_none());
     let flow = crate::must_ok(lower.take_flow(crate::lower::range_of(&view, root)), "finish flow");
+    // Taking the completed flow leaves a fresh builder without a block.
+    let range = crate::lower::range_of(&view, root);
+    assert_eq!(lower.take_flow(range).err(), Some(Refusal { form: Form::Builder, range }));
+    let block = lower.b.block();
+    let form = Form::OneRule {
+        callee: owner,
+        why: OneRuleWhy::FactRefused(LowerCause::Builder(blaze_flow::FlowError::UnfilledBlock(block))),
+    };
+    assert_eq!(lower.take_flow(range).err(), Some(Refusal { form, range }));
     crate::must_ok(lower.verify_copy_unknown(&flow), "copyable arguments");
     let record = crate::must_ok(blaze_flow::record::check(&flow, alloc()), "bounded flow");
     assert!(record.moves.is_empty() && record.borrows.is_empty());

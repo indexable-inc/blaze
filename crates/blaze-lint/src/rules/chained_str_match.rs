@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ChainedStrMatch,
     name: "chained-str-match",
     lint: "chained_str_match",
-    version: 2,
+    version: 12,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "chained-str-match",

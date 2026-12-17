@@ -68,6 +68,7 @@ pub enum ContractViolation {
     },
     /// Too many integer locals/parameters for the bounded Octagon domain (`> MAX_CONTRACT_VARS`).
     TooManyVars { count: usize, max: usize },
+    ProofCountOverflow(blaze_own::blaze_int::Narrowed),
     /// Underlying Octagon solver error (allocation or dimension bound).
     Solver(FormalError),
 }
@@ -601,7 +602,8 @@ pub fn verify_contract_clauses<'a>(
         });
     }
 
-    let count = |len: usize| u16::try_from(len).map_err(|_: core::num::TryFromIntError| FormalError::SizeOverflow);
+    let count = |len: usize| blaze_own::blaze_int::Cast::<usize, u16>::narrow(len)
+        .map_err(ContractViolation::ProofCountOverflow);
     let requires_count = count(requires.len())?;
     let ensures_count = count(ensures.len())?;
     let elided_bounds_checks = count(wire_checks.len())?;

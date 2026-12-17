@@ -19,7 +19,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnorderedMapIterInCodegen,
     name: "unordered-map-iter-in-codegen",
     lint: "unordered_map_iter_in_codegen",
-    version: 2,
+    version: 12,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unordered-map-iter-in-codegen",

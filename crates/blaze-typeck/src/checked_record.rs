@@ -76,7 +76,8 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// `UsingPassMode::Unsize { reborrow }` (tags 9..=10) in `Col::CallUsingArgs` (same 33B width).
 /// 15: `Question::SameCrate` (tag 27) for the scope of `#[non_exhaustive]`.
 /// 16: executable rows use dense runtime-only node and closure identities.
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd16";
+/// 17: tags 12 and 13 in `Col::Adjusts` apply to the error payload of `?`.
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd17";
 
 /// Alignment of the header end and every column start since `bzchkd13` (zero-padded).
 pub const COL_ALIGN: usize = 8;
@@ -303,6 +304,8 @@ pub enum CheckedRecordError {
     NotClean { what: &'static str, rows: u32 },
     /// A column exceeds the row count or record size limit.
     TooBig { column: &'static str },
+    /// A column count or byte offset cannot be represented at the required width.
+    Narrowed { column: &'static str, cause: blaze_own::blaze_int::Narrowed },
     /// A checked column or output buffer could not be allocated.
     Allocation { column: &'static str, cause: AllocFailure },
     /// A row's payload past its width: the encoder's own bug.
@@ -334,6 +337,7 @@ impl core::fmt::Display for CheckedRecordError {
         match *self {
             CheckedRecordError::NotClean { what, rows } => write!(f, "{AT}: the check is not clean ({rows} rows of `{what}`): no record is kept of it"),
             CheckedRecordError::TooBig { column } => write!(f, "{AT}: column `{column}` exceeds the row count or record size limit"),
+            CheckedRecordError::Narrowed { column, cause } => write!(f, "{AT}: column `{column}`: {cause}"),
             CheckedRecordError::Allocation { column, cause } => write!(f, "{AT}: could not allocate `{column}`: {cause}"),
             CheckedRecordError::Width { column, row } => write!(f, "{AT}: row {row} of `{column}` is wider than its column"),
             CheckedRecordError::Magic => write!(f, "{AT}: the bytes are not a checked-body record of this version"),
@@ -354,7 +358,7 @@ impl core::fmt::Display for CheckedRecordError {
 type E = CheckedRecordError;
 
 fn rows_u32(n: usize, column: &'static str) -> Result<u32, E> {
-    u32::try_from(n).map_err(|_: core::num::TryFromIntError| E::TooBig { column })
+    blaze_own::blaze_int::len32(n).map_err(|cause| E::Narrowed { column, cause })
 }
 
 /// One row being written: a stack buffer, its unused bytes zero.
@@ -802,7 +806,7 @@ fn get_node(g: &mut Get<'_>, b: Bounds<'_>) -> Result<(PNode, u64), E> {
 
 // ---- rows of the sparse tables -------------------------------------------------------------
 
-fn put_adjust(p: &mut Put, k: AdjustKind) {
+fn put_adjust(p: &mut Put, k: AdjustKind, residual: bool) {
     let (tag, arg, variant) = match k {
         AdjustKind::NeverToAny => (0, 0, 0),
         AdjustKind::Deref { overloaded: None } => (1, 0, 0),
@@ -816,8 +820,8 @@ fn put_adjust(p: &mut Put, k: AdjustKind) {
         AdjustKind::UnsafeFnPointer => (5, 0, 0),
         AdjustKind::MutToConstPointer => (6, 0, 0),
         AdjustKind::Unsize => (7, 0, 0),
-        AdjustKind::UnionInject { variant } => (8, 0, variant),
-        AdjustKind::UnionWiden => (9, 0, 0),
+        AdjustKind::UnionInject { variant } => (if residual { 12 } else { 8 }, 0, variant),
+        AdjustKind::UnionWiden => (if residual { 13 } else { 9 }, 0, 0),
         AdjustKind::RecordProject => (10, 0, 0),
         AdjustKind::UniformityWiden => (11, 0, 0),
     };
@@ -826,12 +830,12 @@ fn put_adjust(p: &mut Put, k: AdjustKind) {
     p.u32(variant);
 }
 
-fn get_adjust(g: &mut Get<'_>) -> Result<AdjustKind, E> {
+fn get_adjust(g: &mut Get<'_>) -> Result<(AdjustKind, bool), E> {
     let tag = g.u8()?;
     let arg = g.u8()?;
     let variant = g.u32()?;
     let plain = |k: AdjustKind| if arg == 0 && variant == 0 { Ok(k) } else { Err(g.bad(arg)) };
-    match tag {
+    let kind = match tag {
         0 => plain(AdjustKind::NeverToAny),
         1 if variant == 0 => Ok(AdjustKind::Deref {
             overloaded: match arg {
@@ -852,13 +856,14 @@ fn get_adjust(g: &mut Get<'_>) -> Result<AdjustKind, E> {
         5 => plain(AdjustKind::UnsafeFnPointer),
         6 => plain(AdjustKind::MutToConstPointer),
         7 => plain(AdjustKind::Unsize),
-        8 if arg == 0 => Ok(AdjustKind::UnionInject { variant }),
-        8 => Err(g.bad(arg)),
-        9 => plain(AdjustKind::UnionWiden),
+        8 | 12 if arg == 0 => Ok(AdjustKind::UnionInject { variant }),
+        8 | 12 => Err(g.bad(arg)),
+        9 | 13 => plain(AdjustKind::UnionWiden),
         10 => plain(AdjustKind::RecordProject),
         11 => plain(AdjustKind::UniformityWiden),
         _ => Err(g.bad(tag)),
-    }
+    }?;
+    Ok((kind, matches!(tag, 12 | 13)))
 }
 
 fn prim_tags(p: Prim) -> (u8, u8) {
@@ -1273,7 +1278,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         c.expr_ty.len(),
         c.pat_ty.len(),
         c.local_ty.len(),
-        c.adjusts.len(),
+        c.adjusts.len().checked_add(c.types.try_adjusts.len()).ok_or(E::TooBig { column: Col::Adjusts.name() })?,
         c.callees.len(),
         c.expr_defs.len(),
         c.const_args.len(),
@@ -1333,9 +1338,21 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
     w.column(Col::ExprTy, c.expr_ty.iter(), |p, &t| p.ty(t))?;
     w.column(Col::PatTy, c.pat_ty.iter(), |p, &t| p.ty(t))?;
     w.column(Col::LocalTy, c.local_ty.iter(), |p, &t| p.ty(t))?;
-    w.column(Col::Adjusts, c.adjusts.iter(), |p, (&expr, &kind, &ty)| {
+    // Keep the wire column sorted, with the residual first for a site that
+    // also coerces its success value. Preserve ordinary adjustment order.
+    let mut ordinary = c.adjusts.iter().peekable();
+    let mut residuals = c.types.try_adjusts.iter().peekable();
+    let adjustments = core::iter::from_fn(|| {
+        if let Some(&(expr, ..)) = residuals.peek()
+            && ordinary.peek().is_none_or(|&(other, ..)| expr <= other)
+        {
+            return residuals.next().map(|row| (row, true));
+        }
+        ordinary.next().map(|row| (row, false))
+    });
+    w.column(Col::Adjusts, adjustments, |p, ((&expr, &kind, &ty), residual)| {
         p.u32(expr.0);
-        put_adjust(p, kind);
+        put_adjust(p, kind, residual);
         p.ty(ty);
     })?;
     w.column(Col::Callees, c.callees.iter(), |p, (&expr, &key, &args)| {
@@ -1695,8 +1712,9 @@ impl<'r> CheckedRecord<'r> {
             let mask = Cast::<usize, u64>::widen(COL_MASK);
             let aligned = next.checked_add(mask).ok_or(E::TooBig { column: col.name() })? & !mask;
             let full = E::TooBig { column: col.name() };
-            let end = usize::try_from(aligned).map_err(|_: core::num::TryFromIntError| full)?;
-            let start = usize::try_from(next).map_err(|_: core::num::TryFromIntError| full)?;
+            let offset = |cause| E::Narrowed { column: col.name(), cause };
+            let end = Cast::<u64, usize>::narrow(aligned).map_err(offset)?;
+            let start = Cast::<u64, usize>::narrow(next).map_err(offset)?;
             let padding = bytes.get(start..end).ok_or(E::Length { need: aligned, have: byte_len })?;
             if let Some(&b) = padding.iter().find(|&&b| b != 0) {
                 return Err(E::Tag { column: col.name(), row: 0, tag: b });
@@ -2003,7 +2021,7 @@ impl<'r> CheckedRecord<'r> {
             };
             types
                 .register_record_schema(schema, names)
-                .map_err(|crate::portable::Full| E::Types(CheckError::Limit(crate::error::Limit::Table)))?;
+                .map_err(E::Types)?;
             Ok(())
         })?;
         if types.view().record_names_len() != record_names.len() {
@@ -2042,10 +2060,26 @@ impl<'r> CheckedRecord<'r> {
         let local_ty = tys(Col::LocalTy)?;
         let mut adjusts = Soa::try_with_capacity_in(soa_for(Col::Adjusts), alloc)
             .map_err(|cause| E::Allocation { column: Col::Adjusts.name(), cause })?;
+        let mut last_adjustment = None;
         self.each(Col::Adjusts, |g| {
             let e = ExprId(g.u32()?);
-            let k = get_adjust(g)?;
-            adjusts.push((e, k, b.ty(g, u32::MAX)?));
+            let (kind, residual) = get_adjust(g)?;
+            let target = b.ty(g, u32::MAX)?;
+            if residual {
+                let Some(PNode::Union(members)) = types.view().get(target) else {
+                    return Err(g.noncanonical());
+                };
+                if last_adjustment == Some(e) || e.0 >= self.rows(Col::ExprTy)
+                    || matches!(kind, AdjustKind::UnionInject { variant } if variant >= members.len)
+                {
+                    return Err(g.noncanonical());
+                }
+                types.try_adjusts.try_push((e, kind, target))
+                    .map_err(|r| E::Allocation { column: Col::Adjusts.name(), cause: r.why })?;
+            } else {
+                adjusts.push((e, kind, target));
+            }
+            last_adjustment = Some(e);
             Ok(())
         })?;
         let mut callees = Soa::try_with_capacity_in(soa_for(Col::Callees), alloc)

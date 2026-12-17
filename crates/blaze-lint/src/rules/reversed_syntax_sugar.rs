@@ -9,7 +9,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ReversedSyntaxSugar,
     name: "reversed-syntax-sugar",
     lint: "reversed_syntax_sugar",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {

@@ -9,7 +9,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::Stage0UnsupportedStd,
     name: "stage0-unsupported-std",
     lint: "stage0_unsupported_std",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "stage0-unsupported-std",

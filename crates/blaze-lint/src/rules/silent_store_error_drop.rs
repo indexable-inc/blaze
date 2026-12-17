@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SilentStoreErrorDrop,
     name: "silent-store-error-drop",
     lint: "silent_store_error_drop",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

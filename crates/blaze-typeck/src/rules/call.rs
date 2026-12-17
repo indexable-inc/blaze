@@ -704,8 +704,10 @@ mod tests {
             ("alias", "blaze-2026.11", true, true),
             ("alias", "2024", true, false),
         ] {
-            let edition = PackageEdition::of_manifest(manifest_edition)
-                .map_err(|_| crate::CheckError::Malformed(crate::Malformed::HoleInAnswer))?;
+            let edition = match PackageEdition::of_manifest(manifest_edition) {
+                Ok(edition) => edition,
+                Err(error) => panic!("invalid fixture edition {manifest_edition}: {error:?}"),
+            };
             let mut body = Bb::new();
             body.body_edition(Edition::E2024);
             let callee = body.path(&[written]);

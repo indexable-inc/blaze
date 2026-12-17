@@ -1540,7 +1540,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                     };
                     for fp in self.body.field_pat_list(fields)?.iter().rev() {
-                        let Some(field) = self.find_adt_field(k, variant, declared, fp.name) else {
+                        let Some(field) = self.find_adt_field(k, variant, declared, fp.name)? else {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
                         let ty = self.variant_field_ty(adt, declared, idx(field), args, fp.pat)?;

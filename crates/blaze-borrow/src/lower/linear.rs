@@ -467,8 +467,24 @@ const INDEX_BOUND: NotChecked = NotChecked::Bound {
     what: "the linearity check's table indices", limit: Cast::<u32, u64>::widen(u32::MAX),
 };
 
-fn table_index(i: usize) -> Result<u32, NotChecked> {
-    u32::try_from(i).map_err(|_| INDEX_BOUND)
+fn table_index(body: &BodyView<'_>, i: usize) -> Result<u32, NotChecked> {
+    blaze_own::blaze_int::len32(i).map_err(|cause| {
+        NotChecked::Lowering(Refusal::failure(body.owner, crate::lower::range_of(body, body.root), crate::lower::LowerCause::LinearIndex(cause)))
+    })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn linear_index_keeps_the_rejected_value() {
+    let mut b = blaze_typeck::fixture::Bb::new();
+    let root = b.block(&[], None);
+    let body = b.view(ItemKey(1), root);
+    let Err(NotChecked::Lowering(Refusal {
+        form: Form::OneRule { why: crate::lower::OneRuleWhy::FactRefused(crate::lower::LowerCause::LinearIndex(cause)), .. },
+        ..
+    })) = table_index(&body, usize::MAX) else { panic!("missing index cause") };
+    assert_eq!(cause.value, blaze_own::blaze_int::Value::Unsigned(u128::from(u64::MAX)));
+    assert_eq!((cause.from, cause.to), ("usize", "u32"));
 }
 
 /// The most projections a path between two rows has (rule 18).
@@ -802,7 +818,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
             let Some(t) = f.place_ty(ck) else {
                 return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::lower::range_of(body, ce) }));
             };
-            caps.push((table_index(ordinal)?, t));
+            caps.push((table_index(body, ordinal)?, t));
         }
     }
     // Each nested `async` block's by-value captures: what its future holds in the owner.
@@ -813,7 +829,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     // (coroutine_id::async_ordinal). Only nested ones contribute captures.
     let mut next_ordinal = 0;
     for (i, x) in body.exprs.iter().enumerate() {
-        let e = ExprId(table_index(i)?);
+        let e = ExprId(table_index(body, i)?);
         let is_async = if let Expr::Closure { is_async, .. } = *x {
             is_async
         } else if matches!(x, Expr::AsyncBlock { .. }) {
@@ -894,7 +910,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
             marked.push((r.start, r.end));
         }
         let Some(i) = expr else { continue };
-        let e = ExprId(table_index(i)?);
+        let e = ExprId(table_index(body, i)?);
         let at = |kind| LinearFinding { lo: r.start, hi: r.end, kind, must_handle: bits & L == 0 };
         if in_async(r.start, r.end) {
             out.push(at(LinearKind::InAsyncBlock));
@@ -1544,7 +1560,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         alloc: A,
     ) -> Result<Self, NotChecked> {
         let m = flow.places.len();
-        let places = table_index(m)?;
+        let places = table_index(lower.body, m)?;
         let mut p = Pass {
             flow,
             lower,
@@ -1704,7 +1720,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         for &(s, pat) in hooks.ors.iter() {
             let (Some(on), Some(&Pat::Or { alts })) = (p.switch_on(s), lower.body.pats.get(pat.ix())) else { continue };
             for (i, &a) in lower.body.pat_lists.get(alts.range()).unwrap_or(&[]).iter().enumerate() {
-                p.edges.push((s, table_index(i)?, EdgeFact::Is { at: on, pat: a, unguarded: false }));
+                p.edges.push((s, table_index(lower.body, i)?, EdgeFact::Is { at: on, pat: a, unguarded: false }));
             }
         }
         // Each `.await`'s poll switch (coroutine.rs `await_done`: `Switch r -> [Ready, Pending]`,
@@ -1718,7 +1734,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             let Some(&Identity::Temp(e, Role::Result)) = lower.identity.get(pr.local.index()) else { continue };
             if matches!(lower.body.exprs.get(e.ix()), Some(Expr::Await(_))) {
-                p.edges.push((Stmt(table_index(i)?), 1, EdgeFact::Pending { at: on }));
+                p.edges.push((Stmt(table_index(lower.body, i)?), 1, EdgeFact::Pending { at: on }));
             }
         }
         p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
@@ -1733,7 +1749,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             let Some((k, call_args)) = lower.callee_of(e) else { continue };
-            let s = Stmt(table_index(i)?);
+            let s = Stmt(table_index(lower.body, i)?);
             match p.types.lin.callee(k) {
                 Callee::Plain => {}
                 Callee::Generic { unmarked_input_params } => {
@@ -1761,7 +1777,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             {
                 continue;
             }
-            let s = Stmt(table_index(i)?);
+            let s = Stmt(table_index(lower.body, i)?);
             let Some(polarity) = hooks.bool_edges(lower.body, s) else { continue };
             let Some((call, arg)) = p.tested(s, on) else { continue };
             let Some(Callee::Discriminates { adt, on_true, on_false }) = p.callee_at(call) else { continue };
@@ -1814,7 +1830,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             // A store through p writes the RHS into p's targets, not p.
             // Keep the RHS in its own graph node until those targets are known.
             let to = if self.deref[dest.index()] {
-                let slot = flow.locals.checked_add(u32::try_from(indirect.len()).map_err(|_| bound)?).ok_or(bound)?;
+                let slot = flow.locals.checked_add(table_index(self.lower.body, indirect.len())?).ok_or(bound)?;
                 indirect.push(d.local);
                 slot
             } else {
@@ -1899,7 +1915,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         let Some(q) = self.referent(src) else { continue };
                         // The field's row when the flow names one; else the field of the tuple
                         // (a pattern tests it with no row: `(None, false)`).
-                        let j = table_index(j)?;
+                        let j = table_index(self.lower.body, j)?;
                         match self.child(dest, Proj::Field(j)) {
                             Some(c) => {
                                 if let Some(slot) = self.direct_ref.get_mut(c.index()) {
@@ -1955,7 +1971,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             for (i, &pointer) in indirect.iter().enumerate() {
                 let targets = self.mutable_loans_into(pointer);
                 budget = budget.checked_sub(1 + targets.len()).ok_or(bound)?;
-                let slot = flow.locals.checked_add(table_index(i)?).ok_or(bound)?;
+                let slot = flow.locals.checked_add(table_index(self.lower.body, i)?).ok_or(bound)?;
                 forwards.extend(targets.iter().map(|&(_, q)| (slot, flow.places[q.index()].local.0)));
             }
             if forwards.len() == previous {
@@ -2031,7 +2047,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             } else {
                 continue;
             }
-            let i = table_index(i)?;
+            let i = table_index(self.lower.body, i)?;
             let stamp = i.checked_add(1).ok_or(INDEX_BOUND)?;
             reached.clear();
             while let Some(l) = stack.pop() {
@@ -2788,7 +2804,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let StmtKind::Assign { dest, value: Value::Use(op) } = second.kind else { continue };
             if dest != flow.local_place(local) { continue }
             let (Operand::Move(src) | Operand::Copy(src)) = op else { continue };
-            *init = Some((Stmt(table_index(i + 1)?), src, matches!(op, Operand::Move(_))));
+            *init = Some((Stmt(table_index(self.lower.body, i + 1)?), src, matches!(op, Operand::Move(_))));
         }
         'pattern: for &p in lower.ck.pat_defs.column::<0>() {
             let Some(Pat::Struct { .. } | Pat::TupleStruct { .. }) = lower.body.pats.get(p.ix()) else { continue };
@@ -2798,7 +2814,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             let Some((_, _, fields)) = self.ctor_fields(p) else { continue };
-            if fields.is_empty() || self.types.lin.field_count(k, v) != Some(table_index(fields.len())?) {
+            if fields.is_empty() || self.types.lin.field_count(k, v) != Some(table_index(self.lower.body, fields.len())?) {
                 continue;
             }
             let mut base = None;
@@ -3729,9 +3745,12 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     ) {
         let (base, n, args, holder) = match fields {
             FieldTypes::Tuple(elems) => {
-                let Ok(n) = table_index(elems.len()) else {
-                    self.types.unread.get_or_insert(INDEX_BOUND);
-                    return;
+                let n = match table_index(self.lower.body, elems.len()) {
+                    Ok(n) => n,
+                    Err(cause) => {
+                        self.types.unread.get_or_insert(cause);
+                        return;
+                    }
                 };
                 (Some(at), n, &[][..], false)
             }
@@ -3968,7 +3987,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 self.step(Stmt(s), &mut cur, None);
             }
             targets.clear();
-            self.succs(Block(table_index(b)?), |t, e| targets.push((t, e)))?;
+            self.succs(Block(table_index(self.lower.body, b)?), |t, e| targets.push((t, e)))?;
             for &(t, e) in targets.iter() {
                 let state = if let Some((s, k)) = e {
                     edge.restore(cur.occupied());

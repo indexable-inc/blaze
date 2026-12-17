@@ -34,7 +34,10 @@ use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, finding
 
 /// Own the patched column until the fixture's borrowed view is finished.
 fn fixture_copy<T: Clone>(values: &[T]) -> LinearGuard<cap::Vec<T>, fn(cap::Vec<T>)> {
-    let copy = with alloc = blaze_own::testing::heap().alloc() { cap::Vec::from_slice(values) };
+    let copy = crate::must_ok(
+        with alloc = blaze_own::testing::heap().alloc() { cap::Vec::try_from_slice(values) },
+        "fixture column",
+    );
     LinearGuard::new(copy, |rows: cap::Vec<T>| rows.drop_with(blaze_own::testing::heap().alloc()))
 }
 
@@ -395,6 +398,648 @@ fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
 // =================================================================================================
 // 2. Borrowck / Polonius Corner Cases & Uninitialized Local Across Branch Merge
 // =================================================================================================
+
+#[test]
+fn nested_variant_zero_selects_char_in_the_residual_union() -> Result<(), crate::lower::Refusal> {
+    check_nested_char(false)
+}
+
+#[test]
+fn residual_at_binding_excludes_the_inner_variant_from_the_fallback() -> Result<(), crate::lower::Refusal> {
+    check_nested_char(true)
+}
+
+fn check_nested_char(with_wide: bool) -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::UnionPat;
+    use crate::lower::{Form, Refusal};
+
+    let mut fx = Fx::new();
+    let flag = fx.ty(PNode::Bool);
+    let letter = fx.ty(PNode::Char);
+    let number = fx.u32();
+    let members = if with_wide {
+        let wide = fx.ty(PNode::Uint(UintTy::U64));
+        fx.list(&[flag, letter, number, wide])
+    } else {
+        fx.list(&[flag, letter, number])
+    };
+    let union = fx.ty(PNode::Union(members));
+    let unit = fx.unit();
+    let owner = fx.func("consume", 0, &[union], unit, vec::Vec::new());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[union], output: unit, slots: &[] });
+
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let input = b.local(x);
+    let bool_ty = b.ty(PNode::Bool);
+    let char_ty = b.ty(PNode::Char);
+    let first = b.bind_typed("a", bool_ty);
+    let inner = b.bind_typed("b", char_ty);
+    let rest = b.bind_sub("rest", inner);
+    let last = b.bind("c");
+    let arms = [first, rest, last].map(|pat| (pat, b.tuple(&[])));
+    let root = b.match_(input, &arms);
+    let view = b.view(owner, root);
+    let mut ck = checked(&fx, &view);
+    assert_eq!(ck.union_pat_of(first), Some(UnionPat::Variant(0)));
+    assert_eq!(ck.union_pat_of(rest), Some(UnionPat::Residual));
+    assert_eq!(ck.union_pat_of(inner), Some(UnionPat::Variant(0)));
+    let facts = AdvFacts::default();
+    let run = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+    assert!(run.lines.is_empty(), "{:?}", run.lines);
+    if with_wide {
+        assert_eq!(ck.union_pat_of(last), Some(UnionPat::Residual));
+        let letter = crate::must_ok(ck.types.intern(PNode::Char), "checked char");
+        let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+        let wide = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U64)), "checked u64");
+        let list = crate::must_ok(ck.types.intern_list(&[number, wide]), "remaining members");
+        let expected = crate::must_ok(ck.types.intern(PNode::Union(list)), "valid fallback");
+        assert_eq!(ck.pat_ty.get(last.ix()), Some(&expected));
+        assert_eq!(ck.local_ty.get(last.ix()), Some(&expected));
+
+        // Keep both columns consistent and the same width, but reintroduce char.
+        let list = crate::must_ok(ck.types.intern_list(&[letter, number]), "consumed member");
+        let bad = crate::must_ok(ck.types.intern(PNode::Union(list)), "corrupt fallback");
+        *crate::must_some(ck.pat_ty.get_mut(last.ix()), "fallback pattern") = bad;
+        *crate::must_some(ck.local_ty.get_mut(last.ix()), "fallback binding") = bad;
+        let range = crate::must_some(view.pat_ranges.get(last.ix()).copied(), "fallback span");
+        let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+        assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }));
+    }
+    Ok(())
+}
+
+#[test]
+fn residual_binding_requires_the_exact_remaining_members() -> Result<(), crate::lower::Refusal> {
+    check_char_residual(&[])
+}
+
+#[test]
+fn untyped_at_bindings_preserve_the_consumed_char_tag() -> Result<(), crate::lower::Refusal> {
+    check_char_residual(&["outer"])?;
+    check_char_residual(&["inner", "middle", "outer"])
+}
+
+fn check_char_residual(wrappers: &[&str]) -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::UnionPat;
+    use crate::lower::{Form, Refusal};
+
+    let mut fx = Fx::new();
+    let flag = fx.ty(PNode::Bool);
+    let letter = fx.ty(PNode::Char);
+    let number = fx.u32();
+    let members = fx.list(&[flag, letter, number]);
+    let union = fx.ty(PNode::Union(members));
+    let unit = fx.unit();
+    let owner = fx.func("consume", 0, &[union], unit, vec::Vec::new());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[union], output: unit, slots: &[] });
+
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let input = b.local(x);
+    let char_ty = b.ty(PNode::Char);
+    let c = b.bind_typed("c", char_ty);
+    let mut first = c;
+    for &name in wrappers {
+        first = b.bind_sub(name, first);
+    }
+    let rest = b.bind("rest");
+    let arms = [first, rest].map(|pat| (pat, b.tuple(&[])));
+    let root = b.match_(input, &arms);
+    let view = b.view(owner, root);
+    let mut ck = checked(&fx, &view);
+    assert_eq!(ck.union_pat_of(c), Some(UnionPat::Variant(1)));
+    if first != c {
+        assert_eq!(ck.union_pat_of(first), None);
+    }
+    assert_eq!(ck.union_pat_of(rest), Some(UnionPat::Residual));
+    let facts = AdvFacts::default();
+    let run = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+    assert!(run.lines.is_empty(), "{:?}", run.lines);
+
+    // Corrupt only the catch-all binding. No nested variant can mask a missed validation.
+    let flag = crate::must_ok(ck.types.intern(PNode::Bool), "checked bool");
+    let letter = crate::must_ok(ck.types.intern(PNode::Char), "checked char");
+    let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+    let other = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U8)), "nonmember");
+    let range = crate::must_some(view.pat_ranges.get(rest.ix()).copied(), "residual span");
+    for bad in [[flag, letter].as_slice(), &[number, flag], &[flag, flag], &[flag, other], &[flag, letter, number]] {
+        let list = crate::must_ok(ck.types.intern_list(bad), "malformed members");
+        let ty = crate::must_ok(ck.types.intern(PNode::Union(list)), "malformed residual");
+        *crate::must_some(ck.local_ty.get_mut(rest.ix()), "residual binding") = ty;
+        let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+        assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }), "{bad:?}");
+    }
+
+    // Agreement between both columns cannot put a consumed tag back in the union.
+    let list = crate::must_ok(ck.types.intern_list(&[flag, letter]), "wrong remaining members");
+    let ty = crate::must_ok(ck.types.intern(PNode::Union(list)), "wrong residual");
+    *crate::must_some(ck.pat_ty.get_mut(rest.ix()), "residual pattern") = ty;
+    *crate::must_some(ck.local_ty.get_mut(rest.ix()), "residual binding") = ty;
+    let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+    assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }));
+    Ok(())
+}
+
+#[test]
+fn literal_payloads_preserve_consumed_and_untouched_union_tags() -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::{Lit, UnionPat};
+    use crate::lower::{Form, Refusal};
+
+    #[derive(Clone, Copy)]
+    enum Arms {
+        BothBools,
+        BothBoolsAndZero,
+        ZeroAndChar,
+        ZeroAndCharWithU64,
+        TrueAndChar,
+        TrueAndCharWithU64,
+        UnsignedZeroAndChar(UintTy),
+        UnsignedZeroAndCharWithU64(UintTy),
+    }
+
+    let u4 = crate::must_some(UintTy::bits(4), "u4 width");
+    for case in [
+        Arms::BothBools,
+        Arms::BothBoolsAndZero,
+        Arms::ZeroAndChar,
+        Arms::ZeroAndCharWithU64,
+        Arms::TrueAndChar,
+        Arms::TrueAndCharWithU64,
+        Arms::UnsignedZeroAndChar(UintTy::U8),
+        Arms::UnsignedZeroAndChar(UintTy::Usize),
+        Arms::UnsignedZeroAndChar(u4),
+        Arms::UnsignedZeroAndCharWithU64(UintTy::U8),
+        Arms::UnsignedZeroAndCharWithU64(UintTy::Usize),
+        Arms::UnsignedZeroAndCharWithU64(u4),
+    ] {
+        let mut fx = Fx::new();
+        let first_node = if let Arms::UnsignedZeroAndChar(kind) | Arms::UnsignedZeroAndCharWithU64(kind) = case {
+            PNode::Uint(kind)
+        } else {
+            PNode::Bool
+        };
+        let head = fx.ty(first_node);
+        let letter = fx.ty(PNode::Char);
+        let number = fx.u32();
+        let members = if matches!(
+            case, Arms::ZeroAndCharWithU64 | Arms::TrueAndCharWithU64 | Arms::UnsignedZeroAndCharWithU64(_)
+        ) {
+            let wide = fx.ty(PNode::Uint(UintTy::U64));
+            fx.list(&[head, letter, number, wide])
+        } else {
+            fx.list(&[head, letter, number])
+        };
+        let union = fx.ty(PNode::Union(members));
+        let unit = fx.unit();
+        let owner = fx.func("consume", 0, &[union], unit, vec::Vec::new());
+        fx.finish();
+        let mut decls = Decls::new();
+        decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[union], output: unit, slots: &[] });
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let input = b.local(x);
+        let zero_arm = |b: &mut Bb, kind| {
+            let ty = b.ty(PNode::Uint(kind));
+            let zero = crate::must_ok(b.int_pat_value(0), "zero payload");
+            b.bind_typed_sub("n", ty, Some(zero))
+        };
+        let (first, second, tags) = match case {
+            Arms::BothBools | Arms::BothBoolsAndZero => {
+                let ty = b.ty(PNode::Bool);
+                let yes = b.lit_pat(Lit::Bool(true));
+                let no = b.lit_pat(Lit::Bool(false));
+                (b.bind_typed_sub("a", ty, Some(yes)), b.bind_typed_sub("b", ty, Some(no)), [0, 0])
+            }
+            Arms::ZeroAndChar | Arms::ZeroAndCharWithU64 => {
+                let char_ty = b.ty(PNode::Char);
+                (zero_arm(&mut b, UintTy::U32), b.bind_typed("c", char_ty), [2, 1])
+            }
+            Arms::UnsignedZeroAndChar(kind) | Arms::UnsignedZeroAndCharWithU64(kind) => {
+                let char_ty = b.ty(PNode::Char);
+                (zero_arm(&mut b, kind), b.bind_typed("c", char_ty), [0, 1])
+            }
+            Arms::TrueAndChar | Arms::TrueAndCharWithU64 => {
+                let ty = b.ty(PNode::Bool);
+                let yes = b.lit_pat(Lit::Bool(true));
+                let char_ty = b.ty(PNode::Char);
+                (b.bind_typed_sub("a", ty, Some(yes)), b.bind_typed("c", char_ty), [0, 1])
+            }
+        };
+        let rest = b.bind("rest");
+        let root = if matches!(case, Arms::BothBoolsAndZero) {
+            // Both bool values are covered, but nonzero u32 values remain.
+            let arms = [first, second, zero_arm(&mut b, UintTy::U32), rest].map(|pat| (pat, b.tuple(&[])));
+            b.match_(input, &arms)
+        } else {
+            let arms = [first, second, rest].map(|pat| (pat, b.tuple(&[])));
+            b.match_(input, &arms)
+        };
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        assert_eq!([first, second].map(|p| ck.union_pat_of(p)), tags.map(|t| Some(UnionPat::Variant(t))));
+        assert_eq!(ck.union_pat_of(rest), Some(UnionPat::Residual));
+        let head = crate::must_ok(ck.types.intern(first_node), "checked first member");
+        let letter = crate::must_ok(ck.types.intern(PNode::Char), "checked char");
+        let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+        let (members, corrupt, omission) = match case {
+            Arms::BothBools | Arms::BothBoolsAndZero => {
+                (ck.types.intern_list(&[letter, number]), [[head, letter], [head, number]], None)
+            }
+            Arms::ZeroAndChar | Arms::TrueAndChar | Arms::UnsignedZeroAndChar(_) => {
+                (ck.types.intern_list(&[head, number]), [[letter, number], [head, letter]], None)
+            }
+            Arms::ZeroAndCharWithU64 | Arms::TrueAndCharWithU64 | Arms::UnsignedZeroAndCharWithU64(_) => {
+                // Each omission leaves two ordered tags and keeps the consumed char absent.
+                // In particular, [u32, u64] drops all nonzero values of the first unsigned tag.
+                let wide = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U64)), "checked u64");
+                (ck.types.intern_list(&[head, number, wide]), [[head, number], [number, wide]], Some([head, wide]))
+            }
+        };
+        let list = crate::must_ok(members, "remaining members");
+        let expected = crate::must_ok(ck.types.intern(PNode::Union(list)), "valid residual");
+        assert_eq!(ck.pat_ty.get(rest.ix()), Some(&expected));
+        assert_eq!(ck.local_ty.get(rest.ix()), Some(&expected));
+        let facts = AdvFacts::default();
+        let run = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+        assert!(run.lines.is_empty(), "{:?}", run.lines);
+
+        let range = crate::must_some(view.pat_ranges.get(rest.ix()).copied(), "residual span");
+        for bad in corrupt.into_iter().chain(omission) {
+            let list = crate::must_ok(ck.types.intern_list(&bad), "corrupt members");
+            let ty = crate::must_ok(ck.types.intern(PNode::Union(list)), "corrupt residual");
+            *crate::must_some(ck.pat_ty.get_mut(rest.ix()), "residual pattern") = ty;
+            *crate::must_some(ck.local_ty.get_mut(rest.ix()), "residual binding") = ty;
+            let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+            assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }), "{bad:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_byte_string_still_requires_the_slice_tag() -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::{Lit, UnionPat};
+    use crate::lower::{Form, Refusal};
+
+    // With u64 present, omitting the slice still leaves a well-formed two-member union.
+    for extra in [false, true] {
+        let mut fx = Fx::new();
+        let byte = fx.ty(PNode::Uint(UintTy::U8));
+        let slice = fx.ty(PNode::Slice(byte));
+        let bytes = fx.r(Mutbl::Not, slice);
+        let letter = fx.ty(PNode::Char);
+        let number = fx.u32();
+        let members = if extra {
+            let wide = fx.ty(PNode::Uint(UintTy::U64));
+            fx.list(&[bytes, letter, number, wide])
+        } else {
+            fx.list(&[bytes, letter, number])
+        };
+        let union = fx.ty(PNode::Union(members));
+        let unit = fx.unit();
+        let owner = fx.func("consume", 0, &[union], unit, vec::Vec::new());
+        fx.finish();
+        let mut decls = Decls::new();
+        decls.func(owner, FnHead {
+            lifetimes: 0, late: &[], outlives: &[], inputs: &[union], output: unit, slots: &[Region::Static],
+        });
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let input = b.local(x);
+        let byte = b.ty(PNode::Uint(UintTy::U8));
+        let slice = b.ty(PNode::Slice(byte));
+        let bytes = b.ty(PNode::Ref(Mutbl::Not, slice));
+        let empty = b.lit_pat(Lit::ByteStr(0));
+        let partial = b.bind_typed_sub("bytes", bytes, Some(empty));
+        let letter = b.ty(PNode::Char);
+        let consumed = b.bind_typed("c", letter);
+        let rest = b.bind("rest");
+        let arms = [partial, consumed, rest].map(|pat| (pat, b.tuple(&[])));
+        let root = b.match_(input, &arms);
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        assert_eq!(ck.union_pat_of(partial), Some(UnionPat::Variant(0)));
+        assert_eq!(ck.union_pat_of(consumed), Some(UnionPat::Variant(1)));
+        assert_eq!(ck.union_pat_of(rest), Some(UnionPat::Residual));
+        let bytes = crate::must_some(ck.local_ty.get(partial.ix()).copied(), "checked byte slice");
+        let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+        let (valid, bad) = if extra {
+            let wide = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U64)), "checked u64");
+            (ck.types.intern_list(&[bytes, number, wide]), ck.types.intern_list(&[number, wide]))
+        } else {
+            (ck.types.intern_list(&[bytes, number]), ck.types.intern_list(&[number]))
+        };
+        let valid = crate::must_ok(valid, "remaining members");
+        let expected = crate::must_ok(ck.types.intern(PNode::Union(valid)), "valid residual");
+        assert_eq!(ck.pat_ty.get(rest.ix()), Some(&expected));
+        assert_eq!(ck.local_ty.get(rest.ix()), Some(&expected));
+        let facts = AdvFacts::default();
+        let run = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+        assert!(run.lines.is_empty(), "{:?}", run.lines);
+
+        let bad = crate::must_ok(bad, "members missing the slice");
+        let ty = crate::must_ok(ck.types.intern(PNode::Union(bad)), "corrupt residual");
+        *crate::must_some(ck.pat_ty.get_mut(rest.ix()), "residual pattern") = ty;
+        *crate::must_some(ck.local_ty.get_mut(rest.ix()), "residual binding") = ty;
+        let range = crate::must_some(view.pat_ranges.get(rest.ix()).copied(), "residual span");
+        let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+        assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }));
+    }
+    Ok(())
+}
+
+#[test]
+fn sixteen_zero_arms_still_require_u4() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::Unsigned { width: 4, values: &[0; 16] }, false)
+}
+
+#[test]
+fn four_distinct_arms_exclude_u2() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::Unsigned { width: 2, values: &[0, 1, 2, 3] }, true)
+}
+
+#[test]
+fn partial_byte_range_still_requires_u8_after_consuming_u64() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::Ranges(UintTy::U8, &[(Some(0), Some(1))]), false)
+}
+
+#[test]
+fn only_the_unbounded_range_exhausts_usize() -> Result<(), crate::lower::Refusal> {
+    for end in [None, Some(1), Some(u128::from(u64::MAX))] {
+        check_scalar_residual(ScalarArms::Ranges(UintTy::Usize, &[(Some(0), end)]), false)?;
+    }
+    check_scalar_residual(ScalarArms::Ranges(UintTy::Usize, &[(None, None)]), true)
+}
+
+#[test]
+fn adjacent_half_ranges_exclude_u8_from_the_residual() -> Result<(), crate::lower::Refusal> {
+    let halves = [(Some(0), Some(127)), (Some(128), Some(255))];
+    check_scalar_residual(ScalarArms::Ranges(UintTy::U8, &halves), true)
+}
+
+#[test]
+fn bridging_the_last_gap_excludes_u16_from_the_residual() -> Result<(), crate::lower::Refusal> {
+    let edges = [(Some(20), Some(65535)), (Some(0), Some(9))];
+    check_scalar_residual(ScalarArms::Ranges(UintTy::U16, &edges), false)?;
+    let [upper, lower] = edges;
+    check_scalar_residual(ScalarArms::Ranges(UintTy::U16, &[upper, lower, (Some(10), Some(19))]), true)
+}
+
+#[test]
+fn true_alone_still_requires_the_bool_reference() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::BoolRef(&[true]), false)
+}
+
+#[test]
+fn both_bool_values_exclude_the_bool_reference() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::BoolRef(&[true, false]), true)
+}
+
+#[test]
+fn typed_alias_at_zero_keeps_the_other_bytes_in_the_residual() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::TypedByteAlias(Some(0)), false)
+}
+
+#[test]
+fn typed_alias_without_a_subpattern_exhausts_u8() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::TypedByteAlias(None), true)
+}
+
+#[test]
+fn empty_byte_string_exhausts_the_zero_length_array_tag() -> Result<(), crate::lower::Refusal> {
+    check_scalar_residual(ScalarArms::EmptyByteArrayRef, true)
+}
+
+#[derive(Clone, Copy)]
+enum ScalarArms<'a> {
+    TypedByteAlias(Option<u8>),
+    Unsigned { width: u8, values: &'a [u128] },
+    Ranges(UintTy, &'a [(Option<u128>, Option<u128>)]),
+    BoolRef(&'a [bool]),
+    EmptyByteArrayRef,
+}
+
+fn check_scalar_residual(case: ScalarArms<'_>, exhausted: bool) -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::{Lit, Pat, UnionPat};
+    use crate::lower::{Form, Refusal};
+
+    let scalar = match case {
+        ScalarArms::Unsigned { width, .. } => PNode::Uint(crate::must_some(UintTy::bits(width), "small integer width")),
+        ScalarArms::BoolRef(_) => PNode::Bool,
+        ScalarArms::Ranges(kind, _) => PNode::Uint(kind),
+        ScalarArms::TypedByteAlias(_) | ScalarArms::EmptyByteArrayRef => PNode::Uint(UintTy::U8),
+    };
+    // With a fourth tag both corruptions remain proper unions and pass the size check.
+    for extra in [false, true] {
+        let mut fx = Fx::new();
+        let inner = fx.ty(scalar);
+        let (head, slots): (_, &[Region]) = match case {
+            ScalarArms::TypedByteAlias(_) | ScalarArms::Unsigned { .. } | ScalarArms::Ranges(..) => (inner, &[]),
+            ScalarArms::BoolRef(_) => (fx.r(Mutbl::Not, inner), &[Region::Static]),
+            ScalarArms::EmptyByteArrayRef => {
+                let array = fx.array(inner, 0);
+                (fx.r(Mutbl::Not, array), &[Region::Static])
+            }
+        };
+        let letter = fx.ty(PNode::Char);
+        let number = fx.u32();
+        let members = if extra {
+            let wide = fx.ty(PNode::Uint(UintTy::U64));
+            fx.list(&[head, letter, number, wide])
+        } else {
+            fx.list(&[head, letter, number])
+        };
+        let union = fx.ty(PNode::Union(members));
+        let unit = fx.unit();
+        let owner = fx.func("consume", 0, &[union], unit, vec::Vec::new());
+        fx.finish();
+        let mut decls = Decls::new();
+        decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[union], output: unit, slots });
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let input = b.local(x);
+        let inner = b.ty(scalar);
+        let ty = match case {
+            ScalarArms::TypedByteAlias(_) | ScalarArms::Unsigned { .. } | ScalarArms::Ranges(..) => inner,
+            ScalarArms::BoolRef(_) => b.ty(PNode::Ref(Mutbl::Not, inner)),
+            ScalarArms::EmptyByteArrayRef => {
+                let size = b.ty(PNode::Uint(UintTy::Usize));
+                let zero = b.ty(PNode::ConstValue { ty: size, bits: 0 });
+                let array = b.ty(PNode::Array(inner, zero));
+                b.ty(PNode::Ref(Mutbl::Not, array))
+            }
+        };
+        let heap = blaze_own::testing::heap().alloc();
+        let mut arms = LinearGuard::new(cap::Vec::new(), move |rows: cap::Vec<_>| rows.drop_with(heap));
+        let mut ranges = LinearGuard::new(cap::Vec::new(), move |rows: cap::Vec<_>| rows.drop_with(heap));
+        {
+            let mut push_literal = |b: &mut Bb, point| {
+                let pat = b.bind_typed_sub("n", ty, Some(point));
+                crate::must_ok(with alloc = heap { arms.try_push((pat, b.tuple(&[]))) }, "literal arm");
+            };
+            match case {
+                ScalarArms::TypedByteAlias(value) => {
+                    // The outer binding selects u8. An inner (alias: u8) @ 0 leaves 1..=255 live.
+                    let sub = value.map(|n| crate::must_ok(b.int_pat_value(u128::from(n)), "byte payload"));
+                    let alias = b.bind_typed_sub("alias", ty, sub);
+                    push_literal(&mut b, alias);
+                }
+                ScalarArms::Unsigned { values, .. } => {
+                    for &value in values {
+                        let point = crate::must_ok(b.int_pat_value(value), "integer payload");
+                        push_literal(&mut b, point);
+                    }
+                }
+                ScalarArms::Ranges(_, bounds) => {
+                    for &(start, end) in bounds {
+                        let lo = start.map(|n| crate::must_ok(b.int_pat_value(n), "lower endpoint"));
+                        let hi = end.map(|n| crate::must_ok(b.int_pat_value(n), "upper endpoint"));
+                        // Bb's general pattern builder is private to typeck.
+                        let slot = b.wild();
+                        let range = Pat::Range { lo, hi, inclusive: hi.is_some() };
+                        crate::must_ok(with alloc = heap { ranges.try_push((slot, range)) }, "range pattern");
+                        push_literal(&mut b, slot);
+                    }
+                }
+                ScalarArms::BoolRef(values) => {
+                    for &value in values {
+                        let point = b.lit_pat(Lit::Bool(value));
+                        push_literal(&mut b, point);
+                    }
+                }
+                ScalarArms::EmptyByteArrayRef => {
+                    let point = b.lit_pat(Lit::ByteStr(0));
+                    push_literal(&mut b, point);
+                }
+            }
+        }
+        let consume_wide = extra && (exhausted || matches!(case, ScalarArms::TypedByteAlias(_) | ScalarArms::Ranges(..)));
+        if !exhausted || extra {
+            let other = b.ty(if consume_wide { PNode::Uint(UintTy::U64) } else { PNode::Char });
+            let pat = b.bind_typed("other", other);
+            crate::must_ok(with alloc = heap { arms.try_push((pat, b.tuple(&[]))) }, "consumed member");
+        }
+        let rest = b.bind("rest");
+        crate::must_ok(with alloc = heap { arms.try_push((rest, b.tuple(&[]))) }, "residual arm");
+        let root = b.match_(input, &arms);
+        let mut view = b.view(owner, root);
+        let mut pats = fixture_copy(view.pats);
+        for &(slot, range) in ranges.iter() {
+            *crate::must_some(pats.get_mut(slot.ix()), "range slot") = range;
+        }
+        view.pats = &pats;
+        let mut ck = checked(&fx, &view);
+        assert_eq!(ck.union_pat_of(rest), Some(UnionPat::Residual));
+        let first = crate::must_some(arms.first(), "first literal arm").0;
+        assert_eq!(ck.union_pat_of(first), Some(UnionPat::Variant(0)));
+        let head = crate::must_some(ck.local_ty.get(first.ix()).copied(), "checked scalar member");
+        let letter = crate::must_ok(ck.types.intern(PNode::Char), "checked char");
+        let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+        let (valid, bad) = if exhausted {
+            (ck.types.intern_list(&[letter, number]), ck.types.intern_list(&[head, letter, number]))
+        } else if consume_wide {
+            (ck.types.intern_list(&[head, letter, number]), ck.types.intern_list(&[letter, number]))
+        } else if extra {
+            let wide = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U64)), "checked u64");
+            (ck.types.intern_list(&[head, number, wide]), ck.types.intern_list(&[number, wide]))
+        } else {
+            (ck.types.intern_list(&[head, number]), ck.types.intern_list(&[number]))
+        };
+        let valid = crate::must_ok(valid, "remaining members");
+        let expected = crate::must_ok(ck.types.intern(PNode::Union(valid)), "valid residual");
+        assert_eq!(ck.pat_ty.get(rest.ix()), Some(&expected));
+        assert_eq!(ck.local_ty.get(rest.ix()), Some(&expected));
+        let facts = AdvFacts::default();
+        let run = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+        assert!(run.lines.is_empty(), "{:?}", run.lines);
+
+        // Restoring the exhausted tag alone preserves both required tags. Also try
+        // replacing either required tag while keeping the valid residual's size.
+        let replacements = if exhausted && !extra {
+            Some([ck.types.intern_list(&[head, letter]), ck.types.intern_list(&[head, number])])
+        } else {
+            None
+        };
+        let range = crate::must_some(view.pat_ranges.get(rest.ix()).copied(), "residual span");
+        for members in core::iter::once(bad).chain(replacements.into_iter().flatten()) {
+            let list = crate::must_ok(members, "corrupt members");
+            let ty = crate::must_ok(ck.types.intern(PNode::Union(list)), "corrupt residual");
+            *crate::must_some(ck.pat_ty.get_mut(rest.ix()), "residual pattern") = ty;
+            *crate::must_some(ck.local_ty.get_mut(rest.ix()), "residual binding") = ty;
+            let result = super::region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None);
+            assert_eq!(result.err(), Some(Refusal { form: Form::Malformed, range }), "{list:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_variant_remains_in_the_catch_all_union() -> Result<(), crate::lower::Refusal> {
+    use blaze_typeck::UnionPat;
+
+    let mut fx = Fx::new();
+    let flag = fx.ty(PNode::Bool);
+    let letter = fx.ty(PNode::Char);
+    let number = fx.u32();
+    let members = fx.list(&[flag, letter, number]);
+    let union = fx.ty(PNode::Union(members));
+    let unit = fx.unit();
+    let inputs = [union, flag];
+    let owner = fx.func("consume", 0, &inputs, unit, vec::Vec::new());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &inputs, output: unit, slots: &[] });
+
+    for consume_number in [false, true] {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let cond = b.param("cond");
+        let input = b.local(x);
+        let guard = b.local(cond);
+        let char_ty = b.ty(PNode::Char);
+        let first = b.bind_typed("c", char_ty);
+        let guarded = (first, Some(guard), b.tuple(&[]));
+        let rest = b.bind("rest");
+        let fallback = (rest, None, b.tuple(&[]));
+        let root = if consume_number {
+            let bool_ty = b.ty(PNode::Bool);
+            let literal = b.lit_pat(blaze_typeck::Lit::Bool(true));
+            let partial = b.bind_typed_sub("flag", bool_ty, Some(literal));
+            let bool_arm = (partial, None, b.tuple(&[]));
+            let number_ty = b.ty(PNode::Uint(UintTy::U32));
+            let number_arm = (b.bind_typed("n", number_ty), None, b.tuple(&[]));
+            b.match_guarded(input, &[guarded, bool_arm, number_arm, fallback])
+        } else {
+            b.match_guarded(input, &[guarded, fallback])
+        };
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        assert_eq!(ck.union_pat_of(first), Some(UnionPat::Variant(1)));
+        assert_eq!(ck.union_pat_of(rest), consume_number.then_some(UnionPat::Residual));
+        let flag = crate::must_ok(ck.types.intern(PNode::Bool), "checked bool");
+        let letter = crate::must_ok(ck.types.intern(PNode::Char), "checked char");
+        let number = crate::must_ok(ck.types.intern(PNode::Uint(UintTy::U32)), "checked u32");
+        let list = if consume_number {
+            ck.types.intern_list(&[flag, letter])
+        } else {
+            ck.types.intern_list(&[flag, letter, number])
+        };
+        let list = crate::must_ok(list, "remaining members");
+        let expected = crate::must_ok(ck.types.intern(PNode::Union(list)), "catch-all union");
+        assert_eq!(ck.local_ty.get(rest.ix()), Some(&expected));
+        let run = super::region_fixture::lower(&fx, &view, &mut ck, &AdvFacts::default(), &decls, Plant::None)?;
+        assert!(run.lines.is_empty(), "{:?}", run.lines);
+    }
+    Ok(())
+}
 
 #[test]
 fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_uninit() {

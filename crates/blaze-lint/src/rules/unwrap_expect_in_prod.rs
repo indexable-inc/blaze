@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnwrapExpectInProd,
     name: "unwrap-expect-in-prod",
     lint: "unwrap_expect_in_prod",
-    version: 3,
+    version: 13,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unwrap-expect-in-prod",

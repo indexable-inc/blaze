@@ -2368,8 +2368,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     }
 
     fn push_ob(&mut self, ob: Obligation, pred: Pred) -> Result<(), CheckError> {
-        let idx = u32::try_from(self.buffers.obs.len())
-            .map_err(|_: core::num::TryFromIntError| CheckError::Limit(crate::error::Limit::Solver))?;
+        let idx = crate::table_index(self.buffers.obs.len())?;
         if let Some(trait_) = self.indexed_trait(ob.goal) {
             let alloc = self.alloc;
             let epoch = self.obs_rollback_epoch;
@@ -2420,6 +2419,54 @@ fn why_cand(c: blaze_solve::witness::Choice) -> crate::diag::WhyCand {
 
 impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     type Snapshot = InferSnapshot;
+
+    fn union_try_adjustments<'s>(
+        &mut self, target: TyList, sites: &[(ExprId, Ty, Ty)], alloc: Alloc<'s>,
+    ) -> Result<Vec<Result<Option<crate::AdjustKind>, blaze_ty::union_ty::UnionError>, Alloc<'s>>, CheckError> {
+        use crate::error::table_alloc;
+        use crate::rules::union_try::check_union_try_sites;
+        use blaze_ty::union_ty::{UnionError, UnionTy};
+
+        let mut results = Vec::try_with_capacity_in(sites.len(), alloc).map_err(table_alloc)?;
+        let mut raw = crate::scratch_vec(alloc);
+        let mut tags = HashMap::new_in(alloc);
+        for i in 0..self.list_len(target) {
+            let member = self.bty(self.list_get(target, i));
+            // Canonicalization sorts and collapses duplicates. Keep the first original tag.
+            tags.try_get_or_insert_with(&member, |&ty| (ty, i)).map_err(table_alloc)?;
+            with alloc = alloc { raw.try_push(member) }.map_err(|r| table_alloc(r.why))?;
+        }
+        let union = match UnionTy::from_members(&mut self.terms.cx, raw.as_slice(), alloc) {
+            Ok(union) => union,
+            Err(UnionError::AllocationRefused(cause)) => return Err(table_alloc(cause)),
+            Err(error) => {
+                for _site in sites {
+                    results.try_push(Err(error)).map_err(|r| table_alloc(r.why))?;
+                }
+                return Ok(results);
+            }
+        };
+        let mut inputs = crate::scratch_vec(alloc);
+        for &(expr, ok, src) in sites {
+            let site = (expr, self.bty(ok), self.bty(src));
+            with alloc = alloc { inputs.try_push(site) }.map_err(|r| table_alloc(r.why))?;
+        }
+        for result in check_union_try_sites(&mut self.terms.cx, inputs.iter().copied(), &union, alloc) {
+            let adjustment = match result.map(|decision| decision.adjust) {
+                Ok(Some(crate::AdjustKind::UnionInject { variant })) => {
+                    let member = union.members().get(crate::u32_to_usize(variant))
+                        .ok_or(CheckError::Limit(crate::Limit::Table))?;
+                    tags.get(&member.ty).map(|&variant| Some(crate::AdjustKind::UnionInject { variant }))
+                        .ok_or(UnionError::UnknownMember { key: member.key })
+                }
+                Ok(adjust) => Ok(adjust),
+                Err(UnionError::AllocationRefused(cause)) => return Err(table_alloc(cause)),
+                Err(error) => Err(error),
+            };
+            results.try_push(adjustment).map_err(|r| table_alloc(r.why))?;
+        }
+        Ok(results)
+    }
 
     fn fn_ptr_header(&self, ptr: Ty) -> Option<blaze_ty::FnHeader> {
         let ty = self.node(ptr.0).as_ty()?;
@@ -3471,6 +3518,39 @@ mod tests {
         CheckError, FulfillErrorKind, Goal, InferCtx, Name, Normalized, Obligation, Reads, Region,
         State, Stop, Ty, TyFlags, TyKind, TyList, TyView, TypeCtx, VarKind, terms,
     };
+
+    #[test]
+    fn try_adjustments_require_disjoint_members() -> Result<(), CheckError> {
+        use crate::ids::ExprId;
+        use blaze_ty::union_ty::UnionError;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut infer = InferCtx::new_in(alloc);
+        let ok = infer.mk(TyView::Bool)?;
+        let t = infer.mk(TyView::Param(0))?;
+        let u = infer.mk(TyView::Param(1))?;
+        let generic = infer.mk_list(&[t, u])?;
+        let src = infer.mk(TyView::Union(generic))?;
+        // A singleton source isolates destination validation from source overlap checks.
+        let sites = [(ExprId(0), ok, t), (ExprId(1), ok, src)];
+        let adjustments = infer.union_try_adjustments(generic, &sites, alloc)?;
+        assert!(matches!(
+            adjustments.as_slice(),
+            [Err(UnionError::ParamOverlap { .. }), Err(UnionError::ParamOverlap { .. })]
+        ));
+
+        let ch = infer.mk(TyView::Char)?;
+        let word = infer.mk(TyView::Uint(crate::ids::UintTy::U32))?;
+        let pair = infer.mk_list(&[ok, ch])?;
+        let wider = infer.mk_list(&[ok, ch, word])?;
+        let src = infer.mk(TyView::Union(pair))?;
+        let sites = [(ExprId(0), ok, src)];
+        for (members, expected) in [(pair, None), (wider, Some(crate::AdjustKind::UnionWiden))] {
+            let adjustments = infer.union_try_adjustments(members, &sites, alloc)?;
+            assert_eq!(adjustments.as_slice(), &[Ok(expected)]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn view_lists_retain_object_bounds_and_function_headers() -> Result<(), CheckError> {

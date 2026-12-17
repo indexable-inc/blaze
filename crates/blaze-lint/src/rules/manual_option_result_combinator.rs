@@ -35,7 +35,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualOptionResultCombinator,
     name: "manual-option-result-combinator",
     lint: "manual_option_result_combinator",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {

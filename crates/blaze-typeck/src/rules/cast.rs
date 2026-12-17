@@ -34,7 +34,18 @@ use crate::machine::{CastCheck, Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PTy;
 use crate::rules::target_feature::Gate;
 use crate::ty::{Goal, Ty, TyView, TypeCtx};
-use crate::world::{AdtKind, CtorKind, TypeAttrs, World};
+use crate::world::{AdtKind, CtorKind, Reads, TypeAttrs, World};
+
+/// Arena properties omit the body's where-clauses. Only a definite proof
+/// permits a one-word pointer to a generic tail.
+pub(super) fn proves_sized<W: World, C: TypeCtx>(
+    cx: &mut C, tail: Ty, reads: &mut Reads<'_, '_, W>,
+) -> Result<bool, Stop> {
+    let Some(sized) = reads.lang_item(LangItem::Sized)? else { return Ok(false) };
+    let args = cx.mk_list(&[tail])?;
+    let goal = Goal::Trait { trait_: sized, args };
+    Ok(cx.probe_answer(goal, &|_| false, reads)?.0 == blaze_solve::Answer::Yes)
+}
 
 /// rustc's `CastTy`, coarsened to what the rules need.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,14 +125,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if matches!(view, TyView::Dynamic(_)) {
             return Ok(Metadata::Dyn(tail));
         }
-        // A param's arena properties do not include the body's where-clauses.
-        // Ambiguity is insufficient evidence for a one-word pointer.
-        if let Some(sized) = self.lang(LangItem::Sized)? {
-            let args = self.mk_list(&[tail])?;
-            let goal = Goal::Trait { trait_: sized, args };
-            if self.ty.probe_answer(goal, &|_| false, &mut self.reads)?.0 == blaze_solve::Answer::Yes {
-                return Ok(Metadata::Thin);
-            }
+        if proves_sized(self.ty, tail, &mut self.reads)? {
+            return Ok(Metadata::Thin);
         }
         Ok(Metadata::UnknownUnsized(tail))
     }

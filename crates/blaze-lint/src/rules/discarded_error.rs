@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 6,
+    version: 16,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };

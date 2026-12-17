@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::GlobImport,
     name: "glob-import",
     lint: "glob_import",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "glob-import",

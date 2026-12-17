@@ -601,8 +601,9 @@ impl<'a> Terms<'a> {
                         if index >= 0x07ff {
                             return Err(SolveError::Limit(blaze_solve::error::Limit::Arena));
                         }
-                        count = count.max(u16::try_from(index + 1)
-                            .map_err(|_: core::num::TryFromIntError| SolveError::Limit(blaze_solve::error::Limit::Arena))?);
+                        let value = index + 1;
+                        count = count.max(u16::try_from(value)
+                            .map_err(|cause| SolveError::Malformed(Malformed::PortableWidth { value, cause }))?);
                     }
                 }
                 let next = depth.checked_add(u32::from(matches!(k, K::FnPtr(..) | K::ExTrait(..) | K::ExProj(..))))

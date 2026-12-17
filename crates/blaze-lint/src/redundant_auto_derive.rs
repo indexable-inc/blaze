@@ -31,7 +31,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::RedundantAutoDerive,
     name: "redundant-auto-derive",
     lint: "redundant_auto_derive",
-    version: 2,
+    version: 5,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "redundant-auto-derive",

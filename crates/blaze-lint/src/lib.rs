@@ -641,7 +641,7 @@ pub enum Rule {
     ForbidUnsafeByDefault = 133,
     /// Declarative or procedural macro definition in a Blaze edition that denies macros.
     NoMacrosInBlazeEdition = 134,
-    /// Discarded wildcard or unused underscore binding in a production error conversion.
+    /// Discarded pattern or unused binding in a production error conversion.
     LossyMapErr = 135,
     /// A wildcard binding discards a fallible operation in production.
     IgnoredFallibleResult = 136,
@@ -844,7 +844,7 @@ impl Rule {
             Rule::Allocs => ("allocs", None, 3, TestBits::CFG),
             Rule::Untyped => ("untyped", Some("untyped_error"), 3, TestBits::ANY),
             Rule::Recursion => ("recursion", None, 3, TestBits::ANY),
-            Rule::Stops => ("stops", None, 2, TestBits::ANY),
+            Rule::Stops => ("stops", None, 11, TestBits::ANY),
             Rule::Ambient => ("ambient", Some("std_use"), 1, TestBits::ANY),
             Rule::UnsafeComment => ("unsafe-comment", None, 1, TestBits::NONE),
             Rule::FormatMacro => ("format-macro", None, 1, TestBits::ANY),
@@ -871,7 +871,7 @@ impl Rule {
             Rule::PrimitiveMeaning => ("primitive-meaning", Some("primitive_meaning"), 3, TestBits::ANY),
             Rule::AnonTupleReturn => ("anon-tuple-return", Some("anon_tuple_return"), 3, TestBits::ANY),
             Rule::HandWrittenDerivable => ("hand-written-derivable", Some("hand_written_derivable"), 1, TestBits::ANY),
-            Rule::ProcMacroDef => ("proc-macro-def", Some("proc_macro_derive"), 1, TestBits::ANY),
+            Rule::ProcMacroDef => ("proc-macro-def", Some("proc_macro_derive"), 10, TestBits::ANY),
             Rule::DoubleIndirectionArc => ("double-indirection-arc", Some("double_indirection_arc"), 1, TestBits::ANY),
             Rule::RawSandboxExec => ("raw-sandbox-exec", Some("raw_sandbox_exec"), 1, TestBits::ANY),
             Rule::MutRef => ("mut-ref", Some("mut_ref"), 1, TestBits::NONE),
@@ -1633,9 +1633,9 @@ impl<'a> Findings<'a> {
 impl FindingColumns {
     fn push_edit(&mut self, range: Span, text: &str) -> Result<(), LintError> using alloc: Alloc<'_> {
         let from = count(self.text.len())?;
-        self.text.extend_from_slice(text.as_bytes());
+        self.text.try_extend_from_slice(text.as_bytes())?;
         let to = count(self.text.len())?;
-        self.edits.push(Edit { range, text: Run { from, to } });
+        self.edits.try_push(Edit { range, text: Run { from, to } })?;
         Ok(())
     }
 }
@@ -2324,7 +2324,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 28");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 55");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2724,9 +2724,11 @@ pub struct Linted<'a> {
     pub tokens: u32,
 }
 
-/// Why a unit could not be linted: a bad input, named.
+/// Why a unit could not be linted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LintError {
+    /// The allocator refused a lint buffer or its requested capacity.
+    Refused(blaze_own::AllocFailure),
     /// The text is longer than a `u32` counts.
     TooLong { len: usize },
     /// A hole is out of order, overlaps the one before, ends past the text, or splits a
@@ -2734,13 +2736,31 @@ pub enum LintError {
     BadHole { index: usize, hole: Span },
     /// A ZIR unit has invalid source bytes or ranges, or a plan has no matching ZIR unit.
     BadZirUnit { unit: usize },
+    /// Invalid source bytes in the innermost owning unit, with a file-relative offset.
+    BadZirUtf8 { unit: usize, cause: core::str::Utf8Error },
     /// A column would hold more entries than a `u32` counts.
     TooMany,
+    /// A replacement references bytes outside the pass's fix buffer.
+    BadFixRange { text: Run, len: usize },
+    /// The replacement bytes are malformed. The error offset is relative to `text.from`.
+    BadFixUtf8 { text: Run, cause: core::str::Utf8Error },
     /// A file's table would pass its cap (rule 18): what it counts, and the cap.
     Capped { what: &'static str, cap: u32 },
     /// A rule runs that reads a fact of the whole file its driver did not gather (the driver
     /// gathers it exactly when the rule runs: [`lint_own_in`]).
     NoFact { rule: Rule },
+}
+
+impl From<blaze_own::AllocFailure> for LintError {
+    fn from(why: blaze_own::AllocFailure) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl<T> From<blaze_own::Refused<T>> for LintError {
+    fn from(refused: blaze_own::Refused<T>) -> Self {
+        Self::Refused(refused.why)
+    }
 }
 
 #[inline]
@@ -2814,9 +2834,9 @@ fn finish_scratch(
     Ok(())
 }
 
-fn copy_children<'a>(scratch: &Scratch<'a>) -> LintOutput<'a, Vec<Scope>> {
+fn copy_children<'a>(scratch: &Scratch<'a>) -> Result<LintOutput<'a, Vec<Scope>>, LintError> {
     with alloc = scratch.alloc {
-        LintOutput::keep(Vec::from_slice(scratch.children()), scratch.alloc)
+        Ok(LintOutput::keep(Vec::try_from_slice(scratch.children())?, scratch.alloc))
     }
 }
 
@@ -2831,7 +2851,7 @@ pub fn lint_in_with<'a>(
     out: &mut Findings<'a>,
 ) -> Result<Linted<'a>, LintError> {
     let done = lint_in_scratch(rules, unit, variants, base, scratch, out)?;
-    let children = copy_children(scratch);
+    let children = copy_children(scratch)?;
     Ok(Linted { findings: done.findings, children, test_at_end: done.test_at_end, cost: done.cost, tokens: done.tokens })
 }
 
@@ -2873,7 +2893,7 @@ pub fn lint_own_with<'a>(
         variants.find_own(at, out)?;
         done.findings.to = count(out.list.len())?;
     }
-    let children = copy_children(scratch);
+    let children = copy_children(scratch)?;
     Ok(Linted { findings: done.findings, children, test_at_end: done.test_at_end, cost: done.cost, tokens: done.tokens })
 }
 
@@ -2945,15 +2965,15 @@ pub fn unused_imports_for_range<'a>(
                 match *arg {
                     Arg::Span(span) => {
                         if let Some(mapped) = map_span(span) {
-                            out.args.push(Arg::Span(mapped));
+                            out.args.try_push(Arg::Span(mapped))?;
                         }
                     }
-                    Arg::Int(v) => out.args.push(Arg::Int(v)),
+                    Arg::Int(v) => out.args.try_push(Arg::Int(v))?,
                     Arg::Text(run) => {
                         let from = count(out.text.len())?;
-                        out.text.extend_from_slice(temp.text_in(run).as_bytes());
+                        out.text.try_extend_from_slice(temp.text_in(run).as_bytes())?;
                         let to = count(out.text.len())?;
-                        out.args.push(Arg::Text(Run { from, to }));
+                        out.args.try_push(Arg::Text(Run { from, to }))?;
                     }
                 }
             }
@@ -2975,11 +2995,11 @@ pub fn unused_imports_for_range<'a>(
                     }
                 }
                 if ok {
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                    out.fixes.try_push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } })?;
                 }
             }
             let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
-            out.list.push(Finding { template: finding.template, range, args, fixes });
+            out.list.try_push(Finding { template: finding.template, range, args, fixes })?;
         }
     }
     linted.findings.to = count(out.list.len())?;

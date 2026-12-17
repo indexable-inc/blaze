@@ -6,36 +6,7 @@ use crate::portable::PTy;
 use crate::ty::Ty;
 use crate::world::Question;
 
-/// Allocation failures in diagnostics that require a hashable payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AllocationCause(pub blaze_own::AllocFailure);
-
-impl From<blaze_own::AllocFailure> for AllocationCause {
-    fn from(error: blaze_own::AllocFailure) -> Self { Self(error) }
-}
-
-impl From<AllocationCause> for blaze_own::AllocFailure {
-    fn from(error: AllocationCause) -> Self { error.0 }
-}
-
-impl core::fmt::Display for AllocationCause {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl core::hash::Hash for AllocationCause {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        match self.0 {
-            blaze_own::AllocFailure::CapacityOverflow { what, len, additional } => {
-                core::hash::Hash::hash(&(0u8, what, len, additional), state);
-            }
-            blaze_own::AllocFailure::Refused { what, layout } => {
-                core::hash::Hash::hash(&(1u8, what, layout.size(), layout.align()), state);
-            }
-        }
-    }
-}
+pub use blaze_ty::pod_ty::AllocationCause;
 
 /// A bound the driver keeps (rule 18). Each is sized from its input, so reaching one is a bug
 /// in the driver or the input, named here.
@@ -54,6 +25,7 @@ pub enum Limit {
     Narrowed(blaze_own::blaze_int::Narrowed),
     /// The capability set or lexical region walk refused a transition.
     Capability(blaze_ty::effect_ty::CapClassifierError),
+    EffectRow(blaze_ty::effect_ty::EffectPolyError),
     RegionAnalysis(blaze_ty::region_ty::RegionAnalysisError),
     RegionLattice(blaze_ty::region_lattice::RegionLatticeError),
     RegionEscape(crate::rules::region_escape::RegionEscapeError),
@@ -129,6 +101,8 @@ pub enum Malformed {
     Unreached(ExprId),
     /// A `break` or `continue` whose target is not an enclosing loop or block.
     BreakTarget(ExprId),
+    /// A loop expression was absent from the sorted loop bucket.
+    MissingLoop { expr: ExprId, insertion: usize },
     /// A hole (`_`) in a type the world answered.
     HoleInAnswer,
     /// The world's `Question::AssocGenerics(trait_, name)` counts `answered` parameters for

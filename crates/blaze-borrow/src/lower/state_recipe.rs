@@ -71,9 +71,9 @@ pub struct StateRecipe<A: Allocator> {
 }
 
 /// The recipe of `lowered` (borrow lowering `lower_async`'s output over `body`), in `alloc`.
-/// Refused by name: the saved set past its bound (`Form::Bound`), a local with no type or
-/// identity row (`Form::Malformed`), two saved locals of one identity (`Form::IdentityTwice`,
-/// at the expression: the builder could not tell which one a slot holds).
+/// A refusal keeps the saved plan's bound (`LowerCause::SavedPlan`), identifies a missing
+/// type or identity row (`Form::Malformed`), or reports two saved locals with the same
+/// identity at the expression that produced them (`Form::IdentityTwice`).
 pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'_>, lowered: &LoweredAsync<A>, alloc: B) -> Result<StateRecipe<B>, Refusal> {
     let range = lowered.range;
     let flow = lowered.flow_for_suspension()?;
@@ -81,7 +81,9 @@ pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'
         return Err(Refusal { form: Form::Malformed, range });
     }
     // `saved_plan` takes the flow's own allocator `A` (its answer is read here and dropped).
-    let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|_| Refusal { form: Form::Bound, range })?;
+    let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|cause| {
+        Refusal::failure(body.owner, range, crate::lower::LowerCause::SavedPlan(cause))
+    })?;
     let mut out = Vec::with_capacity_in(plan.locals.len(), alloc);
     for &Local(l) in plan.locals.iter() {
         let ty = *lowered.local_ty.get(crate::index32(l)).ok_or(Refusal { form: Form::Malformed, range })?;

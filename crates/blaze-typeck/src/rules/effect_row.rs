@@ -94,6 +94,7 @@ pub enum EffectRowDecodeError {
     UnknownEffect(NameIdx),
     RepeatedEffect(NameIdx),
     InvalidVariable(NameIdx),
+    VariableIndex { name: NameIdx, cause: blaze_own::blaze_int::Narrowed },
     MissingVariable,
     Row(EffectPolyError),
 }
@@ -127,7 +128,8 @@ pub fn decode_zir_effect_row(
                 let name = view.name(entry.name)?;
                 let first = view.names.iter().position(|&n| n == name)
                     .ok_or(Error::InvalidVariable(entry.name))?;
-                let id = u32::try_from(first).map_err(|_| Error::InvalidVariable(entry.name))?;
+                let id = blaze_own::blaze_int::len32(first)
+                    .map_err(|cause| Error::VariableIndex { name: entry.name, cause })?;
                 EffectRowSet::poly(EffectSet::PURE, EffectVar(id))
             }
         };
@@ -150,6 +152,10 @@ struct Node {
 }
 
 const TABLE_LIMIT: CheckError = CheckError::Limit(Limit::Table);
+
+fn row_limit(error: EffectPolyError) -> CheckError {
+    CheckError::Limit(Limit::EffectRow(error))
+}
 
 fn connect(
     nodes: &mut [Node],
@@ -182,7 +188,7 @@ fn propagate(
             let &(target, next) = edges.get(edge).ok_or(TABLE_LIMIT)?;
             first = next;
             let dst = nodes.get_mut(target).ok_or(TABLE_LIMIT)?;
-            let combined = dst.row.union(row).map_err(|_| TABLE_LIMIT)?;
+            let combined = dst.row.union(row).map_err(row_limit)?;
             if combined != dst.row {
                 dst.row = combined;
                 pending.try_push(target).map_err(|e| table_alloc(e.why))?;
@@ -347,7 +353,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if let Some(closure) = *self.expr_closures.get(expr.ix()).ok_or(TABLE_LIMIT)? {
             let index = self.closure_effect_node(closure, count)?;
             let node = nodes.get_mut(index).ok_or(TABLE_LIMIT)?;
-            node.row = node.row.union(required).map_err(|_| TABLE_LIMIT)?;
+            node.row = node.row.union(required).map_err(row_limit)?;
         } else {
             self.require_effects(expr, required, allowed, effect == EffectSet::PANIC);
         }
@@ -426,7 +432,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     for (source, arg) in receiver.into_iter().chain(args) {
                         let (param, callable_formal) = if let Some(source) = source {
                             let param = self.source_to_param(site.call, source);
-                            let index = u32::try_from(param).map_err(|_| TABLE_LIMIT)?;
+                            let index = crate::table_index(param)?;
                             // An arity error may have left extra actual arguments.
                             if index >= self.ty.list_len(site.inputs) {
                                 continue;
@@ -465,11 +471,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         }
                     }
                 }
-                let subst = unify_callback_row_vars(callee, &callbacks).map_err(|_| TABLE_LIMIT)?;
-                let mut row = instantiate_effect_row(callee, subst).map_err(|_| TABLE_LIMIT)?;
+                let subst = unify_callback_row_vars(callee, &callbacks).map_err(row_limit)?;
+                let mut row = instantiate_effect_row(callee, subst).map_err(row_limit)?;
                 let arithmetic = self.is_trapping_integer_call(site)?;
                 if arithmetic {
-                    row = row.union(EffectSet::PANIC.into()).map_err(|_| TABLE_LIMIT)?;
+                    row = row.union(EffectSet::PANIC.into()).map_err(row_limit)?;
                 }
                 (site.call, site.enclosing_closure, row, arithmetic)
             } else {
@@ -683,13 +689,16 @@ mod tests {
             }
         }
         let decode = |source: &str| {
-            let lowered = blaze_zir::body::lower_signature_with_extensions(
+            let lowered = match blaze_zir::body::lower_signature_with_extensions(
                 source,
                 blaze_surface::Edition::E2024,
                 blaze_zir::Extensions::ALL_BLAZE,
                 &mut Cfg,
                 blaze_own::testing::heap().alloc(),
-            ).map_err(|_| EffectRowDecodeError::MissingVariable)?;
+            ) {
+                Ok(lowered) => lowered,
+                Err(need) => panic!("cannot lower fixture {source}: {need:?}"),
+            };
             let view = lowered.view();
             let row = view.fn_effect_row()?.ok_or(EffectRowDecodeError::MissingVariable)?;
             decode_zir_effect_row(&view, row)

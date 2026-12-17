@@ -123,7 +123,7 @@ impl fmt::Display for LiteralAtom<'_> {
 }
 
 /// Errors returned by [`LiteralUnionSet`] construction, widening, or wire/JSON codecs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LiteralUnionError {
     /// Union exceeded [`MAX_LITERAL_UNION_ATOMS`] (`65_536`).
     TooManyMembers { count: usize },
@@ -133,6 +133,10 @@ pub enum LiteralUnionError {
     NotSubset { missing_index: usize },
     /// Wire/JSON value could not be decoded into any member of this literal union.
     InvalidWireValue,
+    /// Decoded string bytes are not valid UTF-8.
+    InvalidUtf8(core::str::Utf8Error),
+    /// A syntactically valid JSON integer failed conversion to i128.
+    InvalidInteger(core::num::ParseIntError),
     /// Tag value was out of range for this literal union's canonical member table.
     InvalidTag { tag: u16, count: usize },
     /// Output formatter failed while encoding a wire/JSON atom.
@@ -141,7 +145,9 @@ pub enum LiteralUnionError {
 
 impl fmt::Display for LiteralUnionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
+            LiteralUnionError::InvalidUtf8(cause) => write!(f, "invalid literal string: {cause}"),
+            LiteralUnionError::InvalidInteger(cause) => write!(f, "invalid literal integer: {cause}"),
             LiteralUnionError::TooManyMembers { count } => {
                 write!(f, "literal union has {count} members, exceeding max {MAX_LITERAL_UNION_ATOMS}")
             }
@@ -255,37 +261,26 @@ impl LiteralUnionLayout {
                 option_size: 1,
             });
         }
-        if n <= 256 {
-            let niche_count = 256 - n;
-            let (niche_start, niche_end, option_size) = if niche_count > 0 {
-                let start = u16::try_from(n).map_err(|_| LiteralUnionError::TooManyMembers { count: variant_count })?;
-                (Some(start), Some(255u16), 1u32)
-            } else {
-                (None, None, 2u32)
-            };
-            return Ok(Self {
-                variant_count: n,
-                tag_width: LiteralUnionTagWidth::U8,
-                size: 1,
-                align: 1,
-                niche_start,
-                niche_end,
-                niche_count,
-                option_size,
-            });
-        }
-        let niche_count = 65_536 - n;
-        let (niche_start, niche_end, option_size) = if niche_count > 0 {
-            let start = u16::try_from(n).map_err(|_| LiteralUnionError::TooManyMembers { count: variant_count })?;
-            (Some(start), Some(u16::MAX), 2u32)
+        let (tag_width, max_tag) = if n <= 256 {
+            (LiteralUnionTagWidth::U8, u16::from(u8::MAX))
         } else {
-            (None, None, 4u32)
+            (LiteralUnionTagWidth::U16, u16::MAX)
+        };
+        let size = tag_width.bytes();
+        let niche_count = u32::from(max_tag) + 1 - n;
+        let (niche_start, niche_end, option_size) = if niche_count == 0 {
+            (None, None, size * 2)
+        } else {
+            let Ok(start) = u16::try_from(n) else {
+                return Err(LiteralUnionError::TooManyMembers { count: variant_count });
+            };
+            (Some(start), Some(max_tag), size)
         };
         Ok(Self {
             variant_count: n,
-            tag_width: LiteralUnionTagWidth::U16,
-            size: 2,
-            align: 2,
+            tag_width,
+            size,
+            align: tag_width.align(),
             niche_start,
             niche_end,
             niche_count,
@@ -785,9 +780,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
         if !is_rfc8259_json_int(trimmed) {
             return Err(LiteralUnionError::InvalidWireValue);
         }
-        let Ok(parsed) = trimmed.parse::<i128>() else {
-            return Err(LiteralUnionError::InvalidWireValue);
-        };
+        let parsed = trimmed.parse::<i128>().map_err(LiteralUnionError::InvalidInteger)?;
         self.int_to_tag_u16(parsed)
             .ok_or(LiteralUnionError::InvalidWireValue)
     }
@@ -839,9 +832,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                 }
                 i += 1;
             }
-            let Ok(s) = core::str::from_utf8(decoded.as_slice()) else {
-                return Err(LiteralUnionError::InvalidWireValue);
-            };
+            let s = core::str::from_utf8(decoded.as_slice()).map_err(LiteralUnionError::InvalidUtf8)?;
             self.str_to_tag_u16(s).ok_or(LiteralUnionError::InvalidWireValue)
         }
     }
@@ -940,6 +931,24 @@ mod tests {
         assert_eq!((full.niche_start, full.niche_count, full.option_size), (None, 0, 4));
         assert_eq!(LiteralUnionLayout::for_count(65_537), Err(LiteralUnionError::TooManyMembers { count: 65_537 }));
         Ok(())
+    }
+
+    #[test]
+    fn wire_errors_preserve_conversion_causes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let set = LiteralUnionSet::singleton(LiteralAtom::Int(0), alloc);
+        assert!(matches!(
+            set.decode_json_atom("170141183460469231731687303715884105728"),
+            Err(LiteralUnionError::InvalidInteger(cause))
+                if cause.kind() == &core::num::IntErrorKind::PosOverflow
+        ));
+        // The public decoder takes &str, so inject malformed bytes at the escape decoder.
+        let mut decoded = super::guard(super::Vec::new(), alloc);
+        assert!(matches!(
+            set.escaped_tag(b"a\xff", &mut decoded.0),
+            Err(LiteralUnionError::InvalidUtf8(cause))
+                if cause.valid_up_to() == 1 && cause.error_len() == Some(1)
+        ));
     }
 
     #[test]

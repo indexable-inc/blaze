@@ -72,8 +72,7 @@ impl Types<'_, '_> {
                     }
                     if let PNode::Record(schema, _) = node {
                         if let Some(names) = self.src.record_names(schema) {
-                            self.dst.register_record_schema(schema, names)
-                                .map_err(|crate::portable::Full| CheckError::Limit(Limit::Table))?;
+                            self.dst.register_record_schema(schema, names)?;
                         }
                     }
                     if let PNode::Future(ref mut block, ..) = node {
@@ -209,12 +208,20 @@ pub(super) fn compact<'a>(
         inferred_output: checked.inferred_output.map(|t: PTy| types.ty(t)).transpose()?,
         suspends,
     };
-    for (i, expr) in map.exprs.iter().enumerate() {
-        if expr.is_some() {
+    for (i, &expr) in map.exprs.iter().enumerate() {
+        if let Some(e) = expr {
             let old = ExprId(crate::table_index(i)?);
             let ty = if map.units.binary_search(&old).is_ok() {
                 types.dst.intern(PNode::Tuple(List::EMPTY))?
             } else {
+                // A desugared `?` owns a conversion on its break arm. Keep it
+                // with the surviving match, separate from the success value.
+                if matches!(body.expr(old)?, Expr::Match { .. })
+                    && let Some((kind, target)) = checked.try_adjustment_of(old)
+                {
+                    let target = types.ty(target)?;
+                    types.dst.try_adjusts.try_push((e, kind, target)).map_err(|r| table_alloc(r.why))?;
+                }
                 types.ty(*checked.expr_ty.get(i).ok_or(CheckError::Malformed(Malformed::Expr(old)))?)?
             };
             out.expr_ty.try_push(ty).map_err(|r| table_alloc(r.why))?;

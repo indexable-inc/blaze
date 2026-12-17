@@ -53,7 +53,7 @@
 use blaze_flow::flow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
 use blaze_flow::ScratchVec;
 use blaze_own::{Alloc, BTreeSet, cap::Vec};
-use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, Pat, PatId};
+use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, PTy, Pat, PatId};
 use core::alloc::Allocator;
 
 use crate::lower::identity::Identity;
@@ -75,11 +75,11 @@ pub(crate) enum BindPass {
 #[derive(Clone, Copy)]
 pub(crate) enum BindItem {
     /// A pattern against a place of a type, under a default binding mode (0 move, 1 `ref`,
-    /// 2 `ref mut`).
-    Pat(PatId, Place, TyD, u8),
+    /// 2 `ref mut`). A narrowed union retains the original place type for field projections.
+    Pat(PatId, Place, TyD, u8, Option<PTy>),
     /// By-value outer `@` binding (`x @ subpat`): executed AFTER `subpat` so `subpat` can read
     /// `Copy` fields or borrow sub-places before `x` moves `place`.
-    BindAfterSub { p: PatId, place: Place, ty: TyD, is_residual: bool },
+    BindAfterSub { p: PatId, place: Place, ty: TyD },
     /// Start an or-pattern alternative's block, or the alternatives' join.
     Start(Block),
     /// An alternative's end: go to the join (the span is the or-pattern's).
@@ -256,6 +256,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         place: Place,
         ty: TyD,
         mode: u8,
+        source_union: Option<PTy>,
         stack: &mut ScratchVec<BindItem, A>,
         binds: &BTreeSet<PatId, A>,
     ) -> Result<(), Refusal> {
@@ -281,7 +282,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         stack.push(BindItem::Start(join));
         for (&a, &block) in list.iter().zip(blocks.iter()).rev() {
             stack.push(BindItem::Goto(join, p));
-            stack.push(BindItem::Pat(a, place, ty, mode));
+            stack.push(BindItem::Pat(a, place, ty, mode, source_union));
             stack.push(BindItem::Start(block));
         }
         Ok(())
@@ -338,7 +339,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             // never the `Drop` field mark.
             let mark = if unsized_ { blaze_flow::flow::PlaceMark::SliceElement } else { blaze_flow::flow::PlaceMark::None };
             let q = self.project_mark(place, ty, proj, t, mark, root)?;
-            stack.push(BindItem::Pat(sp, q, t, mode));
+            stack.push(BindItem::Pat(sp, q, t, mode, None));
         }
         Ok(())
     }

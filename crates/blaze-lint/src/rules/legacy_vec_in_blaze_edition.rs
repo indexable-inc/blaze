@@ -6,7 +6,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LegacyVecInBlazeEdition,
     name: "legacy-vec-in-blaze-edition",
     lint: "legacy_vec_in_blaze_edition",
-    version: 2,
+    version: 12,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "legacy-vec-in-blaze-edition",

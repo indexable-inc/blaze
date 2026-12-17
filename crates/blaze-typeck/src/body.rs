@@ -368,6 +368,14 @@ pub struct Anchor {
     pub ty_range: Range,
 }
 
+/// The sparse integer column uses the low half for expressions and the high
+/// half for patterns. Both halves retain node order through body compaction.
+pub(crate) const PAT_INT_BASE: u32 = 1 << 31;
+
+pub(crate) fn pat_int_key(p: PatId) -> Result<ExprId, CheckError> {
+    PAT_INT_BASE.checked_add(p.0).map(ExprId).ok_or(CheckError::Limit(crate::Limit::Table))
+}
+
 /// One body, borrowed from its lowering.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyView<'b> {
@@ -435,11 +443,8 @@ pub struct BodyView<'b> {
     pub asm_clobbers: &'b [(u32, u32)],
     /// Every text an `asm!` names: templates (cooked), class and register names, ABI names.
     pub asm_text: &'b str,
-    /// The value of each integer literal that is an argument of a call (`f(x, 0)`'s `0`), or the
-    /// operand of a `-` that is one (`f(x, -1)`'s `1`), as written without a sign; ascending by
-    /// the literal's id. A literal's value is no type, so only the argument a
-    /// `#[rustc_legacy_const_generics]` callee takes as a const generic reads it
-    /// (rules/legacy_const.rs); the lowering, which holds the text, fills it.
+    /// Integer magnitudes and character pattern code points in key order. Expression IDs
+    /// precede pattern keys. Missing rows give no evidence for range coverage.
     pub call_arg_ints: &'b [(ExprId, u128)],
     /// The const term of each call argument that is an anonymous constant at a
     /// `#[rustc_legacy_const_generics]` position (`f(a, 32 - 12)`'s `32 - 12`), keyed by the
@@ -725,7 +730,11 @@ impl<'b> BodyView<'b> {
         self.method_name_ranges.get(i).map(|&(_, r)| r).filter(|r| r.end > r.start)
     }
 
-    /// The value of the integer literal `e`, when the lowering gave it (`call_arg_ints`).
+    pub(crate) fn pat_int(&self, p: PatId) -> Result<Option<u128>, CheckError> {
+        Ok(self.call_arg_int(pat_int_key(p)?))
+    }
+
+    /// The integer magnitude or character code point at an expression or pattern key.
     pub(crate) fn call_arg_int(&self, e: ExprId) -> Option<u128> {
         let i = self.call_arg_ints.binary_search_by_key(&e, |&(x, _)| x).ok()?;
         self.call_arg_ints.get(i).map(|&(_, v)| v)

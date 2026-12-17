@@ -26,7 +26,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ImpureCombinatorCapture,
     name: "impure-combinator-capture",
     lint: "impure_combinator_capture",
-    version: 3,
+    version: 13,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "impure-combinator-capture",

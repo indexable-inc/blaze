@@ -32,7 +32,7 @@ use crate::error::{CheckError, Malformed, Stop, table_alloc};
 use crate::ids::{Edition, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::{FieldNameSet, Frame, Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
-use crate::world::{Adt, AdtKind, CtorKind, Def, Field, Question, World};
+use crate::world::{Adt, AdtKind, CtorKind, Def, Field, Question, TypeAttrs, World};
 
 /// One binding of an or-pattern's alternative ([`Machine::or_alt_bindings`]): its name, its
 /// annotation as written, and its pattern (whose type is `local_ty`'s row).
@@ -41,6 +41,15 @@ struct OrBinding {
     name: Name,
     ann: BindAnn,
     pat: PatId,
+}
+
+/// The rest pattern occupies a slot in the element list but consumes no fixed element.
+fn slice_fixed_count(p: PatId, count: u32, rest: Option<u32>) -> Result<u64, CheckError> {
+    match rest {
+        Some(index) if index >= count => Err(CheckError::Malformed(Malformed::Pat(p))),
+        Some(_) => Ok(u64::from(count) - 1),
+        None => Ok(u64::from(count)),
+    }
 }
 
 /// The mode code a `ref` default gives to a reference of mutability `m` (`peel_off_references`).
@@ -195,6 +204,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         Some(_) | None => None,
                     };
                     if let Some(v) = unique {
+                        // Consteval matches a residual subpattern after remapping the union.
                         self.union_pats.try_push((p, crate::columns::UnionPat::Variant(v)))
                             .map_err(|r| table_alloc(r.why))?;
                         ann_ty
@@ -380,7 +390,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 }
                 let mut tys = crate::scratch_vec::<Ty>(self.alloc);
                 for fp in fps {
-                    let field_ty = match self.find_adt_field(adt_key, variant, declared, fp.name).and_then(|i| declared.get(idx(i))) {
+                    let field_ty = match self.find_adt_field(adt_key, variant, declared, fp.name)?.and_then(|i| declared.get(idx(i))) {
                         Some(d) => {
                             if adt.kind != AdtKind::Enum && !self.reads.member_visible(adt_key, d.name)? {
                                 self.diag(DiagCode::PrivateField, At::Pat(fp.pat), About::found_named(adt_ty, d.name));
@@ -476,21 +486,17 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 // exactly with no `..` and at most `N` with one, which then is `[T; N - k]`;
                 // against `[T]`, any number, and the `..` is `[T]`. Each element is `T`.
                 let pats = self.body.pat_list(elems)?;
-                if rest.is_some_and(|r| idx(r) >= pats.len()) {
-                    return Err(CheckError::Malformed(Malformed::Pat(p)).into());
-                }
-                let fixed = blaze_own::blaze_int::Cast::<usize, u64>::widen(pats.len())
-                    .checked_sub(u64::from(rest.is_some())).ok_or(CheckError::Malformed(Malformed::Pat(p)))?;
                 // After peeling known references, an exact pattern constrains an unknown
                 // scrutinee to [T; k]. This supplies the target in `let [a, b] = v.try_into()?`.
                 // A rest pattern leaves the length open.
                 if rest.is_none() && self.is_ty_var(expected) {
                     let elem = self.fresh()?;
-                    let len = self.len_value(fixed)?;
+                    let len = self.len_value(u64::from(elems.len))?;
                     let array = self.mk(TyView::Array(elem, len))?;
                     self.demand_eq(at, expected, array)?;
                 }
                 let t = self.structurally_resolve(expected, at)?;
+                let fixed = slice_fixed_count(p, elems.len, rest)?;
                 let (elem, rest_ty) = if let TyView::Array(e, len) = self.view(t) {
                     // A length that is no value yet (a variable, a parameter): without `..` the
                     // array must be `[T; k]`, so the length is unified with the count (E0308
@@ -727,16 +733,111 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         Ok(())
     }
 
+    /// A binding with a subpattern removes a tag only if it accepts every payload.
+    /// A constructor written with braces or parentheses could be an enum variant.
+    pub(super) fn irrefutable_payload(&mut self, root: PatId, steps: &mut usize) -> Result<bool, Stop> {
+        if matches!(self.body.pat(root)?, Pat::Wild | Pat::Bind { ty: None, sub: None, .. }) {
+            return Ok(true);
+        }
+        let mut matrix_supported = true;
+        let mut needs_index = false;
+        let covered = self.fold_pattern(root, |m, p, pat| match pat {
+            Pat::Wild | Pat::Bind { ty: None, .. } | Pat::Tuple { .. } | Pat::Record { .. }
+            | Pat::Ref { .. } | Pat::Range { lo: None, hi: None, .. } => Ok(true),
+            Pat::Bind { ty: Some(_), .. } => {
+                needs_index = true;
+                Ok(m.indexed_union_pat(p, None)?.is_none())
+            }
+            Pat::Path(_) | Pat::Struct { .. } | Pat::TupleStruct { .. } => {
+                needs_index = true;
+                let ty = m.checked_pat_ty(p)?;
+                let resolved = m.try_structurally_resolve(ty)?;
+                let TyView::Adt(key, _) = m.view(resolved) else { return Ok(false) };
+                let adt = m.reads.adt(key)?.ok_or(CheckError::Malformed(Malformed::NoRecord(Question::Adt(key))))?;
+                let [variant] = adt.variants else { return Ok(false) };
+                match adt.kind {
+                    AdtKind::Struct => {}
+                    AdtKind::Enum => {
+                        if m.reads.attrs(key)?.0 & TypeAttrs::NON_EXHAUSTIVE != 0 {
+                            return Ok(false);
+                        }
+                    }
+                    AdtKind::Union => return Ok(false),
+                }
+                if matches!(pat, Pat::Path(_)) {
+                    let def = m.indexed_pat_def(p)?;
+                    return Ok(matches!(def, Some(Def::Ctor { adt, variant: 0, kind: CtorKind::Unit }) if adt == key)
+                        && adt.checked_fields(variant)?.is_empty());
+                }
+                Ok(true)
+            }
+            Pat::Or { .. } | Pat::Lit(_) | Pat::NegLit(_) => Ok(false),
+            Pat::Slice { elems, rest } => {
+                let ty = m.checked_pat_ty(p)?;
+                let resolved = m.try_structurally_resolve(ty)?;
+                let fixed = slice_fixed_count(p, elems.len, rest)?;
+                if matches!(m.view(resolved), TyView::Slice(_)) {
+                    return Ok(fixed == 0 && rest.is_some());
+                }
+                let TyView::Array(_, len) = m.view(resolved) else { return Ok(false) };
+                let Some(n) = m.len_of(len) else { return Ok(false) };
+                Ok((rest.is_some() && fixed <= n) || fixed == n)
+            }
+            Pat::Range { lo, hi, .. } => {
+                // Bounds are typed separately, outside the payload fold. The matrix
+                // needs their resolved definitions to evaluate named constants.
+                for bound in [lo, hi].into_iter().flatten() {
+                    needs_index |= !matches!(m.body.pat(bound)?, Pat::Lit(_) | Pat::NegLit(_));
+                }
+                Ok(false)
+            }
+            Pat::Missing | Pat::Regex { .. } => {
+                matrix_supported = false;
+                Ok(false)
+            }
+        })?;
+        if covered || !matrix_supported {
+            return Ok(covered);
+        }
+        // A failed syntactic proof leaves coverage undecided. Even one constructor
+        // can exhaust an enum when all its siblings have uninhabited fields.
+        self.payload_covers_type(root, needs_index, steps)
+    }
+
     /// Every binding of the pattern `alt` into `out`, each name once (its first binding),
-    /// through nested or-patterns' every alternative. A tree of the body's patterns visits
-    /// each pattern at most once: more steps than the body has patterns is a malformed body.
+    /// through nested or-patterns' every alternative.
     fn or_alt_bindings(
-        &self,
+        &mut self,
         alt: PatId,
         out: &mut blaze_hash::IndexMap<Name, OrBinding, Alloc<'a>>,
     ) -> Result<(), Stop> {
+        self.fold_pattern(alt, |_, pat, node| {
+            if let Pat::Bind { ann, name, .. } = node {
+                if !out.contains_key(&name) {
+                    out.insert(name, OrBinding { name, ann, pat });
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    /// Combine each node's initial result with its children by disjunction for
+    /// or-patterns and conjunction otherwise. Visit every binding, even in
+    /// redundant alternatives. A longer walk than the pattern table is malformed.
+    fn fold_pattern(
+        &mut self,
+        root: PatId,
+        mut initial: impl FnMut(&mut Self, PatId, Pat) -> Result<bool, Stop>,
+    ) -> Result<bool, Stop> {
+        struct Parent {
+            base: usize,
+            any: bool,
+            result: bool,
+        }
+        let mut parents = crate::scratch_vec::<Parent>(self.alloc);
         let mut work = crate::scratch_vec::<PatId>(self.alloc);
-        with alloc = self.alloc { work.try_push(alt) }.map_err(|r| table_alloc(r.why))?;
+        with alloc = self.alloc { work.try_push(root) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0usize;
         while let Some(cur) = work.pop() {
             if steps >= self.body.pats.len() {
@@ -747,11 +848,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             let admit = |count: usize| {
                 if count > room { Err(CheckError::Malformed(Malformed::Pat(cur))) } else { Ok(()) }
             };
-            match self.body.pat(cur)? {
-                Pat::Bind { ann, name, sub, .. } => {
-                    if !out.contains_key(&name) {
-                        out.insert(name, OrBinding { name, ann, pat: cur });
-                    }
+            let pat = self.body.pat(cur)?;
+            let mut result = initial(self, cur, pat)?;
+            let base = work.len();
+            match pat {
+                Pat::Bind { sub, .. } => {
                     if let Some(sub) = sub {
                         admit(1)?;
                         with alloc = self.alloc { work.try_push(sub) }.map_err(|r| table_alloc(r.why))?;
@@ -775,8 +876,23 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
+            if work.len() > base {
+                let parent = Parent { base, any: matches!(pat, Pat::Or { .. }), result };
+                with alloc = self.alloc { parents.try_push(parent) }.map_err(|r| table_alloc(r.why))?;
+                continue;
+            }
+            // Finish every parent whose last child has just returned.
+            loop {
+                let Some(parent) = parents.last_mut() else { return Ok(result) };
+                parent.result = if parent.any { parent.result || result } else { parent.result && result };
+                if work.len() > parent.base {
+                    break;
+                }
+                result = parent.result;
+                let _ = parents.pop();
+            }
         }
-        Ok(())
+        Err(CheckError::Malformed(Malformed::Pat(root)).into())
     }
 
     /// Pushes `pats` against the element types `tys`, `..` at `rest` skipping the middle
