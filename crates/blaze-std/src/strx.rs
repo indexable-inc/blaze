@@ -27,11 +27,7 @@ use crate::ansi::{Segment, char_width, has_ansi, segments, visible_width};
 #[inline]
 #[blaze::pure]
 pub(crate) fn split_str_at(s: &str, mid: usize) -> Option<(&str, &str)> {
-    if mid <= s.len() && s.is_char_boundary(mid) {
-        Some(s.split_at(mid))
-    } else {
-        None
-    }
+    Some((s.get(..mid)?, s.get(mid..)?))
 }
 
 // ---------------------------------------------------------------------------

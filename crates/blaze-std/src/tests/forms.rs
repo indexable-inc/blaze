@@ -113,7 +113,7 @@ fn rows_are_two_arrays() {
         rows.push_slice(&[1u32, 2]);
         rows.push_slice(&[3u32]);
         assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
-        rows.drop_in_bump();
+        rows.free();
     }
 }
 
@@ -190,8 +190,8 @@ fn the_ordered_maps_say_which_they_are() {
         let mut tree_set = BTreeSet::new_in(cx.frame());
         tree_set.insert(8u32);
         assert!(flat_set.contains(&3) && tree_set.contains(&8));
-        flat.drop_in_bump();
-        flat_set.drop_in_bump();
+        flat.free();
+        flat_set.free();
     }
 }
 

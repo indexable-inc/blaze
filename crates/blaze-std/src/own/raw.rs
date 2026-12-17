@@ -155,7 +155,11 @@ pub fn args(id: TypeId) -> usize {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn arg(id: TypeId, at: usize) -> Option<TypeId> {
-    if let Some(Generic::Type(it)) = id.generics().get(at) {
+    let generics = id.generics();
+    if at >= generics.len() {
+        return None;
+    }
+    if let Generic::Type(it) = &generics[at] {
         Some(it.ty)
     } else {
         None
@@ -206,7 +210,7 @@ pub fn name(id: TypeId) -> &'static str {
 }
 
 /// The first `len` bytes as text, or a diagnostic for an invalid length or UTF-8 prefix.
-#[blaze::pure]
+#[blaze::pure(trusted = "split_at only reborrows the shared bytes and from_utf8 only validates the prefix")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn text(bytes: &[u8], len: usize) -> &str {

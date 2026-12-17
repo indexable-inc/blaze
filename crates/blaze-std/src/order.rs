@@ -9,9 +9,9 @@
 //! - Behavioral strategies implement [`OrdStrategy<T>`] / [`HashStrategy<T>`] directly on zero-sized
 //!   (or stateful!) witness structs with **zero orphan-rule friction** and **zero wrapper
 //!   allocations**.
-//! - Callers invoke `sort(&mut names)` with **zero extra syntax** (falling back to the canonical
-//!   zero-sized default [`NaturalOrd`]), or lexically override behavior inside an explicit
-//!   `with ord = AsciiCaseInsensitiveOrd { sort(&mut names); }` scope.
+//! - `sort::<&str, NaturalOrd>(&mut names)` uses the canonical [`NaturalOrd`] witness.
+//!   For a lexical override, use
+//!   `with ord = AsciiCaseInsensitiveOrd { sort::<&str, AsciiCaseInsensitiveOrd>(&mut names); }`.
 //! - Stateless ZST strategies ([`NaturalOrd`], [`ReverseOrd`], [`AsciiCaseInsensitiveOrd`],
 //!   [`DefaultHash`], [`AsciiCaseInsensitiveHash`]) occupy **0 bytes** and monomorphize identically
 //!   to direct static calls; stateful strategies ([`WeightedOrd`]) pass cleanly by reference

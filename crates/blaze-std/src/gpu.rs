@@ -48,7 +48,7 @@ use blaze_own::{
     DropWith, Vec as OwnVec,
     pod::{
         CastError, Pod, bytes_of, bytes_of_slice, bytes_of_slice_mut, try_cast_slice,
-        try_cast_slice_mut, try_from_bytes, try_pod_read_unaligned,
+        try_cast_slice_mut, try_pod_read_unaligned,
     },
 };
 
@@ -1680,10 +1680,14 @@ impl<A: Allocator> RenderTarget<A> {
         let Some(end) = idx.checked_add(4) else {
             return false;
         };
-        let Some(dst) = self.pixels.as_mut_slice().get_mut(idx..end) else {
+        let Some([r, g, b, a]) = self.pixels.as_mut_slice().get_mut(idx..end) else {
             return false;
         };
-        dst.copy_from_slice(&rgba);
+        let [red, green, blue, alpha] = rgba;
+        *r = red;
+        *g = green;
+        *b = blue;
+        *a = alpha;
         true
     }
 
@@ -3661,9 +3665,6 @@ impl Handler<GpuDispatchNeed> for SimGpuBackend {
         Ok(deliver(Perform::Answered(outcome)))
     }
 }
-
-// Unused import guard when `try_from_bytes` is only needed by downstream callers.
-const _: fn(&[u8]) -> Result<&u32, blaze_own::pod::CastError> = try_from_bytes::<u32>;
 
 #[cfg(test)]
 mod tests {

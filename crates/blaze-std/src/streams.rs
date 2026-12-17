@@ -67,10 +67,18 @@ impl fmt::Display for StreamsError {
 impl core::error::Error for StreamsError {}
 
 /// Who is at the other end.
-#[derive(Clone)]
 enum Provider {
     Host(Io),
     Handler(Arc<StreamHandler>),
+}
+
+impl Clone for Provider {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Host(io) => Self::Host(Io::clone(io)),
+            Self::Handler(handler) => Self::Handler(Arc::clone(handler)),
+        }
+    }
 }
 
 /// Streams to origins: from [`crate::Io::streams`] or [`Streams::handler`].

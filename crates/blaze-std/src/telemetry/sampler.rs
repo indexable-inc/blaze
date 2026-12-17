@@ -511,7 +511,7 @@ fn top<const N: usize>(rows: &mut [(u32, u64)], symbols: &impl Symbolize) -> ([O
         if at < N {
             out[at] = Some(FuncRow { key: *key, name: name_of(symbols, *key), ticks: *ticks });
         } else {
-            other = other.saturating_add(ticks);
+            other = other.saturating_add(*ticks);
         }
     }
     (out, other)

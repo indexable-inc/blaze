@@ -509,11 +509,58 @@ impl Env {
     #[blaze::nonblocking]
     pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
     using alloc: blaze_own::Alloc<'_> {
-        let count = self.each_os().count();
+        let mut count = 0usize;
+        match &self.vars.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((name, _)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if self.may_read_bytes(name.as_bytes()) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            Source::Given(vars) => {
+                for (name, _) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        count += 1;
+                    }
+                }
+            }
+            Source::Owned(vars) => {
+                for (name, _) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        count += 1;
+                    }
+                }
+            }
+        }
         let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
             .map_err(|error| crate::mem::scratch_oom(error, "bstd::env pairs_in"))?;
-        for pair in self.each_os() {
-            pairs.push(pair);
+        match &self.vars.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if self.may_read_bytes(name.as_bytes()) {
+                            pairs.push((name, value));
+                        }
+                    }
+                }
+            }
+            Source::Given(vars) => {
+                for (name, value) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        pairs.push((OsStr::from_text(name), OsStr::from_text(value)));
+                    }
+                }
+            }
+            Source::Owned(vars) => {
+                for (name, value) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        pairs.push((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
+                    }
+                }
+            }
         }
         Ok(pairs)
     }
@@ -587,7 +634,7 @@ mod tests {
 
     use blaze_own::{EnvView, OsStr};
 
-    use super::{Env, TempDirError, VarName};
+    use super::{Env, EnvVar, TempDirError, VarName, VarNameWhy};
     use crate::io::{Io, Limits, SimWorld};
 
     fn env_of(vars: &[(&str, &str)]) -> Env {

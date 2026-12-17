@@ -243,7 +243,7 @@ mod tests {
     };
     use crate::{
         base64,
-        cap::{Provide as _, String as CapString, Vec as CapVec},
+        cap::{String as CapString, Vec as CapVec},
         compress,
         data::{Int, Map, Value},
         digest, glob, iter, json, mem, tab, toml,
@@ -439,7 +439,7 @@ mod tests {
 
         // 9. `scratch_frame`: bounded bump `Frame` + unified `using alloc` `cap::Vec` / `cap::String` / `mem::Bytes`
         let frame = scratch_frame(64 * 1024).expect("scratch_frame");
-        with alloc = frame.provide() {
+        with alloc = mem::Alloc::of(&frame) {
             let mut fv: CapVec<u32> = CapVec::new();
             fv.push(1);
             fv.push(2);

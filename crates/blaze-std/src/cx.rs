@@ -304,6 +304,8 @@ impl Placed {
     }
 
     /// The task's frame, made now if this is its first use.
+    #[blaze::noalloc(trusted = "Frame::with_reserve stores scratch as a limit and initializes inline cells; no blocks are reserved until the first allocation")]
+    #[blaze::nonblocking(trusted = "core::cell::OnceCell is unsynchronized; Frame::empty fills inline cells and the frame ID is claimed by atomic compare-exchange")]
     fn frame(&self) -> &Frame {
         self.frame.get_or_init(|| match Frame::with_reserve(self.scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => frame,

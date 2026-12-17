@@ -38,10 +38,181 @@ impl fmt::Display for SafeUrlError {
 
 impl core::error::Error for SafeUrlError {}
 
+// All delimiters are ASCII, so each cut is also a UTF-8 boundary.
+#[blaze::pure]
+fn split_byte(text: &str, delimiter: u8) -> Option<(&str, &str)> {
+    let mut bytes = text.as_bytes();
+    while let [byte, tail @ ..] = bytes {
+        if *byte == delimiter {
+            let offset = text.len() - bytes.len();
+            return Some((text.get(..offset)?, text.get(offset + 1..)?));
+        }
+        bytes = tail;
+    }
+    None
+}
+
+/// Keep the distinction between an absent separator and an empty final field.
+#[blaze::pure]
+fn field(text: &str, delimiter: u8) -> (&str, Option<&str>) {
+    match split_byte(text, delimiter) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (text, None),
+    }
+}
+
 /// A web authority ends at the first path, query or fragment delimiter.
 #[blaze::pure]
-fn authority(web: &str) -> &str {
-    web.split_once(['/', '?', '#']).map_or(web, |(head, _)| head)
+fn authority(web: &str) -> Option<&str> {
+    let mut bytes = web.as_bytes();
+    while let [byte, tail @ ..] = bytes {
+        if matches!(*byte, b'/' | b'?' | b'#') {
+            return web.get(..web.len() - bytes.len());
+        }
+        bytes = tail;
+    }
+    Some(web)
+}
+
+// Decode one scalar from a valid str without going through the generic
+// Iterator::next bound in core's UTF-8 decoder.
+#[blaze::pure]
+fn first_scalar(text: &str) -> Option<(char, &str)> {
+    let [lead, bytes @ ..] = text.as_bytes() else { return None };
+    let mut tail = bytes;
+    let width = lead.leading_ones();
+    if width == 0 {
+        return Some((char::from(*lead), text.get(1..)?));
+    }
+    let mut value = u32::from(*lead & (0x7f >> width));
+    let mut remaining = width - 1;
+    while remaining != 0 {
+        let [byte, rest @ ..] = tail else { return None };
+        value = (value << 6) | u32::from(*byte & 0x3f);
+        remaining -= 1;
+        tail = rest;
+    }
+    Some((char::from_u32(value)?, text.get(text.len() - tail.len()..)?))
+}
+
+#[blaze::pure]
+fn decimal(text: &str) -> Option<u16> {
+    let mut bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u16;
+    while let [digit, rest @ ..] = bytes {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u16::from(*digit - b'0'))?;
+        bytes = rest;
+    }
+    Some(value)
+}
+
+#[blaze::pure]
+fn valid_ipv4(mut address: &str) -> bool {
+    let mut octets = 0;
+    loop {
+        let (part, next) = field(address, b'.');
+        if matches!(part.as_bytes(), [b'0', _, ..]) || !matches!(decimal(part), Some(0..=255)) {
+            return false;
+        }
+        octets += 1;
+        let Some(tail) = next else { return octets == 4 };
+        if octets == 4 {
+            return false;
+        }
+        address = tail;
+    }
+}
+
+#[blaze::pure]
+fn valid_ipv6(mut address: &str) -> bool {
+    // A single :: must replace at least one group. A trailing IPv4 uses two.
+    let mut compressed = matches!(address.as_bytes(), [b':', b':', ..]);
+    if compressed {
+        let Some(rest) = address.get(2..) else { return false };
+        address = rest;
+    }
+    let mut groups = 0;
+    while !address.is_empty() {
+        let (part, next) = field(address, b':');
+        if next.is_none() && split_byte(part, b'.').is_some() {
+            if !valid_ipv4(part) {
+                return false;
+            }
+            groups += 2;
+            break;
+        }
+        if part.is_empty() || part.len() > 4 || groups == 8 {
+            return false;
+        }
+        let mut digits = part.as_bytes();
+        while let [digit, rest @ ..] = digits {
+            if !digit.is_ascii_hexdigit() {
+                return false;
+            }
+            digits = rest;
+        }
+        groups += 1;
+        let Some(tail) = next else { break };
+        if matches!(tail.as_bytes(), [b':', ..]) {
+            if compressed {
+                return false;
+            }
+            compressed = true;
+            let Some(rest) = tail.get(1..) else { return false };
+            address = rest;
+        } else if tail.is_empty() {
+            return false;
+        } else {
+            address = tail;
+        }
+    }
+    if compressed { groups < 8 } else { groups == 8 }
+}
+
+#[blaze::pure]
+fn valid_host(host: &str) -> bool {
+    let name = if matches!(host.as_bytes(), [.., b'.']) {
+        let Some(name) = host.get(..host.len() - 1) else { return false };
+        name
+    } else {
+        host
+    };
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut rest = name;
+    let mut numeric = true;
+    let mut dotted = false;
+    let mut label_len = 0;
+    let mut hyphen = false;
+    while !rest.is_empty() {
+        let Some((ch, tail)) = first_scalar(rest) else { return false };
+        if ch == '.' {
+            if label_len == 0 || hyphen {
+                return false;
+            }
+            dotted = true;
+            label_len = 0;
+        } else {
+            hyphen = ch == '-';
+            if (hyphen && label_len == 0) || !(hyphen || ch == '_' || ch.is_alphanumeric()) {
+                return false;
+            }
+            numeric &= ch.is_ascii_digit();
+            label_len += ch.len_utf8();
+            if label_len > 63 {
+                return false;
+            }
+        }
+        rest = tail;
+    }
+    !hyphen && label_len != 0 && (!numeric || !dotted || valid_ipv4(name))
 }
 
 #[blaze::pure]
@@ -50,44 +221,69 @@ fn validate_authority(raw: &str) -> Result<(), SafeUrlError> {
 
     // bgit consumes the original userinfo. Reject ambiguous separators instead
     // of letting different parsers pick different hosts.
-    let address = match raw.split_once('@') {
-        Some((user, _)) if user.is_empty() || user == ":" || user.contains(['[', ']']) => return Err(Authority),
-        Some((_, address)) => address,
-        None => raw,
-    };
-    let port = if let Some(literal) = address.strip_prefix('[') {
-        let (ip, suffix) = literal.split_once(']').ok_or(Authority)?;
-        if ip.parse::<core::net::Ipv6Addr>().is_err() {
-            return Err(Authority);
-        }
-        if suffix.is_empty() {
-            None
-        } else {
-            Some(suffix.strip_prefix(':').ok_or(Authority)?)
-        }
-    } else {
-        let (host, port) = address.split_once(':').map_or((address, None), |(h, p)| (h, Some(p)));
-        let name = host.strip_suffix('.').unwrap_or(host);
-        if name.contains('.') && name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            if name.parse::<core::net::Ipv4Addr>().is_err() {
+    let address = match split_byte(raw, b'@') {
+        Some((user, address)) => {
+            if user.is_empty() || matches!(user.as_bytes(), [b':'])
+                || split_byte(user, b'[').is_some() || split_byte(user, b']').is_some()
+            {
                 return Err(Authority);
             }
-        } else if name.len() > 253
-            || name.split('.').any(|label| {
-                label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
-                    || !label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-            })
-        {
+            address
+        }
+        None => raw,
+    };
+    let port = if matches!(address.as_bytes(), [b'[', ..]) {
+        let (ip, suffix) = split_byte(address.get(1..).ok_or(Authority)?, b']').ok_or(Authority)?;
+        if !valid_ipv6(ip) {
+            return Err(Authority);
+        }
+        match suffix.as_bytes() {
+            [] => None,
+            [b':', ..] => Some(suffix.get(1..).ok_or(Authority)?),
+            [_, ..] => return Err(Authority),
+        }
+    } else {
+        let (host, port) = field(address, b':');
+        if !valid_host(host) {
             return Err(Authority);
         }
         port
     };
     if let Some(port) = port {
-        if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX)) {
+        if !matches!(decimal(port), Some(1..=u16::MAX)) {
             return Err(Authority);
         }
     }
     Ok(())
+}
+
+#[blaze::pure]
+fn html_reference(mut tail: &[u8]) -> bool {
+    if matches!(tail, [b'#', ..]) {
+        return true;
+    }
+    let mut named = false;
+    while let [byte, rest @ ..] = tail {
+        if !byte.is_ascii_alphanumeric() {
+            return named && *byte == b';';
+        }
+        named = true;
+        tail = rest;
+    }
+    false
+}
+
+#[blaze::pure]
+fn scheme_is(scheme: &str, mut lowercase: &[u8]) -> bool {
+    let mut bytes = scheme.as_bytes();
+    while let ([a, rest @ ..], [b, tail @ ..]) = (bytes, lowercase) {
+        if a.to_ascii_lowercase() != *b {
+            return false;
+        }
+        bytes = rest;
+        lowercase = tail;
+    }
+    bytes.is_empty() && lowercase.is_empty()
 }
 
 impl<'a> SafeUrl<'a> {
@@ -95,57 +291,77 @@ impl<'a> SafeUrl<'a> {
     /// A colon after a slash, query marker or fragment marker is ordinary data.
     #[blaze::pure]
     pub fn parse(input: &'a str) -> Result<Self, SafeUrlError> {
-        if input.starts_with("//") {
+        if matches!(input.as_bytes(), [b'/', b'/', ..]) {
             return Err(SafeUrlError::NetworkPath);
         }
-        if input.trim() != input {
-            return Err(SafeUrlError::EdgeWhitespace);
+        // Preserve diagnostic priority even when several violations occur.
+        let mut rest = input;
+        let mut control = false;
+        let mut backslash = false;
+        let mut encoded = false;
+        let mut reference = false;
+        let mut after_colon = false;
+        let mut component_space = false;
+        while !rest.is_empty() {
+            let (ch, tail) = first_scalar(rest).ok_or(SafeUrlError::Control)?;
+            if ch.is_whitespace() {
+                if rest.len() == input.len() || tail.is_empty() {
+                    return Err(SafeUrlError::EdgeWhitespace);
+                }
+                component_space |= after_colon;
+            }
+            after_colon |= ch == ':';
+            control |= ch.is_control();
+            backslash |= ch == '\\';
+            if ch == '%' {
+                encoded |= matches!(
+                    tail.as_bytes(),
+                    [b'0' | b'1', b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F', ..]
+                        | [b'7', b'f' | b'F', ..]
+                        | [b'5', b'c' | b'C', ..]
+                );
+            }
+            if ch == '&' && html_reference(tail.as_bytes()) {
+                reference = true;
+            }
+            rest = tail;
         }
-        if input.chars().any(char::is_control) {
+        if control {
             return Err(SafeUrlError::Control);
         }
-        if input.contains('\\') {
+        if backslash {
             return Err(SafeUrlError::Backslash);
         }
-        if input.as_bytes().windows(3).any(|bytes| {
-            matches!(
-                bytes,
-                [b'%', b'0' | b'1', b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F']
-                    | [b'%', b'7', b'f' | b'F']
-                    | [b'%', b'5', b'c' | b'C']
-            )
-        }) {
+        if encoded {
             return Err(SafeUrlError::EncodedControlOrBackslash);
         }
-        for tail in input.split('&').skip(1) {
-            if tail.starts_with('#')
-                || tail.split_once(';').is_some_and(|(name, _)| {
-                    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-            {
-                return Err(SafeUrlError::HtmlReference);
-            }
+        if reference {
+            return Err(SafeUrlError::HtmlReference);
         }
-        let Some((scheme, rest)) = input.split_once(':') else {
+        let Some((scheme, rest)) = split_byte(input, b':') else {
             return Ok(Self(input));
         };
-        if scheme.contains(['/', '?', '#']) {
+        if authority(scheme).ok_or(SafeUrlError::Scheme)?.len() != scheme.len() {
             return Ok(Self(input));
         }
         // Local site references historically permit spaces ("notes here").
-        if rest.chars().any(char::is_whitespace) {
+        if component_space {
             return Err(SafeUrlError::EdgeWhitespace);
         }
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            let web = rest.strip_prefix("//").ok_or(SafeUrlError::Authority)?;
-            validate_authority(authority(web))?;
-        } else if !scheme.eq_ignore_ascii_case("mailto") && !scheme.eq_ignore_ascii_case("tel") {
+        let network = matches!(rest.as_bytes(), [b'/', b'/', ..]);
+        if scheme_is(scheme, b"http") || scheme_is(scheme, b"https") {
+            if !network {
+                return Err(SafeUrlError::Authority);
+            }
+            let web = rest.get(2..).ok_or(SafeUrlError::Authority)?;
+            validate_authority(authority(web).ok_or(SafeUrlError::Authority)?)?;
+        } else if !scheme_is(scheme, b"mailto") && !scheme_is(scheme, b"tel") {
             return Err(SafeUrlError::Scheme);
-        } else if rest.starts_with("//") {
+        } else if network {
             return Err(SafeUrlError::NetworkPath);
-        } else if let Some((user, _)) = authority(rest).split_once('@') {
+        } else if let Some((user, _)) = split_byte(authority(rest).ok_or(SafeUrlError::Authority)?, b'@') {
             // An opaque mail address or telephone number has no password field.
-            if user.contains(':') {
+            if split_byte(user, b':').is_some() {
                 return Err(SafeUrlError::Authority);
             }
         }
@@ -163,7 +379,7 @@ impl fmt::Display for SafeUrl<'_> {
         let public = self.0.split_once(['?', '#']).map_or(self.0, |(head, _)| head);
         if let Some((scheme, web)) = public.split_once("://") {
             let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-            if http && authority(web).contains('@') {
+            if http && split_byte(authority(web).ok_or(fmt::Error)?, b'@').is_some() {
                 if let Some((_, tail)) = web.split_once('@') {
                     return write!(f, "{scheme}://{tail}");
                 }
@@ -181,7 +397,43 @@ impl fmt::Debug for SafeUrl<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::SafeUrl;
+    use super::{SafeUrl, SafeUrlError};
+
+    #[test]
+    fn numeric_authorities_distinguish_ports_octets_and_groups() {
+        for host in [
+            "127.0.0.1.:00001", "[::]", "[1:2:3:4:5:6:7::]", "[1:2:3:4:5:6:7:8]",
+            "[1:2:3:4:5:6:192.0.2.1]", "[::192.0.2.1]:00065535",
+        ] {
+            assert!(SafeUrl::parse(&format!("https://{host}")).is_ok(), "{host}");
+        }
+        for host in [
+            "01.2.3.4", "1.2.3", "1.2.3.4.5", "[:::]", "[1::2::3]", "[1:2:3:4:5:6:7]",
+            "[1:2:3:4:5:6:7:8::]", "[1:2:3:4:5:6::192.0.2.1]", "[::192.00.2.1]",
+            "[192.0.2.1::]", "[::00000]", "[::1:]",
+        ] {
+            assert_eq!(SafeUrl::parse(&format!("https://{host}")), Err(SafeUrlError::Authority), "{host}");
+        }
+    }
+
+    #[test]
+    fn unicode_and_error_precedence() {
+        for raw in ["https://é.例.𐐀/", "notes\u{2003}here", "a/b:c d", "a&b=1;c"] {
+            assert_eq!(SafeUrl::parse(raw), Ok(SafeUrl(raw)));
+        }
+        for (raw, error) in [
+            ("//host ", SafeUrlError::NetworkPath),
+            ("\0a\u{2003}", SafeUrlError::EdgeWhitespace),
+            ("a\\\u{85}b", SafeUrlError::Control),
+            ("a%5c\\b", SafeUrlError::Backslash),
+            ("&amp;%7f", SafeUrlError::EncodedControlOrBackslash),
+            ("a&&colon;b", SafeUrlError::HtmlReference),
+            ("mailto:x\u{a0}y", SafeUrlError::EdgeWhitespace),
+            ("http://a.💡", SafeUrlError::Authority),
+        ] {
+            assert_eq!(SafeUrl::parse(raw), Err(error), "{raw:?}");
+        }
+    }
 
     #[test]
     fn web_credentials_are_transport_only() {
