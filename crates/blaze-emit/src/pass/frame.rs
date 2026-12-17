@@ -47,9 +47,10 @@ use blaze_own::{Alloc, Vec, cap};
 
 use super::{FRAME_LIMIT, MOST_SLOT_ALIGN, float_width::FloatWidth, wide};
 use crate::EmitError;
+use crate::scalar::ceil_usize;
 
 /// Combined limit on the block-entry and slot-conflict tables, in u64 words:
-/// `(blocks + tracked) * tracked.div_ceil(64)` (32 MB).
+/// `(blocks + tracked) * ceil(tracked / 64)` (32 MB).
 const MAX_SLOT_BITSET_WORDS: usize = 4_000_000;
 
 /// Largest prefix that fits both tables. Fewer than two slots cannot share storage.
@@ -58,9 +59,9 @@ fn max_tracked_slots(blocks: usize, nonzero_len: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = nonzero_len.min(MAX_SLOT_BITSET_WORDS.saturating_sub(blocks));
     while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
+        let mid = lo + ceil_usize(hi - lo, 2);
         // mid is positive. Divide first so neither row addition nor table size can overflow.
-        let rows = MAX_SLOT_BITSET_WORDS / mid.div_ceil(64);
+        let rows = MAX_SLOT_BITSET_WORDS / ceil_usize(mid, 64);
         if mid <= rows.saturating_sub(blocks) {
             lo = mid;
         } else {
@@ -918,6 +919,8 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
         most_align = most_align.max(1u64 << slot.align);
     }
 
+    // All offsets are bounded by u32::MAX and all alignments are powers of two up to 4 KiB.
+    let align_slot = |off: u64, align: u64| (off + (align - 1)) & !(align - 1);
     let mut slot_at = filled_output(slot_count, 0u32, output_alloc);
 
     if slot_count == 0 {
@@ -926,7 +929,7 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     if slot_count == 1 {
         let slot = &slots[0];
         let align = 1u64 << slot.align;
-        let off = base_offset.next_multiple_of(align);
+        let off = align_slot(base_offset, align);
         let end = off + u64::from(slot.size);
         if end >= frame_limit {
             return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
@@ -951,13 +954,13 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
 
     let tracked_count = max_tracked_slots(blocks, nonzero.len());
     let (tracked, untracked) = nonzero.split_at(tracked_count);
-    let words = tracked_count.div_ceil(64);
+    let words = ceil_usize(tracked_count, 64);
 
     if tracked_count == 0 || blocks == 0 {
         let mut cursor = base_offset;
         for (i, slot) in slots.iter().enumerate() {
             let align = 1u64 << slot.align;
-            cursor = cursor.next_multiple_of(align);
+            cursor = align_slot(cursor, align);
             if cursor >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
@@ -1142,7 +1145,7 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
             blocked.sort_unstable_by_key(|&(u_s, _)| u_s);
         }
 
-        let mut off = base_offset.next_multiple_of(align);
+        let mut off = align_slot(base_offset, align);
         for &(u_s_u32, u_e_u32) in blocked.iter() {
             let u_s = u64::from(u_s_u32);
             let u_e = u64::from(u_e_u32);
@@ -1150,7 +1153,7 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
                 break;
             }
             if off < u_e {
-                off = u_e.next_multiple_of(align);
+                off = align_slot(u_e, align);
             }
         }
 
@@ -1176,7 +1179,7 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     for (i, rec) in slots.iter().enumerate() {
         if rec.size == 0 {
             let align = 1u64 << rec.align;
-            let off = base_offset.next_multiple_of(align);
+            let off = align_slot(base_offset, align);
             if off >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
@@ -1192,7 +1195,7 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
         let s = idx(s_u32);
         let Some(&rec) = slots.get(s) else { continue };
         let align = 1u64 << rec.align;
-        let off = max_end.next_multiple_of(align);
+        let off = align_slot(max_end, align);
         let end = off + u64::from(rec.size);
         if end >= frame_limit {
             return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
@@ -1367,7 +1370,7 @@ pub(crate) fn sole_switch_defaults<A: Allocator + Copy>(view: View<'_>, alloc: A
 mod tests {
     #[test]
     fn slot_bitset_budget_bounds_both_tables_and_tracks_the_largest_prefix() {
-        use super::{MAX_SLOT_BITSET_WORDS, max_tracked_slots};
+        use super::{MAX_SLOT_BITSET_WORDS, ceil_usize, max_tracked_slots};
 
         for (blocks, slots) in [
             (1, 65_536),
@@ -1381,11 +1384,11 @@ mod tests {
             let t = max_tracked_slots(blocks, slots);
             assert!(t <= slots && t != 1);
             if t > 1 {
-                assert!((blocks + t) * t.div_ceil(64) <= MAX_SLOT_BITSET_WORDS);
+                assert!((blocks + t) * ceil_usize(t, 64) <= MAX_SLOT_BITSET_WORDS);
             }
             if t < slots {
                 let next = (t + 1).max(2);
-                let words = blocks.saturating_add(next).saturating_mul(next.div_ceil(64));
+                let words = blocks.saturating_add(next).saturating_mul(ceil_usize(next, 64));
                 assert!(words > MAX_SLOT_BITSET_WORDS);
             }
         }

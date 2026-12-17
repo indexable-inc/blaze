@@ -89,7 +89,7 @@ fn exclusive_increment_runs() {
     let exec = run::place(&code, |fixup| panic!("unexpected relocation {fixup:?}"));
     for initial in [0, 41, u64::MAX] {
         let mut counter = initial;
-        let addr = (&raw mut counter).expose_provenance() as u64;
+        let addr = (&raw mut counter) as usize as u64;
         let result = run::call(&exec, [addr, 0, 0, 0]);
         let expected = initial.wrapping_add(1);
         assert_eq!((result, counter), (expected, expected));

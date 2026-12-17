@@ -125,7 +125,7 @@ fn placed(record: &[u8], name: &str) -> Executable {
     let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let skip = (align - rest.as_ptr() as usize % align) % align;
-        let word_at = skip + relro_len.next_multiple_of(8);
+        let word_at = super::import_word_offset(skip, relro_len);
         rest[word_at..word_at + 8].copy_from_slice(&(__addtf3 as usize as u64).to_le_bytes());
         let word = rest[word_at..].as_ptr() as u64;
         let relro = &mut rest[skip..skip + relro_len];

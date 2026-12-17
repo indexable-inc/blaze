@@ -278,7 +278,8 @@ fn the_wide_path_off_refuses_by_name() {
             }),
         ),
     ];
-    WIDE_OFF.with(|off| off.set(true));
+    let previous = WIDE_OFF.with(|off| off.replace(true));
+    let _restore = blaze_own::LinearGuard::new(previous, |saved| WIDE_OFF.with(|off| off.set(saved)));
     for (op, func) in funcs.iter() {
         for lse in [true, false] {
             let got = emitted_for(func.view(), &[], isa(lse)).map(|_| ());
@@ -290,6 +291,5 @@ fn the_wide_path_off_refuses_by_name() {
     }
     let cmpxchg = exchanger(Flags::NONE.with_ordering(Ordering::SeqCst).with_failure(Ordering::SeqCst));
     let got = emitted_for(cmpxchg.view(), &[], isa(true)).map(|_| ());
-    WIDE_OFF.with(|off| off.set(false));
     assert!(matches!(got, Err(EmitError::Unsupported { op: Op::Cmpxchg, why, .. }) if why == OLD), "cmpxchg with the wide path off: {got:?}");
 }

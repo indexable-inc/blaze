@@ -2,6 +2,33 @@
 
 use blaze_own::{Alloc, Vec};
 
+/// Round the quotient up without adding to a potentially maximal numerator.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn ceil_usize(n: usize, divisor: usize) -> usize {
+    n / divisor + (n % divisor != 0) as usize
+}
+
+/// Round to any nonzero multiple, rejecting zero alignment and overflow.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn align_u64(n: u64, align: u64) -> Option<u64> {
+    match n.checked_rem(align) {
+        None => None,
+        Some(0) => Some(n),
+        Some(rem) => n.checked_add(align - rem),
+    }
+}
+
+#[inline]
+#[blaze::pure]
+pub(crate) const fn align_u32(n: u32, align: u32) -> Option<u32> {
+    match align_u64(n as u64, align as u64) {
+        Some(aligned) if aligned <= u32::MAX as u64 => Some(aligned as u32),
+        Some(_) | None => None,
+    }
+}
+
 // Index and sentinel conversions keep the destination maximum on overflow.
 #[inline]
 pub(crate) fn to_idx<T>(n: T) -> usize

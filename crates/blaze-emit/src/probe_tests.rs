@@ -144,7 +144,7 @@ fn a_1_mib_frame_touches_each_4096_bytes() {
 
     let entry: u64 = 1 << 40;
     for slot in [4096u32, 8192, (1 << 20) - 16, 1 << 20] {
-        let frame = u64::from(slot).next_multiple_of(16);
+        let frame = crate::scalar::align_u64(u64::from(slot), 16).expect("a u32 slot fits a u64 frame");
         let code = emitted(framed(slot).view(), &[]).expect("emits");
         let bytes = &code.bytes;
         let first = word(bytes, FRAME_AT);

@@ -122,7 +122,7 @@ fn next_reg(ty: Ty, target: FpAbiTarget, gprs: &[u8], fp_limit: u8, gpr: &mut us
         Some(AbiLocation::Fp { index, width })
     } else if ty.bits(64) > 64 {
         let first = if matches!(target, FpAbiTarget::Aapcs64 { apple: false }) {
-            (*gpr).next_multiple_of(2)
+            *gpr + (*gpr & 1)
         } else {
             *gpr
         };

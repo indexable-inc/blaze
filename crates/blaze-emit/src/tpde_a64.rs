@@ -43,7 +43,7 @@ use blaze_lir::{Block, BlockKind, Flags, Op, Ty, View};
 use blaze_own::{Alloc, DropWith, Vec};
 
 use crate::{ScratchVecGuard, guard_scratch};
-use crate::scalar::{to_idx, trunc_u32, u32_of};
+use crate::scalar::{align_u32, ceil_usize, to_idx, trunc_u32, u32_of};
 use blaze_own::cap;
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, seal};
 use blaze_tier::{Arch, Machine, Os, TierError, TierName};
@@ -1102,7 +1102,7 @@ fn select_pinned_regs(
         }
     }
     candidates.drop_with(alloc);
-    let saved_pairs = u8::try_from(pinned_count.div_ceil(2)).unwrap_or(4);
+    let saved_pairs = u8::try_from(ceil_usize(pinned_count, 2)).unwrap_or(4);
     (pinned_reg, saved_pairs, pinned_loop_phis)
 }
 
@@ -1227,8 +1227,6 @@ pub struct DirectEncodeSink<'a> {
     spill_base: u32,
     /// Number of 8-byte spill slots allocated so far.
     spill_count: u32,
-    /// Pre-allocated local stack bytes (`stack_bytes`).
-    stack_bytes: u32,
     /// Local caller-saved register file (`0..16`, using indices in [`ALLOC_POOL`]).
     regs: [RegSlot; 16],
     /// Monotonic LRU tick.
@@ -1258,7 +1256,8 @@ impl<'a> DirectEncodeSink<'a> {
             opts.plan.free();
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
-        let spill_base = opts.stack_bytes.next_multiple_of(8);
+        // The frame limit leaves room for all seven padding bytes.
+        let spill_base = (opts.stack_bytes + 7) & !7;
         let TpdeLivenessPlan {
             rpo_order, block_preds, block_loop_depth, first_rpo, last_rpo,
             use_count, pinned_reg, saved_pairs, pinned_loop_phis, alloc: plan_alloc,
@@ -1284,7 +1283,6 @@ impl<'a> DirectEncodeSink<'a> {
             spill_off: guard_scratch(cap::Vec::from_elem(NONE, vreg_count), alloc),
             spill_base,
             spill_count: 0,
-            stack_bytes: opts.stack_bytes,
             regs: [RegSlot::EMPTY; 16],
             tick: 0,
             block_at: guard_scratch(cap::Vec::new(), alloc),
@@ -1376,13 +1374,11 @@ impl<'a> DirectEncodeSink<'a> {
             code[i..i + 4].copy_from_slice(&word.to_le_bytes());
         };
 
-        let raw_end = self.spill_base
+        let frame_size = self.spill_base
             .checked_add(self.spill_count.saturating_mul(8))
+            .and_then(|end| align_u32(end, 16))
+            .filter(|&size| size < FRAME_LIMIT)
             .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" })?;
-        let frame_size = raw_end.next_multiple_of(16);
-        if frame_size >= FRAME_LIMIT {
-            return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
-        }
 
         if self.emit_frame {
             let hi = frame_size >> 12;
@@ -1455,7 +1451,7 @@ impl<'a> DirectEncodeSink<'a> {
             tier: TierName::Fast,
             what: "TPDE index",
         })?;
-        let stack_slots = self.spill_count.saturating_add(self.stack_bytes.div_ceil(8));
+        let stack_slots = self.spill_count.saturating_add(self.spill_base / 8);
         let stats = TpdeStats { pinned_loop_phis: self.pinned_loop_phis, stack_slots, code_words };
         let alloc = out.allocator();
         let out = core::mem::replace(out, Emitted::new_in(alloc));
@@ -2047,7 +2043,7 @@ impl<'a> DirectEncodeSink<'a> {
                             tier: TierName::Fast, inst: None, what: "far address aliases X16",
                         });
                     }
-                    self.emit_mov_imm(FAR_TMP, i64::from(off).cast_unsigned(), true);
+                    self.emit_mov_imm(FAR_TMP, i64::from(off) as u64, true);
                     // Extended ADD with UXTX reads SP for Rn=31; shifted ADD reads XZR.
                     self.put(enc::add_uxtb(FAR_TMP, rn, FAR_TMP) | (0b011 << 13));
                     if is_load { enc::ldr(enc_sz, rt, FAR_TMP, 0) } else { enc::str(enc_sz, rt, FAR_TMP, 0) }
@@ -4172,7 +4168,7 @@ mod tests {
             assert!(out.stats.stack_slots >= 4, "must allocate canonical spill slots + local stack");
             let exec = place_sealed(&out.sealed);
             for (x, y) in [(10u64, 3u64), (3, 10), (7, 7), (100, 25)] {
-                let arm = if x.cast_signed() > y.cast_signed() {
+                let arm = if (x as i64) > (y as i64) {
                     x.wrapping_sub(y)
                 } else {
                     y.wrapping_mul(x)

@@ -365,7 +365,7 @@ const fn pair_fields(rt: Reg, rt2: Reg, rn: Reg, off: i32, scale: i32) -> u32 {
     assert!(off % scale == 0);
     let units = off / scale;
     assert!(units >= -64 && units < 64);
-    ((units.cast_unsigned() & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+    ((units as u32 & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// `stp xt, xt2, [rn, #off]` (signed offset, no writeback), `off` a multiple of 8 in -512..=504.
@@ -666,7 +666,7 @@ pub(crate) const fn str(size: Size, rt: Reg, rn: Reg, imm12: u32) -> u32 {
 
 const fn unscaled_offset(bytes: i32) -> u32 {
     assert!(bytes >= -256 && bytes < 256);
-    (bytes.cast_unsigned() & 0x1ff) << 12
+    (bytes as u32 & 0x1ff) << 12
 }
 
 /// `ldur{b,h,,} rt, [rn, #imm9]`, `imm9` in -256..=255.
@@ -787,7 +787,7 @@ pub(crate) const fn adrp(rd: Reg, pages: i32) -> u32 {
 /// `bl <pc + 4 * words>` (C6.2.34: direct PC-relative call within ±128 MiB).
 pub(crate) const fn bl(words: i32) -> u32 {
     assert!(words >= -(1 << 25) && words < (1 << 25));
-    0x9400_0000 | (words.cast_unsigned() & 0x3ff_ffff)
+    0x9400_0000 | (words as u32 & 0x3ff_ffff)
 }
 
 /// `b <pc + 4 * words>`.
@@ -819,13 +819,13 @@ pub(crate) const fn cbnz(rt: Reg, words: i32) -> u32 {
 /// `tbz xt, #bit, <pc + 4 * words>` (C6.2.398).
 pub(crate) const fn tbz(rt: Reg, bit: u32, words: i32) -> u32 {
     assert!(words >= -(1 << 13) && words < (1 << 13));
-    test_branch(false, rt, bit) | ((words.cast_unsigned() & 0x3fff) << 5)
+    test_branch(false, rt, bit) | ((words as u32 & 0x3fff) << 5)
 }
 
 /// `tbnz xt, #bit, <pc + 4 * words>` (C6.2.397).
 pub(crate) const fn tbnz(rt: Reg, bit: u32, words: i32) -> u32 {
     assert!(words >= -(1 << 13) && words < (1 << 13));
-    test_branch(true, rt, bit) | ((words.cast_unsigned() & 0x3fff) << 5)
+    test_branch(true, rt, bit) | ((words as u32 & 0x3fff) << 5)
 }
 
 /// Test bit and branch: b5 011011 op b40 imm14 Rt. The displacement starts at zero.

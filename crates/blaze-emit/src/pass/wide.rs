@@ -240,9 +240,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X2, ptr);
                 let imm = if off >= 0 && off % 16 == 0 && off / 16 < 4096 {
-                    off.cast_unsigned() / 16
+                    off as u32 / 16
                 } else {
-                    self.mov_imm(X3, i64::from(off).cast_unsigned());
+                    self.mov_imm(X3, i64::from(off) as u64);
                     self.put(enc::add(X2, X2, X3));
                     0
                 };

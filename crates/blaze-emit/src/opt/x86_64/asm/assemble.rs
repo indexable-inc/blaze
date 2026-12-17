@@ -732,7 +732,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
             // Only a 64-bit destination sign-extends the imm32 field.
             let imm32 = if dst.bits == 32 {
                 u32::try_from(imm)
-                    .map(|v| v.cast_signed())
+                    .map(|v| v as i32)
                     .or_else(|_| i32::try_from(imm))
                     .map_err(|_| "an x86-64 `asm!` ALU immediate outside signed or unsigned 32-bit range")?
             } else {

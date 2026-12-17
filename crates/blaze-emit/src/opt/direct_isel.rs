@@ -1657,7 +1657,7 @@ impl<'a> DirectFastIselSink<'a> {
                 1u64 << 63
             } else {
                 let min_narrow = 1u64 << (bits - 1);
-                sign_extend_u64(min_narrow, bits).cast_unsigned() & 0xffff_ffff
+                sign_extend_u64(min_narrow, bits) as u64 & 0xffff_ffff
             };
             let min_v = emit_materialize_int_const(&mut self.mfunc, min_val, wide);
             let (_, vf1) = self.push_flag_writer(
@@ -1806,7 +1806,7 @@ impl<'a> DirectFastIselSink<'a> {
             }
         };
         if arg_words.len() != sig.params.len() || arg_words.iter().zip(sig.params)
-            .any(|(&arg, param)| self.vals.get(to_idx(arg)).is_none_or(|entry| entry.ty != Ty(param.ty)))
+            .any(|(&arg, param)| self.vals.get(to_idx(arg)).map_or(true, |entry| entry.ty != Ty(param.ty)))
         {
             self.fail_unsupported(op, val, "variadic or mismatched call arguments");
             return;
@@ -1835,7 +1835,7 @@ impl<'a> DirectFastIselSink<'a> {
             None
         };
         let indirect_reg = if is_indirect {
-            if self.vals.get(to_idx(callee_word)).is_none_or(|entry| entry.ty != Ty::PTR) {
+            if self.vals.get(to_idx(callee_word)).map_or(true, |entry| entry.ty != Ty::PTR) {
                 self.fail_unsupported(op, val, "missing or non-pointer indirect call target");
                 return;
             }
@@ -2870,14 +2870,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Iconst => {
                 let bits = int_bits(ty);
                 let c = if bits == 64 || ty == Ty::I128 {
-                    i64::from(data.cast_signed()).cast_unsigned()
+                    i64::from(data as i32) as u64
                 } else {
                     u64::from(data) & bit_mask(bits)
                 };
                 if let Some(slot) = self.vals.get_mut(val.index()) {
                     slot.const_kind = CONST_INT;
                     slot.const_bits = c;
-                    slot.const_hi = if ty == Ty::I128 && data.cast_signed() < 0 { u64::MAX } else { 0 };
+                    slot.const_hi = if ty == Ty::I128 && (data as i32) < 0 { u64::MAX } else { 0 };
                 }
             }
 
@@ -3960,7 +3960,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Load => {
                 let ptr = Value(extra.first().copied().unwrap_or(0));
-                let off = extra.get(1).copied().unwrap_or(0).cast_signed();
+                let off = extra.get(1).copied().unwrap_or(0) as i32;
                 let Some(mem_ty) = direct_mem_ty(ty) else {
                     self.fail_unsupported(op, val, "invalid load");
                     return;
@@ -3986,7 +3986,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Store => {
                 let v = Value(extra.first().copied().unwrap_or(0));
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
-                let off = extra.get(2).copied().unwrap_or(0).cast_signed();
+                let off = extra.get(2).copied().unwrap_or(0) as i32;
                 let val_ty = self.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
                 // Volatile stores must retain the single Q-width access.
                 if val_ty == Ty::I128 && !flags.contains(Flags::VOLATILE) && self.vals[v.index()].vreg == NONE_U32 {
@@ -5009,7 +5009,7 @@ mod tests {
                 let entry = b.create_block(BlockKind::Normal);
                 b.begin(entry);
                 let x = b.param(ty);
-                let k = b.iconst(Ty::I32, u128::from(power.cast_unsigned()));
+                let k = b.iconst(Ty::I32, u128::from(power as u32));
                 let target = b.reference(RefKind::Func, place);
                 let result = b.call(Flags::NONE, target, callee, &[x, k]);
                 b.ret(&[result]);
@@ -5302,8 +5302,9 @@ mod tests {
         use blaze_launch_rt::exec::Executable;
 
         assert_eq!(caller.targets.len(), 1);
-        let callee_off = caller.code.len().next_multiple_of(16);
-        Executable::written(callee_off + callee.len(), 8, |code, data| {
+        let callee_off = caller.code.len().checked_add(15).expect("callee alignment overflow") & !15;
+        let code_len = callee_off.checked_add(callee.len()).expect("combined code length overflow");
+        Executable::written(code_len, 8, |code, data| {
             let base = code.as_ptr() as u64;
             let callee_addr = base + callee_off as u64;
             let slot = data.as_ptr() as u64;
@@ -8021,7 +8022,7 @@ mod tests {
                         } else {
                             (u128::from(x.to_bits()), x)
                         };
-                        let s = (value as i128).clamp(-max - 1, max).cast_unsigned() & mask;
+                        let s = (value as i128).clamp(-max - 1, max) as u128 & mask;
                         let u = (value as u128).min(mask);
                         assert_eq!(signed(bits), s, "signed {src:?} {value} -> {dst:?}");
                         assert_eq!(unsigned(bits), u, "unsigned {src:?} {value} -> {dst:?}");

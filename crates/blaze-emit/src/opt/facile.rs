@@ -88,7 +88,7 @@ fn div_ceil_mc(num_uops: u32, width: u32) -> u32 {
     }
     let w = u64::from(width.max(1));
     let scaled = u64::from(num_uops).saturating_mul(1000);
-    let q = scaled.div_ceil(w);
+    let q = 1 + (scaled - 1) / w;
     u32::try_from(q).unwrap_or(u32::MAX)
 }
 
@@ -1401,7 +1401,7 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
             } else {
                 let num = u64::try_from(diff).unwrap_or(0).saturating_mul(1000);
                 let den = u64::try_from(m - k).unwrap_or(1);
-                u32::try_from(num.div_ceil(den)).unwrap_or(u32::MAX)
+                u32::try_from(num / den + u64::from(num % den != 0)).unwrap_or(u32::MAX)
             };
             if ratio_mc < min_ratio_mc {
                 min_ratio_mc = ratio_mc;

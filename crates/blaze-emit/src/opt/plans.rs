@@ -208,8 +208,8 @@ impl AbiWalk {
     /// Both selectors reserve independent, 16-byte aligned argument and copy areas.
     pub(super) fn check_areas(&self) -> Result<(), ArgumentReject> {
         let limit = FRAME_LIMIT / 2;
-        if self.stack.aligned16().is_none_or(|size| size >= limit)
-            || align_up_u32(self.byval_bytes.unwrap_or(0), 16).is_none_or(|size| size >= limit)
+        if self.stack.aligned16().map_or(true, |size| size >= limit)
+            || align_up_u32(self.byval_bytes.unwrap_or(0), 16).map_or(true, |size| size >= limit)
         {
             return Err(ArgumentReject::AreaTooLarge);
         }
