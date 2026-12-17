@@ -162,7 +162,23 @@ fn prefix() -> impl Iterator<Item = usize> {
     (0usize..5).map_while(|i| if i == 2 { None } else { Some(i) })
 }
 
+#[derive(Clone, Copy)]
+struct Total(u32);
+
+fn combine(a: Total, b: Total) -> Total {
+    Total(a.0 + b.0)
+}
+
+fn sum_totals(values: &[Total]) -> Option<Total> {
+    let (&first, rest) = values.split_first()?;
+    Some(rest.iter().copied().fold(first, combine))
+}
+
 fn main() {
+    let totals = [Total(7), Total(35)];
+    assert_eq!(sum_totals(&totals).unwrap().0, 42);
+    assert_eq!(totals.iter().copied().fold(0u32, |sum, t: Total| sum + t.0), 42);
+    assert_eq!(totals.iter().fold(0u32, |sum, t| sum + t.0), 42);
     let mut total = 0usize;
     for i in prefix() {
         total += i;

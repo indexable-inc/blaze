@@ -93,10 +93,10 @@ fn verification_mode(tokens: &mut impl Iterator<Item = blaze_zir::SyntaxKind>) -
     None
 }
 
-/// Return the erased mode and the remaining signature tokens after `fn`.
-pub(crate) fn verification_signature<'a>(
-    zir: blaze_zir::ZirView<'a>, item: usize,
-) -> Option<(FnMode, impl Iterator<Item = blaze_zir::SyntaxKind> + 'a)> {
+/// Return the erased mode and whether the signature after `fn` includes `ensures`.
+pub(crate) fn verification_signature(
+    zir: blaze_zir::ZirView<'_>, item: usize,
+) -> Option<(FnMode, bool)> {
     if zir.extensions.is_none() || *zir.item_kind.get(item)? != blaze_zir::ItemKind::Fn.byte() {
         return None;
     }
@@ -108,7 +108,8 @@ pub(crate) fn verification_signature<'a>(
             let Ok(kind) = u16::try_from(*zir.data.get(i)?) else { return None };
             Some(blaze_zir::syntax_kind(kind))
         });
-    Some((verification_mode(&mut tokens)?, tokens))
+    let mode = verification_mode(&mut tokens)?;
+    Some((mode, tokens.any(|kind| kind == blaze_zir::SyntaxKind::ENSURES_KW)))
 }
 
 /// Lowers one ZIR item's body and converts it with the caller's written-type adapter.

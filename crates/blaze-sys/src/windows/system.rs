@@ -321,8 +321,7 @@ pub fn system_time_precise() -> FILETIME {
 /// Resolves an exported symbol across the current process's loaded modules in load order
 /// (`K32EnumProcessModules` + `GetProcAddress`), returning its address or `None`. The address
 /// remains valid for the process lifetime, including for forwarded exports.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// Releasing the temporary reference can run a module's detach callbacks.
 pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 1;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
@@ -337,8 +336,8 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     if !ok.is_true() {
         return None;
     }
-    let count = super::u32_to_usize(needed) / size_of::<HMODULE>();
-    for &module in modules.iter().take(count) {
+    let count = super::u32_to_usize(needed).checked_div(size_of::<HMODULE>())?;
+    for &module in modules.get(..count.min(modules.len()))? {
         if module.is_null() {
             continue;
         }

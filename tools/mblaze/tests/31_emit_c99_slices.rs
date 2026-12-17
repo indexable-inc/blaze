@@ -173,7 +173,38 @@ fn nested_arrays() {
     }
 }
 
+#[repr(C)]
+struct TaggedSlice {
+    len: u32,
+    of: core::marker::PhantomData<fn() -> u8>,
+}
+
+fn borrow_unit(_: &mut ()) {}
+
+struct BorrowedNumbers {
+    missing: &'static u32,
+    count: &'static u32,
+}
+
+fn shared_elements(words: &[u32; 2]) -> [&u32; 2] {
+    words.each_ref()
+}
+
 fn main() {
+    const NONE: u32 = u32::MAX;
+    const EMPTY: BorrowedNumbers = BorrowedNumbers { missing: &NONE, count: &0 };
+    assert_eq!(*EMPTY.missing, u32::MAX);
+    assert_eq!(*EMPTY.count, 0);
+    let words = [42u32, 63];
+    let refs = shared_elements(&words);
+    assert_eq!(*refs[1], 63);
+    borrow_unit(&mut ());
+    #[cfg(mblaze)]
+    {
+        let id = core::any::TypeId::of::<TaggedSlice>();
+        assert_eq!(id.fields(0), 2usize);
+        assert_eq!(id.field(0, 1).offset(), 4usize);
+    }
     let (low, high) = read_chunks(&[1u8, 2, 3, 4, 5, 6]).unwrap();
     assert_eq!(low, 0x0201u16);
     assert_eq!(high, 0x03040506u32);

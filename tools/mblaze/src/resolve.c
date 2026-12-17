@@ -33911,7 +33911,8 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             return NULL;
                         }
                         cargs[0] = acc_t;
-                        cargs[1] = make_ref_ty(r, st->fields[0].ty->inner, false, e->span);
+                        cargs[1] = iter_type_is(st->name, "CopiedIter") ? el_inner
+                                   : make_ref_ty(r, el_inner, false, e->span);
                         if (!synthesize_closure_fn(r, ft->closure_id, cargs, 2u)) { return NULL; }
                         e->rt_method = MB_RT_ITER_FOLD;
                         e->resolved_closure_call_id = ft->closure_id;

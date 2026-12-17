@@ -45,12 +45,12 @@ fn read_text(bytes: &[u8], len: u8) -> Option<&str> {
 
 impl ConstTryPayload {
     pub fn from_str_trunc(text: &str) -> Self {
-        let (bytes, len) = inline_text(text);
+        let (bytes, len) = inline_text::<96>(text);
         Self::Str { bytes, len, truncated: usize::from(len) < text.len() }
     }
 
     pub fn from_variant(name: &str, tag: u32, int_payload: Option<i128>) -> Self {
-        let (name_bytes, name_len) = inline_text(name);
+        let (name_bytes, name_len) = inline_text::<64>(name);
         Self::Variant { name_bytes, name_len, tag, int_payload }
     }
 
@@ -180,6 +180,20 @@ pub struct RequiresArgBinding<'a> {
     pub value: RequiresConstVal<'a>,
 }
 
+struct ShownBindings<'a>(&'a [RequiresArgBinding<'a>]);
+
+impl fmt::Display for ShownBindings<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, arg) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{} = {}", arg.param_name, arg.value)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequiresFailureWitness {
     predicate: TextHead<128>,
@@ -195,18 +209,9 @@ impl RequiresFailureWitness {
         pred_name: &str,
         args: &[RequiresArgBinding<'_>],
     ) -> Self {
-        let bindings = fmt::from_fn(|f| {
-            for (i, arg) in args.iter().enumerate() {
-                if i != 0 {
-                    f.write_str(", ")?;
-                }
-                write!(f, "{} = {}", arg.param_name, arg.value)?;
-            }
-            Ok(())
-        });
         Self {
-            predicate: TextHead::of(pred_name),
-            args_witness: TextHead::shown(&bindings),
+            predicate: TextHead::<128>::of(pred_name),
+            args_witness: TextHead::<192>::shown(&ShownBindings(args)),
             call_expr,
             pred_expr,
         }

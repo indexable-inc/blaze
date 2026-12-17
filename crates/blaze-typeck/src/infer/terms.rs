@@ -453,8 +453,8 @@ impl<'a> Terms<'a> {
             return Ok(root);
         }
         let alloc = self.cx.tys.allocator();
-        let mut work = crate::scratch_vec(alloc);
-        let mut seen = blaze_hash::HashSet::new_in(alloc);
+        let mut work = crate::scratch_vec::<STy>(alloc);
+        let mut seen = blaze_hash::HashSet::<u32, Alloc<'_>>::new_in(alloc);
         with alloc = alloc { work.push(t); }
         while let Some(term) = work.pop() {
             if !seen.insert(term.0) {
