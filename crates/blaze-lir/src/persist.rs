@@ -54,18 +54,18 @@ macro_rules! root {
             // caller must receive references relative to the actual root position.
             let written = out.pad(core::mem::align_of::<LirRoot>());
             // record! requires repr(C) with no padding. Walk fields in declaration order.
-            let mut field = written.checked_add(size_of::<Head>() as u64)
+            let mut field = written.checked_add(crate::size64(size_of::<Head>()))
                 .ok_or(RootPlacementError { expected, written })?;
             let root = LirRoot {
                 head: view.head,
                 $( $name: {
                     let at = field;
-                    field = field.checked_add(size_of::<Slice<$ty>>() as u64)
+                    field = field.checked_add(crate::size64(size_of::<Slice<$ty>>()))
                         .ok_or(RootPlacementError { expected, written })?;
                     $name.slice(at)
                 }, )*
             };
-            if field - written != size_of::<LirRoot>() as u64 {
+            if field - written != crate::size64(size_of::<LirRoot>()) {
                 return Err(RootPlacementError { expected, written });
             }
             blaze_format::WriteBuffer::extend_from_slice(
@@ -188,7 +188,7 @@ pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     if buffer.starts_with(pack_wire::MAGIC) {
         return decode_packed(buffer, alloc);
     }
-    if (buffer.as_ptr() as usize) % blaze_format::ALIGN == 0 {
+    if buffer.as_ptr().addr() % blaze_format::ALIGN == 0 {
         return Ok(read(buffer)?.to_func_in(alloc));
     }
     let aligned = blaze_format::AlignedIn::copy_from(buffer, alloc);
@@ -208,10 +208,12 @@ impl<A: core::alloc::Allocator + Send + Sync + 'static> Persist for Func<A> {
     fn read(buffer: &[u8]) -> Result<View<'_>, FormatError> {
         let root = open_as::<LirRoot>(buffer, SCHEMA)?;
         let view = read_columns(root, buffer)?;
-        verify::structure(view).map_err(|_| FormatError::Invalid {
-            at: 0,
-            what: "a LIR whose columns are not a function (see blaze_lir::persist::read)",
-        })?;
+        let Ok(_) = verify::structure(view) else {
+            return Err(FormatError::Invalid {
+                at: 0,
+                what: "a LIR whose columns are not a function (see blaze_lir::persist::read)",
+            });
+        };
         Ok(view)
     }
 }
@@ -282,7 +284,8 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
         let table = bytes.get(16..hdr_len).ok_or(short)?;
         let read_u32 = |at: core::ops::Range<usize>| {
             let raw = bytes.get(at).ok_or(short)?;
-            Ok::<_, SectionTableError>(u32::from_le_bytes(raw.try_into().map_err(|_| short)?))
+            let Ok(word) = raw.try_into() else { return Err(short) };
+            Ok(u32::from_le_bytes(word))
         };
         let section_count = read_u32(8..12)?;
         let flags = read_u32(12..16)?;
@@ -290,31 +293,39 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
             return Err(SectionTableError::BadHeader { sections: section_count, flags });
         }
         let mut ranges = [(0usize, 0usize); N];
-        let mut prev_end = hdr_len as u64;
+        let mut prev_end = crate::size64(hdr_len);
         for (i, (slot, desc)) in ranges.iter_mut().zip(table.chunks_exact(16)).enumerate() {
             let (offset, length) = desc.split_at(8);
-            let off = u64::from_le_bytes(offset.try_into().map_err(|_| short)?);
-            let len = u64::from_le_bytes(length.try_into().map_err(|_| short)?);
-            let expected = prev_end.next_multiple_of(SECTION_ALIGN as u64);
+            let Ok(offset) = offset.try_into() else { return Err(short) };
+            let off = u64::from_le_bytes(offset);
+            let Ok(length) = length.try_into() else { return Err(short) };
+            let len = u64::from_le_bytes(length);
+            let expected = prev_end.next_multiple_of(crate::size64(SECTION_ALIGN));
             if off != expected {
                 return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
             }
             let Some(end) = off.checked_add(len) else {
                 return Err(SectionTableError::OutOfBounds { index: i, end: u64::MAX, len: bytes.len() });
             };
-            if end > bytes.len() as u64 {
+            if end > crate::size64(bytes.len()) {
                 return Err(SectionTableError::OutOfBounds { index: i, end, len: bytes.len() });
             }
-            let pad_start = usize::try_from(prev_end).map_err(|_| SectionTableError::OutOfBounds { index: i, end: prev_end, len: bytes.len() })?;
-            let start_u = usize::try_from(off).map_err(|_| SectionTableError::OutOfBounds { index: i, end: off, len: bytes.len() })?;
-            let end_u = usize::try_from(end).map_err(|_| SectionTableError::OutOfBounds { index: i, end, len: bytes.len() })?;
+            let Ok(pad_start) = usize::try_from(prev_end) else {
+                return Err(SectionTableError::OutOfBounds { index: i, end: prev_end, len: bytes.len() });
+            };
+            let Ok(start_u) = usize::try_from(off) else {
+                return Err(SectionTableError::OutOfBounds { index: i, end: off, len: bytes.len() });
+            };
+            let Ok(end_u) = usize::try_from(end) else {
+                return Err(SectionTableError::OutOfBounds { index: i, end, len: bytes.len() });
+            };
             if bytes.get(pad_start..start_u).ok_or(short)?.iter().any(|&b| b != 0) {
                 return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
             }
             *slot = (start_u, end_u);
             prev_end = end;
         }
-        if prev_end != bytes.len() as u64 {
+        if prev_end != crate::size64(bytes.len()) {
             return Err(SectionTableError::Trailing { end: prev_end, len: bytes.len() });
         }
         Ok(Self { bytes, ranges })
@@ -375,7 +386,7 @@ impl<const N: usize> SectionTableWriter<N> {
         magic: &[u8; 8],
     ) -> Result<Self, SectionWriteError> {
         let base = out.len();
-        let count_u32 = u32::try_from(N).map_err(|_| SectionWriteError::Overflow)?;
+        let Ok(count_u32) = u32::try_from(N) else { return Err(SectionWriteError::Overflow) };
         let hdr_len = section_header_len(N);
         let end = base.checked_add(hdr_len).ok_or(SectionWriteError::Overflow)?;
         out.try_reserve_exact(hdr_len).map_err(SectionWriteError::Allocation)?;
@@ -452,7 +463,7 @@ impl<const N: usize> SectionTableWriter<N> {
         let len = out.len().checked_sub(start).ok_or(SectionWriteError::BufferLength {
             expected: start, actual: out.len(),
         })?;
-        *self.ranges.get_mut(index).ok_or(invalid)? = ((start - self.base) as u64, len as u64);
+        *self.ranges.get_mut(index).ok_or(invalid)? = (crate::size64(start - self.base), crate::size64(len));
         self.completed += 1;
         self.cursor = SectionCursor::Between { end: out.len() };
         Ok(())

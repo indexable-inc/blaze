@@ -27,7 +27,8 @@
 //! it may be read back from memory or a callee after the resume), is never read after a
 //! suspension, so its bytes need not outlive the poll that wrote them.
 
-use alloc::vec::Vec;
+use blaze_own::{Alloc, cap};
+use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
 use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, index_word, successors, zero_words};
@@ -98,7 +99,7 @@ pub fn split_in<A: Allocator + Clone>(
 /// cancel target reaches a read of the slot before any full-slot overwrite or `slot_dead`.
 /// Thus a non-dropping loop local written and read only before `.await` — and overwritten on
 /// the next iteration after resume — is not falsely treated as live across the suspension.
-pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result<Vec<bool, A>, CoroutineError> {
+pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<GuardedVec<'s, bool>, CoroutineError> {
     let view = &body.view;
     let blocks = view.blocks();
     let slots = view.slots.len();
@@ -131,8 +132,8 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                     || (op == Op::Store && k == 1)
                     || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))
                     || (op == Op::Memset && k == 0);
-                if !through && view.op(v as usize) == Op::SlotAddr {
-                    match view.data.get(v as usize).and_then(|&s| out.get_mut(s as usize)) {
+                if !through && view.op(crate::index(v)) == Op::SlotAddr {
+                    match view.data.get(crate::index(v)).and_then(|&s| out.get_mut(crate::index(s))) {
                         Some(escaped) => *escaped = true,
                         None => escape = Err(CoroutineError::TooLarge),
                     }
@@ -174,16 +175,18 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
         Ok(start..end)
     };
     let mut queued = filled(blocks, false, alloc);
-    let mut work: blaze_own::Vec<Block, A> = blaze_own::Vec::new_in(*alloc);
+    let mut work: GuardedVec<'s, Block> = guard_vec(cap::Vec::new(), alloc);
     let enqueue = |b: Block, src: &[u64], live_in: &mut [u64], queued: &mut [bool],
-                   work: &mut blaze_own::Vec<Block, A>| -> Result<(), CoroutineError> {
+                   work: &mut GuardedVec<'s, Block>| -> Result<(), CoroutineError> {
         let bi = b.index();
         if held(bi)? {
             let row = live_in.get_mut(row_range(bi)?).ok_or(CoroutineError::TooLarge)?;
             let pending = queued.get_mut(bi).ok_or(CoroutineError::TooLarge)?;
             if union_into(row, src) && !*pending {
                 *pending = true;
-                work.try_push(b).map_err(|_| CoroutineError::TooLarge)?;
+                if work.try_push(b).is_err() {
+                    return Err(CoroutineError::TooLarge);
+                }
             }
         }
         Ok(())
@@ -271,7 +274,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                 }
                 MemoryRole::SlotLifetime => {
                     if op == Op::SlotDead {
-                        bit_clear(&mut cur, *view.data.get(at).ok_or(CoroutineError::TooLarge)? as usize)?;
+                        bit_clear(&mut cur, crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?))?;
                     }
                 }
                 MemoryRole::None
@@ -309,21 +312,20 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
 /// pass's rule keeps it (`lir_kept`) and code after a suspension reaches it, which is refused by
 /// name. Refused too: a name of no slot or of one slot twice, a name outside the region or
 /// misaligned for its slot, and two overlapping named slots whose LIR storage lifetimes conflict.
-pub(super) fn kept_by_name<A: Allocator + Copy>(
-    body: &Body<'_, A>,
-    live: &super::overlap::Addressed<A>,
+pub(super) fn kept_by_name<'s>(
+    body: &Body<'_, 's>,
+    live: &super::overlap::Addressed<'s>,
     lir_kept: &[bool],
     region: Region,
     names: &[SlotName],
     plant: Plant,
-    alloc: &A,
-) -> Result<(Vec<bool, A>, Vec<u32, A>, Vec<u64, A>), CoroutineError> {
+    alloc: Alloc<'s>,
+) -> Result<(GuardedVec<'s, bool>, GuardedVec<'s, u32>, GuardedVec<'s, u64>), CoroutineError> {
     let view = &body.view;
     let slots = view.slots.len();
     let mut kept = filled(slots, false, alloc);
     let mut at = filled(slots, NONE, alloc);
-    let mut by_offset = Vec::new_in(*alloc);
-    by_offset.try_reserve_exact(names.len().min(slots)).map_err(|_| CoroutineError::TooLarge)?;
+    let mut by_offset = crate::coroutine::try_scratch_vec(names.len().min(slots), alloc)?;
     for n in names {
         let i = n.slot.index();
         let invalid = CoroutineError::SlotName { slot: n.slot.0 };
@@ -359,14 +361,14 @@ pub(super) fn kept_by_name<A: Allocator + Copy>(
     by_offset.sort_unstable();
     for (i, &(off_a, slot_a, size)) in by_offset.iter().enumerate() {
         let end_a = u64::from(off_a) + u64::from(size);
-        let ord_a = *ordinal.get(slot_a as usize).ok_or(CoroutineError::TooLarge)? as usize;
+        let ord_a = crate::index(*ordinal.get(crate::index(slot_a)).ok_or(CoroutineError::TooLarge)?);
         let start = ord_a.checked_mul(rw).ok_or(CoroutineError::TooLarge)?;
         let row = conflicts.get(start..).and_then(|tail| tail.get(..rw)).ok_or(CoroutineError::TooLarge)?;
         for &(off_b, slot_b, _) in by_offset.iter().skip(i + 1) {
             if u64::from(off_b) >= end_a {
                 break;
             }
-            let ord_b = *ordinal.get(slot_b as usize).ok_or(CoroutineError::TooLarge)? as usize;
+            let ord_b = crate::index(*ordinal.get(crate::index(slot_b)).ok_or(CoroutineError::TooLarge)?);
             if *row.get(ord_b / 64).ok_or(CoroutineError::TooLarge)? & (1u64 << (ord_b % 64)) != 0 {
                 return Err(CoroutineError::NamesOverlap { a: slot_a, b: slot_b });
             }
@@ -385,8 +387,8 @@ pub(super) fn kept_by_name<A: Allocator + Copy>(
 }
 
 /// The offsets of the kept slots in slot order (what `overlap::offsets` gives without a region).
-pub(super) fn placed<A: Allocator + Copy>(kept: &[bool], at: &[u32], alloc: &A) -> Vec<u32, A> {
-    let mut out = Vec::new_in(*alloc);
-    out.extend(kept.iter().zip(at.iter()).filter(|it| *it.0).map(|it| *it.1));
+pub(super) fn placed<'s>(kept: &[bool], at: &[u32], alloc: Alloc<'s>) -> GuardedVec<'s, u32> {
+    let mut out = guard_vec(cap::Vec::new(), alloc);
+    out.extend_from_iter(kept.iter().zip(at.iter()).filter(|it| *it.0).map(|it| *it.1));
     out
 }

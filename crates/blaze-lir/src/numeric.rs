@@ -479,7 +479,7 @@ mod tests {
             }
         }
         let mut buf = StackBuf { bytes: [0; 128], len: 0 };
-        let _ = write!(&mut buf, "{err}");
+        assert!(write!(&mut buf, "{err}").is_ok());
         let msg = core::str::from_utf8(&buf.bytes[..buf.len]).expect("utf8");
         assert!(msg.contains("v7"), "unexpected Display output: {msg}");
         assert!(msg.contains(".reassoc"), "unexpected Display output: {msg}");

@@ -56,11 +56,54 @@ extern crate alloc;
 
 use blaze_own::{Alloc, cap, replace_linear};
 
+/// Zero-extend a LIR word to a host index.
+#[inline]
+const fn index(word: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes(word.to_le_bytes())
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = word.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Keep the low word of a host index, truncating any high bits.
+#[inline]
+const fn low32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+/// Zero-extend a host size to a 64-bit field.
+#[inline]
+const fn size64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        u64::from_le_bytes(value.to_le_bytes())
+    }
+}
+
 /// Release scratch columns on every exit, including failed verification.
 struct GuardedVec<'a, T>(cap::Vec<T>, Alloc<'a>);
 
 fn guard_vec<'a, T>(#[blaze::consumes] v: cap::Vec<T>, alloc: Alloc<'a>) -> GuardedVec<'a, T> {
     GuardedVec(v, alloc)
+}
+
+fn guard_filled<'a, T: Clone>(len: usize, value: T, alloc: Alloc<'a>) -> GuardedVec<'a, T> {
+    guard_vec(with alloc = alloc { cap::Vec::from_elem(value, len) }, alloc)
+}
+
+fn scratch_vec<T>(capacity: usize, alloc: Alloc<'_>) -> GuardedVec<'_, T> {
+    guard_vec(with alloc = alloc { cap::Vec::with_capacity(capacity) }, alloc)
 }
 
 impl<T> core::ops::Deref for GuardedVec<'_, T> {
@@ -78,6 +121,40 @@ impl<T> core::ops::DerefMut for GuardedVec<'_, T> {
 }
 
 impl<T> GuardedVec<'_, T> {
+    fn try_reserve(&mut self, additional: usize) -> Result<(), blaze_own::AllocFailure> {
+        with alloc = self.1 { self.0.try_reserve(additional) }
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), blaze_own::AllocFailure> {
+        with alloc = self.1 { self.0.try_reserve_exact(additional) }
+    }
+
+    fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), blaze_own::Refused<T>> {
+        with alloc = self.1 { self.0.try_push(value) }
+    }
+
+    fn push(&mut self, #[blaze::consumes] value: T) {
+        with alloc = self.1 { self.0.push(value) }
+    }
+
+    fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone,
+    {
+        with alloc = self.1 { self.0.extend_from_slice(other) }
+    }
+
+    fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) {
+        with alloc = self.1 { self.0.extend_from_iter(iter) }
+    }
+
+    fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        with alloc = self.1 { self.0.resize(len, value) }
+    }
+
     fn into_inner(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.0, cap::Vec::new())
     }

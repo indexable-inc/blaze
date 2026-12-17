@@ -195,8 +195,9 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         if let Some(n) = self.find(inst) {
             return Ok(Answer::Have(n));
         }
-        let n = blaze_int::Cast::<usize, u32>::narrow(self.nodes.len())
-            .map_err(|_| SolveError::TooManyInstances)?;
+        let Ok(n) = blaze_int::Cast::<usize, u32>::narrow(self.nodes.len()) else {
+            return Err(SolveError::TooManyInstances);
+        };
         if n == u32::MAX {
             return Err(SolveError::TooManyInstances);
         }
@@ -219,12 +220,18 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         });
         let settled = match &*known {
             Known::Summary(s) => {
+                let Ok(via) = Vec::try_with_capacity(s.via.len()) else {
+                    return Err(SolveError::TooManyInstances);
+                };
+                let via = guard(via, alloc);
+                let Ok(hops) = Vec::try_from_slice(&s.hops) else {
+                    return Err(SolveError::TooManyInstances);
+                };
                 let mut summary = Summary {
                     row: s.row,
                     witness: s.witness,
-                    via: Vec::try_with_capacity(s.via.len())
-                        .map_err(|_| SolveError::TooManyInstances)?,
-                    hops: Vec::from_slice(&s.hops),
+                    via: LinearGuard::dismiss(via),
+                    hops,
                 };
                 for &v in s.via.iter() {
                     add_via(&mut self.via_slot, n, &mut summary, v);

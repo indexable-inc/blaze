@@ -557,7 +557,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
         );
         for obs in self.bodies() {
-            with alloc = scratch_alloc { bodies.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut bodies, obs) }?;
         }
 
         let mut calls = LinearGuard::new(
@@ -565,7 +565,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
         );
         for obs in self.calls() {
-            with alloc = scratch_alloc { calls.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut calls, obs) }?;
         }
 
         let mut indirects = LinearGuard::new(
@@ -573,7 +573,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
         );
         for obs in self.indirects() {
-            with alloc = scratch_alloc { indirects.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut indirects, obs) }?;
         }
 
         let mut branches = LinearGuard::new(
@@ -581,7 +581,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             move |v: Vec<BranchObservation>| with alloc = scratch_alloc { v.free() },
         );
         for obs in self.branches() {
-            with alloc = scratch_alloc { branches.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut branches, obs) }?;
         }
 
         Ok(PortablePgo {
@@ -732,23 +732,28 @@ pub fn encode_blzpgo(
         return Err(PortablePgoError::LimitExceeded);
     }
 
-    let body_count_u32 = u32::try_from(body_count).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let call_count_u32 = u32::try_from(call_count).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let indirect_count_u32 =
-        u32::try_from(indirect_count).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let branch_count_u32 =
-        u32::try_from(branch_count).map_err(|_| PortablePgoError::LimitExceeded)?;
+    let Ok(body_count_u32) = u32::try_from(body_count) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(call_count_u32) = u32::try_from(call_count) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(indirect_count_u32) = u32::try_from(indirect_count) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(branch_count_u32) = u32::try_from(branch_count) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
 
     let total_len = compute_wire_len(body_count, call_count, indirect_count, branch_count)?;
     if total_len > MAX_PORTABLE_PGO_BYTES {
         return Err(PortablePgoError::TooLarge);
     }
 
-    let mut out = LinearGuard::new(
-        Vec::try_with_capacity(total_len)
-            .map_err(|_| PortablePgoError::AllocFailure)?,
-        move |v: Vec<u8>| v.drop_with(alloc),
-    );
+    let Ok(out) = Vec::try_with_capacity(total_len) else {
+        return Err(PortablePgoError::AllocFailure);
+    };
+    let mut out = LinearGuard::new(out, move |v: Vec<u8>| v.drop_with(alloc));
 
     push_bytes(&mut out, &PORTABLE_PGO_MAGIC)?;
     push_bytes(&mut out, &PORTABLE_PGO_VERSION.to_le_bytes())?;
@@ -832,12 +837,18 @@ fn decode_blzpgo_planted<'a>(
         return Err(PortablePgoError::NonZeroReserved);
     }
 
-    let body_count = usize::try_from(read_u32_le(bytes, 16)?).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let call_count = usize::try_from(read_u32_le(bytes, 20)?).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let indirect_count =
-        usize::try_from(read_u32_le(bytes, 24)?).map_err(|_| PortablePgoError::LimitExceeded)?;
-    let branch_count =
-        usize::try_from(read_u32_le(bytes, 28)?).map_err(|_| PortablePgoError::LimitExceeded)?;
+    let Ok(body_count) = usize::try_from(read_u32_le(bytes, 16)?) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(call_count) = usize::try_from(read_u32_le(bytes, 20)?) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(indirect_count) = usize::try_from(read_u32_le(bytes, 24)?) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
+    let Ok(branch_count) = usize::try_from(read_u32_le(bytes, 28)?) else {
+        return Err(PortablePgoError::LimitExceeded);
+    };
 
     if !plant.has(PortablePgoPlant::SkipLimitCheck)
         && (body_count > MAX_PORTABLE_BODY_OBS
@@ -1617,9 +1628,9 @@ fn project_iters<'id, A: Allocator>(
         if let Some(last) = bodies.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
-            with alloc = scratch_alloc { bodies
-                .try_push(ProjectedBodyWeight { key: obs.key, weight: w }) }
-                .map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc {
+                push_row(&mut bodies, ProjectedBodyWeight { key: obs.key, weight: w })
+            }?;
         }
     }
 
@@ -1637,9 +1648,9 @@ fn project_iters<'id, A: Allocator>(
         if let Some(last) = calls.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
-            with alloc = scratch_alloc { calls
-                .try_push(ProjectedCallWeight { key: obs.key, weight: w }) }
-                .map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc {
+                push_row(&mut calls, ProjectedCallWeight { key: obs.key, weight: w })
+            }?;
         }
     }
 
@@ -1655,9 +1666,9 @@ fn project_iters<'id, A: Allocator>(
         if let Some(last) = indirects.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
-            with alloc = scratch_alloc { indirects
-                .try_push(ProjectedIndirectWeight { key: obs.key, weight: w }) }
-                .map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc {
+                push_row(&mut indirects, ProjectedIndirectWeight { key: obs.key, weight: w })
+            }?;
         }
     }
 
@@ -1676,9 +1687,9 @@ fn project_iters<'id, A: Allocator>(
             last.taken = last.taken.saturating_add(taken);
             last.not_taken = last.not_taken.saturating_add(not_taken);
         } else {
-            with alloc = scratch_alloc { branches
-                .try_push(ProjectedBranchWeight { key: obs.key, taken, not_taken }) }
-                .map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc {
+                push_row(&mut branches, ProjectedBranchWeight { key: obs.key, taken, not_taken })
+            }?;
         }
     }
 
@@ -1702,9 +1713,20 @@ fn alloc_vec<'id, T, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
     cap: usize,
 ) -> Result<Vec<T>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
-    with alloc = scratch_alloc { Vec::try_with_capacity(cap) }.map_err(|_| PortablePgoError::AllocFailure)
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
+    let Ok(rows) = (with alloc = scratch_alloc { Vec::try_with_capacity(cap) }) else {
+        return Err(PortablePgoError::AllocFailure);
+    };
+    Ok(rows)
+}
+
+#[inline]
+fn push_row<T: Copy>(rows: &mut Vec<T>, row: T) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+    let Ok(()) = rows.try_push(row) else {
+        return Err(PortablePgoError::AllocFailure);
+    };
+    Ok(())
 }
 
 #[inline]
@@ -1730,7 +1752,7 @@ fn canonicalize_bodies<'id, A: Allocator>(
     );
     for &obs in raw {
         if obs.count > 0 {
-            with alloc = scratch_alloc { out.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
         }
     }
     if !skip_sort {
@@ -1759,7 +1781,7 @@ fn canonicalize_calls<'id, A: Allocator>(
     );
     for &obs in raw {
         if obs.count > 0 {
-            with alloc = scratch_alloc { out.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
         }
     }
     if !skip_sort {
@@ -1788,7 +1810,7 @@ fn canonicalize_indirects<'id, A: Allocator>(
     );
     for &obs in raw {
         if obs.count > 0 {
-            with alloc = scratch_alloc { out.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
         }
     }
     if !skip_sort {
@@ -1817,7 +1839,7 @@ fn canonicalize_branches<'id, A: Allocator>(
     );
     for &obs in raw {
         if obs.taken > 0 || obs.not_taken > 0 {
-            with alloc = scratch_alloc { out.try_push(obs) }.map_err(|_| PortablePgoError::AllocFailure)?;
+            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
         }
     }
     if !skip_sort {
@@ -1891,16 +1913,15 @@ fn join_sorted<'id, T: Copy, A: Allocator>(
         }
         match cmp_key(&a, &b) {
             Ordering::Less => {
-                with alloc = scratch_alloc { out.try_push(a) }.map_err(|_| PortablePgoError::AllocFailure)?;
+                with alloc = scratch_alloc { push_row(&mut out, a) }?;
                 i += 1;
             }
             Ordering::Greater => {
-                with alloc = scratch_alloc { out.try_push(b) }.map_err(|_| PortablePgoError::AllocFailure)?;
+                with alloc = scratch_alloc { push_row(&mut out, b) }?;
                 j += 1;
             }
             Ordering::Equal => {
-                with alloc = scratch_alloc { out.try_push(merge(a, b)) }
-                    .map_err(|_| PortablePgoError::AllocFailure)?;
+                with alloc = scratch_alloc { push_row(&mut out, merge(a, b)) }?;
                 i += 1;
                 j += 1;
             }
@@ -1910,14 +1931,14 @@ fn join_sorted<'id, T: Copy, A: Allocator>(
         if out.len() >= cap_limit {
             return Err(PortablePgoError::LimitExceeded);
         }
-        with alloc = scratch_alloc { out.try_push(a) }.map_err(|_| PortablePgoError::AllocFailure)?;
+        with alloc = scratch_alloc { push_row(&mut out, a) }?;
         i += 1;
     }
     while let Some(&b) = rhs.get(j) {
         if out.len() >= cap_limit {
             return Err(PortablePgoError::LimitExceeded);
         }
-        with alloc = scratch_alloc { out.try_push(b) }.map_err(|_| PortablePgoError::AllocFailure)?;
+        with alloc = scratch_alloc { push_row(&mut out, b) }?;
         j += 1;
     }
     Ok(LinearGuard::dismiss(out))
@@ -2036,8 +2057,10 @@ fn push_bytes(
     out: &mut Vec<u8>,
     bytes: &[u8],
 ) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
-    out.try_extend_from_slice(bytes)
-        .map_err(|_| PortablePgoError::AllocFailure)
+    let Ok(()) = out.try_extend_from_slice(bytes) else {
+        return Err(PortablePgoError::AllocFailure);
+    };
+    Ok(())
 }
 
 #[inline]
@@ -2062,7 +2085,9 @@ fn push_source_bucket(
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, PortablePgoError> {
     let end = offset.checked_add(4).ok_or(PortablePgoError::TooShort)?;
     let slice = bytes.get(offset..end).ok_or(PortablePgoError::TooShort)?;
-    let arr = <[u8; 4]>::try_from(slice).map_err(|_| PortablePgoError::TooShort)?;
+    let Ok(arr) = <[u8; 4]>::try_from(slice) else {
+        return Err(PortablePgoError::TooShort);
+    };
     Ok(u32::from_le_bytes(arr))
 }
 
@@ -2070,7 +2095,9 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, PortablePgoError> {
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, PortablePgoError> {
     let end = offset.checked_add(8).ok_or(PortablePgoError::TooShort)?;
     let slice = bytes.get(offset..end).ok_or(PortablePgoError::TooShort)?;
-    let arr = <[u8; 8]>::try_from(slice).map_err(|_| PortablePgoError::TooShort)?;
+    let Ok(arr) = <[u8; 8]>::try_from(slice) else {
+        return Err(PortablePgoError::TooShort);
+    };
     Ok(u64::from_le_bytes(arr))
 }
 
@@ -2078,7 +2105,10 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, PortablePgoError> {
 fn read_array_32(bytes: &[u8], offset: usize) -> Result<[u8; 32], PortablePgoError> {
     let end = offset.checked_add(32).ok_or(PortablePgoError::TooShort)?;
     let slice = bytes.get(offset..end).ok_or(PortablePgoError::TooShort)?;
-    <[u8; 32]>::try_from(slice).map_err(|_| PortablePgoError::TooShort)
+    let Ok(arr) = <[u8; 32]>::try_from(slice) else {
+        return Err(PortablePgoError::TooShort);
+    };
+    Ok(arr)
 }
 
 #[inline]

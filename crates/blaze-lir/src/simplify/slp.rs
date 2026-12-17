@@ -15,20 +15,21 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     decode::IntMode::{Fitting, ZeroIndex},
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, clear_code_columns, copy_remapped_with_fixups,
-        dead, each, filled, push_bin, push_br, push_icmp, push_icmp_at, push_iconst, push_inst,
+        EmitVal, NONE, ValFixup, apply_val_fixups, clear_code_columns, copy_remapped_with_fixups,
+        dead, push_bin, push_br, push_icmp, push_icmp_at, push_iconst, push_inst,
         push_mapped_extra, push_unary_emit, removable,
     },
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, View,
+    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, View,
     func::{ParamFactsRec, RefKind, SigId},
     verify,
 };
@@ -207,7 +208,7 @@ enum SlpFrame {
     EmitBin { op: Op, flags: Flags },
 }
 
-fn build_slp_tree<A: Allocator + Copy>(
+fn build_slp_tree(
     view: &View<'_>,
     block_start: usize,
     first_store: usize,
@@ -215,20 +216,12 @@ fn build_slp_tree<A: Allocator + Copy>(
     lanes: usize,
     elem_ty: Ty,
     elem_bytes: i64,
-    nodes: &mut Vec<SlpNode, A>,
-    alloc: A,
+    nodes: &mut GuardedVec<'_, SlpNode>,
+    wave_alloc: Alloc<'_>,
 ) -> Option<usize> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut frames = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
-        move |v: blaze_own::cap::Vec<SlpFrame>| with alloc = wave_alloc { v.free() },
-    );
-    let mut results = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
-        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-    );
-    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: root_vals, depth: 0 }) };
+    let mut frames: GuardedVec<'_, SlpFrame> = scratch_vec(32, wave_alloc);
+    let mut results: GuardedVec<'_, usize> = scratch_vec(32, wave_alloc);
+    frames.push(SlpFrame::Visit { vals: root_vals, depth: 0 });
 
     while let Some(frame) = frames.pop() {
         match frame {
@@ -237,7 +230,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                 let lhs = results.pop()?;
                 let idx = nodes.len();
                 nodes.push(SlpNode::Bin { op, flags, lhs, rhs });
-                with alloc = wave_alloc { results.push(idx) };
+                results.push(idx);
             }
             SlpFrame::Visit { vals, depth } => {
                 if depth > 8 || nodes.len() > 32 {
@@ -249,7 +242,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                 if lanes_vals.iter().all(|&v| v == v0) {
                     let idx = nodes.len();
                     nodes.push(SlpNode::Splat(v0));
-                    with alloc = wave_alloc { results.push(idx) };
+                    results.push(idx);
                     continue;
                 }
                 let v0_idx = to_idx(v0);
@@ -265,7 +258,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                 if matches!(op0, Op::Trunc | Op::Bitcast) {
                     let idx = nodes.len();
                     nodes.push(packed_input(view, lanes_vals, elem_ty)?);
-                    with alloc = wave_alloc { results.push(idx) };
+                    results.push(idx);
                     continue;
                 }
 
@@ -301,7 +294,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                             at(view.attrs, v0_idx)
                         },
                     });
-                    with alloc = wave_alloc { results.push(idx) };
+                    results.push(idx);
                     continue;
                 }
 
@@ -314,9 +307,9 @@ fn build_slp_tree<A: Allocator + Copy>(
                         set_at(&mut lhs_v, k, at(view.extra, idx));
                         set_at(&mut rhs_v, k, at(view.extra, idx + 1));
                     }
-                    with alloc = wave_alloc { frames.push(SlpFrame::EmitBin { op: op0, flags: fl0 }) };
-                    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: rhs_v, depth: depth + 1 }) };
-                    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: lhs_v, depth: depth + 1 }) };
+                    frames.push(SlpFrame::EmitBin { op: op0, flags: fl0 });
+                    frames.push(SlpFrame::Visit { vals: rhs_v, depth: depth + 1 });
+                    frames.push(SlpFrame::Visit { vals: lhs_v, depth: depth + 1 });
                     continue;
                 }
 
@@ -338,13 +331,13 @@ fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) {
     push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, idx, 0);
 }
 
-struct SlpPlan<A: Allocator> {
+struct SlpPlan<'a> {
     last_store: usize,
     vec_ty: Ty,
     dst_base: u32,
     dst_off: i32,
     dst_attr: u32,
-    nodes: Vec<SlpNode, A>,
+    nodes: GuardedVec<'a, SlpNode>,
     root: usize,
 }
 
@@ -360,24 +353,18 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     if len < 4 || view.head.ptr_bits != 64 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(SlpOutput { func: view.to_func_in(alloc), stats: SlpStats::default() });
     }
-    let mut plans = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<SlpPlan<A>>| with alloc = wave_alloc { v.free() },
-    );
-    let mut skip_store = filled(len, false, &alloc);
+    let mut plans: GuardedVec<'_, SlpPlan<'_>> = scratch_vec(0, wave_alloc);
+    let mut skip_store = scratch_filled(len, false, wave_alloc);
 
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
         // Retain the safe load window for every candidate, including single i128 stores.
-        let mut st_list = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<(usize, usize)>| with alloc = wave_alloc { v.free() },
-        );
+        let mut st_list: GuardedVec<'_, (usize, usize)> = scratch_vec(0, wave_alloc);
         let mut seg_start = range.start;
         for inst in range.start..(range.end - 1) {
             let op = view.op(inst);
             if op == Op::Store && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE) {
-                with alloc = wave_alloc { st_list.push((inst, seg_start)) };
+                st_list.push((inst, seg_start));
             }
             if !removable(op) && !(op == Op::Load && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE)) {
                 seg_start = inst + 1;
@@ -466,15 +453,15 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 i += 1;
                 continue;
             };
-            let mut nodes = Vec::new_in(alloc);
-            if let Some(root) = build_slp_tree(&view, safe_load_start, s0, vals, lanes, elem_ty, elem_bytes, &mut nodes, alloc) {
+            let mut nodes = scratch_vec(0, wave_alloc);
+            if let Some(root) = build_slp_tree(&view, safe_load_start, s0, vals, lanes, elem_ty, elem_bytes, &mut nodes, wave_alloc) {
                 // Only vectorize if the tree actually contains a vector Load or ALU op (not just trivial splat store)!
                 let has_work = nodes.iter().any(|n| !matches!(n, SlpNode::Splat(_)));
                 if has_work {
                     for &st in group.iter().take(stores) {
                         set_at(&mut skip_store, st, true);
                     }
-                    with alloc = wave_alloc { plans.push(SlpPlan {
+                    plans.push(SlpPlan {
                         last_store: at(&group, stores - 1),
                         vec_ty,
                         dst_base: base0,
@@ -482,7 +469,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                         dst_attr: at(view.attrs, s0),
                         nodes,
                         root,
-                    }) };
+                    });
                     i += stores;
                     continue;
                 }
@@ -499,7 +486,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut next_plan = 0;
     for b in 0..blocks {
@@ -509,11 +496,8 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
             if let Some(plan) = plans.get(next_plan).filter(|p| p.last_store == inst) {
                 next_plan += 1;
                 // Emit packed 128-bit SIMD tree + single 128-bit vector store!
-                let mut emitted_nodes = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.nodes.len()) },
-                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-                );
-                for &node in &plan.nodes {
+                let mut emitted_nodes: GuardedVec<'_, u32> = scratch_vec(plan.nodes.len(), wave_alloc);
+                for &node in plan.nodes.iter() {
                     let v = match node {
                         SlpNode::Load { base, off, mem_attr } => {
                             let idx = to_u32(func.extra.len());
@@ -545,7 +529,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                             push_bin(&mut func, op, flags, plan.vec_ty, at(&emitted_nodes, lhs), at(&emitted_nodes, rhs))
                         }
                     };
-                    with alloc = wave_alloc { emitted_nodes.push(v) };
+                    emitted_nodes.push(v);
                 }
                 let idx = to_u32(func.extra.len());
                 func.extra.push(at(&emitted_nodes, plan.root));
@@ -643,35 +627,15 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         return Ok(MemchrOutput { func: view.to_func_in(alloc), stats: MemchrStats::default() });
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-        let term = view.terminator(Block(b_u32));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb) {
-                    if p.as_slice().last() != Some(&b_u32) {
-                        p.push(b_u32);
-                    }
-                }
-            }
-        });
-    }
+    let inst_block = super::dce::scratch_owners(&view, wave_alloc);
+    let preds = crate::cfg::AllPreds::build(&view, alloc);
     let mut found_plan: Option<MemchrPlan> = None;
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let Some(&[p0, p1]) = preds.get(h).map(Vec::as_slice) else { continue };
+        let Some(&[p0, p1]) = preds.get(h) else { continue };
         let (preheader, latch) = if p0 < header && p1 > header {
             (p0, p1)
         } else if p1 < header && p0 > header {
@@ -705,7 +669,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         let h_cv = to_idx(at(view.extra, hat));
         let check_blk = at(view.extra, hat + 1);
         let t_argc = to_idx(at(view.extra, hat + 2));
-        if t_argc != 0 || view.op(h_cv) != Op::Icmp || preds.get(to_idx(check_blk)).map(Vec::len) != Some(1) {
+        if t_argc != 0 || view.op(h_cv) != Op::Icmp || preds.get(to_idx(check_blk)).map(<[u32]>::len) != Some(1) {
             continue;
         }
         let hcat = to_idx(at(view.data, h_cv));
@@ -771,7 +735,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         // `latch` increments `i2 = i + 1` and jumps back to `header(i2)` (no side effects!).
         let lrange = view.block(Block(latch));
         let lterm = lrange.end - 1;
-        if preds.get(to_idx(latch)).map(Vec::len) != Some(1)
+        if preds.get(to_idx(latch)).map(<[u32]>::len) != Some(1)
             || !view.params(Block(latch)).is_empty()
             || view.op(lterm) != Op::Jump
         {
@@ -830,12 +794,9 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     let vpre_blk = to_u32(insert_at);
     let vloop_blk = to_u32(insert_at + 1);
     let vstep_blk = to_u32(insert_at + 2);
-    let mut blk_map = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut blk_map: GuardedVec<'_, u32> = scratch_vec(blocks, wave_alloc);
     for b in 0..blocks {
-        with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) }) };
+        blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) });
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.header));
 
@@ -850,7 +811,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);

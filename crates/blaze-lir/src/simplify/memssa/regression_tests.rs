@@ -249,7 +249,7 @@ fn scalarize_small_memops_rewrites_swap_and_enables_sroa() {
     let off8 = db.iconst(Ty::I64, 8);
     let p1 = db.ptr_add(Flags::NONE, base, off8);
     let q_ptr = db.select(Flags::NONE, same, base, p1);
-    let _ = db.call(Flags::NONE, callee, callee_sig, &[base, q_ptr]);
+    db.call(Flags::NONE, callee, callee_sig, &[base, q_ptr]);
     let r0 = db.load(Ty::I64, Flags::NONE, base, 0, MemAttrs::aligned(3));
     let r1 = db.load(Ty::I64, Flags::NONE, base, 8, MemAttrs::aligned(3));
     db.ret(&[r0, r1]);
@@ -582,7 +582,7 @@ fn scalarize_slot_memcpy_12b_seqop_eliminates_slot_via_sroa() {
             let at = to_idx(at_u32(view.data, inst));
             let val = at_u32(view.extra, at);
             let ptr = at_u32(view.extra, at.saturating_add(1));
-            let off = at_u32(view.extra, at.saturating_add(2)) as i32;
+            let off = i32::from_ne_bytes(at_u32(view.extra, at.saturating_add(2)).to_ne_bytes());
             with alloc = wave_alloc_stores { stores.push((val, ptr, off)) };
         }
     }
@@ -1190,7 +1190,7 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         let al8 = MemAttrs { align: 3, src_align: 3, pointee_align: 0, bits: 0, range: None };
         b.bulk(Op::Memcpy, Flags::NONE, p_t1, src, n512, al8);
         b.bulk(Op::Memcpy, Flags::NONE, dst, p_t1, n512, al8);
-        let _ = b.call(Flags::NONE, sink, sink_sig, &[p_t1]);
+        b.call(Flags::NONE, sink, sink_sig, &[p_t1]);
         b.ret(&[]);
         let func = b.finish_checked().expect("valid escaping-slot input");
 

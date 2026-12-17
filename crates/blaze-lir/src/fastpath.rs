@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Erased, Vec as OwnVec, cap};
+use crate::{GuardedVec, guard_filled, guard_vec};
 
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value, View,
@@ -19,7 +20,7 @@ use crate::{
     lto::OptimizedBody,
     simplify::{
         SimplifyError,
-        dce::{EmitVal, apply_val_fixups, copy_remapped_with_fixups, filled, push_emit_val},
+        dce::{EmitVal, apply_val_fixups, copy_remapped_with_fixups, push_emit_val},
         dead, scalar_replace,
     },
     summary::FnSummary,
@@ -178,9 +179,9 @@ fn root(v: View<'_>, mut i: usize) -> usize {
 }
 
 fn flood<A: Allocator + Copy>(
-    cfg: &CfgAnalysis<A>, seen: &mut [bool], allowed: &[bool], reverse: bool, alloc: A,
+    cfg: &CfgAnalysis<A>, seen: &mut [bool], allowed: &[bool], reverse: bool, scratch: Alloc<'_>,
 ) -> Option<()> {
-    let mut work = Vec::new_in(alloc);
+    let mut work = guard_vec(cap::Vec::new(), scratch);
     for (i, &seed) in seen.iter().enumerate() {
         if seed {
             work.push(u32::try_from(i).ok()?);
@@ -189,7 +190,7 @@ fn flood<A: Allocator + Copy>(
     while let Some(b) = work.pop() {
         let edges = if reverse { cfg.preds(b) } else { cfg.succs(b) };
         for &s in edges {
-            let i = s as usize;
+            let i = crate::index(s);
             let visited = seen.get_mut(i)?;
             if !*visited && *allowed.get(i)? {
                 *visited = true;
@@ -200,23 +201,23 @@ fn flood<A: Allocator + Copy>(
     Some(())
 }
 
-struct Partition<A: Allocator> {
-    keep: OwnVec<bool, A>,
-    rest: OwnVec<bool, A>,
-    targets: Vec<usize, A>,
+struct Partition<'a> {
+    keep: GuardedVec<'a, bool>,
+    rest: GuardedVec<'a, bool>,
+    targets: GuardedVec<'a, usize>,
     stats: FastpathStats,
 }
 
 // A trivial guard can already avoid a prologue by machine shrink-wrapping.
 // Count stores only on the return side, excluding setup shared with the call.
 fn trivial_exit<A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<A>, alloc: A,
+    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<'_>, scratch: Alloc<'_>,
 ) -> Option<bool> {
-    let mut to_rest = filled(v.blocks(), false, &alloc);
-    for &t in &p.targets {
+    let mut to_rest = guard_filled(v.blocks(), false, scratch);
+    for &t in p.targets.iter() {
         *to_rest.get_mut(t)? = true;
     }
-    flood(cfg, &mut to_rest, &p.keep, true, alloc)?;
+    flood(cfg, &mut to_rest, &p.keep, true, scratch)?;
     let own = v.sig(SigId(v.head.sig)).params;
     let mut stored = false;
     let mut size = 0;
@@ -257,12 +258,12 @@ fn trivial_exit<A: Allocator + Copy>(
         return Some(true);
     }
     // The small-store exception applies only to an acyclic suffix.
-    let mut degree = filled(v.blocks(), 0usize, &alloc);
-    let mut work = Vec::new_in(alloc);
+    let mut degree = guard_filled(v.blocks(), 0usize, scratch);
+    let mut work = guard_vec(cap::Vec::new(), scratch);
     for b in 0..v.blocks() {
         if *p.rest.get(b)? {
             let d = degree.get_mut(b)?;
-            *d = cfg.preds(u32::try_from(b).ok()?).iter().filter(|&&x| p.rest.get(x as usize) == Some(&true)).count();
+            *d = cfg.preds(u32::try_from(b).ok()?).iter().filter(|&&x| p.rest.get(crate::index(x)) == Some(&true)).count();
             if *d == 0 {
                 work.push(b);
             }
@@ -270,40 +271,40 @@ fn trivial_exit<A: Allocator + Copy>(
     }
     while let Some(b) = work.pop() {
         for &s in cfg.succs(u32::try_from(b).ok()?) {
-            let d = degree.get_mut(s as usize)?;
+            let d = degree.get_mut(crate::index(s))?;
             *d = d.checked_sub(1)?;
             if *d == 0 {
-                work.push(s as usize);
+                work.push(crate::index(s));
             }
         }
     }
     Some(degree.iter().any(|&d| d != 0))
 }
 
-fn partition<A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, opts: FastpathOpts, alloc: A,
-) -> Option<Partition<A>> {
+fn partition<'a, A: Allocator + Copy>(
+    v: View<'_>, cfg: &CfgAnalysis<A>, opts: FastpathOpts, scratch: Alloc<'a>,
+) -> Option<Partition<'a>> {
     let n = v.blocks();
-    let mut clean = filled(n, false, &alloc);
-    let mut frame = filled(n, false, &alloc);
+    let mut clean = guard_filled(n, false, scratch);
+    let mut frame = guard_filled(n, false, scratch);
     for b in 0..n {
         let block = Block(u32::try_from(b).ok()?);
         *frame.get_mut(b)? = v.block(block).any(|i| needs_frame(v, i));
         *clean.get_mut(b)? = !*frame.get(b)? && v.block_kind(block) == BlockKind::Normal;
     }
-    let mut keep = filled(n, false, &alloc);
+    let mut keep = guard_filled(n, false, scratch);
     for round in 0..4 {
         if !*clean.first()? {
             return None;
         }
         keep.fill(false);
         *keep.first_mut()? = true;
-        flood(cfg, &mut keep, &clean, false, alloc)?;
-        let reachable = keep.clone();
+        flood(cfg, &mut keep, &clean, false, scratch)?;
+        let reachable = guard_vec(with alloc = scratch { cap::Vec::from_slice(&keep) }, scratch);
         for b in 0..n {
             *keep.get_mut(b)? &= v.op(v.terminator(Block(u32::try_from(b).ok()?))) == Op::Return;
         }
-        flood(cfg, &mut keep, &reachable, true, alloc)?;
+        flood(cfg, &mut keep, &reachable, true, scratch)?;
         if !*keep.first()? {
             return None;
         }
@@ -316,7 +317,7 @@ fn partition<A: Allocator + Copy>(
                     let eligible = clean.get_mut(b)?;
                     for i in v.block(Block(u32::try_from(b).ok()?)) {
                         v.each_value(i, |x| {
-                            if v.op(x as usize) == Op::SlotAddr {
+                            if v.op(crate::index(x)) == Op::SlotAddr {
                                 *eligible = false;
                                 changed = true;
                             }
@@ -332,14 +333,14 @@ fn partition<A: Allocator + Copy>(
             return None;
         }
     }
-    let mut targets = Vec::new_in(alloc);
-    let mut rest = filled(n, false, &alloc);
+    let mut targets = guard_vec(cap::Vec::new(), scratch);
+    let mut rest = guard_filled(n, false, scratch);
     let mut stats = FastpathStats { splits: 1, ..FastpathStats::default() };
     for b in 0..n {
         let block = Block(u32::try_from(b).ok()?);
         if *keep.get(b)? {
             stats.kept_insts += v.block(block).len();
-        } else if cfg.preds(u32::try_from(b).ok()?).iter().any(|&x| keep.get(x as usize) == Some(&true)) {
+        } else if cfg.preds(u32::try_from(b).ok()?).iter().any(|&x| keep.get(crate::index(x)) == Some(&true)) {
             if v.block_kind(block).is_landing() {
                 return None;
             }
@@ -357,7 +358,7 @@ fn partition<A: Allocator + Copy>(
         return None;
     }
     clean.fill(true);
-    flood(cfg, &mut rest, &clean, false, alloc)?;
+    flood(cfg, &mut rest, &clean, false, scratch)?;
     if !rest.iter().zip(frame.iter()).any(|(&r, &f)| r && f) {
         return None;
     }
@@ -371,25 +372,25 @@ fn partition<A: Allocator + Copy>(
     }
     let p = Partition { keep, rest, targets, stats };
     if opts.target_shrink_wrap && !opts.win64 && stats.cold_targets != stats.targets
-        && trivial_exit(v, cfg, &p, alloc)?
+        && trivial_exit(v, cfg, &p, scratch)?
     {
         return None;
     }
     Some(p)
 }
 
-struct Way<A: Allocator> {
+struct Way<'a> {
     block: usize,
     // (old instruction, slow argument position), including target params last.
-    args: Vec<(usize, usize), A>,
+    args: GuardedVec<'a, (usize, usize)>,
     live: usize,
 }
 
-struct Layout<A: Allocator> {
-    params: Vec<ParamRec, A>,
-    ways: Vec<Way<A>, A>,
-    rematerialize: Vec<usize, A>,
-    home: OwnVec<u32, A>,
+struct Layout<'a> {
+    params: GuardedVec<'a, ParamRec>,
+    ways: GuardedVec<'a, Way<'a>>,
+    rematerialize: GuardedVec<'a, usize>,
+    home: GuardedVec<'a, u32>,
 }
 
 fn plain(ty: u16) -> ParamRec {
@@ -416,10 +417,10 @@ fn fits(params: &[ParamRec], selector: bool, opts: FastpathOpts) -> bool {
     ints <= opts.max_int_regs && fps <= opts.max_fp_regs && (!opts.win64 || ints <= 4)
 }
 
-fn layout<A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<A>, opts: FastpathOpts, alloc: A,
-) -> Option<Layout<A>> {
-    let mut home = filled(v.len(), NONE, &alloc);
+fn layout<'a, A: Allocator + Copy>(
+    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<'_>, opts: FastpathOpts, scratch: Alloc<'a>,
+) -> Option<Layout<'a>> {
+    let mut home = guard_filled(v.len(), NONE, scratch);
     for b in 0..v.blocks() {
         if *p.keep.get(b)? {
             let id = u32::try_from(b).ok()?;
@@ -428,11 +429,11 @@ fn layout<A: Allocator + Copy>(
     }
     // At most 64 distinct candidates, including loop definitions. Stop
     // liveness at a redefinition in the copy, even for a block parameter.
-    let mut candidates = Vec::new_in(alloc);
-    let mut rematerialize = Vec::new_in(alloc);
-    let mut index = filled(v.len(), NONE, &alloc);
-    let mut live = filled(v.blocks(), 0u64, &alloc);
-    let mut kill = filled(v.blocks(), 0u64, &alloc);
+    let mut candidates = guard_vec(cap::Vec::new(), scratch);
+    let mut rematerialize = guard_vec(cap::Vec::new(), scratch);
+    let mut index = guard_filled(v.len(), NONE, scratch);
+    let mut live = guard_filled(v.blocks(), 0u64, scratch);
+    let mut kill = guard_filled(v.blocks(), 0u64, scratch);
     for b in 0..v.blocks() {
         if !*p.rest.get(b)? {
             continue;
@@ -458,21 +459,21 @@ fn layout<A: Allocator + Copy>(
                 }
                 if *k < 64 {
                     let bit = 1u64 << *k;
-                    *kill.get_mut(h as usize)? |= bit;
-                    if h as usize != b {
+                    *kill.get_mut(crate::index(h))? |= bit;
+                    if crate::index(h) != b {
                         *live.get_mut(b)? |= bit;
                     }
                 }
                 Some(())
             };
             let mut valid = true;
-            v.try_each_value(i, |x| valid = valid && record(x as usize).is_some())?;
+            v.try_each_value(i, |x| valid = valid && record(crate::index(x)).is_some())?;
             if !valid {
                 return None;
             }
         }
     }
-    let mut work = Vec::new_in(alloc);
+    let mut work = guard_vec(cap::Vec::new(), scratch);
     for b in 0..v.blocks() {
         if *live.get(b)? != 0 {
             work.push(b);
@@ -480,7 +481,7 @@ fn layout<A: Allocator + Copy>(
     }
     while let Some(b) = work.pop() {
         for &pred in cfg.preds(u32::try_from(b).ok()?) {
-            let a = pred as usize;
+            let a = crate::index(pred);
             let source = *live.get(b)?;
             let dest = live.get_mut(a)?;
             let add = source & !*kill.get(a)? & !*dest;
@@ -492,12 +493,12 @@ fn layout<A: Allocator + Copy>(
     }
 
     let own = v.sig(SigId(v.head.sig)).params;
-    let mut params = own.to_vec_in(alloc);
-    let mut ways = Vec::new_in(alloc);
-    let mut bound = filled(own.len(), false, &alloc);
-    for &block in &p.targets {
-        let mut used = filled(params.len(), false, &alloc);
-        let mut args = Vec::new_in(alloc);
+    let mut params = guard_vec(with alloc = scratch { cap::Vec::from_slice(own) }, scratch);
+    let mut ways = guard_vec(cap::Vec::new(), scratch);
+    let mut bound = guard_filled(own.len(), false, scratch);
+    for &block in p.targets.iter() {
+        let mut used = guard_filled(params.len(), false, scratch);
+        let mut args = guard_vec(cap::Vec::new(), scratch);
         let mask = *live.get(block)?;
         let mine = candidates.iter().enumerate().filter_map(|(k, &x)| {
             (mask & (1u64 << k) != 0).then_some(x)
@@ -537,15 +538,15 @@ fn layout<A: Allocator + Copy>(
             args.push((x, j));
         }
         bound.resize(params.len(), false);
-        for &(_, j) in &args {
+        for &(_, j) in args.iter() {
             *bound.get_mut(j)? = true;
         }
         ways.push(Way { block, live: args.len() - count, args });
     }
     let selector = ways.len() > 1;
     if !fits(&params, selector, opts) {
-        let mut renumber = filled(params.len(), 0usize, &alloc);
-        let mut kept = Vec::new_in(alloc);
+        let mut renumber = guard_filled(params.len(), 0usize, scratch);
+        let mut kept = guard_vec(cap::Vec::new(), scratch);
         for (j, &param) in params.iter().enumerate() {
             if *bound.get(j)? {
                 *renumber.get_mut(j)? = kept.len();
@@ -555,8 +556,8 @@ fn layout<A: Allocator + Copy>(
         if !fits(&kept, selector, opts) {
             return None;
         }
-        for way in &mut ways {
-            for (_, j) in &mut way.args {
+        for way in ways.iter_mut() {
+            for (_, j) in way.args.iter_mut() {
                 *j = *renumber.get(*j)?;
             }
         }
@@ -574,20 +575,22 @@ const INVALID_LAYOUT: SimplifyError = SimplifyError::Refused {
 };
 
 fn column_index(index: usize) -> Result<u32, SimplifyError> {
-    u32::try_from(index).map_err(|_| INVALID_LAYOUT)
+    let Ok(index) = u32::try_from(index) else { return Err(INVALID_LAYOUT) };
+    Ok(index)
 }
 
 // Preserve table indices (including self calls with the original signature),
 // but rebuild all instruction columns and the packed extra stream together.
-fn shell<A: Allocator + Copy>(v: View<'_>, layout: &Layout<A>, alloc: A) -> Result<Func<A>, SimplifyError> {
+fn shell<A: Allocator + Copy>(v: View<'_>, layout: &Layout<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut f = View {
         ops: &[], flags: &[], tys: &[], data: &[], attrs: &[], locs: &[], extra: &[],
         block_starts: &[], block_kinds: &[], ..v
     }.to_func_in(alloc);
-    let sig = *v.sigs.get(v.head.sig as usize).ok_or(INVALID_LAYOUT)?;
+    let sig = *v.sigs.get(crate::index(v.head.sig)).ok_or(INVALID_LAYOUT)?;
+    let Ok(params) = u16::try_from(layout.params.len()) else { return Err(INVALID_LAYOUT) };
     f.sigs.push(SigRec {
         first: column_index(f.sig_params.len())?,
-        params: u16::try_from(layout.params.len()).map_err(|_| INVALID_LAYOUT)?,
+        params,
         ..sig
     });
     f.sig_params.extend_from_slice(&layout.params);
@@ -621,7 +624,7 @@ fn extra<A: Allocator>(f: &mut Func<A>, op: Op, ty: Ty, words: &[u32]) -> Result
 fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> Result<u32, SimplifyError> {
     if ty.is_vector() || ty == Ty::F64 {
         let op = if ty.is_vector() { Op::Vconst } else { Op::FconstWide };
-        extra(f, op, ty, [0; 4].get(..ty.const_words() as usize).ok_or(INVALID_LAYOUT)?)
+        extra(f, op, ty, [0; 4].get(..crate::index(ty.const_words())).ok_or(INVALID_LAYOUT)?)
     } else {
         let op = if ty.is_float() { Op::Fconst } else if ty.is_ptr() { Op::Null } else { Op::Iconst };
         emit(f, op, ty, 0)
@@ -629,13 +632,15 @@ fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> Result<u32, SimplifyError> {
 }
 
 fn fast_half<A: Allocator + Copy>(
-    v: View<'_>, p: &Partition<A>, layout: &Layout<A>, sym: u32, alloc: A,
+    v: View<'_>, p: &Partition<'_>, layout: &Layout<'_>, sym: u32, alloc: A,
 ) -> Result<(Func<A>, RefId), SimplifyError> {
+    let arena = Erased::new(&alloc);
+    let scratch = arena.handle();
     let mut f = shell(v, layout, alloc)?;
     let slow_ref = RefId(column_index(f.refs.len())?);
-    f.refs.push(RefRec { place: sym, kind: RefKind::Func as u32 });
+    f.refs.push(RefRec { place: sym, kind: RefKind::Func.to_word() });
     let sig = column_index(v.sigs.len())?;
-    let mut blocks = filled(v.blocks(), NONE, &alloc);
+    let mut blocks = guard_filled(v.blocks(), NONE, scratch);
     let mut next = 0u32;
     for b in 0..v.blocks() {
         if *p.keep.get(b).ok_or(INVALID_LAYOUT)? || p.targets.binary_search(&b).is_ok() {
@@ -643,7 +648,7 @@ fn fast_half<A: Allocator + Copy>(
             next = next.checked_add(1).ok_or(INVALID_LAYOUT)?;
         }
     }
-    let mut values = filled(v.len(), NONE, &alloc);
+    let mut values = guard_filled(v.len(), NONE, scratch);
     let mut fixups = OwnVec::new_in(alloc);
     for b in 0..v.blocks() {
         if *blocks.get(b).ok_or(INVALID_LAYOUT)? == NONE {
@@ -661,15 +666,17 @@ fn fast_half<A: Allocator + Copy>(
         if *p.keep.get(b).ok_or(INVALID_LAYOUT)? {
             continue;
         }
-        let ti = p.targets.binary_search(&b).map_err(|_| SimplifyError::Refused {
-            inst: v.terminator(block), what: "a fast path exit without a target",
-        })?;
+        let Ok(ti) = p.targets.binary_search(&b) else {
+            return Err(SimplifyError::Refused {
+                inst: v.terminator(block), what: "a fast path exit without a target",
+            });
+        };
         let way = layout.ways.get(ti).ok_or(SimplifyError::Refused {
             inst: v.terminator(block), what: "a fast path exit without an argument layout",
         })?;
         // Values can be defined later in layout order. Defer those
         // operands until the final map is complete, just like copied edges.
-        let mut args = Vec::new_in(alloc);
+        let mut args = guard_vec(cap::Vec::new(), scratch);
         let own = v.sig(SigId(v.head.sig)).params;
         for (j, &param) in layout.params.iter().enumerate() {
             let arg = if layout.ways.len() > 1 && j + 1 == layout.params.len() {
@@ -685,7 +692,7 @@ fn fast_half<A: Allocator + Copy>(
         }
         let start = column_index(f.extra.len())?;
         f.extra.extend_from_slice(&[slow_ref.0, sig, column_index(args.len())?]);
-        for arg in args {
+        for &arg in args.iter() {
             push_emit_val(&mut f, arg, &mut fixups);
         }
         emit(&mut f, Op::TailCall, Ty::NONE, start)?;
@@ -699,7 +706,7 @@ fn fast_half<A: Allocator + Copy>(
     Ok((fast, slow_ref))
 }
 
-fn target<A: Allocator>(f: &mut Func<A>, way: &Way<A>, blocks: &[u32]) -> Result<(), SimplifyError> {
+fn target<A: Allocator>(f: &mut Func<A>, way: &Way<'_>, blocks: &[u32]) -> Result<(), SimplifyError> {
     f.extra.push(*blocks.get(way.block).ok_or(INVALID_LAYOUT)?);
     let args = way.args.get(way.live..).ok_or(INVALID_LAYOUT)?;
     f.extra.push(column_index(args.len())?);
@@ -709,7 +716,7 @@ fn target<A: Allocator>(f: &mut Func<A>, way: &Way<A>, blocks: &[u32]) -> Result
     Ok(())
 }
 
-fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<A>, blocks: &[u32], pads: bool) -> Result<(), SimplifyError> {
+fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<'_>, blocks: &[u32], pads: bool) -> Result<(), SimplifyError> {
     let n = layout.ways.len();
     let dest = |f: &mut Func<A>, i: usize| -> Result<(), SimplifyError> {
         if pads {
@@ -728,7 +735,7 @@ fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<A>, blocks: &[u32], p
         if n == 2 {
             // Blaze Br takes i1, while the ABI selector is i32.
             let one = emit(f, Op::Iconst, Ty::I32, 1)?;
-            let cond = extra(f, Op::Icmp, Ty::I1, &[IntCond::Eq as u32, selector, one])?;
+            let cond = extra(f, Op::Icmp, Ty::I1, &[IntCond::Eq.word(), selector, one])?;
             let start = column_index(f.extra.len())?;
             f.extra.push(cond);
             dest(f, 1)?;
@@ -751,18 +758,20 @@ fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<A>, blocks: &[u32], p
 }
 
 fn slow_half<A: Allocator + Copy>(
-    v: View<'_>, p: &Partition<A>, layout: &Layout<A>, alloc: A,
+    v: View<'_>, p: &Partition<'_>, layout: &Layout<'_>, alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    let arena = Erased::new(&alloc);
+    let scratch = arena.handle();
     let mut f = shell(v, layout, alloc)?;
     f.head.sig = column_index(v.sigs.len())?;
     f.head.attrs = FnAttrs(v.head.attrs).with_inline(Inline::Never).0;
     begin(&mut f, BlockKind::Normal)?;
-    for param in &layout.params {
+    for param in layout.params.iter() {
         emit(&mut f, Op::Param, Ty(param.ty), 0)?;
     }
-    let mut values = filled(v.len(), NONE, &alloc);
+    let mut values = guard_filled(v.len(), NONE, scratch);
     let mut fixups = OwnVec::new_in(alloc);
-    for &x in &layout.rematerialize {
+    for &x in layout.rematerialize.iter() {
         let mapped = copy_remapped_with_fixups(&v, x, &values, None, &mut f, &mut fixups);
         *values.get_mut(x).ok_or(INVALID_LAYOUT)? = mapped;
     }
@@ -770,14 +779,14 @@ fn slow_half<A: Allocator + Copy>(
     // Direct substitution works unless a loop redefines the value or two
     // ways pack it differently. In those cases use a private slot, subsequently
     // promoted to SSA by scalar_replace.
-    let mut addr = filled(v.len(), NONE, &alloc);
+    let mut addr = guard_filled(v.len(), NONE, scratch);
     let mut spills = false;
-    for way in &layout.ways {
+    for way in layout.ways.iter() {
         for &(x, j) in way.args.get(..way.live).ok_or(INVALID_LAYOUT)? {
             if *addr.get(x).ok_or(INVALID_LAYOUT)? != NONE {
                 continue;
             }
-            let home = *layout.home.get(x).ok_or(INVALID_LAYOUT)? as usize;
+            let home = crate::index(*layout.home.get(x).ok_or(INVALID_LAYOUT)?);
             let value = values.get_mut(x).ok_or(INVALID_LAYOUT)?;
             let param = column_index(j)?;
             if !*p.rest.get(home).ok_or(INVALID_LAYOUT)? && (*value == NONE || *value == param) {
@@ -786,10 +795,11 @@ fn slow_half<A: Allocator + Copy>(
                 spills = true;
                 let size = crate::arith::ceil_div_u32(Ty(*v.tys.get(x).ok_or(INVALID_LAYOUT)?).bits(v.head.ptr_bits), 8);
                 let slot = column_index(f.slots.len())?;
+                let Ok(align) = u8::try_from(size.trailing_zeros()) else { return Err(INVALID_LAYOUT) };
                 f.slots.push(SlotRec {
                     size,
-                    align: u8::try_from(size.trailing_zeros()).map_err(|_| INVALID_LAYOUT)?,
-                    kind: SlotKind::Temp as u8,
+                    align,
+                    kind: SlotKind::Temp.to_byte(),
                     pad: [0; 2],
                 });
                 *addr.get_mut(x).ok_or(INVALID_LAYOUT)? = emit(&mut f, Op::SlotAddr, Ty::PTR, slot)?;
@@ -802,7 +812,7 @@ fn slow_half<A: Allocator + Copy>(
     } else {
         1
     };
-    let mut blocks = filled(v.blocks(), NONE, &alloc);
+    let mut blocks = guard_filled(v.blocks(), NONE, scratch);
     for b in 0..v.blocks() {
         if *p.rest.get(b).ok_or(INVALID_LAYOUT)? {
             *blocks.get_mut(b).ok_or(INVALID_LAYOUT)? = next;
@@ -815,7 +825,7 @@ fn slow_half<A: Allocator + Copy>(
         dispatch(&mut f, layout, &blocks, true)?;
     }
     if spills {
-        for way in &layout.ways {
+        for way in layout.ways.iter() {
             if pads {
                 begin(&mut f, v.block_kind(Block(column_index(way.block)?)))?;
             }
@@ -871,7 +881,7 @@ fn slow_half<A: Allocator + Copy>(
                 let mut result = Ok(());
                 v.try_each_value(i, |x| {
                     if result.is_ok() {
-                        result = reload(x as usize);
+                        result = reload(crate::index(x));
                     }
                 }).ok_or(INVALID_LAYOUT)?;
                 result?;
@@ -904,7 +914,7 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
     // The public input is a raw view. The CFG and dense value maps below
     // require valid edges, operand indices and matching entry parameters.
     let view = verify_in(view, alloc).map_err(SimplifyError::Verify)?.view();
-    if view.refs.len() >= NONE as usize || view.sigs.len() >= NONE as usize {
+    if view.refs.len() >= crate::index(NONE) || view.sigs.len() >= crate::index(NONE) {
         return Ok(None);
     }
     let sig = view.sig(SigId(view.head.sig));
@@ -932,8 +942,10 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
     if !cfg.dom_settled {
         return Err(SimplifyError::Refused { inst: 0, what: "incomplete fast path dominator analysis" });
     }
-    let Some(p) = partition(view, &cfg, opts, alloc) else { return Ok(None) };
-    let Some(layout) = layout(view, &cfg, &p, opts, alloc) else { return Ok(None) };
+    let arena = Erased::new(&alloc);
+    let scratch = arena.handle();
+    let Some(p) = partition(view, &cfg, opts, scratch) else { return Ok(None) };
+    let Some(layout) = layout(view, &cfg, &p, opts, scratch) else { return Ok(None) };
     let (fast, slow_ref) = fast_half(view, &p, &layout, slow_ref_sym, alloc)?;
     let slow = slow_half(view, &p, &layout, alloc)?;
     Ok(Some(FastpathSplit { fast, slow, slow_ref, stats: p.stats }))
@@ -964,6 +976,8 @@ fn slow_identity<A: Allocator + Copy>(
 pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     bodies: &mut OwnVec<OptimizedBody<A>, A>, opts: FastpathOpts, alloc: A,
 ) -> Result<FastpathModuleResult<A>, SimplifyError> {
+    let arena = Erased::new(&alloc);
+    let scratch = arena.handle();
     let orig_len = bodies.len();
     let mut ids = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(orig_len) });
     for body in bodies.iter() {
@@ -978,15 +992,15 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let v = parent.func.view();
         let mut sym = 0;
         for rec in v.refs {
-            if rec.kind == RefKind::Func as u32 {
+            if rec.kind == RefKind::Func.to_word() {
                 sym = sym.max(rec.place.saturating_add(1));
             }
         }
         if sym == NONE {
             // Sparse symbol numbers may already include u32::MAX.
-            let mut used = filled(v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?, false, &alloc);
+            let mut used = guard_filled(v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?, false, scratch);
             for rec in v.refs {
-                if let Some(bit) = used.get_mut(rec.place as usize) {
+                if let Some(bit) = used.get_mut(crate::index(rec.place)) {
                     *bit = true;
                 }
             }
@@ -1000,7 +1014,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let slow_ref = split.slow_ref;
         let mut imported_refs = Vec::with_capacity_in(v.refs.len(), alloc);
         for (j, &rec) in v.refs.iter().enumerate() {
-            if rec.kind != RefKind::Data as u32 {
+            if rec.kind != RefKind::Data.to_word() {
                 let caller_ref = RefId(column_index(j)?);
                 imported_refs.push(ImportedRef {
                     caller_ref, source_body: parent_id, source_ref: caller_ref, rec,

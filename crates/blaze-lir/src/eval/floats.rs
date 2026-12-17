@@ -37,7 +37,7 @@ pub fn agree(ty: Ty, ptr_bits: u32, reference: Val, other: Val) -> bool {
     })
 }
 
-impl<A: Allocator + Clone> Run<'_, A> {
+impl<A: Allocator + Clone> Run<'_, '_, A> {
     /// A scalar float operand: its bits and its type.
     fn floats(&self, inst: usize, op: Op, value: Value) -> Result<(u128, Ty), EvalError> {
         let ty = self.view.ty(value);

@@ -38,7 +38,7 @@ fn crc32_step(mut acc: u32, data: u64, bits: u32, poly: u32) -> u32 {
     acc
 }
 
-impl<A: Allocator + Clone> Run<'_, A> {
+impl<A: Allocator + Clone> Run<'_, '_, A> {
     /// Target intrinsic `inst`: one of [`NO_EFFECT`] does nothing and gives no value;
     /// AArch64 `FEAT_CRC32` intrinsics (`blaze.a64.crc32{,c}{b,x}`) execute exact ARM ARM
     /// reflected CRC-32 semantics; any other name is refused.
@@ -98,8 +98,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 32 => u128::from(u32::MAX),
                 _ => u128::from(u64::MAX),
             };
-            let data = u64::try_from(data_raw & data_mask)
-                .map_err(|_| self.refuse(inst, "CRC input beyond u64"))?;
+            let Ok(data) = u64::try_from(data_raw & data_mask) else {
+                return Err(self.refuse(inst, "CRC input beyond u64"));
+            };
             let res = crc32_step(acc, data, bits, poly);
             return Ok(Ok(Some(Val::Int(u128::from(res)))));
         }

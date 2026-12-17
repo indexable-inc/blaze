@@ -59,7 +59,8 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
+use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
     Block, Func, Op, Ty, View,
@@ -137,11 +138,13 @@ impl fmt::Display for LoopEntryError {
 impl core::error::Error for LoopEntryError {}
 
 fn index(value: u32) -> Result<usize, LoopEntryError> {
-    usize::try_from(value).map_err(|_| LoopEntryError::TooLarge)
+    let Ok(value) = usize::try_from(value) else { return Err(LoopEntryError::TooLarge) };
+    Ok(value)
 }
 
 fn number(index: usize) -> Result<u32, LoopEntryError> {
-    u32::try_from(index).map_err(|_| LoopEntryError::TooLarge)
+    let Ok(value) = u32::try_from(index) else { return Err(LoopEntryError::TooLarge) };
+    Ok(value)
 }
 
 fn read<T: Copy>(column: &[T], index: usize) -> Result<T, LoopEntryError> {
@@ -178,6 +181,8 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     plant: Plant,
     alloc: A,
 ) -> Result<Func<A>, LoopEntryError> {
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
     let plant = if cfg!(test) { plant } else { Plant::None };
     let blocks = view.blocks();
     let h = header.index();
@@ -188,24 +193,24 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     if own.bits & SigRec::VARIADIC != 0 {
         return Err(LoopEntryError::Variadic);
     }
-    let params = u16::try_from(live.len()).map_err(|_| LoopEntryError::TooLarge)?;
+    let Ok(params) = u16::try_from(live.len()) else { return Err(LoopEntryError::TooLarge) };
     let values = view.len();
     let limit = index(NONE)?;
     if values.checked_add(view.slots.len()).map_or(true, |it| it >= limit) {
         return Err(LoopEntryError::TooLarge);
     }
-    let mut def_block = block_of(&view, &alloc)?;
-    let region = reach(&view, header.0, &alloc)?;
+    let mut def_block = block_of(&view, grant)?;
+    let region = reach(&view, header.0, grant)?;
     if read(&region, 0)? {
         return Err(LoopEntryError::EntryReached { header: header.0 });
     }
-    let rows = rows(&view, live, &alloc)?;
+    let rows = rows(&view, live, grant)?;
     let word = Ty::int(view.head.ptr_bits).ok_or(LoopEntryError::TooLarge)?;
     let header_params = view.params(header);
     // Per value: listed, and whether its definition is copied (then it is demoted, unless it
     // is a parameter of the header, which the head's `jump` passes).
-    let mut listed = filled(values, false, &alloc);
-    let mut demoted = filled(values, false, &alloc);
+    let mut listed = guard_filled(values, false, grant);
+    let mut demoted = guard_filled(values, false, grant);
     for row in rows.iter() {
         if let Row::Value(v) = *row {
             let at = index(v)?;
@@ -218,7 +223,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     }
     // A verified normal return block has exactly one incoming edge. Its first
     // instruction can therefore spill the result without touching unwind or label paths.
-    let mut normal_result = filled(blocks, NONE, &alloc);
+    let mut normal_result = guard_filled(blocks, NONE, grant);
     for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
         let at = view.terminator(Block(number(b)?));
         let op = view.op(at);
@@ -254,13 +259,13 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     func.variables.clear();
     // The slots: the function's own but those the fast frame keeps (listed), then one a
     // demoted value.
-    let mut kept = filled(view.slots.len(), false, &alloc);
+    let mut kept = guard_filled(view.slots.len(), false, grant);
     for row in rows.iter() {
         if let Row::Slot(s) = *row {
             write(&mut kept, index(s)?, true)?;
         }
     }
-    let mut slot_row = filled(view.slots.len(), NONE, &alloc);
+    let mut slot_row = guard_filled(view.slots.len(), NONE, grant);
     for (slot, rec) in view.slots.iter().enumerate() {
         if !read(&kept, slot)? {
             write(&mut slot_row, slot, number(func.slots.len())?)?;
@@ -276,7 +281,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         }
     }
     // The signature: a word a row, the function's returns.
-    let first = u32::try_from(func.sig_params.len()).map_err(|_| LoopEntryError::TooLarge)?;
+    let Ok(first) = u32::try_from(func.sig_params.len()) else { return Err(LoopEntryError::TooLarge) };
     let word_param = ParamRec { facts: 0, ty: word.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
     for _ in 0..rows.len() {
         func.sig_params.push(word_param);
@@ -286,11 +291,11 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     let returns = view.sig_params.get(rets_at..end).ok_or(LoopEntryError::TooLarge)?;
     func.sig_params.extend_from_slice(returns);
     number(func.sig_params.len())?;
-    func.head.sig = u32::try_from(func.sigs.len()).map_err(|_| LoopEntryError::TooLarge)?;
+    func.head.sig = number(func.sigs.len())?;
     func.sigs.push(SigRec { first, params, rets: own.rets, conv: own.conv, bits: 0, pad: [0; 2] });
 
     // Block 0 is the head; then the blocks reached from the header, in the function's order.
-    let mut block_map = filled(blocks, NONE, &alloc);
+    let mut block_map = guard_filled(blocks, NONE, grant);
     let mut tail = 1u32;
     for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
         write(&mut block_map, b, tail)?;
@@ -300,22 +305,22 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         view,
         plant,
         func,
-        map: filled(values, NONE, &alloc),
+        map: guard_filled(values, NONE, grant),
         block_map,
         slot_row,
-        slot_ptr: filled(view.slots.len(), NONE, &alloc),
+        slot_ptr: guard_filled(view.slots.len(), NONE, grant),
         demoted,
-        demote_addr: filled(values, NONE, &alloc),
+        demote_addr: guard_filled(values, NONE, grant),
         def_block,
         current: NONE,
-        fetched: filled(values, NONE, &alloc),
-        fetched_in: filled(values, NONE, &alloc),
-        fixups: Vec::new_in(alloc),
+        fetched: guard_filled(values, NONE, grant),
+        fetched_in: guard_filled(values, NONE, grant),
+        fixups: scratch_vec(0, grant),
     };
 
     // ---- the head ----
     e.begin(BlockKind::Normal)?;
-    let mut words = Vec::with_capacity_in(rows.len(), alloc);
+    let mut words = scratch_vec(rows.len(), grant);
     for _ in 0..rows.len() {
         words.push(e.raw(Op::Param, 0, word, 0, 0, 0)?);
     }
@@ -343,7 +348,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         }
     }
     // The header's parameters: the head's value of each listed one, `uninit` for another.
-    let mut args = Vec::with_capacity_in(header_params.len(), alloc);
+    let mut args = scratch_vec(header_params.len(), grant);
     for at in header_params.start..header_params.end {
         let arg = match read(&listed, at)? {
             true => read(&e.map, at)?,
@@ -415,14 +420,10 @@ enum Row {
     Slot(u32),
 }
 
-fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
-    Vec::from_elem_in(item, len, *alloc)
-}
-
 /// The keys read into rows: sorted, each once, each a value of a type with a word or a slot.
-fn rows<A: Allocator + Copy>(view: &View<'_>, live: &[LiveKey], alloc: &A) -> Result<Vec<Row, A>, LoopEntryError> {
+fn rows<'a>(view: &View<'_>, live: &[LiveKey], grant: Alloc<'a>) -> Result<GuardedVec<'a, Row>, LoopEntryError> {
     let values = view.len();
-    let mut rows = Vec::with_capacity_in(live.len(), *alloc);
+    let mut rows = scratch_vec(live.len(), grant);
     let mut last: Option<u32> = None;
     for &LiveKey(key) in live {
         if last.is_some_and(|it| it >= key) {
@@ -476,8 +477,8 @@ fn word_form(ty: Ty, ptr_bits: u32) -> Option<WordForm> {
 }
 
 /// Per instruction, its block.
-fn block_of<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Result<Vec<u32, A>, LoopEntryError> {
-    let mut of = filled(view.len(), NONE, alloc);
+fn block_of<'a>(view: &View<'_>, grant: Alloc<'a>) -> Result<GuardedVec<'a, u32>, LoopEntryError> {
+    let mut of = guard_filled(view.len(), NONE, grant);
     for b in 0..view.blocks() {
         for at in view.block(Block(number(b)?)) {
             write(&mut of, at, number(b)?)?;
@@ -519,9 +520,9 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32) -> Result<(), L
 }
 
 /// The blocks reached from `from`, itself included.
-fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Result<Vec<bool, A>, LoopEntryError> {
-    let mut seen = filled(view.blocks(), false, alloc);
-    let mut work = Vec::new_in(*alloc);
+fn reach<'a>(view: &View<'_>, from: u32, grant: Alloc<'a>) -> Result<GuardedVec<'a, bool>, LoopEntryError> {
+    let mut seen = guard_filled(view.blocks(), false, grant);
+    let mut work = scratch_vec(0, grant);
     write(&mut seen, index(from)?, true)?;
     work.push(from);
     while let Some(b) = work.pop() {
@@ -541,34 +542,34 @@ fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Result<V
     Ok(seen)
 }
 
-struct Emit<'v, A: Allocator + Copy> {
+struct Emit<'v, 'a, A: Allocator + Copy> {
     view: View<'v>,
     plant: Plant,
     func: Func<A>,
     /// Per value of the function: its value here, [`NONE`] if nothing made it yet.
-    map: Vec<u32, A>,
+    map: GuardedVec<'a, u32>,
     /// Per block of the function: its block here, [`NONE`] if it is not copied.
-    block_map: Vec<u32, A>,
+    block_map: GuardedVec<'a, u32>,
     /// Per slot of the function: its row here, [`NONE`] for one the fast frame keeps.
-    slot_row: Vec<u32, A>,
+    slot_row: GuardedVec<'a, u32>,
     /// Per slot of the function the fast frame keeps: the head's pointer to it.
-    slot_ptr: Vec<u32, A>,
-    demoted: Vec<bool, A>,
+    slot_ptr: GuardedVec<'a, u32>,
+    demoted: GuardedVec<'a, bool>,
     /// Per demoted value: the head's address of its slot.
-    demote_addr: Vec<u32, A>,
+    demote_addr: GuardedVec<'a, u32>,
     /// Per demoted value: its defining block (a terminator's normal successor).
-    def_block: Vec<u32, A>,
+    def_block: GuardedVec<'a, u32>,
     /// The function's block being copied.
     current: u32,
     /// Per demoted value: its load in the block `fetched_in` names.
-    fetched: Vec<u32, A>,
-    fetched_in: Vec<u32, A>,
+    fetched: GuardedVec<'a, u32>,
+    fetched_in: GuardedVec<'a, u32>,
     /// The places that hold a value of the function, to be its value here once every block
     /// is copied: an index of `data` if the flag is set, else of `extra`.
-    fixups: Vec<(u32, bool), A>,
+    fixups: GuardedVec<'a, (u32, bool)>,
 }
 
-impl<A: Allocator + Copy> Emit<'_, A> {
+impl<A: Allocator + Copy> Emit<'_, '_, A> {
     fn begin(&mut self, kind: BlockKind) -> Result<(), LoopEntryError> {
         self.func.block_starts.push(number(self.func.ops.len())?);
         self.func.block_kinds.push(kind.to_byte());
@@ -626,9 +627,9 @@ impl<A: Allocator + Copy> Emit<'_, A> {
             true => 1,
             false => crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8),
         };
-        let row = u32::try_from(self.func.slots.len()).map_err(|_| LoopEntryError::TooLarge)?;
-        let align = u8::try_from(bytes.trailing_zeros()).map_err(|_| LoopEntryError::TooLarge)?;
-        self.func.slots.push(SlotRec { size: bytes, align, kind: SlotKind::Temp as u8, pad: [0; 2] });
+        let Ok(row) = u32::try_from(self.func.slots.len()) else { return Err(LoopEntryError::TooLarge) };
+        let Ok(align) = u8::try_from(bytes.trailing_zeros()) else { return Err(LoopEntryError::TooLarge) };
+        self.func.slots.push(SlotRec { size: bytes, align, kind: SlotKind::Temp.to_byte(), pad: [0; 2] });
         self.push(Op::SlotAddr, Ty::PTR, &[row])
     }
 
@@ -767,12 +768,12 @@ impl<A: Allocator + Copy> Emit<'_, A> {
     }
 }
 
-struct LoopRewrite<'e, 'v, A: Allocator + Copy> {
-    emit: &'e mut Emit<'v, A>,
+struct LoopRewrite<'e, 'v, 'a, A: Allocator + Copy> {
+    emit: &'e mut Emit<'v, 'a, A>,
     inst: usize,
 }
 
-impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
+impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, '_, A> {
     type Error = LoopEntryError;
 
     fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {

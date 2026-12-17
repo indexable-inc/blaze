@@ -889,14 +889,17 @@ fn scan_inner<F: EffectFacts>(
         .saturating_add(body.asm_outputs.len())
         .saturating_mul(128);
     let slot_count = locals.checked_add(1).ok_or(Exit::LIMIT)?;
-    let places = guard(
-        Vec::try_from_elem(None, body.places.len()).map_err(|_| Exit::LIMIT)?,
-        alloc,
-    );
+    let Ok(places) = Vec::try_from_elem(None, body.places.len()) else {
+        return Err(Exit::LIMIT);
+    };
+    let places = guard(places, alloc);
+    let Ok(slots) = Vec::try_with_capacity(slot_count) else {
+        return Err(Exit::LIMIT);
+    };
     let mut w = guard(Walker {
         body,
         facts,
-        slots: Vec::try_with_capacity(slot_count).map_err(|_| Exit::LIMIT)?,
+        slots,
         external: locals,
         remaining: budget,
         places: LinearGuard::dismiss(places),
@@ -948,9 +951,14 @@ fn scan_inner<F: EffectFacts>(
     w.settle(&cfg.reachable)?;
 
     let mut drops = w.drops.iter().copied();
-    let mut via_slots = guard(Vec::try_from_elem(None, hops.len()).map_err(|_| Exit::LIMIT)?, alloc);
+    let Ok(via_slots) = Vec::try_from_elem(None, hops.len()) else {
+        return Err(Exit::LIMIT);
+    };
+    let mut via_slots = guard(via_slots, alloc);
     let roots = hops.len().checked_add(1).ok_or(Exit::LIMIT)?;
-    let latest = Vec::try_from_elem(0usize, roots).map_err(|_| Exit::LIMIT)?;
+    let Ok(latest) = Vec::try_from_elem(0usize, roots) else {
+        return Err(Exit::LIMIT);
+    };
     let mut subs = guard(SubBuf {
         remaining: budget,
         rows: Vec::new(),
@@ -1119,7 +1127,9 @@ fn call_events<F: EffectFacts>(
     let explicit = operands(w.body, args.explicit)?.zip(0u32..).map(|(op, i)| (op, Some(i)));
     for (index, (op, explicit_arg)) in contextual.chain(explicit).enumerate() {
         operand_events(w, op, at, out)?;
-        let param = Cast::<usize, u32>::narrow(index).map_err(|_| Exit::LIMIT)?;
+        let Ok(param) = Cast::<usize, u32>::narrow(index) else {
+            return Err(Exit::LIMIT);
+        };
         if needs_subs {
             for offset in offsets.clone() {
                 let arg = param.checked_add(offset).ok_or(Exit::LIMIT)?;
@@ -1174,9 +1184,12 @@ fn record_target<I: Copy, E>(
 ) -> Result<(), ScanError<E>> using alloc: Alloc<'_> {
     match target {
         Target::Body(i) | Target::Allocator(i) => {
-            let subs_start =
-                Cast::<usize, u32>::narrow(out.subs.len()).map_err(|_| ScanError::TooManySubs)?;
-            let count = Cast::<usize, u32>::narrow(arg_subs.len()).map_err(|_| ScanError::TooManySubs)?;
+            let Ok(subs_start) = Cast::<usize, u32>::narrow(out.subs.len()) else {
+                return Err(ScanError::TooManySubs);
+            };
+            let Ok(count) = Cast::<usize, u32>::narrow(arg_subs.len()) else {
+                return Err(ScanError::TooManySubs);
+            };
             let subs_end = subs_start.checked_add(count).ok_or(ScanError::TooManySubs)?;
             out.subs.extend_from_slice(arg_subs);
             let allocator = matches!(target, Target::Allocator(_));
@@ -1440,8 +1453,13 @@ fn compute_reachable<F: EffectFacts>(
     ssa: &[Option<Option<Value>>],
 ) -> Step<Reachable, F> using alloc: Alloc<'_> {
     let blocks = body.blocks.len();
-    let reachable = guard(Vec::try_from_elem(false, blocks).map_err(|_| Exit::LIMIT)?, alloc);
-    let selected = Vec::try_from_elem(None, blocks).map_err(|_| Exit::LIMIT)?;
+    let Ok(reachable) = Vec::try_from_elem(false, blocks) else {
+        return Err(Exit::LIMIT);
+    };
+    let reachable = guard(reachable, alloc);
+    let Ok(selected) = Vec::try_from_elem(None, blocks) else {
+        return Err(Exit::LIMIT);
+    };
     let mut cfg = guard(Reachable {
         reachable: LinearGuard::dismiss(reachable),
         selected,
@@ -1545,8 +1563,13 @@ fn first_cycle<F: EffectFacts>(
 ) -> Step<Option<Span>, F> using alloc: Alloc<'_> {
     // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
     let blocks = body.blocks.len();
-    let mut color = guard(Vec::try_from_elem(0u8, blocks).map_err(|_| Exit::LIMIT)?, alloc);
-    let table = Vec::<Vec<usize>>::try_with_capacity(blocks).map_err(|_| Exit::LIMIT)?;
+    let Ok(color) = Vec::try_from_elem(0u8, blocks) else {
+        return Err(Exit::LIMIT);
+    };
+    let mut color = guard(color, alloc);
+    let Ok(table) = Vec::<Vec<usize>>::try_with_capacity(blocks) else {
+        return Err(Exit::LIMIT);
+    };
     let mut succs = LinearGuard::new(table, |v| {
         v.drop_with_alloc_elems(alloc);
     });
@@ -1620,7 +1643,10 @@ fn build_ssa_consts<F: EffectFacts>(
     body: AirBodyView<'_>,
 ) -> Step<Vec<Option<Option<Value>>>, F> using alloc: Alloc<'_> {
     let locals = body.locals.len();
-    let mut defs = guard(Vec::try_from_elem(None, locals).map_err(|_| Exit::LIMIT)?, alloc);
+    let Ok(defs) = Vec::try_from_elem(None, locals) else {
+        return Err(Exit::LIMIT);
+    };
+    let mut defs = guard(defs, alloc);
     // Parameters are caller-provided, never constant.
     for (local, slot) in body.locals.iter().zip(defs.iter_mut()) {
         if matches!(local.kind, LocalKind::Param(_)) {

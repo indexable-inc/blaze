@@ -25,7 +25,8 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, Vec};
+use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
@@ -33,7 +34,7 @@ use crate::{
     simplify::{
         SimplifyError,
         dce::{
-            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
+            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups,
             incoming, push_emit_val,
         },
     },
@@ -184,7 +185,9 @@ pub fn defunctionalize<A: Allocator + Copy>(
     }
 
     let mut stats = DefuncStats::default();
-    let mut by_inst = filled(view.len(), usize::MAX, &alloc);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut by_inst = guard_filled(view.len(), usize::MAX, grant);
     let mut invalid = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for (index, site) in sites.iter().enumerate() {
         // The first occurrence wins even if its proof is invalid.
@@ -199,9 +202,9 @@ pub fn defunctionalize<A: Allocator + Copy>(
         stats.sites_analyzed = stats.sites_analyzed.saturating_add(1);
     }
 
-    let mut arm_by_ref = filled(view.refs.len(), (NONE, NONE), &alloc);
-    let mut plans = Vec::new_in(alloc);
-    let mut blk_map = Vec::with_capacity_in(view.blocks(), alloc);
+    let mut arm_by_ref = guard_filled(view.refs.len(), (NONE, NONE), grant);
+    let mut plans = scratch_vec(0, grant);
+    let mut blk_map = scratch_vec(view.blocks(), grant);
     let mut next = 0u32;
     for b in 0..view.blocks() {
         blk_map.push(next);
@@ -214,7 +217,7 @@ pub fn defunctionalize<A: Allocator + Copy>(
             })?) else {
                 continue;
             };
-            let Some(plan) = plan_site(&view, site, &mut arm_by_ref, alloc) else {
+            let Some(plan) = plan_site(&view, site, &mut arm_by_ref, grant) else {
                 continue;
             };
             let count = u32_of(plan.cands.len());
@@ -242,7 +245,7 @@ pub fn defunctionalize<A: Allocator + Copy>(
     if stats.sites_defunctionalized != 0 {
         func = emit_batch(view, &plans, &blk_map, func, alloc)?;
     } else {
-        for plan in &plans {
+        for plan in plans.iter() {
             make_direct(&mut func, to_idx(plan.site.call_inst), &plan.cands)?;
         }
     }
@@ -260,7 +263,9 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
     default_policy: ClosedDefault,
     alloc: A,
 ) -> Result<(Func<A>, DefuncStats), SimplifyError> {
-    let mut calls = Vec::new_in(alloc);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut calls = scratch_vec(0, grant);
     let mut analyzed = 0u32;
     for ci in 0..view.len() {
         if view.op(ci) == Op::CallIndirect {
@@ -270,10 +275,10 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             }
         }
     }
-    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc)
+    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc, grant)
         .ok_or(SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" })?;
-    let mut sites = Vec::with_capacity_in(calls.len(), alloc);
-    for &(call_inst, sig, fp) in &calls {
+    let mut sites = scratch_vec(calls.len(), grant);
+    for &(call_inst, sig, fp) in calls.iter() {
         let candidates = index.targets(fp).ok_or(SimplifyError::Refused {
             inst: to_idx(call_inst), what: "invalid defunc trace range",
         })?;
@@ -320,7 +325,9 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
         out_callees.push(r);
         return Some(call.1);
     }
-    let index = TraceIndex::new(view, &[call], max_targets, alloc)?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let index = TraceIndex::new(view, &[call], max_targets, alloc, grant)?;
     out_callees.extend_from_slice(index.targets(call.2)?);
     (!out_callees.is_empty()).then_some(call.1)
 }
@@ -338,36 +345,37 @@ fn trace_root(view: &View<'_>, ci: usize) -> Option<(u32, SigId, u32)> {
 /// Build only the graph reachable from call pointers. All members of a loop
 /// have exactly the same reachable leaves. Compute that union once per SCC,
 /// including failures, so no query needs to walk a shared subgraph again.
-struct TraceIndex<A: Allocator> {
-    node: Vec<u32, A>,
-    ranges: Vec<core::ops::Range<usize>, A>,
-    refs: Vec<RefId, A>,
+struct TraceIndex<'s> {
+    node: GuardedVec<'s, u32>,
+    ranges: GuardedVec<'s, core::ops::Range<usize>>,
+    refs: GuardedVec<'s, RefId>,
 }
 
-impl<A: Allocator + Copy> TraceIndex<A> {
+impl<'s> TraceIndex<'s> {
     fn targets(&self, fp: u32) -> Option<&[RefId]> {
         let node = *self.node.get(to_idx(fp))?;
         self.refs.get(self.ranges.get(to_idx(node))?.clone())
     }
 
-    fn new(
+    fn new<A: Allocator + Copy>(
         view: &View<'_>,
         calls: &[(u32, SigId, u32)],
         cap: usize,
         alloc: A,
+        grant: Alloc<'s>,
     ) -> Option<Self> {
-        let mut node = Vec::new_in(alloc);
-        let mut ranges = Vec::new_in(alloc);
-        let mut refs = Vec::new_in(alloc);
+        let mut node = scratch_vec(0, grant);
+        let mut ranges = scratch_vec(0, grant);
+        let mut refs = scratch_vec(0, grant);
         if calls.is_empty() {
             return Some(Self { node, ranges, refs });
         }
-        node = filled(view.len(), NONE, &alloc);
-        let mut values = Vec::new_in(alloc);
-        let mut offsets = Vec::new_in(alloc);
-        let mut edges = Vec::new_in(alloc);
+        node = guard_filled(view.len(), NONE, grant);
+        let mut values = scratch_vec(0, grant);
+        let mut offsets = scratch_vec(0, grant);
+        let mut edges = scratch_vec(0, grant);
         let mut incoming_index = None;
-        let mut intern = |v: u32, values: &mut Vec<u32, A>| {
+        let mut intern = |v: u32, values: &mut GuardedVec<'_, u32>| {
             let id = node.get_mut(to_idx(v))?;
             if *id == NONE {
                 *id = u32_of(values.len());
@@ -402,8 +410,8 @@ impl<A: Allocator + Copy> TraceIndex<A> {
             edges.get(start..end)
         };
         let order = crate::lto::tarjan_sccs(values.len(), &offsets, &edges, alloc);
-        let mut component = filled(values.len(), NONE, &alloc);
-        let mut seen = filled(view.refs.len(), NONE, &alloc);
+        let mut component = guard_filled(values.len(), NONE, grant);
+        let mut seen = guard_filled(view.refs.len(), NONE, grant);
         ranges.resize(values.len(), 0..0);
         for k in 0..order.len() {
             let members = order.component(k);
@@ -476,7 +484,7 @@ fn trace_inputs<A: Allocator + Copy>(
     view: &View<'_>,
     v: u32,
     incoming_index: &mut Option<Incoming<A>>,
-    edges: &mut Vec<u32, A>,
+    edges: &mut GuardedVec<'_, u32>,
     alloc: A,
 ) -> Option<()> {
     let vi = to_idx(v);
@@ -494,8 +502,10 @@ fn trace_inputs<A: Allocator + Copy>(
         }
         let ordinal = vi.checked_sub(to_idx(*view.block_starts.get(block)?))?;
         let incoming = incoming_index.get_or_insert_with(|| {
-            let all = filled(view.blocks(), true, &alloc);
-            let choices = filled(view.len(), NONE, &alloc);
+            let scratch = Erased::new(alloc);
+            let grant = scratch.handle();
+            let all = guard_filled(view.blocks(), true, grant);
+            let choices = guard_filled(view.len(), NONE, grant);
             incoming(view, &all, &choices, &alloc)
         });
         if !*incoming.targets_only.get(block)? {
@@ -512,19 +522,19 @@ fn trace_inputs<A: Allocator + Copy>(
     Some(())
 }
 
-struct Plan<'a, A: Allocator> {
+struct Plan<'a, 's> {
     site: DefuncSite<'a>,
-    cands: Vec<RefId, A>,
-    tag_arms: Vec<u32, A>,
+    cands: GuardedVec<'s, RefId>,
+    tag_arms: GuardedVec<'s, u32>,
     direct: bool,
 }
 
-fn plan_site<'a, A: Allocator + Copy>(
+fn plan_site<'a, 's>(
     view: &View<'_>,
     site: DefuncSite<'a>,
     arm_by_ref: &mut [(u32, u32)],
-    alloc: A,
-) -> Option<Plan<'a, A>> {
+    grant: Alloc<'s>,
+) -> Option<Plan<'a, 's>> {
     let ci = to_idx(site.call_inst);
     if view.op(ci) != Op::CallIndirect || site.candidates.is_empty() {
         return None;
@@ -554,8 +564,8 @@ fn plan_site<'a, A: Allocator + Copy>(
         }
     }
     // Unique instruction stamps avoid clearing a reference-sized map per site.
-    let mut cands = Vec::with_capacity_in(site.candidates.len().min(view.refs.len()), alloc);
-    let mut tag_arms = Vec::new_in(alloc);
+    let mut cands = scratch_vec(site.candidates.len().min(view.refs.len()), grant);
+    let mut tag_arms = scratch_vec(0, grant);
     for &r in site.candidates {
         if !is_valid_func_ref(view, r) {
             return None;
@@ -597,7 +607,7 @@ fn make_direct<A: Allocator>(
 
 fn emit_batch<A: Allocator + Copy>(
     view: View<'_>,
-    plans: &[Plan<'_, A>],
+    plans: &[Plan<'_, '_>],
     blk_map: &[u32],
     mut func: Func<A>,
     alloc: A,
@@ -612,7 +622,9 @@ fn emit_batch<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(view.len(), NONE, &alloc);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut val_map = guard_filled(view.len(), NONE, grant);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     let push_inst = |f: &mut Func<A>, op: Op, fl: Flags, ty: Ty, data: u32, loc: u32| -> u32 {
@@ -654,7 +666,8 @@ fn emit_batch<A: Allocator + Copy>(
                 if site.tag.is_some() {
                     plan.tag_arms.get(tag).copied().ok_or_else(invalid)
                 } else {
-                    u32::try_from(tag).map_err(|_| invalid())
+                    let Ok(word) = u32::try_from(tag) else { return Err(invalid()) };
+                    Ok(word)
                 }
             };
             let has_separate_default = site.default_policy != ClosedDefault::LastCandidate;
@@ -676,7 +689,7 @@ fn emit_batch<A: Allocator + Copy>(
             let args = tail.get(..to_idx(argc_u32)).ok_or_else(invalid)?;
             let loc = at(view.locs, ci, 0);
             let fp_emit = EmitVal::resolve(&val_map, fp_val);
-            let mut args_emit: Vec<EmitVal, A> = Vec::with_capacity_in(args.len(), alloc);
+            let mut args_emit = scratch_vec(args.len(), grant);
             for &old_arg in args {
                 args_emit.push(EmitVal::resolve(&val_map, old_arg));
             }
@@ -739,7 +752,7 @@ fn emit_batch<A: Allocator + Copy>(
                 func.extra.push(callee.0);
                 func.extra.push(site.sig.0);
                 func.extra.push(argc_u32);
-                for &a in &args_emit {
+                for &a in args_emit.iter() {
                     push_emit_val(&mut func, a, &mut fixups);
                 }
                 let call_res = push_inst(&mut func, Op::Call, call_flags, ret_ty, call_extra, loc);
@@ -775,7 +788,7 @@ fn emit_batch<A: Allocator + Copy>(
                     push_emit_val(&mut func, fp_emit, &mut fixups);
                     func.extra.push(site.sig.0);
                     func.extra.push(argc_u32);
-                    for &a in &args_emit {
+                    for &a in args_emit.iter() {
                         push_emit_val(&mut func, a, &mut fixups);
                     }
                     let slow_res = push_inst(

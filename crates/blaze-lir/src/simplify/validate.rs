@@ -19,7 +19,7 @@
 //! - If `before` triggers LIR UB (`Outcome::Undefined`), any non-error target outcome refines it.
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit
-//! allocator (`blaze_own::Vec<T, A>`) only.
+//! allocator only. Scratch storage is scoped to a validation run.
 
 use core::alloc::Allocator;
 
@@ -212,19 +212,19 @@ const fn mask_u64(bits: u32) -> u64 {
 }
 
 /// Validated scalar integer ABI extracted from a pair of LIR views.
-struct ScalarAbi<A: Allocator> {
-    param_bits: Vec<u32, A>,
+struct ScalarAbi<'a> {
+    param_bits: crate::GuardedVec<'a, u32>,
     /// `None` for void (`-> ()`), `Some(bits)` for a single scalar integer return (`1..=64`).
     ret_bits: Option<u32>,
 }
 
 /// Checks ABI signature compatibility between `before` and `after`:
 /// same entry parameter count & scalar integer/bool (`i1`..`i64`) types, and matching return type.
-fn check_compatible_abi<A: Allocator + Copy>(
+fn check_compatible_abi<'a>(
     before: View<'_>,
     after: View<'_>,
-    alloc: A,
-) -> Option<ScalarAbi<A>> {
+    alloc: blaze_own::Alloc<'a>,
+) -> Option<ScalarAbi<'a>> {
     if before.blocks() == 0 || after.blocks() == 0 {
         return None;
     }
@@ -240,7 +240,7 @@ fn check_compatible_abi<A: Allocator + Copy>(
         return None;
     }
 
-    let mut param_bits: Vec<u32, A> = Vec::with_capacity_in(b_params.len(), alloc);
+    let mut param_bits = super::scratch_vec(b_params.len(), alloc);
     for idx in 0..b_params.len() {
         let (Some(&tb_raw), Some(&ta_raw)) = (
             before.tys.get(b_params.start + idx),
@@ -257,7 +257,7 @@ fn check_compatible_abi<A: Allocator + Copy>(
         if bits == 0 || bits > 64 {
             return None;
         }
-        param_bits.push(bits);
+        with alloc = alloc { param_bits.push(bits) };
     }
 
     let ret_bits = match sig_b.rets.len() {
@@ -390,13 +390,13 @@ fn eval_pair<A: Allocator + Copy>(
 }
 
 /// Builds the deduplicated deterministic SMT boundary set for a scalar integer of width `bits`.
-fn boundary_values_for_width<A: Allocator>(bits: u32, alloc: A) -> Vec<u64, A> {
+fn boundary_values_for_width(bits: u32, alloc: blaze_own::Alloc<'_>) -> crate::GuardedVec<'_, u64> {
     let m = mask_u64(bits);
-    let mut out: Vec<u64, A> = Vec::with_capacity_in(BOUNDARY_SEEDS.len() + 4, alloc);
+    let mut out = super::scratch_vec(BOUNDARY_SEEDS.len() + 4, alloc);
     let mut push_unique = |v: u64| {
         let masked = v & m;
         if !out.as_slice().contains(&masked) {
-            out.push(masked);
+            with alloc = alloc { out.push(masked) };
         }
     };
     for &seed in &BOUNDARY_SEEDS {
@@ -424,7 +424,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
 ) -> ValidationReport<A> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let Some(abi) = check_compatible_abi(before, after, alloc) else {
+    let Some(abi) = check_compatible_abi(before, after, wave_alloc) else {
         return ValidationReport {
             cases_checked: 0,
             inconclusive_cases: 0,
@@ -495,10 +495,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     // 2. Structured SMT boundary cartesian suite for wider bit-vector domains.
     {
         // Each domain contains at least 0 and 1. A 64th factor overflows cart_total.
-        let mut domains: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(n_params.min(63), alloc);
+        let mut domains = super::scratch_vec(n_params.min(63), wave_alloc);
         let mut cart_total = 1u64;
         for &bits in abi.param_bits.as_slice() {
-            let dom = boundary_values_for_width(bits, alloc);
+            let dom = boundary_values_for_width(bits, wave_alloc);
             let Ok(size) = u64::try_from(dom.len()) else {
                 return report;
             };
@@ -507,7 +507,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                 return report;
             };
             cart_total = total;
-            domains.push(dom);
+            with alloc = wave_alloc { domains.push(dom) };
         }
 
         if cart_total <= MAX_BOUNDARY_CASES {

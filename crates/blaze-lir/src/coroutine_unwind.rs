@@ -30,7 +30,8 @@
 //! builder refuses too: a caught unwind goes on in ordinary code, which nothing here has
 //! been shown to split right).
 
-use alloc::vec::Vec;
+use blaze_own::{Alloc, cap};
+use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
 use super::{CoroutineError, DIRECT, Emit, PANICKED, Plant, REMADE, Shape, Split, filled, split_planted_with};
@@ -73,24 +74,24 @@ impl Panics {
 }
 
 /// What [`super::read`] learns of a body's unwind edges.
-pub(super) struct Unwinds<A: Allocator> {
+pub(super) struct Unwinds<'s> {
     /// The landing blocks of the body's `invoke`s, rising, each once: the cleanup paths'
     /// entries.
-    pub(super) landings: Vec<u32, A>,
+    pub(super) landings: GuardedVec<'s, u32>,
     /// Per block: the `invoke` whose normal block it is, [`NONE`] for another.
-    pub(super) invoked: Vec<u32, A>,
+    pub(super) invoked: GuardedVec<'s, u32>,
 }
 
 /// Reads the body's `invoke`s: their landing blocks, and per normal block its `invoke`. An
 /// invoke's value is defined at the head of its normal block, so `defined_in` (per
 /// instruction, the block its value is defined in) names that block for it.
-pub(super) fn unwinds<A: Allocator + Copy>(
+pub(super) fn unwinds<'s>(
     view: &View<'_>,
     defined_in: &mut [u32],
-    alloc: &A,
-) -> Result<Unwinds<A>, CoroutineError> {
+    alloc: Alloc<'s>,
+) -> Result<Unwinds<'s>, CoroutineError> {
     let blocks = view.blocks();
-    let mut landings = Vec::new_in(*alloc);
+    let mut landings = guard_vec(cap::Vec::new(), alloc);
     let mut invoked = filled(blocks, NONE, alloc);
     for b in 0..blocks {
         let at = view.terminator(Block(super::index_word(b)?));
@@ -150,7 +151,7 @@ pub(super) fn no_suspend_in_cleanup(view: &View<'_>, cleanup: &[bool]) -> Result
     Ok(())
 }
 
-impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
+impl<A: Allocator> Emit<'_, '_, '_, A> {
     /// Stores the body's `invoke` value `invoke` to its field, if it has one, at the head of
     /// the invoke's normal block (the current one). The stored word names the body's value
     /// and is fixed up once every block is copied: the normal block may come before the

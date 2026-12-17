@@ -31,7 +31,7 @@ use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups,
-        dead, each, filled, for_each_operand_use, for_each_use, push_emit_val,
+        dead, each, for_each_operand_use, for_each_use, push_emit_val,
         push_inst_at,
     },
     propagate,
@@ -288,10 +288,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let blocks = view.blocks();
-    let mut rewrites = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
-        move |v: blaze_own::cap::Vec<TagRewrite>| with alloc = wave_alloc { v.free() },
-    );
+    let mut rewrites = super::scratch_vec::<TagRewrite>(len, wave_alloc);
     for _ in 0..len {
         with alloc = wave_alloc { rewrites.push(TagRewrite::None) };
     }
@@ -397,7 +394,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -556,13 +553,15 @@ pub(crate) fn known_defined<A: Allocator + Copy>(
     has_pred: impl Fn(usize) -> bool,
     alloc: A,
 ) -> Vec<bool, A> {
-    let mut defined = filled(view.len(), true, &alloc);
-    let mut work = Vec::new_in(alloc);
-    let mut heads = filled(view.len(), None::<usize>, &alloc);
-    let mut links = Vec::new_in(alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut defined = super::dce::filled(view.len(), true, &alloc);
+    let mut work = super::scratch_vec(0, wave_alloc);
+    let mut heads = super::scratch_filled(view.len(), None::<usize>, wave_alloc);
+    let mut links = super::scratch_vec(0, wave_alloc);
     let mut forwards = |src: u32, dst: usize| {
         let i = to_idx(src);
-        links.push((dst, at(&heads, i)));
+        with alloc = wave_alloc { links.push((dst, at(&heads, i))) };
         set_at(&mut heads, i, Some(links.len() - 1));
     };
     let entry = view.sig(SigId(view.head.sig)).params;
@@ -589,7 +588,7 @@ pub(crate) fn known_defined<A: Allocator + Copy>(
             {
                 set_at(&mut defined, inst, false);
                 if !Ty(at(view.tys, inst)).is_none() {
-                    work.push(inst);
+                    with alloc = wave_alloc { work.push(inst) };
                 }
             }
         }
@@ -610,7 +609,7 @@ pub(crate) fn known_defined<A: Allocator + Copy>(
             let (dst, tail) = at(&links, i);
             if at(&defined, dst) {
                 set_at(&mut defined, dst, false);
-                work.push(dst);
+                with alloc = wave_alloc { work.push(dst) };
             }
             next = tail;
         }
@@ -730,7 +729,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     }
 
     // Map each instruction to its owning block & compute exact predecessor counts across ALL blocks.
-    let mut inst_block = filled(len, 0u32, &alloc);
+    let mut inst_block = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
@@ -738,8 +737,8 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         }
     }
 
-    let mut pred_count = filled(blocks, 0u32, &alloc);
-    let mut sole_pred = filled(blocks, NONE, &alloc);
+    let mut pred_count = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut sole_pred = super::scratch_filled(blocks, NONE, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         let term = view.terminator(Block(b32));
@@ -756,7 +755,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     }
 
     // Track which instructions have any use in a DIFFERENT block than their defining block.
-    let mut used_outside_block = filled(len, false, &alloc);
+    let mut used_outside_block = super::scratch_filled(len, false, wave_alloc);
     for inst in 0..len {
         let use_blk = at(&inst_block, inst);
         for_each_use(&view, inst, |v| {
@@ -770,7 +769,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     // An earlier strict use proves a value defined only on paths through that
     // block. Stamp facts with the branch block so they never leak to a sibling.
     let defined = known_defined(&view, |b| at(&pred_count, b) != 0, alloc);
-    let mut observed = filled(len, NONE, &alloc);
+    let mut observed = super::scratch_filled(len, NONE, wave_alloc);
 
     // Find the first eligible pure filter/map diamond.
     let mut plan: Option<DiamondPlan> = None;
@@ -916,7 +915,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     let copy_pure_stripped = |v: &View<'_>,
@@ -978,10 +977,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         }
 
         let pred_emit = EmitVal::resolve(&val_map, dp.pred);
-        let mut merged_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(dp.argc) },
-            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
-        );
+        let mut merged_args = super::scratch_vec::<EmitVal>(dp.argc, wave_alloc);
         for k in 0..dp.argc {
             let tv = at(view.extra, dp.t_args_start + k);
             let fv = at(view.extra, dp.f_args_start + k);

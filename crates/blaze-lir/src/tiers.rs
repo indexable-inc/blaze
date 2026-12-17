@@ -12,7 +12,7 @@
 //! last block returns, so a wrong value anywhere shows. Division by zero traps and every tier
 //! must trap alike.
 
-use alloc::{format, string::String, string::ToString, vec, vec::Vec};
+use alloc::{format, string::String, string::ToString};
 use blaze_format::Aligned;
 use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
@@ -89,8 +89,8 @@ impl Tier for SubAsAdd {
 
     fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
         let mut func = view.to_func_in(TestHeap);
-        if let Some(at) = func.ops.iter().position(|&it| it == Op::Sub as u8) {
-            func.ops[at] = Op::Add as u8;
+        if let Some(at) = func.ops.iter().position(|&it| it == Op::Sub.to_byte()) {
+            func.ops[at] = Op::Add.to_byte();
         }
         evaluated(func.view(), args)
     }
@@ -119,11 +119,10 @@ fn every_generated_program_verifies() {
 /// was mixed again by the next block, which it does not dominate.
 #[test]
 fn a_value_made_by_a_terminator_stays_in_its_block() {
-    let mut values = vec![1, 0, 1, 0, 1, 0, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1];
-    values.extend([0; 25]);
-    values.push(4);
-    values.extend([0; 7]);
-    values.push(4);
+    let mut values = [0; 52];
+    values[..18].copy_from_slice(&[1, 0, 1, 0, 1, 0, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+    values[43] = 4;
+    values[51] = 4;
     let tape = Tape::replay(&values);
     if let Err(Broke::Oracle(why) | Broke::Harness(why)) = verifies(&tape) {
         panic!("{why}");
@@ -144,7 +143,8 @@ fn tiers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         Plant::None => &[],
         Plant::SubAsAdd => &[&SubAsAdd],
     };
-    for tier in [&Record as &dyn Tier, &Text].iter().chain(planted) {
+    let tiers: [&dyn Tier; 2] = [&Record, &Text];
+    for tier in tiers.iter().chain(planted) {
         let outcome = tier.run(view, &args).map_err(|why| Broke::Harness(format!("{}: {why}", tier.name())))?;
         if outcome != reference {
             return Err(Broke::Oracle(format!(
@@ -171,20 +171,27 @@ fn the_oracle_catches_a_miscompiled_sub() {
 /// `f(params) = body(params)`, returning the one value `body` gives, of type `ret`.
 fn one(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<TestHeap, Full>, &[Value]) -> Value) -> Func<TestHeap> {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig_params: Vec<Param> = params.iter().map(|&ty| Param::of(ty)).collect();
+    let arena = blaze_own::Erased::new(TestHeap);
+    let scratch = arena.handle();
+    let mut sig_params = crate::guard_vec(blaze_own::cap::Vec::new(), scratch);
+    sig_params.extend_from_iter(params.iter().map(|&ty| Param::of(ty)));
     let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(ret)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let values: Vec<Value> = params.iter().map(|&ty| b.param(ty)).collect();
+    let mut values = crate::guard_vec(blaze_own::cap::Vec::new(), scratch);
+    values.extend_from_iter(params.iter().map(|&ty| b.param(ty)));
     let value = body(&mut b, &values);
     b.ret(&[value]);
     b.finish_checked().expect("a hand-built function builds")
 }
 
 fn ran(func: &Func<TestHeap>, args: &[u128]) -> Outcome<TestHeap> {
-    let args: Vec<Val> = args.iter().map(|&it| Val::Int(it)).collect();
-    eval::run_in(func.view(), &args, FUEL, TestHeap).expect("the evaluator runs it")
+    let arena = blaze_own::Erased::new(TestHeap);
+    let scratch = arena.handle();
+    let mut inputs = crate::guard_vec(blaze_own::cap::Vec::new(), scratch);
+    inputs.extend_from_iter(args.iter().map(|&it| Val::Int(it)));
+    eval::run_in(func.view(), &inputs, FUEL, TestHeap).expect("the evaluator runs it")
 }
 
 fn returned(value: u128) -> Outcome<TestHeap> {

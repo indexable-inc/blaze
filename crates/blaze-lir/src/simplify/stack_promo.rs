@@ -13,8 +13,8 @@ use core::alloc::Allocator;
 use super::{
     SimplifyError,
     dce::{
-        Item, NONE, clear_code_columns, constant_of, copy_remapped_checked, each, filled,
-        for_each_use, owners, push_iconst_at, push_inst_at,
+        Item, NONE, clear_code_columns, constant_of, copy_remapped_checked, each,
+        for_each_use, scratch_owners, push_iconst_at, push_inst_at,
     },
     escape::AllocRole,
     to_idx, to_u32,
@@ -126,12 +126,12 @@ fn analyze<A: Allocator + Copy>(
     cfg: &CfgAnalysis<A>,
     edits: &[Edit],
     refused: &mut [Refusal],
-    alloc: A,
+    scratch: blaze_own::Alloc<'_>,
 ) -> Option<()> {
     // Every block on a cycle lies in the RPO interval of a retreating
     // edge. Overestimate those intervals even for irreducible control flow.
     // Confine a loan created there to its defining block, including its free.
-    let mut cyclic = filled(view.blocks(), false, &alloc);
+    let mut cyclic = super::scratch_filled(view.blocks(), false, scratch);
     let mut earliest = NONE;
     for &block in cfg.rpo.iter().rev() {
         let rank = cfg.rpo_num(block);
@@ -141,7 +141,7 @@ fn analyze<A: Allocator + Copy>(
         *cyclic.get_mut(to_idx(block))? = earliest <= rank;
     }
     if cyclic.contains(&true) {
-        let owner = owners(view, &alloc);
+        let owner = scratch_owners(view, scratch);
         for inst in 0..view.len() {
             let current = *owner.get(inst)?;
             let repeated_free = *cyclic.get(to_idx(current))? && matches!(edits.get(inst)?, Edit::Free(_));
@@ -306,7 +306,9 @@ pub fn stack_promo<A: Allocator + Copy>(
         inst, what: "stack promotion index outside its column",
     };
     let mut stats = StackPromoStats::default();
-    let mut edits = filled(view.len(), Edit::Keep, &alloc);
+    let allocator = blaze_own::Erased::new(alloc);
+    let scratch = allocator.handle();
+    let mut edits = super::scratch_filled(view.len(), Edit::Keep, scratch);
     for (inst, slot) in edits.iter_mut().enumerate() {
         if view.op(inst) != Op::Call {
             continue;
@@ -369,8 +371,8 @@ pub fn stack_promo<A: Allocator + Copy>(
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut refused = filled(view.len(), Refusal::None, &alloc);
-    analyze(&view, &cfg, &edits, &mut refused, alloc).ok_or_else(|| invalid(0))?;
+    let mut refused = super::scratch_filled(view.len(), Refusal::None, scratch);
+    analyze(&view, &cfg, &edits, &mut refused, scratch).ok_or_else(|| invalid(0))?;
     // A parked coroutine needs frame storage. Naked functions have no prologue.
     let no_slot = view.ops.contains(&Op::Suspend.to_byte()) || view.head.attrs & FnAttrs::NAKED != 0;
     for (edit, reason) in edits.iter().zip(refused.iter_mut()) {
@@ -391,7 +393,7 @@ pub fn stack_promo<A: Allocator + Copy>(
 
     // Number results first, including the three extra instructions for
     // zeroed allocations. This also handles forward operand references.
-    let mut values = filled(view.len(), NONE, &alloc);
+    let mut values = super::scratch_filled(view.len(), NONE, scratch);
     let mut next = 0u32;
     for (inst, edit) in edits.iter_mut().enumerate() {
         let width = match *edit {
@@ -425,7 +427,7 @@ pub fn stack_promo<A: Allocator + Copy>(
                 Edit::Free(_) => {}
                 Edit::Slot { size, align, zeroed, .. } => {
                     let slot = to_u32(func.slots.len());
-                    func.slots.push(SlotRec { size, align, kind: SlotKind::Temp as u8, pad: [0; 2] });
+                    func.slots.push(SlotRec { size, align, kind: SlotKind::Temp.to_byte(), pad: [0; 2] });
                     let loc = *view.locs.get(inst).ok_or_else(|| invalid(inst))?;
                     let ptr = push_inst_at(&mut func, Op::SlotAddr, Flags::NONE, Ty::PTR, slot, 0, loc);
                     if zeroed {
@@ -518,7 +520,7 @@ mod tests {
 
     impl CalleeProvider for Pool {
         fn lookup_callee_from(&self, caller: View<'_>, id: RefId) -> Option<View<'_>> {
-            [self.allocate.view(), self.release.view()].get(caller.reference(id).place as usize).copied()
+            [self.allocate.view(), self.release.view()].get(super::to_idx(caller.reference(id).place)).copied()
         }
     }
 

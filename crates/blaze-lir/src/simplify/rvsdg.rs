@@ -16,7 +16,7 @@
 //!   and `memchr` idioms.
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit
-//! allocator (`blaze_own::Vec<T, A>`) only.
+//! allocator only.
 
 use core::alloc::Allocator;
 
@@ -1154,7 +1154,7 @@ mod tests {
 
         let c_apple = estimate_function_cost(func.view(), m_apple);
         let c_zen5 = estimate_function_cost(func.view(), m_zen5);
-        assert_eq!(c_apple.inst_count, func.view().len() as u32);
+        assert_eq!(c_apple.inst_count, crate::low32(func.view().len()));
         assert_eq!(c_apple.loop_body_cost, 0);
         assert!(
             c_apple.total_cost < c_zen5.total_cost,

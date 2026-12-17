@@ -252,7 +252,8 @@ pub fn color_stack<'a>(
                 continue;
             }
         }
-        *remap.get_mut(slot).ok_or_else(invalid)? = u32::try_from(out.slots.len()).map_err(|_| invalid())?;
+        let Ok(id) = u32::try_from(out.slots.len()) else { return Err(invalid()) };
+        *remap.get_mut(slot).ok_or_else(invalid)? = id;
         out.slots.push(row);
     }
     // A backing slot may follow its aliases. Resolve them only after all
@@ -320,7 +321,7 @@ mod tests {
             let output = color_stack(input.view(), alloc)
                 .expect("verified coloring")
                 .expect("reuse disjoint slots");
-            assert_eq!(output.slots.len(), held as usize + 1);
+            assert_eq!(output.slots.len(), super::to_idx(held) + 1);
             let before = input.view();
             let after = output.view();
             for inst in 0..before.len() {
@@ -418,7 +419,7 @@ mod tests {
             assert_eq!(output.slots.len(), 3);
             assert_eq!(output.slots[1].align, 6);
             assert_eq!(output.slots[2].size, 16);
-            assert_eq!(output.slots[2].kind, SlotKind::Named as u8);
+            assert_eq!(SlotKind::from_byte(output.slots[2].kind), Some(SlotKind::Named));
             assert_eq!(output.variables[0].slot, 2);
             let args = [Val::Int(3), Val::Int(11)];
             let before = run_in(input.view(), &args, 1000, alloc).expect("input");

@@ -58,7 +58,7 @@ impl Gen<'_> {
     fn place(&mut self, slot: SlotId, cell: u32) -> (Value, i32) {
         let base = self.b.slot_addr(slot);
         match self.t.below(3, "addressing") {
-            0 => (base, 8 * cell as i32),
+            0 => (base, 8 * i32::from_ne_bytes(cell.to_ne_bytes())),
             1 => {
                 let by = self.b.iconst(Ty::I64, u128::from(8 * cell));
                 (self.b.ptr_add(Flags::NONE, base, by), 0)
@@ -66,7 +66,7 @@ impl Gen<'_> {
             _ => {
                 let by = self.b.iconst(Ty::I64, 8);
                 let inner = self.b.ptr_add(Flags::NONE, base, by);
-                (inner, 8 * cell as i32 - 8)
+                (inner, 8 * i32::from_ne_bytes(cell.to_ne_bytes()) - 8)
             }
         }
     }
@@ -101,13 +101,13 @@ impl Gen<'_> {
         match self.t.below(9, "statement") {
             0 | 1 => {
                 let slot = self.slots[self.t.index(slots, "a slot")];
-                let cell = self.t.below(u64::from(CELLS), "a cell") as u32;
+                let cell = crate::simplify::trunc_u32(self.t.below(u64::from(CELLS), "a cell"));
                 let value = self.int();
                 self.store(slot, cell, value);
             }
             2 | 3 => {
                 let slot = self.slots[self.t.index(slots, "a slot")];
-                let cell = self.t.below(u64::from(CELLS), "a cell") as u32;
+                let cell = crate::simplify::trunc_u32(self.t.below(u64::from(CELLS), "a cell"));
                 let value = self.load(slot, cell);
                 self.ints.push(value);
             }
@@ -149,7 +149,7 @@ impl Gen<'_> {
                 }
                 self.b.slot_live(slot);
                 let skipped = match self.t.one_in(4, "a cell left unwritten") {
-                    true => self.t.below(u64::from(CELLS), "which cell") as u32,
+                    true => crate::simplify::trunc_u32(self.t.below(u64::from(CELLS), "which cell")),
                     false => CELLS,
                 };
                 for cell in (0..CELLS).filter(|&cell| cell != skipped) {
@@ -223,7 +223,7 @@ fn random_body(t: &Tape) -> Result<Func<TestHeap>, BuildError> {
     // Every cell written before anything reads one.
     for s in 0..g.slots.len() {
         for cell in 0..CELLS {
-            let value = g.b.iconst(Ty::I64, 10 * s as u128 + u128::from(cell) + 1);
+            let value = g.b.iconst(Ty::I64, 10 * u128::from(crate::size64(s)) + u128::from(cell) + 1);
             let slot = g.slots[s];
             g.store(slot, cell, value);
         }
@@ -231,7 +231,7 @@ fn random_body(t: &Tape) -> Result<Func<TestHeap>, BuildError> {
     for cell in 0..2 {
         let value = g.b.iconst(Ty::I64, 100 + cell);
         let base = g.b.slot_addr(g.escaping);
-        g.b.store(Flags::NONE, value, base, 8 * cell as i32, MemAttrs::default());
+        g.b.store(Flags::NONE, value, base, 8 * i32::from_ne_bytes(cell.to_ne_bytes()), MemAttrs::default());
     }
     for _ in 0..1 + t.below(30, "statements") {
         g.statement();
@@ -247,7 +247,7 @@ fn random_body(t: &Tape) -> Result<Func<TestHeap>, BuildError> {
     let mut sum = g.b.binary(Op::Add, Flags::NONE, first, escaped);
     for s in 0..g.slots.len() {
         let slot = g.slots[s];
-        let cell = t.below(u64::from(CELLS), "a returned cell") as u32;
+        let cell = crate::simplify::trunc_u32(t.below(u64::from(CELLS), "a returned cell"));
         let value = g.load(slot, cell);
         sum = g.b.binary(Op::Add, Flags::NONE, sum, value);
     }
@@ -505,7 +505,7 @@ fn external_point_copy_splits_only_for_a_plain_single_use_outside_loops() {
         let out = scalar_replace(input.view(), TestHeap).expect("point import promotes");
         let v = out.view();
         verify(v).expect("point import verifies");
-        let loads = |ty| (0..v.len()).filter(|&i| v.op(i) == Op::Load && v.ty(Value(i as u32)) == ty).count();
+        let loads = |ty| (0..v.len()).filter(|&i| v.op(i) == Op::Load && v.ty(Value(crate::low32(i))) == ty).count();
         if in_loop || reused || flags.contains(Flags::VOLATILE) {
             assert_eq!(loads(Ty::I64), 1, "{}", print(v));
         } else {
@@ -879,20 +879,20 @@ fn store_back_budget_caps_high_fanout_slots() {
     for p in &mut ptrs {
         let slot = b.slot(64, 3, SlotKind::Temp);
         let ptr = b.slot_addr(slot);
-        for f in 0..8usize {
-            b.store(Flags::NONE, sel, ptr, (f * 8) as i32, MemAttrs::default());
+        for f in 0..8i32 {
+            b.store(Flags::NONE, sel, ptr, f * 8, MemAttrs::default());
         }
         // Second access per field so the profitability filter (`accesses > fields`) passes.
-        for f in 0..8usize {
-            let v = b.load(Ty::I64, Flags::NONE, ptr, (f * 8) as i32, MemAttrs::default());
-            b.store(Flags::NONE, v, ptr, (f * 8) as i32, MemAttrs::default());
+        for f in 0..8i32 {
+            let v = b.load(Ty::I64, Flags::NONE, ptr, f * 8, MemAttrs::default());
+            b.store(Flags::NONE, v, ptr, f * 8, MemAttrs::default());
         }
         *p = ptr;
     }
     let empty: &[crate::Value] = &[];
     let mut case_list = [(0u128, (exit, empty)); 64];
     for (idx, item) in case_list.iter_mut().enumerate() {
-        item.0 = idx as u128;
+        item.0 = u128::from(crate::size64(idx));
     }
     b.switch(sel, (exit, empty), &case_list);
     b.begin(exit);

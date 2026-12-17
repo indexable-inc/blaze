@@ -348,7 +348,7 @@ fn signed_guard_implies_a_weaker_constant_bound() {
     assert_eq!(out.stats.contextual_checks_eliminated, 1);
     assert_eq!(count(v, Op::Trap), 0);
     for x in [i64::MIN, -6, -5, -4, -3, 0, i64::MAX] {
-        equivalent(input.view(), v, &[Val::Int(u128::from(x as u64))], alloc);
+        equivalent(input.view(), v, &[Val::Int(u128::from(u64::from_ne_bytes(x.to_ne_bytes())))], alloc);
     }
 }
 
@@ -367,11 +367,11 @@ fn nested_sibling_colors_share_the_base_classes() {
         let condition = conds[if i < 3 { 1 } else { 2 }];
         b.br(Flags::NONE, condition, (blocks[2 * i + 1], &[]), (blocks[2 * i + 2], &[]));
     }
-    for (i, &leaf) in blocks[7..].iter().enumerate() {
+    for (i, &leaf) in (0u128..).zip(blocks[7..].iter()) {
         b.begin(leaf);
         // The last condition is 1 on every left edge and 0 on every right edge.
         let bit = b.convert(Op::Zext, Flags::NONE, Ty::I64, conds[2]);
-        let tag = b.iconst(Ty::I64, (i as u128) * 2);
+        let tag = b.iconst(Ty::I64, i * 2);
         let result = b.binary(Op::Add, Flags::NONE, bit, tag);
         b.ret(&[result]);
     }

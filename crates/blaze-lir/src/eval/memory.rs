@@ -34,10 +34,7 @@
 //! with ids from the same count, their bytes before every stack slot's; no frame's return
 //! closes them. A function's allocation has no bytes: an access through it is undefined.
 //!
-//! Storage: the crate's present form, std `Vec` in the run's allocator `A` (blaze-lir does not
-//! depend on blaze-own); this file replaces eval.rs's `Memory` and its four `Vec` fields.
 
-use alloc::vec::Vec;
 use core::{alloc::Allocator, ops::Range};
 
 use super::{
@@ -88,21 +85,22 @@ pub(super) struct Alloc {
 
 /// The slots of every frame of a run, the innermost frame's last, and the data and functions
 /// the run placed (eval/data.rs), whose bytes come first.
-pub(super) struct Memory<A: Allocator> {
+pub(super) struct Memory<'s, A: Allocator> {
+    pub(super) grant: blaze_own::Alloc<'s>,
     /// The stack slots, by id ascending.
-    pub(super) allocs: Vec<Alloc, A>,
-    pub(super) bytes: Vec<Byte, A>,
+    pub(super) allocs: crate::GuardedVec<'s, Alloc>,
+    pub(super) bytes: crate::GuardedVec<'s, Byte>,
     /// The next run-wide provenance id. Never rewound, even on restore.
     pub(super) next: u32,
     /// Active (save id, frame base) pairs in issue order.
-    saved_stacks: Vec<(u32, u32), A>,
+    saved_stacks: crate::GuardedVec<'s, (u32, u32)>,
     /// Public `Val::Ptr` arguments may name arbitrary ids. Never issue those ids.
-    input_slots: Vec<u32, A>,
+    input_slots: crate::GuardedVec<'s, u32>,
     /// The data and functions placed.
-    pub(super) data: Data<A>,
+    pub(super) data: Data<'s, A>,
 }
 
-impl<A: Allocator + Clone> Memory<A> {
+impl<'s, A: Allocator + Clone> Memory<'s, A> {
     // Guest slot sizes can be arbitrary u32 values even for tiny verified bodies.
     // Bound the expanded representation across all active frames and data.
     pub(super) fn reserve_bytes(&mut self, additional: usize) -> Option<()> {
@@ -113,21 +111,23 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         if needed > self.bytes.capacity() {
             let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(MAX_BYTES);
-            if self.bytes.try_reserve_exact(target - self.bytes.len()).is_err() {
+            let additional_capacity = target - self.bytes.len();
+            if self.bytes.try_reserve_exact(additional_capacity).is_err() {
                 return None;
             }
         }
         Some(())
     }
 
-    pub(super) fn new_in(alloc: A) -> Memory<A> {
+    pub(super) fn new_in(alloc: A, grant: blaze_own::Alloc<'s>) -> Memory<'s, A> {
         Memory {
-            allocs: Vec::new_in(alloc.clone()),
-            bytes: Vec::new_in(alloc.clone()),
+            grant,
+            allocs: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
+            bytes: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
             next: 1,
-            saved_stacks: Vec::new_in(alloc.clone()),
-            input_slots: Vec::new_in(alloc.clone()),
-            data: Data::new_in(alloc),
+            saved_stacks: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
+            input_slots: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
+            data: Data::new_in(alloc, grant),
         }
     }
 
@@ -189,10 +189,10 @@ impl<A: Allocator + Clone> Memory<A> {
         let Ok(count) = u32::try_from(view.slots.len()) else { return None };
         let mut total = 0usize;
         for slot in view.slots.iter() {
-            if view.head.ptr_bits == 32 && slot.size > i32::MAX as u32 {
+            if view.head.ptr_bits == 32 && slot.size > i32::MAX.unsigned_abs() {
                 return None;
             }
-            total = total.checked_add(slot.size as usize)?;
+            total = total.checked_add(crate::index(slot.size))?;
         }
         if self.reserve_bytes(total).is_none() || self.allocs.try_reserve(view.slots.len()).is_err() {
             return None;
@@ -201,7 +201,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let mut start = self.bytes.len();
         for (id, slot) in (base..self.next).zip(view.slots.iter()) {
             self.allocs.push(Alloc { id, start, size: slot.size, align: slot.align, live: true, kind: Kind::Stack });
-            start += slot.size as usize;
+            start += crate::index(slot.size);
         }
         self.bytes.resize(start, Byte::Uninit);
         Some(base)
@@ -212,8 +212,8 @@ impl<A: Allocator + Clone> Memory<A> {
     /// matching `Op::StackRestore`).
     pub(super) fn dyn_alloc(&mut self, size: u32, align: u8) -> Option<u32> {
         let start = self.bytes.len();
-        let end = start.checked_add(size as usize)?;
-        if self.reserve_bytes(size as usize).is_none() || self.allocs.try_reserve(1).is_err() {
+        let end = start.checked_add(crate::index(size))?;
+        if self.reserve_bytes(crate::index(size)).is_none() || self.allocs.try_reserve(1).is_err() {
             return None;
         }
         let id = self.fresh_ids(1)?;
@@ -248,7 +248,7 @@ impl<A: Allocator + Clone> Memory<A> {
 /// How an access ends: the bytes it touches, or the undefined behaviour it is.
 type Access = Result<Range<usize>, &'static str>;
 
-impl<A: Allocator + Clone> Run<'_, A> {
+impl<A: Allocator + Clone> Run<'_, '_, A> {
     pub(super) fn refuse(&self, inst: usize, what: &'static str) -> EvalError {
         EvalError::Unsupported { inst, op: self.view.op(inst), what }
     }
@@ -288,7 +288,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             return Err(self.refuse(inst, "a missing frame allocation"));
         };
         alloc.live = live;
-        let (start, size) = (alloc.start, alloc.size as usize);
+        let (start, size) = (alloc.start, crate::index(alloc.size));
         let Some(bytes) = self.memory.bytes.get_mut(start..).and_then(|tail| tail.get_mut(..size)) else {
             return Err(self.refuse(inst, "a slot beyond the backing store"));
         };
@@ -361,8 +361,12 @@ impl<A: Allocator + Clone> Run<'_, A> {
             return Ok(Ok(0..0));
         }
         // All bulk operations, including copy_within, consume this checked span.
-        let offset = usize::try_from(offset).map_err(|_| self.refuse(inst, "an offset beyond host address space"))?;
-        let size = usize::try_from(size).map_err(|_| self.refuse(inst, "a size beyond host address space"))?;
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(self.refuse(inst, "an offset beyond host address space"));
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return Err(self.refuse(inst, "a size beyond host address space"));
+        };
         let first = alloc.start.checked_add(offset)
             .ok_or_else(|| self.refuse(inst, "an access offset beyond host address space"))?;
         let end = first.checked_add(size)

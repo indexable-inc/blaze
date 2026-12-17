@@ -152,23 +152,23 @@ impl core::error::Error for EvalError {
 
 /// One run of a function and the functions it calls: the running body's view and values,
 /// every frame's slots, and the callers waiting on a call.
-struct Run<'a, A: Allocator + Clone> {
+struct Run<'a, 's, A: Allocator + Clone> {
     view: View<'a>,
-    values: Vec<Option<Val>, A>,
+    values: crate::GuardedVec<'s, Option<Val>>,
     /// Every open frame's stack slots (eval/memory.rs).
-    memory: Memory<A>,
+    memory: Memory<'s, A>,
     /// The id of the running frame's slot 0 in `memory`.
     base: u32,
     /// The values of the calls that returned several, which a `Val::Tuple` names; kept for
     /// the run, bounded by its fuel.
-    tuples: Vec<Val, A>,
+    tuples: crate::GuardedVec<'s, Val>,
     alloc: A,
     /// The running body, as `bodies` names it.
     body: BodyId,
     /// Cache the proof with the exact immutable view it covers.
-    verified: Vec<(BodyId, crate::Verified<'a>), A>,
+    verified: crate::GuardedVec<'s, (BodyId, crate::Verified<'a>)>,
     /// The callers waiting on a call, the innermost last: fewer than `calls::MAX_DEPTH`.
-    frames: Vec<calls::Frame<'a, A>, A>,
+    frames: crate::GuardedVec<'s, calls::Frame<'a, 's>>,
     /// What a direct `call` runs.
     bodies: &'a dyn Bodies,
 }
@@ -185,7 +185,7 @@ pub fn run_in<A: Allocator + Clone>(
     run_calls_in(view, BodyId([0; 32]), args, fuel, &calls::NoBodies, alloc)
 }
 
-impl<A: Allocator + Clone> Run<'_, A> {
+impl<A: Allocator + Clone> Run<'_, '_, A> {
     fn result_ty(&self, inst: usize) -> Result<crate::Ty, EvalError> {
         self.view.tys.get(inst).copied().map(crate::Ty)
             .ok_or_else(|| self.refuse(inst, "a missing result type"))
@@ -299,7 +299,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 (Val::Pair(value, _), 0) => Val::Int(value),
                 (Val::Pair(_, flag), 1) => Val::Int(u128::from(flag)),
                 (Val::Tuple { at, len }, k) if k < len => at.checked_add(k)
-                    .and_then(|index| self.tuples.get(index as usize)).copied()
+                    .and_then(|index| self.tuples.get(crate::index(index))).copied()
                     .ok_or_else(|| self.refuse(inst, "a tuple outside this run"))?,
                 (Val::Pair(..), 2..) | (Val::Tuple { .. }, _)
                 | (Val::Int(_) | Val::Ptr { .. } | Val::Uninit, _) => {
@@ -357,11 +357,12 @@ impl<A: Allocator + Clone> Run<'_, A> {
                         what: "a `dyn_alloca` larger than u32::MAX bytes",
                     });
                 };
-                if self.view.head.ptr_bits == 32 && size_u32 > i32::MAX as u32 {
+                if self.view.head.ptr_bits == 32 && size_u32 > i32::MAX.unsigned_abs() {
                     return Err(self.refuse(inst, "a dynamic allocation larger than target isize::MAX"));
                 }
-                let align_log2 = u8::try_from(align.trailing_zeros())
-                    .map_err(|_| self.refuse(inst, "a dynamic alignment beyond u8"))?;
+                let Ok(align_log2) = u8::try_from(align.trailing_zeros()) else {
+                    return Err(self.refuse(inst, "a dynamic alignment beyond u8"));
+                };
                 let Some(slot) = self.memory.dyn_alloc(size_u32, align_log2) else {
                     return Err(EvalError::Unsupported {
                         inst,
@@ -485,8 +486,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Op::Return => {
                 let values = o.values();
                 let mut out = Vec::new_in(self.alloc.clone());
-                out.try_reserve_exact(values.len())
-                    .map_err(|_| self.refuse(inst, "return values beyond the evaluator's capacity"))?;
+                if out.try_reserve_exact(values.len()).is_err() {
+                    return Err(self.refuse(inst, "return values beyond the evaluator's capacity"));
+                }
                 for value in values.iter() {
                     let result = self.get(inst, value)?;
                     if self.frames.is_empty() && matches!(result, Val::Tuple { .. }) {
@@ -527,14 +529,15 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 what: "a target given another number of arguments than its parameters",
             });
         }
-        let mut args = Vec::new_in(self.alloc.clone());
-        args.try_reserve_exact(to.args.len())
-            .map_err(|_| self.refuse(inst, "block arguments beyond the evaluator's capacity"))?;
+        let mut args = crate::guard_vec(blaze_own::cap::Vec::new(), self.memory.grant);
+        if args.try_reserve_exact(to.args.len()).is_err() {
+            return Err(self.refuse(inst, "block arguments beyond the evaluator's capacity"));
+        }
         for value in to.args.iter() {
             args.push(self.get(inst, value)?);
         }
         let next = params.end;
-        for (param, arg) in params.zip(args) {
+        for (param, arg) in params.zip(args.iter().copied()) {
             self.set(param, arg)?;
         }
         Ok(Resume::At(next))
@@ -569,7 +572,8 @@ fn from_exposed_cannot_restore_an_empty_stack() {
 fn stack_restore_keeps_only_active_saves_of_the_current_frame() {
     use blaze_own::testing::TestHeap;
 
-    let mut memory = Memory::new_in(TestHeap);
+    let scratch = blaze_own::Erased::new(TestHeap);
+    let mut memory = Memory::new_in(TestHeap, scratch.handle());
     let root = memory.next;
     let guessed = Val::Ptr { slot: root, offset: 0 };
     assert_eq!(memory.reserve_inputs(&[guessed]), Some(()));

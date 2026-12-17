@@ -32,10 +32,10 @@ use super::{
     decode::IntMode::Narrow,
     SimplifyError,
     dce::{
-        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
+        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups,
         for_each_operand_use, for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit,
         push_icmp_emit, push_jump_emit,
-        owners, push_bin, push_iconst, push_raw_inst,
+        scratch_owners, push_bin, push_iconst, push_raw_inst,
     },
     at, set_at, to_idx, to_u32,
 };
@@ -127,7 +127,7 @@ enum PreheaderEdge {
     BrElse,
 }
 
-struct PipelinePlan<A: Allocator> {
+struct PipelinePlan<'a> {
     preheader: u32,
     pre_edge: PreheaderEdge,
     shape: LoopShape,
@@ -137,27 +137,20 @@ struct PipelinePlan<A: Allocator> {
     iv_ty: Ty,
     iv_init: u32,
     bound: u32,
-    pre_args: Vec<u32, A>,
-    back_args: Vec<u32, A>,
-    exit_args: Vec<u32, A>,
+    pre_args: &'a [u32],
+    back_args: &'a [u32],
+    exit_args: &'a [u32],
     /// `HeaderBody` header parameter positions directly used outside the loop (promoted to
     /// new `Op::Param`s on `exit` when `exit` has `header` as its sole predecessor).
-    promoted_header_params: Vec<usize, A>,
+    promoted_header_params: crate::GuardedVec<'a, usize>,
     /// Ordered Stage-0 instructions (pure address computation + `stage0_loads`).
-    stage0_insts: Vec<u32, A>,
+    stage0_insts: crate::GuardedVec<'a, u32>,
     /// Ordered Stage-0 `Op::Load` instruction indices whose results cross from Stage 0 to Stage 1.
-    stage0_loads: Vec<u32, A>,
+    stage0_loads: crate::GuardedVec<'a, u32>,
     /// Ordered Stage-1 instructions (compute, reductions and remaining memory accesses).
-    stage1_insts: Vec<u32, A>,
+    stage1_insts: crate::GuardedVec<'a, u32>,
     res_mii: u32,
     rec_mii: u32,
-}
-
-#[inline]
-fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
-    let mut out = Vec::with_capacity_in(src.len(), alloc);
-    out.extend_from_slice(src);
-    out
 }
 
 /// Apple M5 intra-iteration latency model (cycles).
@@ -221,6 +214,8 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     body: core::ops::Range<usize>,
     alloc: A,
 ) -> (u32, u32) {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut inv_gprs = 0u32;
     let mut inv_fprs = 0u32;
     let mut seen_inv: Set<u32, FixedState, A> = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
@@ -284,7 +279,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
             return (0, 0);
         }
         let mut positions = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) });
-        let mut last_use = filled(n, 0usize, &alloc);
+        let mut last_use = crate::simplify::scratch_filled(n, 0usize, wave_alloc);
         for (pos, &inst) in insts.iter().enumerate() {
             positions.insert(inst, pos);
             set_at(&mut last_use, pos, pos);
@@ -306,7 +301,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
 
         // Closed intervals: count a definition before retiring every last use
         // at that same instruction. Stage-0 loads already count in the base.
-        let mut ends = filled(n, (0u32, 0u32), &alloc);
+        let mut ends = crate::simplify::scratch_filled(n, (0u32, 0u32), wave_alloc);
         let (mut live_g, mut live_f) = (0u32, 0u32);
         let (mut peak_g, mut peak_f) = (0u32, 0u32);
         for (pos, &inst) in insts.iter().enumerate() {
@@ -337,27 +332,28 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     (base_gprs.saturating_add(peak(s0_g, s1_g)), base_fprs.saturating_add(peak(s0_f, s1_f)))
 }
 
-fn find_pipelinable_loop<A: Allocator + Copy>(
-    view: &View<'_>,
+fn find_pipelinable_loop<'a, A: Allocator + Copy>(
+    view: &'a View<'_>,
     opts: ModuloSchedOpts,
     alloc: A,
-) -> Option<PipelinePlan<A>> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Option<PipelinePlan<'a>> {
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 || len < 4 {
         return None;
     }
 
-    // Check the complete argument run before reserving storage from its encoded count.
+    // Borrow only complete argument runs.
     let args_at = |start: usize, count: usize| {
         view.extra.get(start..)?.get(..count)
     };
-    let inst_block = owners(view, &alloc);
+    let inst_block = scratch_owners(view, wave_alloc);
     let preds = AllPreds::build(view, alloc);
     // A definition can have at most one other user block inside either loop
     // shape. Record the extrema of all nonlocal users, including edge args.
     // Two distinct user blocks already prove escape, even in non-RPO layout.
-    let mut users = filled(len, (NONE, 0u32), &alloc);
+    let mut users = crate::simplify::scratch_filled(len, (NONE, 0u32), wave_alloc);
     for inst in 0..len {
         let block = at(&inst_block, inst);
         for_each_use(view, inst, |v| {
@@ -412,7 +408,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if argc != h_params.len() {
                 continue;
             }
-            let args = copy_u32_vec(args_at(pat.checked_add(2)?, argc)?, alloc);
+            let args = args_at(pat.checked_add(2)?, argc)?;
             (PreheaderEdge::Jump, args)
         } else if view.op(pre_term) == Op::Br {
             let pat = to_idx(*view.data.get(pre_term)?);
@@ -437,14 +433,12 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 if t_argc != h_params.len() {
                     continue;
                 }
-                let args = copy_u32_vec(then_args, alloc);
-                (PreheaderEdge::BrThen, args)
+                (PreheaderEdge::BrThen, then_args)
             } else {
                 if e_argc != h_params.len() {
                     continue;
                 }
-                let args = copy_u32_vec(else_args, alloc);
-                (PreheaderEdge::BrElse, args)
+                (PreheaderEdge::BrElse, else_args)
             }
         } else {
             continue;
@@ -466,7 +460,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if t_blk != header || e_blk == header || t_argc != h_params.len() {
                 continue;
             }
-            let ex = copy_u32_vec(args_at(e_at.checked_add(2)?, e_argc)?, alloc);
+            let ex = args_at(e_at.checked_add(2)?, e_argc)?;
             (
                 LoopShape::SingleBlock { header, exit: e_blk },
                 header,
@@ -508,7 +502,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if (h_params.end..(h_range.end - 1)).any(|inst| inst != to_idx(cv)) {
                 continue;
             }
-            let ex = copy_u32_vec(args_at(e_at.checked_add(2)?, e_argc)?, alloc);
+            let ex = args_at(e_at.checked_add(2)?, e_argc)?;
             // Reject if `exit_args` passes the branch condition itself.
             if ex.iter().any(|&a| a == cv) {
                 continue;
@@ -541,7 +535,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             continue;
         }
 
-        let back_args = copy_u32_vec(args_at(back_args_start, h_params.len())?, alloc);
+        let back_args = args_at(back_args_start, h_params.len())?;
 
         // Match unit-step induction variable `i` (`i_next = i + 1`).
         let mut found_iv = None;
@@ -552,7 +546,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if p_ty != Ty::I64 && p_ty != Ty::I32 {
                 continue;
             }
-            let back_v = at(&back_args, pos);
+            let back_v = at(back_args, pos);
             let back_i = to_idx(back_v);
             if at(&inst_block, back_i) != body_block || view.op(back_i) != Op::Add {
                 continue;
@@ -576,7 +570,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         let Some((iv_pos, iv_inst, iv_next_inst, iv_ty)) = found_iv else {
             continue;
         };
-        let iv_init = at(&pre_args, iv_pos);
+        let iv_init = at(pre_args, iv_pos);
         // Guard, first address and kernel dispatch must agree on the IV domain.
         if view.op(to_idx(iv_init)) == Op::Uninit || view.op(to_idx(bound)) == Op::Uninit {
             continue;
@@ -665,7 +659,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // so neither a store nor an unstaged load can move behind a later load.
         let body = body_start..body_end;
         let mut is_pure_iv_addr = [false; MAX_BODY_INSTS];
-        let mut stage0_loads: Vec<u32, A> = Vec::new_in(alloc);
+        let mut stage0_loads = super::scratch_vec::<u32>(0, wave_alloc);
         for inst in body_start..body_end {
             let op = view.op(inst);
             if op == Op::Load {
@@ -680,7 +674,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 if !ptr_ok || stage0_loads.len() == MAX_STAGE0_LOADS {
                     break;
                 }
-                stage0_loads.push(to_u32(inst));
+                with alloc = wave_alloc { stage0_loads.push(to_u32(inst)) };
             } else if op == Op::Store {
                 break;
             } else if is_pure_addr_op(op) && inst != to_idx(iv_next_inst) && inst != ci {
@@ -706,7 +700,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Mark backward slice of `stage0_loads` inside `body_start..body_end` as Stage 0.
         let mut in_stage0 = [false; MAX_BODY_INSTS];
         let mut is_stage0_load = [false; MAX_BODY_INSTS];
-        for &ld in &stage0_loads {
+        for &ld in stage0_loads.iter() {
             set_at(&mut in_stage0, to_idx(ld) - body_start, true);
             set_at(&mut is_stage0_load, to_idx(ld) - body_start, true);
         }
@@ -725,7 +719,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
         // Check external uses of loop-defined values (outside `header` and `body_block`).
         let mut bad_escape = false;
-        let mut promoted_header_params: Vec<usize, A> = Vec::new_in(alloc);
+        let mut promoted_header_params = super::scratch_vec::<usize>(0, wave_alloc);
         let mut in_stage1 = [false; MAX_BODY_INSTS];
         let can_promote = preds.get(to_idx(exit_block)) == Some(&[header]) && exit_block > header;
         // Visit each definition once. The only non-parameter header value in
@@ -746,7 +740,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                         bad_escape = true;
                         break;
                     }
-                    promoted_header_params.push(vi - h_params.start);
+                    with alloc = wave_alloc { promoted_header_params.push(vi - h_params.start) };
                 }
                 LoopShape::SingleBlock { .. } => {
                     if body.contains(&vi) && !at(&is_stage0_load, vi - body_start) && vi != to_idx(iv_next_inst) {
@@ -783,7 +777,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             }
         }
         if matches!(shape, LoopShape::SingleBlock { .. }) {
-            for &ea in &exit_args {
+            for &ea in exit_args {
                 let ei = to_idx(ea);
                 if ei == ci {
                     bad_escape = true;
@@ -811,14 +805,14 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             });
         }
 
-        let mut stage0_insts: Vec<u32, A> = Vec::new_in(alloc);
-        let mut stage1_insts: Vec<u32, A> = Vec::new_in(alloc);
+        let mut stage0_insts = super::scratch_vec::<u32>(0, wave_alloc);
+        let mut stage1_insts = super::scratch_vec::<u32>(0, wave_alloc);
         for inst in body_start..body_end {
             if at(&in_stage0, inst - body_start) {
-                stage0_insts.push(to_u32(inst));
+                with alloc = wave_alloc { stage0_insts.push(to_u32(inst)) };
             }
             if at(&in_stage1, inst - body_start) {
-                stage1_insts.push(to_u32(inst));
+                with alloc = wave_alloc { stage1_insts.push(to_u32(inst)) };
             }
         }
         if stage1_insts.is_empty() {
@@ -830,11 +824,11 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // hiding AND guarantees idempotence (an already-pipelined kernel's loads feed only the
         // back-edge, so its `load_to_stage1_lat == 0`!).
         let mut from_load_lat = [NONE; MAX_BODY_INSTS];
-        for &ld in &stage0_loads {
+        for &ld in stage0_loads.iter() {
             set_at(&mut from_load_lat, to_idx(ld) - body_start, 0);
         }
         let mut load_to_stage1_lat = 0u32;
-        for &s1 in &stage1_insts {
+        for &s1 in stage1_insts.iter() {
             let si = to_idx(s1);
             let mut best = NONE;
             // Latency along data operands of a body non-terminator (no edge args).
@@ -896,7 +890,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         for pos in 0..h_params.len() {
             let p_idx = h_params.start + pos;
             let p_inst = to_u32(p_idx);
-            let back_v = at(&back_args, pos);
+            let back_v = at(back_args, pos);
             let bi = to_idx(back_v);
             if bi < body_start || bi >= body_end {
                 continue;
@@ -945,7 +939,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             &stage0_loads,
             &is_stage0_load,
             &stage1_insts,
-            &back_args,
+            back_args,
             body,
             alloc,
         );
@@ -985,7 +979,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
 ) -> Result<Option<(Func<A>, ModuloSchedStats)>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let Some(plan) = find_pipelinable_loop(&view, opts, alloc) else {
+    let Some(plan) = find_pipelinable_loop(&view, opts, alloc, wave_alloc) else {
         return Ok(None);
     };
 
@@ -1010,7 +1004,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     // Assign new block numbers deterministically.
     // `HeaderBody`: replaces `(header, body)` with `(guard, prologue, kernel, epilogue)`.
     // `SingleBlock`: replaces `(header)` with `(prologue, kernel, epilogue)`.
-    let mut blk_map = filled(blocks, NONE, &alloc);
+    let mut blk_map = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
     let mut next_blk = 0u32;
     let mut guard_blk = NONE;
     let mut prologue_blk = NONE;
@@ -1054,7 +1048,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = crate::simplify::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -1119,18 +1113,18 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let has_any = push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut fixups);
-                let mut g_exit_args = Vec::with_capacity_in(exit_count, alloc);
-                for &ea in &plan.exit_args {
+                let mut g_exit_args = super::scratch_vec(exit_count, wave_alloc);
+                for &ea in plan.exit_args {
                     let ei = to_idx(ea);
                     if ei >= h_params.start && ei < h_params.end {
                         let pos = ei - h_params.start;
-                        g_exit_args.push(EmitVal::resolve(&val_map, at(&plan.pre_args, pos)));
+                        with alloc = wave_alloc { g_exit_args.push(EmitVal::resolve(&val_map, at(plan.pre_args, pos))) };
                     } else {
-                        g_exit_args.push(EmitVal::resolve(&val_map, ea));
+                        with alloc = wave_alloc { g_exit_args.push(EmitVal::resolve(&val_map, ea)) };
                     }
                 }
-                for &pos in &plan.promoted_header_params {
-                    g_exit_args.push(EmitVal::resolve(&val_map, at(&plan.pre_args, pos)));
+                for &pos in plan.promoted_header_params.iter() {
+                    with alloc = wave_alloc { g_exit_args.push(EmitVal::resolve(&val_map, at(plan.pre_args, pos))) };
                 }
                 push_br_emit(&mut func, EmitVal::New(has_any), prologue_blk, &[], exit_blk_new, &g_exit_args, &mut fixups);
             }
@@ -1139,21 +1133,21 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             //    then branches to `kernel` (if `>= 2` iterations) or `epilogue` (`n == 1`).
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
-            let mut pro_map = copy_u32_vec(&val_map, alloc);
+            let mut pro_map = crate::guard_vec(with alloc = wave_alloc { val_map.clone_in() }, wave_alloc);
             let mut pro_aliases = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::new() },
                 move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
             );
             let mut pro_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
             for pos in 0..plan.pre_args.len() {
-                let pa = at(&plan.pre_args, pos);
+                let pa = at(plan.pre_args, pos);
                 let mapped_pa = at(&val_map, to_idx(pa));
                 set_at(&mut pro_map, h_params.start + pos, mapped_pa);
                 if mapped_pa == NONE {
                     with alloc = wave_alloc { pro_aliases.push((to_u32(h_params.start + pos), pa)) };
                 }
             }
-            for &s0 in &plan.stage0_insts {
+            for &s0 in plan.stage0_insts.iter() {
                 let si = to_idx(s0);
                 let mapped = copy_remapped_with_fixups(&view, si, &pro_map, Some(&blk_map), &mut func, &mut pro_fixups);
                 set_at(&mut pro_map, si, mapped);
@@ -1168,10 +1162,10 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(stage_count) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
             );
-            for &pa in &plan.pre_args {
+            for &pa in plan.pre_args {
                 with alloc = wave_alloc { pro_out.push(EmitVal::resolve(&val_map, pa)) };
             }
-            for &ld in &plan.stage0_loads {
+            for &ld in plan.stage0_loads.iter() {
                 with alloc = wave_alloc { pro_out.push(EmitVal::New(at(&pro_map, to_idx(ld)))) };
             }
             push_br_emit(&mut func, EmitVal::New(has_two), kernel_blk, &pro_out, epilogue_blk, &pro_out, &mut fixups);
@@ -1192,7 +1186,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
             );
-            for &ld in &plan.stage0_loads {
+            for &ld in plan.stage0_loads.iter() {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
                 with alloc = wave_alloc { k_loaded.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
@@ -1202,7 +1196,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
 
 
             // Emit Stage 1 for iteration `i_k` consuming prefetched `k_loaded`.
-            let mut s1_map = copy_u32_vec(&val_map, alloc);
+            let mut s1_map = crate::guard_vec(with alloc = wave_alloc { val_map.clone_in() }, wave_alloc);
             for pos in 0..plan.pre_args.len() {
                 set_at(&mut s1_map, h_params.start + pos, at(&k_params, pos));
             }
@@ -1217,7 +1211,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 .rposition(|&i| matches!(view.op(to_idx(i)), Op::Load | Op::Store))
                 .map_or(0, |pos| pos + 1);
             let (prefix, suffix) = plan.stage1_insts.split_at(split);
-            let mut s0_map = copy_u32_vec(&val_map, alloc);
+            let mut s0_map = crate::guard_vec(with alloc = wave_alloc { val_map.clone_in() }, wave_alloc);
             set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
             for (insts, stage0) in [(prefix, false), (plan.stage0_insts.as_slice(), true), (suffix, false)] {
                 let map = if stage0 { &mut s0_map } else { &mut s1_map };
@@ -1238,10 +1232,10 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 if pos == plan.iv_pos {
                     with alloc = wave_alloc { k_out.push(EmitVal::New(i_next)) };
                 } else {
-                    with alloc = wave_alloc { k_out.push(EmitVal::resolve(&s1_map, at(&plan.back_args, pos))) };
+                    with alloc = wave_alloc { k_out.push(EmitVal::resolve(&s1_map, at(plan.back_args, pos))) };
                 }
             }
-            for &ld in &plan.stage0_loads {
+            for &ld in plan.stage0_loads.iter() {
                 with alloc = wave_alloc { k_out.push(EmitVal::New(at(&s0_map, to_idx(ld)))) };
             }
             push_br_emit(&mut func, EmitVal::New(keep_kernel), kernel_blk, &k_out, epilogue_blk, &k_out, &mut fixups);
@@ -1262,14 +1256,14 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
             );
-            for &ld in &plan.stage0_loads {
+            for &ld in plan.stage0_loads.iter() {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
                 with alloc = wave_alloc { e_loaded.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
             let ek1 = push_iconst(&mut func, plan.iv_ty, 1);
             let i_after = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, at(&e_params, plan.iv_pos), ek1);
 
-            let mut e_map = copy_u32_vec(&val_map, alloc);
+            let mut e_map = crate::guard_vec(with alloc = wave_alloc { val_map.clone_in() }, wave_alloc);
             for pos in 0..plan.pre_args.len() {
                 set_at(&mut e_map, h_params.start + pos, at(&e_params, pos));
             }
@@ -1277,41 +1271,41 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut e_map, to_idx(ld), at(&e_loaded, lidx));
             }
             set_at(&mut e_map, to_idx(plan.iv_next_inst), i_after);
-            for &s1 in &plan.stage1_insts {
+            for &s1 in plan.stage1_insts.iter() {
                 let si = to_idx(s1);
                 let mapped = copy_remapped_with_fixups(&view, si, &e_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut e_map, si, mapped);
             }
 
-            let mut epi_exit_args = Vec::with_capacity_in(exit_count, alloc);
+            let mut epi_exit_args = super::scratch_vec(exit_count, wave_alloc);
             match plan.shape {
                 LoopShape::HeaderBody { .. } => {
-                    for &ea in &plan.exit_args {
+                    for &ea in plan.exit_args {
                         let ei = to_idx(ea);
                         if ei >= h_params.start && ei < h_params.end {
                             let pos = ei - h_params.start;
                             let fin = if pos == plan.iv_pos {
                                 EmitVal::New(i_after)
                             } else {
-                                EmitVal::resolve(&e_map, at(&plan.back_args, pos))
+                                EmitVal::resolve(&e_map, at(plan.back_args, pos))
                             };
-                            epi_exit_args.push(fin);
+                            with alloc = wave_alloc { epi_exit_args.push(fin) };
                         } else {
-                            epi_exit_args.push(EmitVal::resolve(&val_map, ea));
+                            with alloc = wave_alloc { epi_exit_args.push(EmitVal::resolve(&val_map, ea)) };
                         }
                     }
-                    for &pos in &plan.promoted_header_params {
+                    for &pos in plan.promoted_header_params.iter() {
                         let fin = if pos == plan.iv_pos {
                             EmitVal::New(i_after)
                         } else {
-                            EmitVal::resolve(&e_map, at(&plan.back_args, pos))
+                            EmitVal::resolve(&e_map, at(plan.back_args, pos))
                         };
-                        epi_exit_args.push(fin);
+                        with alloc = wave_alloc { epi_exit_args.push(fin) };
                     }
                 }
                 LoopShape::SingleBlock { .. } => {
-                    for &ea in &plan.exit_args {
-                        epi_exit_args.push(EmitVal::resolve(&e_map, ea));
+                    for &ea in plan.exit_args {
+                        with alloc = wave_alloc { epi_exit_args.push(EmitVal::resolve(&e_map, ea)) };
                     }
                     // For SingleBlock where `exit` had `header` as sole predecessor, `epilogue`
                     // now dominates `exit`, so expose epilogue's values in `val_map`.
@@ -1322,7 +1316,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                         set_at(&mut val_map, to_idx(ld), at(&e_loaded, lidx));
                     }
                     set_at(&mut val_map, to_idx(plan.iv_next_inst), i_after);
-                    for &s1 in &plan.stage1_insts {
+                    for &s1 in plan.stage1_insts.iter() {
                         let si = to_idx(s1);
                         set_at(&mut val_map, si, at(&e_map, si));
                     }
@@ -1342,7 +1336,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
-            for &pos in &plan.promoted_header_params {
+            for &pos in plan.promoted_header_params.iter() {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
                 let new_p = push_raw_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0);
                 set_at(&mut val_map, h_params.start + pos, new_p);
@@ -1426,7 +1420,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0x1234_5678));
-            b.store(Flags::NONE, v, p, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -1474,7 +1468,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x94d0_49bb_1331_11eb) ^ 0xdead_beef));
-            b.store(Flags::NONE, v, p, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -1593,7 +1587,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k * 37 + 11));
-            b.store(Flags::NONE, v, p, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);

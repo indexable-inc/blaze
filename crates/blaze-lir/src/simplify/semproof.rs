@@ -26,7 +26,7 @@
 
 use core::alloc::Allocator;
 #[cfg(any(test, feature = "cert"))]
-use core::fmt::Write as _;
+use blaze_own::text::format_into;
 
 #[cfg(any(test, feature = "cert"))]
 use blaze_cert::bv_lrat::{
@@ -54,7 +54,7 @@ use super::{
     SimplifyError,
     dce::{
         EdgeEdit, EmitVal, NONE, ValFixup, apply_fixups_with, copy_recording_fixups,
-        dead, filled,
+        dead,
     },
     at_u16, at_u32, set_at, to_idx, to_u32, trunc_u32,
 };
@@ -184,19 +184,19 @@ fn format_bv_counterexample<'a>(
     let mut first = true;
     for (name, width, val) in cex.bv_values.as_slice() {
         if !first {
-            let _ = msg.write_str(", ");
+            format_into(&mut msg, format_args!(", "));
         }
         first = false;
-        let _ = write!(&mut msg, "{}:bv{}={}", name.as_str(), width, val);
+        format_into(&mut msg, format_args!("{}:bv{}={}", name.as_str(), width, val));
     }
     for (name, val) in cex.bool_values.as_slice() {
         if !first {
-            let _ = msg.write_str(", ");
+            format_into(&mut msg, format_args!(", "));
         }
         first = false;
-        let _ = write!(&mut msg, "{}:bool={}", name.as_str(), val);
+        format_into(&mut msg, format_args!("{}:bool={}", name.as_str(), val));
     }
-    let _ = msg.write_char(']');
+    format_into(&mut msg, format_args!("]"));
     msg
 }
 
@@ -340,12 +340,11 @@ impl<'a> CertifiedParamProof<'a> {
         builder.set_goal(goal);
 
         let mut fact_desc = super::cap_str_writer(alloc, 48);
-        let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} != 0");
+        format_into(&mut fact_desc, format_args!("param[{param_idx}]:bv{width} != 0"));
         let mut spec_desc = super::cap_str_writer(alloc, item_name.len().min(1024) + 84);
-        let _ = write!(
-            &mut spec_desc,
+        format_into(&mut spec_desc, format_args!(
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
-        );
+        ));
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: true,
@@ -429,12 +428,11 @@ impl<'a> CertifiedParamProof<'a> {
 
         let sign_tag = if signed { "signed" } else { "unsigned" };
         let mut fact_desc = super::cap_str_writer(alloc, 96);
-        let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
+        format_into(&mut fact_desc, format_args!("param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}"));
         let mut spec_desc = super::cap_str_writer(alloc, item_name.len().min(1024) + 144);
-        let _ = write!(
-            &mut spec_desc,
+        format_into(&mut spec_desc, format_args!(
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
-        );
+        ));
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: false,
@@ -777,12 +775,12 @@ fn is_unreachable_only_block(view: &View<'_>, blk: u32) -> bool {
 }
 
 /// Checks if `Op::Switch` at `inst` covers every integer in `lo..=hi` with explicit cases.
-fn switch_covers_range<A: Allocator + Copy>(
+fn switch_covers_range(
     view: &View<'_>,
     inst: usize,
     lo: u64,
     hi: u64,
-    alloc: &A,
+    alloc: blaze_own::Alloc<'_>,
 ) -> bool {
     if lo > hi {
         return false;
@@ -803,7 +801,7 @@ fn switch_covers_range<A: Allocator + Copy>(
     let Ok(span_usize) = usize::try_from(span) else {
         return false;
     };
-    let mut covered = filled(span_usize, false, alloc);
+    let mut covered = super::scratch_filled(span_usize, false, alloc);
     let width = to_idx(Ty(at_u16(view.tys, scrutinee)).const_words());
     let mut p = cases_at + 1;
     let lo128 = u128::from(lo);
@@ -920,7 +918,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         });
     }
 
-    if core::alloc::Layout::array::<Vec<u32, A>>(blocks).is_err()
+    if core::alloc::Layout::array::<crate::GuardedVec<'_, u32>>(blocks).is_err()
         || core::alloc::Layout::array::<Option<(u64, u64)>>(len).is_err()
         || core::alloc::Layout::array::<AvailableCall>(len).is_err()
     {
@@ -929,7 +927,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     let mut stats = SemProofStats::default();
 
     // Map each instruction to its owning block.
-    let mut block_of = filled(len, 0u32, &alloc);
+    let mut block_of = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
@@ -943,9 +941,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     // -------------------------------------------------------------------------
     // Phase 1: Seed entry parameter proofs & propagate through `Zext`/`Freeze`.
     // -------------------------------------------------------------------------
-    let mut val_non_zero = filled(len, false, &alloc);
-    let mut val_range: Vec<Option<(u64, u64)>, A> = filled(len, None, &alloc);
-    let mut val_no_alias = filled(len, false, &alloc);
+    let mut val_non_zero = super::scratch_filled(len, false, wave_alloc);
+    let mut val_range = super::scratch_filled(len, None::<(u64, u64)>, wave_alloc);
+    let mut val_no_alias = super::scratch_filled(len, false, wave_alloc);
 
     let entry_params = view.params(Block(0));
     for proof in proofs {
@@ -977,7 +975,6 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Bounded fixed-point propagation through `Op::Zext` and `Op::Freeze`.
-    let _ = &val_no_alias;
     for _ in 0..blocks.max(1) + 2 {
         let mut changed = false;
         for inst in 0..len {
@@ -1006,8 +1003,8 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     // Phase 2: Fold `Op::Icmp` using `NonZero` and `[lo, hi]` proofs, and mark
     // exhaustive `Op::Switch` defaults for elision.
     // -------------------------------------------------------------------------
-    let mut folded_icmp: Vec<Option<bool>, A> = filled(len, None, &alloc);
-    let mut elide_switch_default = filled(len, false, &alloc);
+    let mut folded_icmp = super::scratch_filled(len, None, wave_alloc);
+    let mut elide_switch_default = super::scratch_filled(len, false, wave_alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1057,7 +1054,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                     continue;
                 }
                 if let Some((lo, hi)) = val_range.get(scrutinee).copied().flatten() {
-                    if switch_covers_range(&view, inst, lo, hi, &alloc) {
+                    if switch_covers_range(&view, inst, lo, hi, wave_alloc) {
                         set_at(&mut elide_switch_default, inst, true);
                         stats.switch_defaults_elided += 1;
                     }
@@ -1069,8 +1066,8 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     // -------------------------------------------------------------------------
     // Phase 3: Summarize memory and call eligibility once, then plan LICM.
     // -------------------------------------------------------------------------
-    let mut effects = filled(len, Effect::Other, &alloc);
-    let mut writes = filled(blocks, false, &alloc);
+    let mut effects = super::scratch_filled(len, Effect::Other, wave_alloc);
+    let mut writes = super::scratch_filled(blocks, false, wave_alloc);
     let mut call_count = 0usize;
     for &b in &dom.rpo {
         for inst in view.block(Block(b)) {
@@ -1084,9 +1081,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         }
     }
 
-    let mut hoist_into: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut hoist_into = super::scratch_vec::<crate::GuardedVec<'_, u32>>(blocks, wave_alloc);
     for _ in 0..blocks {
-        hoist_into.push(Vec::new_in(alloc));
+        with alloc = wave_alloc { hoist_into.push(super::scratch_vec(0, wave_alloc)) };
     }
     let mut effective_block = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
@@ -1095,9 +1092,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     for v in 0..len {
         with alloc = wave_alloc { effective_block.push(def_block_of(&view, &block_of, v)) };
     }
-    let mut hoisted = filled(len, false, &alloc);
-    let mut parent = filled(blocks, NONE, &alloc);
-    let mut members: Vec<u32, A> = Vec::new_in(alloc);
+    let mut hoisted = super::scratch_filled(len, false, wave_alloc);
+    let mut parent = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut members = super::scratch_vec::<u32>(0, wave_alloc);
     // Reverse RPO visits inner headers first. A natural loop's reachable
     // predecessors below the header are dominated by the header: any bypass
     // would also reach its latch without going through the header.
@@ -1127,7 +1124,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         }
 
         members.clear();
-        members.push(header);
+        with alloc = wave_alloc { members.push(header) };
         let mut cursor = 0;
         let mut loop_writes = at_bool(&writes, h);
         while cursor < members.len() {
@@ -1141,7 +1138,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if member != header {
                     set_at(&mut parent, to_idx(member), header);
                     loop_writes |= at_bool(&writes, to_idx(member));
-                    members.push(member);
+                    with alloc = wave_alloc { members.push(member) };
                 }
             }
         }
@@ -1150,7 +1147,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         // Before a trap or side effect the header executes unconditionally.
         // Elsewhere only verified total value calls can move. Testing dominance
         // at the destination also excludes every definition still in the loop.
-        for &b in &members {
+        for &b in members.as_slice() {
             let mut unconditional = b == header;
             for inst in view.block(Block(b)) {
                 if at_bool(&hoisted, inst) {
@@ -1189,9 +1186,10 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 }
                 set_at(&mut hoisted, inst, true);
                 set_at(&mut effective_block, inst, outside);
-                hoist_into.get_mut(to_idx(outside)).ok_or(SimplifyError::Refused {
+                let dest = hoist_into.get_mut(to_idx(outside)).ok_or(SimplifyError::Refused {
                     inst, what: "invalid hoist destination",
-                })?.push(to_u32(inst));
+                })?;
+                with alloc = wave_alloc { dest.push(to_u32(inst)) };
             }
         }
     }
@@ -1199,17 +1197,17 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     // Phase 4: GVN in final definition order. CfgAnalysis::dominates uses
     // Euler timestamps. Pop sibling scopes once, irrespective of tree depth.
     // Hash collisions always require an exact signature and argument check.
-    let mut alias = filled(len, NONE, &alloc);
-    let mut removed = filled(len, false, &alloc);
-    let mut heads = filled(call_count.max(1), NONE, &alloc);
-    let mut active: Vec<AvailableCall, A> = Vec::new_in(alloc);
-    let mut dstack: Vec<u32, A> = Vec::new_in(alloc);
+    let mut alias = super::scratch_filled(len, NONE, wave_alloc);
+    let mut removed = super::scratch_filled(len, false, wave_alloc);
+    let mut heads = super::scratch_filled(call_count.max(1), NONE, wave_alloc);
+    let mut active = super::scratch_vec::<AvailableCall>(0, wave_alloc);
+    let mut dstack = super::scratch_vec::<u32>(0, wave_alloc);
     if call_count != 0 {
-        dstack.push(0);
+        with alloc = wave_alloc { dstack.push(0) };
     }
     while let Some(b) = dstack.pop() {
         for &child in dom.dom_children(b).iter().rev() {
-            dstack.push(child);
+            with alloc = wave_alloc { dstack.push(child) };
         }
         while let Some(entry) = active.last() {
             if dom.dominates(entry.block, b) {
@@ -1262,13 +1260,14 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             }
             if !at_bool(&removed, inst) {
                 set_at(&mut heads, bucket, to_u32(active.len()));
-                active.push(AvailableCall {
+                let call = AvailableCall {
                     inst: to_u32(inst),
                     block: b,
                     span,
                     bucket,
                     previous: head,
-                });
+                };
+                with alloc = wave_alloc { active.push(call) };
                 if at_bool(&hoisted, inst) {
                     stats.pure_calls_hoisted += 1;
                 }
@@ -1306,8 +1305,8 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     let need_cold_unreach = stats.switch_defaults_elided > 0;
     let cold_unreach_blk = to_u32(blocks);
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut val_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
+    let mut val_fixups = super::scratch_vec::<ValFixup>(0, wave_alloc);
     // Resolve aliases before deferring a use so the fixup names the surviving definition.
     let mut copy = |inst: usize, val_map: &[u32], func: &mut Func<A>, edges: EdgeEdit<'_>| {
         copy_recording_fixups(
@@ -1316,7 +1315,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             |v| EmitVal::resolve(val_map, resolve_alias(&alias, v)),
             None,
             func,
-            |fix| val_fixups.push(fix),
+            |fix| with alloc = wave_alloc { val_fixups.push(fix) },
             edges,
         )
     };
@@ -1332,7 +1331,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             // Emit any calls hoisted into `b` right before `b`'s terminator.
             if inst == term {
                 if let Some(hb) = hoist_into.get(b) {
-                    for &h_inst in hb {
+                    for &h_inst in hb.as_slice() {
                         let hi = to_idx(h_inst);
                         if at_bool(&removed, hi) {
                             continue;
@@ -1510,7 +1509,7 @@ mod tests {
 
         // Verify the surviving `Op::Switch`'s default points to a `BlockKind::Cold` `Unreachable`-only block.
         let sw_inst = (0..ov.len()).find(|&i| ov.op(i) == Op::Switch).expect("switch remains");
-        let def_blk = ov.extra[ov.data[sw_inst] as usize + 1];
+        let def_blk = ov.extra[to_idx(ov.data[sw_inst]) + 1];
         assert_eq!(ov.block_kind(Block(def_blk)), BlockKind::Cold);
         let def_range = ov.block(Block(def_blk));
         assert_eq!(def_range.len(), 1);
@@ -1548,7 +1547,7 @@ mod tests {
         b.begin(entry);
         let p = b.param(Ty::PTR);
         let before = b.call(Flags::NONE, reader, read_sig, &[p]);
-        let _ = b.call(Flags::NONE, writer, write_sig, &[p]);
+        b.call(Flags::NONE, writer, write_sig, &[p]);
         let after = b.call(Flags::NONE, reader, read_sig, &[p]);
         let delta = b.binary(Op::Sub, Flags::NONE, after, before);
         b.ret(&[delta]);
@@ -1633,14 +1632,10 @@ mod tests {
         assert_eq!(out.stats.pure_calls_hoisted, 1, "loop-invariant pure call must be hoisted to preheader");
 
         let ov = out.func.view();
-        let mut calls: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-        for k in 0..ov.len() {
-            if ov.op(k) == Op::Call {
-                calls.push(k);
-            }
-        }
-        assert_eq!(calls.len(), 1, "exactly one pure call must remain");
-        assert!(ov.block(Block(1)).contains(&calls[0]), "surviving pure call must be hoisted into preheader");
+        let mut calls = (0..ov.len()).filter(|&k| ov.op(k) == Op::Call);
+        let call = calls.next().expect("one pure call must remain");
+        assert_eq!(calls.next(), None, "exactly one pure call must remain");
+        assert!(ov.block(Block(1)).contains(&call), "surviving pure call must be hoisted into preheader");
 
         // Verify via `eval::run_calls_in` that values match AND `f(x)` runs 0 times for n=0, ONCE for n>0!
         struct CountingBodies<'a> {
@@ -1666,7 +1661,7 @@ mod tests {
             else {
                 panic!("orig did not return");
             };
-            assert_eq!(orig_bodies.calls.get(), (2 * nv) as u32, "orig must execute f(x) 2*N times");
+            assert_eq!(u128::from(orig_bodies.calls.get()), 2 * nv, "orig must execute f(x) 2*N times");
 
             let opt_bodies = CountingBodies { pure_f: &pure_f, calls: Cell::new(0) };
             let Outcome::Returned(opt_ret) =

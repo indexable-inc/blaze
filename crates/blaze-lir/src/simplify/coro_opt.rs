@@ -26,7 +26,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, filled, for_each_use},
+    dce::{NONE, for_each_use},
     at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis, ty::Form};
@@ -148,14 +148,14 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
 /// Process buckets deepest first. The first predecessor to reach a block
 /// supplies its best depth, capped by the block's own depth. Each block
 /// enters one bucket at most once, including in irreducible loops.
-fn suspend_depths<A: Allocator + Copy>(
+fn suspend_depths<'a, A: Allocator + Copy>(
     view: &View<'_>,
     dom: &CfgAnalysis<A>,
-    alloc: &A,
-) -> Vec<u32, A> {
-    let mut depth = filled(dom.blocks, 0u32, alloc);
-    let mut heads = filled(dom.blocks, NONE, alloc);
-    let mut next = filled(dom.blocks, NONE, alloc);
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, u32> {
+    let mut depth = super::scratch_filled(dom.blocks, 0u32, wave_alloc);
+    let mut heads = super::scratch_filled(dom.blocks, NONE, wave_alloc);
+    let mut next = super::scratch_filled(dom.blocks, NONE, wave_alloc);
     let mut reach = |b: u32, from: u32, heads: &mut [u32], next: &mut [u32]| {
         let d = from.min(dom.dom_level(b));
         let i = to_idx(b);
@@ -257,7 +257,7 @@ fn color_saved_values<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(saved_insts.len().min(len)) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut saved_ord = filled(len, NONE, &alloc);
+    let mut saved_ord = crate::simplify::scratch_filled(len, NONE, wave_alloc);
     for &inst in saved_insts {
         let inst_idx = to_idx(inst);
         if inst_idx >= len {
@@ -274,9 +274,9 @@ fn color_saved_values<A: Allocator + Copy>(
 
     let n = unique_saved.len();
     if n == 0 {
-        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
-            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
-        })?;
+        let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
+            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+        };
         return Ok(CoroFramePlan {
             slots: Vec::new_in(alloc),
             total_bytes: total,
@@ -314,7 +314,7 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // Group saved value ordinals by defining block in a flat CSR.
-    let mut def_off = filled(blocks + 1, 0u32, &alloc);
+    let mut def_off = crate::simplify::scratch_filled(blocks + 1, 0u32, wave_alloc);
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
         let Some(count) = dbi.checked_add(1).and_then(|index| def_off.get_mut(index)) else {
@@ -340,21 +340,23 @@ fn color_saved_values<A: Allocator + Copy>(
     });
 
     // Naive sequential layout: distinct non-overlapping offset for every saved value.
-    let mut offsets = filled(n, 0u32, &alloc);
+    let mut offsets = crate::simplify::scratch_filled(n, 0u32, wave_alloc);
     let mut naive_at = u64::from(prefix_bytes);
     for &i in order.iter() {
         let (size, align) = at_pair(&sizes, i);
         let start = align_up(naive_at, align);
-        let offset = u32::try_from(start).map_err(|_| SimplifyError::Refused {
-            inst: to_idx(at_u32(&unique_saved, i)),
-            what: "naive coroutine frame offset overflows u32",
-        })?;
+        let Ok(offset) = u32::try_from(start) else {
+            return Err(SimplifyError::Refused {
+                inst: to_idx(at_u32(&unique_saved, i)),
+                what: "naive coroutine frame offset overflows u32",
+            });
+        };
         set_at(&mut offsets, i, offset);
         naive_at = start + u64::from(size);
     }
-    let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" }
-    })?;
+    let Ok(naive_bytes) = u32::try_from(align_up(naive_at, total_align)) else {
+        return Err(SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" });
+    };
 
     let finish = |offsets: &[u32], total_bytes: u32| {
         let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
@@ -395,11 +397,11 @@ fn color_saved_values<A: Allocator + Copy>(
             *cur += prev;
         }
     }
-    let mut def_cur = filled(blocks, 0u32, &alloc);
+    let mut def_cur = crate::simplify::scratch_filled(blocks, 0u32, wave_alloc);
     for b in 0..blocks {
         set_at(&mut def_cur, b, at_u32(&def_off, b));
     }
-    let mut def_ords = filled(n, 0u32, &alloc);
+    let mut def_ords = crate::simplify::scratch_filled(n, 0u32, wave_alloc);
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
         let pos = to_idx(at_u32(&def_cur, dbi));
@@ -409,7 +411,7 @@ fn color_saved_values<A: Allocator + Copy>(
 
     // Build exact spill-slot interference bit matrix over saved values.
     let rw = crate::arith::ceil_div_usize(n, 64);
-    let mut conflicts = filled(n * rw, 0u64, &alloc);
+    let mut conflicts = crate::simplify::scratch_filled(n * rw, 0u64, wave_alloc);
 
     // 1. Saved values defined in the same block always interfere (both are live-out when spilled).
     for b in 0..blocks {
@@ -435,7 +437,7 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // 2. Same-block def-before-first-use conflicts and non-defining use-block collection.
-    let mut seen_blk = filled(n, NONE, &alloc);
+    let mut seen_blk = crate::simplify::scratch_filled(n, NONE, wave_alloc);
     let mut use_pairs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
@@ -477,8 +479,8 @@ fn color_saved_values<A: Allocator + Copy>(
     // 3. Backward live-out walk per saved value: if `ord` is live-out of `pred`, it conflicts
     //    with every saved value defined in `pred`.
     use_pairs.sort_unstable();
-    let mut live_in_seen = filled(blocks, NONE, &alloc);
-    let mut live_out_seen = filled(blocks, NONE, &alloc);
+    let mut live_in_seen = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
+    let mut live_out_seen = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
     let mut work = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -519,7 +521,7 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // Share byte ranges only among non-conflicting values.
-    let mut placed = filled(n, false, &alloc);
+    let mut placed = crate::simplify::scratch_filled(n, false, wave_alloc);
     let mut taken = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
         move |v: blaze_own::cap::Vec<(u64, u64)>| with alloc = wave_alloc { v.free() },
@@ -549,22 +551,26 @@ fn color_saved_values<A: Allocator + Copy>(
             at = align_up(end, align);
         }
         let end = at + u64::from(size);
-        let _end_u32 = u32::try_from(end).map_err(|_| SimplifyError::Refused {
-            inst: to_idx(at_u32(&unique_saved, i)),
-            what: "colored coroutine frame offset overflows u32",
-        })?;
-        let off = u32::try_from(at).map_err(|_| SimplifyError::Refused {
-            inst: to_idx(at_u32(&unique_saved, i)),
-            what: "colored coroutine frame offset overflows u32",
-        })?;
+        let Ok(_end_u32) = u32::try_from(end) else {
+            return Err(SimplifyError::Refused {
+                inst: to_idx(at_u32(&unique_saved, i)),
+                what: "colored coroutine frame offset overflows u32",
+            });
+        };
+        let Ok(off) = u32::try_from(at) else {
+            return Err(SimplifyError::Refused {
+                inst: to_idx(at_u32(&unique_saved, i)),
+                what: "colored coroutine frame offset overflows u32",
+            });
+        };
         set_at(&mut offsets, i, off);
         set_at(&mut placed, i, true);
         colored_end = colored_end.max(end);
     }
 
-    let total_bytes = u32::try_from(align_up(colored_end, total_align)).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" }
-    })?;
+    let Ok(total_bytes) = u32::try_from(align_up(colored_end, total_align)) else {
+        return Err(SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" });
+    };
 
     Ok(finish(&offsets, total_bytes))
 }
@@ -592,9 +598,9 @@ pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 || saved_insts.is_empty() {
-        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
-            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
-        })?;
+        let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
+            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+        };
         return Ok(CoroFramePlan {
             slots: Vec::new_in(alloc),
             total_bytes: total,
@@ -609,7 +615,9 @@ pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
     }
 
     let dom = CfgAnalysis::build(&view, alloc);
-    let mut block_of = filled(len, 0u32, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut block_of = crate::simplify::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         for inst in view.block(Block(b_u32)) {
@@ -649,9 +657,9 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
-        let total = u32::try_from(align_up(u64::from(prefix_bytes), base_align)).map_err(|_| {
-            SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" }
-        })?;
+        let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
+            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+        };
         return Ok(CoroFramePlan {
             slots: Vec::new_in(alloc),
             total_bytes: total,
@@ -670,10 +678,10 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     // 1. Check `can_sync_complete`: path from entry block 0 to `Op::Return` visiting zero `Op::Suspend`.
     let mut can_sync_complete = false;
     {
-        let mut seen = filled(blocks, false, &alloc);
-        let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut seen = crate::simplify::scratch_filled(blocks, false, wave_alloc);
+        let mut work = super::scratch_vec(blocks, wave_alloc);
         set_at(&mut seen, 0, true);
-        work.push(0);
+        with alloc = wave_alloc { work.push(0) };
         while let Some(b) = work.pop() {
             let term = view.terminator(Block(b));
             let op = view.op(term);
@@ -686,7 +694,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
                     let si = to_idx(s);
                     if !at_bool(&seen, si) {
                         set_at(&mut seen, si, true);
-                        work.push(s);
+                        with alloc = wave_alloc { work.push(s) };
                     }
                 }
             }
@@ -694,10 +702,10 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     }
 
     // 2. Share one CFG traversal across all suspends and all SSA values.
-    let depth = suspend_depths(&view, &dom, &alloc);
-    let block_of = super::dce::owners(&view, &alloc);
+    let depth = suspend_depths(&view, &dom, wave_alloc);
+    let block_of = super::dce::scratch_owners(&view, wave_alloc);
     let entry_params = view.params(Block(0));
-    let mut is_saved = filled(len, false, &alloc);
+    let mut is_saved = crate::simplify::scratch_filled(len, false, wave_alloc);
     for &b in &dom.rpo {
         let limit = at_u32(&depth, to_idx(b));
         if limit == 0 {

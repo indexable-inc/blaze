@@ -25,17 +25,18 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
+    scratch_filled, scratch_vec,
     decode::IntMode::Narrow,
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each,
         map_data_val, push_bin_emit,
         push_bin, push_iconst, push_inst,
     },
     at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     builder::{Builder, Full, MemAttrs, Param, Variadic},
     cfg::CfgAnalysis,
     func::{Conv, Ext, FnAttrs, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigRec},
@@ -87,13 +88,13 @@ struct StridedLoad {
 }
 
 /// Prefetch plan attached to a single counted loop body.
-struct LoopPrefetchPlan<A: Allocator> {
+struct LoopPrefetchPlan<'a> {
     iv: u32,
     bound: u32,
     lookahead_delta: u64,
-    strided: Vec<StridedLoad, A>,
+    strided: GuardedVec<'a, StridedLoad>,
     /// Original loads of loop-carried successor pointers, in body order.
-    links: Vec<usize, A>,
+    links: GuardedVec<'a, usize>,
 }
 
 /// Checks whether `val` is `iv`, `iv << k`, or `iv * c` (for `c >= 1`).
@@ -244,8 +245,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         return Ok(PrefetchOutput { func: view.to_func_in(alloc), stats: PrefetchStats::default() });
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut pred_counts = filled(blocks, 0u32, &alloc);
+    let mut inst_block = scratch_filled(len, 0u32, wave_alloc);
+    let mut pred_counts = scratch_filled(blocks, 0u32, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
@@ -263,9 +264,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 
     let mut plans = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<LoopPrefetchPlan<A>>| with alloc = wave_alloc { v.free() },
+        move |v: blaze_own::cap::Vec<LoopPrefetchPlan<'_>>| with alloc = wave_alloc { v.free() },
     );
-    let mut planned_body = filled(blocks, usize::MAX, &alloc);
+    let mut planned_body = scratch_filled(blocks, usize::MAX, wave_alloc);
 
     for hdr_idx in 0..blocks {
         let hdr = to_u32(hdr_idx);
@@ -389,10 +390,10 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         }
 
         // Deduplicate during planning, preserving the first occurrence in body order.
-        let mut strided = Vec::new_in(alloc);
+        let mut strided = scratch_vec(0, wave_alloc);
         let mut seen: Set<StridedLoad, FixedState, A> =
             Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut links = Vec::new_in(alloc);
+        let mut links = scratch_vec(0, wave_alloc);
 
         let is_invariant_base = |base: u32| -> bool {
             let bb = at_u32(&inst_block, to_idx(base));
@@ -413,7 +414,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                 && Ty(at_u16(view.tys, inst)) == Ty::PTR
                 && at_u32(view.extra, ljat + 2 + (ptr_v - hparams.start)) == to_u32(inst)
             {
-                links.push(inst);
+                with alloc = wave_alloc { links.push(inst) };
             }
             if view.op(ptr_v) != Op::PtrAdd {
                 continue;
@@ -428,7 +429,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             if let Some(scale) = decompose_iv_scale(&view, off_v, iv) {
                 let stream = StridedLoad { base, scale, load_off };
                 if seen.insert(stream) {
-                    strided.push(stream);
+                    with alloc = wave_alloc { strided.push(stream) };
                     if strided.len() == MAX_PREFETCHES_PER_LOOP {
                         break;
                     }
@@ -468,7 +469,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut stats = PrefetchStats::default();
 
@@ -768,7 +769,7 @@ mod tests {
         let pf_count = (0..v.len())
             .filter(|&k| {
                 v.op(k) == Op::TargetIntrinsic
-                    && v.intrinsic_name(IntrinsicId(v.extra[v.data[k] as usize]))
+                    && v.intrinsic_name(IntrinsicId(v.extra[to_idx(v.data[k])]))
                         == PREFETCH_READ_L1_INTRINSIC.as_bytes()
             })
             .count();
@@ -892,7 +893,7 @@ mod tests {
         let base = b.slot_addr(slot);
         for (idx, &byte) in ctrl.iter().enumerate() {
             let bv = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, bv, base, idx as i32, MemAttrs::default());
+            b.store(Flags::NONE, bv, base, i32::try_from(idx).unwrap(), MemAttrs::default());
         }
         let mask = b.call(Flags::NONE, callee_ref, probe_sig, &[base, h2_arg]);
         b.ret(&[mask]);
@@ -910,7 +911,7 @@ mod tests {
         .expect("evaluator runs swisstable_probe_16b");
         match outcome {
             Outcome::Returned(rets) => match rets[..] {
-                [Val::Int(v)] => v as u64,
+                [Val::Int(v)] => super::super::trunc_u64(v),
                 _ => panic!("unexpected return values: {rets:?}"),
             },
             other => panic!("unexpected outcome: {other:?}"),
@@ -1005,10 +1006,10 @@ mod tests {
         let exp = b.slot_addr(exp_slot);
         for (idx, &byte) in expected.iter().enumerate() {
             let bv = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, bv, exp, idx as i32, MemAttrs::default());
+            b.store(Flags::NONE, bv, exp, i32::try_from(idx).unwrap(), MemAttrs::default());
         }
         let written = b.call(Flags::NONE, callee_ref, utoa_sig, &[v, dst]);
-        let exp_len = b.iconst(Ty::I64, expected.len() as u128);
+        let exp_len = b.iconst(Ty::I64, u128::try_from(expected.len()).unwrap());
         let cmp = b.memcmp(dst, exp, exp_len, MemAttrs::default());
         b.ret(&[written, cmp]);
         let harness = b.finish_checked().unwrap();
@@ -1027,7 +1028,7 @@ mod tests {
             Outcome::Returned(rets) => {
                 assert_eq!(
                     rets[..],
-                    [Val::Int(expected.len() as u128), Val::Int(0)],
+                    [Val::Int(u128::try_from(expected.len()).unwrap()), Val::Int(0)],
                     "fast_utoa_u64({val}) expected {:?} (len {})",
                     core::str::from_utf8(expected).unwrap(),
                     expected.len()
