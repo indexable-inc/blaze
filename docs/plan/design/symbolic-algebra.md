@@ -79,7 +79,7 @@ re-exported as `bstd::algebra`), backed by two small compiler seams when lifting
 ## Compiler integration
 
 The previous body-IR prototype was removed in the two-IR migration. The planned integration
-lifts a verified pure body from `crates/blaze-typeck/src/typed_body` into an expression graph, then splices the
+lifts a verified pure body from `crates/blaze-air` into an expression graph, then splices the
 transformed graph back into AIR for verification and code generation. The user-facing
 `expr_of` and `splice!` interfaces also remain planned. See [autodiff.md](../../future/autodiff.md).
 

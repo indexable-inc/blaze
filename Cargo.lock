@@ -34,6 +34,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-air"
+version = "0.0.0"
+dependencies = [
+ "blaze-flow",
+ "blaze-format",
+ "blaze-ids",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-zir",
+]
+
+[[package]]
 name = "blaze-algebra"
 version = "0.0.0"
 dependencies = [
@@ -1718,6 +1730,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-regex-dfa"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-regex",
+]
+
+[[package]]
 name = "blaze-remote"
 version = "0.0.0"
 dependencies = [
@@ -2461,20 +2481,19 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-comptime",
  "blaze-expand",
  "blaze-flow",
  "blaze-formal",
- "blaze-format",
  "blaze-format-core",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
  "blaze-lint-defs",
- "blaze-lir",
  "blaze-machine",
  "blaze-own",
- "blaze-regex",
+ "blaze-regex-dfa",
  "blaze-sim",
  "blaze-solve",
  "blaze-surface",

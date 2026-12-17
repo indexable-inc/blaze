@@ -1,6 +1,6 @@
 {
   "crate": "blaze-typeck",
-  "status": "dirty",
+  "status": "clean",
   "wave": 3,
   "last_pr": 3974,
   "fixed": [
@@ -177,31 +177,19 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P1",
-      "summary": "Extract blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) out of blaze-typeck",
-      "files": [
-        "crates/blaze-typeck/src/air.rs",
-        "crates/blaze-typeck/src/regex_dfa.rs"
-      ],
-      "blocked_by": "sub-crate extraction lane"
-    }
-  ],
+  "open": [],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "crates/blaze-air (2,744 LOC)",
-      "crates/blaze-regex-dfa (2,459 LOC)"
-    ],
-    "notes": "Zero in-crate P0/P1 findings remain in blaze-typeck (excluding air.rs and regex_dfa.rs, which are reserved for imminent sub-crate extraction; extracting crates/blaze-air also severs the blaze-effects -> blaze-typeck dependency). Status stays dirty solely because placement.optimal is false until extraction lands."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H235 extracted blaze-air and blaze-regex-dfa. After H215, switch blaze-effects from blaze-typeck to blaze-air with a one-line dependency change and update the typed_body imports."
   },
   "conclusions": [
     "Specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0s were closed in H4 (#3875).",
     "Wave-2 struct privacy, foreign #[non_exhaustive], borrow-AIR, coercion, capture, smartcast, and portable soundness bugs across 45 files were closed in H25B (#3892).",
     "Wave-3 type/const placeholder separation, HRTB/dyn lifetime preservation, and in-crate de-jank sweep across 71 files landed in H59 (#3930).",
-    "Wave-3 cross-crate tuple pass (#3974, H97, 12 blaze-typeck files paired with 13 blaze-solve files) closed the out_init.rs slice-move unwind panic, migrated all BrandedAlloc::new sites in contracts.rs to BrandedAlloc::scope, finished all 4 #3930 (blaze-solve, blaze-typeck) follow-ups, and fixed env_fields.rs and portable.rs record_schemas P1s; ZERO in-crate P0/P1 findings remain outside pending air.rs / regex_dfa.rs extractions.",
+    "Wave-3 cross-crate tuple pass (#3974, H97, 12 blaze-typeck files paired with 13 blaze-solve files) closed the out_init.rs slice-move unwind panic, migrated all BrandedAlloc::new sites in contracts.rs to BrandedAlloc::scope, finished all 4 #3930 (blaze-solve, blaze-typeck) follow-ups, and fixed env_fields.rs and portable.rs record_schemas P1s.",
     "Downstream blaze-ladder note #1: crates/blaze-ladder/src/front2/heads.rs:7396 and crates/blaze-ladder/src/world_items.rs:1451 still omit variant-level #[non_exhaustive] attributes.",
-    "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks."
+    "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
+    "H235 preserves blaze_typeck::typed_body and the regex-gated blaze_typeck::regex_dfa through public crate re-exports."
   ]
 }

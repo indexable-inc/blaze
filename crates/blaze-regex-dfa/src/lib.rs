@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Compile-time Regular-Language DFA, Boolean-Algebra Exhaustiveness/Shadowing Prover, and
 //! Single-Pass Multi-Arm Matcher for Blaze `re"..."` patterns.
 //!
@@ -24,6 +22,16 @@
 //! 4. **Single-pass combined Multi-Arm DFA** ([`CompiledMultiDfa`]) with exact first-match
 //!    priority, an automatic **reverse-trie suffix fast path** ([`ReverseSuffixTrie`]) for
 //!    `re".*<literal>"` dispatch tables, and named capture extraction (`(?<name>...)` -> `&str`).
+
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
 use core::fmt;

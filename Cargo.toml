@@ -206,6 +206,8 @@ blaze-ids.opt-level = 2
 blaze-ty.opt-level = 2
 blaze-solve.opt-level = 2
 blaze-typeck.opt-level = 2
+blaze-air.opt-level = 2
+blaze-regex-dfa.opt-level = 2
 blaze-impls.opt-level = 2
 blaze-flow.opt-level = 2
 blaze-borrow.opt-level = 2
@@ -340,6 +342,7 @@ codegen-units = 1
 [workspace.dependencies]
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
+blaze-air = { path = "crates/blaze-air" }
 blaze-algebra = { path = "crates/blaze-algebra" }
 blaze-alloc-count = { path = "crates/blaze-alloc-count" }
 blaze-answer = { path = "crates/blaze-answer" }
@@ -471,6 +474,7 @@ blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-regex = { path = "crates/blaze-regex" }
+blaze-regex-dfa = { path = "crates/blaze-regex-dfa" }
 blaze-remote = { path = "crates/blaze-remote", default-features = false }
 blaze-repl = { path = "crates/blaze-repl" }
 blaze-replay = { path = "crates/blaze-replay" }

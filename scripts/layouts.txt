@@ -4,6 +4,9 @@
 # `none`, persisted with no such test yet, so a change of its value is refused until one is written and named;
 # or `not persisted: <why>`. Checked by scripts/src/bin/layouts.rs in CI.
 # file	const	verdict
+crates/blaze-air/src/lib.rs	BZAIR_MAGIC	test previous_stage_b_layout_requires_valid_wire_columns
+crates/blaze-air/src/lib.rs	BZAIR_VERSION	test previous_stage_b_layout_requires_valid_wire_columns
+crates/blaze-air/src/record.rs	STAGE_B_SCHEMA	test previous_stage_b_layout_requires_valid_wire_columns
 crates/blaze-answer/src/lib.rs	FORMAT	none
 crates/blaze-answer/src/lib.rs	ROOT_MAGIC	none
 crates/blaze-answer/src/lib.rs	SEGMENT_MAGIC	none
@@ -328,9 +331,6 @@ crates/blaze-tokens/src/form.rs	TOKENS_SCHEMA	none
 crates/blaze-toolchain/src/record.rs	MAGIC	none
 crates/blaze-typeck/src/checked_record.rs	CHECKED_RECORD_MAGIC	test previous_magic_bzchkd14_is_rejected
 crates/blaze-typeck/src/rules/record_layout.rs	WIRE_MAGIC	none
-crates/blaze-typeck/src/typed_body/mod.rs	BZAIR_MAGIC	test previous_stage_b_layout_requires_valid_wire_columns
-crates/blaze-typeck/src/typed_body/mod.rs	BZAIR_VERSION	test previous_stage_b_layout_requires_valid_wire_columns
-crates/blaze-typeck/src/typed_body/record.rs	STAGE_B_SCHEMA	test previous_stage_b_layout_requires_valid_wire_columns
 crates/blaze-ui/src/slug.rs	BZG1_MAGIC	not persisted: static site font outline table built by gen/glyphtable.ts
 crates/blaze-ui/src/slug.rs	BZG1_VERSION	not persisted: static site font outline table built by gen/glyphtable.ts
 crates/blaze-unicode/src/lib.rs	UNICODE_VERSION	none
