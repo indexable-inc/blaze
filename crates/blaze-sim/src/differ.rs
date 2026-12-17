@@ -435,7 +435,8 @@ fn one_case<I: Debug, O: Debug + PartialEq>(
                 tally.panicked_alike = tally.panicked_alike.saturating_add(1);
                 continue;
             }
-            (Answer::Returned(_) | Answer::Panicked { .. }, _) => {}
+            (Answer::Returned(_), Answer::Returned(_) | Answer::Panicked { .. })
+            | (Answer::Panicked { .. }, Answer::Returned(_)) => {}
         }
         let pair = Pair {
             input: &input,
@@ -476,7 +477,7 @@ fn answer<I, O>(side: &Side<'_, I, O>, input: &I, normalize: fn(O) -> O) -> Answ
 /// The answer of a side that panicked with `payload`: its text.
 fn panicked<O>(payload: &(dyn Any + Send)) -> Answer<O> {
     let message = match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-        (Some(text), _) => (*text).to_owned(),
+        (Some(text), Some(_) | None) => (*text).to_owned(),
         (None, Some(text)) => text.clone(),
         (None, None) => "a panic whose payload is not text".to_owned(),
     };

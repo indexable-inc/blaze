@@ -907,7 +907,7 @@ fn eval_sym_op(
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
             match (pool.as_const(sa), pool.as_const(sb)) {
-                (_, Some(0)) => {
+                (None | Some(_), Some(0)) => {
                     push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
                 (Some(x), Some(y)) => {
@@ -918,10 +918,10 @@ fn eval_sym_op(
                         )?;
                     }
                 }
-                (_, Some(y)) if y != -1 => {
+                (None, Some(y)) if y != -1 => {
                     // Non-zero constant divisor != -1 can never trigger UB.
                 }
-                (_, None) | (None, Some(_)) => {
+                (None | Some(_), None) | (None, Some(_)) => {
                     push_ub(
                         ubs,
                         GuardedUb { guard: active_guard, pred: UbPred::DivSafe(sa, sb) },

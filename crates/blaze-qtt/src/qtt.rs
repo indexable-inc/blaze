@@ -51,7 +51,9 @@ impl Qty {
     #[must_use]
     pub const fn add(self, rhs: Self) -> Self {
         match (self, rhs) {
-            (Self::Zero, q) | (q, Self::Zero) => q,
+            (Self::Zero, Self::Zero) => Self::Zero,
+            (Self::Zero, Self::One) | (Self::One, Self::Zero) => Self::One,
+            (Self::Zero, Self::Many) | (Self::Many, Self::Zero) => Self::Many,
             (Self::One | Self::Many, Self::One | Self::Many) => Self::Many,
         }
     }
@@ -67,8 +69,8 @@ impl Qty {
         match (self, rhs) {
             (Self::Zero, Self::Zero | Self::One | Self::Many)
             | (Self::One | Self::Many, Self::Zero) => Self::Zero,
-            (Self::One, q) | (q, Self::One) => q,
-            (Self::Many, Self::Many) => Self::Many,
+            (Self::One, Self::One) => Self::One,
+            (Self::One, Self::Many) | (Self::Many, Self::One | Self::Many) => Self::Many,
         }
     }
 
@@ -122,7 +124,9 @@ impl Qty {
         match (self, other) {
             (Self::Zero, Self::Zero) => Some(Self::Zero),
             (Self::One, Self::One) => Some(Self::One),
-            (Self::Many, q) | (q, Self::Many) => Some(q),
+            (Self::Many, Self::Zero) | (Self::Zero, Self::Many) => Some(Self::Zero),
+            (Self::Many, Self::One) | (Self::One, Self::Many) => Some(Self::One),
+            (Self::Many, Self::Many) => Some(Self::Many),
             (Self::Zero, Self::One) | (Self::One, Self::Zero) => None,
         }
     }

@@ -757,16 +757,9 @@ impl<'id> VerifyIr<'id> {
     /// Resolves a stored name slice by `(offset, len)`.
     #[inline]
     pub fn name_str(&self, offset: u32, len: u16) -> &str {
-        let start = usize::try_from(offset).expect("name offset fits usize");
-        let end = start.saturating_add(usize::from(len));
-        let bytes = self.names.as_slice();
-        if end <= bytes.len() {
-            match core::str::from_utf8(&bytes[start..end]) {
-                Ok(s) => s,
-                Err(_) => "",
-            }
-        } else {
-            ""
+        match core::str::from_utf8(pool_slice(self.names.as_slice(), offset, len)) {
+            Ok(s) => s,
+            Err(_) => "",
         }
     }
 
@@ -832,7 +825,7 @@ impl<'id> VerifyIr<'id> {
             return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
         }
         let offset = u32::try_from(self.names.len()).map_err(|_| VerifyError::AllocFailure)?;
-        let base_start = usize::try_from(info.name_offset).expect("name offset fits usize");
+        let base_start = usize::try_from(info.name_offset).map_err(|_| VerifyError::AllocFailure)?;
         let base_len = usize::from(info.name_len);
         // Copy base name bytes safely without overlapping slices.
         let suffix_bytes = suffix.as_bytes();
@@ -937,9 +930,8 @@ impl<'id> VerifyIr<'id> {
     /// Returns metadata for `var`.
     #[inline]
     pub fn var_info(&self, var: VarId) -> Result<VarInfo, VerifyError> {
-        self.vars
-            .as_slice()
-            .get(usize::try_from(var.0).expect("variable ID fits usize"))
+        pool_slice(self.vars.as_slice(), var.0, 1)
+            .first()
             .copied()
             .ok_or(VerifyError::InvalidVar { var, count: self.var_count() })
     }
@@ -947,18 +939,17 @@ impl<'id> VerifyIr<'id> {
     /// Returns the name of `var`.
     #[inline]
     pub fn var_name(&self, var: VarId) -> &str {
-        match self.vars.as_slice().get(usize::try_from(var.0).expect("variable ID fits usize")) {
-            Some(info) => self.name_str(info.name_offset, info.name_len),
-            None => "",
+        match self.var_info(var) {
+            Ok(info) => self.name_str(info.name_offset, info.name_len),
+            Err(_) => "",
         }
     }
 
     /// Returns metadata for `func`.
     #[inline]
     pub fn func_info(&self, func: FuncSymId) -> Result<FuncSymInfo, VerifyError> {
-        self.funcs
-            .as_slice()
-            .get(usize::try_from(func.0).expect("function ID fits usize"))
+        pool_slice(self.funcs.as_slice(), func.0, 1)
+            .first()
             .copied()
             .ok_or(VerifyError::InvalidFunc { func, count: self.func_count() })
     }
@@ -966,18 +957,17 @@ impl<'id> VerifyIr<'id> {
     /// Returns the name of `func`.
     #[inline]
     pub fn func_name(&self, func: FuncSymId) -> &str {
-        match self.funcs.as_slice().get(usize::try_from(func.0).expect("function ID fits usize")) {
-            Some(info) => self.name_str(info.name_offset, info.name_len),
-            None => "",
+        match self.func_info(func) {
+            Ok(info) => self.name_str(info.name_offset, info.name_len),
+            Err(_) => "",
         }
     }
 
     /// Returns the expression node for `id`.
     #[inline]
     pub fn expr(&self, id: ExprId) -> Result<Expr, VerifyError> {
-        self.exprs
-            .as_slice()
-            .get(usize::try_from(id.0).expect("expression ID fits usize"))
+        pool_slice(self.exprs.as_slice(), id.0, 1)
+            .first()
             .copied()
             .ok_or(VerifyError::InvalidExpr { expr: id, count: self.expr_count() })
     }
@@ -985,9 +975,8 @@ impl<'id> VerifyIr<'id> {
     /// Returns the predicate node for `id`.
     #[inline]
     pub fn pred(&self, id: PredId) -> Result<Pred, VerifyError> {
-        self.preds
-            .as_slice()
-            .get(usize::try_from(id.0).expect("predicate ID fits usize"))
+        pool_slice(self.preds.as_slice(), id.0, 1)
+            .first()
             .copied()
             .ok_or(VerifyError::InvalidPred { pred: id, count: self.pred_count() })
     }
@@ -995,9 +984,8 @@ impl<'id> VerifyIr<'id> {
     /// Returns the statement node for `id`.
     #[inline]
     pub fn stmt(&self, id: StmtId) -> Result<Stmt, VerifyError> {
-        self.stmts
-            .as_slice()
-            .get(usize::try_from(id.0).expect("statement ID fits usize"))
+        pool_slice(self.stmts.as_slice(), id.0, 1)
+            .first()
             .copied()
             .ok_or(VerifyError::InvalidStmt { stmt: id, count: self.stmt_count() })
     }
@@ -1005,10 +993,12 @@ impl<'id> VerifyIr<'id> {
     /// Returns the child statement slice for a [`Stmt::Seq`].
     #[inline]
     pub fn seq_items(&self, start: u32, len: u32) -> &[StmtId] {
-        let s = usize::try_from(start).expect("sequence offset fits usize");
-        let e = s.saturating_add(usize::try_from(len).expect("sequence length fits usize"));
-        let items = self.stmt_items.as_slice();
-        if e <= items.len() { &items[s..e] } else { &[] }
+        let Ok(offset) = usize::try_from(start) else { return &[] };
+        let Ok(count) = usize::try_from(len) else { return &[] };
+        match self.stmt_items.as_slice().get(offset..).and_then(|tail| tail.get(..count)) {
+            Some(items) => items,
+            None => &[],
+        }
     }
 
     // ---- Expression constructors ----

@@ -259,9 +259,9 @@ pub(crate) fn enforced(
                 passed.cases
             ))
         }
-        (ObserveMode::Observe, _)
+        (ObserveMode::Observe, Verdict::Passed(_))
         | (
-            ObserveMode::Enforce,
+            ObserveMode::Observe | ObserveMode::Enforce,
             Verdict::Failed(_)
             | Verdict::NotAFunction { .. }
             | Verdict::DrewNothing { .. }
@@ -364,7 +364,7 @@ fn decide<O: Outcome>(
                 None => {
                     let text =
                         match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-                            (Some(text), _) => (*text).to_owned(),
+                            (Some(text), Some(_) | None) => (*text).to_owned(),
                             (None, Some(text)) => text.clone(),
                             (None, None) => "a panic whose payload is not text".to_owned(),
                         };
@@ -436,7 +436,7 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         given_run = plan.tapes_len();
     }
     let seeds = match (&config.given.tape, config.given.seed) {
-        (Some(_), _) | (None, Some(_)) => 1,
+        (Some(_), Some(_) | None) | (None, Some(_)) => 1,
         (None, None) => config.given.seeds.unwrap_or(config.cases),
     };
     // One-based case numbers and the combined verdict must both fit the board's u32.
@@ -469,7 +469,11 @@ fn search_on_board_observing<O: Outcome, P: Page>(
                         case,
                         cases: total,
                         failure,
-                        first_len: drawn_u32(&record),
+                        first_len: u32::try_from(record.choices.len()).map_err(|_| BoardError::OverCap {
+                            what: "choices drawn in a case",
+                            value: drawn(&record),
+                            cap: u64::from(u32::MAX),
+                        })?,
                         least: record.clone(),
                         shrink_runs: 0,
                     });
@@ -557,11 +561,6 @@ fn board_refuses_unrepresentable_case_numbers_before_running() {
 )]
 fn drawn(record: &Record) -> u64 {
     record.choices.len() as u64
-}
-
-/// The choices a record holds, which its case's `most_choices`, a `u32`, bounds.
-fn drawn_u32(record: &Record) -> u32 {
-    u32::try_from(record.choices.len()).expect("a case draws at most its `most_choices`, a `u32`")
 }
 
 /// How a case on a board ended: there is no panic to catch, and a discard or an overrun panics

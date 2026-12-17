@@ -501,7 +501,8 @@ pub fn verify_contract_with_budget<'id>(
             );
             Ok(Verdict::Unknown { failing_vc: None, reason, hint, steps_used: used })
         }
-        result => result,
+        Ok(verdict) => Ok(verdict),
+        Err(error) => Err(error),
     }
 }
 
@@ -907,13 +908,14 @@ impl<'alloc> TermTable<'alloc> {
         }
         // Keep a generous term cap derived from `max_nodes`.
         let max_terms = limit.saturating_mul(2).max(64);
-        if self.terms.len() >= usize::try_from(max_terms).expect("term cap fits usize") {
+        let count = u32::try_from(self.terms.len()).map_err(|_| UnknownReason::AllocFailure)?;
+        if count >= max_terms {
             return Err(UnknownReason::IrError(VerifyError::TooManyNodes {
-                count: u32::try_from(self.terms.len()).expect("term count is bounded by the term cap"),
+                count,
                 limit: max_terms,
             }));
         }
-        let id = TermId::from_index(self.terms.len());
+        let id = TermId(count);
         self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
         Ok(id)
     }
@@ -1436,11 +1438,11 @@ impl Interval {
     fn add(self, other: Interval) -> Interval {
         let lo = match (self.lo, other.lo) {
             (Some(a), Some(b)) => a.checked_add(b),
-            (None, _) | (Some(_), None) => None,
+            (None, None | Some(_)) | (Some(_), None) => None,
         };
         let hi = match (self.hi, other.hi) {
             (Some(a), Some(b)) => a.checked_add(b),
-            (None, _) | (Some(_), None) => None,
+            (None, None | Some(_)) | (Some(_), None) => None,
         };
         Interval { lo, hi }
     }
@@ -1480,7 +1482,10 @@ impl Interval {
             (Some(a), None, Some(c), None) if a >= 0 && c >= 0 => {
                 Interval { lo: a.checked_mul(c), hi: None }
             }
-            (None, ..) | (_, None, ..) | (_, _, None, _) | (_, _, _, None) => Interval::TOP,
+            (None, None | Some(_), None | Some(_), None | Some(_))
+            | (Some(_), None, None | Some(_), None | Some(_))
+            | (Some(_), Some(_), None, None | Some(_))
+            | (Some(_), Some(_), Some(_), None) => Interval::TOP,
         }
     }
 }
@@ -2183,16 +2188,17 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             i += 1;
         }
 
-        let mut tight_count = 0usize;
+        // Every degree, prefix and cursor is bounded by the total tight edge count.
+        let mut tight_count = 0u32;
         let mut ei = 0;
         while ei < edges.len() {
             let e = edges[ei];
             let u = e.from.index();
             let v = e.to.index();
             if dist[u].checked_add(e.weight) == Some(dist[v]) {
+                tight_count = tight_count.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
                 fwd_deg[u + 1] += 1;
                 rev_deg[v + 1] += 1;
-                tight_count += 1;
             }
             ei += 1;
         }
@@ -2205,6 +2211,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             p += 1;
         }
 
+        let tight_count = usize::try_from(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
         let mut fwd_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
         let mut rev_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
         fwd_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
@@ -2227,10 +2234,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let u = e.from.index();
             let v = e.to.index();
             if dist[u].checked_add(e.weight) == Some(dist[v]) {
-                let fp = usize::try_from(fwd_cur[u]).expect("forward adjacency offset fits usize");
+                let fp = usize::try_from(fwd_cur[u]).map_err(|_| UnknownReason::AllocFailure)?;
                 fwd_adj[fp] = e.to;
                 fwd_cur[u] += 1;
-                let rp = usize::try_from(rev_cur[v]).expect("reverse adjacency offset fits usize");
+                let rp = usize::try_from(rev_cur[v]).map_err(|_| UnknownReason::AllocFailure)?;
                 rev_adj[rp] = e.from;
                 rev_cur[v] += 1;
             }
@@ -2262,7 +2269,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     let end = fwd_deg[node.index() + 1];
                     if edge_pos < end {
                         let offset = usize::try_from(edge_pos)
-                            .expect("forward adjacency offset fits usize");
+                            .map_err(|_| UnknownReason::AllocFailure)?;
                         let next = fwd_adj[offset];
                         stack
                             .try_push((node, edge_pos + 1))
@@ -2305,7 +2312,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     let end = rev_deg[u_index + 1];
                     while pos < end {
                         let offset =
-                            usize::try_from(pos).expect("reverse adjacency offset fits usize");
+                            usize::try_from(pos).map_err(|_| UnknownReason::AllocFailure)?;
                         let nb = rev_adj[offset];
                         let nb_index = nb.index();
                         if scc_out[nb_index] == u32::MAX {
@@ -2351,7 +2358,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             self.terms.find_term(Term::Var(vb)),
                         ) {
                             (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc),
-                            (None, _) | (Some(_), None) => false,
+                            (None, None | Some(_)) | (Some(_), None) => false,
                         }
                     }
                     (
@@ -2424,7 +2431,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 let term_iv = intervals[tk.index()].scale(ck);
                                 rest_lo = match (rest_lo, term_iv.lo) {
                                     (Some(acc), Some(tlo)) => acc.checked_add(tlo),
-                                    (None, _) | (Some(_), None) => None,
+                                    (None, None | Some(_)) | (Some(_), None) => None,
                                 };
                                 if rest_lo.is_none() {
                                     break;

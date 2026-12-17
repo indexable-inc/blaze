@@ -115,8 +115,7 @@ impl<T> Flight<T> {
             .iter()
             .enumerate()
             .filter(|&(_, &(at, _))| at <= now)
-            .nth(nth)
-            .expect("`index` answers below the number of answers due");
+            .nth(nth)?;
         #[cfg(test)]
         {
             if self.plant == Plant::SwapRemove {

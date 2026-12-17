@@ -879,7 +879,7 @@ impl Tape {
                 u128::from(self.below(u64::try_from(values).unwrap_or(u64::MAX), label))
             }
             Some(RAW) => u128::from(self.next_u64(label)),
-            values => {
+            Some(_) | None => {
                 let high = u128::from(self.next_u64(label));
                 let low = u128::from(self.next_u64(label));
                 let raw = (high << u64::BITS) | low;

@@ -996,6 +996,20 @@ pub enum DischargeResult {
     NeedsLeanObligation(LeanGoal),
 }
 
+impl DischargeResult {
+    // Prefer refutations to pending obligations, keeping the left result on ties.
+    #[blaze::pure]
+    fn conjunction(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::Refuted(_), Self::Proved(_) | Self::Refuted(_) | Self::NeedsLeanObligation(_))
+            | (Self::NeedsLeanObligation(_), Self::Proved(_) | Self::NeedsLeanObligation(_))
+            | (Self::Proved(_), Self::Proved(_)) => self,
+            (Self::Proved(_) | Self::NeedsLeanObligation(_), Self::Refuted(_))
+            | (Self::Proved(_), Self::NeedsLeanObligation(_)) => rhs,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal Difference-Logic Graph & Fact Store
 // ---------------------------------------------------------------------------
@@ -1973,11 +1987,9 @@ fn discharge_inner(
                     depth + 1,
                     fuel,
                 );
-                return match (res_l, res_r) {
-                    (DischargeResult::Proved(_), DischargeResult::Proved(_)) => {
-                        DischargeResult::Proved(ProofStep::StructuralRule)
-                    }
-                    (DischargeResult::Refuted(cex), _) | (_, DischargeResult::Refuted(cex)) => {
+                return match res_l.conjunction(res_r) {
+                    DischargeResult::Proved(_) => DischargeResult::Proved(ProofStep::StructuralRule),
+                    DischargeResult::Refuted(cex) => {
                         if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
                             DischargeResult::Refuted(cex)
                         } else {
@@ -1989,10 +2001,7 @@ fn discharge_inner(
                             )
                         }
                     }
-                    (DischargeResult::NeedsLeanObligation(g), _)
-                    | (_, DischargeResult::NeedsLeanObligation(g)) => {
-                        DischargeResult::NeedsLeanObligation(g)
-                    }
+                    DischargeResult::NeedsLeanObligation(g) => DischargeResult::NeedsLeanObligation(g),
                 };
             }
             idx += 1;
@@ -2029,11 +2038,9 @@ fn discharge_inner(
         RefPred::And(a, b) => {
             let res_a = discharge_inner(arena, assumptions, a, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
             let res_b = discharge_inner(arena, assumptions, b, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
-            return match (res_a, res_b) {
-                (DischargeResult::Proved(_), DischargeResult::Proved(_)) => {
-                    DischargeResult::Proved(ProofStep::StructuralRule)
-                }
-                (DischargeResult::Refuted(cex), _) | (_, DischargeResult::Refuted(cex)) => {
+            return match res_a.conjunction(res_b) {
+                DischargeResult::Proved(_) => DischargeResult::Proved(ProofStep::StructuralRule),
+                DischargeResult::Refuted(cex) => {
                     if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
                         DischargeResult::Refuted(cex)
                     } else {
@@ -2045,10 +2052,7 @@ fn discharge_inner(
                         )
                     }
                 }
-                (DischargeResult::NeedsLeanObligation(g), _)
-                | (_, DischargeResult::NeedsLeanObligation(g)) => {
-                    DischargeResult::NeedsLeanObligation(g)
-                }
+                DischargeResult::NeedsLeanObligation(g) => DischargeResult::NeedsLeanObligation(g),
             };
         }
         RefPred::Or(a, b) => {
@@ -2520,18 +2524,7 @@ fn solve_in_context(
             };
             let r1 = solve_le_zero_goal(ctx, &le_hi, arena, orig_assumptions, orig_goal);
             let r2 = solve_le_zero_goal(ctx, &ge_lo, arena, orig_assumptions, orig_goal);
-            match (r1, r2) {
-                (DischargeResult::Proved(p), DischargeResult::Proved(_)) => {
-                    DischargeResult::Proved(p)
-                }
-                (DischargeResult::Refuted(cex), _) | (_, DischargeResult::Refuted(cex)) => {
-                    DischargeResult::Refuted(cex)
-                }
-                (DischargeResult::NeedsLeanObligation(g), _)
-                | (_, DischargeResult::NeedsLeanObligation(g)) => {
-                    DischargeResult::NeedsLeanObligation(g)
-                }
-            }
+            r1.conjunction(r2)
         }
         RefPred::IsPow2(expr) => {
             register_expr_vars(ctx, &expr);

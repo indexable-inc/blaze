@@ -254,7 +254,7 @@ impl Runtime {
         let len = usize::from(condvar.len);
         let woken = if all { len } else { len.min(1) };
         if !all && len > 1 {
-            let chosen = match self.path.branch_load(len) {
+            let chosen = match self.path.branch_load(u16::from(condvar.len)) {
                 Ok(index) => index,
                 Err(stuck) => return Err(self.stuck(stuck)),
             };

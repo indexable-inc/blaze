@@ -588,7 +588,7 @@ impl Search {
             panic!("blaze-sim: {error}");
         }
         let (stage, first_seed, count) = match (&given.tape, given.seed) {
-            (Some(_), _) => (Stage::Given, 0, 1),
+            (Some(_), Some(_) | None) => (Stage::Given, 0, 1),
             (None, Some(seed)) => (Stage::Generate, seed, 1),
             (None, None) => (Stage::Generate, config.first, given.seeds.unwrap_or(config.cases)),
         };
@@ -1015,6 +1015,12 @@ impl Search {
             Reach::Waived => {}
         }
         missing
+    }
+
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    pub(crate) fn is_done(&self) -> bool {
+        self.stage == Stage::Done
     }
 
     fn done(&mut self, verdict: Verdict) {
