@@ -3669,13 +3669,16 @@ impl<'a> DslRow<'_, 'a> {
 
 #[derive(Clone, Copy)]
 struct MatchedRow {
-    entity: Entity,
     group_id: Option<Entity>,
-    vars_start: u32,
-    traversed_start: u32,
-    cascade_depth: usize,
+    entity: Entity,
     order_tick: u64,
+    // Both flat buffers append one fixed-width frame per match, before sorting.
+    frame: u32,
+    cascade_depth: u16,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MatchedRow>() == 40);
 
 impl<'a> World<'a> {
     /// Compile a Flecs 4.2 query DSL string once against this world's live archetype tables.
@@ -4069,20 +4072,31 @@ impl<'a> World<'a> {
                     let t_lo = frame_idx.saturating_mul(trav_count);
                     let t_hi = t_lo.saturating_add(trav_count);
 
-                    let Ok(vars_start) = u32::try_from(matched_vars.len()) else {
+                    // Retain the u32 offset limit for each buffer. Two empty frames
+                    // need no index, even when the row count itself exceeds u32.
+                    if u32::try_from(matched_vars.len().max(matched_traversed.len())).is_err() {
                         return Err(EcsQueryError::AllocFailed);
-                    };
-                    let Ok(traversed_start) = u32::try_from(matched_traversed.len()) else {
-                        return Err(EcsQueryError::AllocFailed);
+                    }
+                    let frame = if var_count == 0 && trav_count == 0 {
+                        0
+                    } else {
+                        u32::try_from(matched_rows.len()).map_err(|_| EcsQueryError::AllocFailed)?
                     };
 
-                    matched_vars
-                        .try_extend_from_slice(cur_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]))?;
-                    matched_traversed
-                        .try_extend_from_slice(cur_trav.as_slice().get(t_lo..t_hi).unwrap_or(&[]))?;
+                    matched_vars.try_extend_from_slice(
+                        cur_vars.as_slice().get(v_lo..v_hi).ok_or(EcsQueryError::AllocFailed)?,
+                    )?;
+                    matched_traversed.try_extend_from_slice(
+                        cur_trav.as_slice().get(t_lo..t_hi).ok_or(EcsQueryError::AllocFailed)?,
+                    )?;
 
                     let cascade_depth = match compiled.cascade_rel {
-                        Some(rel) => self.hierarchy_depth(entity, rel, &mut depths, MAX_TRAVERSAL_DEPTH)?,
+                        Some(rel) => {
+                            let depth = self.hierarchy_depth(entity, rel, &mut depths, MAX_TRAVERSAL_DEPTH)?;
+                            u16::try_from(depth).map_err(|_| EcsError::TraversalBoundExceeded {
+                                limit: MAX_TRAVERSAL_DEPTH,
+                            })?
+                        }
                         None => 0,
                     };
 
@@ -4109,8 +4123,7 @@ impl<'a> World<'a> {
                         .try_push(MatchedRow {
                             entity,
                             group_id,
-                            vars_start,
-                            traversed_start,
+                            frame,
                             cascade_depth,
                             order_tick,
                         })?;
@@ -4129,7 +4142,8 @@ impl<'a> World<'a> {
                     r.cascade_depth,
                     r.order_tick,
                     r.entity.raw(),
-                    r.vars_start,
+                    // Only variable bindings participate in the final tie-break.
+                    if var_count == 0 { 0 } else { r.frame },
                 )
             });
         }
@@ -4137,9 +4151,10 @@ impl<'a> World<'a> {
         // Phase 2: Invoke callback on each matched row with safe access-checked borrows.
         let count = matched_rows.len();
         for row_meta in matched_rows.as_slice() {
-            let v_lo = u32_to_usize(row_meta.vars_start);
+            let frame = u32_to_usize(row_meta.frame);
+            let v_lo = frame.saturating_mul(var_count);
             let v_hi = v_lo.saturating_add(var_count);
-            let t_lo = u32_to_usize(row_meta.traversed_start);
+            let t_lo = frame.saturating_mul(trav_count);
             let t_hi = t_lo.saturating_add(trav_count);
             let vars = matched_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]);
             let traversed = matched_traversed.as_slice().get(t_lo..t_hi).unwrap_or(&[]);

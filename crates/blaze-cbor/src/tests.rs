@@ -499,6 +499,27 @@ fn writers_append_after_existing_bytes() {
 }
 
 #[test]
+fn empty_key_and_empty_container_each_consume_a_head() {
+    let storage = blaze_own::Inline::<64>::new();
+    let stack = blaze_own::Inline::<1024>::new();
+    let mut out = Vec::new_in(&storage);
+    crate::null(&mut out);
+    let mut encoder = Encoder::new_in(&mut out, &stack);
+    must_ok(encoder.event(&Event::StartMap { len: 2 }), "start map");
+    must_ok(encoder.event(&Event::Key("")), "empty key");
+    assert_eq!(must_err(encoder.event(&Event::EndMap), "missing value").what, StreamWhat::TooFew);
+    assert_eq!(must_err(encoder.event(&Event::Key("a")), "missing value").what, StreamWhat::KeyNotDue);
+    must_ok(encoder.event(&Event::StartMap { len: 0 }), "empty map");
+    must_ok(encoder.event(&Event::EndMap), "close empty map");
+    must_ok(encoder.event(&Event::Key("a")), "next key");
+    must_ok(encoder.event(&Event::Null), "next value");
+    must_ok(encoder.event(&Event::EndMap), "close map");
+    must_ok(encoder.finish(), "finish stream");
+    assert_eq!(out.as_slice(), &[0xf6, 0xa2, 0x60, 0xa0, 0x61, b'a', 0xf6]);
+    assert_eq!(crate::check(&[0xa2, 0x60, 0xa0, 0x61, b'a', 0xf6], Limits::DEFAULT, &stack), Ok(()));
+}
+
+#[test]
 fn events_stream_both_ways() {
     let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);

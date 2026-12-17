@@ -84,33 +84,51 @@ pub(crate) struct TlsSession<'a> {
 // wire buffer. Track only record boundaries, skipping the ciphertext in bulk.
 #[derive(Default)]
 struct RecordProgress {
-    header: [u8; RECORD_HEADER_LEN],
-    filled: usize,
-    remaining: usize,
+    remaining: u16,
+    filled: u8,
+    /// Only the high length byte needs to survive a split header.
+    length_hi: u8,
 }
+
+const _: () = assert!(RECORD_HEADER_LEN == 5);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RecordProgress>() == 4);
 
 impl RecordProgress {
     fn accept(&mut self, mut bytes: &[u8]) -> Result<(), blaze_tls::TlsError> {
         let full = blaze_tls::TlsError::BufferFull;
         while !bytes.is_empty() {
             if self.remaining != 0 {
-                let n = self.remaining.min(bytes.len());
-                self.remaining = self.remaining.checked_sub(n).ok_or(full)?;
+                let left = usize::from(self.remaining);
+                let n = left.min(bytes.len());
+                let Ok(remaining) = u16::try_from(left.saturating_sub(n)) else { return Err(full) };
+                self.remaining = remaining;
                 bytes = bytes.get(n..).ok_or(full)?;
             } else {
                 let (&byte, rest) = bytes.split_first().ok_or(full)?;
-                *self.header.get_mut(self.filled).ok_or(full)? = byte;
                 self.filled = self.filled.checked_add(1).ok_or(full)?;
                 bytes = rest;
-                if self.filled == RECORD_HEADER_LEN {
-                    let [_, _, _, hi, lo] = self.header;
-                    self.remaining = usize::from(u16::from_be_bytes([hi, lo]));
+                if self.filled == 4 {
+                    self.length_hi = byte;
+                } else if usize::from(self.filled) == RECORD_HEADER_LEN {
+                    self.remaining = u16::from_be_bytes([self.length_hi, byte]);
                     self.filled = 0;
                 }
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn record_progress_handles_split_lengths_and_coalesced_headers() {
+    let mut progress = RecordProgress::default();
+    crate::must_ok(progress.accept(&[23, 3, 3, 1]), "split length");
+    crate::must_ok(progress.accept(&[0, 42]), "first payload byte");
+    assert_eq!((progress.filled, progress.remaining), (0, 255));
+    crate::must_ok(progress.accept(&[0; 254]), "partial payload");
+    crate::must_ok(progress.accept(&[0, 23, 3, 3, 0, 0]), "finish and read empty record");
+    assert_eq!((progress.filled, progress.remaining), (0, 0));
 }
 
 pub(crate) enum Session<'a> {

@@ -121,14 +121,15 @@ pub(crate) struct Rec {
 /// What the graph keeps per profile.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProfileRec {
-    pub digest: Digest,
-    pub level: Level,
     /// `[lo_x, lo_y, hi_x, hi_y]`, metres.
     pub bounds: [f64; 4],
-    pub closed: Option<Closed>,
-    /// Rows `[start, start + len)` of the segment table (`SEG_WIDTH` values a row).
-    pub segs: (u32, u32),
+    pub closed: Closed,
+    pub digest: Digest,
+    pub level: Level,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ProfileRec>() == 104);
 
 /// A solved distance grid for a redistance node (the mesher makes it): values at the points
 /// `origin + step * (i, j, k)`, `i` fastest, in metres.
@@ -1038,13 +1039,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
     pub(crate) fn profile_rec(&self, id: ProfileId) -> &ProfileRec {
         self.buffers.profiles.get(crate::idx(id.0)).unwrap_or(&ProfileRec {
-            digest: [0; 32], level: Level::Bound, bounds: [0.0; 4], closed: None, segs: (0, 0),
+            digest: [0; 32], level: Level::Bound, bounds: [0.0; 4], closed: Closed::Path { start: 0, len: 0 },
         })
     }
 
-    pub(crate) fn seg_rows(&self, p: &ProfileRec) -> &[f64] {
-        let start = crate::idx(p.segs.0).saturating_mul(SEG_WIDTH);
-        let len = crate::idx(p.segs.1).saturating_mul(SEG_WIDTH);
+    pub(crate) fn seg_rows(&self, start: u32, len: u32) -> &[f64] {
+        let start = crate::idx(start).saturating_mul(SEG_WIDTH);
+        let len = crate::idx(len).saturating_mul(SEG_WIDTH);
         self.buffers.segs.get(start..start.saturating_add(len)).unwrap_or_default()
     }
 
@@ -1690,8 +1691,14 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 return Err(e);
             }
         });
-        let segs = (table_start(start, len, "profile segment")?, table_start(len, 0, "profile segment")?);
-        with alloc = self.buffers.alloc { self.buffers.profiles.try_push(ProfileRec { digest, level: red.level, bounds: red.bounds, closed, segs }).map_err(|err| err.why)? };
+        let closed = match closed {
+            Some(form) => form,
+            None => Closed::Path {
+                start: table_start(start, len, "profile segment")?,
+                len: table_start(len, 0, "profile segment")?,
+            },
+        };
+        with alloc = self.buffers.alloc { self.buffers.profiles.try_push(ProfileRec { digest, level: red.level, bounds: red.bounds, closed }).map_err(|err| err.why)? };
         let _previous = with alloc = self.buffers.alloc { self.buffers.profile_by_digest.try_insert(digest, id).map_err(|err| err.why)? };
         Ok((id, red.level))
     }

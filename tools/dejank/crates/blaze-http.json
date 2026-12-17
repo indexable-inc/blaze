@@ -1,13 +1,25 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "lane": "H522",
+  "lane": "H531",
   "edition_2026_11_ready": false,
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Shrink QPACK field pairs from 48 to 32 bytes and reduce per-section, framing error and TLS record state.",
+      "mechanism": "The 128-field cap and 32-byte charge before any text in a 65536-byte section bound SmallVec, SmallString and u16 Huffman ranges. Derive each HTTP/3 close code from the frame failure. Retain only the high length byte across a split record header and count ciphertext with u16.",
+      "files": [
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
+    },
     {
       "lane": "H522",
       "summary": "Replace six glob imports, 52 formatting macros and 279 test extractions in HTTP and HTTP/3.",
@@ -303,6 +315,7 @@
     "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), #3982 (H123), and #4057 (H189)."
   },
   "conclusions": [
+    "H531 static audit on 64-bit targets: Text 24 to 16 bytes, Section 56 to 32, Strings 112 to 88, FrameError 32 to 24 and RecordProgress 24 to 4. Public signatures and wire formats are unchanged. No builds or tests ran.",
     "H433 static audit of #4266 found no callsite, allocator or teardown mismatch across the HTTP and QUIC APIs or their external callers in crates/ and apps/. No local builds, checks or tests ran.",
     "H433 blaze-2026.11 remains blocked by extern crate std in lib.rs. HTTP/1 and HTTP/3 drivers use std threads, synchronization, clocks and effect buffers. Proxy configuration reads std::env, the root store holds DER bytes and anchors in std vectors, and TLS and HTTP/3 share trust data through std::sync::Arc. Tests still use std clocks, threads and collections.",
     "H397 static audit. Direct SOCKS4 and SOCKS4a credentials now use the same validation as proxy variables. TunnelWhy::Credentials preserves the reason for rejecting passwords and embedded NULs. The HTTP/1 driver rolls back a queued request if its cancellation index cannot be updated, cancels a started request if tracking fails and reports failures to track connections and operations.",

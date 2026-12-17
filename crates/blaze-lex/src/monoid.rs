@@ -341,10 +341,15 @@ fn delimiter(byte: u8) -> Option<(BracketKind, bool)> {
 const STACK_CAPACITY: usize = 4096;
 
 struct Nesting {
+    depth: u32,
+    // Mismatched closes can leave a kind deeper than the mixed stack.
+    // Each increment still consumes one byte of the u32-checked source.
+    depths: [u32; 3],
     stack: [u8; STACK_CAPACITY / 4],
-    depth: usize,
-    depths: [usize; 3],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Nesting>() == 1040);
 
 impl Nesting {
     fn observe(
@@ -363,14 +368,14 @@ impl Nesting {
             BracketKind::Bracket => (2, bracket, max_bracket),
         };
         if open {
-            let Some(slot) = self.stack.get_mut(self.depth / 4) else {
+            let Some(slot) = self.stack.get_mut(idx(self.depth) / 4) else {
                 scan.error = Some(BracketScanError::NestingLimit { at });
                 return;
             };
             let shift = (self.depth % 4) * 2;
             *slot = (*slot & !(3 << shift)) | (code << shift);
             *depth += 1;
-            *peak = (*peak).max(*depth);
+            *peak = (*peak).max(idx(*depth));
             self.depth += 1;
             return;
         }
@@ -378,7 +383,7 @@ impl Nesting {
         if self.depth != 0 {
             self.depth -= 1;
             let shift = (self.depth % 4) * 2;
-            if self.stack.get(self.depth / 4).is_some_and(|&slot| (slot >> shift) & 3 == code) {
+            if self.stack.get(idx(self.depth) / 4).is_some_and(|&slot| (slot >> shift) & 3 == code) {
                 result.matched += 1;
                 return;
             }

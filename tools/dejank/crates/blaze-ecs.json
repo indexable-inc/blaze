@@ -149,6 +149,17 @@
         "crates/blaze-ecs/src/table.rs",
         "crates/blaze-ecs/src/world.rs"
       ]
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact entity slots, typed fetch arity and sorted query matches.",
+      "mechanism": "Combine liveness, pair ownership and sparse history in SlotState. Derive copy and reflection support from registration callbacks and set fixed defaults once. Store the four-column fetch length in a byte and derive both query buffer offsets from one frame ordinal with a bounded u16 cascade depth.",
+      "files": [
+        "crates/blaze-ecs/src/fetch.rs",
+        "crates/blaze-ecs/src/query_dsl.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ]
     }
   ],
   "open": [
@@ -207,6 +218,7 @@
     "H298 static review. Snapshot and reflection maps preserve insertion order. Query, observer, pipeline, prefab and reactive traversal showed no hash-order leak. No ECS dependency mismatch or listed Stage-0 trap found. No compilation or tests ran.",
     "H321 after H298 (#4152). Fetch arity assertions run at compile time. Wildcard arms match integers or bytes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran.",
     "H375 static review. Migrated test buffers to cap::Vec, propagated query and reflection failures and made snapshot errors explicit. Retained owned vectors for Value::List and public outputs. No compilation or tests ran.",
-    "H419 static review. No external callers of entities_to_values, ObserverCallback, observe_with_callback or monitor_with_callback outside the two ECS crates. The two legacy bump teardown calls are gone. Query DSL and snapshot outputs already use capability containers. No builds or tests ran."
+    "H419 static review. No external callers of entities_to_values, ObserverCallback, observe_with_callback or monitor_with_callback outside the two ECS crates. The two legacy bump teardown calls are gone. Query DSL and snapshot outputs already use capability containers. No builds or tests ran.",
+    "H531 Under the default 64-bit rustc layout (not(mblaze)), EntitySlot 56 -> 48 bytes with an 8-byte SlotState, FetchIds 24 -> 20 and MatchedRow 48 -> 40. ComponentRegisterOpts remains 96 bytes with four fewer fields. Public signatures and snapshot layouts are unchanged. Static review only. No builds or tests ran."
   ]
 }

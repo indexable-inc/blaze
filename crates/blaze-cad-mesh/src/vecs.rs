@@ -155,6 +155,36 @@ pub(crate) fn at(i: u32) -> usize {
     blaze_int::idx(i)
 }
 
+/// Preorder bounds trees have nonempty leaves. A leaf always skips to the
+/// next node, so a branch can use the impossible first ID offset MAX and
+/// store its skip target in place of the leaf end. Its ID range is empty.
+#[derive(Clone, Copy)]
+pub(crate) struct TreeSpan {
+    first: u32,
+    end_or_after: u32,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TreeSpan>() == 8);
+
+impl TreeSpan {
+    pub(crate) fn leaf(ids: core::ops::Range<u32>) -> Self {
+        Self { first: ids.start, end_or_after: ids.end }
+    }
+
+    pub(crate) fn branch(after: u32) -> Self {
+        Self { first: u32::MAX, end_or_after: after }
+    }
+
+    pub(crate) fn ids(self) -> core::ops::Range<u32> {
+        self.first..self.end_or_after
+    }
+
+    pub(crate) fn after(self, cursor: usize) -> usize {
+        if self.first == u32::MAX { at(self.end_or_after) } else { cursor + 1 }
+    }
+}
+
 /// Gather three entries from a column in triangle order.
 #[inline]
 pub(crate) fn rows3<T: Copy>(column: &[T], [a, b, c]: [u32; 3]) -> Result<[T; 3], AllocFailure> {

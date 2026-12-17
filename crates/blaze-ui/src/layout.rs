@@ -1,6 +1,6 @@
 //! Deterministic zero-recursion two-pass ECS Layout Engine.
 //!
-//! Traverses the `ChildOf` hierarchy ordered by [`ChildOrder`] using an explicit stack:
+//! Traverses the `ChildOf` hierarchy ordered by [`ChildOrder`] using flat child ranges:
 //! - **Pass 1 (bottom-up):** measures intrinsic `(min_w, min_h)` for `Auto`-sized widgets.
 //! - **Pass 2 (top-down):** distributes `Fixed`, `Auto`, and `Flex(weight)` space along
 //!   `Row` / `Column` / `Stack` containers, applies `padding`, `gap`, `align`, `justify`, and
@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::cap::Vec;
+use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::{Alloc, Erased};
 
 use crate::components::{
@@ -39,19 +39,31 @@ pub struct LayoutNode {
     pub layer: u8,
 }
 
+/// ChildOrder and original sibling index, preserving ties without copying the entity.
+type SiblingKey = (u32, u32);
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SiblingKey>() == 8);
+
 /// Reusable scratch buffers for zero-churn per-frame layout computation.
 pub struct LayoutEngine<A: Allocator + Copy> {
     nodes: Vec<LayoutNode>,
-    scratch: LayoutScratch<A>,
+    alloc: A,
+    /// Children exclude their parent from the world's 32-bit slot space.
+    order: CompactVec<SiblingKey>,
     /// Entities in deterministic paint order (base layer first, then overlay layer).
     pub(crate) paint_order: Vec<Entity>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LayoutEngine<Alloc<'static>>>() == 72);
+
 impl<A: Allocator + Copy> Drop for LayoutEngine<A> {
     fn drop(&mut self) {
-        let storage = Erased::new(self.scratch.alloc);
+        let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
             self.nodes.clear_and_free();
+            self.order.clear_and_free();
             self.paint_order.clear_and_free();
         }
     }
@@ -59,7 +71,7 @@ impl<A: Allocator + Copy> Drop for LayoutEngine<A> {
 
 impl<A: Allocator + Copy> LayoutEngine<A> {
     pub(crate) fn allocator(&self) -> A {
-        self.scratch.alloc
+        self.alloc
     }
 
     pub fn nodes(&self) -> &[LayoutNode] {
@@ -69,30 +81,12 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
     pub fn paint_order(&self) -> &[Entity] {
         self.paint_order.as_slice()
     }
-}
 
-struct LayoutScratch<A: Allocator + Copy> {
-    alloc: A,
-    dfs_stack: Vec<usize>,
-    /// Preserve the original sibling order for equal ChildOrder values.
-    order: Vec<(u32, usize, Entity)>,
-}
-
-impl<A: Allocator + Copy> Drop for LayoutScratch<A> {
-    fn drop(&mut self) {
-        let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() {
-            self.dfs_stack.clear_and_free();
-            self.order.clear_and_free();
-        }
-    }
-}
-
-impl<A: Allocator + Copy> LayoutEngine<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             nodes: Vec::new(),
-            scratch: LayoutScratch { alloc, dfs_stack: Vec::new(), order: Vec::new() },
+            alloc,
+            order: CompactVec::new(),
             paint_order: Vec::new(),
         }
     }
@@ -124,7 +118,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
         draw: &mut DrawList<A>,
     ) -> Result<u32, UiError>
     using alloc: Alloc<'a> {
-        let storage = Erased::new(self.scratch.alloc);
+        let storage = Erased::new(self.alloc);
         self.nodes.clear();
         self.paint_order.clear();
 
@@ -164,10 +158,11 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 None => break,
             };
 
-            self.scratch.order.clear();
+            self.order.clear();
             let mut needs_sort = false;
             let mut prev_ord: u32 = 0;
-            for (index, &ch) in world.children_slice(parent_entity).iter().enumerate() {
+            let children = world.children_slice(parent_entity);
+            for (index, &ch) in children.iter().enumerate() {
                 if !world.is_alive(ch) || world.has_tag_typed::<Hidden>(ch)? {
                     continue;
                 }
@@ -176,20 +171,22 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                     needs_sort = true;
                 }
                 prev_ord = ord;
-                with alloc = storage.handle() { self.scratch.order.try_push((ord, index, ch)) }
+                let index = u32::try_from(index)?;
+                with alloc = storage.handle() { self.order.try_push((ord, index)) }
                     .map_err(|r| UiError::Alloc(r.why))?;
             }
             if needs_sort {
-                self.scratch.order.as_mut_slice().sort_unstable();
+                self.order.as_mut_slice().sort_unstable();
             }
 
             // ChildOf is exclusive. A traversal longer than the live world cannot be a tree.
             let first_child = self.nodes.len();
-            let count = self.scratch.order.len();
+            let count = self.order.len();
             if count > live.saturating_sub(first_child) {
                 return Err(UiError::InvalidEntity(parent_entity));
             }
-            for &(_, _, ch) in self.scratch.order.as_slice() {
+            for &(_, index) in self.order.as_slice() {
+                let &ch = children.get(blaze_int::idx(index)).ok_or(UiError::InvalidEntity(parent_entity))?;
                 let st = get_layout_style(world, ch)?;
                 let layer = if st.overlay || parent_layer > 0 { 1 } else { 0 };
                 with alloc = storage.handle() {
@@ -335,16 +332,12 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
         }
 
         // Phase 3: Build DFS pre-order paint list (base layer then overlay) and write `ComputedRect`.
-        let dfs_stack = &mut self.scratch.dfs_stack;
-        let mut paint_seq: u32 = 0;
-
         for pass_layer in 0u8..=1u8 {
-            dfs_stack.clear();
-            with alloc = storage.handle() { dfs_stack.try_push(0) }
-                .map_err(|r| UiError::Alloc(r.why))?;
-            while let Some(ni) = dfs_stack.pop() {
-                let Some(node) = self.nodes.get(ni).copied() else { continue };
+            let mut ni = 0;
+            'paint: loop {
+                let node = self.nodes.get(ni).ok_or(UiError::InvalidEntity(root))?;
                 if node.layer == pass_layer {
+                    let paint_seq = u32::try_from(self.paint_order.len())?;
                     with alloc = storage.handle() { self.paint_order.try_push(node.entity) }
                         .map_err(|r| UiError::Alloc(r.why))?;
                     let paint_order = if draw.full_upload {
@@ -363,14 +356,23 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                             paint_order,
                         },
                     )?;
-                    paint_seq = paint_seq.saturating_add(1);
                 }
-                // Push children in reverse so lower `ChildOrder` paints first.
-                let mut rev = node.child_count;
-                while rev > 0 {
-                    rev -= 1;
-                    with alloc = storage.handle() { dfs_stack.try_push(node.first_child + rev) }
-                        .map_err(|r| UiError::Alloc(r.why))?;
+                // Descend first, then climb past completed sibling ranges.
+                // Each edge is followed at most once in each direction per layer.
+                if node.child_count != 0 {
+                    ni = node.first_child;
+                    continue;
+                }
+                let mut parent = node.parent_idx;
+                loop {
+                    let Some(pi) = parent else { break 'paint };
+                    let p = self.nodes.get(pi).ok_or(UiError::InvalidEntity(root))?;
+                    if ni + 1 < p.first_child + p.child_count {
+                        ni += 1;
+                        break;
+                    }
+                    ni = pi;
+                    parent = p.parent_idx;
                 }
             }
         }

@@ -172,6 +172,17 @@
         "crates/blaze-world/src/list.rs",
         "crates/blaze-world/src/list_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Share dependency closure boundaries and resolve keys through crate placements",
+      "mechanism": "Reuse each component member boundary after its last read as a reverse closure row boundary. Remove the parallel optional key vector and the key copy in the toolchain lookup map. Resolve each dependency through its existing placement and use that same placement to diagnose cycles.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/list.rs"
+      ]
     }
   ],
   "open": [],
@@ -194,6 +205,7 @@
     "H425 source review only. CrateInput and joined preserve implicit.std and prelude. No ExpandCx implementation here. In this checkout blaze-scope Host, ParHost and Watched inherit the None default. No legacy blaze_own::Vec or CompletionV1. macro_rules! appears only in fixture text. Public APIs unchanged.",
     "H463 static review. #4295 matches current graph, shelf, scope and cap::Vec interfaces. World preserves both Blaze editions in implicit.std, prelude and crate keys and checks proc macros against their original editions. Build uses #4252's resolver and AIR definitions. The #4251 evaluator has a separate record key and no direct build dependency. Its lower_lir.rs has zero crate:: dependencies. The default std feature still needs Rust std for checkout files, paths and OnceLock. Proc registration, fixtures and tests also use Rust std. Keep the conditional extern crate std. Macro definitions, unsafe traits and Future occur only in fixture text. No builds or tests ran.",
     "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 268 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran.",
-    "H524 shares provider keys and indices across eager and lazy worlds without changing the record format. Members and incompatible providers stay distinct. Static review only."
+    "H524 shares provider keys and indices across eager and lazy worlds without changing the record format. Members and incompatible providers stay distinct. Static review only.",
+    "H531 Default 64-bit rustc layout. DependencyClosure stays 200 bytes (240 in tests). For C components and N crates, live row offsets shrink from 16C to 8(C+1) bytes. Reusing the member table avoids a separate 16C-byte allocation during construction and retains capacity for N+1 offsets until scope construction finishes. Option<Placed> stays 8 bytes. Removing Option<CrateItemKey> reduces combined placement and key storage from 41 to 8 bytes per listed crate. Toolchain lookup values shrink from 40 to 8 bytes. No public API or persisted layout changes. Static review only."
   ]
 }

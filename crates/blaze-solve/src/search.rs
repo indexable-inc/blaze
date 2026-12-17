@@ -4,7 +4,7 @@
 //! the stack entries carry. The stack itself is the engine's frames (eval.rs).
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::canon::RespId;
@@ -120,6 +120,9 @@ pub struct Entry {
     pub overflow: bool,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Entry>() == 32);
+
 /// A global cache entry computed with overflow, valid only at the depth it was computed at
 /// (`global_cache.rs` `WithOverflow`).
 #[derive(Clone, Copy, Debug)]
@@ -148,20 +151,23 @@ pub struct Prov {
 pub const MAX_NESTED: usize = 4096;
 
 /// The canonical inputs, interned, with their caches.
+/// `intern` checks both the word end and the row id with `error::row`, so the
+/// word pool and all eight columns that grow once per input fit u32 lengths.
 pub struct Inputs<'a> {
-    words: CapVec<u32>,
-    rows: CapVec<(u32, u32)>,
+    words: CompactVec<u32>,
+    /// Exclusive word ends. Inputs are appended contiguously, including empty inputs.
+    rows: CompactVec<u32>,
     /// Hash of the words to the first row with it; `next` chains rows of equal hash.
     map: Map<u64, u32, FixedState, Alloc<'a>>,
-    next: CapVec<u32>,
+    next: CompactVec<u32>,
     /// Per input: its global cache entry.
-    success: CapVec<Option<Entry>>,
-    answer_epoch: CapVec<u64>,
+    success: CompactVec<Option<Entry>>,
+    answer_epoch: CompactVec<u64>,
     epoch: u64,
     overflow: CapVec<OverflowEntry>,
     overflow_index: Map<(u32, u32), u32, FixedState, Alloc<'a>>,
     /// Per input: its stack index, or `u32::MAX`.
-    pub(crate) on_stack: CapVec<u32>,
+    pub(crate) on_stack: CompactVec<u32>,
     nested_pool: CapVec<u32>,
     /// The entries' read lists, as the solver's read ids (`readlog::ReadLog`).
     reads_pool: CapVec<u32>,
@@ -173,7 +179,7 @@ pub struct Inputs<'a> {
     /// Per input: `(head, tail)` indices into `prov` (or `(NONE, NONE)`), chained via `prov_next`
     /// in FIFO order so provisional lookup only inspects entries belonging to `input` and
     /// `push_provisional` appends in strict `O(1)`.
-    prov_ends: CapVec<(u32, u32)>,
+    prov_ends: CompactVec<(u32, u32)>,
     prov_next: CapVec<u32>,
     /// Maximum `p.highest` across all entries currently in `prov` (0 when `prov` is empty),
     /// enabling O(1) skip in `drop_provisional` when no entry depends on `>= head`.
@@ -181,14 +187,17 @@ pub struct Inputs<'a> {
     /// Per input: next-iteration provisional seed for an inner cycle head belonging to an active
     /// outer SCC fixpoint (`None` when not seeded). Avoids nested 2^N fixpoint reruns when N
     /// mutually recursive goals form one SCC (#2964).
-    seed_val: CapVec<Option<Ans>>,
+    seed_val: CompactVec<Option<Ans>>,
     /// Per input: lowest enclosing cycle-head stack index owning the seed, or `NONE`.
-    seed_scope: CapVec<u32>,
+    seed_scope: CompactVec<u32>,
     /// Active seeded input ids, for O(|SCC|) cleanup when an SCC root finishes or unwinds.
     seeded: CapVec<u32>,
     /// Upper bound on seed owners. Unrelated deeper frames never scan the seed list.
     seed_max: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Inputs<'static>>() == 424);
 
 const NONE: u32 = u32::MAX;
 
@@ -209,21 +218,21 @@ pub(crate) fn finish_mix(mut h: u64) -> u64 {
 impl Drop for Inputs<'_> {
     fn drop(&mut self) {
         let alloc = *self.map.allocator();
-        replace_linear(&mut self.words, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.success, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.words, CompactVec::new()).drop_with(alloc);
+        replace_linear(&mut self.success, CompactVec::new()).drop_with(alloc);
         replace_linear(&mut self.overflow, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.on_stack, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.on_stack, CompactVec::new()).drop_with(alloc);
         replace_linear(&mut self.nested_pool, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.reads_pool, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.rows, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.next, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.answer_epoch, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.rows, CompactVec::new()).drop_with(alloc);
+        replace_linear(&mut self.next, CompactVec::new()).drop_with(alloc);
+        replace_linear(&mut self.answer_epoch, CompactVec::new()).drop_with(alloc);
         replace_linear(&mut self.prov, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.prov_depth, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.prov_ends, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.prov_ends, CompactVec::new()).drop_with(alloc);
         replace_linear(&mut self.prov_next, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.seed_val, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.seed_scope, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.seed_val, CompactVec::new()).drop_with(alloc);
+        replace_linear(&mut self.seed_scope, CompactVec::new()).drop_with(alloc);
         replace_linear(&mut self.seeded, CapVec::new()).drop_with(alloc);
     }
 }
@@ -231,25 +240,25 @@ impl Drop for Inputs<'_> {
 impl<'a> Inputs<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Inputs<'a> {
         Inputs {
-            words: CapVec::new(),
-            rows: CapVec::new(),
+            words: CompactVec::new(),
+            rows: CompactVec::new(),
             map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            next: CapVec::new(),
-            success: CapVec::new(),
-            answer_epoch: CapVec::new(),
+            next: CompactVec::new(),
+            success: CompactVec::new(),
+            answer_epoch: CompactVec::new(),
             epoch: 1,
             overflow: CapVec::new(),
             overflow_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            on_stack: CapVec::new(),
+            on_stack: CompactVec::new(),
             nested_pool: CapVec::new(),
             reads_pool: CapVec::new(),
             prov: CapVec::new(),
             prov_depth: CapVec::new(),
-            prov_ends: CapVec::new(),
+            prov_ends: CompactVec::new(),
             prov_next: CapVec::new(),
             prov_max_highest: 0,
-            seed_val: CapVec::new(),
-            seed_scope: CapVec::new(),
+            seed_val: CompactVec::new(),
+            seed_scope: CompactVec::new(),
             seeded: CapVec::new(),
             seed_max: 0,
         }
@@ -264,8 +273,10 @@ impl<'a> Inputs<'a> {
     }
 
     pub fn words_of(&self, id: u32) -> &[u32] {
-        let Some(&(s, l)) = self.rows.get(crate::index(id)) else { return &[] };
-        self.words.get(crate::index(s)..crate::index(s + l)).unwrap_or(&[])
+        let Some(rows) = self.rows.get(..=crate::index(id)) else { return &[] };
+        let Some((&end, earlier)) = rows.split_last() else { return &[] };
+        let start = earlier.last().copied().unwrap_or(0);
+        self.words.get(crate::index(start)..crate::index(end)).unwrap_or(&[])
     }
 
     /// The id of the input `w`, interning it.
@@ -280,7 +291,6 @@ impl<'a> Inputs<'a> {
                 .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
         }
         let id = crate::error::row(self.rows.len())?;
-        let start = crate::error::row(self.words.len())?;
         let end = crate::error::row(self.words.len().saturating_add(w.len()))?;
         // No column may acquire a new row until all of them can grow.
         self.map.try_reserve(1).map_err(SolveError::Allocation)?;
@@ -294,7 +304,7 @@ impl<'a> Inputs<'a> {
             self.seed_val.try_reserve(1).map_err(SolveError::Allocation)?;
             self.seed_scope.try_reserve(1).map_err(SolveError::Allocation)?;
             self.words.try_extend_from_slice(w).map_err(SolveError::Allocation)?;
-            self.rows.push((start, end - start));
+            self.rows.push(end);
             let head = self.map.insert(h, id).unwrap_or(NONE);
             self.next.push(head);
             self.success.push(None);

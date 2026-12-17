@@ -5,6 +5,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Shrink each CBOR stream frame by eight bytes and the decoder with a borrowed allocator by sixteen bytes on 64-bit targets.",
+      "mechanism": "Derive list, map key and map value state from the previous key range and cursor. Use the reader offset to identify a started root and retain only the depth limit after initializing the byte budget. Pin both layouts and cover empty keys, nested empty maps and retries.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3925,
       "lane": "H43",
       "severity": "P1",
@@ -118,6 +128,7 @@
     "notes": "Self-contained #![no_std] deterministic CBOR codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H531 static audit on 64-bit targets: Frame goes from 32 to 24 bytes and Decoder with &Inline<1024> from 104 to 88. Encoder retains its completion state because rejected events also increment the event count. Public signatures and encoded bytes are unchanged. No builds or tests ran.",
     "Dense valid CBOR arrays and maps are bounded by cumulative value (1,048,576) and payload (256 MiB) budgets enforced before UTF-8 scanning or container reservations (#3947, H92).",
     "Array/Map/Bytes/Text pre-reservations are bounded by remaining input bytes and capped against OOM bombs; failed reads and allocation refusals preserve decoder cursor offset (#3925, #3947).",
     "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification.",

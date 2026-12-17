@@ -2288,7 +2288,7 @@ impl<'a> Conn<'a> {
                 }
                 Ok(Some(found)) => found,
                 Err(error) => {
-                    return self.fail(error.code, Step::Settings, format_args!("{}", error.why), cx);
+                    return self.fail(error.code(), Step::Settings, format_args!("{}", error.why), cx);
                 }
             };
             let Some(end) = frame_end(at, found.len, stream.inbuf.len()) else {
@@ -2302,7 +2302,7 @@ impl<'a> Conn<'a> {
                     let settings = match frame::parse_settings(found.payload) {
                         Ok(settings) => settings,
                         Err(error) => {
-                            return self.fail(error.code, Step::Settings, format_args!("{}", error.why), cx);
+                            return self.fail(error.code(), Step::Settings, format_args!("{}", error.why), cx);
                         }
                     };
                     self.peer_settings = Some(settings);
@@ -2443,7 +2443,7 @@ impl<'a> Conn<'a> {
                 Ok(None) => break,
                 Ok(Some(found)) => found,
                 Err(error) => {
-                    return self.fail(error.code, Step::Connect, format_args!("{}", error.why), cx);
+                    return self.fail(error.code(), Step::Connect, format_args!("{}", error.why), cx);
                 }
             };
             let Some(end) = frame_end(at, found.len, input.len()) else {
@@ -2688,7 +2688,7 @@ impl<'a> Conn<'a> {
                 Ok(Some(capsule)) => capsule,
                 Ok(None) => break,
                 Err(error) => {
-                    return self.fail(error.code, Step::Session, format_args!("{}", error.why), cx);
+                    return self.fail(error.code(), Step::Session, format_args!("{}", error.why), cx);
                 }
             };
             let Some(end) = frame_end(at, len, session.capsules.len()) else {

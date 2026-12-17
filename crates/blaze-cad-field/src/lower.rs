@@ -60,7 +60,7 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
     // Charge reachable (node, frame) pairs even if every emitted op folds away.
     let mut expansions = o.limits.most_instrs;
     while let Some(top) = stack.last().copied() {
-        if !top.ready {
+        let Some(kids) = top.kids() else {
             if memo.get(&(top.id, top.at)).is_some() {
                 stack.pop();
                 continue;
@@ -68,21 +68,19 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             expansions = expansions.checked_sub(1).ok_or(CompileError::TooLong { most: u64::from(o.limits.most_instrs) })?;
             let mut f = top;
             pre(g, &mut e, &mut f)?;
-            f.ready = true;
             if let Some(t) = stack.last_mut() {
                 *t = f;
             }
-            let kids = f.kids.get(..f.n).ok_or(CompileError::StorageOverflow)?;
+            let kids = f.kids().ok_or(CompileError::StorageOverflow)?;
             for &kid in kids.iter().rev() {
                 if memo.get(&kid).is_none() {
                     with alloc = o.alloc { stack.try_push(Frame::new(kid.0, kid.1)).map_err(|err| CompileError::Alloc(err.why))? };
                 }
             }
             continue;
-        }
+        };
         stack.pop();
         let mut vals = [0u32; 2];
-        let kids = top.kids.get(..top.n).ok_or(CompileError::StorageOverflow)?;
         for (v, kid) in core::iter::zip(&mut vals, kids) {
             // Every kid was pushed above this frame and lowered before it is popped again.
             let child = kid.0;
@@ -100,15 +98,36 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
 struct Frame {
     id: NodeId,
     at: [u32; 3],
-    ready: bool,
-    kids: [(NodeId, [u32; 3]); 2],
-    n: usize,
+    children: Children,
     aux: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame>() == 56);
+
+#[derive(Clone, Copy)]
+enum Children {
+    Pending,
+    Leaf,
+    One([(NodeId, [u32; 3]); 1]),
+    Two([(NodeId, [u32; 3]); 2]),
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Children>() == 36);
+
 impl Frame {
     fn new(id: NodeId, at: [u32; 3]) -> Frame {
-        Frame { id, at, ready: false, kids: [(id, at); 2], n: 0, aux: 0 }
+        Frame { id, at, children: Children::Pending, aux: 0 }
+    }
+
+    fn kids(&self) -> Option<&[(NodeId, [u32; 3])]> {
+        match &self.children {
+            Children::Pending => None,
+            Children::Leaf => Some(&[]),
+            Children::One(keys) => Some(keys),
+            Children::Two(keys) => Some(keys),
+        }
     }
 }
 
@@ -231,11 +250,11 @@ impl Emit<'_> {
 fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: ProfileId, u: u32, v: u32) -> R {
     let rec = *g.profile_rec(pid);
     match rec.closed {
-        Some(Closed::Circle { r }) => {
+        Closed::Circle { r } => {
             let l = e.len2(u, v)?;
             e.subk(l, m(r))
         }
-        Some(Closed::Rect { w, h, round }) => {
+        Closed::Rect { w, h, round } => {
             let (au, av) = (e.un(Op::Abs, u)?, e.un(Op::Abs, v)?);
             // Reduction proves 0 <= 2 * round <= min(w, h).
             let dx = e.subk(au, m(w - 2 * round) * 0.5)?;
@@ -243,7 +262,7 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             let c = e.corner2(dx, dy)?;
             e.subk(c, m(round))
         }
-        Some(Closed::Superellipse { w, h, e_ppm }) => {
+        Closed::Superellipse { w, h, e_ppm } => {
             let ex = i64_f64(e_ppm) / 1e6;
             let (hw, hh) = (m(w) * 0.5, m(h) * 0.5);
             let (su, sv) = (e.divk(u, hw)?, e.divk(v, hh)?);
@@ -252,8 +271,8 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             let lip = blaze_math::pow(2.0, 1.0 / ex - 0.5).max(1.0);
             e.mulk(n1, hw.min(hh) / lip)
         }
-        Some(Closed::Path { .. }) | None => {
-            let rows = g.seg_rows(&rec);
+        Closed::Path { start, len } => {
+            let rows = g.seg_rows(start, len);
             if rows.is_empty() {
                 return Err(CompileError::StorageOverflow);
             }
@@ -386,9 +405,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame) 
     let at = f.at;
     let [x, y, z] = at;
     let one = |f: &mut Frame, inner: NodeId, c: [u32; 3]| {
-        let [first, _] = &mut f.kids;
-        *first = (inner, c);
-        f.n = 1;
+        f.children = Children::One([(inner, c)]);
     };
     match *g.get_node(f.id).ok_or(CompileError::Foreign { id: f.id.0 })? {
         Node::Empty
@@ -398,7 +415,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame) 
         | Node::Loft { .. }
         | Node::GuidedLoft { .. }
         | Node::Redistance { .. } => {
-            f.n = 0;
+            f.children = Children::Leaf;
         }
         Node::Placed { inner, placement } => {
             let c = rows3(e, at, placement.local_rows())?;
@@ -447,13 +464,11 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame) 
             let (mut c1, mut c2) = (at, at);
             *c1.get_mut(i).ok_or(CompileError::StorageOverflow)? = l;
             *c2.get_mut(i).ok_or(CompileError::StorageOverflow)? = l2;
-            f.kids = [(inner, c1), (inner, c2)];
-            f.n = 2;
+            f.children = Children::Two([(inner, c1), (inner, c2)]);
             f.aux = far;
         }
         Node::Boolean { a, b, .. } | Node::VariableBoolean { a, b, .. } => {
-            f.kids = [(a, at), (b, at)];
-            f.n = 2;
+            f.children = Children::Two([(a, at), (b, at)]);
         }
         Node::Grow { inner, .. }
         | Node::Erode { inner, .. }

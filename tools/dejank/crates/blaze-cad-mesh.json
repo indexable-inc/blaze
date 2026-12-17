@@ -207,6 +207,19 @@
         "crates/blaze-cad-mesh/src/tests.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact contour cells, crossing states, facets, hull faces, spatial trees and decimation scratch.",
+      "mechanism": "Flatten the cached cell, store a single face number and keep only fixed coordinates beside the crossing base. Share one leaf range or branch skip per bounds node. Narrow ray offsets under the hit limit. Retire faces and triangles with unused vertex IDs and derive zone presence from the constraint column.",
+      "files": [
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs"
+      ]
     }
   ],
   "open": [
@@ -243,7 +256,8 @@
     "H364 reviewed contour traversal, clipping and checked conversions. Static review only. No builds or tests ran.",
     "H399 found no external callers blocking these migrations. Preserved mesh and mesh_cached for crates/blaze-cad-mesh/examples/cost.rs, PieceCache::new there and in crates/blaze-cad/examples/pbr_hero.rs, and mesh, Meshed::verified and decimate in crates/blaze-cad/examples/hull.rs. crates/blaze-std/src/cad.rs re-exports the module. Pack 1–4 FiniteF32 and FiniteF64 adoption at mesh validation and field sampling boundaries awaits blaze-std dependency wiring. Static source, ownership and call-site inspection only. No builds, compiler checks or tests ran.",
     "H431 statically reviewed #4262 mesh callers and capability teardown. The GLB reader in blaze-cad-out uses explicit column slices. No remaining source blocker identified. The cost example still blocks a package edition change. No compilation or tests ran.",
-    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change.",
+    "H531 Default 64-bit rustc layout (not(mblaze)), bytes. TreeCell 40 -> 32, CrossingState 88 -> 80, Facet 56 -> 48, Face 80 -> 72, PlaneRange 72 -> 64 and BoxNode 48 -> 32 using an 8-byte TreeSpan. Work 608 -> 576 plus one byte saved per triangle. Rays stays 104 with offsets 8 -> 4. Static review only. No builds or tests ran."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

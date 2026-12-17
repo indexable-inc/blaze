@@ -563,8 +563,8 @@ impl Show for FidelityFinding {
 
 // ---- Core checker ------------------------------------------------------------------------
 
-struct FeatureAcc {
-    target: FeatureTarget,
+struct FeatureAcc<'f> {
+    target: &'f FeatureTarget,
     max_err_m: f64,
     max_norm_rad: f64,
     cos_max_norm: f64,
@@ -572,10 +572,14 @@ struct FeatureAcc {
     max_outside: f64,
     max_inside: f64,
     max_normal_rad: f64,
+    // A position violation outranks any normal violation. Both measurements
+    // already live in the maxima above, so only the winning point is needed.
+    worst: Option<Vec3>,
     triangles: u32,
-    worst_pos: Option<(Vec3, f64)>,
-    worst_norm: Option<(Vec3, f64, f64)>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FeatureAcc<'static>>() == 104);
 
 /// Verify that `mesh` (in `part`'s own local frame) preserves the CAD solid's holes, bevels,
 /// normals, surface envelope, and any marked [`FeatureTarget`]s.
@@ -713,11 +717,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
     let skip_features = plant.has(FidelityPlant::IgnoreFeatureTargets);
     let base_part_tol = o.hole_tolerance.min(o.surface_tolerance);
-    let mut feat_accs: VecGuard<'_, FeatureAcc> = VecGuard::new(s);
+    let mut feat_accs: VecGuard<'_, FeatureAcc<'_>> = VecGuard::new(s);
     if !skip_features && !o.features.is_empty() {
         feat_accs.try_reserve(o.features.len()).map_err(crate::allocation("fidelity feature targets"))?;
-        for &ft in o.features {
-            crate::asset::validate_feature_target(part.name, &ft)?;
+        for ft in o.features {
+            crate::asset::validate_feature_target(part.name, ft)?;
             let (fe, fnm, fmin) = ft.resolved(base_part_tol, o.max_normal_error);
             if fe <= Length::ZERO || fmin <= Length::ZERO {
                 return Err(ModelError::Argument {
@@ -745,8 +749,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     max_inside: 0.0,
                     max_normal_rad: 0.0,
                     triangles: 0,
-                    worst_pos: None,
-                    worst_norm: None,
+                    worst: None,
                 })
                 .map_err(crate::push_failure("fidelity feature targets"))?;
         }
@@ -873,7 +876,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 for &fi in active_feats.as_slice().iter() {
                     let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                     if fa.target.region.contains(centroid) {
-                        record_feature_norm(fa, centroid, confirmed_ang, f_c.abs());
+                        record_feature_norm(fa, centroid, confirmed_ang);
                     }
                 }
             }
@@ -999,7 +1002,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                                     for &fi in active_feats.as_slice().iter() {
                                         let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                                         if fa.target.region.contains(mid) {
-                                            record_feature_norm(fa, mid, confirmed_ang, f_m.abs());
+                                            record_feature_norm(fa, mid, confirmed_ang);
                                         }
                                     }
                                 }
@@ -1073,7 +1076,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         let meas_out = checked_m(fa.max_outside)?;
         let meas_in = checked_m(fa.max_inside)?;
         let meas_norm = Angle::radians(fa.max_normal_rad);
-        let f_verdict = if budget_hit && fa.worst_pos.is_none() && fa.worst_norm.is_none() {
+        let f_verdict = if budget_hit && fa.worst.is_none() {
             Verdict::Unknown(Unsettled::Budget { boxes: subdivisions })
         } else if fa.triangles == 0 {
             let c = (fa.target.region.aabb().lo + fa.target.region.aabb().hi) * 0.5;
@@ -1087,25 +1090,14 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 max_normal_error: max_norm,
             };
             Verdict::Found(finding)
-        } else if let Some((p, err_m)) = fa.worst_pos {
+        } else if let Some(p) = fa.worst {
             let finding = FidelityFinding::FeatureMissed {
                 feature: fa.target.name,
                 kind: fa.target.kind,
                 at: checked_point(p)?,
-                measured_error: checked_m(err_m)?,
+                measured_error: meas_out.max(meas_in),
                 max_error: max_err,
                 normal_error: meas_norm,
-                max_normal_error: max_norm,
-            };
-            Verdict::Found(finding)
-        } else if let Some((p, ang_rad, off_m)) = fa.worst_norm {
-            let finding = FidelityFinding::FeatureMissed {
-                feature: fa.target.name,
-                kind: fa.target.kind,
-                at: checked_point(p)?,
-                measured_error: checked_m(off_m.max(fa.max_outside.max(fa.max_inside)))?,
-                max_error: max_err,
-                normal_error: Angle::radians(ang_rad),
                 max_normal_error: max_norm,
             };
             Verdict::Found(finding)
@@ -1206,27 +1198,24 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 }
 
 #[inline]
-fn record_feature_pos(fa: &mut FeatureAcc, p: Vec3, f: f64) {
+fn record_feature_pos(fa: &mut FeatureAcc<'_>, p: Vec3, f: f64) {
+    if f.abs() > fa.max_err_m && f.abs() > fa.max_outside.max(fa.max_inside) {
+        fa.worst = Some(p);
+    }
     if f > 0.0 {
         fa.max_outside = fa.max_outside.max(f);
-        if f > fa.max_err_m && fa.worst_pos.map_or(true, |(_, d)| f > d) {
-            fa.worst_pos = Some((p, f));
-        }
     } else {
-        let d_in = -f;
-        fa.max_inside = fa.max_inside.max(d_in);
-        if d_in > fa.max_err_m && fa.worst_pos.map_or(true, |(_, d)| d_in > d) {
-            fa.worst_pos = Some((p, d_in));
-        }
+        fa.max_inside = fa.max_inside.max(-f);
     }
 }
 
+// Each normal probe follows the position probe at the same point.
 #[inline]
-fn record_feature_norm(fa: &mut FeatureAcc, p: Vec3, ang: f64, off: f64) {
-    fa.max_normal_rad = fa.max_normal_rad.max(ang);
-    if ang > fa.max_norm_rad && fa.worst_norm.map_or(true, |(_, a0, _)| ang > a0) {
-        fa.worst_norm = Some((p, ang, off));
+fn record_feature_norm(fa: &mut FeatureAcc<'_>, p: Vec3, ang: f64) {
+    if ang > fa.max_norm_rad && ang > fa.max_normal_rad && fa.max_outside.max(fa.max_inside) <= fa.max_err_m {
+        fa.worst = Some(p);
     }
+    fa.max_normal_rad = fa.max_normal_rad.max(ang);
 }
 
 #[inline]

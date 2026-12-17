@@ -38,6 +38,9 @@ pub struct DominantLight {
     pub angular_radius: f64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DominantLight>() == 56);
+
 /// Return the primary shadow-casting light matching `preset` for a world whose up-axis is `up`.
 pub fn dominant_light(preset: EnvironmentPreset, up: Vec3) -> DominantLight {
     let (right, forward, up) = basis_from_up(up);

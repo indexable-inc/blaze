@@ -118,22 +118,35 @@ struct ParentProof {
     seen: bool,
 }
 
+/// The least concrete node determines the state of the whole subtree.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Groundness {
+    NonGround,
+    GroundWithAlias,
+    Concrete,
+}
+
 #[derive(Clone, Copy)]
 struct Parsed {
     id: CanonTyId,
     kind: WordKind,
-    ground: bool,
-    concrete: bool,
+    groundness: Groundness,
     projection_alias: bool,
     first_ty_var: bool,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parsed>() == 8);
+
 #[derive(Clone, Copy)]
 struct Form {
     root: Parsed,
-    hit: bool,
     projection: Option<(Parsed, Parsed)>,
+    hit: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Form>() == 28);
 
 /// The representative forest uses union by size and deterministic ID tie-breaking.
 /// A use list is spliced in constant time; only parents of the losing class need rehashing.
@@ -446,7 +459,9 @@ impl CongruenceTable {
         &mut self,
         words: &[u32],
     ) -> Result<Option<(CanonTyId, CanonTyId)>, CongruenceError> using alloc: Alloc<'_> {
-        Ok(self.ground_projection(words)?.and_then(|(alias, term)| term.concrete.then_some((alias.id, term.id))))
+        Ok(self.ground_projection(words)?.and_then(|(alias, term)| {
+            (term.groundness == Groundness::Concrete).then_some((alias.id, term.id))
+        }))
     }
 
     /// Terms for a ground projection with a fresh type output, using the solver's final
@@ -468,14 +483,16 @@ impl CongruenceTable {
                 return Err(error);
             }
         };
-        Ok(term.concrete.then_some((alias.id, term.id)))
+        Ok((term.groundness == Groundness::Concrete).then_some((alias.id, term.id)))
     }
 
     fn ground_projection(
         &mut self,
         words: &[u32],
     ) -> Result<Option<(Parsed, Parsed)>, CongruenceError> using alloc: Alloc<'_> {
-        Ok(self.read_goal(words)?.projection.filter(|(alias, _)| alias.ground && alias.projection_alias))
+        Ok(self.read_goal(words)?.projection.filter(|(alias, _)| {
+            alias.projection_alias && alias.groundness == Groundness::GroundWithAlias
+        }))
     }
 
     fn read_term(&mut self, words: &[u32]) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
@@ -563,18 +580,24 @@ impl CongruenceTable {
             let spec = canon::word_node(words.get(pos..).ok_or(malformed)?).ok_or(malformed)?;
             let start = parser.len().checked_sub(spec.arity).ok_or(malformed)?;
             let operands = parser.get(start..).ok_or(malformed)?;
+            let mut groundness = if !spec.ground {
+                Groundness::NonGround
+            } else if spec.alias {
+                Groundness::GroundWithAlias
+            } else {
+                Groundness::Concrete
+            };
             for (i, operand) in operands.iter().enumerate() {
                 let kind = if spec.list_operand && i + 1 == operands.len() { WordKind::List } else { WordKind::Term };
                 if operand.kind != kind {
                     return Err(malformed);
                 }
+                groundness = groundness.min(operand.groundness);
             }
             if spec.kind == WordKind::Predicate && (expected != WordKind::Predicate || start != 0) {
                 return Err(malformed);
             }
             *at += 1 + spec.payload_len;
-            let ground = spec.ground && operands.iter().all(|operand| operand.ground);
-            let concrete = spec.ground && !spec.alias && operands.iter().all(|operand| operand.concrete);
             let projection = if spec.projection_predicate {
                 let [alias, term] = operands else { return Err(malformed) };
                 Some((*alias, *term))
@@ -604,8 +627,7 @@ impl CongruenceTable {
             let root = Parsed {
                 id,
                 kind: spec.kind,
-                ground,
-                concrete,
+                groundness,
                 projection_alias: spec.projection_alias,
                 first_ty_var: spec.first_ty_var,
             };

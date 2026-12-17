@@ -160,6 +160,19 @@
         "crates/blaze-cad-field/src/tests.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact field profiles, lowering frames and grid summaries.",
+      "mechanism": "Keep segment ranges only in Closed::Path. Encode pending and child arity in Children. Derive both grid summary shapes and the second level offset from validated voxel dimensions.",
+      "files": [
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/lower.rs",
+        "crates/blaze-cad-field/src/profile.rs",
+        "crates/blaze-cad-field/src/tape.rs"
+      ]
     }
   ],
   "open": [
@@ -195,7 +208,8 @@
     "H399 replaced numeric as casts in tests.rs and eval.rs fixtures with checked grid counts, bounded integer conversions and the shared fixed-point conversion.",
     "H399 reviewed source, capability signatures and callers only. No compilation, checks or tests ran. Pack 1–4 FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a cycle with the blaze-std CAD facade.",
     "H431 static review traced #4262 graph, curve, encoding, evaluation and inspection calls, error conversions and guard teardown. No source or manifest edition blocker identified. The cost example requires a separate port and still uses the infallible eval_box signature at line 79. No build or tests ran.",
-    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change.",
+    "H531 Under the default 64-bit rustc layout (not(mblaze)), ProfileRec 112 -> 104 bytes, Frame 64 -> 56 with a 36-byte Children enum, GridSummary 32 -> 4. Public APIs and wire formats unchanged. Static review only. No builds or tests ran."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

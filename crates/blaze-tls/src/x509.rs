@@ -537,65 +537,74 @@ pub fn parse_trust_anchor(der: &[u8]) -> Result<TrustAnchor<'_>, X509Error> {
 /// Holds up to [`INLINE_MAX_ROOTS`] DER root certificates in a contiguous inline byte slab.
 /// For large OS trust stores (150+ CAs), callers can implement [`RootStore`] over a flat slab.
 pub struct RootCertStore {
+    // Valid DER is nonempty. Each exclusive end starts the next certificate,
+    // and zero marks the unused suffix of this 24 KiB slab's directory.
+    ends: [u16; INLINE_MAX_ROOTS],
     der_bytes: [u8; INLINE_ROOT_BYTES],
-    der_len: usize,
-    ranges: [(usize, usize); INLINE_MAX_ROOTS],
-    count: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RootCertStore>() == 24_608);
 
 impl RootCertStore {
     /// Create an empty root store (refuses every server certificate).
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
-            der_bytes: [0u8; INLINE_ROOT_BYTES],
-            der_len: 0,
-            ranges: [(0, 0); INLINE_MAX_ROOTS],
-            count: 0,
-        }
+        Self { ends: [0; INLINE_MAX_ROOTS], der_bytes: [0u8; INLINE_ROOT_BYTES] }
     }
 
     /// Validate and add a DER-encoded X.509 root certificate to the store.
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
         let _validated = parse_trust_anchor(der)?;
-        let range = self.ranges.get_mut(self.count).ok_or(X509Error::RootStoreFull)?;
-        let count = self.count.checked_add(1).ok_or(X509Error::RootStoreFull)?;
-        let end = self.der_len.checked_add(der.len()).ok_or(X509Error::RootStoreFull)?;
+        let count = self.len();
+        let start = self.start(count).ok_or(X509Error::RootStoreFull)?;
+        let slot = self.ends.get_mut(count).ok_or(X509Error::RootStoreFull)?;
+        let end = start.checked_add(der.len()).ok_or(X509Error::RootStoreFull)?;
+        let Ok(offset) = u16::try_from(end) else {
+            return Err(X509Error::RootStoreFull);
+        };
         self.der_bytes
-            .get_mut(self.der_len..end)
+            .get_mut(start..end)
             .ok_or(X509Error::RootStoreFull)?
             .copy_from_slice(der);
-        *range = (self.der_len, end);
-        self.der_len = end;
-        self.count = count;
+        *slot = offset;
         Ok(())
+    }
+
+    fn start(&self, index: usize) -> Option<usize> {
+        Some(usize::from(self.ends.get(..index)?.last().copied().unwrap_or(0)))
     }
 
     /// Number of stored root certificates.
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.count
+        let mut used = self.ends.as_slice();
+        while let Some((&0, rest)) = used.split_last() {
+            used = rest;
+        }
+        used.len()
     }
 
     /// Whether the store is empty.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
+        matches!(self.ends.first(), None | Some(&0))
     }
 }
 
 impl RootStore for RootCertStore {
     fn anchor_count(&self) -> usize {
-        self.count
+        self.len()
     }
 
     fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
-        if index >= self.count {
+        let end = usize::from(*self.ends.get(index)?);
+        if end == 0 {
             return None;
         }
-        let &(start, end) = self.ranges.get(index)?;
+        let start = self.start(index)?;
         match parse_trust_anchor(self.der_bytes.get(start..end)?) {
             Ok(anchor) => Some(anchor),
             Err(_) => None,
@@ -605,9 +614,11 @@ impl RootStore for RootCertStore {
 
 impl fmt::Debug for RootCertStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.len();
+        let der_len = self.start(count).ok_or(fmt::Error)?;
         f.debug_struct("RootCertStore")
-            .field("count", &self.count)
-            .field("der_len", &self.der_len)
+            .field("count", &count)
+            .field("der_len", &der_len)
             .finish()
     }
 }

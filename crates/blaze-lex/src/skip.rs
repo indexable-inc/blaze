@@ -93,7 +93,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
     if bytes.first() != Some(&b'{') {
         return Err(SkipError::NotAtBrace);
     }
-    let mut scan = Scan { cpu, bytes, block: usize::MAX, mask: 0 };
+    let mut scan = Scan { block: usize::MAX, mask: 0 };
     let mut depth = 0usize;
     // Everything before `pos` is resolved, and `pos` is a token boundary.
     let mut pos = 0;
@@ -105,7 +105,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
                 return Ok(from);
             }
         }
-        let q = scan.next(from).ok_or(SkipError::Unclosed)?;
+        let q = scan.next(cpu, bytes, from).ok_or(SkipError::Unclosed)?;
         let byte = *bytes.get(q).ok_or(SkipError::Unclosed)?;
         pos = match byte {
             b'{' => {
@@ -197,22 +197,23 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
 }
 
 /// The structural bytes, a block of masks at a time.
-struct Scan<'a> {
-    cpu: Cpu,
-    bytes: &'a [u8],
+struct Scan {
     block: usize,
     mask: u64,
 }
 
-impl Scan<'_> {
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Scan>() == 16);
+
+impl Scan {
     /// The first structural byte at or after `from`.
     #[inline(always)]
-    fn next(&mut self, from: usize) -> Option<usize> {
+    fn next(&mut self, cpu: Cpu, bytes: &[u8], from: usize) -> Option<usize> {
         let mut at = from;
-        while at < self.bytes.len() {
+        while at < bytes.len() {
             let block = at / 64;
             if block != self.block {
-                let [mask] = select_at::<Structure, 1>(self.cpu, self.bytes, block * 64);
+                let [mask] = select_at::<Structure, 1>(cpu, bytes, block * 64);
                 self.mask = mask;
                 self.block = block;
             }

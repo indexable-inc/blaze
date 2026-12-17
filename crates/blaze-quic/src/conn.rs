@@ -80,33 +80,39 @@ enum RetransmitControl {
     MaxStreams { dir: Dir, limit: u64 },
 }
 
+/// Only packets charged to bytes_in_flight enter the sent map, including padded Initials.
 struct SentPacket<'a> {
     time_sent: Duration,
-    ack_eliciting: bool,
-    in_flight: bool,
     size: usize,
-    is_zero_rtt: bool,
-    crypto_range: Option<(QuicEncryptionLevel, usize, usize)>,
     stream_chunks: Buffer<'a, (StreamId, u64, usize, bool)>,
     controls: Buffer<'a, RetransmitControl>,
+    // Nonempty chunks start below 64 KiB and carry at most MAX_FRAME_PAYLOAD bytes.
+    crypto_range: Option<(QuicEncryptionLevel, u16, u16)>,
+    ack_eliciting: bool,
+    is_zero_rtt: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SentPacket<'static>>() == 96);
 
 struct PnSpace<'a> {
     next_pn: u64,
     largest_acked: Option<u64>,
     recv_floor: u64,
-    largest_recv_pn: Option<u64>,
     largest_recv_time: Duration,
     /// Sorted, merged inclusive ranges `[start, end]` of received packet numbers.
     recv_ranges: Buffer<'a, (u64, u64)>,
-    last_recv_reordered: bool,
-    ack_eliciting_since_ack: u32,
-    ack_needed: bool,
     ack_due: Option<Duration>,
-    ping_needed: bool,
     sent: BTreeMap<u64, SentPacket<'a>, SharedAlloc<'a>>,
     loss_time: Option<Duration>,
+    ack_eliciting_since_ack: u32,
+    last_recv_reordered: bool,
+    ack_needed: bool,
+    ping_needed: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PnSpace<'static>>() == 152);
 
 impl<'a> PnSpace<'a> {
     fn new(alloc: SharedAlloc<'a>) -> Self {
@@ -114,17 +120,20 @@ impl<'a> PnSpace<'a> {
             next_pn: 0,
             largest_acked: None,
             recv_floor: 0,
-            largest_recv_pn: None,
             largest_recv_time: Duration::ZERO,
             recv_ranges: Buffer::new(alloc),
-            last_recv_reordered: false,
-            ack_eliciting_since_ack: 0,
-            ack_needed: false,
             ack_due: None,
-            ping_needed: false,
             sent: BTreeMap::new_in(alloc),
             loss_time: None,
+            ack_eliciting_since_ack: 0,
+            last_recv_reordered: false,
+            ack_needed: false,
+            ping_needed: false,
         }
+    }
+
+    fn largest_recv_pn(&self) -> Option<u64> {
+        self.recv_ranges.as_slice().last().map(|&(_, end)| end)
     }
 
     /// Process only packets we can record. Drop duplicates and packets we cannot track.
@@ -136,6 +145,7 @@ impl<'a> PnSpace<'a> {
         if self.recv_ranges.as_slice().get(idx).is_some_and(|&(start, _)| start <= pn) {
             return false;
         }
+        let previous_largest = self.largest_recv_pn();
         let next = self.recv_ranges.as_slice().get(idx).copied()
             .filter(|&(start, _)| pn.checked_add(1) == Some(start));
         let prev = idx.checked_sub(1).and_then(|i| self.recv_ranges.as_mut_slice().get_mut(i))
@@ -159,9 +169,8 @@ impl<'a> PnSpace<'a> {
             let (_, end) = self.recv_ranges.remove_shift(0);
             self.recv_floor = end.saturating_add(1);
         }
-        self.last_recv_reordered = self.largest_recv_pn.is_some_and(|prev| Some(pn) != prev.checked_add(1));
-        if self.largest_recv_pn.map_or(true, |prev| pn > prev) {
-            self.largest_recv_pn = Some(pn);
+        self.last_recv_reordered = previous_largest.is_some_and(|prev| Some(pn) != prev.checked_add(1));
+        if previous_largest.map_or(true, |prev| pn > prev) {
             self.largest_recv_time = now;
         }
         true
@@ -266,12 +275,14 @@ struct CryptoRecv<'a> {
     next_offset: u64,
     buffered_bytes: usize,
     chunks: BTreeMap<u64, Buffer<'a, u8>, SharedAlloc<'a>>,
-    alloc: SharedAlloc<'a>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CryptoRecv<'static>>() == 48);
 
 impl<'a> CryptoRecv<'a> {
     fn new(alloc: SharedAlloc<'a>) -> Self {
-        Self { next_offset: 0, buffered_bytes: 0, chunks: BTreeMap::new_in(alloc), alloc }
+        Self { next_offset: 0, buffered_bytes: 0, chunks: BTreeMap::new_in(alloc) }
     }
 
     fn insert(&mut self, offset: u64, data: &[u8], past_level: bool) -> Result<(), TransportFailure> {
@@ -308,7 +319,6 @@ impl<'a> CryptoRecv<'a> {
             TransportErrorCode::CRYPTO_BUFFER_EXCEEDED,
             eff_off,
             eff_data,
-            self.alloc,
         )
     }
 
@@ -347,8 +357,8 @@ fn insert_disjoint_chunk<'a>(
     limit_error: TransportErrorCode,
     offset: u64,
     data: &[u8],
-    alloc: SharedAlloc<'a>,
 ) -> Result<(), TransportFailure> {
+    let alloc = *chunks.allocator();
     let mut cur = offset;
     let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
     let total_end = offset.checked_add(len)
@@ -650,8 +660,10 @@ struct RecvStreamState<'a> {
     window: u64,
     fin_delivered: bool,
     stream_credit_granted: bool,
-    alloc: SharedAlloc<'a>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RecvStreamState<'static>>() == 128);
 
 impl<'a> RecvStreamState<'a> {
     fn new(window: u64, alloc: SharedAlloc<'a>) -> Self {
@@ -667,7 +679,6 @@ impl<'a> RecvStreamState<'a> {
             window,
             fin_delivered: false,
             stream_credit_granted: false,
-            alloc,
         }
     }
 
@@ -731,7 +742,6 @@ impl<'a> RecvStreamState<'a> {
                 TransportErrorCode::INTERNAL_ERROR,
                 eff_off,
                 eff_data,
-                self.alloc,
             )?;
         }
         if fin {
@@ -760,7 +770,7 @@ impl<'a> RecvStreamState<'a> {
         let next = self.read_offset.checked_add(u64::try_from(take)?).ok_or(invalid)?;
         // Keep a partial chunk in place. Small reads copy only the bytes returned.
         let bytes = if take < available.len() {
-            let mut chunk = Buffer::new(self.alloc);
+            let mut chunk = Buffer::new(*self.chunks.allocator());
             chunk.try_extend_from_slice(available.get(..take).ok_or(invalid)?)?;
             chunk
         } else {
@@ -885,7 +895,26 @@ impl PhaseBounds {
 
 #[cfg(test)]
 mod epoch_tests {
-    use super::{Buffer, CloseCode, CryptoRecv, PhaseBounds, PnSpaceId, TransportErrorCode, VarInt};
+    use super::{Buffer, CloseCode, CryptoRecv, Duration, PhaseBounds, PnSpace, PnSpaceId, TransportErrorCode, VarInt};
+
+    #[test]
+    fn largest_received_survives_range_merge_and_eviction() {
+        let mut space = PnSpace::new(blaze_own::testing::heap().shared());
+        assert_eq!(space.largest_recv_pn(), None);
+        for pn in (0..=512).step_by(2) {
+            assert!(space.record_recv(pn, Duration::from_millis(pn)));
+        }
+        assert_eq!(space.recv_floor, 1);
+        assert!(!space.record_recv(0, Duration::from_millis(513)));
+        assert!(space.record_recv(511, Duration::from_millis(514)));
+        assert!(space.last_recv_reordered);
+        assert_eq!(space.largest_recv_pn(), Some(512));
+        assert_eq!(space.largest_recv_time, Duration::from_millis(512));
+        assert!(space.record_recv(513, Duration::from_millis(515)));
+        assert!(!space.last_recv_reordered);
+        assert_eq!(space.largest_recv_pn(), Some(513));
+        assert_eq!(space.largest_recv_time, Duration::from_millis(515));
+    }
 
     #[test]
     fn application_close_details_only_appear_in_one_rtt() {
@@ -1478,9 +1507,7 @@ impl<'a> Connection<'a> {
             2.. => {}
         }
         for pkt in sp.sent.values() {
-            if pkt.in_flight {
-                self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
-            }
+            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
         }
         sp.sent.clear();
         sp.loss_time = None;
@@ -1917,7 +1944,7 @@ impl<'a> Connection<'a> {
                             }
                             let Some(keys) = self.initial_keys.as_ref() else { continue };
                             let Some(sp) = self.spaces.get(PnSpaceId::Initial.index()) else { break };
-                            let largest = sp.largest_recv_pn;
+                            let largest = sp.largest_recv_pn();
                             let opened = match unprotect_and_open(
                                 pkt_buf.as_mut_slice(),
                                 pn_offset,
@@ -1988,7 +2015,7 @@ impl<'a> Connection<'a> {
                         LongPacketType::Handshake => {
                             let Some(keys) = self.handshake_keys.as_ref() else { continue };
                             let Some(sp) = self.spaces.get(PnSpaceId::Handshake.index()) else { break };
-                            let largest = sp.largest_recv_pn;
+                            let largest = sp.largest_recv_pn();
                             let opened = match unprotect_and_open(
                                 pkt_buf.as_mut_slice(),
                                 pn_offset,
@@ -2043,7 +2070,7 @@ impl<'a> Connection<'a> {
                     }
                     let Some(keys) = self.one_rtt_keys.as_ref() else { continue };
                     let Some(sp) = self.spaces.get(PnSpaceId::AppData.index()) else { break };
-                    let largest = sp.largest_recv_pn;
+                    let largest = sp.largest_recv_pn();
                     let opened = match unprotect_and_open(
                         pkt_buf.as_mut_slice(),
                         pn_offset,
@@ -2195,7 +2222,7 @@ impl<'a> Connection<'a> {
     fn process_one_0rtt_packet(&mut self, now: Duration, pn_offset: usize, pkt_buf: &mut [u8]) {
         let Some(keys) = self.zero_rtt_keys.as_ref() else { return };
         let Some(sp) = self.spaces.get(PnSpaceId::AppData.index()) else { return };
-        let largest = sp.largest_recv_pn;
+        let largest = sp.largest_recv_pn();
         let opened = match unprotect_and_open(pkt_buf, pn_offset, true, largest, keys) {
             Ok(o) => o,
             Err(OpenPacketError::ProtocolViolation) => {
@@ -2756,9 +2783,7 @@ impl<'a> Connection<'a> {
                 };
                 app.sent.retain(|_, p| {
                     if p.is_zero_rtt {
-                        if p.in_flight {
-                            discarded_bytes = discarded_bytes.saturating_add(p.size);
-                        }
+                        discarded_bytes = discarded_bytes.saturating_add(p.size);
                         false
                     } else {
                         true
@@ -2840,16 +2865,14 @@ impl<'a> Connection<'a> {
                 .and_then(|space| space.sent.remove(&pn))
                 .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             acked_eliciting |= pkt.ack_eliciting;
-            if pkt.in_flight {
-                self.bytes_in_flight = self.bytes_in_flight.checked_sub(pkt.size)
+            self.bytes_in_flight = self.bytes_in_flight.checked_sub(pkt.size)
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            let in_recovery = self
+                .congestion_recovery_start
+                .is_some_and(|start| pkt.time_sent <= start);
+            if !in_recovery {
+                acked_for_cc = acked_for_cc.checked_add(pkt.size)
                     .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-                let in_recovery = self
-                    .congestion_recovery_start
-                    .is_some_and(|start| pkt.time_sent <= start);
-                if !in_recovery {
-                    acked_for_cc = acked_for_cc.checked_add(pkt.size)
-                        .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
-                }
             }
             if pn == ack.largest {
                 newly_acked_largest = Some(pkt.time_sent);
@@ -2970,11 +2993,9 @@ impl<'a> Connection<'a> {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"lost packet missing");
                 return;
             };
-            if pkt.in_flight {
-                self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
-                largest_lost_sent_time =
-                    Some(largest_lost_sent_time.map_or(pkt.time_sent, |prev| prev.max(pkt.time_sent)));
-            }
+            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
+            largest_lost_sent_time =
+                Some(largest_lost_sent_time.map_or(pkt.time_sent, |prev| prev.max(pkt.time_sent)));
             self.requeue_packet_contents(pkt);
         }
         // RFC 9002 §7.3.2: enter NewReno congestion recovery at most once per RTT, only for in-flight loss.
@@ -3010,7 +3031,7 @@ impl<'a> Connection<'a> {
 
     fn requeue_frames(
         &mut self,
-        crypto_range: Option<(QuicEncryptionLevel, usize, usize)>,
+        crypto_range: Option<(QuicEncryptionLevel, u16, u16)>,
         stream_chunks: Buffer<'a, (StreamId, u64, usize, bool)>,
         controls: Buffer<'a, RetransmitControl>,
     ) {
@@ -3025,7 +3046,7 @@ impl<'a> Connection<'a> {
                     return;
                 }
             };
-            if let Err(code) = crypto.queue_retransmit(off, len) {
+            if let Err(code) = crypto.queue_retransmit(usize::from(off), usize::from(len)) {
                 self.close_transport(self.last_activity, code, b"CRYPTO retransmission failed");
                 return;
             }
@@ -3558,11 +3579,11 @@ impl<'a> Connection<'a> {
         let crypto = self.crypto_send.get_mut(space_idx)?;
         if let Some((off, len)) = crypto.take_chunk(budget) {
             let bytes = off.checked_add(len).and_then(|end| crypto.buf.as_slice().get(off..end));
-            let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
+            let (Ok(off), Ok(len), Some(bytes)) = (u16::try_from(off), u16::try_from(len), bytes) else {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
                 return None;
             };
-            if let Err(error) = payload.put_crypto(offset, bytes) {
+            if let Err(error) = payload.put_crypto(u64::from(off), bytes) {
                 self.close_transport(now, error, b"crypto frame");
                 return None;
             }
@@ -3610,13 +3631,12 @@ impl<'a> Connection<'a> {
         if ack_eliciting || pad != 0 {
             let packet = SentPacket {
                 time_sent: now,
-                ack_eliciting,
-                in_flight: true,
                 size,
-                is_zero_rtt: false,
-                crypto_range,
                 stream_chunks: Buffer::new(self.alloc),
                 controls: Buffer::new(self.alloc),
+                crypto_range,
+                ack_eliciting,
+                is_zero_rtt: false,
             };
             let recorded = self.spaces.get_mut(space_idx)
                 .ok_or(TransportFailure::Code(TransportErrorCode::INTERNAL_ERROR))
@@ -3721,11 +3741,11 @@ impl<'a> Connection<'a> {
             let crypto = self.crypto_send.get_mut(space_idx)?;
             if let Some((off, len)) = crypto.take_chunk(budget) {
                 let bytes = off.checked_add(len).and_then(|end| crypto.buf.as_slice().get(off..end));
-                let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
+                let (Ok(off), Ok(len), Some(bytes)) = (u16::try_from(off), u16::try_from(len), bytes) else {
                     self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
                     return None;
                 };
-                if let Err(error) = payload.put_crypto(offset, bytes) {
+                if let Err(error) = payload.put_crypto(u64::from(off), bytes) {
                     self.close_transport(now, error, b"crypto frame");
                     return None;
                 }
@@ -3880,13 +3900,12 @@ impl<'a> Connection<'a> {
         if ack_eliciting {
             let packet = SentPacket {
                 time_sent: now,
-                ack_eliciting,
-                in_flight: true,
                 size,
-                is_zero_rtt,
-                crypto_range,
                 stream_chunks,
                 controls,
+                crypto_range,
+                ack_eliciting,
+                is_zero_rtt,
             };
             if let Err(error) = state.sent.try_insert(pn, packet) {
                 out.truncate(start);
@@ -3902,7 +3921,7 @@ impl<'a> Connection<'a> {
         }
         // An ACK for reordered old packets alone cannot authorize another update.
         if send_ack && self.handshake_confirmed && self.next_one_rtt_keys.is_none()
-            && state.recv_ranges.as_slice().last().is_some_and(|&(_, largest)| {
+            && state.largest_recv_pn().is_some_and(|largest| {
                 self.phase_bounds.current_min.is_some_and(|first| largest >= first)
             })
         {

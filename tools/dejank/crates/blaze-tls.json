@@ -1,13 +1,24 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H522",
+  "lane": "H531",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "edition_2026_11_ready": true,
   "fixed": [
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Shrink the inline trust store, ALPN list and handshake extension tracker.",
+      "mechanism": "Store one u16 end per root in the 24 KiB DER slab. Adjacent ends define ranges and the final end gives the used length. Nonempty certificates and ALPN tokens allow zero to mark unused slots, removing both counts. Use a u8 length for 64 extension types. Pin all three layouts and add capacity regressions.",
+      "files": [
+        "crates/blaze-tls/src/fuzz_tests.rs",
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
+    },
     {
       "lane": "H522",
       "summary": "Replace three glob imports and 242 test extractions in TLS.",
@@ -182,6 +193,7 @@
     "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057). H365 found no production allocator-owning vectors or macro_rules definitions."
   },
   "conclusions": [
+    "H531 static audit on 64-bit targets: RootCertStore goes from 24,848 to 24,608 bytes, AlpnList from 144 to 132 and SeenExtensions from 136 to 130. Public signatures and wire formats are unchanged. No builds or tests ran.",
     "H433 static audit only. No local builds or tests ran. PR #4266 changed no TLS source. HTTP/3 ticket encoding and decoding and QUIC packet sealing match the TLS Option and Result contracts.",
     "H433 follows blaze-c in #4258 with test-only extern crate alloc. Nested certificate chains, key shares and a 40,000-byte multi-record echo fixture retain heap storage without increasing stack use or adding a manifest dependency. Production stays allocation-free.",
     "H397 bstd Packs 3–4. No source changes. TLS remains no_std without blaze-std or allocator-backed production vectors. key_schedule::SecretBytes redacts Debug and zeroizes its fixed buffer on Drop. DNS names and IP addresses are not URLs. TLS and DER lengths do not use LEB128. QUIC Retry authenticates packets and does not retry interrupted I/O. Existing drop guards own secret cleanup.",

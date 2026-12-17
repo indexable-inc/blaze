@@ -142,7 +142,7 @@ impl Cursor<'_> {
             self.pos += first.len_utf8();
             let whitespace = self.whitespace();
             // The run is nonempty and no UTF-8 continuation byte can be LF.
-            let kind = if self.bytes.get(self.pos - 1)? != &b'\n' && self.starts_with(b"---") {
+            let kind = if self.text.as_bytes().get(self.pos - 1)? != &b'\n' && self.starts_with(b"---") {
                 self.pos += 1;
                 self.frontmatter(true)
             } else {
@@ -166,13 +166,13 @@ impl Cursor<'_> {
         self.pos += 1;
         match class {
             First::Space => self.whitespace(),
-            First::Slash => match self.bytes.get(self.pos) {
+            First::Slash => match self.text.as_bytes().get(self.pos) {
                 Some(b'/') => self.line_comment(),
                 Some(b'*') => self.block_comment(),
                 Some(_) | None => TokenKind::Slash,
             },
             First::Ident => self.ident_or_unknown_prefix(),
-            First::R => match self.bytes.get(self.pos) {
+            First::R => match self.text.as_bytes().get(self.pos) {
                 // `second` is the character after the `#`, which may be non-ASCII.
                 Some(b'#') if is_id_start(self.second()) => {
                     self.pos += 1;
@@ -189,7 +189,7 @@ impl Cursor<'_> {
                 }
                 Some(_) | None => self.ident_or_unknown_prefix(),
             },
-            First::K => match self.bytes.get(self.pos) {
+            First::K => match self.text.as_bytes().get(self.pos) {
                 Some(b'#') if is_id_start(self.second()) => {
                     self.pos += 1;
                     self.eat_identifier();
@@ -205,7 +205,7 @@ impl Cursor<'_> {
                 self.eat_identifier();
                 TokenKind::Literal { kind, suffix_start }
             }
-            First::Hash => match self.bytes.get(self.pos) {
+            First::Hash => match self.text.as_bytes().get(self.pos) {
                 Some(b'"' | b'#') => {
                     self.pos += 1;
                     TokenKind::GuardedStrPrefix

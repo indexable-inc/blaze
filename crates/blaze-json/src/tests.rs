@@ -184,7 +184,7 @@ fn number_limits_stop_each_run_and_errors_are_terminal() {
         assert_eq!(err(read_in(text.as_bytes(), limits, heap())).what, What::NumberTooLong { most: 4 });
     }
     assert!(read_in(b"1e+2", limits, heap()).is_ok());
-    for text in ["1e400 null", "18446744073709551616 true", r#"{"bad" "ok":1}"#] {
+    for text in ["1e400 null", "18446744073709551616 true", r#"{"bad" "ok":1}"#, "tru true"] {
         let mut reader = ok(Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()));
         if text.starts_with('{') {
             assert!(matches!(reader.next(), Ok(Some(crate::Item { event: Event::StartMap, .. }))));

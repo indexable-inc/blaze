@@ -1,5 +1,6 @@
 {
   "crate": "blaze-pbr",
+  "lane": "H531",
   "edition_2026_11_ready": true,
   "edition_2026_11_blockers": [],
   "status": "clean",
@@ -142,6 +143,18 @@
         "crates/blaze-pbr/src/lib.rs",
         "crates/blaze-cad/examples/pbr_hero.rs"
       ]
+    },
+    {
+      "lane": "H531",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Shrink procedural material samples and the bounded height scratch header.",
+      "mechanism": "Encode albedo and ORM once at the sample boundary and retain f64 height for normal differences. Use CompactVec for at most 4096² heights. Apply patina and moss bounds once per pack. Pin Sample, SurfacePbr and DominantLight layouts.",
+      "files": [
+        "crates/blaze-pbr/src/brdf.rs",
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/env.rs"
+      ]
     }
   ],
   "open": [
@@ -161,6 +174,7 @@
     "notes": "BRDF math, IBL sampling, procedural CC0/smart materials, and HDR post-processing belong together in one reusable #![no_std] rendering crate."
   },
   "conclusions": [
+    "H531 static review only. On 64-bit rustc, Sample shrinks from 56 to 16 bytes and the height vector header from 24 to 16. SurfacePbr remains 144 bytes and DominantLight 56. Reviewed all twelve procedural branches. No public API or texture format changes. No builds or tests ran.",
     "H431 static review found no #4262 signature mismatch. The picture renderer transfers HDR output into Picture with its original allocator. The CAD hero example still requires SynthesizedPack field access through Deref. No builds or tests ran.",
     "Bloom and denoising perform bounded linear work in pixel count; texture reads follow validated RGBA bounds (#3916).",
     "Procedural material enums are matched exhaustively and CAD-facing public signatures are preserved (#3916).",

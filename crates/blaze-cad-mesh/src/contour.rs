@@ -340,8 +340,18 @@ struct Cell {
 /// A cell of a piece's tree: split into its children, or stopped (and possibly crossed).
 #[derive(Clone, Copy, Debug)]
 struct TreeCell {
-    cell: Cell,
+    i: [i64; 3],
+    shift: u32,
     split: bool,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TreeCell>() == 32);
+
+impl TreeCell {
+    fn cell(self) -> Cell {
+        Cell { shift: self.shift, i: self.i }
+    }
 }
 
 /// Append-only piece data with logarithmic key lookup and insertion. The row limit
@@ -1003,16 +1013,16 @@ fn contour<'a>(
         let (a, z) = item(spans.as_slice(), n)?;
         for tc in tree.as_slice().get(a..z).ok_or(MeshError::OutOfRange)? {
             if tc.split {
-                push(&mut ps.local_splits, tc.cell)?;
+                push(&mut ps.local_splits, tc.cell())?;
             } else {
-                push(&mut stopped, tc.cell)?;
+                push(&mut stopped, tc.cell())?;
             }
         }
         for &nb in nb_indices.get(..nb_count).ok_or(MeshError::OutOfRange)? {
             let (na, nz) = item(spans.as_slice(), nb)?;
             for tc in tree.as_slice().get(na..nz).ok_or(MeshError::OutOfRange)? {
                 if tc.split {
-                    push(&mut ps.local_splits, tc.cell)?;
+                    push(&mut ps.local_splits, tc.cell())?;
                 }
             }
         }
@@ -1162,7 +1172,7 @@ fn piece_tree(
         }
         let split = c.shift > cell_grid.leaf
             && (uniform || c.shift > cell_grid.feature || !settles(r, c, &cell_grid, sc, stats)?);
-        push(out, TreeCell { cell: c, split })?;
+        push(out, TreeCell { i: c.i, shift: c.shift, split })?;
         if split {
             for d in (0..8).rev() {
                 push(stack, Cell { shift: c.shift - 1, i: child(c.i, d) })?;
@@ -1438,7 +1448,8 @@ fn eval_simd(
 /// with half-leaf squeeze for eight rounds, then bisection, then clamped linear interpolation).
 #[derive(Clone, Copy)]
 struct CrossingState {
-    a_m: D3,
+    /// The two fixed coordinates in metres, in axis order. Only the moving axis uses nm.
+    fixed: [f64; 2],
     base: f64,
     e: usize,
     len: f64,
@@ -1449,9 +1460,12 @@ struct CrossingState {
     cand: f64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CrossingState>() == 80);
+
 impl CrossingState {
     const ZERO: CrossingState = CrossingState {
-        a_m: [0.0; 3],
+        fixed: [0.0; 2],
         base: 0.0,
         e: 0,
         len: 0.0,
@@ -1464,13 +1478,21 @@ impl CrossingState {
 
     #[inline]
     fn new(a: [i64; 3], e: usize, len: i64, fa: f64, fb: f64) -> Result<CrossingState, MeshError> {
+        let [x, y, z] = a;
+        let (base, fixed) = match e {
+            0 => (x, [y, z]),
+            1 => (y, [x, z]),
+            2 => (z, [x, y]),
+            _ => return Err(MeshError::OutOfRange),
+        };
+        let len = grid_float(len);
         Ok(CrossingState {
-            a_m: a.map(m),
-            base: grid_float(item(&a, e)?),
+            fixed: fixed.map(m),
+            base: grid_float(base),
             e,
-            len: grid_float(len),
+            len,
             x0: 0.0,
-            x1: grid_float(len),
+            x1: len,
             f0: fa,
             f1: fb,
             cand: 0.0,
@@ -1479,11 +1501,11 @@ impl CrossingState {
 
     #[inline]
     fn at(&self, x: f64) -> D3 {
-        let [a, b, c] = self.a_m;
+        let [a, b] = self.fixed;
         let v = (self.base + x) / 1e9;
         match self.e {
-            0 => [v, b, c],
-            1 => [a, v, c],
+            0 => [v, a, b],
+            1 => [a, v, b],
             _ => [a, b, v],
         }
     }
@@ -1958,13 +1980,15 @@ fn border(splits: &[Cell], g: &Grid, lo: [i64; 3], k: usize, j: u32, walk: &mut 
 /// (its high face or its low one), and its border's span of the walk.
 #[derive(Clone, Copy)]
 struct Facet {
-    k: usize,
-    high: bool,
     lo: [i64; 3],
-    shift: u32,
     start: usize,
     end: usize,
+    shift: u32,
+    face: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Facet>() == 48);
 
 /// A grid segment of a border whose ends differ, low end first, and its ends' values.
 #[derive(Clone, Copy)]
@@ -1987,7 +2011,8 @@ struct Link {
 /// The facet point of a facet whose one segment joins crossings `u` and `v` (module
 /// documentation), when it has one.
 fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>), leaf_nm: i64, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<Option<D3>, MeshError> {
-    let (k, a, b) = (f.k, (f.k + 1) % 3, (f.k + 2) % 3);
+    let k = usize::from(f.face / 2);
+    let (a, b) = ((k + 1) % 3, (k + 2) % 3);
     let (Some(nu), Some(nv)) = (u.1, v.1) else { return Ok(None) };
     let flat = |n: D3| {
         let x = *n.get(a)?;
@@ -2144,8 +2169,8 @@ fn piece_triangles(
     ps.ranges.clear();
     for c in cells.iter() {
         let first = ps.facets.len();
-        for face in 0..6usize {
-            let (k, high) = (face / 2, face % 2 == 1);
+        for face in 0..6u8 {
+            let (k, high) = (usize::from(face / 2), face % 2 == 1);
             let (a, b) = ((k + 1) % 3, (k + 2) % 3);
             let w = (item(&c.i, k)? + i64::from(high)) << c.shift;
             ps.squares.clear();
@@ -2173,7 +2198,7 @@ fn piece_triangles(
                 *slot(&mut lo, b)? = qb;
                 let start = ps.walk.len();
                 border(ps.local_splits.as_slice(), g, lo, k, j, &mut ps.walk, &mut ps.cuts)?;
-                push(&mut ps.facets, Facet { k, high, lo, shift: j, start, end: ps.walk.len() })?;
+                push(&mut ps.facets, Facet { lo, start, end: ps.walk.len(), shift: j, face })?;
             }
         }
         push(&mut ps.ranges, (first, ps.facets.len()))?;
@@ -2287,7 +2312,7 @@ fn piece_triangles(
                 if !is_entry || is_exit_entry {
                     return Err(bug);
                 }
-                let (from, to) = if f.high { (en, ex) } else { (ex, en) };
+                let (from, to) = if f.face % 2 == 1 { (en, ex) } else { (ex, en) };
                 // The two cells sharing the facet ask with the ends swapped: order them by
                 // position, so both compute the same bits.
                 let (a, b) = (item(ps.cross.as_slice(), en)?, item(ps.cross.as_slice(), ex)?);
