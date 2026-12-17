@@ -1,7 +1,7 @@
 //! Decode literal and format text from the same ZIR view, including its expansion buffer.
 
 use blaze_build::FmtPiece;
-use blaze_own::{Bump, String, Vec};
+use blaze_own::{Bump, LinearGuard, String, cap};
 use blaze_zir::body::{Expr, ExprId, FmtPiece as Piece, ZirBodyView};
 use parser::unescape::{self, EscapeError, MixedUnit};
 
@@ -71,11 +71,15 @@ pub(super) fn bytes<'a>(token: &str, bump: Bump<'a>) -> Option<&'a [u8]> {
     if !byte && !c_string {
         return Some(text(src, raw, BraceMode::None, bump)?.as_bytes());
     }
-    let mut out: Vec<u8, Bump<'a>> = Vec::with_capacity_in(src.len(), bump);
+    let alloc = bump.alloc();
+    let mut out = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<u8>::with_capacity(src.len()) },
+        |v| v.drop_in_bump(),
+    );
     let mut valid = true;
     if byte {
         let emit = |_: core::ops::Range<usize>, unit: Result<u8, EscapeError>| match unit {
-            Ok(b) => out.push(b),
+            Ok(b) => with alloc = alloc { out.push(b) },
             Err(e) => valid &= !e.is_fatal(),
         };
         if raw {
@@ -85,20 +89,24 @@ pub(super) fn bytes<'a>(token: &str, bump: Bump<'a>) -> Option<&'a [u8]> {
         }
     } else if raw {
         unescape::check_raw_c_str(src, |_, unit| match unit {
-            Ok(c) => out.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes()),
+            Ok(c) => with alloc = alloc {
+                out.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes())
+            },
             Err(e) => valid &= !e.is_fatal(),
         });
     } else {
         unescape::unescape_c_str(src, |_, unit| match unit {
-            Ok(MixedUnit::Char(c)) => out.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes()),
-            Ok(MixedUnit::HighByte(b)) => out.push(b.get()),
+            Ok(MixedUnit::Char(c)) => with alloc = alloc {
+                out.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes())
+            },
+            Ok(MixedUnit::HighByte(b)) => with alloc = alloc { out.push(b.get()) },
             Err(e) => valid &= !e.is_fatal(),
         });
     }
     if !valid {
         return None;
     }
-    Some(out.into_bump_slice())
+    Some(bump.alloc_slice_copy(out.as_slice()))
 }
 
 pub(super) fn template<'a>(
@@ -114,29 +122,34 @@ pub(super) fn template<'a>(
     // when a comment before the literal contains a quote.
     let range = view.expr_range(expr).ok()?;
     let start = fmt.template.raw().start.checked_sub(range.raw().start)?;
-    let prefix = view.text_at(range).ok()?.get(..start as usize)?.strip_suffix('"')?;
+    let start = crate::index(start);
+    let prefix = view.text_at(range).ok()?.get(..start)?.strip_suffix('"')?;
     let (raw, braces) = template_mode(prefix);
     let rows = view.rows(fmt.pieces).ok()?;
-    let mut pieces: Vec<FmtPiece<'a>, Bump<'a>> =
-        Vec::with_capacity_in(rows.len().checked_add(usize::from(fmt.newline))?, bump);
+    let alloc = bump.alloc();
+    let capacity = rows.len().checked_add(usize::from(fmt.newline))?;
+    let mut pieces = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<FmtPiece<'a>>::with_capacity(capacity) },
+        |v| v.drop_in_bump(),
+    );
     for &node in rows {
         match view.fmt_piece(node).ok()? {
             Piece::Text(r) => {
                 let value = text(view.text_at(r).ok()?, raw, braces, bump)?;
                 if !value.is_empty() {
-                    pieces.push(FmtPiece::Text(value));
+                    with alloc = alloc { pieces.push(FmtPiece::Text(value)); }
                 }
             }
             Piece::Arg { spec, .. } => {
                 let spec = text(view.text_at(spec).ok()?, raw, BraceMode::None, bump)?;
-                pieces.push(FmtPiece::Arg { spec });
+                with alloc = alloc { pieces.push(FmtPiece::Arg { spec }); }
             }
         }
     }
     if fmt.newline {
-        pieces.push(FmtPiece::Text("\n"));
+        with alloc = alloc { pieces.push(FmtPiece::Text("\n")); }
     }
-    Some(pieces.into_bump_slice())
+    Some(bump.alloc_slice_copy(pieces.as_slice()))
 }
 
 #[cfg(test)]

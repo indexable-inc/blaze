@@ -6,7 +6,7 @@ use core::fmt::Write as _;
 use blaze_build::compiled_world::{DagBuilder, NodeId, PriorityMode, SchedulerError};
 use blaze_manifest::layout::Units;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard, cap};
 use crate::guarded::{Buffer, Text};
 use blaze_scope::units::{Member, Origin, UnitCrates, unit_crates};
 use blaze_toolchain::{Role, ToolchainView};
@@ -861,7 +861,9 @@ type StageMap<'a, K, V> = blaze_own::BTreeMap<K, V, Bump<'a>>;
 /// Tokenize a logical assignment or header. Preserve quoted keys (especially
 /// target predicates) as single tokens and join multiline tables and arrays.
 /// Return the value offset for assignments, or zero for a header or end of input.
-fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str, Bump<'a>>) -> Option<usize> {
+fn statement<'a>(input: &mut &'a str, tokens: &mut cap::Vec<&'a str>)
+    -> Option<usize> using alloc: Alloc<'_>
+{
     tokens.clear();
     let mut value_start: usize = 0;
     let mut depth = 0usize;
@@ -944,18 +946,23 @@ fn manifest<'a>(
         packages: StageMap::new_in(bump),
         paths: StageMap::new_in(bump),
     };
-    let mut section: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
-    let mut line: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let alloc = bump.alloc();
+    let mut section = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    let mut line = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
     let mut table: usize = 0;
     while !input.is_empty() {
-        let value_start = statement(&mut input, &mut line)?;
+        let value_start = with alloc = alloc { statement(&mut input, &mut line) }?;
         if line.is_empty() {
             break;
         }
         if let ["[", keys @ .., "]"] = line.as_slice() {
             table += 1;
             section.clear();
-            section.extend(keys.iter().map(|&key| bare(key)));
+            with alloc = alloc {
+                for &key in keys {
+                    section.push(bare(key));
+                }
+            }
             continue;
         }
         if value_start == 0 {
@@ -1102,32 +1109,35 @@ fn crate_digest<'a>(
 ) -> Result<Digest, BootstrapError<'a>> {
     let mut hash = StageHasher::new();
     hash.part(b"blaze-cli crate sources").part(name.as_bytes()).part(manifest_bytes);
-    let mut files: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
-    let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let alloc = bump.alloc();
+    let mut files = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
     let build = joined(dir, "build.rs", bump);
     if fs.file_exists(build)? {
-        files.push(build);
+        with alloc = alloc { files.push(build); }
     }
-    pending.push(joined(dir, "src", bump));
+    with alloc = alloc { pending.push(joined(dir, "src", bump)); }
     if name == "blaze-fetch" {
-        files.push(joined(dir, "corrections.json", bump));
+        with alloc = alloc { files.push(joined(dir, "corrections.json", bump)); }
     } else if name == "blaze-toolchain" {
-        files.push(joined(dir, "PINNED", bump));
+        with alloc = alloc { files.push(joined(dir, "PINNED", bump)); }
     } else if name == "blaze-pins" {
-        files.extend_from_slice(&[
-            "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
-            "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
-        ]);
+        with alloc = alloc {
+            files.extend_from_slice(&[
+                "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
+                "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
+            ]);
+        }
     } else if name == "blaze-proc-macro" {
-        pending.push("library/proc_macro/src/bridge");
+        with alloc = alloc { pending.push("library/proc_macro/src/bridge"); }
     }
     while let Some(folder) = pending.pop() {
         for &(entry, directory) in fs.list_dir(folder)? {
             let path = joined(folder, entry, bump);
             if directory {
-                pending.push(path);
+                with alloc = alloc { pending.push(path); }
             } else {
-                files.push(path);
+                with alloc = alloc { files.push(path); }
             }
         }
     }
@@ -1180,13 +1190,15 @@ fn stage_crates<'a>(
     for (&(_, key), &value) in workspace.packages.iter() {
         inherited.insert(key, value);
     }
-    let mut pending: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
+    let alloc = bump.alloc();
+    let mut pending = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
+    let mut edges = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
     for spec in SPECS {
         for &name in spec.root_crates {
             let &dir = indexed.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
                 format_args!("missing CLI stage crate {name} in Cargo.toml"), bump.alloc(),
             )))?;
-            pending.push((name, dir));
+            with alloc = alloc { pending.push((name, dir)); }
         }
     }
     let mut crates: StageMap<'a, &'a str, StageCrate<'a>> = StageMap::new_in(bump);
@@ -1203,7 +1215,7 @@ fn stage_crates<'a>(
         if member.name != Some(name) {
             return Err(invalid_manifest(path, bump));
         }
-        let mut edges: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
+        edges.clear();
         for (key, &dependency) in member.packages.iter() {
             let next = if let Some(&local) = member.paths.get(key) {
                 member_dir(dir, local, bump).ok_or_else(|| invalid_manifest(path, bump))?
@@ -1212,11 +1224,12 @@ fn stage_crates<'a>(
             } else {
                 continue;
             };
-            edges.push((dependency, next));
+            with alloc = alloc { edges.push((dependency, next)); }
         }
-        pending.extend_from_slice(edges.as_slice());
+        let stored = bump.alloc_slice_copy(edges.as_slice());
+        with alloc = alloc { pending.extend_from_slice(stored); }
         let digest = crate_digest(fs, name, dir, &bytes, bump)?;
-        crates.insert(name, StageCrate { dir, digest, edges: edges.into_bump_slice() });
+        crates.insert(name, StageCrate { dir, digest, edges: stored });
     }
     Ok(crates)
 }
@@ -1236,21 +1249,22 @@ pub fn compute_cli_stage_envs<'a>(
     let manifest_digest = manifests.finalize();
     let crates = stage_crates(fs, workspace, bump)?;
     let mut drivers: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
-    let mut vars: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
-    vars.push(("BLAZE_STAGE_SCHEMA", "1"));
+    let alloc = bump.alloc();
+    let mut vars = LinearGuard::new(cap::Vec::<(&'a str, &'a str)>::new(), |v| v.drop_in_bump());
+    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
+    with alloc = alloc { vars.push(("BLAZE_STAGE_SCHEMA", "1")); }
     for spec in SPECS {
         let mut hash = StageHasher::new();
         hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&manifest_digest.0);
         let mut closure: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
-        let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
-        pending.extend_from_slice(spec.root_crates);
+        with alloc = alloc { pending.extend_from_slice(spec.root_crates); }
         while let Some(name) = pending.pop() {
             let krate = crates.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
                 format_args!("missing CLI stage dependency {name}"), bump.alloc(),
             )))?;
             if closure.insert(name, krate.digest).is_none() {
                 for &(edge, _) in krate.edges {
-                    pending.push(edge);
+                    with alloc = alloc { pending.push(edge); }
                 }
             }
         }
@@ -1272,9 +1286,9 @@ pub fn compute_cli_stage_envs<'a>(
         }
         let mut hex = [0u8; 64];
         let value = blaze_hex::encode_array_str(&hash.finalize().0, &mut hex);
-        vars.push((spec.env_var, bump.alloc_str(value)));
+        with alloc = alloc { vars.push((spec.env_var, bump.alloc_str(value))); }
     }
-    Ok(StageEnvTable { vars: vars.into_bump_slice() })
+    Ok(StageEnvTable { vars: bump.alloc_slice_copy(vars.as_slice()) })
 }
 
 // FIPS 180-4 SHA-256, identical to the dependency-free build script.

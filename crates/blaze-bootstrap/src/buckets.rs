@@ -166,7 +166,7 @@ impl<'a> ImplBuckets<'a> {
         let row = self.traits.get(&at)?;
         let mut h = Hasher::new("blaze-bootstrap object trait 2");
         h.update(&at.0.to_le_bytes());
-        h.update(&(row.object_methods.len() as u64).to_le_bytes());
+        h.update(&crate::len64(row.object_methods.len()).to_le_bytes());
         for m in row.object_methods.iter() {
             let tag: u8 = match m.dispatch {
                 MethodDispatch::None => 0,
@@ -175,7 +175,7 @@ impl<'a> ImplBuckets<'a> {
             };
             h.update(&m.item.0.to_le_bytes()).update(&[tag]);
         }
-        h.update(&(row.object_supers.len() as u64).to_le_bytes());
+        h.update(&crate::len64(row.object_supers.len()).to_le_bytes());
         for parent in row.object_supers.iter() {
             let below = self.traits.get(&parent.trait_)?.object_shape?;
             h.update(&below.0).update(&parent.args.len.to_le_bytes());

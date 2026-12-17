@@ -35,7 +35,7 @@ struct BlockSource<'a> {
 // identity just like ptr::eq, even when two expansions spell the same text.
 // These addresses are used only for lookups, never for ordering or emission.
 fn member_site(members: &[Member<'_>], text: &str) -> (usize, usize, usize) {
-    (members.as_ptr() as usize, text.as_ptr() as usize, text.len())
+    (members.as_ptr().addr(), text.as_ptr().addr(), text.len())
 }
 
 pub(crate) struct BodyLocations<'a> {
@@ -68,14 +68,14 @@ impl<'a> BodyLocations<'a> {
             let id = u32::try_from(i).map_err(|_| BootstrapError::Front(fmt_msg(
                 format_args!("too many source files in {}", c.name), self.names.alloc(),
             )))?;
-            let key = (file.text.as_ptr() as usize, file.text.len());
+            let key = (file.text.as_ptr().addr(), file.text.len());
             if files.insert(key, Some(id)).is_some() {
                 files.insert(key, None);
             }
         }
         for (&call, expansion) in c.expansions.iter() {
             if let Some(made) = expansion.made {
-                if let Some(&id) = files.get(&(made.text.as_ptr() as usize, made.text.len())) {
+                if let Some(&id) = files.get(&(made.text.as_ptr().addr(), made.text.len())) {
                     self.included.insert(call, id);
                 }
             }
@@ -151,8 +151,8 @@ impl<'a> BodyLocations<'a> {
             }
             let call = match self.source_at(place.at)? {
                 At::File(file) => {
-                    if offset as usize >= text.len() { return None; }
-                    let source = c.files.get(file as usize)?;
+                    if crate::index(offset) >= text.len() { return None; }
+                    let source = c.files.get(crate::index(file))?;
                     let item = source.outline.items().get(place.item.at())?;
                     let start = item.range.start.checked_add(offset)?;
                     if start >= item.range.end { return None; }
@@ -167,11 +167,11 @@ impl<'a> BodyLocations<'a> {
                     let held = c.bodies.get(i)?;
                     if held.writer.map_or(false, |writer| writer.call == call) && held.src.included_dir.is_some() {
                         let loc = held.src.loc;
-                        let source = c.files.get(loc.file as usize)?;
-                        let start = loc.offset as usize;
+                        let source = c.files.get(crate::index(loc.file))?;
+                        let start = crate::index(loc.offset);
                         let end = start.checked_add(text.len())?;
                         if source.path == held.src.written && source.text.get(start..end) == Some(text) {
-                            if offset as usize >= text.len() { return None; }
+                            if crate::index(offset) >= text.len() { return None; }
                             return Some((Loc { file: loc.file, offset: loc.offset.checked_add(offset)? }, false));
                         }
                     }
@@ -332,7 +332,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
 
     fn file(&self) -> Option<&'a SourceFile<'a>> {
         let (loc, _) = self.location?;
-        self.names.files.get(loc.file as usize).copied()
+        self.names.files.get(crate::index(loc.file)).copied()
     }
 
     fn written_module_path(&self) -> Option<&str> {
@@ -366,7 +366,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
             PlaceOf::ModulePath => self.written_module_path().map(Place::Text),
             PlaceOf::Line | PlaceOf::Column => self.location.and_then(|(loc, fixed)| {
                 let at = if fixed { loc.offset } else { loc.offset.checked_add(call?)? };
-                what.counted(self.file()?.text, at as usize).map(Place::Number)
+                what.counted(self.file()?.text, crate::index(at)).map(Place::Number)
             }),
         };
         place.ok_or_else(|| {
@@ -574,7 +574,7 @@ fn format_scope_error(
     };
     let loc = match site {
         Some(Site::Import(site)) => c.tables.use_locs.get(&site.expansion.unwrap_or(module))
-            .and_then(|locs| locs.get(site.index as usize).copied()),
+            .and_then(|locs| locs.get(crate::index(site.index)).copied()),
         Some(Site::Call(call)) => c.tables.calls.get(&call).map(|src| src.loc),
         None => None,
     };

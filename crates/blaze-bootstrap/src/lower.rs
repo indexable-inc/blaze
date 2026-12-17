@@ -78,7 +78,7 @@ pub(crate) fn free_function_starts<'a>(
     alloc: Alloc<'a>,
 ) -> Map<u32, (), FixedState, Alloc<'a>> {
     let mut starts = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-    if text.len() > u32::MAX as usize {
+    if text.len() > crate::index(u32::MAX) {
         return starts;
     }
     let lex = parser::LexedStr::new(parser::Edition::Edition2024, text);
@@ -175,8 +175,8 @@ fn shape_identity_requires_the_complete_definition() {
     let arena = blaze_own::HeapArena::new();
     let text = "impl<const N: usize> C<N> { fn id<T>(x: &T) -> &T { x } } fn yes<T>(x: &T) -> &T { x }";
     let starts = free_function_starts(text, arena.alloc());
-    assert!(starts.get(&(text.find("fn id").unwrap() as u32)).is_none());
-    assert!(starts.get(&(text.find("fn yes").unwrap() as u32)).is_some());
+    assert!(starts.get(&u32::try_from(text.find("fn id").unwrap()).unwrap()).is_none());
+    assert!(starts.get(&u32::try_from(text.find("fn yes").unwrap()).unwrap()).is_some());
     assert_eq!(pointer_identity("fn id<T>(x: *const T) -> *const T { x }"), Some(false));
     assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { /* } */ p }"), Some(true));
     assert_eq!(pointer_identity("pub fn id<A>(p: &A) -> &A { p }"), None);
@@ -200,7 +200,7 @@ fn shape_identity_requires_the_complete_definition() {
         "m! { fn id<T>(x: &T) -> &T { x } }",
     ] {
         let starts = free_function_starts(text, arena.alloc());
-        assert!(starts.get(&(text.find("fn id").unwrap() as u32)).is_none(), "{text}");
+        assert!(starts.get(&u32::try_from(text.find("fn id").unwrap()).unwrap()).is_none(), "{text}");
     }
 }
 
@@ -385,7 +385,7 @@ impl<'a> ParamScope<'a> {
     }
 
     pub(crate) fn push_trait_bound(&mut self, index: u32, trait_: ItemKey, args: List) {
-        let pos = index as usize;
+        let pos = crate::index(index);
         if let Some(group) = self.bounds.get_mut(pos) {
             group.traits.push((trait_, args));
             return;
@@ -635,7 +635,7 @@ pub fn lower_predicates<'n>(
                 if index < scope.parent_count || index >= scope.total_count() {
                     continue;
                 }
-                let slot = (index - scope.parent_count) as usize;
+                let slot = crate::index(index - scope.parent_count);
                 if let Some(size) = param_sizes.get_mut(slot) {
                     *size = size.merge(sizing);
                 } else {
@@ -661,7 +661,7 @@ pub fn lower_predicates<'n>(
                 GenericParam::Type { bounds, .. } => {
                     let param_ty = tys.intern(PNode::Param(own_param_idx))?;
                     let inline_size = written_size(view, bounds, module, ctx, alloc)?;
-                    let slot = (own_param_idx - scope.parent_count) as usize;
+                    let slot = crate::index(own_param_idx - scope.parent_count);
                     let sizing = inline_size.merge(param_sizes.get(slot).copied().unwrap_or(Sizing::Default));
                     if let Some(sized) = sizing.implied(ctx, sized_trait) {
                         let args = tys.intern_list(&[param_ty])?;
@@ -757,7 +757,7 @@ fn identity_args<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<List, Refused> {
-    let mut args = Buffer::with_capacity_in(scope.total_count() as usize, alloc);
+    let mut args = Buffer::with_capacity_in(crate::index(scope.total_count()), alloc);
     for i in 0..scope.total_count() {
         args.push(tys.intern(scope.identity_param(i))?);
     }
@@ -1244,7 +1244,7 @@ fn expand_bound<'n, 's>(
             None => tys.subst(t, &actual),
         };
         let list = |tys: &mut PortableTys<'_>, l: List| -> Result<List, Refused> {
-            let mut copied = Buffer::with_capacity_in(l.len as usize, alloc);
+            let mut copied = Buffer::with_capacity_in(crate::index(l.len), alloc);
             match src {
                 Some(src) => copied.extend_from_slice(src.list(l)?),
                 None => copied.extend_from_slice(tys.view().list(l)?),
@@ -1840,7 +1840,7 @@ fn integer_size_bound<'n>(
 ) -> Option<u8> {
     use blaze_expand::TokenKind;
     let names = ctx.names();
-    let module = block.and_then(|s: ScopeId| scope.body_modules.get(s.0 as usize)).copied().unwrap_or(module);
+    let module = block.and_then(|s: ScopeId| scope.body_modules.get(crate::index(s.0))).copied().unwrap_or(module);
     let local = scope.body_owner.zip(block);
     let krate = names.crate_of(module)?;
     let tokens = blaze_expand::lex(source, names.edition(krate), alloc).ok()?;
@@ -2405,7 +2405,7 @@ fn lower_projections<'n>(
                 }
             }
             let bounds = if let PNode::Param(i) = tys.view().node(subject)? {
-                scope.bounds.get(i as usize)
+                scope.bounds.get(crate::index(i))
             } else {
                 scope.projection_bounds.get(&subject)
             };
@@ -2454,7 +2454,7 @@ fn lower_path_type<'n>(
 ) -> Result<PTy, Refused> {
     let pr = view.path(pid)?;
     // A local type alias or use can occur inside a nested generic argument.
-    let module = pr.scope.and_then(|s| scope.body_modules.get(s.0 as usize)).copied().unwrap_or(module);
+    let module = pr.scope.and_then(|s| scope.body_modules.get(crate::index(s.0))).copied().unwrap_or(module);
     let seg_nodes = view.segments(pr)?;
     let Some(&head) = seg_nodes.first() else {
         return Ok(tys.intern(PNode::Error)?);
@@ -2611,7 +2611,7 @@ fn lower_path_type<'n>(
         .filter(|info| info.detail == ItemDetail::TypeAlias)
         .and_then(|_| ctx.type_alias_body(tc_key))
     {
-        let subst_slice: Option<&[PTy]> = if lowered_args.len() == alias_generics as usize {
+        let subst_slice: Option<&[PTy]> = if lowered_args.len() == crate::index(alias_generics) {
             Some(lowered_args.as_slice())
         } else if alias_generics == 0 {
             Some(&[])

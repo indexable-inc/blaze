@@ -584,10 +584,13 @@ static void test_synthetic_workspace_and_cycles(void) {
     (void)snprintf(p, sizeof(p), "%s/dev_only/src/lib.rs", root); CHECK(write_text_file(p, ""), "w");
     (void)snprintf(p, sizeof(p), "%s/build_only/src/lib.rs", root); CHECK(write_text_file(p, ""), "w");
 
+    (void)snprintf(p, sizeof(p), "%s/Cargo.toml", root);
+    CHECK(write_text_file(p, "[workspace]\n[workspace.package]\nedition = \"blaze-2027\"\n"),
+          "write workspace edition");
     (void)snprintf(p, sizeof(p), "%s/app/Cargo.toml", root);
     CHECK(write_text_file(
         p,
-        "[package]\nname = \"app\"\nedition = \"2024\"\n"
+        "[package]\nname = \"app\"\nedition.workspace = true\n"
         "[features]\ndefault = []\nextra = [\"dep:opt_dep\"]\n"
         "[dependencies]\n"
         "lib_z = { path = \"../lib_z\" }\n"
@@ -604,9 +607,9 @@ static void test_synthetic_workspace_and_cycles(void) {
     ), "write app/Cargo.toml");
 
     (void)snprintf(p, sizeof(p), "%s/lib_z/Cargo.toml", root);
-    CHECK(write_text_file(p, "[package]\nname = \"lib_z\"\nedition = \"2024\"\n"), "write lib_z");
+    CHECK(write_text_file(p, "[package]\nname = \"lib_z\"\nedition = \"blaze-2027\"\n"), "write lib_z");
     (void)snprintf(p, sizeof(p), "%s/lib_a/Cargo.toml", root);
-    CHECK(write_text_file(p, "[package]\nname = \"lib_a\"\nedition = \"2024\"\n"), "write lib_a");
+    CHECK(write_text_file(p, "[package]\nname = \"lib_a\"\nedition = \"blaze-2026.11\"\n"), "write lib_a");
     (void)snprintf(p, sizeof(p), "%s/opt_dep/Cargo.toml", root);
     CHECK(write_text_file(p, "[package]\nname = \"opt_dep\"\nedition = \"2024\"\n"), "write opt_dep");
     (void)snprintf(p, sizeof(p), "%s/unix_dep/Cargo.toml", root);
@@ -632,6 +635,13 @@ static void test_synthetic_workspace_and_cycles(void) {
     CHECK(graph_topo_pos(&g, "lib_z") == 1u, "lex tie-break: lib_z second");
     CHECK(graph_topo_pos(&g, "unix_dep") == 2u, "lex tie-break: unix_dep third");
     CHECK(graph_topo_pos(&g, "app") == 3u, "app last");
+    CHECK(strcmp(g.nodes[g.topo_order[0]].manifest.edition, "blaze-2026.11") == 0,
+          "lib_a preserves its explicit dotted edition");
+    CHECK(strcmp(g.nodes[g.topo_order[1]].manifest.edition, "blaze-2027") == 0,
+          "lib_z preserves its explicit edition");
+    CHECK(g.nodes[g.topo_order[3]].manifest.edition_workspace &&
+          strcmp(g.nodes[g.topo_order[3]].manifest.edition, "blaze-2027") == 0,
+          "app inherits the workspace edition");
     CHECK(!graph_contains_crate(&g, "opt_dep"), "optional dep not active");
     CHECK(!graph_contains_crate(&g, "win_dep"), "win_dep excluded on unix");
     CHECK(!graph_contains_crate(&g, "dev_only"), "dev-deps ignored");
@@ -676,6 +686,7 @@ static void test_synthetic_workspace_and_cycles(void) {
     CHECK(strstr(err.message, "lib_a") != NULL && strstr(err.message, "lib_z") != NULL, "cycle msg names crates");
 
     /* Cleanup */
+    rm_file_quiet(root, "Cargo.toml");
     rm_file_quiet(root, "app/Cargo.toml"); rm_file_quiet(root, "app/src/main.bl");
     rm_file_quiet(root, "lib_z/Cargo.toml"); rm_file_quiet(root, "lib_z/src/lib.rs");
     rm_file_quiet(root, "lib_a/Cargo.toml"); rm_file_quiet(root, "lib_a/src/lib.bl");
@@ -747,7 +758,8 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-typeck", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-typeck");
     CHECK(g1.has_workspace, "workspace root discovered");
-    CHECK(g1.node_count == 30u, "blaze-typeck closure has 30 crates");
+    CHECK(g1.node_count == 31u, "blaze-typeck closure has 31 crates");
+    CHECK(graph_contains_crate(&g1, "blaze-portable-pgo"), "typeck includes portable PGO");
     CHECK(verify_topo_invariant(&g1), "blaze-typeck topo order valid");
     CHECK(g1.external_dep_count == 0u, "blaze-typeck has zero external crates.io deps");
     CHECK(graph_contains_crate(&g1, "blaze-typeck"), "contains blaze-typeck");
@@ -759,6 +771,8 @@ static void test_live_real_repo_crates(void) {
     CHECK(graph_contains_crate(&g1, "blaze-own"), "contains blaze-own");
     /* Typed records need neither target emission nor a runtime. */
     CHECK(!graph_contains_crate(&g1, "blaze-emit"), "blaze-typeck sheds blaze-emit");
+    CHECK(!graph_contains_crate(&g1, "blaze-cfg-layout"), "typeck excludes block layout");
+    CHECK(!graph_contains_crate(&g1, "blaze-ra"), "typeck excludes register allocation");
     CHECK(!graph_contains_crate(&g1, "blaze-tier"), "blaze-typeck sheds blaze-tier");
     CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "blaze-typeck sheds blaze-launch-rt");
     CHECK(!graph_contains_crate(&g1, "blaze-c"), "blaze-typeck sheds blaze-c");
@@ -787,6 +801,13 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-bootstrap", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-bootstrap");
     CHECK(verify_topo_invariant(&g1), "bootstrap topo order valid");
+    CHECK(g1.node_count == 60u, "bootstrap closure has 60 crates");
+    CHECK(graph_contains_crate(&g1, "blaze-cfg-layout"), "bootstrap includes block layout");
+    CHECK(graph_contains_crate(&g1, "blaze-ra"), "bootstrap includes register allocation");
+    CHECK(graph_contains_crate(&g1, "blaze-portable-pgo"), "bootstrap includes portable PGO");
+    CHECK(graph_contains_crate(&g1, "blaze-abi"), "bootstrap includes ABI definitions");
+    CHECK(graph_contains_crate(&g1, "blaze-enc-a64"), "bootstrap includes the AArch64 encoder");
+    CHECK(graph_contains_crate(&g1, "blaze-enc-x64"), "bootstrap includes the x86-64 encoder");
     CHECK(graph_contains_crate(&g1, "blaze-air"), "bootstrap includes checked bodies");
     CHECK(graph_contains_crate(&g1, "blaze-lib-features"), "bootstrap includes scope feature scanning");
     CHECK(!graph_contains_crate(&g1, "blaze-regex-dfa"), "bootstrap excludes typeck regex");

@@ -1471,6 +1471,8 @@ static bool resolve_mod_path_depth(
         }
         if (seg_count >= 2u &&
             (MB_STR_EQ_LIT(segs[seg_count - 2u], "ptr") ||
+             (seg_count == 3u && !MB_STR_EQ_LIT(segs[0], "alloc") &&
+              MB_STR_EQ_LIT(segs[1], "str") && MB_STR_EQ_LIT(segs[2], "Split")) ||
              MB_STR_EQ_LIT(segs[seg_count - 2u], "mem") ||
              MB_STR_EQ_LIT(segs[seg_count - 2u], "hint") ||
              MB_STR_EQ_LIT(segs[seg_count - 2u], "type_info") ||
@@ -7742,6 +7744,25 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
             }
 
             /* Built-in `core` C99 runtime struct names (backed by core_prelude.h + mblaze_core.h) */
+            /* Match the concrete iterator returned by str::split(char).
+             * The parser has already erased the lifetime argument. */
+            if (rp.is_core_prelude && rp.has_tail && MB_STR_EQ_LIT(rp.item_name, "str") &&
+                MB_STR_EQ_LIT(rp.tail_name, "Split") &&
+                ty->type_arg_count == 1u && ty->type_args[0]->kind == MB_TY_PRIM &&
+                ty->type_args[0]->prim == MB_PRIM_CHAR) {
+                MbStr name = mb_str_from_cstr("MbStrSplitIter");
+                int32_t cs = find_concrete_struct(r, name);
+                if (cs < 0) {
+                    r_error(r, ty->span, "core::str::Split requires the string split iterator");
+                    return false;
+                }
+                ty->name = name;
+                ty->type_args = NULL;
+                ty->type_arg_count = 0u;
+                ty->resolved_sym_idx = cs;
+                ty->is_enum_ty = false;
+                return true;
+            }
             if (MB_STR_EQ_LIT(item_name, "Mask") && (rp.is_core_prelude ||
                 (find_local_struct_tmpl_in(r, target_mod, item_name) < 0 &&
                  find_local_enum_tmpl_in(r, target_mod, item_name) < 0 &&
@@ -17865,6 +17886,80 @@ static MbType *resolve_atomic_fence(MbResolver *r, MbExpr *e, MbStr name) {
     return e->resolved_ty;
 }
 
+/* Keep ptr::read_volatile(&x) and raw-pointer methods on one typed path.
+ * In particular, a byte wipe must not become a nonvolatile memcpy. */
+static MbType *resolve_volatile_access(MbResolver *r, MbExpr *e, MbType *ptr, bool write) {
+    if (ptr == NULL) { return NULL; }
+    if ((ptr->kind != MB_TY_RAW_PTR && ptr->kind != MB_TY_REF) ||
+        ptr->inner == NULL || ptr->inner->kind != MB_TY_PRIM ||
+        !(mb_prim_is_int(ptr->inner->prim) || mb_prim_is_float(ptr->inner->prim) ||
+          ptr->inner->prim == MB_PRIM_BOOL || ptr->inner->prim == MB_PRIM_CHAR)) {
+        r_error(r, e->span, "volatile access requires a pointer or reference to a primitive scalar");
+        return NULL;
+    }
+    if (write) {
+        if (!ptr->is_mut) {
+            r_error(r, e->span, "write_volatile requires a mutable pointer or reference");
+            return NULL;
+        }
+        MbType *value = resolve_expr(r, e->args[0], ptr->inner);
+        if (value == NULL) { return NULL; }
+        if (!mb_type_eq(ptr->inner, value)) {
+            r_error(r, e->args[0]->span, "value type mismatch in volatile write");
+            return NULL;
+        }
+    }
+    e->rt_method = write ? MB_RT_PTR_WRITE_VOLATILE : MB_RT_PTR_READ_VOLATILE;
+    e->resolved_ty = write ? make_prim_ty(r, MB_PRIM_UNIT, e->span) : ptr->inner;
+    return e->resolved_ty;
+}
+
+static bool is_volatile_call(const MbResolvedPath *path, size_t argc) {
+    return path->is_core_prelude && path->has_tail && MB_STR_EQ_LIT(path->item_name, "ptr") &&
+           ((MB_STR_EQ_LIT(path->tail_name, "read_volatile") && argc == 1u) ||
+            (MB_STR_EQ_LIT(path->tail_name, "write_volatile") && argc == 2u));
+}
+
+static MbType *resolve_volatile_call(MbResolver *r, MbExpr *e, MbStr name) {
+    MbType *ptr = resolve_expr(r, e->args[0], NULL);
+    if (ptr == NULL) { return NULL; }
+    if (e->callee->type_arg_count != 0u) {
+        MbType *ty = e->callee->type_args[0];
+        if (!resolve_type(r, ty, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+        if (e->callee->type_arg_count != 1u || ptr->inner == NULL || !mb_type_eq(ty, ptr->inner)) {
+            r_error(r, e->span, "volatile access type must match the pointer target");
+            return NULL;
+        }
+    }
+    e->lhs = e->args[0];
+    e->kind = MB_EXPR_METHOD_CALL;
+    e->name = name;
+    e->arg_count -= 1u;
+    if (e->arg_count != 0u) { e->args[0] = e->args[1]; }
+    return resolve_volatile_access(r, e, ptr, e->arg_count != 0u);
+}
+
+static MbType *resolve_black_box(MbResolver *r, MbExpr *e, MbType *expected) {
+    MbType *ty = NULL;
+    if (e->callee->type_arg_count > 1u) {
+        r_error(r, e->callee->span, "black_box takes at most one type argument");
+        return NULL;
+    }
+    if (e->callee->type_arg_count == 1u && e->callee->type_args[0]->kind != MB_TY_INFER) {
+        ty = e->callee->type_args[0];
+        if (!resolve_type(r, ty, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+    }
+    MbType *vt = resolve_expr(r, e->args[0], ty != NULL ? ty : expected);
+    if (vt == NULL) { return NULL; }
+    if (ty != NULL && !mb_type_compat(ty, vt)) {
+        r_error(r, e->args[0]->span, "argument type mismatch in black_box");
+        return NULL;
+    }
+    e->rt_method = MB_RT_HINT_BLACK_BOX;
+    e->resolved_ty = ty != NULL ? ty : vt;
+    return e->resolved_ty;
+}
+
 static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
     MbType *t;
     MbEnumInfer *hint = enum_infer(r, expected);
@@ -22527,6 +22622,13 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     int32_t fti;
                     single[0] = e->callee->name;
                     if (resolve_mod_path(r, r->cur_mod_id, single, 1u, &rp)) {
+                        if (rp.is_core_prelude && rp.has_tail && MB_STR_EQ_LIT(rp.item_name, "hint") &&
+                            MB_STR_EQ_LIT(rp.tail_name, "black_box") && e->arg_count == 1u) {
+                            return resolve_black_box(r, e, expected);
+                        }
+                        if (is_volatile_call(&rp, e->arg_count)) {
+                            return resolve_volatile_call(r, e, rp.tail_name);
+                        }
                         if (is_mem_discriminant(&rp)) { return resolve_mem_discriminant(r, e); }
                         if (rp.has_tail) {
                             int32_t eti = find_enum_tmpl_in(r, rp.mod_id, rp.item_name);
@@ -22868,11 +22970,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                     if (mb_str_eq_cstr(rp.item_name, "black_box") && e->arg_count == 1u) {
-                        MbType *vt = resolve_expr(r, e->args[0], expected);
-                        if (vt == NULL) { return NULL; }
-                        e->rt_method = MB_RT_INT_TO_LE_METH;
-                        e->resolved_ty = vt;
-                        return vt;
+                        return resolve_black_box(r, e, expected);
                     }
                     if ((mb_str_eq_cstr(rp.item_name, "fence") || mb_str_eq_cstr(rp.item_name, "compiler_fence")) &&
                         e->arg_count == 1u) {
@@ -23044,6 +23142,9 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->str_val = type_canonical_name(r, targ);
                     e->resolved_ty = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
                     return e->resolved_ty;
+                }
+                if (is_volatile_call(&rp, e->arg_count)) {
+                    return resolve_volatile_call(r, e, rp.tail_name);
                 }
                 if (mb_str_eq_cstr(rp.item_name, "ptr")) {
                     if ((mb_str_eq_cstr(rp.tail_name, "from_ref") || mb_str_eq_cstr(rp.tail_name, "from_mut")) &&
@@ -23361,11 +23462,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                     if (mb_str_eq_cstr(rp.tail_name, "black_box") && e->arg_count == 1u) {
-                        MbType *vt = resolve_expr(r, e->args[0], expected);
-                        if (vt == NULL) { return NULL; }
-                        e->rt_method = MB_RT_INT_TO_LE_METH;
-                        e->resolved_ty = vt;
-                        return vt;
+                        return resolve_black_box(r, e, expected);
                     }
                 }
                 if (mb_str_eq_cstr(rp.item_name, "str") && e->arg_count == 1u &&
@@ -27293,6 +27390,11 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                                        : MB_RT_PTR_BYTE_ADD;
                     e->resolved_ty = recv_ty;
                     return e->resolved_ty;
+                }
+                if (e->type_arg_count == 0u &&
+                    ((mb_str_eq_cstr(e->name, "read_volatile") && e->arg_count == 0u) ||
+                     (mb_str_eq_cstr(e->name, "write_volatile") && e->arg_count == 1u))) {
+                    return resolve_volatile_access(r, e, recv_ty, e->arg_count != 0u);
                 }
                 if ((mb_str_eq_cstr(e->name, "read") || mb_str_eq_cstr(e->name, "read_unaligned")) && e->arg_count == 0u) {
                     e->rt_method = MB_RT_PTR_READ;

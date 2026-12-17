@@ -255,7 +255,7 @@ impl<'a> CheckedBodyEntry<'a> {
     }
 
     pub fn build_closure_facts(&self, ordinal: u32) -> Option<BuildClosureFacts<'_>> {
-        let &(kind, sig, env) = self.build_closures.get(ordinal as usize)?;
+        let &(kind, sig, env) = self.build_closures.get(crate::index(ordinal))?;
         Some(BuildClosureFacts {
             types: self.capture_tys.view(),
             kind,

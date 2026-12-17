@@ -2,7 +2,7 @@
   "crate": "blaze-bootstrap",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4117,
+  "last_pr": 4188,
   "fixed": [
     {
       "pr": 3871,
@@ -187,6 +187,7 @@
       ]
     },
     {
+      "pr": 4143,
       "lane": "H284",
       "severity": "P0",
       "summary": "Correct the Stage-1 graph guard and align the bootstrap lock fixture with duplicate rejection",
@@ -203,6 +204,7 @@
       ]
     },
     {
+      "pr": 4188,
       "lane": "H311",
       "severity": "P0",
       "summary": "Align Stage-0 core methods and harden bootstrap code generation",
@@ -245,6 +247,9 @@
     "Wave-5 H206 (#4072) fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c).",
     "Wave-6 H238 verified all 581 external C99 prototypes and fixed C99/C11 soundness & Stage-0 parity gaps across 25 tools/mblaze/src files, hardened FnCodeCache 256-bit key+payload binding and JIT relocation validation across 11 crates/blaze-bootstrap/src files, and verified zero signature drift across all 25 workspace dependencies and all 14 mb_std_* FFI shims (note: read-only audit flagged tools/mblaze/Makefile:393 expecting 49 packages vs 53 current manifests).",
     "H284 counted 54 bootstrap libraries (root, 25 direct and 28 additional transitive dependencies) and 30 standalone blaze-typeck libraries after #4114. The typed_body re-export preserves existing imports. Static review found no further API mismatch or unsupported Stage-0 method. No compilation or tests were run.",
-    "H311 reviewed Stage-0 core method lowering, macro diagnostics and bootstrap determinism and bounds. Static review only. No builds or tests ran."
+    "H311 reviewed Stage-0 core method lowering, macro diagnostics and bootstrap determinism and bounds. Static review only. No builds or tests ran.",
+    "H355 counted 60 Stage-1 packages (root, 25 direct and 34 additional transitive dependencies) and 31 standalone blaze-typeck packages. Since #4143, blaze-lir added blaze-portable-pgo and blaze-emit added blaze-abi, blaze-enc-a64 and blaze-enc-x64. In #4220, blaze-emit added blaze-cfg-layout and blaze-ra, increasing only the bootstrap count from 58 to 60. The bootstrap closure excludes blaze-std.",
+    "H355 migrated 10 internal vectors to cap::Vec. The blaze-build rpitit_opaques output parameter still requires blaze_own::Vec. Bootstrap has zero production as casts. The 12 native JIT test casts and one cast in embedded guest source are test-only. Static inspection only. No compiler, build or tests ran.",
+    "H355 extended Stage-0 manifest resolution for unified features, host target guards and inherited editions. Added support for Split<char>, volatile pointer access and black_box, with regression fixtures for the safety and secret modules."
   ]
 }

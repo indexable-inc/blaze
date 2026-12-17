@@ -173,9 +173,9 @@ where
         let (line, col) = resolve_pos(pos.item_key(), pos.site).map_err(CacheKeyError::Position)?;
         h.part(&line.to_le_bytes()).part(&col.to_le_bytes());
     }
-    h.part(&(traps.len() as u64).to_le_bytes());
+    h.part(&crate::len64(traps.len()).to_le_bytes());
     for trap in traps {
-        h.part(&trap.ordinal.to_le_bytes()).part(&[trap.kind as u8]);
+        h.part(&trap.ordinal.to_le_bytes()).part(&[trap.kind.wire_byte()]);
         if let Some(subject) = trap.subject {
             h.part(&[1]).part(&subject.item.to_le_bytes()).part(&subject.count.to_le_bytes());
             for value in subject.discriminants {
@@ -234,7 +234,7 @@ pub fn decode_cache_entry<'a>(
         return None;
     }
     let len = u32::from_le_bytes(frame.get(40..44)?.try_into().ok()?);
-    if payload.len() != len as usize
+    if payload.len() != crate::index(len)
         || frame.get(44..HEADER)? != &entry_digest(expected_key, payload).0
     {
         return None;
