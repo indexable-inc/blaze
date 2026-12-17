@@ -42,5 +42,11 @@ pub mod signals;
 pub mod simd_scan;
 pub mod tokenize;
 
+/// Round a byte or item count up to whole groups without overflowing.
+/// Panics if `divisor` is zero.
+pub const fn ceil_div(value: usize, divisor: usize) -> usize {
+    value / divisor + if value % divisor == 0 { 0 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests;

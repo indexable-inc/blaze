@@ -64,6 +64,15 @@
         "crates/blaze-tool-rt/src/monitor.rs",
         "crates/blaze-tool-rt/src/pkg_index.rs"
       ]
+    },
+    {
+      "lane": "H252",
+      "severity": "P2",
+      "summary": "Forward TF_BUILD to terminal capability detection.",
+      "mechanism": "Read both CI indicators used by blaze_report::frame::detect so Azure Pipelines is recognized when CI is unset.",
+      "files": [
+        "crates/blaze-tool-rt/src/entry.rs"
+      ]
     }
   ],
   "open": [],
@@ -76,6 +85,7 @@
     "Auth/endpoint security, confined I/O, linear sibling discovery, and bounded reads landed in H41 (#3924).",
     "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit hardened shared tool runtime helpers (#4048).",
-    "H216 covered shared filesystem operations, credentials and monitoring. No P0 or P1 findings remain."
+    "H216 covered shared filesystem operations, credentials and monitoring. No P0 or P1 findings remain.",
+    "H252 source audit found no signature mismatches or listed Stage-0 incompatibilities. The runtime public API is unchanged."
   ]
 }

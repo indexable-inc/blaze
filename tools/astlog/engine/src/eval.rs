@@ -770,7 +770,11 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let mut any = false;
                 for row in rows.iter() {
                     self.budget.charge(*line, row_cost(row))?;
-                    if row.iter().zip(&inputs).all(|(value, input)| input.as_ref().is_none_or(|it| it == value)) {
+                    if row
+                        .iter()
+                        .zip(&inputs)
+                        .all(|(value, input)| input.as_ref().map_or(true, |it| it == value))
+                    {
                         any = true;
                         break;
                     }
@@ -1217,7 +1221,7 @@ pub(crate) fn recase(text: &str, case: &str) -> Option<String> {
         let mut chars = chunk.chars().peekable();
         let mut before: Option<char> = None;
         while let Some(c) = chars.next() {
-            let start = before.is_none_or(|b| {
+            let start = before.map_or(true, |b| {
                 c.is_ascii_uppercase()
                     && (b.is_ascii_lowercase()
                         || b.is_ascii_digit()
@@ -1272,13 +1276,13 @@ fn regroup_digits(text: &str) -> Option<String> {
             && run.ends_with(|c: char| c.is_ascii_digit())
             && run.chars().all(|c| c.is_ascii_digit() || c == '_')
     };
-    if int_part.is_empty() && frac_part.is_none_or(str::is_empty) {
+    if int_part.is_empty() && frac_part.map_or(true, str::is_empty) {
         return None;
     }
     if !(int_part.is_empty() || run_ok(int_part)) {
         return None;
     }
-    if !frac_part.is_none_or(|frac| frac.is_empty() || run_ok(frac)) {
+    if frac_part.is_some_and(|frac| !frac.is_empty() && !run_ok(frac)) {
         return None;
     }
     let exp_run = match exponent {
@@ -1334,7 +1338,7 @@ fn group_digits(digits: &str, from_left: bool) -> Option<String> {
     }
     for (index, c) in digits.chars().enumerate() {
         let at_boundary = if from_left {
-            index.is_multiple_of(GROUP)
+            index % GROUP == 0
         } else {
             (digits.len() % GROUP) == (index % GROUP)
         };

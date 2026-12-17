@@ -155,7 +155,8 @@ fn insertions_at_one_offset_keep_rule_then_action_order_whatever_their_text() ->
         let dir = TempDir::new()?;
         write_sample(&dir, "sample.rs", "fn x() {}\n")?;
         let analysis = analyze(&rules, &[dir.path().to_path_buf()])?;
-        let [rewritten] = analysis.rewritten().try_into().map_err(|_| "one file rewritten")?;
+        let [rewritten]: [crate::FileRewrite; 1] =
+            analysis.rewritten().try_into().map_err(|_| "one file rewritten")?;
         Ok(rewritten.content)
     };
     assert_eq!(inserted("b", "a", "0")?, "// b\n// a\n// 0\nfn x() {}\n");

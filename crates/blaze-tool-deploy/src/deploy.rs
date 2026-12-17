@@ -372,10 +372,6 @@ impl<'a> ServerUrl<'a> {
         self.is_ip_host
     }
 
-    pub(crate) fn endpoint_url_in<'b>(&self, endpoint: DeployEndpoint, alloc: Alloc<'b>) -> Guarded<'b, CapString> {
-        self.path_url_in(endpoint.path(), alloc)
-    }
-
     pub(crate) fn path_url_in<'b>(&self, path_and_query: &str, alloc: Alloc<'b>) -> Guarded<'b, CapString> {
         format_scratch(alloc, format_args!("{}{}", self.base.as_str(), path_and_query))
     }
@@ -705,11 +701,6 @@ impl<'a> DeploySnapshot<'a> {
             .iter()
             .find(|f| f.path.0.as_str() == "Cargo.toml")
             .map(|f| f.bytes.as_slice())
-    }
-
-    /// Finds the first file in the snapshot matching `digest`.
-    pub(crate) fn find_by_digest(&self, digest: FileDigest) -> Option<&SnapshotFile<'a>> {
-        self.files.iter().find(|f| f.digest == digest)
     }
 }
 

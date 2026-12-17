@@ -52,15 +52,15 @@ fn table(bytes: &[u8], start: usize, count: usize, stride: usize) -> Option<&[u8
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(u16::from_le_bytes(span(bytes, at, 2)?.try_into().ok()?))
 }
 
 fn le32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(u32::from_le_bytes(span(bytes, at, 4)?.try_into().ok()?))
 }
 
 fn le64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(u64::from_le_bytes(span(bytes, at, 8)?.try_into().ok()?))
 }
 
 fn index(word: u32) -> Option<usize> {
@@ -160,7 +160,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
     let mut image_header = None;
     for _ in 0..count {
         let len = index(le32(commands, 4)?)?;
-        if len < 8 || !len.is_multiple_of(8) {
+        if len < 8 || len % 8 != 0 {
             return None;
         }
         let cmd = commands.get(..len)?;
@@ -226,7 +226,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
             if section == 0 && address < owner.address && Some(address) == image_header {
                 continue;
             }
-            if address.checked_sub(owner.address).is_none_or(|relative| relative > owner.size) {
+            if address.checked_sub(owner.address)? > owner.size {
                 return None;
             }
             if !name.is_empty() {
@@ -362,7 +362,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         let entries = section_data(header)?;
         symbol_bytes = symbol_bytes.checked_sub(entries.len())?;
         let stride = usize::try_from(le64(header, 56)?).ok()?;
-        if stride < 24 || !entries.len().is_multiple_of(stride) {
+        if stride < 24 || entries.len() % stride != 0 {
             return None;
         }
         let extended = *extended.get(number)?;

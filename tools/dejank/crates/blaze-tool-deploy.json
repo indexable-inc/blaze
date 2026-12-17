@@ -43,6 +43,15 @@
       "files": [
         "crates/blaze-tool-deploy/src/deploy.rs"
       ]
+    },
+    {
+      "lane": "H252",
+      "severity": "P1",
+      "summary": "Remove two unused deploy methods.",
+      "mechanism": "Delete ServerUrl::endpoint_url_in and DeploySnapshot::find_by_digest. No production or test callers remained.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +64,7 @@
     "Upload integrity, hash verification, bearer-token redaction, and linear planning hardened in H41 (#3924).",
     "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit closed unchecked indexing, UTF-8 expect calls, and request-key overflow (#4048).",
-    "H216 covered source sync, rollback paths and response parsing. No P0 or P1 findings remain."
+    "H216 covered source sync, rollback paths and response parsing. No P0 or P1 findings remain.",
+    "H252 reviewed confined walks, rollback probes, JSON limits and both HTTP transports. No signature or listed Stage-0 issues found by inspection."
   ]
 }

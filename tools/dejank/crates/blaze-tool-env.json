@@ -54,6 +54,7 @@
     "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
     "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
     "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048).",
-    "H216 covered lock publication, package selection and plan output. No P0 or P1 findings remain."
+    "H216 covered lock publication, package selection and plan output. No P0 or P1 findings remain.",
+    "H252 reviewed lock publication, Git detection, active package selection and escaped plan output. No signature or listed Stage-0 issues found by inspection."
   ]
 }
