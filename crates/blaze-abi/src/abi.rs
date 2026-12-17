@@ -81,10 +81,13 @@ impl SplitColdVariantAbi {
     pub fn return_count(self, max_hot_bytes: u32) -> Option<usize> {
         let capacity = match self {
             Self::Aarch64Fast => INTERNAL_FAST_MAX_GPR_RETS,
-            Self::NativePair => C_ABI_MAX_GPR_RETS as usize,
+            Self::NativePair => usize::from(C_ABI_MAX_GPR_RETS),
         };
-        let count = 1 + (max_hot_bytes / 8) as usize + usize::from(max_hot_bytes % 8 != 0);
-        (max_hot_bytes <= 16 && count <= capacity).then_some(count)
+        if max_hot_bytes > 16 {
+            return None;
+        }
+        let count = 1 + usize::try_from(max_hot_bytes.div_ceil(8)).ok()?;
+        (count <= capacity).then_some(count)
     }
 }
 
@@ -594,7 +597,7 @@ pub fn is_safe_for_cold_preserve_all(view: View<'_>) -> bool {
             let may_call = matches!(op, Op::Call | Op::CallIndirect | Op::TlsAddr | Op::Frem
                 | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::TargetIntrinsic)
                 || (matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::FptoSi | Op::FptoUi)
-                    && Ty(view.tys[inst]) == Ty::I128)
+                    && view.tys.get(inst).is_none_or(|&ty| Ty(ty) == Ty::I128))
                 || (matches!(op, Op::SitoFp | Op::UitoFp)
                     && view.ty(view.operands(inst).value()) == Ty::I128);
             if may_call {
@@ -788,7 +791,9 @@ fn find_pinned_reg(pinned: &[PinnedReg], param_index: u16) -> Option<u8> {
 pub(super) fn take_arg_gpr(
     next: &mut u8, cap: u8, ty: Ty, even_pair: bool,
 ) -> Option<(u8, Option<u8>)> {
-    debug_assert!(*next <= cap && cap <= MAX_HW_FAST_GPR_ARGS);
+    if *next > cap || cap > MAX_HW_FAST_GPR_ARGS {
+        return None;
+    }
     let pair = ty == Ty::I128;
     let first = if pair && even_pair { *next + (*next & 1) } else { *next };
     let end = first + if pair { 2 } else { 1 };
@@ -796,8 +801,9 @@ pub(super) fn take_arg_gpr(
         *next = cap;
         return None;
     }
-    let lo = INTERNAL_FAST_GPR_ARGS[usize::from(first)];
-    let hi = pair.then(|| INTERNAL_FAST_GPR_ARGS[usize::from(first) + 1]);
+    let first = usize::from(first);
+    let lo = *INTERNAL_FAST_GPR_ARGS.get(first)?;
+    let hi = if pair { Some(*INTERNAL_FAST_GPR_ARGS.get(first + 1)?) } else { None };
     *next = end;
     Some((lo, hi))
 }
@@ -1268,14 +1274,19 @@ struct CommonArgs {
 }
 
 impl CommonArgs {
-    fn merge<A: Allocator + Copy>(
+    fn merge<'id, A: Allocator>(
         group: &mut Option<Self>,
         args: &[u32],
-        words: &mut Vec<Option<u32>, A>,
+        words: &mut cap::BrandedVec<'id, Option<u32>>,
+        balloc: &BrandedAlloc<'id, A>,
     ) {
         if let Some(range) = group {
             range.len = range.len.min(args.len());
-            for (word, &arg) in words[range.start..range.start + range.len].iter_mut().zip(args) {
+            let Some(prefix) = words.get_mut(range.start..).and_then(|tail| tail.get_mut(..range.len)) else {
+                range.len = 0;
+                return;
+            };
+            for (word, &arg) in prefix.iter_mut().zip(args) {
                 if *word != Some(arg) {
                     *word = None;
                 }
@@ -1283,7 +1294,7 @@ impl CommonArgs {
         } else {
             *group = Some(Self { start: words.len(), len: args.len() });
             for &arg in args {
-                words.push(Some(arg));
+                words.push(balloc, Some(arg));
             }
         }
     }
@@ -1295,7 +1306,7 @@ impl CommonArgs {
         entry: (usize, usize),
         params: &[ParamRec],
     ) -> Option<usize> {
-        let args = &words[self.start..self.start + self.len];
+        let args = words.get(self.start..)?.get(..self.len)?;
         let word = args.get(usize::from(param)).copied().flatten()?;
         let arg = usize::try_from(word).ok()?;
         let idx = arg.checked_sub(entry.0)?;
@@ -1311,11 +1322,12 @@ fn call_arg_types<'a>(tys: &'a [u16], args: &'a [u32]) -> impl Iterator<Item = O
 
 /// Unknown place numbering makes the entire caller use signature matching.
 /// Collapse equal signatures once, even when many callees share one signature.
-fn group_by_signature<'a, A: Allocator + Copy>(
+fn group_by_signature<'a, 'id, A: Allocator>(
     view: View<'a>,
     sites: &mut [DirectCallSite<'a>],
-    groups: &mut Vec<(&'a [u32], Option<CommonArgs>), A>,
-    words: &mut Vec<Option<u32>, A>,
+    groups: &mut cap::BrandedVec<'id, (&'a [u32], Option<CommonArgs>)>,
+    words: &mut cap::BrandedVec<'id, Option<u32>>,
+    balloc: &BrandedAlloc<'id, A>,
 ) {
     sites.sort_unstable_by(|a, b| call_arg_types(view.tys, a.args).cmp(call_arg_types(view.tys, b.args)));
     for site in sites {
@@ -1323,10 +1335,10 @@ fn group_by_signature<'a, A: Allocator + Copy>(
             call_arg_types(view.tys, args).eq(call_arg_types(view.tys, site.args))
         });
         if !same {
-            groups.push((site.args, None));
+            groups.push(balloc, (site.args, None));
         }
         if let Some((_, group)) = groups.last_mut() {
-            CommonArgs::merge(group, site.args, words);
+            CommonArgs::merge(group, site.args, words, balloc);
         }
     }
 }
@@ -1427,9 +1439,14 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     alloc: A,
 ) -> usize {
     let n = fns.len();
-    let mut fn_node_base: Vec<usize, A> = Vec::with_capacity_in(n + 1, alloc);
-    let mut nodes: Vec<ParamNode, A> = Vec::with_capacity_in(n * 2, alloc);
-    fn_node_base.push(0);
+    BrandedAlloc::scope(alloc, |balloc| {
+    use cap::BrandedVec;
+    let mut fn_node_base = LinearGuard::new(BrandedVec::with_capacity_in(balloc, n + 1), |v| v.free(balloc));
+    let mut nodes = LinearGuard::new(
+        BrandedVec::with_capacity_in(balloc, n.saturating_mul(2)),
+        |v| v.free(balloc),
+    );
+    fn_node_base.push(balloc, 0usize);
 
     for (fn_idx, input) in fns.iter().enumerate() {
         let eligible = base_convs.get(fn_idx).copied() == Some(CallConvKind::InternalFast);
@@ -1440,11 +1457,11 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
                     continue;
                 }
                 if let Ok(p_u16) = u16::try_from(p_idx) {
-                    nodes.push(ParamNode { fn_idx, param_index: p_u16 });
+                    nodes.push(balloc, ParamNode { fn_idx, param_index: p_u16 });
                 }
             }
         }
-        fn_node_base.push(nodes.len());
+        fn_node_base.push(balloc, nodes.len());
     }
 
     let node_count = nodes.len();
@@ -1453,7 +1470,6 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     }
 
     // Single-slab per-node table: union-find parent, normalized root, and 6 packed boolean flags.
-    BrandedAlloc::scope(alloc, |balloc| {
     let mut pin_nodes = LinearGuard::new(
         PinNodeSoa::from_elem_in(
             balloc,
@@ -1470,15 +1486,22 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     // Visit each caller once. Edges remain provisional until both endpoints
     // have passed validation for *all* callers. Union by minimum node ID
     // makes the final roots independent of edge discovery order.
-    let mut edges: Vec<(usize, usize, bool), A> = Vec::with_capacity_in(node_count * 2, alloc);
-    let mut stamp = Vec::from_elem_in(0usize, n, alloc);
-    let mut by_place: Vec<Option<CommonArgs>, A> = Vec::from_elem_in(None, n, alloc);
-    let mut targets: Vec<usize, A> = Vec::new_in(alloc);
-    let mut external: Vec<usize, A> = Vec::new_in(alloc);
-    let mut sites: Vec<DirectCallSite<'_>, A> = Vec::new_in(alloc);
-    let mut groups: Vec<(&[u32], Option<CommonArgs>), A> = Vec::new_in(alloc);
-    let mut words: Vec<Option<u32>, A> = Vec::new_in(alloc);
-    let mut source_nodes: Vec<usize, A> = Vec::new_in(alloc);
+    let mut edges = LinearGuard::new(
+        BrandedVec::with_capacity_in(balloc, node_count.saturating_mul(2)),
+        |v| v.free(balloc),
+    );
+    let mut stamp = LinearGuard::new(BrandedVec::from_elem_in(balloc, 0usize, n), |v| v.free(balloc));
+    let mut by_place = LinearGuard::new(BrandedVec::from_elem_in(balloc, None, n), |v| v.free(balloc));
+    let mut targets = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let mut external = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let mut sites = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let mut groups = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let mut words = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let mut source_nodes = LinearGuard::new(BrandedVec::new(), |v| v.free(balloc));
+    let node_range = |index: usize| {
+        let &[start, end] = fn_node_base.get(index..)?.first_chunk::<2>()?;
+        Some(start..end)
+    };
 
     for (caller, input) in fns.iter().enumerate() {
         targets.clear();
@@ -1486,12 +1509,17 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         for &callee in input.direct_callees {
             if callee >= n {
                 // Non-module places still count for the caller-wide membership test.
-                external.push(callee);
-            } else if stamp[callee] != caller + 1 {
-                stamp[callee] = caller + 1;
-                by_place[callee] = None;
-                if fn_node_base[callee] != fn_node_base[callee + 1] {
-                    targets.push(callee);
+                external.push(balloc, callee);
+            } else {
+                let Some(seen) = stamp.get_mut(callee) else { return 0 };
+                if *seen != caller + 1 {
+                    *seen = caller + 1;
+                    let Some(group) = by_place.get_mut(callee) else { return 0 };
+                    *group = None;
+                    let Some(range) = node_range(callee) else { return 0 };
+                    if !range.is_empty() {
+                        targets.push(balloc, callee);
+                    }
                 }
             }
         }
@@ -1507,53 +1535,59 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         for inst in 0..view.ops.len() {
             if let Some(site) = decode_direct_call(view, inst) {
                 direct &= usize::try_from(site.place).is_ok_and(|p| {
-                    if p < n { stamp[p] == caller + 1 } else { external.binary_search(&p).is_ok() }
+                    if p < n { stamp.get(p).copied() == Some(caller + 1) } else { external.binary_search(&p).is_ok() }
                 });
-                sites.push(site);
+                sites.push(balloc, site);
             }
         }
         if direct {
             for site in sites.iter() {
                 if let Ok(p) = usize::try_from(site.place) {
                     if let Some(group) = by_place.get_mut(p) {
-                        CommonArgs::merge(group, site.args, &mut words);
+                        CommonArgs::merge(group, site.args, &mut words, balloc);
                     }
                 }
             }
         } else {
-            group_by_signature(view, &mut sites, &mut groups, &mut words);
+            group_by_signature(view, &mut sites, &mut groups, &mut words, balloc);
         }
 
         let entry = entry_param_range(view);
         let (params, _) = sig_slices(view, view.head.sig);
         source_nodes.clear();
-        source_nodes.resize(params.len(), node_count);
-        for id in fn_node_base[caller]..fn_node_base[caller + 1] {
-            source_nodes[usize::from(nodes[id].param_index)] = id;
+        source_nodes.resize(balloc, params.len(), node_count);
+        let Some(caller_nodes) = node_range(caller) else { return 0 };
+        for id in caller_nodes {
+            let Some(node) = nodes.get(id) else { return 0 };
+            let Some(slot) = source_nodes.get_mut(usize::from(node.param_index)) else { return 0 };
+            *slot = id;
         }
         for &callee in targets.iter() {
             let common = if direct {
-                by_place[callee]
+                by_place.get(callee).copied().flatten()
             } else {
-                let target = fns[callee].view;
+                let Some(target) = fns.get(callee).map(|input| input.view) else { return 0 };
                 let (expected, _) = sig_slices(target, target.head.sig);
                 let found = groups.binary_search_by(|(args, _)| {
                     call_arg_types(view.tys, args).cmp(expected.iter().map(|p| Some(p.ty)))
                 });
                 match found {
-                    Ok(i) => groups[i].1,
+                    Ok(i) => groups.get(i).and_then(|group| group.1),
                     Err(_) => None,
                 }
             };
-            for dst in fn_node_base[callee]..fn_node_base[callee + 1] {
-                let param = nodes[dst].param_index;
-                let Some(src) = common.and_then(|g| g.source(&words, param, entry, params)) else {
-                    flags[dst].clear(PinFlags::VALID);
+            let Some(callee_nodes) = node_range(callee) else { return 0 };
+            for dst in callee_nodes {
+                let Some(node) = nodes.get(dst) else { return 0 };
+                let Some(src) = common.and_then(|g| g.source(&words, node.param_index, entry, params)) else {
+                    let Some(flag) = flags.get_mut(dst) else { return 0 };
+                    flag.clear(PinFlags::VALID);
                     continue;
                 };
-                let src_node = source_nodes[src];
+                let Some(&src_node) = source_nodes.get(src) else { return 0 };
                 if src_node != node_count {
-                    edges.push((src_node, dst, fn_scc[caller] == fn_scc[callee]));
+                    let Some((from, to)) = fn_scc.get(caller).zip(fn_scc.get(callee)) else { return 0 };
+                    edges.push(balloc, (src_node, dst, from == to));
                 }
             }
         }
@@ -1627,10 +1661,7 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
 
     // Assign pinned registers (`x28`, `x27`, `x26`, `x25`) deterministically, prioritizing cyclic
     // SCC components first and then acyclic pass-through call chains.
-    let mut fn_used_mask: Vec<u8, A> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        fn_used_mask.push(0);
-    }
+    let mut fn_used_mask = LinearGuard::new(BrandedVec::from_elem_in(balloc, 0u8, n), |v| v.free(balloc));
 
     let mut total_pinned = 0usize;
     for want_cycle in [true, false] {

@@ -1,6 +1,6 @@
 //! Scalar half and quad ABI locations and legalization decisions.
 
-use blaze_lir::{Op, Scalar, Ty, View, flags::{FloatCond, IntCond}, func::{Conv, ParamKind, SigId, SigRec}, legalize::SoftFloat};
+use blaze_lir::{Op, Scalar, Ty, Value, View, flags::{FloatCond, IntCond}, func::{Conv, ParamKind, SigId, SigRec}, legalize::SoftFloat};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +126,9 @@ fn next_reg(ty: Ty, target: FpAbiTarget, gprs: &[u8], fp_limit: u8, gpr: &mut us
         } else {
             *gpr
         };
-        if let Some(pair) = gprs.get(first..first + 2) {
+        if let Some(&[lo, hi]) = gprs.get(first..first + 2) {
             *gpr = first + 2;
-            Some(AbiLocation::GprPair(pair[0], pair[1]))
+            Some(AbiLocation::GprPair(lo, hi))
         } else {
             if matches!(target, FpAbiTarget::Aapcs64 { .. }) {
                 *gpr = gprs.len();
@@ -448,11 +448,11 @@ pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp
     }, |plan| plan.drop_with(alloc));
     for inst in 0..view.len() {
         let op = view.op(inst);
-        let dst = Ty(view.tys[inst]);
+        let dst = view.tys.get(inst).copied().map_or(Ty::NONE, Ty);
         let mut src = None;
         let mut touches_soft_fp = scalar_soft_width(dst).is_some();
         view.each_value(inst, |value| {
-            let ty = Ty(view.tys[value as usize]);
+            let ty = view.ty(Value(value));
             src.get_or_insert(ty);
             touches_soft_fp |= scalar_soft_width(ty).is_some();
         });

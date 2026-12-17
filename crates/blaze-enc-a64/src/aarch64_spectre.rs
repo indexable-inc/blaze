@@ -266,7 +266,7 @@ pub const fn encode_cmp_slice_len(rn: u8) -> u32 {
 pub const fn encode_b_cond(cond: u8, imm19: i32) -> u32 {
     assert!(cond < 16);
     assert!(imm19 >= -(1 << 18) && imm19 < (1 << 18));
-    0x5400_0000 | ((imm19 as u32 & 0x7_FFFF) << 5) | u32_of(cond)
+    0x5400_0000 | ((imm19.cast_unsigned() & 0x7_FFFF) << 5) | u32_of(cond)
 }
 
 /// Encodes a 64-bit ARM64 `CSEL Xd, Xn, Xm, cond` instruction (`sf=1`, ARM ARM C6.2.68).

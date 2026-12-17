@@ -154,7 +154,7 @@ const fn counter_field(pn: u32) -> u32 {
 #[inline]
 const fn signed_field(value: i32, sign_bit: i32) -> u32 {
     assert!(value >= -sign_bit && value < sign_bit, "signed SVE immediate out of range");
-    value as u32 & (2 * sign_bit - 1) as u32
+    value.cast_unsigned() & (2 * sign_bit - 1).cast_unsigned()
 }
 
 /// `rdsvl xd, #imm6`: set `xd = imm6 * SVL_bytes` (`imm6` in `-32..=31`).
@@ -1434,20 +1434,24 @@ impl SmeBuf {
     }
 
     #[blaze::consumes]
+    fn into_bytes<'a>(self, output_alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> using alloc: Alloc<'_> {
+        let Self { words, branches } = self;
+        let words = LinearGuard::new(words, |words| words.free());
+        if branches.is_err() {
+            return Vec::new_in(output_alloc);
+        }
+        let mut out = Vec::with_capacity_in(core::mem::size_of_val(words.as_slice()), output_alloc);
+        for &word in words.as_slice() {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    #[blaze::consumes]
     fn free(self) using alloc: Alloc<'_> {
         let Self { words, .. } = self;
         words.free();
     }
-}
-
-fn words_to_bytes<'a>(words: &[u32], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let mut out = Vec::with_capacity_in(words.len().saturating_mul(4), alloc);
-    for &w in words {
-        for byte in w.to_le_bytes() {
-            out.push(byte);
-        }
-    }
-    out
 }
 
 /// Non-streaming, private-ZA entry. Inline the little-endian AAPCS64
@@ -1795,7 +1799,10 @@ fn emit_store_c_2x2_s(buf: &mut SmeBuf) using alloc: Alloc<'_> {
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc {
+    with alloc = alloc { build_sme2_gemm_f32().into_words(alloc) }
+}
+
+fn build_sme2_gemm_f32() -> SmeBuf using alloc: Alloc<'_> {
     let mut buf = LinearGuard::new(SmeBuf::new(320), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
@@ -2072,8 +2079,7 @@ pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
 
     emit_gemm_epilogue(&mut buf, true);
 
-    LinearGuard::dismiss(buf).into_words(alloc)
-    }
+    LinearGuard::dismiss(buf)
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f32` `FMOPA` GEMM micro-kernel as little-endian machine code bytes.
@@ -2081,8 +2087,7 @@ pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_f32_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_f32().into_bytes(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f64` `FMOPA` GEMM micro-kernel as instruction words
@@ -2091,9 +2096,12 @@ pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    with alloc = alloc { build_sme2_gemm_f64().into_words(alloc) }
+}
+
+fn build_sme2_gemm_f64() -> SmeBuf using alloc: Alloc<'_> {
     let tiles: u32 = 4;
     let k_pred: u32 = 5;
-    with alloc = alloc {
     let mut buf = LinearGuard::new(SmeBuf::new(192), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
@@ -2139,7 +2147,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     buf.emit(enc::movz(X12, 0, 0));
     let load_c_loop = buf.pos();
     for t in 1..=tiles {
-        let vl_off = (t - 1) as i32;
+        let vl_off = (t - 1).cast_signed();
         buf.emit(ld1d_imm(t, t, X11, vl_off));
     }
     for t in 1..=tiles {
@@ -2211,12 +2219,12 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     buf.emit(enc::add(X13, X10, X27));
     buf.emit(mova_tile_to_z_v_d(0, 0, 0, 0, 0));
     for t in 1..=tiles {
-        let vl_off = (t - 1) as i32;
+        let vl_off = (t - 1).cast_signed();
         buf.emit(ld1d_imm(t, t, X10, vl_off));
     }
     buf.emit(mova_tile_to_z_v_d(8, 0, 0, 0, 1));
     for t in 1..=tiles {
-        let vl_off = (t - 1) as i32;
+        let vl_off = (t - 1).cast_signed();
         buf.emit(ld1d_imm(8 + t, t, X13, vl_off));
     }
     for t in 1..=tiles {
@@ -2236,7 +2244,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     buf.emit(enc::b_cond(Cond::Hs, 0));
     buf.emit(mova_tile_to_z_v_d(0, 0, 0, 0, 0));
     for t in 1..=tiles {
-        let vl_off = (t - 1) as i32;
+        let vl_off = (t - 1).cast_signed();
         buf.emit(ld1d_imm(t, t, X10, vl_off));
     }
     for t in 1..=tiles {
@@ -2260,7 +2268,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
         buf.emit(mova_tile_to_z_h_d(t, t, t, 0, 0));
     }
     for t in 1..=tiles {
-        let vl_off = (t - 1) as i32;
+        let vl_off = (t - 1).cast_signed();
         buf.emit(st1d_imm(t, t, X11, vl_off));
     }
     buf.emit(enc::add(X11, X11, X27));
@@ -2278,8 +2286,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
 
     emit_gemm_epilogue(&mut buf, false);
 
-    LinearGuard::dismiss(buf).into_words(alloc)
-    }
+    LinearGuard::dismiss(buf)
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f64` `FMOPA` GEMM micro-kernel as little-endian machine code bytes
@@ -2288,8 +2295,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f64<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_f64_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_f64().into_bytes(alloc) }
 }
 
 #[inline]
@@ -2303,8 +2309,7 @@ const fn int8_mopa_s(signed: bool, zada: u32, pn: u32, pm: u32, zn: u32, zm: u32
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 INT8 (`SMOPA`/`UMOPA`) GEMM
 /// micro-kernel as instruction words (`za0.s..=za3.s` = `2*SVL_s × 2*SVL_s` `i32`/`u32` accumulators).
-fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc {
+fn build_sme2_gemm_int8(signed: bool) -> SmeBuf using alloc: Alloc<'_> {
     let mut buf = LinearGuard::new(SmeBuf::new(384), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
@@ -2654,8 +2659,7 @@ fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> Vec<u32, All
 
     emit_gemm_epilogue(&mut buf, true);
 
-    LinearGuard::dismiss(buf).into_words(alloc)
-    }
+    LinearGuard::dismiss(buf)
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 signed INT8 (`SMOPA`) GEMM
@@ -2664,7 +2668,7 @@ fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> Vec<u32, All
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    emit_sme2_gemm_int8_words(true, alloc)
+    with alloc = alloc { build_sme2_gemm_int8(true).into_words(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 signed INT8 (`SMOPA`) GEMM
@@ -2673,8 +2677,7 @@ pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> 
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_i8_i32_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_int8(true).into_bytes(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 unsigned INT8 (`UMOPA`) GEMM
@@ -2683,7 +2686,7 @@ pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    emit_sme2_gemm_int8_words(false, alloc)
+    with alloc = alloc { build_sme2_gemm_int8(false).into_words(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 unsigned INT8 (`UMOPA`) GEMM
@@ -2692,8 +2695,7 @@ pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> 
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_u8_u32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_u8_u32_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_int8(false).into_bytes(alloc) }
 }
 
 #[inline]
@@ -2712,8 +2714,7 @@ const fn fp16_widening_mopa_s(is_bf16: bool, zada: u32, pn: u32, pm: u32, zn: u3
 /// hardware transpose (`ld1h` + horizontal `mova.s` + vertical `mova.s`), while `B` rows are
 /// interleaved in 2 instructions (`zip1.h`/`zip2.h`). Doubles memory-bandwidth efficiency relative
 /// to `f32` `FMOPA` at 2,010 GFLOPS/P-core on Apple M4/M5.
-fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc {
+fn build_sme2_gemm_fp16_widening(is_bf16: bool) -> SmeBuf using alloc: Alloc<'_> {
     let mut buf = LinearGuard::new(SmeBuf::new(384), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
@@ -3022,8 +3023,7 @@ fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> Ve
 
     emit_gemm_epilogue(&mut buf, true);
 
-    LinearGuard::dismiss(buf).into_words(alloc)
-    }
+    LinearGuard::dismiss(buf)
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `BFMOPA` GEMM micro-kernel
@@ -3032,7 +3032,7 @@ fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> Ve
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    emit_sme2_gemm_fp16_widening_words(true, alloc)
+    with alloc = alloc { build_sme2_gemm_fp16_widening(true).into_words(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `BFMOPA` GEMM micro-kernel
@@ -3041,8 +3041,7 @@ pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_bf16_f32_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_fp16_widening(true).into_bytes(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `FMOPA` GEMM micro-kernel
@@ -3051,7 +3050,7 @@ pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    emit_sme2_gemm_fp16_widening_words(false, alloc)
+    with alloc = alloc { build_sme2_gemm_fp16_widening(false).into_words(alloc) }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `FMOPA` GEMM micro-kernel
@@ -3060,8 +3059,7 @@ pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>>
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
 pub fn emit_sme2_gemm_f16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_gemm_f16_f32_words(alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_gemm_fp16_widening(false).into_bytes(alloc) }
 }
 
 // ---------------------------------------------------------------------------
@@ -3212,7 +3210,10 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
 pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc {
+    with alloc = alloc { build_sme2_epilogue_f32_kernel(apply_relu).into_words(alloc) }
+}
+
+fn build_sme2_epilogue_f32_kernel(apply_relu: bool) -> SmeBuf using alloc: Alloc<'_> {
     let mut buf = LinearGuard::new(SmeBuf::new(64), |buf| buf.free());
 
     // Early exit before `smstart` if `len <= 0`.
@@ -3265,8 +3266,7 @@ pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a
     buf.patch_b_cond(br_empty, Cond::Le, early_ret);
     buf.emit(enc::ret());
 
-    LinearGuard::dismiss(buf).into_words(alloc)
-    }
+    LinearGuard::dismiss(buf)
 }
 
 /// Emits a standalone SVL-agnostic 4-vector SME2 epilogue micro-kernel (`scale * src + bias`
@@ -3275,8 +3275,7 @@ pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
 pub fn emit_sme2_epilogue_f32_kernel<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let words = emit_sme2_epilogue_f32_kernel_words(apply_relu, alloc);
-    words_to_bytes(&words, alloc)
+    with alloc = alloc { build_sme2_epilogue_f32_kernel(apply_relu).into_bytes(alloc) }
 }
 
 #[cfg(test)]

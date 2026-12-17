@@ -85,7 +85,7 @@ impl Cond {
     /// The low bit inverts conditional predicates only. AL and NV both pass.
     pub const fn invert(self) -> u32 {
         assert!(self.bits() < 14);
-        self as u32 ^ 1
+        self.bits() ^ 1
     }
 }
 
@@ -364,7 +364,7 @@ const fn pair_fields(rt: Reg, rt2: Reg, rn: Reg, off: i32, scale: i32) -> u32 {
     assert!(off % scale == 0);
     let units = off / scale;
     assert!(units >= -64 && units < 64);
-    ((units as u32 & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+    ((units.cast_unsigned() & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// `stp xt, xt2, [rn, #off]` (signed offset, no writeback), `off` a multiple of 8 in -512..=504.
@@ -458,13 +458,13 @@ pub const fn mov(rd: Reg, rm: Reg) -> u32 {
 pub const fn add_imm(rd: Reg, rn: Reg, imm12: u32, lsl12: bool) -> u32 {
     assert!((rd | rn) < 32);
     assert!(imm12 < 4096);
-    0x9100_0000 | ((lsl12 as u32) << 22) | (imm12 << 10) | (rn << 5) | rd
+    0x9100_0000 | (bit(lsl12) << 22) | (imm12 << 10) | (rn << 5) | rd
 }
 
 pub const fn sub_imm(rd: Reg, rn: Reg, imm12: u32, lsl12: bool) -> u32 {
     assert!((rd | rn) < 32);
     assert!(imm12 < 4096);
-    0xd100_0000 | ((lsl12 as u32) << 22) | (imm12 << 10) | (rn << 5) | rd
+    0xd100_0000 | (bit(lsl12) << 22) | (imm12 << 10) | (rn << 5) | rd
 }
 
 /// `subs xd, xn, #imm12{, lsl #12}` (C6.2.386).
@@ -636,7 +636,7 @@ pub const fn lsr_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
 
 pub const fn csel(rd: Reg, rn: Reg, rm: Reg, cond: Cond) -> u32 {
     assert!((rd | rn | rm) < 32);
-    0x9a80_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd
+    0x9a80_0000 | (rm << 16) | (cond.bits() << 12) | (rn << 5) | rd
 }
 
 /// `cset xd, cond`: `csinc xd, xzr, xzr, !cond`.
@@ -653,44 +653,44 @@ pub const fn cset(rd: Reg, cond: Cond) -> u32 {
 pub const fn ldr(size: Size, rt: Reg, rn: Reg, imm12: u32) -> u32 {
     assert!((rt | rn) < 32);
     assert!(imm12 < 4096);
-    0x3940_0000 | ((size as u32) << 30) | (imm12 << 10) | (rn << 5) | rt
+    0x3940_0000 | (size.bits() << 30) | (imm12 << 10) | (rn << 5) | rt
 }
 
 /// `str{b,h,,} rt, [rn, #(imm12 << size)]`.
 pub const fn str(size: Size, rt: Reg, rn: Reg, imm12: u32) -> u32 {
     assert!((rt | rn) < 32);
     assert!(imm12 < 4096);
-    0x3900_0000 | ((size as u32) << 30) | (imm12 << 10) | (rn << 5) | rt
+    0x3900_0000 | (size.bits() << 30) | (imm12 << 10) | (rn << 5) | rt
 }
 
 const fn unscaled_offset(bytes: i32) -> u32 {
     assert!(bytes >= -256 && bytes < 256);
-    (bytes as u32 & 0x1ff) << 12
+    (bytes.cast_unsigned() & 0x1ff) << 12
 }
 
 /// `ldur{b,h,,} rt, [rn, #imm9]`, `imm9` in -256..=255.
 pub const fn ldur(size: Size, rt: Reg, rn: Reg, imm9: i32) -> u32 {
     assert!((rt | rn) < 32);
-    0x3840_0000 | ((size as u32) << 30) | unscaled_offset(imm9) | (rn << 5) | rt
+    0x3840_0000 | (size.bits() << 30) | unscaled_offset(imm9) | (rn << 5) | rt
 }
 
 /// `stur{b,h,,} rt, [rn, #imm9]`, `imm9` in -256..=255.
 pub const fn stur(size: Size, rt: Reg, rn: Reg, imm9: i32) -> u32 {
     assert!((rt | rn) < 32);
-    0x3800_0000 | ((size as u32) << 30) | unscaled_offset(imm9) | (rn << 5) | rt
+    0x3800_0000 | (size.bits() << 30) | unscaled_offset(imm9) | (rn << 5) | rt
 }
 
 /// `ldr{b,h,,} rt, [rn, rm]` (LDR (register): `option 15:13 = 011` (LSL), `S 12 = 0`):
 /// the address `rn + rm`, the offset a whole 64-bit register.
 pub const fn ldr_reg(size: Size, rt: Reg, rn: Reg, rm: Reg) -> u32 {
     assert!((rt | rn | rm) < 32);
-    0x3860_6800 | ((size as u32) << 30) | (rm << 16) | (rn << 5) | rt
+    0x3860_6800 | (size.bits() << 30) | (rm << 16) | (rn << 5) | rt
 }
 
 /// `str{b,h,,} rt, [rn, rm]` (STR (register)), as [`ldr_reg`] with `opc 23:22 = 00`.
 pub const fn str_reg(size: Size, rt: Reg, rn: Reg, rm: Reg) -> u32 {
     assert!((rt | rn | rm) < 32);
-    0x3820_6800 | ((size as u32) << 30) | (rm << 16) | (rn << 5) | rt
+    0x3820_6800 | (size.bits() << 30) | (rm << 16) | (rn << 5) | rt
 }
 
 /// The SIMD&FP form of one of the three loads and three stores above (LDR, LDUR, STR, STUR
@@ -758,14 +758,14 @@ pub const fn str_post(rt: Reg, rn: Reg, simm9: i32) -> u32 {
 pub const fn ldr_lit(rt: Reg, words: i32) -> u32 {
     assert!(rt < 32);
     assert!(words >= -(1 << 18) && words < (1 << 18));
-    0x5800_0000 | (((words as u32) & 0x7_ffff) << 5) | rt
+    0x5800_0000 | ((words.cast_unsigned() & 0x7_ffff) << 5) | rt
 }
 
 /// `adr xd, <pc + bytes>`, `bytes` within ±1 MiB.
 pub const fn adr(rd: Reg, bytes: i32) -> u32 {
     assert!(rd < 32);
     assert!(bytes >= -(1 << 20) && bytes < (1 << 20));
-    let imm = bytes as u32;
+    let imm = bytes.cast_unsigned();
     0x1000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5) | rd
 }
 
@@ -777,7 +777,7 @@ pub const fn adr(rd: Reg, bytes: i32) -> u32 {
 pub const fn adrp(rd: Reg, pages: i32) -> u32 {
     assert!(rd < 32);
     assert!(pages >= -(1 << 20) && pages < (1 << 20));
-    let imm = pages as u32;
+    let imm = pages.cast_unsigned();
     0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5) | rd
 }
 
@@ -786,52 +786,52 @@ pub const fn adrp(rd: Reg, pages: i32) -> u32 {
 /// `bl <pc + 4 * words>` (C6.2.34: direct PC-relative call within ±128 MiB).
 pub const fn bl(words: i32) -> u32 {
     assert!(words >= -(1 << 25) && words < (1 << 25));
-    0x9400_0000 | (words as u32 & 0x3ff_ffff)
+    0x9400_0000 | (words.cast_unsigned() & 0x3ff_ffff)
 }
 
 /// `b <pc + 4 * words>`.
 pub const fn b(words: i32) -> u32 {
     assert!(words >= -(1 << 25) && words < (1 << 25));
-    0x1400_0000 | ((words as u32) & 0x3ff_ffff)
+    0x1400_0000 | (words.cast_unsigned() & 0x3ff_ffff)
 }
 
 /// `b.cond <pc + 4 * words>`.
 pub const fn b_cond(cond: Cond, words: i32) -> u32 {
     assert!(words >= -(1 << 18) && words < (1 << 18));
-    0x5400_0000 | (((words as u32) & 0x7_ffff) << 5) | cond as u32
+    0x5400_0000 | ((words.cast_unsigned() & 0x7_ffff) << 5) | cond.bits()
 }
 
 /// `cbz xt, <pc + 4 * words>`.
 pub const fn cbz(rt: Reg, words: i32) -> u32 {
     assert!(rt < 32);
     assert!(words >= -(1 << 18) && words < (1 << 18));
-    0xb400_0000 | (((words as u32) & 0x7_ffff) << 5) | rt
+    0xb400_0000 | ((words.cast_unsigned() & 0x7_ffff) << 5) | rt
 }
 
 /// `cbnz xt, <pc + 4 * words>`.
 pub const fn cbnz(rt: Reg, words: i32) -> u32 {
     assert!(rt < 32);
     assert!(words >= -(1 << 18) && words < (1 << 18));
-    0xb500_0000 | (((words as u32) & 0x7_ffff) << 5) | rt
+    0xb500_0000 | ((words.cast_unsigned() & 0x7_ffff) << 5) | rt
 }
 
 /// `tbz xt, #bit, <pc + 4 * words>` (C6.2.398).
 pub const fn tbz(rt: Reg, bit: u32, words: i32) -> u32 {
     assert!(words >= -(1 << 13) && words < (1 << 13));
-    test_branch(false, rt, bit) | ((words as u32 & 0x3fff) << 5)
+    test_branch(false, rt, bit) | ((words.cast_unsigned() & 0x3fff) << 5)
 }
 
 /// `tbnz xt, #bit, <pc + 4 * words>` (C6.2.397).
 pub const fn tbnz(rt: Reg, bit: u32, words: i32) -> u32 {
     assert!(words >= -(1 << 13) && words < (1 << 13));
-    test_branch(true, rt, bit) | ((words as u32 & 0x3fff) << 5)
+    test_branch(true, rt, bit) | ((words.cast_unsigned() & 0x3fff) << 5)
 }
 
 /// Test bit and branch: b5 011011 op b40 imm14 Rt. The displacement starts at zero.
 pub const fn test_branch(nonzero: bool, rt: Reg, bit: u32) -> u32 {
     assert!(rt < 32);
     assert!(bit < 64);
-    0x3600_0000 | ((bit >> 5) << 31) | ((nonzero as u32) << 24) | ((bit & 31) << 19) | rt
+    0x3600_0000 | ((bit >> 5) << 31) | (self::bit(nonzero) << 24) | ((bit & 31) << 19) | rt
 }
 
 pub const fn br(rn: Reg) -> u32 {
@@ -983,7 +983,7 @@ pub const fn fmov_from_d(rd: Reg, rn: Reg) -> u32 {
 // integer carries (C6.2): pass/float.rs and pass/wide.rs.
 
 const fn ftype(double: bool) -> u32 {
-    (double as u32) << 22
+    bit(double) << 22
 }
 
 /// `fmov sd, wn`.
@@ -1058,7 +1058,7 @@ pub const fn fmov_reg(double: bool, rd: Reg, rn: Reg) -> u32 {
 /// `fcsel dd, dn, dm, cond` / `fcsel sd, sn, sm, cond` (C7.2.67).
 pub const fn fcsel(double: bool, rd: Reg, rn: Reg, rm: Reg, cond: Cond) -> u32 {
     assert!((rd | rn | rm) < 32);
-    0x1e20_0c00 | ftype(double) | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd
+    0x1e20_0c00 | ftype(double) | (rm << 16) | (cond.bits() << 12) | (rn << 5) | rd
 }
 
 /// Scalar FP 1-source by opcode (`000001` fabs, `000011` fsqrt, `001000` frintn, `001001` frintp,
@@ -1088,14 +1088,14 @@ pub const fn fcvt(to_double: bool, rd: Reg, rn: Reg) -> u32 {
 pub const fn fcvtz(signed: bool, wide: bool, double: bool, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
     let op = if signed { 0x1e38_0000 } else { 0x1e39_0000 };
-    op | ((wide as u32) << 31) | ftype(double) | (rn << 5) | rd
+    op | (bit(wide) << 31) | ftype(double) | (rn << 5) | rd
 }
 
 /// `scvtf` / `ucvtf` from `x` (`wide`) or `w`, rounding by FPCR (round to nearest, ties to even).
 pub const fn cvtf(signed: bool, wide: bool, double: bool, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
     let op = if signed { 0x1e22_0000 } else { 0x1e23_0000 };
-    op | ((wide as u32) << 31) | ftype(double) | (rn << 5) | rd
+    op | (bit(wide) << 31) | ftype(double) | (rn << 5) | rd
 }
 
 /// `adc xd, xn, xm`.
@@ -1154,26 +1154,26 @@ pub const fn ldr_lsl3(rt: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `ldar{b,h,,} rt, [rn]`: a load-acquire.
 pub const fn ldar(size: Size, rt: Reg, rn: Reg) -> u32 {
     assert!((rt | rn) < 32);
-    0x08df_fc00 | ((size as u32) << 30) | (rn << 5) | rt
+    0x08df_fc00 | (size.bits() << 30) | (rn << 5) | rt
 }
 
 /// `stlr{b,h,,} rt, [rn]`: a store-release.
 pub const fn stlr(size: Size, rt: Reg, rn: Reg) -> u32 {
     assert!((rt | rn) < 32);
-    0x089f_fc00 | ((size as u32) << 30) | (rn << 5) | rt
+    0x089f_fc00 | (size.bits() << 30) | (rn << 5) | rt
 }
 
 /// `ld{a}xr{b,h,,} rt, [rn]`: a load-exclusive, acquiring when `acq`.
 pub const fn ldxr(size: Size, acq: bool, rt: Reg, rn: Reg) -> u32 {
     assert!((rt | rn) < 32);
-    0x085f_7c00 | ((size as u32) << 30) | ((acq as u32) << 15) | (rn << 5) | rt
+    0x085f_7c00 | (size.bits() << 30) | (bit(acq) << 15) | (rn << 5) | rt
 }
 
 /// `st{l}xr{b,h,,} ws, rt, [rn]`: a store-exclusive, releasing when `rel`; `ws` is 0 when it
 /// stored, 1 when it lost the reservation.
 pub const fn stxr(size: Size, rel: bool, rs: Reg, rt: Reg, rn: Reg) -> u32 {
     assert!((rs | rt | rn) < 32);
-    0x0800_7c00 | ((size as u32) << 30) | (rs << 16) | ((rel as u32) << 15) | (rn << 5) | rt
+    0x0800_7c00 | (size.bits() << 30) | (rs << 16) | (bit(rel) << 15) | (rn << 5) | rt
 }
 
 /// `ld{a}xp xt, xt2, [rn]` (C6.2, LDXP/LDAXP, 64-bit: `1 sz=1 001000 0 L=1 1 Rs=11111 o0 Rt2
@@ -1181,7 +1181,7 @@ pub const fn stxr(size: Size, rel: bool, rs: Reg, rt: Reg, rn: Reg) -> u32 {
 /// (`o0`). Single-copy atomic only once a store-exclusive of the pair succeeds.
 pub const fn ldxp(acq: bool, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
     assert!((rt | rt2 | rn) < 32);
-    0xc87f_0000 | ((acq as u32) << 15) | (rt2 << 10) | (rn << 5) | rt
+    0xc87f_0000 | (bit(acq) << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// `st{l}xp ws, xt, xt2, [rn]` (C6.2, STXP/STLXP, 64-bit: `1 sz=1 001000 0 L=0 1 Rs o0 Rt2 Rn
@@ -1189,7 +1189,7 @@ pub const fn ldxp(acq: bool, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
 /// it lost the reservation. `ws` differs from `xt`, `xt2` and `rn`.
 pub const fn stxp(rel: bool, rs: Reg, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
     assert!((rs | rt | rt2 | rn) < 32);
-    0xc820_0000 | (rs << 16) | ((rel as u32) << 15) | (rt2 << 10) | (rn << 5) | rt
+    0xc820_0000 | (rs << 16) | (bit(rel) << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// Select the element width of an LDXP/STXP word: sz (bit 30) is 1 for X, 0 for W.
@@ -1204,7 +1204,7 @@ pub const fn exclusive_pair_width(wide: bool, word64: u32) -> u32 {
 pub const fn casp(acq: bool, rel: bool, rs: Reg, rt: Reg, rn: Reg) -> u32 {
     assert!((rs | rt | rn) < 32);
     assert!((rs | rt) & 1 == 0);
-    0x4820_7c00 | ((acq as u32) << 22) | (rs << 16) | ((rel as u32) << 15) | (rn << 5) | rt
+    0x4820_7c00 | (bit(acq) << 22) | (rs << 16) | (bit(rel) << 15) | (rn << 5) | rt
 }
 
 /// `clrex`: drops this core's exclusive reservation.
@@ -1222,8 +1222,17 @@ pub enum Barrier {
     Ish = 0b1011,
 }
 
+impl Barrier {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::IshLd => 0b1001,
+            Self::Ish => 0b1011,
+        }
+    }
+}
+
 pub const fn dmb(barrier: Barrier) -> u32 {
-    dmb_crm(barrier as u32)
+    dmb_crm(barrier.bits())
 }
 
 // Barriers and hints (C6.2.81 DMB, 83 DSB, 131 ISB, 238 NOP, 274 SB): `1101 0101 0000 0011
@@ -1274,16 +1283,32 @@ pub enum Lse {
     Swp = 0b1_000,
 }
 
+impl Lse {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::Add => 0b0_000,
+            Self::Clr => 0b0_001,
+            Self::Eor => 0b0_010,
+            Self::Set => 0b0_011,
+            Self::Smax => 0b0_100,
+            Self::Smin => 0b0_101,
+            Self::Umax => 0b0_110,
+            Self::Umin => 0b0_111,
+            Self::Swp => 0b1_000,
+        }
+    }
+}
+
 /// `ld<op>{a,l,al}{b,h,,} rs, rt, [rn]` (`swp` for [`Lse::Swp`]): memory becomes `old op rs`,
 /// `rt` the old value, zero-extended from `size`.
 pub const fn lse(op: Lse, size: Size, acq: bool, rel: bool, rs: Reg, rt: Reg, rn: Reg) -> u32 {
     assert!((rs | rt | rn) < 32);
     0x3820_0000
-        | ((size as u32) << 30)
-        | ((acq as u32) << 23)
-        | ((rel as u32) << 22)
+        | (size.bits() << 30)
+        | (bit(acq) << 23)
+        | (bit(rel) << 22)
         | (rs << 16)
-        | ((op as u32) << 12)
+        | (op.bits() << 12)
         | (rn << 5)
         | rt
 }
@@ -1292,7 +1317,7 @@ pub const fn lse(op: Lse, size: Size, acq: bool, rel: bool, rs: Reg, rt: Reg, rn
 /// old value either way, zero-extended from `size`.
 pub const fn cas(size: Size, acq: bool, rel: bool, rs: Reg, rt: Reg, rn: Reg) -> u32 {
     assert!((rs | rt | rn) < 32);
-    0x08a0_7c00 | ((size as u32) << 30) | ((acq as u32) << 22) | (rs << 16) | ((rel as u32) << 15) | (rn << 5) | rt
+    0x08a0_7c00 | (size.bits() << 30) | (bit(acq) << 22) | (rs << 16) | (bit(rel) << 15) | (rn << 5) | rt
 }
 
 // System registers.
@@ -1400,6 +1425,12 @@ pub enum Field {
     Far32,
 }
 
+/// Keep the low two’s-complement bits after the caller checks the field range.
+const fn low_u32(offset: i64) -> u32 {
+    let [a, b, c, d, ..] = offset.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 impl Field {
     /// `word` with its field set to reach `bytes` from it, or `None` past the field's reach.
     pub const fn patch(self, word: u32, bytes: i64) -> Option<u32> {
@@ -1408,25 +1439,25 @@ impl Field {
                 if bytes % 4 != 0 || bytes < -(1 << 15) || bytes >= 1 << 15 {
                     return None;
                 }
-                Some((word & !(0x3fff << 5)) | ((((bytes / 4) as u32) & 0x3fff) << 5))
+                Some((word & !(0x3fff << 5)) | ((low_u32(bytes / 4) & 0x3fff) << 5))
             }
             Field::Imm26 => {
                 if bytes % 4 != 0 || bytes < -(1 << 27) || bytes >= 1 << 27 {
                     return None;
                 }
-                Some((word & !0x3ff_ffff) | (((bytes / 4) as u32) & 0x3ff_ffff))
+                Some((word & !0x3ff_ffff) | (low_u32(bytes / 4) & 0x3ff_ffff))
             }
             Field::Imm19 => {
                 if bytes % 4 != 0 || bytes < -(1 << 20) || bytes >= 1 << 20 {
                     return None;
                 }
-                Some((word & !(0x7_ffff << 5)) | ((((bytes / 4) as u32) & 0x7_ffff) << 5))
+                Some((word & !(0x7_ffff << 5)) | ((low_u32(bytes / 4) & 0x7_ffff) << 5))
             }
             Field::Adr => {
                 if bytes < -(1 << 20) || bytes >= 1 << 20 {
                     return None;
                 }
-                let imm = bytes as u32;
+                let imm = low_u32(bytes);
                 Some((word & !((3 << 29) | (0x7_ffff << 5))) | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5))
             }
             // Two words, not one: the pass's `settle` writes them (pass/reach.rs `far_words`).
@@ -1442,7 +1473,7 @@ pub const fn far32_words(bytes: i64) -> Option<(u32, u32)> {
     if bytes < 0 || bytes >= 1 << 32 {
         return None;
     }
-    let off = bytes as u32;
+    let off = low_u32(bytes);
     Some((movz(X10, off & 0xffff, 0), movk(X10, off >> 16, 1)))
 }
 
@@ -1483,8 +1514,8 @@ pub const fn pacib(rd: Reg, rn: Reg) -> u32 {
 pub const fn crc32(c: bool, sz: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     assert!((rd | rn | rm) < 32);
     assert!(sz < 4);
-    let sf = (sz == 3) as u32;
-    0x1ac0_4000 | (sf << 31) | (rm << 16) | ((c as u32) << 12) | (sz << 10) | (rn << 5) | rd
+    let sf = bit(sz == 3);
+    0x1ac0_4000 | (sf << 31) | (rm << 16) | (bit(c) << 12) | (sz << 10) | (rn << 5) | rd
 }
 
 /// A scalar floating-point type, its `ftype` field (C7.2, bits 22..24).
@@ -1496,18 +1527,28 @@ pub enum Ftype {
     H = 0b11,
 }
 
+impl Ftype {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::S => 0b00,
+            Self::D => 0b01,
+            Self::H => 0b11,
+        }
+    }
+}
+
 /// `fmadd d, n, m, a` of `ft` (C7.2.105): `0001 1111 ftype 0 Rm 0 Ra Rn Rd`, `d = a + n * m`
 /// rounded once.
 pub const fn fmadd(ft: Ftype, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
     assert!((rd | rn | rm | ra) < 32);
-    0x1f00_0000 | ((ft as u32) << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd
+    0x1f00_0000 | (ft.bits() << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd
 }
 
 /// `fmsub d, n, m, a` of `ft` (C7.2.126): `0001 1111 ftype 0 Rm 1 Ra Rn Rd`, `d = a - n * m`
 /// rounded once.
 pub const fn fmsub(ft: Ftype, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
     assert!((rd | rn | rm | ra) < 32);
-    0x1f00_8000 | ((ft as u32) << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd
+    0x1f00_8000 | (ft.bits() << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd
 }
 
 /// The opcode of a floating-point data-processing (1 source) form (C4.1.96): `fsqrt` 000011,
@@ -1519,30 +1560,39 @@ pub enum Fp1 {
     Frintn = 0b00_1000,
 }
 
+impl Fp1 {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::Fsqrt => 0b00_0011,
+            Self::Frintn => 0b00_1000,
+        }
+    }
+}
+
 /// A floating-point data-processing (1 source) word: `0001 1110 ftype 1 opcode 10000 Rn Rd`.
 pub const fn fp1(op: Fp1, ft: Ftype, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
-    0x1e20_4000 | ((ft as u32) << 22) | ((op as u32) << 15) | (rn << 5) | rd
+    0x1e20_4000 | (ft.bits() << 22) | (op.bits() << 15) | (rn << 5) | rd
 }
 
 /// `fcvt <to>d, <from>n` (C7.2.69): the 1-source opcode `0001 opc`, `opc` the destination's
 /// type, `ftype` the source's. The three [`fcvt`] forms of the tier are its instances.
 pub const fn fcvt_between(from: Ftype, to: Ftype, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
-    0x1e20_4000 | ((from as u32) << 22) | ((0b00_0100 | to as u32) << 15) | (rn << 5) | rd
+    0x1e20_4000 | (from.bits() << 22) | ((0b00_0100 | to.bits()) << 15) | (rn << 5) | rd
 }
 
 /// `cmeq vd.T, vn.T, vm.T` (C7.2.27, register): `0 Q 1 01110 size 1 Rm 10001 1 Rn Rd`.
 pub const fn cmeq_v(q: bool, size: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     assert!((rd | rn | rm) < 32);
     assert!(size < 4 && (q || size != 3));
-    0x2e20_8c00 | ((q as u32) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
+    0x2e20_8c00 | (bit(q) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `and vd.T, vn.T, vm.T` (C7.2.11, `T` 8b or 16b): `0 Q 0 01110 00 1 Rm 00011 1 Rn Rd`.
 pub const fn and_v(q: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     assert!((rd | rn | rm) < 32);
-    0x0e20_1c00 | ((q as u32) << 30) | (rm << 16) | (rn << 5) | rd
+    0x0e20_1c00 | (bit(q) << 30) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `shrn vd.Tb, vn.Ta, #shift` (C7.2.283, Q 0): `0 0 0 011110 immh immb 1000 0 1 Rn Rd`, with
@@ -2016,11 +2066,11 @@ pub const fn mull_v(
     assert!((rd | rn | rm) < 32);
     assert!(size < 3);
     0x0e20_8000
-        | ((high as u32) << 30)
-        | ((!signed as u32) << 29)
+        | (bit(high) << 30)
+        | (bit(!signed) << 29)
         | (size << 22)
         | (rm << 16)
-        | ((!accumulate as u32) << 14)
+        | (bit(!accumulate) << 14)
         | (rn << 5)
         | rd
 }
@@ -2030,7 +2080,7 @@ pub const fn mull_v(
 pub const fn addlp_v(size: u32, signed: bool, accumulate: bool, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
     assert!(size < 3);
-    0x4e20_2800 | ((!signed as u32) << 29) | (size << 22) | ((accumulate as u32) << 14) | (rn << 5) | rd
+    0x4e20_2800 | (bit(!signed) << 29) | (size << 22) | (bit(accumulate) << 14) | (rn << 5) | rd
 }
 
 /// `uzp2 vd.4s, vn.4s, vm.4s` (C7.2.380: unzip odd 32-bit lanes = upper 32 bits of 4 64-bit products).

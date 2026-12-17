@@ -3,7 +3,28 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H359",
+      "severity": "P1",
+      "summary": "Remove 74 production casts across enc.rs (66), sme2.rs (7) and aarch64_spectre.rs (1).",
+      "mechanism": "Use explicit integer conversions, including cast_unsigned to preserve signed immediate bits before masking.",
+      "files": [
+        "crates/blaze-enc-a64/src/enc.rs",
+        "crates/blaze-enc-a64/src/sme2.rs",
+        "crates/blaze-enc-a64/src/aarch64_spectre.rs"
+      ]
+    },
+    {
+      "lane": "H359",
+      "severity": "P1",
+      "summary": "Route seven SME2 byte emitters through five shared builders.",
+      "mechanism": "Build words in guarded cap::Vec buffers so early returns release them. Derive byte capacity from the word slice size.",
+      "files": [
+        "crates/blaze-enc-a64/src/sme2.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +33,7 @@
   },
   "conclusions": [
     "H318 moved instruction encoders and encoding tests. Spectre policy, SFI verification and native SME2 execution stay in blaze-emit.",
-    "Production dependencies include only blaze-own. Static review only."
+    "Production dependencies include only blaze-own. Static review only.",
+    "H359 eliminated intermediate stored-allocator word vectors on byte output paths. Public return types and caller-owned output buffers remain unchanged. Static review only."
   ]
 }
