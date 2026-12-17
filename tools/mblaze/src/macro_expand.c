@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MB_ME_MAX_TREE_DEPTH 512u
+
 /* =========================================================================
  * Internal memory pool, byte buffer, and string helpers
  * ========================================================================= */
@@ -742,7 +744,7 @@ static bool tt_build_range(
     MbMeError *err
 ) {
     size_t i = start;
-    if (depth > 512u) {
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
         MbSpan sp;
         memset(&sp, 0, sizeof(sp));
         if (start < end) {
@@ -820,7 +822,7 @@ bool mb_tt_from_stream(const MbTokStream *in, MbTokenTree *out_root, MbMeError *
 
 static bool tt_flatten_node(const MbTokenTree *node, MbTokStream *out, uint32_t depth, MbMeError *err) {
     size_t i;
-    if (depth > 512u) {
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
         err_set(err, MB_ME_ERR_UNBALANCED_DELIM, node->tok.span, "token tree nesting depth exceeded");
         return false;
     }
@@ -2196,6 +2198,7 @@ static bool compile_pattern_range(
     const MbTok *toks,
     size_t start,
     size_t end,
+    uint32_t depth,
     MbPatNode **out_nodes,
     size_t *out_count,
     MbMeError *err
@@ -2207,6 +2210,11 @@ static bool compile_pattern_range(
 
     *out_nodes = NULL;
     *out_count = 0u;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        err_set(err, MB_ME_ERR_RECURSION_LIMIT, toks[start - 1u].span,
+                "macro pattern nesting depth exceeded");
+        return false;
+    }
 
     while (i < end) {
         MbPatNode node;
@@ -2263,7 +2271,7 @@ static bool compile_pattern_range(
                     i = after + 2u;
                 }
                 if (!compile_pattern_range(pool, toks, open_idx + 1u,
-                                           close_idx, &node.children, &node.child_count, err)) {
+                                           close_idx, depth + 1u, &node.children, &node.child_count, err)) {
                     goto fail;
                 }
                 memset(&vars, 0, sizeof(vars));
@@ -2312,7 +2320,7 @@ static bool compile_pattern_range(
             }
             node.kind = MB_PAT_GROUP;
             node.delim = open_delim_to_enum(toks[i].kind);
-            if (!compile_pattern_range(pool, toks, i + 1u, close_idx,
+            if (!compile_pattern_range(pool, toks, i + 1u, close_idx, depth + 1u,
                                        &node.children, &node.child_count, err)) {
                 goto fail;
             }
@@ -2361,6 +2369,7 @@ static bool compile_template_range(
     const MbTok *toks,
     size_t start,
     size_t end,
+    uint32_t depth,
     MbTmplNode **out_nodes,
     size_t *out_count,
     MbMeError *err
@@ -2372,6 +2381,11 @@ static bool compile_template_range(
 
     *out_nodes = NULL;
     *out_count = 0u;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        err_set(err, MB_ME_ERR_RECURSION_LIMIT, toks[start - 1u].span,
+                "macro template nesting depth exceeded");
+        return false;
+    }
 
     while (i < end) {
         MbTmplNode node;
@@ -2439,7 +2453,7 @@ static bool compile_template_range(
                     node.rep_kind = rk;
                     i = after + 2u;
                 }
-                if (!compile_template_range(pool, toks, open_idx + 1u, close_idx,
+                if (!compile_template_range(pool, toks, open_idx + 1u, close_idx, depth + 1u,
                                             &node.children, &node.child_count, err)) {
                     goto fail;
                 }
@@ -2472,7 +2486,7 @@ static bool compile_template_range(
             }
             node.kind = MB_TMPL_GROUP;
             node.delim = open_delim_to_enum(toks[i].kind);
-            if (!compile_template_range(pool, toks, i + 1u, close_idx,
+            if (!compile_template_range(pool, toks, i + 1u, close_idx, depth + 1u,
                                         &node.children, &node.child_count, err)) {
                 goto fail;
             }
@@ -3811,6 +3825,7 @@ typedef struct MbMatchCtx {
     uint32_t steps;
     uint32_t max_steps;
     bool step_limit_hit;
+    bool depth_limit_hit;
     bool oom;
 } MbMatchCtx;
 
@@ -3823,6 +3838,7 @@ static bool tok_lit_matches(const MbTok *pat_tok, const MbTok *in_tok) {
 
 static bool match_pat_seq(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3834,6 +3850,7 @@ static bool match_pat_seq(
 
 static bool match_pat_rep(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3900,10 +3917,10 @@ static bool match_pat_rep(
         }
 
         bind_env_init(&iter_env);
-        if (!match_pat_seq(ctx, rep->children, 0u, rep->child_count,
+        if (!match_pat_seq(ctx, depth + 1u, rep->children, 0u, rep->child_count,
                            iter_start, in_end, &iter_env, &iter_end)) {
             bind_env_free(&iter_env);
-            if (ctx->step_limit_hit || ctx->oom) {
+            if (ctx->step_limit_hit || ctx->depth_limit_hit || ctx->oom) {
                 goto cleanup;
             }
             break;
@@ -3951,7 +3968,7 @@ static bool match_pat_rep(
                 ctx->oom = true;
                 goto cleanup;
             }
-            if (match_pat_seq(ctx, nodes, idx + 1u, count,
+            if (match_pat_seq(ctx, depth + 1u, nodes, idx + 1u, count,
                               steps[try_idx].pos_after, in_end, &trial_env, &final_pos)) {
                 bind_env_free(env);
                 *env = trial_env;
@@ -3960,7 +3977,7 @@ static bool match_pat_rep(
                 goto cleanup;
             }
             bind_env_free(&trial_env);
-            if (ctx->step_limit_hit || ctx->oom) {
+            if (ctx->step_limit_hit || ctx->depth_limit_hit || ctx->oom) {
                 goto cleanup;
             }
         }
@@ -3977,6 +3994,7 @@ cleanup:
 
 static bool match_pat_seq(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3985,24 +4003,31 @@ static bool match_pat_seq(
     MbBindEnv *env,
     size_t *out_pos
 ) {
-    if (ctx->steps >= ctx->max_steps) {
-        ctx->step_limit_hit = true;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        ctx->depth_limit_hit = true;
         return false;
     }
-    ctx->steps += 1u;
-    if (idx == count) {
-        *out_pos = in_pos;
-        return true;
-    }
 
-    {
+    /* Long flat patterns need one frame. Only a group or backtracking
+     * repetition must retain the caller's position during a match. */
+    for (;; ++idx) {
+        if (ctx->steps >= ctx->max_steps) {
+            ctx->step_limit_hit = true;
+            return false;
+        }
+        ctx->steps += 1u;
+        if (idx == count) {
+            *out_pos = in_pos;
+            return true;
+        }
         const MbPatNode *n = &nodes[idx];
         switch (n->kind) {
             case MB_PAT_LIT:
                 if (in_pos >= in_end || !tok_lit_matches(&n->tok, &ctx->toks[in_pos])) {
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, in_pos + 1u, in_end, env, out_pos);
+                in_pos += 1u;
+                break;
 
             case MB_PAT_GROUP: {
                 size_t close_idx;
@@ -4014,14 +4039,15 @@ static bool match_pat_seq(
                 if (close_idx == SIZE_MAX || close_idx >= in_end) {
                     return false;
                 }
-                if (!match_pat_seq(ctx, n->children, 0u, n->child_count,
+                if (!match_pat_seq(ctx, depth + 1u, n->children, 0u, n->child_count,
                                    in_pos + 1u, close_idx, env, &inner_end)) {
                     return false;
                 }
                 if (inner_end != close_idx) {
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, close_idx + 1u, in_end, env, out_pos);
+                in_pos = close_idx + 1u;
+                break;
             }
 
             case MB_PAT_METAVAR: {
@@ -4040,14 +4066,14 @@ static bool match_pat_seq(
                     ctx->oom = true;
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, frag_end, in_end, env, out_pos);
+                in_pos = frag_end;
+                break;
             }
 
             case MB_PAT_REP:
-                return match_pat_rep(ctx, nodes, idx, count, in_pos, in_end, env, out_pos);
+                return match_pat_rep(ctx, depth, nodes, idx, count, in_pos, in_end, env, out_pos);
         }
     }
-    return false;
 }
 
 /* =========================================================================
@@ -6396,11 +6422,11 @@ static bool parse_macro_rules_def(
             goto fail;
         }
 
-        if (!compile_pattern_range(&me->pool, toks, pat_open + 1u, pat_close,
+        if (!compile_pattern_range(&me->pool, toks, pat_open + 1u, pat_close, 0u,
                                    &arm.pat_nodes, &arm.pat_count, &me->last_error)) {
             goto fail;
         }
-        if (!compile_template_range(&me->pool, toks, tmpl_open + 1u, tmpl_close,
+        if (!compile_template_range(&me->pool, toks, tmpl_open + 1u, tmpl_close, 0u,
                                     &arm.tmpl_nodes, &arm.tmpl_count, &me->last_error)) {
             size_t j;
             for (j = 0u; j < arm.pat_count; j += 1u) {
@@ -6574,7 +6600,7 @@ static bool expand_user_macro(
         ctx.max_steps = me->max_match_steps;
         bind_env_init(&env);
 
-        if (match_pat_seq(&ctx, arm->pat_nodes, 0u, arm->pat_count, 0u, arg_len, &env, &end_pos) &&
+        if (match_pat_seq(&ctx, 0u, arm->pat_nodes, 0u, arm->pat_count, 0u, arg_len, &env, &end_pos) &&
             end_pos == arg_len) {
             size_t idx_stack[32];
             bool ok;
@@ -6602,6 +6628,12 @@ static bool expand_user_macro(
         bind_env_free(&env);
         if (ctx.oom) {
             err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory matching macro '%.*s'",
+                    clamp_fmt_len(def->name_len), def->name);
+            return false;
+        }
+        if (ctx.depth_limit_hit) {
+            err_set(&me->last_error, MB_ME_ERR_RECURSION_LIMIT, call_span,
+                    "pattern match nesting depth exceeded in macro '%.*s!'",
                     clamp_fmt_len(def->name_len), def->name);
             return false;
         }

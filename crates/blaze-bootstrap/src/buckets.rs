@@ -159,7 +159,7 @@ impl<'a> ImplBuckets<'a> {
     /// never global type indices. Canonical copies live only for this digest.
     pub(crate) fn object_digest(&self, at: ItemKey, tys: PTys<'_>, scratch: Alloc<'_>) -> Option<ContentId> {
         let row = self.traits.get(&at)?;
-        let mut h = Hasher::new("blaze-bootstrap object trait 1");
+        let mut h = Hasher::new("blaze-bootstrap object trait 2");
         h.update(&at.0.to_le_bytes());
         h.update(&(row.object_methods.len() as u64).to_le_bytes());
         for m in row.object_methods.iter() {
@@ -170,17 +170,35 @@ impl<'a> ImplBuckets<'a> {
             };
             h.update(&m.item.0.to_le_bytes()).update(&[tag]);
         }
+        h.update(&(row.object_supers.len() as u64).to_le_bytes());
         for parent in row.object_supers.iter() {
             let below = self.traits.get(&parent.trait_)?.object_shape?;
             h.update(&below.0).update(&parent.args.len.to_le_bytes());
             if parent.args.len != 0 {
                 let mut canonical = PortableTys::new_in(scratch);
-                let mut roots = Buffer::with_capacity_in(parent.args.len as usize, scratch);
                 for &arg in tys.list(parent.args).ok()? {
-                    roots.push(canonical.copy_from(tys, arg, None).ok()?);
+                    let root = canonical.copy_from(tys, arg, None).ok()?;
+                    h.update(&root.0.to_le_bytes());
                 }
-                let digest = blaze_typeck::ground_args_digest(&roots, canonical.view());
-                h.update(&digest.to_le_bytes());
+                // Feed the reachable table directly through the fixed-width BLAKE3
+                // adapter. A 64-bit checker fingerprint would cap the entire key.
+                let table = canonical.view();
+                h.std(&table.len());
+                for node in table.nodes() {
+                    h.std(node);
+                }
+                h.std(&table.lists_len());
+                for entry in table.lists() {
+                    h.std(entry);
+                }
+                h.std(&table.record_schemas_len());
+                for (schema, names) in table.record_schemas() {
+                    h.std(&schema).std(names);
+                }
+                h.std(&table.record_defaults_len());
+                for (ty, tag) in table.record_defaults_iter() {
+                    h.std(ty).std(tag);
+                }
             }
         }
         Some(h.finish())
@@ -219,7 +237,7 @@ impl<'a> ImplBuckets<'a> {
         -> Result<(), BootstrapError<'a>>
     {
         let mark = trait_mark(scope_key);
-        if self.trait_marks.get(&key).is_some_and(|old| *old != mark) {
+        if self.trait_marks.get(&key).map_or(false, |old| *old != mark) {
             return Err(BootstrapError::Front(fmt_msg(
                 format_args!("trait mark changed during signature replay for {key:?}"), self.alloc,
             )));
@@ -240,7 +258,7 @@ impl<'a> ImplBuckets<'a> {
                 format_args!("numeric wildcard impl head for {key:?}"), self.alloc,
             )));
         }
-        if self.impls.get(&key).is_some_and(|old| old.trait_ != trait_ || old.self_shape != shape) {
+        if self.impls.get(&key).map_or(false, |old| old.trait_ != trait_ || old.self_shape != shape) {
             return Err(BootstrapError::Front(fmt_msg(
                 format_args!("impl bucket changed during signature replay for {key:?}"), self.alloc,
             )));

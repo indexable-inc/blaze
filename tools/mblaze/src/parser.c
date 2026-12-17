@@ -2733,6 +2733,9 @@ static bool is_unary_slice_qmethod(MbStr item) {
            mb_str_eq_cstr(item, "split_last_mut") ||
            mb_str_eq_cstr(item, "first_chunk") ||
            mb_str_eq_cstr(item, "last_chunk") ||
+           mb_str_eq_cstr(item, "first_chunk_mut") ||
+           mb_str_eq_cstr(item, "last_chunk_mut") ||
+           mb_str_eq_cstr(item, "is_sorted") ||
            mb_str_eq_cstr(item, "split_first_chunk") ||
            mb_str_eq_cstr(item, "split_last_chunk") ||
            mb_str_eq_cstr(item, "as_chunks") ||
@@ -3713,8 +3716,7 @@ static MbExpr *parse_unary(MbParser *p, bool allow_struct_lit) {
             if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "raw") &&
                 (p_peek(p, 1u)->kind == MB_TOK_KW_CONST || p_peek(p, 1u)->kind == MB_TOK_KW_MUT)) {
                 (void)p_advance(p); /* `raw` */
-                op = p_eat(p, MB_TOK_KW_MUT) ? MB_UN_RAW_MUT : MB_UN_RAW_CONST;
-                (void)p_eat(p, MB_TOK_KW_CONST);
+                op = p_advance(p)->kind == MB_TOK_KW_MUT ? MB_UN_RAW_MUT : MB_UN_RAW_CONST;
             } else {
                 op = p_eat(p, MB_TOK_KW_MUT) ? MB_UN_REF_MUT : MB_UN_REF;
             }
@@ -5701,7 +5703,9 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                     }
                     (void)p_eat(p, MB_TOK_SEMI);
                 }
-                (void)p_eat(p, MB_TOK_RBRACE);
+                if (!p_expect(p, MB_TOK_RBRACE)) {
+                    goto item_failed;
+                }
                 continue;
             }
             if (p_at(p, MB_TOK_KW_FN)) {

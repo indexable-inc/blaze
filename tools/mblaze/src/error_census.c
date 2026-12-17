@@ -66,7 +66,7 @@ typedef struct Worker {
     size_t crate_index;
     size_t records;
     size_t phase_start_records;
-    time_t start_sec;
+    struct timespec start;
     bool clang;
     bool timed_out;
     char tmp_c[96];
@@ -617,7 +617,8 @@ static bool consume(Census *census, Worker *worker, const char *buf, size_t len)
     return true;
 }
 
-static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *args)
+static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *args,
+                          size_t timeout_sec)
 {
     int pipefd[2];
     pid_t pid;
@@ -628,6 +629,12 @@ static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *a
     /* Later workers must not inherit the parent's open pipe ends. */
     if (fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0) {
         perror("error census worker fcntl");
+        (void)close(pipefd[0]);
+        (void)close(pipefd[1]);
+        return false;
+    }
+    if (timeout_sec != 0u && clock_gettime(CLOCK_MONOTONIC, &worker->start) != 0) {
+        perror("error census worker start time");
         (void)close(pipefd[0]);
         (void)close(pipefd[1]);
         return false;
@@ -661,14 +668,6 @@ static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *a
     worker->pid = pid;
     worker->phase_start_records = worker->records;
     worker->timed_out = false;
-    {
-        struct timespec ts;
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-            worker->start_sec = ts.tv_sec;
-        } else {
-            worker->start_sec = time(NULL);
-        }
-    }
     worker->line_len = 0u;
     worker->raw[0] = '\0';
     poll_fd->fd = pipefd[0];
@@ -726,7 +725,7 @@ static bool start_worker(Worker *worker, struct pollfd *poll_fd, const CensusOpt
     }
     if (crate->pal_path != NULL) args[argc++] = crate->pal_path;
     args[argc] = NULL;
-    return start_process(worker, poll_fd, args);
+    return start_process(worker, poll_fd, args, opts->timeout_sec);
 }
 
 static bool start_clang(Worker *worker, struct pollfd *poll_fd, const CensusOptions *opts)
@@ -734,7 +733,7 @@ static bool start_clang(Worker *worker, struct pollfd *poll_fd, const CensusOpti
     char *args[] = {"clang", "-std=c99", "-fsyntax-only", "-ferror-limit=64", "-I",
                     (char *)opts->runtime_dir, worker->tmp_c, NULL};
     worker->clang = true;
-    return start_process(worker, poll_fd, args);
+    return start_process(worker, poll_fd, args, opts->timeout_sec);
 }
 
 static bool finish_worker(Census *census, Worker *worker, int status)
@@ -843,11 +842,19 @@ static bool run_workers(Census *census, const CensusOptions *opts)
         }
         if (opts->timeout_sec > 0u) {
             struct timespec now_ts;
-            time_t now_sec = (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) ? now_ts.tv_sec : time(NULL);
+            if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0) {
+                perror("error census worker elapsed time");
+                goto done;
+            }
             for (i = 0u; i < jobs; ++i) {
+                const struct timespec *start = &workers[i].start;
+                uintmax_t elapsed;
                 if (workers[i].pid == 0 || workers[i].timed_out) continue;
-                if (now_sec >= workers[i].start_sec &&
-                    (size_t)(now_sec - workers[i].start_sec) >= opts->timeout_sec) {
+                if (now_ts.tv_sec <= start->tv_sec) continue;
+                /* Subtract in the unsigned domain before discounting a partial second. */
+                elapsed = (uintmax_t)now_ts.tv_sec - (uintmax_t)start->tv_sec;
+                if (now_ts.tv_nsec < start->tv_nsec) --elapsed;
+                if (elapsed >= opts->timeout_sec) {
                     workers[i].timed_out = true;
                     (void)kill(workers[i].pid, SIGKILL);
                     if (poll_fds[i].fd >= 0) {

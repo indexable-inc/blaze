@@ -13,7 +13,7 @@
  * to interoperate cleanly with tools/mblaze/src/{ast,trait_solver,const_eval,emit_c99}.
  *
  * Architecture:
- *   1. Hash-consed type pool (`MbMonoTypeId`) + canonical substitution table (`MbSubst`).
+ *   1. Hash-consed type pool (`MbMonoTypeId`) + canonical substitution table (`MbMonoSubst`).
  *   2. Deterministic, collision-free, valid-C99 symbol mangling.
  *   3. Open-addressed deduplicated instantiation table + FIFO worklist queue.
  *   4. Value-dependency DAG layout solver (structs & tagged-union enums) that
@@ -169,7 +169,7 @@ typedef struct MbMonoType {
 } MbMonoType;
 
 /* =========================================================================
- * Canonical substitution table (`MbSubst`)
+ * Canonical substitution table (`MbMonoSubst`)
  * ========================================================================= */
 
 typedef struct MbSubstTypeEntry {
@@ -182,23 +182,23 @@ typedef struct MbSubstConstEntry {
     int64_t val;
 } MbSubstConstEntry;
 
-typedef struct MbSubst {
+typedef struct MbMonoSubst {
     MbSubstTypeEntry *types;
     size_t type_count;
     size_t type_cap;
     MbSubstConstEntry *consts;
     size_t const_count;
     size_t const_cap;
-} MbSubst;
+} MbMonoSubst;
 
-void mb_subst_init(MbSubst *s);
-void mb_subst_free(MbSubst *s);
-void mb_subst_clear(MbSubst *s);
-bool mb_subst_clone(const MbSubst *src, MbSubst *dst);
-bool mb_subst_bind_type(MbSubst *s, const char *param_name, MbMonoTypeId ty);
-bool mb_subst_bind_const(MbSubst *s, const char *param_name, int64_t val);
-bool mb_subst_lookup_type(const MbSubst *s, const char *param_name, MbMonoTypeId *out_ty);
-bool mb_subst_lookup_const(const MbSubst *s, const char *param_name, int64_t *out_val);
+void mb_subst_init(MbMonoSubst *s);
+void mb_subst_free(MbMonoSubst *s);
+void mb_subst_clear(MbMonoSubst *s);
+bool mb_subst_clone(const MbMonoSubst *src, MbMonoSubst *dst);
+bool mb_subst_bind_type(MbMonoSubst *s, const char *param_name, MbMonoTypeId ty);
+bool mb_subst_bind_const(MbMonoSubst *s, const char *param_name, int64_t val);
+bool mb_subst_lookup_type(const MbMonoSubst *s, const char *param_name, MbMonoTypeId *out_ty);
+bool mb_subst_lookup_const(const MbMonoSubst *s, const char *param_name, int64_t *out_val);
 
 /* =========================================================================
  * `using` Capability Desugaring & Lexical `with` Scope Stack
@@ -513,12 +513,12 @@ MbMonoStatus mb_mono_build_subst(
     size_t param_count,
     const MbMonoGenericArg *args,
     size_t arg_count,
-    MbSubst *out_subst
+    MbMonoSubst *out_subst
 );
 MbMonoStatus mb_mono_subst_type(
     MbMonoCtx *ctx,
     MbMonoTypeId ty,
-    const MbSubst *subst,
+    const MbMonoSubst *subst,
     MbMonoTypeId *out_ty
 );
 

@@ -3880,30 +3880,6 @@ static unsigned count_ones_u64(uint64_t x) {
     return c;
 }
 
-static unsigned leading_zeros_u64(uint64_t x, unsigned bits) {
-    unsigned count = 0u;
-    unsigned i;
-    for (i = bits; i > 0u; i -= 1u) {
-        if (((x >> (i - 1u)) & 1u) != 0u) {
-            break;
-        }
-        count += 1u;
-    }
-    return count;
-}
-
-static unsigned trailing_zeros_u64(uint64_t x, unsigned bits) {
-    unsigned count = 0u;
-    unsigned i;
-    for (i = 0u; i < bits; i += 1u) {
-        if (((x >> i) & 1u) != 0u) {
-            break;
-        }
-        count += 1u;
-    }
-    return count;
-}
-
 /* Integer builtins operate on finite-width unsigned bit patterns. */
 static MbU128 integer_builtin_bits(const MbConstVal *v, unsigned width) {
     MbU128 raw;
@@ -3996,7 +3972,9 @@ static bool eval_integer_from_bytes(
         !mb_str_eq_cstr(method, "from_ne_bytes")) {
         return true;
     }
-    if (mb_str_eq_cstr(type_name, "u16")) prim = MB_PRIM_U16;
+    if (mb_str_eq_cstr(type_name, "u8")) prim = MB_PRIM_U8;
+    else if (mb_str_eq_cstr(type_name, "i8")) prim = MB_PRIM_I8;
+    else if (mb_str_eq_cstr(type_name, "u16")) prim = MB_PRIM_U16;
     else if (mb_str_eq_cstr(type_name, "u32")) prim = MB_PRIM_U32;
     else if (mb_str_eq_cstr(type_name, "u64")) prim = MB_PRIM_U64;
     else if (mb_str_eq_cstr(type_name, "u128")) prim = MB_PRIM_U128;
@@ -4053,6 +4031,7 @@ static bool eval_integer_builtin_method(
         "to_ascii_lowercase", "to_ascii_uppercase"
     };
     static const char *const integer_methods[] = {
+        "checked_add", "checked_sub", "checked_mul", "saturating_add", "saturating_sub", "saturating_mul",
         "checked_div", "checked_div_euclid", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
         "checked_abs", "checked_ilog2", "signum", "rem_euclid", "div_euclid",
         "wrapping_div", "wrapping_rem", "next_power_of_two", "ilog2", "swap_bytes",
@@ -4124,7 +4103,10 @@ static bool eval_integer_builtin_method(
         }
     }
     if (!*handled) return true;
-    binary = mb_str_eq_cstr(method, "checked_div_euclid") ||
+    bool add = mb_str_eq_cstr(method, "checked_add") || mb_str_eq_cstr(method, "saturating_add");
+    bool sub = mb_str_eq_cstr(method, "checked_sub") || mb_str_eq_cstr(method, "saturating_sub");
+    bool mul = mb_str_eq_cstr(method, "checked_mul") || mb_str_eq_cstr(method, "saturating_mul");
+    binary = add || sub || mul || mb_str_eq_cstr(method, "checked_div_euclid") ||
              mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
              mb_str_eq_cstr(method, "rem_euclid") || mb_str_eq_cstr(method, "div_euclid") ||
              mb_str_eq_cstr(method, "checked_shl") || mb_str_eq_cstr(method, "checked_shr") ||
@@ -4223,16 +4205,20 @@ static bool eval_integer_builtin_method(
         *out = integer_builtin_option(env, &result);
         return true;
     }
-    if (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
+    if (add || sub || mul || mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
         mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
-        bool checked = mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem");
-        MbBinOp op = (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "wrapping_div")) ? MB_BIN_DIV : MB_BIN_REM;
+        bool saturating = mb_str_eq_cstr(method, "saturating_add") || mb_str_eq_cstr(method, "saturating_sub") ||
+                          mb_str_eq_cstr(method, "saturating_mul");
+        MbBinOp op = add ? MB_BIN_ADD : sub ? MB_BIN_SUB : mul ? MB_BIN_MUL :
+                     (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "wrapping_div")) ? MB_BIN_DIV : MB_BIN_REM;
         MbConstVal result;
         MbConstDiag saved_err;
         MbConstDiag failure;
         FILE *saved_out;
         bool ok;
-        if (!checked) return eval_int_binop(env, op, lhs, rhs, true, span, out);
+        if (mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
+            return eval_int_binop(env, op, lhs, rhs, true, span, out);
+        }
         saved_err = env->last_err;
         saved_out = env->err_out;
         env->err_out = NULL;
@@ -4245,7 +4231,20 @@ static bool eval_integer_builtin_method(
             ce_set_err(env, failure.kind, failure.span, failure.message);
             return false;
         }
-        *out = integer_builtin_option(env, ok ? &result : NULL);
+        if (saturating) {
+            if (ok) {
+                *out = result;
+            } else {
+                bool rhs_negative = (rhs.kind == MB_CVAL_I64 && rhs.v.i64 < 0) ||
+                                    (rhs.kind == MB_CVAL_I128 && i128_is_neg(rhs.v.i128));
+                bool lower = sign ? (mul ? negative != rhs_negative : negative) : sub;
+                MbU128 bound = sign ? sign_bit : mb_u128_from_u64(0u);
+                if (!lower) { bound = u128_sub_wrap(bound, mb_u128_from_u64(1u), NULL); }
+                *out = integer_builtin_value(bound, lhs.int_prim, width, sign);
+            }
+        } else {
+            *out = integer_builtin_option(env, ok ? &result : NULL);
+        }
         return true;
     }
     if (mb_str_eq_cstr(method, "checked_shl") || mb_str_eq_cstr(method, "checked_shr")) {
@@ -4710,25 +4709,29 @@ static bool eval_builtin_method(
         return true;
     }
     if (cval_is_int(recv)) {
-        if (mb_str_eq_cstr(method, "next_multiple_of") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal rem, delta;
-            if (!eval_int_binop(env, MB_BIN_REM, *recv, args[0], false, span, &rem)) { return false; }
-            if (rem.v.u64 == 0u) { *out = *recv; return true; }
-            return eval_int_binop(env, MB_BIN_SUB, args[0], rem, false, span, &delta) &&
-                   eval_int_binop(env, MB_BIN_ADD, *recv, delta, false, span, out);
-        }
-        if (mb_str_eq_cstr(method, "div_ceil") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
+        if ((mb_str_eq_cstr(method, "next_multiple_of") || mb_str_eq_cstr(method, "div_ceil")) && arg_count == 1u) {
             MbConstVal lhs = *recv;
             MbConstVal rhs = args[0];
-            if (!unify_int_operands(env, &lhs, &rhs, span)) {
-                return false;
+            MbConstVal rem, quot, delta;
+            bool multiple = mb_str_eq_cstr(method, "next_multiple_of");
+            if (!unify_int_operands(env, &lhs, &rhs, span)) { return false; }
+            /* MIN is already a multiple of -1. Only the quotient overflows. */
+            if (!eval_int_binop(env, MB_BIN_REM, lhs, rhs, multiple, span, &rem)) { return false; }
+            bool negative = false, divisor_negative = false;
+            MbU128 magnitude = mb_cval_integer_magnitude(&rem, &negative);
+            (void)mb_cval_integer_magnitude(&rhs, &divisor_negative);
+            bool exact = magnitude.hi == 0u && magnitude.lo == 0u;
+            if (multiple) {
+                if (exact) { *out = lhs; return true; }
+                if (negative != divisor_negative) {
+                    return eval_int_binop(env, MB_BIN_SUB, lhs, rem, false, span, out);
+                }
+                return eval_int_binop(env, MB_BIN_SUB, rhs, rem, false, span, &delta) &&
+                       eval_int_binop(env, MB_BIN_ADD, lhs, delta, false, span, out);
             }
-            if (rhs.v.u64 == 0u) {
-                ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "div_ceil by zero");
-                return false;
-            }
-            *out = mb_cval_u64((lhs.v.u64 / rhs.v.u64) + ((lhs.v.u64 % rhs.v.u64 != 0u) ? 1u : 0u), lhs.int_prim);
-            return true;
+            if (!eval_int_binop(env, MB_BIN_DIV, lhs, rhs, false, span, &quot)) { return false; }
+            if (exact || negative != divisor_negative) { *out = quot; return true; }
+            return eval_int_binop(env, MB_BIN_ADD, quot, mb_cval_u64(1u, MB_PRIM_NONE), false, span, out);
         }
         if (mb_str_eq_cstr(method, "wrapping_add") && arg_count == 1u) {
             return eval_int_binop(env, MB_BIN_ADD, *recv, args[0], true, span, out);
@@ -4755,90 +4758,32 @@ static bool eval_builtin_method(
                                                 : mb_cval_u64(0u, recv->int_prim)));
             return eval_int_binop(env, MB_BIN_SUB, zero, *recv, true, span, out);
         }
-        if ((mb_str_eq_cstr(method, "saturating_add") ||
-             mb_str_eq_cstr(method, "saturating_sub") ||
-             mb_str_eq_cstr(method, "saturating_mul")) && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal lhs = *recv;
-            MbConstVal rhs = args[0];
-            uint64_t a;
-            uint64_t b;
-            uint64_t mask;
-            uint64_t res;
-            if (!unify_int_operands(env, &lhs, &rhs, span)) {
-                return false;
-            }
-            a = lhs.v.u64;
-            b = rhs.v.u64;
-            mask = (lhs.int_prim == MB_PRIM_U8) ? UINT8_MAX :
-                   (lhs.int_prim == MB_PRIM_U16) ? UINT16_MAX :
-                   (lhs.int_prim == MB_PRIM_U32) ? UINT32_MAX : UINT64_MAX;
-            if (mb_str_eq_cstr(method, "saturating_add")) {
-                res = (a > mask - b) ? mask : (a + b);
-            } else if (mb_str_eq_cstr(method, "saturating_sub")) {
-                res = (a < b) ? 0u : (a - b);
-            } else {
-                res = (b != 0u && a > mask / b) ? mask : (a * b);
-            }
-            *out = mb_cval_u64(res, lhs.int_prim);
-            return true;
-        }
-        if ((mb_str_eq_cstr(method, "checked_add") ||
-             mb_str_eq_cstr(method, "checked_sub") ||
-             mb_str_eq_cstr(method, "checked_mul")) && arg_count == 1u) {
-            MbBinOp bop = mb_str_eq_cstr(method, "checked_add")
-                              ? MB_BIN_ADD
-                              : (mb_str_eq_cstr(method, "checked_sub") ? MB_BIN_SUB : MB_BIN_MUL);
-            MbConstDiag saved_err = env->last_err;
-            FILE *saved_out = env->err_out;
-            MbConstVal res;
-            env->err_out = NULL;
-            memset(&env->last_err, 0, sizeof(env->last_err));
-            if (eval_int_binop(env, bop, *recv, args[0], false, span, &res)) {
-                env->err_out = saved_out;
-                env->last_err = saved_err;
-                *out = mb_cval_enum_tuple(
-                    env->arena, mb_str_from_cstr("Option"), mb_str_from_cstr("Some"), 1, &res, 1u
-                );
+        if (arg_count == 0u) {
+            unsigned width = prim_bit_width(recv->int_prim, env->ptr_size);
+            MbU128 bits = integer_builtin_bits(recv, width);
+            bool leading = mb_str_eq_cstr(method, "leading_zeros") || mb_str_eq_cstr(method, "leading_ones");
+            bool trailing = mb_str_eq_cstr(method, "trailing_zeros") || mb_str_eq_cstr(method, "trailing_ones");
+            if (leading || trailing) {
+                unsigned count = 0u;
+                bool ones = mb_str_eq_cstr(method, "leading_ones") || mb_str_eq_cstr(method, "trailing_ones");
+                while (count < width) {
+                    unsigned bit = leading ? width - count - 1u : count;
+                    uint64_t word = bit < 64u ? bits.lo : bits.hi;
+                    if (((word >> (bit % 64u)) & 1u) != (ones ? 1u : 0u)) { break; }
+                    ++count;
+                }
+                *out = mb_cval_u64(count, MB_PRIM_U32);
                 return true;
             }
-            env->err_out = saved_out;
-            env->last_err = saved_err;
-            *out = mb_cval_enum_unit(mb_str_from_cstr("Option"), mb_str_from_cstr("None"), 0);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "is_power_of_two") && arg_count == 0u &&
-            recv->kind == MB_CVAL_U64) {
-            uint64_t u = recv->v.u64;
-            *out = mb_cval_bool(u != 0u && (u & (u - 1u)) == 0u);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "count_ones") && arg_count == 0u) {
-            if (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64) {
-                unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-                uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-                *out = mb_cval_u64((uint64_t)count_ones_u64(raw & u64_mask_bits(bits)), MB_PRIM_U32);
+            if (mb_str_eq_cstr(method, "count_ones")) {
+                *out = mb_cval_u64(count_ones_u64(bits.hi) + count_ones_u64(bits.lo), MB_PRIM_U32);
                 return true;
             }
-            if (recv->kind == MB_CVAL_U128 || recv->kind == MB_CVAL_I128) {
-                uint64_t hi = (recv->kind == MB_CVAL_U128) ? recv->v.u128.hi : recv->v.i128.hi;
-                uint64_t lo = (recv->kind == MB_CVAL_U128) ? recv->v.u128.lo : recv->v.i128.lo;
-                *out = mb_cval_u64((uint64_t)(count_ones_u64(hi) + count_ones_u64(lo)), MB_PRIM_U32);
+            if (mb_str_eq_cstr(method, "is_power_of_two") &&
+                (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_U128)) {
+                *out = mb_cval_bool(count_ones_u64(bits.hi) + count_ones_u64(bits.lo) == 1u);
                 return true;
             }
-        }
-        if (mb_str_eq_cstr(method, "leading_zeros") && arg_count == 0u &&
-            (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64)) {
-            unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-            uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-            *out = mb_cval_u64((uint64_t)leading_zeros_u64(raw & u64_mask_bits(bits), bits), MB_PRIM_U32);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "trailing_zeros") && arg_count == 0u &&
-            (recv->kind == MB_CVAL_U64 || recv->kind == MB_CVAL_I64)) {
-            unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
-            uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
-            *out = mb_cval_u64((uint64_t)trailing_zeros_u64(raw & u64_mask_bits(bits), bits), MB_PRIM_U32);
-            return true;
         }
         if ((mb_str_eq_cstr(method, "min") || mb_str_eq_cstr(method, "max")) && arg_count == 1u) {
             MbConstVal cmp_res;
@@ -6408,7 +6353,7 @@ static bool eval_expr_flow(
                 }
             }
             if (expr->rt_method == MB_RT_INT_FROM_STR_RADIX) {
-                if (expr->arg_count != 2u || expr->rt_extra_ty == NULL) {
+                if (expr->arg_count != 2u || expr->rt_extra_ty == NULL || expr->resolved_ty == NULL) {
                     ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "from_str_radix requires two arguments and a type");
                     return false;
                 }
@@ -6417,6 +6362,10 @@ static bool eval_expr_flow(
             if (expr->rt_method == MB_RT_INTRINSIC_DISCRIMINANT && expr->arg_count == 1u) {
                 const MbConstVal *arg = &eval_args[0];
                 MbConstVal number = mb_cval_u64(0u, MB_PRIM_U8);
+                if (expr->resolved_ty == NULL) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "missing discriminant result type");
+                    return false;
+                }
                 if (expr->rt_extra_ty != NULL && expr->rt_extra_ty->is_enum_ty) {
                     if (arg->kind == MB_CVAL_MUT_REF) { arg = mut_ref_target(env, arg->v.mut_ref); }
                     if (arg == NULL || arg->kind != MB_CVAL_ENUM) {

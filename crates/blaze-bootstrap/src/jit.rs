@@ -8,7 +8,7 @@ use blaze_bootstrap::guarded::{Buffer, Text};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, Words};
-use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::record::{OWN_CODE, Space, Symbol, Target};
 use blaze_code::tls;
 use blaze_export::Tier;
 use blaze_hash::{FixedState, Map, MapOpts};
@@ -676,6 +676,13 @@ struct Binding {
     call: usize,
 }
 
+impl Binding {
+    fn callable(&self, target: Target) -> bool {
+        (target.space == Space::Func || target.space.is_outside())
+            && self.value != 0 && (!cfg!(target_arch = "aarch64") || self.value % 4 == 0)
+    }
+}
+
 struct Imports<'a> {
     bindings: Map<Target, Binding, FixedState, Alloc<'a>>,
     added: Vec<Target>,
@@ -689,6 +696,11 @@ struct Imports<'a> {
 impl Words for Imports<'_> {
     fn word(&mut self, target: Target, call: bool) -> core::result::Result<u64, ImageError> {
         let b = self.bindings.get(&target).ok_or(ImageError::Unbound { target })?;
+        // A missing weak import may be loaded as a null pointer, but its
+        // non-null GOT slot must never make a call to address zero valid.
+        if call && !b.callable(target) {
+            return Err(ImageError::Unbound { target });
+        }
         Ok(if call { b.call } else { b.word } as u64)
     }
 
@@ -859,8 +871,10 @@ impl<'s, 'a> JitSession<'s, 'a> {
         self.imports.branches.clear();
         self.imports.ordinal = 0;
         let view = read(bytes).map_err(|err| format!("JIT record {symbol}: {err:?}"))?;
-        if view.code().is_empty() || view.is_x86_64() != cfg!(target_arch = "x86_64") {
-            return Err(format!("empty or wrong-architecture JIT body {symbol}"));
+        // A record may end in literal data. Require one full instruction at entry.
+        let min_instruction = if view.is_x86_64() { 1 } else { 4 };
+        if view.code().len() < min_instruction || view.is_x86_64() != cfg!(target_arch = "x86_64") {
+            return Err(format!("empty, truncated or wrong-architecture JIT body {symbol}"));
         }
         let code_align = 1usize.checked_shl(u32::from(view.code_align()))
             .ok_or_else(|| format!("JIT code alignment overflow for {symbol}"))?;
@@ -877,18 +891,34 @@ impl<'s, 'a> JitSession<'s, 'a> {
         let mut ordinal = 0;
         for i in 0..view.relocs() {
             let r = view.reloc(i);
-            if r.target as usize >= view.targets() { continue; }
             let direct = match r.kind {
                 RelocKind::Branch26 => true,
                 RelocKind::Pc32 => r.at > 0 && matches!(view.code().get(r.at as usize - 1).copied(), Some(0xe8 | 0xe9)),
                 RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotPc32 => continue,
                 RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Abs64 => false,
             };
+            // x86 RIP is four bytes past the displacement. A local branch
+            // may name an instruction inside this record. Other calls must
+            // land exactly on an entry, including when a veneer is needed:
+            // tier applies the original addend to the veneer address.
+            let entry_addend: i64 = if r.kind == RelocKind::Pc32 { -4 } else { 0 };
+            if r.target as usize >= view.targets() {
+                if direct {
+                    let offset = i128::from(r.addend) - i128::from(entry_addend);
+                    if r.target != OWN_CODE || offset < 0 || offset > (view.code().len() - min_instruction) as i128 {
+                        return Err(format!("invalid local branch at {} in {symbol}", r.at));
+                    }
+                }
+                continue;
+            }
             let target = view.target(r.target as usize);
             if direct {
-                let addr = self.imports.bindings.get(&target)
-                    .ok_or_else(|| format!("unbound JIT target {target:?}"))?.value;
-                if addr == 0 { return Err(format!("call to missing weak symbol {}", target.symbol)); }
+                let binding = self.imports.bindings.get(&target)
+                    .ok_or_else(|| format!("unbound JIT target {target:?}"))?;
+                if r.addend != entry_addend || !binding.callable(target) {
+                    return Err(format!("invalid branch target {target:?} at {} in {symbol}", r.at));
+                }
+                let addr = binding.value;
                 let delta = addr as i128 + i128::from(r.addend) - code as i128 - r.at as i128;
                 let limit = if r.kind == RelocKind::Branch26 { 1i128 << 27 } else { 1i128 << 31 };
                 if delta < -limit || delta >= limit {
@@ -948,7 +978,13 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 } else {
                     None
                 };
+                let mut next = 0usize;
                 for word in row.words.iter() {
+                    let off = word.at as usize;
+                    if off < next || off > row.bytes.len() || row.bytes.len() - off < 8 {
+                        return Err(format!("bad relocation at {off} in {}", row.symbol));
+                    }
+                    next = off + 8;
                     let base = if let Some(target) = word.target {
                         if target.space == Space::Tls {
                             return Err(format!("static {} holds a thread-local address", row.symbol));
@@ -961,11 +997,9 @@ impl<'s, 'a> JitSession<'s, 'a> {
                         }
                         self.address(target, name)?
                     } else { at };
-                    let off = word.at as usize;
-                    if off.checked_add(8).map_or(true, |end: usize| end > row.bytes.len()) {
-                        return Err(format!("bad relocation at {off} in {}", row.symbol));
-                    }
-                    self.data.write(at + off, &(base as u64).wrapping_add_signed(word.addend).to_le_bytes())?;
+                    let value = u64::try_from(base as i128 + i128::from(word.addend))
+                        .map_err(|_| format!("relocation address overflow at {off} in {}", row.symbol))?;
+                    self.data.write(at + off, &value.to_le_bytes())?;
                 }
             }
         }

@@ -938,6 +938,9 @@ MbCiResult mb_closure_emit_fn(const MbClosureEnv *env, MbCiBuf *out) {
         return ci_err(MB_CI_ERR_NOT_ANALYZED, "call mb_closure_analyze before emitting");
     }
     ret_void = ci_is_void_type(env->ret_c_type);
+    if (!ret_void && (env->body_c == NULL || env->body_c[0] == '\0')) {
+        return ci_err(MB_CI_ERR_INVALID_ARG, "non-void closure requires a body");
+    }
     mb_ci_buf_puts(out, "static ");
     mb_ci_buf_puts(out, env->ret_c_type);
     mb_ci_buf_puts(out, " mb_clos_");
@@ -1158,11 +1161,14 @@ MbCiResult mb_closure_emit_call(const MbClosureEnv *env,
         return ci_err(MB_CI_ERR_TYPE_MISMATCH, "closure call argument count mismatch");
     }
     for (i = 0u; i < arg_count; i += 1u) {
-        if (arg_exprs == NULL || arg_exprs[i] == NULL) {
+        if (arg_exprs == NULL || arg_exprs[i] == NULL || arg_exprs[i][0] == '\0') {
             return ci_err(MB_CI_ERR_INVALID_ARG, "missing closure call argument");
         }
     }
-    if (env->coercible_to_fn_ptr && (env_var_expr == NULL || env_var_expr[0] == '\0')) {
+    if (env_var_expr == NULL || env_var_expr[0] == '\0') {
+        if (!env->coercible_to_fn_ptr) {
+            return ci_err(MB_CI_ERR_INVALID_ARG, "capturing closure requires an environment");
+        }
         mb_ci_buf_puts(out, "mb_clos_fnptr_");
         mb_ci_buf_put_u32(out, env->id);
         mb_ci_buf_putc(out, '(');
@@ -1177,12 +1183,8 @@ MbCiResult mb_closure_emit_call(const MbClosureEnv *env,
         mb_ci_buf_puts(out, "mb_clos_");
         mb_ci_buf_put_u32(out, env->id);
         mb_ci_buf_putc(out, '(');
-        if (env_var_expr != NULL && env_var_expr[0] != '\0') {
-            mb_ci_buf_putc(out, '&');
-            mb_ci_buf_puts(out, env_var_expr);
-        } else {
-            mb_ci_buf_puts(out, "NULL");
-        }
+        mb_ci_buf_putc(out, '&');
+        mb_ci_buf_puts(out, env_var_expr);
         for (i = 0u; i < arg_count; i += 1u) {
             mb_ci_buf_puts(out, ", ");
             mb_ci_buf_puts(out, arg_exprs[i]);
@@ -3108,27 +3110,18 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
         break;
 
     case MB_ITER_SRC_REPEAT:
-        mb_ci_buf_put_indent(out, indent);
-        mb_ci_buf_puts(out, src->elem_c_type);
-        mb_ci_buf_putc(out, ' ');
-        ci_put_uid_prefix(out, uid);
-        mb_ci_buf_puts(out, "rep_val = (");
-        mb_ci_buf_puts(out, src->elem_c_type);
-        mb_ci_buf_puts(out, ")(");
-        mb_ci_buf_puts(out, src->val_expr);
-        mb_ci_buf_puts(out, ");\n");
-        break;
-
     case MB_ITER_SRC_ONCE:
+        /* Initialization also works for struct values, which C99 cannot cast. */
         mb_ci_buf_put_indent(out, indent);
         mb_ci_buf_puts(out, src->elem_c_type);
         mb_ci_buf_putc(out, ' ');
         ci_put_uid_prefix(out, uid);
-        mb_ci_buf_puts(out, "once_val = (");
-        mb_ci_buf_puts(out, src->elem_c_type);
-        mb_ci_buf_puts(out, ")(");
+        mb_ci_buf_puts(out, src->kind == MB_ITER_SRC_REPEAT ? "rep_val = (" : "once_val = (");
         mb_ci_buf_puts(out, src->val_expr);
         mb_ci_buf_puts(out, ");\n");
+        if (src->kind == MB_ITER_SRC_REPEAT) {
+            break;
+        }
 
         mb_ci_buf_put_indent(out, indent);
         mb_ci_buf_puts(out, "bool ");
@@ -3904,9 +3897,9 @@ static void ci_emit_source_pull(const CiEmitNode *node,
             mb_ci_buf_put_indent(out, indent + 1u);
             mb_ci_buf_puts(out, "} else if ((__b0 & 0xE0u) == 0xC0u && (");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "pos + 1u) < ");
+            mb_ci_buf_puts(out, "len - ");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "len) {\n");
+            mb_ci_buf_puts(out, "pos) >= 2u) {\n");
             mb_ci_buf_put_indent(out, indent + 2u);
             mb_ci_buf_puts(out, out_var);
             mb_ci_buf_puts(out, " = (((uint32_t)(__b0 & 0x1Fu)) << 6u) | (uint32_t)(");
@@ -3921,9 +3914,9 @@ static void ci_emit_source_pull(const CiEmitNode *node,
             mb_ci_buf_put_indent(out, indent + 1u);
             mb_ci_buf_puts(out, "} else if ((__b0 & 0xF0u) == 0xE0u && (");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "pos + 2u) < ");
+            mb_ci_buf_puts(out, "len - ");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "len) {\n");
+            mb_ci_buf_puts(out, "pos) >= 3u) {\n");
             mb_ci_buf_put_indent(out, indent + 2u);
             mb_ci_buf_puts(out, out_var);
             mb_ci_buf_puts(out, " = (((uint32_t)(__b0 & 0x0Fu)) << 12u) | (((uint32_t)(");
@@ -3942,9 +3935,9 @@ static void ci_emit_source_pull(const CiEmitNode *node,
             mb_ci_buf_put_indent(out, indent + 1u);
             mb_ci_buf_puts(out, "} else if ((__b0 & 0xF8u) == 0xF0u && (");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "pos + 3u) < ");
+            mb_ci_buf_puts(out, "len - ");
             ci_put_uid_prefix(out, uid);
-            mb_ci_buf_puts(out, "len) {\n");
+            mb_ci_buf_puts(out, "pos) >= 4u) {\n");
             mb_ci_buf_put_indent(out, indent + 2u);
             mb_ci_buf_puts(out, out_var);
             mb_ci_buf_puts(out, " = (((uint32_t)(__b0 & 0x07u)) << 18u) | (((uint32_t)(");
@@ -4778,8 +4771,6 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
         }
         mb_ci_buf_puts(out, term->out_var);
         mb_ci_buf_puts(out, " = (");
-        mb_ci_buf_puts(out, term->acc_c_type);
-        mb_ci_buf_puts(out, ")(");
         mb_ci_buf_puts(out, term->init_expr);
         mb_ci_buf_puts(out, ");\n");
         break;
@@ -4801,8 +4792,6 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
         mb_ci_buf_putc(out, '.');
         mb_ci_buf_puts(out, term->ok_val_field);
         mb_ci_buf_puts(out, " = (");
-        mb_ci_buf_puts(out, term->acc_c_type);
-        mb_ci_buf_puts(out, ")(");
         mb_ci_buf_puts(out, term->init_expr);
         mb_ci_buf_puts(out, ");\n");
         break;
@@ -4857,14 +4846,43 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
         mb_ci_buf_puts(out, term->acc_c_type);
         mb_ci_buf_puts(out, ")0;\n");
         break;
-    case MB_ITER_TERM_COLLECT_TO_ARRAY:
+    case MB_ITER_TERM_COLLECT_TO_ARRAY: {
+        const char *bound = term->arr_cap_expr;
+        bool hex = bound[0] == '0' && (bound[1] == 'x' || bound[1] == 'X');
+        const char *digits = hex ? bound + 2 : bound;
+        bool literal = isxdigit((unsigned char)digits[0]) &&
+                       digits[strspn(digits, hex ? "0123456789abcdefABCDEFuUlL" : "0123456789uUlL")] == '\0';
+        /* Evaluate once and check the full integer before narrowing to size_t. */
+        mb_ci_buf_put_indent(out, base_indent);
+        mb_ci_buf_puts(out, "const uintmax_t ");
+        ci_put_uid_prefix(out, pipe->id);
+        mb_ci_buf_puts(out, "capacity = (uintmax_t)(");
+        mb_ci_buf_puts(out, bound);
+        mb_ci_buf_puts(out, ");\n");
+        if (!literal || term->out_already_declared) {
+            mb_ci_buf_put_indent(out, base_indent);
+            mb_ci_buf_puts(out, "if (");
+            ci_put_uid_prefix(out, pipe->id);
+            mb_ci_buf_puts(out, "capacity > SIZE_MAX / sizeof(");
+            mb_ci_buf_puts(out, final_item_type);
+            mb_ci_buf_putc(out, ')');
+            mb_ci_buf_puts(out, ci_length_overflow);
+        }
         if (!term->out_already_declared) {
             mb_ci_buf_put_indent(out, base_indent);
             mb_ci_buf_puts(out, final_item_type);
             mb_ci_buf_putc(out, ' ');
             mb_ci_buf_puts(out, term->out_var);
             mb_ci_buf_putc(out, '[');
-            mb_ci_buf_puts(out, term->arr_cap_expr);
+            if (literal) {
+                /* Keep literal bounds constant on C11 compilers without VLAs. */
+                mb_ci_buf_puts(out, strpbrk(digits, "123456789abcdefABCDEF") != NULL ? bound : "1");
+            } else {
+                ci_put_uid_prefix(out, pipe->id);
+                mb_ci_buf_puts(out, "capacity ? (size_t)");
+                ci_put_uid_prefix(out, pipe->id);
+                mb_ci_buf_puts(out, "capacity : 1u");
+            }
             mb_ci_buf_puts(out, "];\n");
             mb_ci_buf_put_indent(out, base_indent);
             mb_ci_buf_puts(out, "size_t ");
@@ -4876,6 +4894,7 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
             mb_ci_buf_puts(out, " = 0u;\n");
         }
         break;
+    }
     case MB_ITER_TERM_NONE:
         ci_free_emit_tree(root);
         return ci_err(MB_CI_ERR_MISSING_TERMINAL, "missing terminal");
@@ -4902,6 +4921,7 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
 
     if (!ci_emit_pull_range(root, pipe->adapter_count, NULL, false,
                             "break;", "continue;", out, base_indent + 2u, &item_var)) {
+        free(item_var);
         ci_free_emit_tree(root);
         return ci_err(MB_CI_ERR_OOM, "OOM emitting iterator loop");
     }
@@ -5005,19 +5025,31 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
         mb_ci_buf_puts(out, " += 1u;\n");
         break;
 
-    case MB_ITER_TERM_SUM:
+    case MB_ITER_TERM_SUM: {
+        /* Do the addition in unsigned arithmetic for signed Rust integers.
+         * The assignment converts the low bits back to the accumulator type. */
+        const char *ty = term->acc_c_type;
+        bool wrap = strcmp(ty, "int8_t") == 0 || strcmp(ty, "int16_t") == 0 ||
+                    strcmp(ty, "int32_t") == 0 || strcmp(ty, "int64_t") == 0 ||
+                    strcmp(ty, "intptr_t") == 0 || strcmp(ty, "ptrdiff_t") == 0 ||
+                    strcmp(ty, "int") == 0 || strcmp(ty, "long") == 0 ||
+                    strcmp(ty, "long long") == 0;
         mb_ci_buf_put_indent(out, base_indent + 2u);
         mb_ci_buf_puts(out, term->out_var);
         mb_ci_buf_puts(out, " = (");
         mb_ci_buf_puts(out, term->acc_c_type);
         mb_ci_buf_puts(out, ")(");
+        if (wrap) {
+            mb_ci_buf_puts(out, "(uintmax_t)");
+        }
         mb_ci_buf_puts(out, term->out_var);
-        mb_ci_buf_puts(out, " + (");
+        mb_ci_buf_puts(out, wrap ? " + (uintmax_t)(" : " + (");
         mb_ci_buf_puts(out, term->acc_c_type);
         mb_ci_buf_puts(out, ")(");
         mb_ci_buf_puts(out, item_var);
         mb_ci_buf_puts(out, "));\n");
         break;
+    }
 
     case MB_ITER_TERM_MIN:
     case MB_ITER_TERM_MAX: {
@@ -5115,9 +5147,9 @@ MbCiResult mb_iter_emit_c99(MbIterPipeline *pipe, MbCiBuf *out, uint32_t base_in
         mb_ci_buf_put_indent(out, base_indent + 2u);
         mb_ci_buf_puts(out, "if (");
         mb_ci_buf_puts(out, term->len_var);
-        mb_ci_buf_puts(out, " < (size_t)(");
-        mb_ci_buf_puts(out, term->arr_cap_expr);
-        mb_ci_buf_puts(out, ")) { ");
+        mb_ci_buf_puts(out, " < ");
+        ci_put_uid_prefix(out, pipe->id);
+        mb_ci_buf_puts(out, "capacity) { ");
         mb_ci_buf_puts(out, term->out_var);
         mb_ci_buf_putc(out, '[');
         mb_ci_buf_puts(out, term->len_var);

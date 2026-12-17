@@ -502,28 +502,7 @@ static EgCand *eg_layer_data(EgLayer *l) {
     return l->extra_cands != NULL ? l->extra_cands : l->inline_cands;
 }
 
-static bool eg_layer_insert(
-    const MbExportGraphImpl *g,
-    EgLayer *l,
-    MbDefId def_id,
-    uint32_t item_idx,
-    EgVisScope vis
-) {
-    EgCand *arr = eg_layer_data(l);
-    size_t i;
-    size_t ins_pos = l->count;
-
-    for (i = 0u; i < l->count; ++i) {
-        if (arr[i].def_id == def_id) {
-            arr[i].vis = eg_vis_max(g, arr[i].vis, vis);
-            return true;
-        }
-        if (arr[i].def_id > def_id) {
-            ins_pos = i;
-            break;
-        }
-    }
-
+static bool eg_layer_reserve_one(EgLayer *l) {
     if (l->extra_cands == NULL) {
         if (l->count >= 2u) {
             EgCand *buf = (EgCand *)malloc(4u * sizeof(EgCand));
@@ -547,7 +526,34 @@ static bool eg_layer_insert(
         l->extra_cands = nb;
         l->extra_cap = next_cap;
     }
+    return true;
+}
 
+static bool eg_layer_insert(
+    const MbExportGraphImpl *g,
+    EgLayer *l,
+    MbDefId def_id,
+    uint32_t item_idx,
+    EgVisScope vis
+) {
+    EgCand *arr = eg_layer_data(l);
+    size_t i;
+    size_t ins_pos = l->count;
+
+    for (i = 0u; i < l->count; ++i) {
+        if (arr[i].def_id == def_id) {
+            arr[i].vis = eg_vis_max(g, arr[i].vis, vis);
+            return true;
+        }
+        if (arr[i].def_id > def_id) {
+            ins_pos = i;
+            break;
+        }
+    }
+
+    if (!eg_layer_reserve_one(l)) {
+        return false;
+    }
     arr = eg_layer_data(l);
     if (ins_pos < l->count) {
         memmove(arr + ins_pos + 1u, arr + ins_pos, (l->count - ins_pos) * sizeof(EgCand));
@@ -1449,15 +1455,23 @@ static bool eg_bind_direct_item(
 ) {
     uint8_t ns;
     MbDefId def_id = g->items[item_idx].def_id;
+    EgDirectTable *table = &g->direct_tables[owner_mod];
+    size_t indices[MB_NS_COUNT];
+    size_t count = 0u;
+    /* Reserve every namespace before publishing any binding. A later
+     * get_or_add can relocate slots, so retain indices across growth. */
     for (ns = 0u; ns < (uint8_t)MB_NS_COUNT; ++ns) {
         if ((ns_mask & (uint8_t)(1u << ns)) != 0u) {
-            EgDirectSlot *slot = eg_direct_table_get_or_add(&g->direct_tables[owner_mod], name_id, ns);
-            if (slot == NULL) {
+            EgDirectSlot *slot = eg_direct_table_get_or_add(table, name_id, ns);
+            if (slot == NULL || !eg_layer_reserve_one(&slot->direct)) {
                 return false;
             }
-            if (!eg_layer_insert(g, &slot->direct, def_id, item_idx, vs)) {
-                return false;
-            }
+            indices[count++] = (size_t)(slot - table->slots);
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (!eg_layer_insert(g, &table->slots[indices[i]].direct, def_id, item_idx, vs)) {
+            return false;
         }
     }
     return true;
@@ -1548,6 +1562,12 @@ bool mb_eg_init(MbExportGraph *g) {
     return true;
 }
 
+static void eg_truncate_uses(MbExportGraphImpl *impl, size_t count) {
+    while (impl->use_count > count) {
+        free(impl->uses[--impl->use_count].segs);
+    }
+}
+
 void mb_eg_free(MbExportGraph *g) {
     MbExportGraphImpl *impl;
     size_t i;
@@ -1570,9 +1590,7 @@ void mb_eg_free(MbExportGraph *g) {
 
     free(impl->items);
 
-    for (i = 0u; i < impl->use_count; ++i) {
-        free(impl->uses[i].segs);
-    }
+    eg_truncate_uses(impl, 0u);
     free(impl->uses);
 
     eg_intern_free(&impl->intern);
@@ -1600,6 +1618,8 @@ uint8_t mb_eg_default_ns_mask(MbSymKind kind) {
             return MB_NS_MASK_VALUE;
         case MB_SYM_MACRO:
             return MB_NS_MASK_MACRO;
+        case MB_SYM_REEXPORT:
+            return 0u; /* A re-export needs its target's namespace mask. */
     }
     return MB_NS_MASK_TYPE;
 }
@@ -1840,7 +1860,11 @@ bool mb_eg_add_item(
     if (item_idx == EG_ITEM_NONE) {
         return false;
     }
-    return eg_bind_direct_item(impl, owner_mod, item_idx, name_id, eff_mask, vs);
+    if (!eg_bind_direct_item(impl, owner_mod, item_idx, name_id, eff_mask, vs)) {
+        impl->item_count -= 1u;
+        return false;
+    }
+    return true;
 }
 
 bool mb_eg_add_tuple_struct(
@@ -1897,18 +1921,6 @@ bool mb_eg_add_enum_variant(
     enum_vis = impl->items[enum_idx].vis;
     vs = eg_make_vis_scope(impl, enum_owner, enum_vis);
 
-    scope_mod = impl->items[enum_idx].target_mod;
-    if (scope_mod == MB_MOD_NONE) {
-        scope_mod = eg_alloc_mod(
-            impl, impl->mods[enum_owner].crate_id, enum_owner,
-            impl->items[enum_idx].name_id, true, vs
-        );
-        if (scope_mod == MB_MOD_NONE) {
-            return false;
-        }
-        impl->items[enum_idx].target_mod = scope_mod;
-    }
-
     name_id = eg_intern_cstr(&impl->intern, variant_name);
     if (name_id == EG_STR_NONE) {
         return false;
@@ -1927,15 +1939,35 @@ bool mb_eg_add_enum_variant(
         return false;
     }
 
+    scope_mod = impl->items[enum_idx].target_mod;
+    if (scope_mod == MB_MOD_NONE) {
+        scope_mod = eg_alloc_mod(
+            impl, impl->mods[enum_owner].crate_id, enum_owner,
+            impl->items[enum_idx].name_id, true, vs
+        );
+        if (scope_mod == MB_MOD_NONE) {
+            return false;
+        }
+    }
+
     var_idx = eg_alloc_item(
         impl, scope_mod, variant_def_id, name_id, csym_id,
         MB_SYM_VARIANT, eff_mask, enum_vis, MB_MOD_NONE
     );
-    if (var_idx == EG_ITEM_NONE) {
+    /* Variant inherits the enum's visibility scope rooted at enum_owner. */
+    if (var_idx == EG_ITEM_NONE ||
+        !eg_bind_direct_item(impl, scope_mod, var_idx, name_id, eff_mask, vs)) {
+        if (var_idx != EG_ITEM_NONE) {
+            impl->item_count -= 1u;
+        }
+        if (impl->items[enum_idx].target_mod == MB_MOD_NONE) {
+            eg_direct_table_free(&impl->direct_tables[scope_mod]);
+            impl->mod_count -= 1u;
+        }
         return false;
     }
-    /* Variant inherits the enum's visibility scope rooted at enum_owner */
-    return eg_bind_direct_item(impl, scope_mod, var_idx, name_id, eff_mask, vs);
+    impl->items[enum_idx].target_mod = scope_mod;
+    return true;
 }
 
 /* =========================================================================
@@ -1968,7 +2000,7 @@ bool mb_eg_add_use_self(
     if (in_mod == MB_MOD_NONE || (size_t)in_mod >= impl->mod_count) {
         return false;
     }
-    if (seg_count > SIZE_MAX / sizeof(EgStrId)) {
+    if (seg_count > SIZE_MAX / sizeof(*segs) || seg_count > SIZE_MAX / sizeof(*ids)) {
         return false;
     }
 
@@ -2034,6 +2066,9 @@ bool mb_eg_add_use(
         return false;
     }
 
+    if (seg_count > SIZE_MAX / sizeof(*segs) || seg_count > SIZE_MAX / sizeof(*ids)) {
+        return false;
+    }
     /* Handle explicit trailing `"self"` segment (`use a::b::self [as alias];`) */
     if (!is_glob && seg_count >= 2u && segs[seg_count - 1u] != NULL &&
         strcmp(segs[seg_count - 1u], "self") == 0) {
@@ -2042,9 +2077,6 @@ bool mb_eg_add_use(
         );
     }
 
-    if (seg_count > SIZE_MAX / sizeof(EgStrId)) {
-        return false;
-    }
     ids = (EgStrId *)malloc(seg_count * sizeof(EgStrId));
     if (ids == NULL) {
         return false;
@@ -2098,6 +2130,7 @@ bool mb_eg_add_use_tree(
     size_t item_count
 ) {
     const char **buf = NULL;
+    size_t saved_count;
     size_t i;
     bool all_ok = true;
 
@@ -2107,10 +2140,11 @@ bool mb_eg_add_use_tree(
     if (prefix_count > 0u && prefix_segs == NULL) {
         return false;
     }
-    if (prefix_count > SIZE_MAX / sizeof(const char *) - 1u) {
+    if (prefix_count > SIZE_MAX / sizeof(const char *) - 1u || item_count > SIZE_MAX / sizeof(*items)) {
         return false;
     }
 
+    saved_count = g->impl->use_count;
     buf = (const char **)malloc((prefix_count + 1u) * sizeof(const char *));
     if (buf == NULL) {
         return false;
@@ -2150,6 +2184,9 @@ bool mb_eg_add_use_tree(
     }
 
     free(buf);
+    if (!all_ok) {
+        eg_truncate_uses(g->impl, saved_count);
+    }
     return all_ok;
 }
 
@@ -2414,6 +2451,7 @@ bool mb_eg_add_use_str(
 ) {
     EgUseParser parser;
     EgStrId prefix_buf[64];
+    size_t saved_count;
     int pass;
 
     if (g == NULL || g->impl == NULL || use_path_expr == NULL) {
@@ -2423,6 +2461,7 @@ bool mb_eg_add_use_str(
         return false;
     }
 
+    saved_count = g->impl->use_count;
     for (pass = 0; pass < 2; ++pass) {
         parser.impl = g->impl;
         parser.in_mod = in_mod;
@@ -2433,6 +2472,7 @@ bool mb_eg_add_use_str(
         parser.commit = (pass == 1);
 
         if (!eg_up_parse_tree(&parser, false, prefix_buf, 0u, 64u, 0u)) {
+            eg_truncate_uses(g->impl, saved_count);
             return false;
         }
         eg_up_skip_ws(&parser);
@@ -2441,6 +2481,7 @@ bool mb_eg_add_use_str(
             eg_up_skip_ws(&parser);
         }
         if (parser.pos != parser.len) {
+            eg_truncate_uses(g->impl, saved_count);
             return false;
         }
     }
@@ -3101,6 +3142,9 @@ static bool eg_lookup_seg_ids(
 ) {
     EgStrId *ids = inline_buf;
     size_t i;
+    if (seg_count > SIZE_MAX / sizeof(*segs)) {
+        return false;
+    }
     if (seg_count > inline_cap) {
         if (seg_count > SIZE_MAX / sizeof(EgStrId)) {
             return false;
@@ -3697,6 +3741,7 @@ const char *mb_eg_sym_kind_str(MbSymKind kind) {
         case MB_SYM_STATIC:     return "static";
         case MB_SYM_MOD:        return "mod";
         case MB_SYM_MACRO:      return "macro";
+        case MB_SYM_REEXPORT:   return "reexport";
         case MB_SYM_VARIANT:    return "variant";
     }
     return "unknown";

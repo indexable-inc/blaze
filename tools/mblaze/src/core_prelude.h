@@ -40,11 +40,16 @@
  * ------------------------------------------------------------------------- */
 
 typedef enum MbCoreCrateKind {
-    MB_CRATE_NONE = 0,
+    MB_CORE_CRATE_NONE = 0,
     MB_CRATE_CORE,
     MB_CRATE_ALLOC,
     MB_CRATE_STD
 } MbCoreCrateKind;
+
+/* Standalone spelling. export_graph.h reserves it for an invalid crate ID. */
+#ifndef MB_CRATE_NONE
+#define MB_CRATE_NONE MB_CORE_CRATE_NONE
+#endif
 
 typedef struct MbCorePathParts {
     MbCoreCrateKind crate_kind;

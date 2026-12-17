@@ -125,7 +125,7 @@ typedef struct MbExternSpec {
     const char *name;
     size_t name_len;
     const char *path;
-    const char *const *features;
+    char *const *features;
     size_t feature_count;
     const char *manifest_path;
 } MbExternSpec;
@@ -308,12 +308,14 @@ static bool parse_source(MbArena *arena, const char *path, const MbTokenList *ra
     return mb_parse_module(arena, path, &tokens, macro_env, mod, stderr);
 }
 
-static void activate_features(MbArena *arena, const char *const *features, size_t count,
+static void activate_features(MbArena *arena, char *const *features, size_t count,
                               const char *const *cli_features, size_t cli_count) {
-    if (cli_count == 0u) {
-        mb_set_active_features(features, count);
+    if (count == 0u) {
+        mb_set_active_features(cli_features, cli_count);
         return;
     }
+    /* Convert each workspace char * to const char * without aliasing the
+     * char * array as an array of a different pointer type. */
     const char **combined = (const char **)mb_arena_alloc_array(
         arena, count + cli_count, sizeof(*combined), 8u);
     for (size_t i = 0u; i < count; i += 1u) { combined[i] = features[i]; }
@@ -847,7 +849,7 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
     CompileOptions opts = *options;
     char pal_path_buf[4096];
     const char *root_crate_name = NULL;
-    const char *const *root_features = NULL;
+    char *const *root_features = NULL;
     size_t root_feature_count = 0u;
     const bool use_diag = true;
     bool resolve_ok;
@@ -887,7 +889,7 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                         compiling_bin_with_own_lib = true;
                     }
                 }
-                root_features = (const char *const *)gn->active_features;
+                root_features = gn->active_features;
                 root_feature_count = gn->active_feature_count;
                 if (!compiling_bin_with_own_lib) {
                     continue;
@@ -897,7 +899,7 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                 const char *epath = gn->manifest.lib_path;
                 size_t slot = opts.extern_count;
                 MbExternSpec ext = {gn->manifest.lib_name, strlen(gn->manifest.lib_name), epath,
-                                    (const char *const *)gn->active_features, gn->active_feature_count,
+                                    gn->active_features, gn->active_feature_count,
                                     gn->manifest.manifest_path};
                 if (!add_extern(&opts, ext)) {
                     return 1;

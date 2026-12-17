@@ -75,6 +75,8 @@ static const char *mb_ts_prim_name(MbPrimKind p) {
         case MB_PRIM_I64:   return "i64";
         case MB_PRIM_I128:  return "i128";
         case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_F32:   return "f32";
+        case MB_PRIM_F64:   return "f64";
         case MB_PRIM_CHAR:  return "char";
         case MB_PRIM_STR:   return "str";
         case MB_PRIM_NEVER: return "!";
@@ -765,59 +767,56 @@ bool mb_ts_type_eq(MbTraitSolver *s, MbTyId a, MbTyId b) {
  * Occurs Check & Unification
  * ========================================================================= */
 
-static bool mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty, uint32_t depth) {
+/* Only an exhausted walk permits binding. A truncated walk could hide the
+ * target and create an infinite type in subsequent AST conversion. */
+static MbUnifyStatus mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty, uint32_t depth) {
     const MbTsType *t;
+    MbUnifyStatus status;
     size_t i;
 
     if (depth > s->max_depth * 2u) {
-        return target_root == MB_TY_VAR_NONE;
-    }
-    if (ty == MB_TY_ID_NONE) {
-        return false;
+        return MB_UNIFY_ERR_OVERFLOW;
     }
     ty = mb_ts_resolve_shallow(s, ty);
     t = mb_ts_get_type(s, ty);
     if (t == NULL) {
-        return false;
+        return MB_UNIFY_ERR_MISMATCH;
     }
 
     switch (t->kind) {
-        case MB_TS_TY_VAR:
+        case MB_TS_TY_VAR: {
             /* MB_TY_VAR_NONE asks whether any inference variable remains. */
-            return target_root == MB_TY_VAR_NONE || mb_ts_find_var(s, t->var) == target_root;
+            MbTyVar root = mb_ts_find_var(s, t->var);
+            if (root == MB_TY_VAR_NONE) { return MB_UNIFY_ERR_MISMATCH; }
+            return target_root == MB_TY_VAR_NONE || root == target_root
+                ? MB_UNIFY_ERR_OCCURS : MB_UNIFY_OK;
+        }
         case MB_TS_TY_PRIM:
         case MB_TS_TY_PARAM:
         case MB_TS_TY_CONST_VAL:
         case MB_TS_TY_CONST_PARAM:
-            return false;
+            return MB_UNIFY_OK;
         case MB_TS_TY_REF:
         case MB_TS_TY_RAW_PTR:
         case MB_TS_TY_SLICE:
-            return mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u);
         case MB_TS_TY_ARRAY:
-            return mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u)
-                || mb_ts_occurs_inner(s, target_root, t->array_len, depth + 1u);
-        case MB_TS_TY_TUPLE:
-        case MB_TS_TY_ADT:
-            for (i = 0u; i < t->arg_count; i += 1u) {
-                if (mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u)) {
-                    return true;
-                }
-            }
-            return false;
         case MB_TS_TY_FN_PTR:
         case MB_TS_TY_PROJ:
-            if (mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u)) {
-                return true;
+            status = mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u);
+            if (status != MB_UNIFY_OK) { return status; }
+            if (t->kind == MB_TS_TY_ARRAY) {
+                return mb_ts_occurs_inner(s, target_root, t->array_len, depth + 1u);
             }
-            for (i = 0u; i < t->arg_count; i += 1u) {
-                if (mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u)) {
-                    return true;
-                }
-            }
-            return false;
+            break;
+        case MB_TS_TY_TUPLE:
+        case MB_TS_TY_ADT:
+            break;
     }
-    return false;
+    for (i = 0u; i < t->arg_count; i += 1u) {
+        status = mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u);
+        if (status != MB_UNIFY_OK) { return status; }
+    }
+    return MB_UNIFY_OK;
 }
 
 static bool mb_ts_is_const_type(const MbTsType *t) {
@@ -847,9 +846,8 @@ static MbUnifyStatus mb_ts_bind_var(MbTraitSolver *s, MbTyVar var_id, MbTyId tar
         }
     }
 
-    if (mb_ts_occurs_inner(s, root, target_ty, 0u)) {
-        return MB_UNIFY_ERR_OCCURS;
-    }
+    MbUnifyStatus status = mb_ts_occurs_inner(s, root, target_ty, 0u);
+    if (status != MB_UNIFY_OK) { return status; }
     mb_ts_record_undo(s, root);
     s->vars[root].bound_ty = target_ty;
     return MB_UNIFY_OK;
@@ -1494,7 +1492,7 @@ static void mb_ts_rank_impl(MbTraitSolver *s, MbTsSnapshot snap, size_t idx,
         if ((size_t)var >= snap.var_count) { continue; }
         MbTyVar root = mb_ts_find_var(s, var);
         MbTyId ty = s->vars[root].bound_ty;
-        if (ty == MB_TY_ID_NONE || mb_ts_occurs_inner(s, MB_TY_VAR_NONE, ty, 0u)) {
+        if (mb_ts_occurs_inner(s, MB_TY_VAR_NONE, ty, 0u) != MB_UNIFY_OK) {
             rank->uncertain = true;
             break;
         }
@@ -3757,15 +3755,13 @@ MbType *mb_ts_to_ast_type(MbTraitSolver *s, MbArena *arena, MbTyId ty) {
             return out;
         }
 
-        case MB_TS_TY_CONST_VAL: {
-            MbStrBuf sb;
-            mb_strbuf_init(&sb);
-            mb_strbuf_push_u64(&sb, t->const_u64);
-            out->kind = MB_TY_NAMED;
-            out->name = mb_arena_copy_str(arena, mb_strbuf_as_str(&sb));
-            mb_strbuf_free(&sb);
+        case MB_TS_TY_CONST_VAL:
+            /* Preserve the parser's literal representation through projection. */
+            out->kind = MB_TY_CONST_VAL;
+            out->prim = t->prim;
+            out->const_is_bool = t->prim == MB_PRIM_BOOL;
+            out->array_len = t->const_u64;
             return out;
-        }
 
         case MB_TS_TY_CONST_PARAM:
             out->kind = MB_TY_TYPE_PARAM;

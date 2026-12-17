@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "workspace.h" /* MbSymKind */
 
 /*
  * mblaze Strict ISO C99 3-Namespace Transitive `pub use` & Cross-Crate
@@ -37,6 +38,9 @@ typedef uint32_t MbCrateId;
 typedef uint32_t MbModId;
 typedef uint64_t MbDefId;
 
+#if defined(MBLAZE_CORE_PRELUDE_H) && defined(MB_CRATE_NONE)
+#undef MB_CRATE_NONE /* core_prelude.h's standalone alias for MB_CORE_CRATE_NONE */
+#endif
 #define MB_CRATE_NONE ((MbCrateId)0xFFFFFFFFu)
 #define MB_MOD_NONE   ((MbModId)0xFFFFFFFFu)
 #define MB_DEF_NONE   UINT64_C(0xFFFFFFFFFFFFFFFF)
@@ -63,20 +67,6 @@ typedef enum MbVis {
     MB_VIS_PUB_CRATE = 2, /* Visible to all modules in the same crate */
     MB_VIS_PUB       = 3  /* Visible to all modules in all crates */
 } MbVis;
-
-typedef enum MbSymKind {
-    MB_SYM_STRUCT = 0,
-    MB_SYM_ENUM,
-    MB_SYM_UNION,
-    MB_SYM_TYPE_ALIAS,
-    MB_SYM_TRAIT,
-    MB_SYM_FN,
-    MB_SYM_CONST,
-    MB_SYM_STATIC,
-    MB_SYM_MOD,
-    MB_SYM_MACRO,
-    MB_SYM_VARIANT
-} MbSymKind;
 
 /* =========================================================================
  * Use-Tree Registration Types

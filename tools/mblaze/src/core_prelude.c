@@ -182,7 +182,7 @@ bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
         out->crate_kind = MB_CRATE_STD;
         start += 5;
     } else {
-        out->crate_kind = MB_CRATE_NONE;
+        out->crate_kind = MB_CORE_CRATE_NONE;
     }
 
     /* Recompute last separator inside remaining slice after crate prefix */
@@ -217,7 +217,7 @@ bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
 
 static bool mb_crate_mask_allows(uint32_t crate_mask, MbCoreCrateKind crate_kind) {
     switch (crate_kind) {
-        case MB_CRATE_NONE:  return true;
+        case MB_CORE_CRATE_NONE: return true;
         case MB_CRATE_CORE:  return (crate_mask & MB_CRATE_MASK_CORE) != 0u;
         case MB_CRATE_ALLOC: return (crate_mask & MB_CRATE_MASK_ALLOC) != 0u;
         case MB_CRATE_STD:   return (crate_mask & MB_CRATE_MASK_STD) != 0u;
@@ -236,7 +236,7 @@ static bool mb_path_matches_entry(const MbCorePathParts *parts,
     }
 
     /* Bare item name (e.g. "Option", "Ordering", "Copy", "Iterator") */
-    if (parts->crate_kind == MB_CRATE_NONE && parts->module_len == 0u) {
+    if (parts->crate_kind == MB_CORE_CRATE_NONE && parts->module_len == 0u) {
         return true;
     }
 
@@ -246,7 +246,7 @@ static bool mb_path_matches_entry(const MbCorePathParts *parts,
     }
 
     /* Relative module path without crate prefix (e.g. "fmt::Error", "cmp::Ordering") */
-    if (parts->crate_kind == MB_CRATE_NONE) {
+    if (parts->crate_kind == MB_CORE_CRATE_NONE) {
         return mb_slice_eq_cstr(parts->module_ptr, parts->module_len, module_path) ||
                (alt_module_path != NULL &&
                 mb_slice_eq_cstr(parts->module_ptr, parts->module_len, alt_module_path));
@@ -1451,26 +1451,39 @@ const char *mb_core_vec_source(void) {
         "    }\n"
         "    pub const fn allocator(&self) -> &A { &self.alloc }\n"
         "    pub const fn capacity(&self) -> usize { self.cap }\n"
-        "    fn reserve_exact(&mut self, additional: usize) {\n"
-        "        let cap = self.len.checked_add(additional).unwrap();\n"
-        "        if cap <= self.cap { return; }\n"
-        "        let layout = core::alloc::Layout::array::<T>(cap).unwrap();\n"
+        "    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), core::alloc::AllocError> {\n"
+        "        if additional <= self.cap - self.len { return Ok(()); }\n"
+        "        let cap = match self.len.checked_add(additional) {\n"
+        "            Some(n) => n, None => return Err(core::alloc::AllocError),\n"
+        "        };\n"
+        "        let layout = match core::alloc::Layout::array::<T>(cap) {\n"
+        "            Ok(v) => v, Err(_) => return Err(core::alloc::AllocError),\n"
+        "        };\n"
         "        let block = if self.cap == 0 { self.alloc.allocate(layout) } else {\n"
-        "            let old = core::alloc::Layout::array::<T>(self.cap).unwrap();\n"
+        "            let old = match core::alloc::Layout::array::<T>(self.cap) {\n"
+        "                Ok(v) => v, Err(_) => return Err(core::alloc::AllocError),\n"
+        "            };\n"
         "            let ptr = unsafe { NonNull::new_unchecked(self.ptr.cast::<u8>()) };\n"
         "            unsafe { self.alloc.grow(ptr, old, layout) }\n"
         "        };\n"
         "        self.ptr = match block {\n"
         "            Ok(ptr) => ptr.cast::<T>().as_ptr(),\n"
-        "            Err(_) => __mb_panic(\"Vec allocation failed\"),\n"
+        "            Err(err) => return Err(err),\n"
         "        };\n"
         "        self.cap = cap;\n"
+        "        Ok(())\n"
         "    }\n"
-        "    fn reserve(&mut self, additional: usize) {\n"
-        "        if additional <= self.cap - self.len { return; }\n"
+        "    pub fn try_reserve(&mut self, additional: usize) -> Result<(), core::alloc::AllocError> {\n"
+        "        if additional <= self.cap - self.len { return Ok(()); }\n"
         "        let doubled = self.cap.checked_mul(2).unwrap_or(usize::MAX);\n"
         "        let additional = if doubled - self.len > additional { doubled - self.len } else { additional };\n"
-        "        self.reserve_exact(additional);\n"
+        "        self.try_reserve_exact(additional)\n"
+        "    }\n"
+        "    pub fn reserve_exact(&mut self, n: usize) {\n"
+        "        if self.try_reserve_exact(n).is_err() { __mb_panic(\"Vec allocation failed\"); }\n"
+        "    }\n"
+        "    pub fn reserve(&mut self, n: usize) {\n"
+        "        if self.try_reserve(n).is_err() { __mb_panic(\"Vec allocation failed\"); }\n"
         "    }\n"
         "    fn push(&mut self, value: T) {\n"
         "        self.reserve(1);\n"
@@ -1688,6 +1701,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "split_first_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<(&[T; N], &[T])>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_last_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<(&[T], &[T; N])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "chunks", MB_CORE_SELF_REF, 1u, 1u, false, false, "Chunks<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "chunk_by", MB_CORE_SELF_REF, 1u, 1u, false, false, "ChunkBy<T, P>",
@@ -1739,6 +1754,14 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "split_last_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut T, &mut [T])>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "first_chunk_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<&mut [T; N]>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "last_chunk_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<&mut [T; N]>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_first_chunk_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut [T; N], &mut [T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_last_chunk_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut [T], &mut [T; N])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "split_at_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "(&mut [T], &mut [T])",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "chunks_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "ChunksMut<T>",
@@ -1763,6 +1786,10 @@ static const MbCoreMethodInfo k_core_methods[] = {
       "mb_slice_sort_unstable(({r}).ptr, ({r}).len, sizeof(*({r}).ptr), ({0}), NULL)", NULL },
     { MB_RECV_MUT_SLICE, "sort_unstable_by_key", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_sort_unstable", NULL, NULL },
+    { MB_RECV_SLICE, "is_sorted", MB_CORE_SELF_REF, 0u, 0u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "is_sorted_by", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "is_sorted_by_key", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "reverse", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "()",
@@ -1830,6 +1857,10 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_STR, "is_char_boundary", MB_CORE_SELF_REF, 1u, 1u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_is_char_boundary",
       "mb_str_is_char_boundary(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "floor_char_boundary", MB_CORE_SELF_REF, 1u, 1u, false, true, "usize",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "ceil_char_boundary", MB_CORE_SELF_REF, 1u, 1u, false, true, "usize",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_STR, "get", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<&str>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_STR, "parse", MB_CORE_SELF_REF, 0u, 0u, false, false, "Result<F, F::Err>",
@@ -2218,16 +2249,17 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_INT, "max", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
       MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) > ({0}) ? ({r}) : ({0}))", "u64" },
     { MB_RECV_INT, "clamp", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "Self",
-      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
-      "(({r}) < ({0}) ? ({0}) : (({r}) > ({1}) ? ({1}) : ({r})))", "u64" },
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_clamp_{ty}",
+      "mb_clamp_{ty}(({r}), ({0}), ({1}))", "u64" },
     { MB_RECV_INT, "cmp", MB_CORE_SELF_REF, 1u, 1u, false, false, "Ordering",
       MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
       "(({r}) < ({0}) ? MB_ORD_LESS : (({r}) > ({0}) ? MB_ORD_GREATER : MB_ORD_EQUAL))", "u64" },
     { MB_RECV_INT, "abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
-      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) < 0 ? -({r}) : ({r}))", "i64" },
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_abs_diff_{ty}",
+      "mb_bits_u{width}_to_{ty}(mb_abs_diff_{ty}(({r}), 0))", "i64" },
     { MB_RECV_INT, "abs_diff", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "UnsignedSelf",
-      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
-      "(({r}) >= ({0}) ? (({r}) - ({0})) : (({0}) - ({r})))", "u64" },
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_abs_diff_{ty}",
+      "mb_abs_diff_{ty}(({r}), ({0}))", "u64" },
     { MB_RECV_INT, "signum", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL,
       "(({r}) > 0 ? 1 : (({r}) < 0 ? -1 : 0))", "i64" },
@@ -2306,13 +2338,11 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_abs",
       "mb_{ty}_abs({r})", "f64" },
     { MB_RECV_FLOAT, "floor", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
-      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_floor",
-      "mb_{ty}_floor({r})", "f64" },
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_f64_floor", "mb_f64_floor({r})", "f64" },
     { MB_RECV_FLOAT, "ceil", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
       MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "ceil", "ceil({r})", "f64" },
     { MB_RECV_FLOAT, "round", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
-      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_round",
-      "mb_{ty}_round({r})", "f64" },
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_f64_round", "mb_f64_round({r})", "f64" },
     { MB_RECV_FLOAT, "sqrt", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
       MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "sqrt", "sqrt({r})", "f64" },
     { MB_RECV_FLOAT, "ln", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
@@ -2326,8 +2356,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_max",
       "mb_{ty}_max(({r}), ({0}))", "f64" },
     { MB_RECV_FLOAT, "clamp", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "Self",
-      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_min",
-      "mb_{ty}_min(mb_{ty}_max(({r}), ({0})), ({1}))", "f64" },
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_clamp_{ty}",
+      "mb_clamp_{ty}(({r}), ({0}), ({1}))", "f64" },
     { MB_RECV_FLOAT, "to_le_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_{ty}_to_bits", NULL, "f64" },
     { MB_RECV_FLOAT, "from_le_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
@@ -2421,9 +2451,11 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
       "((void *)((uint8_t *)({r}) - (size_t)({0})))", NULL },
     { MB_RECV_PTR, "wrapping_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
-      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (size_t)({0}))", NULL },
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "(({cty} *)((uintptr_t)({r}) + (uintptr_t)({0}) * sizeof(*({r}))))", NULL },
     { MB_RECV_PTR, "wrapping_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
-      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) - (size_t)({0}))", NULL },
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "(({cty} *)((uintptr_t)({r}) - (uintptr_t)({0}) * sizeof(*({r}))))", NULL },
     { MB_RECV_PTR, "cast", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*const U",
       MB_LOWER_CAST, MB_HDR_NONE, NULL, "(({cty} *)({r}))", NULL },
     { MB_RECV_PTR, "cast_const", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*const T",
@@ -2593,6 +2625,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_nand",
       "mb_atomic_{ty}_fetch_nand(&({r}), ({0}), ({1}))", "u32" },
     { MB_RECV_ATOMIC, "fetch_update", MB_CORE_SELF_REF, 3u, 3u, false, false, "Result<T, T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_ATOMICS, NULL, NULL, "u32" },
+    { MB_RECV_ATOMIC, "try_update", MB_CORE_SELF_REF, 3u, 3u, false, false, "Result<T, T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_ATOMICS, NULL, NULL, "u32" },
 
     /* =========================== Cell / UnsafeCell / RefCell =========================== */
@@ -2888,6 +2922,10 @@ size_t mb_core_emit_method_call(const MbCoreMethodInfo *method,
     }
 
     tpl = method->c99_template;
+    if (method->recv == MB_RECV_INT && method->name != NULL && strcmp(method->name, "abs") == 0 &&
+        ctx->type_suffix != NULL && strcmp(ctx->type_suffix, "i128") == 0) {
+        tpl = "mb_i128_abs(({r}))";
+    }
     p = tpl;
     while (*p != '\0') {
         if (*p == '{') {
@@ -2907,12 +2945,15 @@ size_t mb_core_emit_method_call(const MbCoreMethodInfo *method,
                     out_buf[0] = '\0';
                     return 0u;
                 }
-            } else if (mb_slice_eq_cstr(tok, tok_len, "ty")) {
+            } else if (mb_slice_eq_cstr(tok, tok_len, "ty") ||
+                       mb_slice_eq_cstr(tok, tok_len, "width")) {
                 const char *ty = (ctx->type_suffix != NULL && ctx->type_suffix[0] != '\0')
                                      ? ctx->type_suffix
                                      : (method->default_type_suffix != NULL
                                             ? method->default_type_suffix
                                             : "u64");
+                /* The bit conversion for abs takes u8..u64 or usize. */
+                if (mb_slice_eq_cstr(tok, tok_len, "width")) { ty += 1; }
                 if (!mb_emit_append_cstr(out_buf, out_cap, &pos, ty)) {
                     out_buf[0] = '\0';
                     return 0u;

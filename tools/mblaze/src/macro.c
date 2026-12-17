@@ -489,6 +489,7 @@ static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char
             *pos_io = p + 2u;
             MbTargetCfg cfg = mb_target_cfg_host();
             if (mb_str_eq_cstr(name, "target_pointer_width")) { return mb_str_eq_cstr(val, cfg.target_pointer_width); }
+            if (mb_str_eq_cstr(name, "target_has_atomic")) { return mb_target_has_atomic(&cfg, val.ptr, val.len); }
             if (mb_str_eq_cstr(name, "target_endian")) { return mb_str_eq_cstr(val, cfg.target_endian); }
             if (mb_str_eq_cstr(name, "target_os")) { return mb_str_eq_cstr(val, cfg.target_os); }
             if (mb_str_eq_cstr(name, "target_arch")) { return mb_str_eq_cstr(val, arch); }
@@ -819,7 +820,9 @@ static bool match_fragment(
     size_t *out_end
 ) {
     size_t p = *arg_pos_io;
-    if (p >= arg_len) {
+    /* Private visibility may consume no tokens, including at the end of a group. */
+    bool vis = mb_str_eq_cstr(frag, "vis");
+    if (p > arg_len || (p == arg_len && !vis)) {
         return false;
     }
     *out_start = p;
@@ -878,8 +881,8 @@ static bool match_fragment(
         }
         return false;
     }
-    if (mb_str_eq_cstr(frag, "vis")) {
-        if (args[p].kind == MB_TOK_KW_PUB) {
+    if (vis) {
+        if (p < arg_len && args[p].kind == MB_TOK_KW_PUB) {
             p += 1u;
             if (p < arg_len && args[p].kind == MB_TOK_LPAREN) {
                 size_t cl = find_matching_delim(args, arg_len, p);
@@ -947,14 +950,19 @@ static bool match_fragment(
         *arg_pos_io = p;
         return true;
     }
-    if (mb_str_eq_cstr(frag, "expr") || mb_str_eq_cstr(frag, "pat") ||
+    bool pat_param = mb_str_eq_cstr(frag, "pat_param");
+    if (mb_str_eq_cstr(frag, "expr") || mb_str_eq_cstr(frag, "pat") || pat_param ||
         mb_str_eq_cstr(frag, "meta") || mb_str_eq_cstr(frag, "stmt")) {
+        size_t angle = 0u;
         while (p < arg_len) {
             MbTokKind k = args[p].kind;
-            if (has_follow && k == follow_kind) {
+            if (angle == 0u && has_follow && k == follow_kind) {
                 break;
             }
-            if (k == MB_TOK_COMMA || k == MB_TOK_SEMI || k == MB_TOK_FATARROW ||
+            if (angle == 0u && pat_param && (k == MB_TOK_PIPE || k == MB_TOK_OROR)) {
+                break;
+            }
+            if ((angle == 0u && k == MB_TOK_COMMA) || k == MB_TOK_SEMI || k == MB_TOK_FATARROW ||
                 k == MB_TOK_RPAREN || k == MB_TOK_RBRACKET || k == MB_TOK_RBRACE) {
                 break;
             }
@@ -964,9 +972,19 @@ static bool match_fragment(
                 p = cl + 1u;
                 continue;
             }
+            /* Commas inside ::<T, U> belong to the captured expression. */
+            if ((k == MB_TOK_LT || k == MB_TOK_SHL) && (angle != 0u ||
+                (p > *out_start && args[p - 1u].kind == MB_TOK_COLONCOLON))) {
+                /* The lexer joins the two opens in ::<<T as Trait>::Item, U>. */
+                angle += k == MB_TOK_SHL ? 2u : 1u;
+            } else if (angle != 0u && k == MB_TOK_GT) {
+                angle -= 1u;
+            } else if (angle != 0u && k == MB_TOK_SHR) {
+                angle = angle > 1u ? angle - 2u : 0u;
+            }
             p += 1u;
         }
-        if (p == *out_start) { return false; }
+        if (p == *out_start || angle != 0u) { return false; }
         *out_end = p;
         *arg_pos_io = p;
         return true;
@@ -1010,13 +1028,15 @@ static bool compound_expr_capture(const MbToken *t, size_t n) {
             in_header = true;
         } else if (in_header) {
             continue;
-        } else if (k == MB_TOK_LT && i > 0u && t[i - 1u].kind == MB_TOK_COLONCOLON) {
+        } else if ((k == MB_TOK_LT || k == MB_TOK_SHL) &&
+                   i > 0u && t[i - 1u].kind == MB_TOK_COLONCOLON) {
             /* A turbofish on a path or method is not a comparison. */
-            size_t depth = 1u;
+            size_t depth = k == MB_TOK_SHL ? 2u : 1u;
             while (depth > 0u && i + 1u < n) {
                 k = t[++i].kind;
                 if (is_open_delim(k)) { i = find_matching_delim(t, n, i); }
                 else if (k == MB_TOK_LT) { ++depth; }
+                else if (k == MB_TOK_SHL) { depth += 2u; }
                 else if (k == MB_TOK_GT) { --depth; }
                 else if (k == MB_TOK_SHR) { depth = depth > 1u ? depth - 2u : 0u; }
             }
@@ -1036,9 +1056,15 @@ static bool match_pat_seq(
     const MbToken *args,
     size_t arg_len,
     size_t *arg_pos_io,
-    MbMacroBindings *binds
+    MbMacroBindings *binds,
+    uint32_t depth,
+    bool *depth_exceeded
 ) {
     size_t pi = 0u;
+    if (depth > MB_MACRO_MAX_DEPTH) {
+        *depth_exceeded = true;
+        return false;
+    }
     while (pi < pat_len) {
         if (pat[pi].kind == MB_TOK_DOLLAR && pi + 1u < pat_len) {
             /* Repetition: $( ... ) [sep] (* | + | ?) */
@@ -1105,8 +1131,10 @@ static bool match_pat_seq(
                         *arg_pos_io += 1u;
                     }
                     bind_init(&sub_b);
-                    if (!match_pat_seq(pat + sub_start, sub_len, args, arg_len, arg_pos_io, &sub_b)) {
+                    if (!match_pat_seq(pat + sub_start, sub_len, args, arg_len, arg_pos_io,
+                                       &sub_b, depth + 1u, depth_exceeded)) {
                         bind_free(&sub_b);
+                        if (*depth_exceeded) { return false; }
                         *arg_pos_io = save_arg;
                         break;
                     }
@@ -1166,7 +1194,8 @@ static bool match_pat_seq(
             arg_cl = find_matching_delim(args, arg_len, *arg_pos_io);
             if (arg_cl >= arg_len) { return false; }
             inner_pos = *arg_pos_io + 1u;
-            if (!match_pat_seq(pat + pi + 1u, pat_cl - (pi + 1u), args, arg_cl, &inner_pos, binds)) {
+            if (!match_pat_seq(pat + pi + 1u, pat_cl - (pi + 1u), args, arg_cl,
+                               &inner_pos, binds, depth + 1u, depth_exceeded)) {
                 return false;
             }
             if (inner_pos != arg_cl) {
@@ -2577,9 +2606,10 @@ static bool expand_tokens_rec(
                             for (a = 0u; a < def->arm_count; a += 1u) {
                                 MbMacroBindings binds;
                                 size_t arg_pos = 0u;
+                                bool depth_exceeded = false;
                                 bind_init(&binds);
                                 if (match_pat_seq(def->arms[a].pat, def->arms[a].pat_len,
-                                                  arg_toks, arg_n, &arg_pos, &binds) &&
+                                                  arg_toks, arg_n, &arg_pos, &binds, 0u, &depth_exceeded) &&
                                     arg_pos == arg_n) {
                                     MbTokVec exp;
                                     MbSubstContext ctx;
@@ -2626,6 +2656,12 @@ static bool expand_tokens_rec(
                                     break;
                                 }
                                 bind_free(&binds);
+                                if (depth_exceeded) {
+                                    m_diag_report(err_out, filename, &toks[i].span,
+                                                  "macro pattern nesting limit (%u) exceeded",
+                                                  MB_MACRO_MAX_DEPTH);
+                                    return false;
+                                }
                             }
                             if (!matched) {
                                 /* A negative precision would read past the token slice.
