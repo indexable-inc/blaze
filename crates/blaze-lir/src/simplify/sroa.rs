@@ -77,12 +77,11 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
     // ordering cut, even for a barrier without a slot operand. A suspend
     // also refreshes entry parameters: forwarding a stored parameter into
     // the resume block would read the next poll's value. Wait for splitting.
-    if view.slots.is_empty() || (0..view.len()).any(|at| {
+    if view.slots.is_empty() || view.has_suspend() || (0..view.len()).any(|at| {
         use crate::flags::FlagClass;
-        view.op(at) == Op::Suspend
-            // Splitting a frozen load or moving it through an edge can turn
-            // unspecified bytes into ordinary operands before the freeze.
-            || (view.op(at) == Op::Freeze && super::dce::frozen_load(&view, at).is_some())
+        // Splitting a frozen load or moving it through an edge can turn
+        // unspecified bytes into ordinary operands before the freeze.
+        (view.op(at) == Op::Freeze && super::dce::frozen_load(&view, at).is_some())
             || matches!(view.op(at).info().flags, FlagClass::Atomic | FlagClass::Cmpxchg | FlagClass::Fence)
             || view.flags(at).contains(Flags::VOLATILE)
     }) {

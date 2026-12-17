@@ -328,7 +328,7 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     let unchanged = || ModIvOutput { func: view.to_func_in(alloc), stats: ModIvStats::default() };
     // Poll arguments are rebound on resume. A pre-suspend guard or remainder
     // cannot establish a recurrence for the next poll's divisor.
-    if !view.ops.contains(&Op::Urem.to_byte()) || view.ops.contains(&Op::Suspend.to_byte()) {
+    if !view.ops.contains(&Op::Urem.to_byte()) || view.has_suspend() {
         return Ok(unchanged());
     }
     let arena = blaze_own::Erased::new(alloc);

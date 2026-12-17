@@ -476,6 +476,10 @@ fn jcc_cond(mnemonic: &[u8]) -> Option<Cc> {
         Some(Cc::O)
     } else if is("jno") {
         Some(Cc::No)
+    } else if is("jp") || is("jpe") {
+        Some(Cc::P)
+    } else if is("jnp") || is("jpo") {
+        Some(Cc::Np)
     } else {
         None
     }
@@ -521,23 +525,19 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 
 /// One statement, its comments gone.
 fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
-    // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
+    // A colon ends a local numeric label even when the next token is adjacent.
     let mut stmt = stmt.trim_ascii();
     let (mnemonic, rest) = loop {
         if stmt.is_empty() {
             return Ok(());
         }
-        let mut words = stmt.splitn(2, u8::is_ascii_whitespace);
-        let first = words.next().ok_or("missing x86-64 mnemonic")?;
-        stmt = words.next().unwrap_or_default().trim_ascii_start();
-        let label = if let Some(digits) = first.strip_suffix(b":") {
-            digits
-        } else if let Some(tail) = stmt.strip_prefix(b":") {
-            stmt = tail.trim_ascii_start();
-            first
-        } else {
-            break (first, stmt);
+        let end = stmt.iter().position(|&b| b == b':' || b.is_ascii_whitespace()).unwrap_or(stmt.len());
+        let (label, rest) = stmt.split_at_checked(end).ok_or("invalid x86-64 token boundary")?;
+        let rest = rest.trim_ascii_start();
+        let Some(tail) = rest.strip_prefix(b":") else {
+            break (label, rest);
         };
+        stmt = tail.trim_ascii_start();
         if label.is_empty() || !label.iter().all(u8::is_ascii_digit) {
             return Err("a non-numeric label in an x86-64 `asm!` template");
         }
@@ -1024,6 +1024,17 @@ mod tests {
 
     #[test]
     fn interleaved_and_repeated_numeric_labels() {
+        for (text, opcode) in [
+            ("2:nop; jp 2b", 0x8a_u8),
+            ("2:nop; jpe 2b", 0x8a),
+            ("2:nop; jnp 2b", 0x8b),
+            ("2:nop; jpo 2b", 0x8b),
+        ] {
+            assert_eq!(
+                must_ok(bytes(text)).as_slice(),
+                &[0x90, 0x0f, opcode, 0xf9, 0xff, 0xff, 0xff],
+            );
+        }
         assert_eq!(must_ok(bytes("  2 :\t3: 4 :nop  ; jmp 2b")).as_slice(),
             must_ok(bytes("2: nop; jmp 2b")).as_slice());
         let code = must_ok(bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b"));

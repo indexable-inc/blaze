@@ -1804,6 +1804,10 @@ fn balance_select_chains<A: Allocator + Copy>(
     mut cur: Func<A>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    // Comparisons of the same entry parameter can read different values on successive polls.
+    if cur.view().has_suspend() {
+        return Ok(cur);
+    }
     for _ in 0..MAX_SELECT_BALANCE_ITERS {
         if !has_select_chain_candidate(&cur.view()) {
             break;
@@ -1825,6 +1829,7 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
     opts: IfConvOpts<'_>,
     alloc: A,
 ) -> Result<IfConvOutput<A>, SimplifyError> {
+    crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let mut cur = view.to_func_in(alloc);
     let mut stats = IfConvStats::default();
     let wave_allocator = blaze_own::Erased::new(alloc);
@@ -1902,6 +1907,16 @@ mod tests {
         simplify::defined_param,
         tests::must_ok,
     };
+
+    #[test]
+    fn if_convert_rejects_invalid_input_even_with_zero_rounds() {
+        let mut malformed = build_six_op_diamond();
+        let empty = Func::new_in(malformed.head, TestHeap);
+        malformed.flags.clear();
+        for view in [empty.view(), malformed.view()] {
+            assert!(matches!(if_convert(view, 0, TestHeap), Err(super::SimplifyError::Verify(_))));
+        }
+    }
 
     #[test]
     fn if_convert_keeps_not_of_uninit_in_conditional_arm() {
@@ -2597,6 +2612,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn balance_select_chain_keeps_the_saved_comparison_across_suspend() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C, Variadic::No,
+            &[Param::of(Ty::PTR), defined_param(Ty::I32)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let x = b.param(Ty::I32);
+        let zero = b.iconst(Ty::I32, 0);
+        let c1 = b.icmp(IntCond::Eq, x, zero);
+        b.suspend(0, resume, cancel, &[zero]);
+        b.begin(resume);
+        let one = b.iconst(Ty::I32, 1);
+        let c2 = b.icmp(IntCond::Eq, x, one);
+        let c3 = b.icmp(IntCond::Ult, x, one);
+        let [a, mid, c, d] = [10, 20, 30, 40].map(|k| b.iconst(Ty::I32, k));
+        let s3 = b.select(Flags::NONE, c3, c, d);
+        let s2 = b.select(Flags::NONE, c2, mid, s3);
+        let s1 = b.select(Flags::NONE, c1, a, s2);
+        b.ret(&[s1]);
+        b.begin(cancel);
+        b.cancelled();
+        let input = must_ok(b.finish_checked());
+
+        // With x=0 then x=1, saved c1 selects 10. Moving c3 to the root would select 20.
+        let out = must_ok(if_convert(input.view(), 4, TestHeap));
+        assert_eq!(out.func.view(), input.view());
     }
 
     #[test]

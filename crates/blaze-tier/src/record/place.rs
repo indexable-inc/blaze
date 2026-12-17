@@ -17,13 +17,17 @@
 //! Pure: it writes the bytes the caller hands it and nothing else; the caller does the cache
 //! maintenance and the word's release store, as for `bzcode01`.
 
-use blaze_code::a64::{ADD64, ADRP, B_OR_BL, BL, BLR, LDR64, LDST_UIMM, Reg, adrp, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{
+    ADD64, ADR, ADRP, B_OR_BL, BL, BLR, LDR64, LDST_UIMM, MOVK64, MOVN64, MOVZ64, NOP,
+    adrp, expect, ldr_lo12, read32, write32,
+};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{OWN_CODE, OWN_RELRO, PositionPart, Space, Symbol, Target};
 
 use super::form::RecordView;
 use super::RelocKind;
+use crate::CallClobbers;
 
 
 /// [`place_resolved`] of a record with no source-position slot: one with any is refused naming
@@ -113,9 +117,25 @@ pub fn place_resolved(
     // Defer each GOT page until its first load chooses the word. A register
     // has only one current page, so repeated loads cost constant time each.
     let mut pages = [Got::Empty; 31];
+    let mut scan_from: Option<usize> = None;
     for i in 0..view.relocs() {
         let r = view.reloc(i);
         let off = u64::from(r.at);
+        // Code relocations are aligned and ordered. Relro offsets belong to
+        // another section and must never advance the instruction cursor.
+        if !r.in_relro && (scan_from.is_some() || r.kind == RelocKind::GotPage21) {
+            let end = usize::try_from(r.at).map_err(|_| unpaired(symbol, off))?;
+            if let Some(start) = scan_from {
+                let gap = view.code().get(start..end).ok_or_else(|| unpaired(symbol, off))?;
+                // A position patch can change the instruction's destinations.
+                if !values.is_empty() && code.get(start..end) != Some(gap) {
+                    Got::invalidate_all(&mut pages, symbol)?;
+                } else {
+                    Got::scan(&mut pages, gap, symbol, off)?;
+                }
+            }
+            scan_from = Some(end.checked_add(4).ok_or_else(|| unpaired(symbol, off))?);
+        }
         let resolve = |words: &mut dyn Words| address(view, words, at, r.target, r.addend, off, symbol);
         match r.kind {
             RelocKind::Page21 => {
@@ -128,17 +148,19 @@ pub fn place_resolved(
                 let inst = read32(code, off);
                 let to = resolve(words)?;
                 let patched = page_offset(inst, scale, to, off, symbol)?;
-                // ADD and integer loads (including sign-extending loads) write
-                // Rd/Rt. Stores and SIMD accesses leave the GPR untouched.
-                if inst & ADD64.0 == ADD64.1 || (inst & (1 << 26) == 0 && (inst >> 22) & 3 != 0) {
+                if inst & ADD64.0 == ADD64.1 || loads_gpr(inst) {
                     Got::clobber(&mut pages, inst & 31, symbol)?;
                 }
                 write32(code, off, patched);
             }
             RelocKind::Branch26 => {
                 let inst = expect(code, off, B_OR_BL, symbol, "b or bl")?;
-                if inst & BL.0 == BL.1 {
-                    Got::clobber(&mut pages, Reg::LR.number(), symbol)?;
+                if scan_from.is_some() {
+                    if inst & BL.0 == BL.1 {
+                        Got::call(&mut pages, symbol)?;
+                    } else {
+                        Got::invalidate_all(&mut pages, symbol)?;
+                    }
                 }
                 let to = resolve(words)?;
                 let delta = i128::from(to) - i128::from(at.code + off);
@@ -180,9 +202,8 @@ pub fn place_resolved(
                 // Read the base first. A load back into its own base consumes
                 // the page, and a different destination can kill another page.
                 Got::clobber(&mut pages, inst & 31, symbol)?;
-                if call {
-                    Got::clobber(&mut pages, Reg::LR.number(), symbol)?;
-                }
+                // The gap scan observes the BLR itself before the next code
+                // relocation, just like a BLR without a relocated load.
                 write32(code, off, ldr_lo12(inst, word));
             }
             RelocKind::Abs64 => {
@@ -338,6 +359,12 @@ fn access_log2(inst: u32) -> Option<u32> {
     }
 }
 
+/// For a validated unsigned-offset access, only integer loads (including
+/// sign-extending loads) write Rt. Stores and SIMD accesses preserve GPRs.
+fn loads_gpr(inst: u32) -> bool {
+    inst & (1 << 26) == 0 && (inst >> 22) & 3 != 0
+}
+
 /// Whether the `ldr` at `ldr_at` loads x16 or x17 and the next instruction is `blr` of it.
 /// Public for blaze-export optimized.rs, which relaxes exactly these GOT pairs into `bl`.
 pub fn calls(code: &[u8], ldr_at: u32) -> bool {
@@ -359,6 +386,46 @@ enum Got {
 }
 
 impl Got {
+    /// Only carry a page through instructions whose GPR writes are known.
+    /// A branch without a return edge or an unknown encoding ends every page.
+    fn scan(pages: &mut [Got; 31], gap: &[u8], symbol: Symbol, off: u64) -> Result<(), PlaceError> {
+        for bytes in gap.chunks(4) {
+            let word = bytes.try_into().map_err(|_| unpaired(symbol, off))?;
+            let inst = u32::from_le_bytes(word);
+            if inst & BL.0 == BL.1 || inst & BLR.0 == BLR.1 {
+                Self::call(pages, symbol)?;
+            } else if inst & LDST_UIMM.0 == LDST_UIMM.1 && access_log2(inst).is_some() {
+                if loads_gpr(inst) {
+                    Self::clobber(pages, inst & 31, symbol)?;
+                }
+            } else if [ADR, ADRP, ADD64, MOVZ64, MOVK64, MOVN64]
+                .into_iter().any(|(mask, opcode)| inst & mask == opcode)
+            {
+                Self::clobber(pages, inst & 31, symbol)?;
+            } else if inst != NOP {
+                return Self::invalidate_all(pages, symbol);
+            }
+        }
+        Ok(())
+    }
+
+    fn call(pages: &mut [Got; 31], symbol: Symbol) -> Result<(), PlaceError> {
+        for reg in 0u8..31 {
+            if CallClobbers::C_ABI_ARM64.clobbers_gpr(reg) {
+                Self::clobber(pages, u32::from(reg), symbol)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_all(pages: &mut [Got; 31], symbol: Symbol) -> Result<(), PlaceError> {
+        for page in pages {
+            page.finish(symbol)?;
+            *page = Got::Empty;
+        }
+        Ok(())
+    }
+
     fn clobber(pages: &mut [Got; 31], register: u32, symbol: Symbol) -> Result<(), PlaceError> {
         let rd = usize::try_from(register).map_err(|_| ImageError::OutOfReach {
             symbol, at: u64::from(register), what: "GOT register index",

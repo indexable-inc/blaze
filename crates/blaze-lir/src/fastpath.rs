@@ -955,7 +955,7 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
             | Conv::GpuKernel | Conv::GpuDevice) | None => return Ok(None),
     }
     // Suspension changes the identity of the frame the coroutine pass owns.
-    if view.ops.contains(&Op::Suspend.to_byte()) || view.ops.contains(&Op::Cancelled.to_byte()) {
+    if view.has_suspend() || view.ops.contains(&Op::Cancelled.to_byte()) {
         return Ok(None);
     }
     // The two halves would own distinct copies of each local allocation.

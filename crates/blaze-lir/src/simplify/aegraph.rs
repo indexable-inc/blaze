@@ -1743,7 +1743,7 @@ pub(super) fn unstable_values(view: &View<'_>) -> bool {
         });
         found
     });
-    unstable || view.ops.contains(&Op::Suspend.to_byte())
+    unstable || view.has_suspend()
 }
 
 /// Runs the single-pass Cranelift-style Acyclic E-Graph optimizer on `view`.

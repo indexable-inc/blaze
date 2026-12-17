@@ -1573,8 +1573,14 @@ fn format_vec_alu<W: fmt::Write>(
             write_reg(func, rn, RegView::V, out)?;
             write!(out, ".{}[0]", vec_elem_str(elem_size))
         }
-        VecAluOp::Sdot => format_vec_bin(func, "sdot", dst, rn, rm, "16b", out),
-        VecAluOp::Udot => format_vec_bin(func, "udot", dst, rn, rm, "16b", out),
+        VecAluOp::Sdot | VecAluOp::Udot => {
+            out.write_str(if matches!(vec_op, VecAluOp::Sdot) { "sdot " } else { "udot " })?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "16b", out)?;
+            out.write_str(", ")?;
+            write_opt_vec_reg(func, rm, "16b", out)
+        }
         VecAluOp::Fcvtl4h => {
             out.write_str("fcvtl ")?;
             write_vec_reg(func, dst, "4s", out)?;

@@ -8,7 +8,7 @@ use blaze_sim::{
 
 use crate::guarded::{GuardedVec, guard};
 use crate::plan::{
-    Address, Asked, Basis, Config, Effect, Exit, FailFast, Filter, Ignored, Kept, Last, Missed,
+    Address, Asked, Basis, Config, Effect, Exit, FailFast, Failure, Filter, Ignored, Kept, Last, Missed,
     Outcome, Plan, Ran, ShouldPanic, UnifiedAsked, UnifiedKept,
 };
 use crate::postings::{Ask, FnName, Postings, encode};
@@ -16,8 +16,8 @@ use crate::property::{Property, PropertyConfig, sim_check_plan};
 use crate::suite::{Tests, Verdict};
 use crate::test_support::{must_ok, must_some};
 use crate::{
-    CodeId, FaultSweepPlan, Nanos, TestId, TestSignatureFacts, UnifiedDispatch, UnifiedTestKind,
-    classify_test_entry,
+    CodeId, FaultSweepPlan, Nanos, TestId, TestSignatureFacts, UnifiedDispatch,
+    UnifiedSimRejection, UnifiedSimSummary, UnifiedTestKind, classify_test_entry,
 };
 
 const UNIT: TestSignatureFacts = TestSignatureFacts::UNIT;
@@ -230,7 +230,8 @@ fn simulation_dispatch_requires_recovery_for_each_error_variant() {
 }
 
 #[test]
-fn unified_pass_requires_the_same_recovery_policy() {
+fn unified_pass_requires_the_same_test_and_recovery_policy() {
+    const TEST_B: TestId = TestId([2; 32]);
     let alloc = heap().alloc();
     let config = Config {
         width: 1, deadline: Nanos(100), run_all: false, ignored: Ignored::Skip, benches: false,
@@ -254,27 +255,109 @@ fn unified_pass_requires_the_same_recovery_policy() {
     assert_eq!(out.as_slice(), &[
         Effect::Report { test: TEST, outcome: Outcome::Cached(Basis::Unchanged) },
     ]);
+    assert_eq!(same.sim_run(TEST), None);
 
-    out.clear();
     let strict = UnifiedAsked { dispatch: relaxed.with_require_full_recovery(true), ..asked };
-    let mut changed = must_ok(Plan::new(config, alloc), "changed policy");
-    must_ok(
-        changed.decide_unified(&[strict], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out),
-        "stricter recovery",
-    );
-    assert_eq!(out.as_slice(), &[Effect::Start { test: TEST, deadline: config.deadline }]);
+    let plan = must_some(sim_check_plan(strict.dispatch), "strict sweep").with_cases(3);
+    let errors = ErrorVariantSet::new(FaultSiteId::new(1), "write", [0, 1, 2]);
+    let sweep = |recovered: usize| {
+        let result = run_unified_sim_with_recovery(plan, &errors, |tape, injected, recovery| {
+            assert!(tape.index(2, "worker") < 2);
+            if injected.is_some_and(|(slot, _)| slot < recovered) {
+                recovery.mark_recovered();
+            }
+        });
+        must_ok(result, "sweep report")
+    };
+    let other = UnifiedAsked {
+        dispatch: UnifiedDispatch::from_facts(TEST_B, strict.dispatch.facts()),
+        path: "other",
+        ..strict
+    };
+    // Start TEST second so its passing evidence is stale for a single-entry plan.
     out.clear();
+    let mut source = must_ok(Plan::new(Config { width: 2, ..config }, alloc), "two sweeps");
+    must_ok(
+        source.decide_unified(&[other, strict], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out),
+        "start both sweeps",
+    );
+    assert_eq!(out.as_slice(), &[Effect::Start { test: TEST_B, deadline: config.deadline }, START]);
+    let source_run = must_some(source.sim_run(TEST), "second sweep");
+    let full = source_run.complete_with_report(&sweep(3));
+    assert_eq!(full.check_run(source_run), Ok(()));
+    let summary = UnifiedSimSummary {
+        error_union_variants: 3,
+        shrink_runs: strict.dispatch.shrink_runs(),
+        require_full_recovery: true,
+        passed: true,
+        all_variants_injected: true,
+        all_variants_recovered: true,
+    };
+    assert_eq!(source_run.complete_with_summary(summary).check_run(source_run), Ok(()));
     let ran = Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 };
-    must_ok(changed.ended(TEST, ran, Nanos(1), &mut out), "finish strict run");
-    assert_eq!(out.as_slice(), &[
-        Effect::File { test: TEST },
-        Effect::Report { test: TEST, outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) } },
-    ]);
+    use UnifiedSimRejection::{
+        IncompleteCoverage, IncompleteRecovery, MissingEvidence, StaleRun, SweepFailed, WrongDispatch,
+        WrongTest,
+    };
+    for (entry, rejection) in [
+        (strict, Some(MissingEvidence)),
+        (other, Some(WrongTest)),
+        (UnifiedAsked { dispatch: STRICT, ..strict }, Some(WrongDispatch)),
+        (strict, Some(StaleRun)),
+        (strict, Some(WrongDispatch)),
+        (strict, Some(IncompleteCoverage)),
+        (strict, Some(SweepFailed)),
+        (strict, Some(IncompleteRecovery)),
+        (strict, None),
+    ] {
+        let test = entry.dispatch.test();
+        out.clear();
+        let mut changed = must_ok(Plan::new(config, alloc), "changed policy");
+        must_ok(
+            changed.decide_unified(&[entry], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out),
+            "stricter recovery",
+        );
+        assert_eq!(out.as_slice(), &[Effect::Start { test, deadline: config.deadline }]);
+        let run = must_some(changed.sim_run(test), "running sweep");
+        assert_eq!(changed.sim_rejection(test), None);
+        let evidence = match rejection {
+            Some(MissingEvidence) => None,
+            Some(WrongTest | StaleRun) => Some(full),
+            Some(WrongDispatch) if entry.dispatch == STRICT => Some(full),
+            Some(WrongDispatch) => Some(run.complete_with_summary(UnifiedSimSummary {
+                require_full_recovery: false, ..summary
+            })),
+            Some(IncompleteCoverage) => Some(run.complete_with_summary(UnifiedSimSummary {
+                all_variants_injected: false, ..summary
+            })),
+            Some(SweepFailed) => Some(run.complete_with_summary(UnifiedSimSummary {
+                passed: false, ..summary
+            })),
+            Some(IncompleteRecovery) => Some(run.complete_with_report(&sweep(2))),
+            None => Some(run.complete_with_report(&sweep(3))),
+        };
+        out.clear();
+        must_ok(changed.ended_unified(test, ran, evidence, Nanos(1), &mut out), "finish strict run");
+        assert_eq!(changed.sim_run(test), None);
+        assert_eq!(changed.sim_rejection(test), rejection);
+        if rejection.is_some() {
+            assert_eq!(out.as_slice(), &[Effect::Report {
+                test,
+                outcome: Outcome::Failed { ran: Missed::NoRecord, why: Failure::NoReport { code: 0 } },
+            }]);
+        } else {
+            assert_eq!(out.as_slice(), &[
+                Effect::File { test },
+                Effect::Report { test, outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) } },
+            ]);
+        }
+    }
 }
 
 const STRICT: UnifiedDispatch = UnifiedDispatch::from_facts(TEST, SIM.with_error_union_variants(2))
     .with_require_full_recovery(true);
 const START: Effect = Effect::Start { test: TEST, deadline: Nanos(100) };
+const MOVED: Ask = Ask::Fn(FnName([3; 32]));
 
 fn pending_unified_lookup<'a>(alloc: blaze_own::Alloc<'a>, out: &mut GuardedVec<'a, Effect>) -> Plan<'a, 'static> {
     let config = Config {
@@ -288,15 +371,15 @@ fn pending_unified_lookup<'a>(alloc: blaze_own::Alloc<'a>, out: &mut GuardedVec<
         kept: Kept { test: TEST, last: Last::Passed { address: Address([2; 32]) }, micros: 1 },
         dispatch: STRICT,
     }];
-    let moved = Ask::Fn(FnName([3; 32]));
-    let bytes = must_ok(encode(&[(moved, TEST)], alloc), "encode postings");
+    let bytes = must_ok(encode(&[(MOVED, TEST)], alloc), "encode postings");
     let postings = must_ok(Postings::open(bytes.as_slice()), "open postings");
     let mut plan = must_ok(Plan::new(config, alloc), "strict plan");
     must_ok(
-        plan.decide_unified(&asked, &kept, &[moved], &postings, Nanos(0), out),
+        plan.decide_unified(&asked, &kept, &[MOVED], &postings, Nanos(0), out),
         "moved ask",
     );
     assert_eq!(plan.dispatch_of(TEST), Some(STRICT));
+    assert_eq!(plan.sim_run(TEST), None);
     assert_eq!(out.as_slice(), &[Effect::Look { test: TEST }]);
     out.clear();
     plan
@@ -319,12 +402,51 @@ fn historical_pass_requires_the_requested_recovery_policy() {
 }
 
 #[test]
+fn first_sweep_cannot_certify_the_same_test_in_another_plan() {
+    let alloc = heap().alloc();
+    let mut out = GuardedVec::new_in(alloc);
+    let mut source = pending_unified_lookup(alloc, &mut out);
+    let mut target = pending_unified_lookup(alloc, &mut out);
+    // Both plans start their only test at run_seq 1 with the same dispatch.
+    for plan in [&mut source, &mut target] {
+        must_ok(plan.looked_unified(TEST, None, Nanos(0), &mut out), "first sweep");
+        assert_eq!(out.as_slice(), &[START]);
+        out.clear();
+    }
+    let run = must_some(source.sim_run(TEST), "source sweep");
+    let evidence = run.complete_with_summary(UnifiedSimSummary {
+        error_union_variants: STRICT.fault_sweep_variants(),
+        shrink_runs: STRICT.shrink_runs(),
+        require_full_recovery: true,
+        passed: true,
+        all_variants_injected: true,
+        all_variants_recovered: true,
+    });
+    assert_eq!(evidence.check_run(run), Ok(()));
+    let ran = Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 };
+    must_ok(target.ended_unified(TEST, ran, Some(evidence), Nanos(1), &mut out), "foreign sweep");
+    assert_eq!(target.sim_rejection(TEST), Some(UnifiedSimRejection::StaleRun));
+    assert_eq!(out.as_slice(), &[Effect::Report {
+        test: TEST,
+        outcome: Outcome::Failed { ran: Missed::Moved { ask: MOVED }, why: Failure::NoReport { code: 0 } },
+    }]);
+}
+
+#[test]
 fn legacy_hit_cannot_validate_a_unified_lookup() {
     let alloc = heap().alloc();
     let mut out = GuardedVec::new_in(alloc);
     let mut plan = pending_unified_lookup(alloc, &mut out);
     must_ok(plan.looked(TEST, true, Nanos(0), &mut out), "legacy lookup");
     assert_eq!(out.as_slice(), &[START]);
+    out.clear();
+    let ran = Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 };
+    must_ok(plan.ended(TEST, ran, Nanos(1), &mut out), "legacy end without evidence");
+    assert_eq!(plan.sim_rejection(TEST), Some(UnifiedSimRejection::MissingEvidence));
+    assert_eq!(out.as_slice(), &[Effect::Report {
+        test: TEST,
+        outcome: Outcome::Failed { ran: Missed::Moved { ask: MOVED }, why: Failure::NoReport { code: 0 } },
+    }]);
 }
 
 #[test]
@@ -372,6 +494,9 @@ fn unified_decision_unsettles_disabled_benches_and_schedules_all_enabled_kinds()
     assert_eq!(out.as_slice(), &asked.map(|entry| Effect::Start {
         test: entry.dispatch.test(), deadline: config.deadline,
     }));
+    for entry in asked {
+        assert_eq!(enabled.sim_run(entry.dispatch.test()), None);
+    }
 }
 
 #[test]

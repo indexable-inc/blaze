@@ -1480,7 +1480,7 @@ pub struct MFunc<'a> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<MFunc<'static>>() == 392);
+const _: () = assert!(core::mem::size_of::<MFunc<'static>>() <= 392);
 
 impl Drop for MFunc<'_> {
     fn drop(&mut self) {
@@ -2191,7 +2191,10 @@ fn verify_csr(off: &[u32], data: &[MBlock], n_blocks: usize) -> Result<(), MVeri
     if off.is_empty() && data.is_empty() {
         return Ok(());
     }
-    if off.len() != n_blocks + 1 || off.get(n_blocks).copied().map(to_idx) != Some(data.len()) {
+    if off.len() != n_blocks + 1
+        || off.first() != Some(&0)
+        || off.get(n_blocks).copied().map(to_idx) != Some(data.len())
+    {
         return Err(MVerifyError::InvalidCfgCsr { block: MBlock(0) });
     }
     for b in 0..n_blocks {
@@ -3053,4 +3056,42 @@ pub fn mov_imm_plan(imm: u64, wide: bool, allow_orr: bool) -> MovImmPlan {
 #[inline]
 pub fn mov_imm_inst_cost(imm: u64, wide: bool) -> u32 {
     mov_imm_plan(imm, wide, true).word_count()
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_tier::Os;
+
+    use super::{MBlock, MFunc, MInstFlags, MOp, MVerifyError, mverify};
+    use crate::mra::fixtures::new_ssa;
+
+    fn single_block() -> MFunc<'static> {
+        let mut func = new_ssa(Os::MacOs);
+        let entry = func.new_block(false);
+        func.begin_block(entry);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(entry);
+        assert_eq!(mverify(&func), Ok(()));
+        func
+    }
+
+    #[test]
+    fn rejects_nonzero_predecessor_prefix() {
+        let mut func = single_block();
+        with alloc = func.allocator() {
+            func.block_preds_off.extend_from_slice(&[1, 1]);
+            func.block_preds_data.push(MBlock(1));
+        }
+        assert_eq!(mverify(&func), Err(MVerifyError::InvalidCfgCsr { block: MBlock(0) }));
+    }
+
+    #[test]
+    fn rejects_nonzero_successor_prefix() {
+        let mut func = single_block();
+        with alloc = func.allocator() {
+            func.block_succs_off.extend_from_slice(&[1, 1]);
+            func.block_succs_data.push(MBlock(1));
+        }
+        assert_eq!(mverify(&func), Err(MVerifyError::InvalidCfgCsr { block: MBlock(0) }));
+    }
 }

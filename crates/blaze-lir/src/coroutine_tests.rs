@@ -539,7 +539,7 @@ fn agree<A: Allocator>(view: View<'_>, shape: Shape, split: &Split<A>, upvars: [
     let texts = || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll().view()), print(split.drop_fn().view()));
     for (name, func) in [("poll", split.poll()), ("drop", split.drop_fn())] {
         verify(func.view()).map_err(|e| Broke::Oracle(format!("the {name} is not LIR: {e}\n{}", texts())))?;
-        if func.ops.iter().any(|&op| op == Op::Suspend.to_byte() || op == Op::Cancelled.to_byte()) {
+        if func.view().has_suspend() || func.ops.contains(&Op::Cancelled.to_byte()) {
             return Err(Broke::Oracle(format!("a `suspend` or `cancelled` left in the {name}\n{}", texts())));
         }
     }

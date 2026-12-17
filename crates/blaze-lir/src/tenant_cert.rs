@@ -35,7 +35,7 @@ use crate::{
     arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
     coroutine::{StateLayout, canonical_view_digest},
-    coroutine_machine::{DurableViolation, check_durable_frame_with_handles},
+    coroutine_machine::{DurableViolation, check_durable_frame_for_fn},
     func::{NONE, RefKind},
     simplify::dce::{ValFixup, copy_remapped_with_fixups},
     verify::{self, VerifyError},
@@ -44,7 +44,8 @@ use crate::{
 /// Magic prefix of a canonical encoded [`TenantCert`] (`"BLZTCERT"`).
 pub const CERT_MAGIC: [u8; 8] = *b"BLZTCERT";
 /// Wire format version of [`TenantCert`].
-pub const CERT_VERSION: u32 = 1;
+pub const CERT_VERSION: u32 = 2;
+const CERT_DIGEST_DOMAIN: &str = "blaze serverless tenant cert v2";
 /// Exact canonical wire size of an encoded [`TenantCert`] in bytes.
 ///
 /// Layout (all integers little-endian):
@@ -553,7 +554,7 @@ impl TenantCert {
     /// Computes the canonical BLAKE3 digest over the certificate body.
     pub fn compute_digest(&self) -> ContentId {
         let body = self.encode_body();
-        ContentId::of("blaze serverless tenant cert v1", &body)
+        ContentId::of(CERT_DIGEST_DOMAIN, &body)
     }
 
     /// Encodes this certificate into a fixed 204-byte canonical wire buffer (zero allocation).
@@ -600,7 +601,7 @@ impl TenantCert {
             actual: bytes.len(),
             expected: CERT_WIRE_BYTES,
         })?;
-        let expected_digest = ContentId::of("blaze serverless tenant cert v1", body);
+        let expected_digest = ContentId::of(CERT_DIGEST_DOMAIN, body);
         if stored_digest != expected_digest {
             return Err(CertDecodeError::DigestMismatch);
         }
@@ -714,8 +715,9 @@ impl TenantProofCheck {
 
         // 5. bounded_state (`state_bytes <= max_state_bytes` + durable zero-pointer frame proof).
         let arena = Erased::new(alloc);
-        let frame_proof = check_durable_frame_with_handles(
+        let frame_proof = check_durable_frame_for_fn(
             layout,
+            attestation.item_id,
             attestation.ephemeral_handles_across_suspend,
             arena.handle(),
         )
@@ -1948,7 +1950,7 @@ mod tests {
             });
         }
         must_ok_msg(
-            layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf"), scratch),
+            layout.stamp_suspend_point_ids(clean_attestation().item_id, scratch),
             "stamp test layout",
         );
         layout
@@ -2052,6 +2054,70 @@ mod tests {
                 "tampering byte {pos} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn decode_rejects_v1_even_with_a_valid_v1_or_v2_digest() {
+        let alloc = TestHeap;
+        let mut func = build_loop_fn(alloc);
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
+        let owner = Erased::new(alloc);
+        let layout = clean_layout(owner.handle());
+        let att = clean_attestation();
+        let policy = TenantPolicy::strict(64);
+        let mut cert = must_ok_msg(
+            TenantProofCheck::certify(func.view(), &layout, att, policy, alloc),
+            "certify",
+        )
+        .into_cert();
+
+        cert.version = 1;
+        for domain in ["blaze serverless tenant cert v1", super::CERT_DIGEST_DOMAIN] {
+            cert.cert_digest = ContentId::of(domain, &cert.encode_body());
+            assert_eq!(
+                TenantCert::decode_and_verify(&cert.encode_fixed()),
+                Err(super::CertDecodeError::UnsupportedVersion { version: 1 })
+            );
+        }
+    }
+
+    #[test]
+    fn certification_rejects_foreign_and_forged_suspend_stamps() {
+        let alloc = TestHeap;
+        let mut func = build_loop_fn(alloc);
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
+        let owner = Erased::new(alloc);
+        let mut layout = clean_layout(owner.handle());
+        let policy = TenantPolicy::strict(64);
+        let mut other = clean_attestation();
+        other.item_id = ContentId::of("test item", b"tenant::other");
+        assert!(matches!(
+            TenantProofCheck::certify(func.view(), &layout, other, policy, alloc),
+            Err(TenantViolation::DurableFrame(DurableViolation::MismatchedSuspendPointId {
+                point: 0, ..
+            }))
+        ));
+
+        // Keep the first stamp canonical and forge only the second.
+        let att = clean_attestation();
+        let expected = SuspendPointId::derive(att.item_id, 1, layout.layout_digest());
+        let actual = SuspendPointId(expected.0 ^ 1);
+        assert_eq!(layout.suspend_point_ids.pop(), Some(expected));
+        with alloc = owner.handle() {
+            layout.suspend_point_ids.push(actual);
+        }
+        assert_eq!(
+            TenantProofCheck::certify(func.view(), &layout, att, policy, alloc),
+            Err(TenantViolation::DurableFrame(DurableViolation::MismatchedSuspendPointId {
+                point: 1, expected, actual,
+            }))
+        );
     }
 
     #[test]

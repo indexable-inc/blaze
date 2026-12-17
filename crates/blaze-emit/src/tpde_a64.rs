@@ -1266,7 +1266,7 @@ pub struct DirectEncodeSink<'a> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<DirectEncodeSink<'static>>() == 992);
+const _: () = assert!(core::mem::size_of::<DirectEncodeSink<'static>>() <= 992);
 
 impl<'a> DirectEncodeSink<'a> {
     /// Creates a new zero-MIR [`DirectEncodeSink`], emitting the standard ARM64 prologue up

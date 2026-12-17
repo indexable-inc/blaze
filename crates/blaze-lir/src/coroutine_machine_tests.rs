@@ -611,6 +611,15 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
     let err = must_err_msg(check_durable_frame_with_handles(split_a.layout(), 1, alloc), "ephemeral handles must be rejected");
     assert_eq!(err, DurableViolation::EphemeralHandleAcrossSuspend { count: 1 });
 
+    // A valid prefix cannot justify an extra stamp.
+    let extra_stamp = split_b.split.test_layout_mut();
+    extra_stamp.points = 1;
+    assert_eq!(
+        check_durable_frame(extra_stamp, alloc),
+        Err(DurableViolation::ExtraSuspendPointId { point: 1 })
+    );
+    extra_stamp.points = 2;
+
     // Rejects missing SuspendPointId stamp.
     let missing_stamp = split_b.split.test_layout_mut();
     missing_stamp.suspend_point_ids.pop();

@@ -120,7 +120,7 @@ impl FaultSweepPlan {
     }
 }
 
-/// The runner's policy for one test. Only the benchmark flag travels in the existing plan.
+/// The runner's policy for one test, retained by unified plan rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UnifiedDispatch {
     test: TestId,
@@ -129,6 +129,106 @@ pub struct UnifiedDispatch {
     fault_sweep: FaultSweepPlan,
     shrink_runs: u32,
     require_full_fault_recovery: bool,
+}
+
+/// Sweep facts supplied by a driver, with coverage measured per variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedSimSummary {
+    pub error_union_variants: usize,
+    pub shrink_runs: u32,
+    pub require_full_recovery: bool,
+    pub passed: bool,
+    pub all_variants_injected: bool,
+    pub all_variants_recovered: bool,
+}
+
+/// Why a sweep cannot certify a pass for the running test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnifiedSimRejection {
+    MissingEvidence,
+    WrongTest,
+    WrongDispatch,
+    StaleRun,
+    IncompleteCoverage,
+    IncompleteRecovery,
+    SweepFailed,
+}
+
+pub type UnifiedSimOutcome = Result<(), UnifiedSimRejection>;
+
+/// Identity and policy of a fault sweep issued by the running plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedSimRun {
+    plan_id: u64,
+    test: TestId,
+    dispatch: UnifiedDispatch,
+    run_seq: u64,
+}
+
+/// A checked sweep bound to its originating run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedSimEvidence {
+    run: UnifiedSimRun,
+    outcome: UnifiedSimOutcome,
+}
+
+impl UnifiedSimRun {
+    pub(crate) fn new(plan_id: u64, test: TestId, dispatch: UnifiedDispatch, run_seq: u64) -> Self {
+        Self { plan_id, test, dispatch, run_seq }
+    }
+
+    /// Validate the summary against the policy selected at run start.
+    pub fn complete_with_summary(self, summary: UnifiedSimSummary) -> UnifiedSimEvidence {
+        let dispatch = self.dispatch;
+        let outcome = if summary.error_union_variants == 0
+            || summary.error_union_variants != dispatch.fault_sweep_variants()
+            || summary.shrink_runs != dispatch.shrink_runs()
+            || summary.require_full_recovery != dispatch.require_full_fault_recovery()
+        {
+            Err(UnifiedSimRejection::WrongDispatch)
+        } else if !summary.all_variants_injected {
+            Err(UnifiedSimRejection::IncompleteCoverage)
+        } else if summary.require_full_recovery && !summary.all_variants_recovered {
+            Err(UnifiedSimRejection::IncompleteRecovery)
+        } else if !summary.passed {
+            Err(UnifiedSimRejection::SweepFailed)
+        } else {
+            Ok(())
+        };
+        UnifiedSimEvidence { run: self, outcome }
+    }
+
+    /// Check the simulator's per-variant counters before discarding the report.
+    /// Repeated injections of one variant cannot stand in for another.
+    #[cfg(any(test, feature = "property-sim"))]
+    pub fn complete_with_report<const N: usize>(
+        self,
+        report: &blaze_sim::UnifiedSimReport<N>,
+    ) -> UnifiedSimEvidence {
+        let summary = UnifiedSimSummary {
+            error_union_variants: report.plan.error_union_variants(),
+            shrink_runs: report.plan.shrink_runs(),
+            require_full_recovery: report.plan.require_full_recovery(),
+            passed: report.passed(),
+            all_variants_injected: N == report.plan.error_union_variants() && report.coverage.is_complete(),
+            all_variants_recovered: report.coverage.all_recovered(),
+        };
+        self.complete_with_summary(summary)
+    }
+}
+
+impl UnifiedSimEvidence {
+    pub fn check_run(&self, expected: UnifiedSimRun) -> UnifiedSimOutcome {
+        if self.run.test != expected.test {
+            Err(UnifiedSimRejection::WrongTest)
+        } else if self.run.dispatch != expected.dispatch {
+            Err(UnifiedSimRejection::WrongDispatch)
+        } else if self.run.plan_id != expected.plan_id || self.run.run_seq != expected.run_seq {
+            Err(UnifiedSimRejection::StaleRun)
+        } else {
+            self.outcome
+        }
+    }
 }
 
 impl UnifiedDispatch {

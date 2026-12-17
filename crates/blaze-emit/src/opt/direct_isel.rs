@@ -22,7 +22,7 @@ use blaze_lir::flags::{BulkAccess, NonvolatileBulk};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LegalOp, LirTablesView, Op, Sink, Ty, Value,
-    func::{Conv, FnAttrs, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    func::{Conv, FnAttrs, Head, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
     op::{Layout, WalkError, Word, walk},
 };
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Int, LinearGuard, cap::{self, BrandedVec}};
@@ -537,6 +537,14 @@ struct DeferredSplit {
 // `DirectFastIselSink<'a>`
 // -----------------------------------------------------------------------------
 
+/// The first incoming edge or completed parameter prefix fixes the entire list, even if empty.
+#[derive(Clone, Copy)]
+enum BlockParams {
+    Unknown,
+    Entry,
+    Known { start: usize, len: usize },
+}
+
 /// The sink can be abandoned before finish or move out its target and data tables.
 /// Keep the allocation capability with the columns that survive either path.
 struct DirectColumns<'a> {
@@ -548,9 +556,8 @@ struct DirectColumns<'a> {
     // Per creation-order LIR block, indexed by Block.0.
     block_mblocks: cap::Vec<MBlock>,
     block_kinds: cap::Vec<BlockKind>,
-    // (start, len) into param_vregs for each block.
-    block_param_ranges: cap::Vec<(u32, u32)>,
-    param_vregs: cap::Vec<(VReg, Option<VReg>)>,
+    block_param_ranges: cap::Vec<BlockParams>,
+    param_vregs: cap::Vec<(Ty, VReg, Option<VReg>)>,
     entry_reg_copies: cap::Vec<(MReg, MReg)>,
     entry_post_narrow: cap::Vec<(VReg, VReg, u32)>,
     entry_stack_loads: cap::Vec<(VReg, u32, MemSize, u32)>,
@@ -609,13 +616,14 @@ pub struct DirectFastIselSink<'a> {
     cur_block_open: bool,
     cur_lir_blk: u32,
     cur_mblk: MBlock,
-    cur_param_idx: u32,
+    cur_param_idx: Option<usize>,
     seen_any_block: bool,
     is_entry_block: bool,
 
     // Entry-block ABI parameter staging (flushed once before the first non-Param op).
-    entry_params_pending: bool,
+    entry_param_count: usize,
     entry_sig_id: SigId,
+    entry_attrs: u32,
     entry_carry: bool,
     entry_abi: Option<AbiWalk>,
     ret_gpr_mask: u32,
@@ -689,11 +697,12 @@ impl<'a> DirectFastIselSink<'a> {
             cur_block_open: false,
             cur_lir_blk: NONE_U32,
             cur_mblk: MBlock(0),
-            cur_param_idx: 0,
+            cur_param_idx: None,
             seen_any_block: false,
             is_entry_block: false,
-            entry_params_pending: false,
+            entry_param_count: 0,
             entry_sig_id: SigId(0),
+            entry_attrs: 0,
             entry_carry: false,
             entry_abi: None,
             ret_gpr_mask: 0,
@@ -735,6 +744,17 @@ impl<'a> DirectFastIselSink<'a> {
     #[inline]
     fn fail_unsupported(&mut self, op: Op, inst: Value, what: &'static str) {
         self.fail(DirectIselError::UnsupportedOp { op, inst: inst.0, what });
+    }
+
+    #[inline]
+    fn entry_mismatch(&self, head: &Head) -> Option<&'static str> {
+        if head.sig != self.entry_sig_id.0 {
+            Some("entry signature changed")
+        } else if head.attrs != self.entry_attrs {
+            Some("entry attributes changed")
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1311,11 +1331,40 @@ impl<'a> DirectFastIselSink<'a> {
         tier: TierName::Optimizer, what: "parallel copy table or group too large",
     });
 
-    fn flush_entry_params(&mut self) {
-        if !self.entry_params_pending {
+    fn seal_params(&mut self, inst: Value) {
+        let Some(count) = self.cur_param_idx.take() else { return };
+        let Some(range) = self.columns.block_param_ranges.get_mut(to_idx(self.cur_lir_blk)) else {
+            self.fail_unsupported(Op::Param, inst, "missing block parameter range");
+            return;
+        };
+        if self.is_entry_block {
+            *range = BlockParams::Entry;
+            if count != self.entry_param_count {
+                self.fail_unsupported(Op::Param, inst, "entry parameter count differs from signature");
+                return;
+            }
+            self.flush_entry_params();
             return;
         }
-        self.entry_params_pending = false;
+        match *range {
+            BlockParams::Unknown => {
+                // Until the first non-Param, declarations append a contiguous suffix.
+                let Some(start) = self.columns.param_vregs.len().checked_sub(count) else {
+                    self.fail_unsupported(Op::Param, inst, "missing declared block parameters");
+                    return;
+                };
+                *range = BlockParams::Known { start, len: count };
+            }
+            BlockParams::Known { len, .. } => {
+                if count != len {
+                    self.fail_unsupported(Op::Param, inst, "mismatched block parameter count");
+                }
+            }
+            BlockParams::Entry => self.fail_unsupported(Op::Param, inst, "duplicate entry block"),
+        }
+    }
+
+    fn flush_entry_params(&mut self) {
         if !self.columns.entry_reg_copies.is_empty()
             && self.mfunc.try_push_parallel_copy(&self.columns.entry_reg_copies, MInstFlags::NONE).is_none()
         {
@@ -1406,9 +1455,6 @@ impl<'a> DirectFastIselSink<'a> {
         out_pairs: &mut cap::Vec<(MReg, MReg)>,
     ) -> bool {
         out_pairs.clear();
-        if arg_words.is_empty() {
-            return true;
-        }
         let b_idx = target.index();
         for (ordinal, &source) in arg_words.iter().enumerate() {
             if source >= inst.0 {
@@ -1421,58 +1467,62 @@ impl<'a> DirectFastIselSink<'a> {
                 );
             }
         }
-        let Some(&(mut start, mut len)) = self.columns.block_param_ranges.get(b_idx) else {
+        let Some(range) = self.columns.block_param_ranges.get_mut(b_idx) else {
             self.fail_unsupported(op, inst, "edge target block out of bounds");
             return false;
         };
-        if len == 0 {
-            start = u32_of(self.columns.param_vregs.len()).unwrap_or(u32::MAX);
-            for &w in arg_words {
-                let ty = self.columns.vals.get(Value(w).index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 {
-                    let lo = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    with alloc = self.columns.alloc { self.columns.param_vregs.push((lo, Some(hi))); }
-                    continue;
-                }
-                let Some(cls) = vreg_class_for_ty(ty) else {
-                    self.fail_unsupported(op, inst, "unsupported block-argument type");
+        let start = match *range {
+            BlockParams::Entry => {
+                self.fail_unsupported(op, inst, "edge to entry block");
+                return false;
+            }
+            BlockParams::Known { start, len } => {
+                if len != arg_words.len() {
+                    self.fail_unsupported(op, inst, "mismatched block-argument count");
                     return false;
-                };
-                if cls.is_fp_or_vec() {
-                    self.uses_fp = true;
                 }
-                let v = self.mfunc.alloc_vreg(cls);
-                with alloc = self.columns.alloc { self.columns.param_vregs.push((v, None)); }
+                start
             }
-            len = u32_of(arg_words.len()).unwrap_or(0);
-            if let Some(slot) = self.columns.block_param_ranges.get_mut(b_idx) {
-                *slot = (start, len);
+            BlockParams::Unknown => {
+                let start = self.columns.param_vregs.len();
+                *range = BlockParams::Known { start, len: arg_words.len() };
+                for &w in arg_words {
+                    let ty = self.columns.vals.get(Value(w).index()).map_or(Ty::NONE, |e| e.ty);
+                    if ty == Ty::I128 {
+                        let lo = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+                        let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
+                        with alloc = self.columns.alloc { self.columns.param_vregs.push((ty, lo, Some(hi))); }
+                        continue;
+                    }
+                    let Some(cls) = vreg_class_for_ty(ty) else {
+                        self.fail_unsupported(op, inst, "unsupported block-argument type");
+                        return false;
+                    };
+                    if cls.is_fp_or_vec() {
+                        self.uses_fp = true;
+                    }
+                    let v = self.mfunc.alloc_vreg(cls);
+                    with alloc = self.columns.alloc { self.columns.param_vregs.push((ty, v, None)); }
+                }
+                start
             }
-        } else if to_idx(len) != arg_words.len() {
-            self.fail_unsupported(op, inst, "mismatched block-argument count");
-            return false;
-        }
+        };
         for (k, &w) in arg_words.iter().enumerate() {
-            let Some(&(lo, hi)) = self.columns.param_vregs.get(to_idx(start) + k) else {
+            let Some(&(ty, lo, hi)) = self.columns.param_vregs.get(start + k) else {
                 self.fail_unsupported(op, inst, "missing parameter registers");
                 return false;
             };
+            if self.columns.vals.get(Value(w).index()).map(|entry| entry.ty) != Some(ty) {
+                self.fail_unsupported(op, inst, "mismatched block-argument type");
+                return false;
+            }
             if let Some(hi) = hi {
-                if self.columns.vals.get(Value(w).index()).map_or(Ty::NONE, |entry| entry.ty) != Ty::I128 {
-                    self.fail_unsupported(op, inst, "mismatched wide block-argument type");
-                    return false;
-                }
                 let src = self.get_i128_pair(Value(w), true);
                 with alloc = self.columns.alloc {
                     out_pairs.push((MReg::V(lo), src.0));
                     out_pairs.push((MReg::V(hi), src.1));
                 }
             } else {
-                if self.columns.vals.get(Value(w).index()).map_or(Ty::NONE, |entry| entry.ty) == Ty::I128 {
-                    self.fail_unsupported(op, inst, "mismatched scalar block-argument type");
-                    return false;
-                }
                 let src = self.get_val(Value(w), false);
                 with alloc = self.columns.alloc { out_pairs.push((MReg::V(lo), src)); }
             }
@@ -2475,6 +2525,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
     fn begin_block_inner(&mut self, block: Block) {
         if self.cur_block_open {
+            self.seal_params(Value(self.vals_len_u32()));
             self.mfunc.end_block(self.cur_mblk);
         }
         let mblk = self.columns.block_mblocks.get(block.index()).copied().unwrap_or(MBlock(0));
@@ -2488,7 +2539,7 @@ impl<'a> DirectFastIselSink<'a> {
             return;
         };
         *param = first;
-        self.cur_param_idx = 0;
+        self.cur_param_idx = Some(0);
         self.is_entry_block = !self.seen_any_block;
         self.seen_any_block = true;
         self.cur_block_open = true;
@@ -2509,7 +2560,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         with alloc = self.columns.alloc {
             self.columns.block_mblocks.push(mblk);
             self.columns.block_kinds.push(kind);
-            self.columns.block_param_ranges.push((0, 0));
+            self.columns.block_param_ranges.push(BlockParams::Unknown);
             self.columns.block_first_param.push(NONE_U32);
         }
         Block(id)
@@ -2538,7 +2589,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.fail_unsupported(Op::Param, Value(0), "direct selection requires AArch64 with 64-bit pointers");
                 return;
             }
+            if let Err(error) = super::to_pass_os(self.opts.machine) {
+                self.fail(DirectIselError::Tier(error));
+                return;
+            }
             self.entry_sig_id = SigId(tables.head.sig);
+            self.entry_attrs = tables.head.attrs;
             let sig = tables.sig(self.entry_sig_id);
             let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
                 sig, tables, self.opts.internal_fast,
@@ -2555,7 +2611,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.mfunc.ret_live_gprs = (DEFAULT_RET_LIVE_GPRS & !0xff) | ret_gpr_mask;
             self.mfunc.ret_live_fps = ret_fp_mask;
             self.entry_abi = Some(AbiWalk::new(self.opts.machine.os, self.opts.internal_fast));
-            self.entry_params_pending = true;
+            self.entry_param_count = sig.params.len();
+        } else if let Some(what) = self.entry_mismatch(&tables.head) {
+            self.fail_unsupported(Op::Param, Value(self.vals_len_u32()), what);
         }
     }
 
@@ -2637,6 +2695,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if self.error.is_some() {
             return;
         }
+        if let Some(what) = self.entry_mismatch(&tables.head) {
+            self.fail_unsupported(op, val, what);
+            return;
+        }
         let value_ty = |v: Value| self.columns.vals.get(v.index()).map_or(Ty::NONE, |entry| entry.ty);
         if let Err(what) = direct_op_admission_for_abi(
             op, ty, data, extra, value_ty, true, self.opts.preserve_all_cold,
@@ -2650,7 +2712,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         }
 
         if op != Op::Param {
-            self.flush_entry_params();
+            self.seal_params(val);
             if self.error.is_some() {
                 return;
             }
@@ -2691,14 +2753,21 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
         match op.legal_op() {
             LegalOp::Param => {
-                let p_idx = to_idx(self.cur_param_idx);
-                self.cur_param_idx = self.cur_param_idx.saturating_add(1);
+                let Some(p_idx) = self.cur_param_idx else {
+                    self.fail_unsupported(op, val, "parameter outside block prefix");
+                    return;
+                };
+                self.cur_param_idx = Some(p_idx + 1);
                 if self.is_entry_block {
                     let fn_sig = tables.sig(self.entry_sig_id);
                     let Some(p_rec) = fn_sig.params.get(p_idx) else {
                         self.fail_unsupported(op, val, "entry param past signature params");
                         return;
                     };
+                    if Ty(p_rec.ty) != ty {
+                        self.fail_unsupported(op, val, "entry parameter type differs from signature");
+                        return;
+                    }
                     let Some(walk) = self.entry_abi.as_mut() else {
                         self.fail_unsupported(op, val, "missing entry ABI cursor");
                         return;
@@ -2766,12 +2835,23 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                 } else {
                     let b_idx = to_idx(self.cur_lir_blk);
-                    let (start, len) = self.columns.block_param_ranges.get(b_idx).copied().unwrap_or((0, 0));
-                    if p_idx < to_idx(len) {
-                        let Some(&(existing, hi)) = self.columns.param_vregs.get(to_idx(start) + p_idx) else {
+                    let Some(&range) = self.columns.block_param_ranges.get(b_idx) else {
+                        self.fail_unsupported(op, val, "missing block parameter range");
+                        return;
+                    };
+                    if let BlockParams::Known { start, len } = range {
+                        if p_idx >= len {
+                            self.fail_unsupported(op, val, "mismatched block parameter count");
+                            return;
+                        }
+                        let Some(&(expected, existing, hi)) = self.columns.param_vregs.get(start + p_idx) else {
                             self.fail_unsupported(op, val, "missing block parameter registers");
                             return;
                         };
+                        if expected != ty {
+                            self.fail_unsupported(op, val, "mismatched block parameter type");
+                            return;
+                        }
                         if ty == Ty::I128 {
                             if let Some(hi) = hi {
                                 if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
@@ -2802,15 +2882,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             };
                             (v, None)
                         };
-                        let new_start = if len == 0 {
-                            u32_of(self.columns.param_vregs.len()).unwrap_or(0)
-                        } else {
-                            start
-                        };
-                        with alloc = self.columns.alloc { self.columns.param_vregs.push(regs); }
-                        if let Some(slot) = self.columns.block_param_ranges.get_mut(b_idx) {
-                            *slot = (new_start, len + 1);
-                        }
+                        with alloc = self.columns.alloc { self.columns.param_vregs.push((ty, regs.0, regs.1)); }
                     }
                 }
             }
@@ -4360,7 +4432,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         u32_of(self.columns.vals.len()).unwrap_or(u32::MAX)
     }
 
-    fn finish(self, _tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+    fn finish(mut self, tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+        if self.seen_any_block {
+            if let Some(what) = self.entry_mismatch(&tables.head) {
+                self.fail_unsupported(Op::Param, Value(self.vals_len_u32()), what);
+            }
+        }
         Ok(self.finish_selection())
     }
 }
@@ -4368,6 +4445,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 impl<'a> DirectFastIselSink<'a> {
     /// Finish after consuming the instruction stream and its borrowed tables.
     pub fn finish_selection(mut self) -> Result<DirectIselOut<'a>, DirectIselError> {
+        if self.error.is_none() {
+            self.seal_params(Value(self.vals_len_u32()));
+        }
         if let Some(err) = self.error {
             return Err(err);
         }
@@ -4538,7 +4618,7 @@ mod tests {
     use blaze_lir::{
         BlockKind, Builder, Flags, Full, IntCond, LirSink, Op, Sink, Ty, Value, VerifiedFunc,
         builder::{MemAttrs, Param, Variadic},
-        func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
+        func::{Conv, FnAttrs, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
     };
     use blaze_own::{Alloc, DropWith, Int, LinearGuard, cap, testing::heap};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
@@ -4604,6 +4684,121 @@ mod tests {
             (Op::Trunc, Ty::I8, Ty::I16),
         ] {
             assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err(), "{op:?} {src} -> {dst}");
+        }
+    }
+
+    #[test]
+    fn direct_rejects_naked_attribute_added_after_return() {
+        let alloc = heap().alloc();
+        let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
+        let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.ret(&[]);
+        b.set_attrs(FnAttrs(FnAttrs::NAKED));
+        assert!(matches!(
+            must_ok(b.finish_sink()),
+            Err(DirectIselError::UnsupportedOp { op: Op::Param, what: "entry attributes changed", .. })
+        ));
+    }
+
+    #[test]
+    fn direct_rejects_signature_change_at_next_block_or_finish() {
+        let alloc = heap().alloc();
+        for next_block in [false, true] {
+            let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
+            let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+            let original = b.sig(Conv::C, Variadic::No, &[], &[]);
+            let changed = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+            b.set_signature(original);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if next_block {
+                let exit = b.create_block(BlockKind::Normal);
+                b.jump((exit, &[]));
+                b.set_signature(changed);
+                b.begin(exit);
+                b.set_signature(original);
+                b.ret(&[]);
+            } else {
+                b.ret(&[]);
+                b.set_signature(changed);
+            }
+            assert!(matches!(
+                must_ok(b.finish_sink()),
+                Err(DirectIselError::UnsupportedOp { op: Op::Param, what: "entry signature changed", .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_rejects_signature_change_restored_after_tail_call() {
+        let alloc = heap().alloc();
+        let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
+        let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+        let original = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        let changed = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::F64)]);
+        b.set_signature(original);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let target = b.reference(RefKind::Func, 0);
+        b.set_signature(changed);
+        b.tail_call(Flags::NONE, target, changed, &[]);
+        b.set_signature(original);
+        assert!(matches!(
+            must_ok(b.finish_sink()),
+            Err(DirectIselError::UnsupportedOp { op: Op::TailCall, what: "entry signature changed", .. })
+        ));
+    }
+
+    #[test]
+    fn direct_requires_exact_entry_and_edge_parameters() {
+        let alloc = heap().alloc();
+        for entry_param in [false, true] {
+            for declaration in [None, Some(Ty::I16)] {
+                let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
+                let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+                let params = [Param::of(Ty::I32)];
+                let sig = b.sig(Conv::C, Variadic::No, if entry_param { &params } else { &[] }, &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                if !entry_param {
+                    let exit = b.create_block(BlockKind::Normal);
+                    let arg = b.iconst(Ty::I32, 1);
+                    b.jump((exit, &[arg]));
+                    b.begin(exit);
+                }
+                if let Some(ty) = declaration {
+                    let _value = b.param(ty);
+                }
+                b.ret(&[]);
+                assert!(matches!(must_ok(b.finish_sink()), Err(DirectIselError::UnsupportedOp { op: Op::Param, .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_checks_empty_and_same_register_class_edges() {
+        let alloc = heap().alloc();
+        for empty_first in [false, true] {
+            let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
+            let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let cond = b.iconst(Ty::I1, 1);
+            let first = [b.iconst(Ty::I16, 7)];
+            let second = b.iconst(Ty::I32, 7);
+            b.br(Flags::NONE, cond, (exit, if empty_first { &[] } else { &first }), (exit, &[second]));
+            b.begin(exit);
+            let _value = b.param(Ty::I32);
+            b.ret(&[]);
+            assert!(matches!(must_ok(b.finish_sink()), Err(DirectIselError::UnsupportedOp { op: Op::Br, .. })));
         }
     }
 

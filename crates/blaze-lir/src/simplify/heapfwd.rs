@@ -605,7 +605,7 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     // A resume can replace entry parameters between the allocation and
     // copy, or on a bypass path after the zero test.
     if !view.ops.contains(&Op::Memcpy.to_byte()) || !view.ops.contains(&Op::Call.to_byte())
-        || view.ops.contains(&Op::Suspend.to_byte())
+        || view.has_suspend()
     {
         return Ok(HeapFwdOutput { func: view.to_func_in(alloc), stats });
     }

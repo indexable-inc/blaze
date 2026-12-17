@@ -130,11 +130,8 @@ pub fn run_calls_in<A: Allocator + Clone>(
     let frames = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
     let tuples = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
     let mut verified = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
-    if verified.try_reserve_exact(1).is_err() {
-        return Err(EvalError::Unsupported {
-            inst: 0, op: view.op(0), what: "a verification cache beyond the evaluator's capacity",
-        });
-    }
+    verified.try_reserve_exact(1)
+        .map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
     verified.push((root, proof));
     let mut run = Run { view, values, memory, base, tuples, alloc, body: root, verified, frames, bodies };
     run.go(Block(0), fuel)
@@ -143,11 +140,8 @@ pub fn run_calls_in<A: Allocator + Clone>(
 /// A body's values, none set. Its stack slots are opened in the run's memory.
 fn fresh<'s>(view: View<'_>, grant: blaze_own::Alloc<'s>) -> Result<crate::GuardedVec<'s, Option<Val>>, EvalError> {
     let mut values = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
-    if values.try_reserve_exact(view.len()).is_err() {
-        return Err(EvalError::Unsupported {
-            inst: 0, op: view.op(0), what: "a frame beyond the evaluator's capacity",
-        });
-    }
+    values.try_reserve_exact(view.len())
+        .map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
     values.resize(view.len(), None);
     Ok(values)
 }
@@ -166,9 +160,8 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
             Err(at) => {
                 let proof = crate::verify_in(view, &self.alloc)
                     .map_err(|error| EvalError::InvalidBody { body, error })?;
-                if self.verified.try_reserve(1).is_err() {
-                    return Err(self.refuse(inst, "a verification cache beyond the evaluator's capacity"));
-                }
+                self.verified.try_reserve(1)
+                    .map_err(|cause| EvalError::Allocation { inst, op: self.view.op(inst), cause })?;
                 with alloc = self.memory.grant { self.verified.insert_shift(at, (body, proof)); }
                 Ok(proof.view())
             }
@@ -230,9 +223,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
             *values.get_mut(param).ok_or_else(|| self.refuse(inst, "a parameter outside its frame"))?
                 = Some(self.get(inst, value)?);
         }
-        if self.frames.try_reserve(1).is_err() {
-            return Err(self.refuse(inst, "a call stack beyond the evaluator's capacity"));
-        }
+        self.frames.try_reserve(1).map_err(|cause| EvalError::Allocation { inst, op, cause })?;
         let Some(base) = self.memory.open(view) else {
             return Err(EvalError::Unsupported { inst, op, what: "callee stack slots beyond the evaluator's capacity" });
         };
@@ -255,7 +246,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         let Some(end) = at.checked_add(members.len()) else {
             return Err(self.refuse(inst, "a tuple beyond host address space"));
         };
-        if u32::try_from(end).is_err() || self.tuples.try_reserve(members.len()).is_err() {
+        if u32::try_from(end).is_err() {
             return Err(self.refuse(inst, "a tuple beyond the evaluator's capacity"));
         }
         let Ok(at) = u32::try_from(at) else {
@@ -264,6 +255,8 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         let Ok(len) = u32::try_from(members.len()) else {
             return Err(self.refuse(inst, "a tuple length beyond u32"));
         };
+        self.tuples.try_reserve(members.len())
+            .map_err(|cause| EvalError::Allocation { inst, op: self.view.op(inst), cause })?;
         self.tuples.extend_from_slice(members);
         Ok(Val::Tuple { at, len })
     }

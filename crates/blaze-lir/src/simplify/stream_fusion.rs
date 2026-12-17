@@ -1075,6 +1075,8 @@ pub fn fuse_streams<A: Allocator + Copy>(
         || view.len() == 0
         || init_blocks > MAX_STREAM_BLOCKS
         || view.len() > MAX_STREAM_INSTS
+        // NOUNDEF guarantees a defined argument within a poll. The next poll can replace it.
+        || view.has_suspend()
     {
         return Ok(StreamFusionOutput {
             func: view.to_func_in(alloc),
@@ -1160,6 +1162,35 @@ mod tests {
             let (_, folds, _, _) = must_ok(super::fold_option_tags_and_branches(original.view(), TestHeap));
             assert_eq!(folds, u32::from(noundef));
         }
+    }
+
+    #[test]
+    fn tag_match_keeps_the_first_polls_decision() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut input = Param::of(Ty::I1);
+        input.facts.bits = ParamFactsRec::NOUNDEF;
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), input], &[Param::of(Ty::I1)]);
+        b.set_signature(sig);
+        let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let p = b.param(Ty::I1);
+        let some = b.iconst(Ty::I8, 3);
+        let none = b.iconst(Ty::I8, 8);
+        let tag = b.select(Flags::NONE, p, some, none);
+        let matched = b.icmp(crate::IntCond::Eq, tag, some);
+        let pending = b.iconst(Ty::I1, 0);
+        b.suspend(0, resume, cancel, &[pending]);
+        b.begin(resume);
+        b.ret(&[matched]);
+        b.begin(cancel);
+        b.cancelled();
+        let original = must_ok(b.finish_checked());
+        let fused = must_ok(fuse_streams(original.view(), TestHeap));
+        // With p = 1 then p = 0, returning the rebound p would lose the saved true result.
+        assert_eq!(fused.stats.tag_checks_folded, 0);
+        let view = fused.func.view();
+        assert_eq!(view.operands(view.terminator(resume)).values().get(0), matched);
     }
 
     #[test]

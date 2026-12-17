@@ -42,7 +42,8 @@ pub use crate::coroutine::SuspendPointId as DurableSuspendPointId;
 /// 2. Zero raw pointer (`Ty::PTR`, address-spaced pointers, or pointer vectors) or opaque GPU
 ///    resource handle SSA values live across any suspension point.
 /// 3. Zero ephemeral `Handle<'io, K>` values crossing suspension boundaries.
-/// 4. Every reachable suspend point carries a unique deterministic [`SuspendPointId`].
+/// 4. Every reachable suspend point carries exactly one unique [`SuspendPointId`].
+///    Tenant certification also verifies the stamps against the attested function identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DurableFrameProof {
     state_bytes: u32,
@@ -94,6 +95,10 @@ pub enum DurableViolation {
     EphemeralHandleAcrossSuspend { count: u32 },
     /// Suspend point `point` has no stamped deterministic [`SuspendPointId`].
     MissingSuspendPointId { point: u32 },
+    /// A stamp exists beyond the last reachable suspend point.
+    ExtraSuspendPointId { point: u32 },
+    /// The stamp does not match the function identity, ordinal and current layout.
+    MismatchedSuspendPointId { point: u32, expected: SuspendPointId, actual: SuspendPointId },
     /// Two suspend points share the same [`SuspendPointId`].
     DuplicateSuspendPointId { point: u32, id: SuspendPointId },
 }
@@ -122,6 +127,14 @@ impl fmt::Display for DurableViolation {
                 f,
                 "suspend point {point} is missing its deterministic SuspendPointId stamp"
             ),
+            DurableViolation::ExtraSuspendPointId { point } => write!(
+                f,
+                "unexpected SuspendPointId stamp at ordinal {point}"
+            ),
+            DurableViolation::MismatchedSuspendPointId { point, expected, actual } => write!(
+                f,
+                "suspend point {point} has stamp {actual}, expected {expected}"
+            ),
             DurableViolation::DuplicateSuspendPointId { point, id } => write!(
                 f,
                 "suspend point {point} shares duplicate SuspendPointId {id}"
@@ -133,7 +146,7 @@ impl fmt::Display for DurableViolation {
 impl core::error::Error for DurableViolation {}
 
 /// Verifies that `layout` contains zero pinned stack slots, zero raw/ephemeral pointer SSA
-/// values, and unique deterministic [`SuspendPointId`] stamps for every reachable suspend point.
+/// values, and unique [`SuspendPointId`] stamps for every reachable suspend point.
 pub fn check_durable_frame(
     layout: &StateLayout,
     alloc: Alloc<'_>,
@@ -184,12 +197,16 @@ pub fn check_durable_frame_with_handles(
     // puts equal stamps together and preserves the earliest duplicate diagnostic.
     let ids = &layout.suspend_point_ids;
     let points = crate::index(layout.points);
-    let stamped = ids.get(..points)
-        .ok_or(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) })?;
+    if ids.len() < points {
+        return Err(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) });
+    }
+    if ids.len() > points {
+        return Err(DurableViolation::ExtraSuspendPointId { point: layout.points });
+    }
     let mut stamps = guard_vec(cap::Vec::new(), alloc);
-    stamps.try_reserve_exact(stamped.len()).map_err(DurableViolation::StampAllocation)?;
-    for (index, &id) in stamped.iter().enumerate() {
-        stamps.push((id, to_u32(index)));
+    stamps.try_reserve_exact(points).map_err(DurableViolation::StampAllocation)?;
+    for (point, &id) in (0..layout.points).zip(ids.iter()) {
+        stamps.push((id, point));
     }
     stamps.sort_unstable();
     if let Some((id, point)) = stamps
@@ -206,6 +223,23 @@ pub fn check_durable_frame_with_handles(
         fields_checked: u32::try_from(layout.fields.len()).unwrap_or(u32::MAX),
         layout_digest: layout.layout_digest(),
     })
+}
+
+/// Check frame safety and bind every stamp to the attested function and current layout.
+pub(crate) fn check_durable_frame_for_fn(
+    layout: &StateLayout,
+    fn_identity: blaze_ids::ContentId,
+    ephemeral_handles_across_suspend: u32,
+    alloc: Alloc<'_>,
+) -> Result<DurableFrameProof, DurableViolation> {
+    let proof = check_durable_frame_with_handles(layout, ephemeral_handles_across_suspend, alloc)?;
+    for (point, &actual) in (0..layout.points).zip(layout.suspend_point_ids.iter()) {
+        let expected = SuspendPointId::derive(fn_identity, point, proof.layout_digest());
+        if actual != expected {
+            return Err(DurableViolation::MismatchedSuspendPointId { point, expected, actual });
+        }
+    }
+    Ok(proof)
 }
 
 /// ABI metadata for lowering a one-shot lexical `.do` coroutine body into a zero-`Pin` machine.

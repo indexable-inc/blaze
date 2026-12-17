@@ -2081,7 +2081,9 @@ pub mod testing {
             let call = match tape.int_in(0u8..=2, "call convention") {
                 0 => None,
                 1 => Some(CallClobbers::C_ABI_ARM64),
-                _ => Some(CallClobbers { clobbered: RegSet(tape.next_u64("IPRA clobbers")) }),
+                _ => Some(CallClobbers {
+                    clobbered: RegSet(tape.next_u64("IPRA clobbers") & !(1u64 << 31)),
+                }),
             };
             let shape = Shape {
                 gprs: tape.int_in(0..=42, "live GPRs"),

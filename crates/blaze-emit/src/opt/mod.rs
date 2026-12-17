@@ -2035,8 +2035,32 @@ fn x64_needs_legalization(view: &View<'_>, machine: Machine) -> bool {
     x64_lanes_needed(view, machine) || soft_fp_abi::has_scalar_soft_fp(view)
 }
 
-fn x64_legalize_error(error: LegalizeError) -> TierError {
-    let tier = TierName::Optimizer;
+fn to_pass_os(machine: Machine) -> Result<crate::Os, TierError> {
+    match machine.os {
+        blaze_tier::Os::MacOs => Ok(crate::Os::MacOs),
+        blaze_tier::Os::Linux => Ok(crate::Os::Linux),
+        blaze_tier::Os::Device => Err(TierError::Machine { tier: TierName::Optimizer, machine }),
+    }
+}
+
+fn slot_error(tier: TierName, error: EmitError) -> TierError {
+    match error {
+        EmitError::TooLarge { what } => TierError::TooLarge { tier, what },
+        EmitError::Unsupported { inst, why, .. } | EmitError::Asm { inst, why, .. } => {
+            TierError::Refused { tier, inst: Some(inst), what: why }
+        }
+        EmitError::Signature { why } | EmitError::Data { why, .. } | EmitError::Record { why } => {
+            TierError::Refused { tier, inst: None, what: why }
+        }
+        EmitError::NoVia { place } => TierError::NoName { tier, of: blaze_tier::Outside::Func(place) },
+        EmitError::Legalize(error) => legalize_error(tier, error),
+        EmitError::Pass { pass, error } => TierError::Pass { tier, pass: pass.as_str(), error },
+        EmitError::PassBrokeVerify { pass, why } => TierError::PassBrokeVerify { tier, pass: pass.as_str(), why },
+        EmitError::Selector { error, .. } => error,
+    }
+}
+
+fn legalize_error(tier: TierName, error: LegalizeError) -> TierError {
     match error {
         LegalizeError::NoRoutine(r) => TierError::Refused { tier, inst: None, what: r.symbol() },
         LegalizeError::Scalable => TierError::Refused { tier, inst: None, what: "scalable vector" },
@@ -2159,6 +2183,7 @@ impl Optimizer {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, MidendCounters, BackendMode), TierError> {
+        to_pass_os(machine)?;
         if self.profile == EmitProfile::Fast {
             let abi = OptRecordAbiOpts::for_machine_fast(machine);
             let streamed = match machine.arch {
@@ -2167,17 +2192,15 @@ impl Optimizer {
                 Arch::Nvptx64 | Arch::Amdgpu => None,
             };
             if let Some(mut emitted) = streamed {
-                // Standalone x64 emission has no source table. Keep intrinsic
+                // Standalone emission has no source table. Keep intrinsic
                 // arithmetic traps and discard unresolved Unreachable ordinals.
-                if machine.arch == Arch::X86_64 {
-                    apply_trap_sources(&mut emitted, &[], alloc);
-                }
+                apply_trap_sources(&mut emitted, &[], alloc);
                 return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
             }
         }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
-                .map_err(x64_legalize_error)?;
+                .map_err(|error| legalize_error(TierName::Optimizer, error))?;
             Some(legal)
         } else {
             None
@@ -2221,7 +2244,8 @@ impl Optimizer {
                     fast_mode,
                     sfi: None,
                 };
-                let (emitted, _, _) = misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc)?;
+                let (mut emitted, _, _) = misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc)?;
+                apply_trap_sources(&mut emitted, &[], alloc);
                 Ok((emitted, counters, if fast_mode { BackendMode::Fast } else { BackendMode::Optimizing }))
             }
             Arch::X86_64 => {
@@ -3150,6 +3174,10 @@ fn emit_opt_record_planted_with_bpg2<'a>(
             why: "GPU code (expected an AArch64 or x86-64 target)",
         }));
     }
+    let os = to_pass_os(machine).map_err(|error| {
+        let selector = if machine.arch == Arch::X86_64 { Selector::X64 } else { Selector::Misel };
+        selector_refused(selector, None, error)
+    })?;
     let mut bound = TrapColumns::new(alloc);
     let mut origins = crate::guard_scratch(cap::Vec::new(), alloc);
     if machine.arch == Arch::X86_64 {
@@ -3221,10 +3249,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     let isa = Isa {
         arch: crate::Arch::Arm64,
         lse: (machine.features & Machine::LSE) != 0,
-        os: match machine.os {
-            blaze_tier::Os::MacOs => crate::Os::MacOs,
-            blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
-        },
+        os,
     };
     let has_fast_abi_req = opts.internal_fast
         || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();

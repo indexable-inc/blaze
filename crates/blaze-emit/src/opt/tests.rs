@@ -906,6 +906,27 @@ fn tail_escape_reaches_both_invoke_successors() {
 }
 
 #[test]
+fn standalone_a64_discards_unresolved_traps_and_rejects_device_os() {
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    b.unreachable();
+    let func = must_ok(b.finish_verified());
+    let device = Machine { os: Os::Device, ..MAC_ARM64 };
+    for opt in [Optimizer::fast(), Optimizer::standalone()] {
+        let emitted = must_ok(opt.emit(func.verified(), &NoNames, MAC_ARM64, alloc));
+        assert!(emitted.traps.iter().all(|row| !matches!(row.site, Some((0, _)))));
+        assert!(matches!(
+            opt.emit(func.verified(), &NoNames, device, alloc),
+            Err(blaze_tier::TierError::Machine { machine, .. }) if machine == device
+        ));
+    }
+}
+
+#[test]
 fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
     use blaze_code::record::{Held, Subject, TrapKind, TrapSource};
     use super::{EmitProfile, OptRecordAbiOpts, Plant, RecordTier, SelectorChoice, emit_opt_record_planted};
@@ -1873,34 +1894,40 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
         let view = program.func().view();
         let args = program.args();
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
-        let want = match eval::run_in(view, args, FUEL, Global) {
-            Ok(Outcome::Returned(vals)) => match vals.as_slice() {
-                [Val::Int(n)] => n.truncate_to::<u64>(),
-                [] | [Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }] | [_, _, ..] => return Ok(()),
-            },
-            Ok(Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) | Err(_) => return Ok(()),
+        let vals = match eval::run_in(view, args, FUEL, Global) {
+            Ok(Outcome::Returned(vals)) => vals,
+            Ok(Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => return Ok(()),
+            Err(why) => return Err(Broke::Harness(format!("eval: {why:?}"))),
         };
+        let [Val::Int(n)] = vals.as_slice() else {
+            return Err(Broke::Harness(format!("unexpected BASELINE result: {vals:?}")));
+        };
+        let want = n.truncate_to::<u64>();
 
         let garbage = tape.next_u64("garbage above arg widths");
         let mut regs = [0u64; 4];
         for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
-            let Val::Int(bits) = *arg else { return Ok(()) };
+            let Val::Int(bits) = *arg else {
+                return Err(Broke::Harness(format!("unexpected BASELINE argument: {arg:?}")));
+            };
             let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
             regs[at] = bits.truncate_to::<u64>() | (garbage & !mask(width));
         }
 
-        // 1. Test Optimizer standalone (native fused A64 emitter) whenever in subset.
-        if let Ok(emitted) = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()) {
-            let (exec, _) = load_exec(emitted);
-            let got = run::call(&exec, regs);
-            if got != want {
-                return Err(Broke::Oracle(format!(
-                    "Optimizer::standalone diverged: got {got:#x}, eval {want:#x} on {args:x?}\n{}",
-                    blaze_lir::print(view)
-                )));
-            }
-            standalone_compared.set(standalone_compared.get() + 1);
+        let emitted = match Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()) {
+            Ok(emitted) => emitted,
+            Err(blaze_tier::TierError::Refused { .. }) => return Ok(()),
+            Err(why) => return Err(Broke::Harness(format!("emit: {why:?}"))),
+        };
+        let (exec, _) = load_exec(emitted);
+        let got = run::call(&exec, regs);
+        if got != want {
+            return Err(Broke::Oracle(format!(
+                "Optimizer::standalone diverged: got {got:#x}, eval {want:#x} on {args:x?}\n{}",
+                blaze_lir::print(view)
+            )));
         }
+        standalone_compared.set(standalone_compared.get() + 1);
         Ok(())
     });
 

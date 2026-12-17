@@ -604,7 +604,12 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     for at in 0..n {
         loops.push(at > 0 && at + 1 < n && tape.bool("loops"));
     }
-    let mut args = crate::scratch_vec(params.len(), scratch);
+    let mut args = guard_vec(cap::Vec::new(), scratch);
+    args.try_reserve_exact(params.len()).map_err(|cause| BuildError::Allocation {
+        inst: b.view().len(),
+        table: "flat program arguments",
+        cause,
+    })?;
     for ty in params.iter() {
         let bits = ty.bits(64);
         let value = tape.u128("argument");

@@ -198,7 +198,7 @@ fn propagate_inner<A: Allocator + Copy>(
     }
     let mut facts = Facts {
         view,
-        rebound: if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)) } else { 0..0 },
+        rebound: if view.has_suspend() { view.params(Block(0)) } else { 0..0 },
         plant: cfg!(test) && plant == Plant::FoldSubAsAdd,
         aliases,
         known: scratch_filled(len, Known::No, wave_alloc),

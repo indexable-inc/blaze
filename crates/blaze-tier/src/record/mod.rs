@@ -214,11 +214,8 @@ pub struct Emitted<'a> {
     pub targets: Vec<Target>,
     pub relocs: Vec<Reloc>,
     pub words: Vec<Word>,
-    /// The frame's size in bytes below the frame record.
-    pub frame: u32,
     pub pads: Vec<Pad>,
-    /// The unwind frame and rows (blaze-code unwind.rs), for every tier.
-    pub unwind_frame: Option<Frame>,
+    /// Unwind rows (blaze-code unwind.rs), for every tier.
     pub unwind: Vec<Row>,
     pub loops: Vec<LoopHeader>,
     pub live: Vec<Live>,
@@ -233,14 +230,6 @@ pub struct Emitted<'a> {
     /// sorts them by symbol and refuses any that disagree with the targets.
     pub declared: Vec<DeclaredRow>,
     pub text: Vec<u8>,
-    /// log2 of the alignment the code's first byte is placed at: the most the code's own data
-    /// rows ask (each row's offset in `code` a multiple of its alignment), from
-    /// [`LEAST_CODE_ALIGN`] to blaze-code's `MOST_PART_ALIGN`. The placer refuses an address
-    /// that does not honour it (place.rs).
-    pub code_align: u8,
-    /// log2 of the alignment the relro part's first byte is placed at, as `code_align` for its
-    /// rows; at least [`LEAST_RELRO_ALIGN`].
-    pub relro_align: u8,
     /// Per `unreachable`'s `brk`, the construct it ends (blaze-code record.rs `TrapRow`: its
     /// item-relative site, where the switched value is held, the enum read): what the run's
     /// fault report names. In any order; the seal sorts them by offset.
@@ -251,6 +240,18 @@ pub struct Emitted<'a> {
     /// so no line or column is in a record's bytes or key. In any order; the seal sorts them by
     /// (part, offset).
     pub position_slots: Vec<PositionRow>,
+    /// The frame's size in bytes below the frame record.
+    pub frame: u32,
+    /// The frame described by the unwind rows.
+    pub unwind_frame: Option<Frame>,
+    /// log2 of the alignment the code's first byte is placed at: the most the code's own data
+    /// rows ask (each row's offset in `code` a multiple of its alignment), from
+    /// [`LEAST_CODE_ALIGN`] to blaze-code's `MOST_PART_ALIGN`. The placer refuses an address
+    /// that does not honour it (place.rs).
+    pub code_align: u8,
+    /// log2 of the alignment the relro part's first byte is placed at, as `code_align` for its
+    /// rows; at least [`LEAST_RELRO_ALIGN`].
+    pub relro_align: u8,
     /// Whether this record holds variable-length System V AMD64 (`x86_64`) machine code.
     /// When `true`, [`seal`] sets [`FLAG_X86_64`] automatically even for zero-reloc leaf records.
     pub is_x86_64: bool,
@@ -294,9 +295,7 @@ impl<'a> Emitted<'a> {
             targets: Vec::new(),
             relocs: Vec::new(),
             words: Vec::new(),
-            frame: 0,
             pads: Vec::new(),
-            unwind_frame: None,
             unwind: Vec::new(),
             loops: Vec::new(),
             live: Vec::new(),
@@ -307,10 +306,12 @@ impl<'a> Emitted<'a> {
             names: Vec::new(),
             declared: Vec::new(),
             text: Vec::new(),
-            code_align: LEAST_CODE_ALIGN,
-            relro_align: LEAST_RELRO_ALIGN,
             traps: Vec::new(),
             position_slots: Vec::new(),
+            frame: 0,
+            unwind_frame: None,
+            code_align: LEAST_CODE_ALIGN,
+            relro_align: LEAST_RELRO_ALIGN,
             is_x86_64: false,
         }
     }

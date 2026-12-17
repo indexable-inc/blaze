@@ -1199,7 +1199,7 @@ fn dead_inner<A: Allocator + Copy>(
     let blocks = view.blocks();
     let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut any_merge = false;
-    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
+    let poll_params = if view.has_suspend() { view.params(Block(0)).len() } else { 0 };
     for (a, slot) in merge_next.iter_mut().enumerate() {
         if reached.get(a) != Some(&true) {
             continue;
@@ -1252,7 +1252,7 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     let into = incoming(&view, &reached, &no_jumps, wave_alloc)?;
     let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut any_merge = false;
-    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
+    let poll_params = if view.has_suspend() { view.params(Block(0)).len() } else { 0 };
     for (a, slot) in merge_next.iter_mut().enumerate() {
         if reached.get(a) != Some(&true) {
             continue;

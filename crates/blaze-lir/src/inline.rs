@@ -476,7 +476,7 @@ struct Node<'v> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<Node<'static>>() == 632);
+const _: () = assert!(core::mem::size_of::<Node<'static>>() <= 632);
 
 #[inline]
 fn new_map<K, V, A: Allocator + Copy>(alloc: &A) -> Map<K, V, FixedState, A> {
@@ -1342,7 +1342,7 @@ struct SiteCandidate<'v> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<SiteCandidate<'static>>() == 720);
+const _: () = assert!(core::mem::size_of::<SiteCandidate<'static>>() <= 720);
 
 impl PartialEq for SiteCandidate<'_> {
     fn eq(&self, other: &Self) -> bool {

@@ -994,7 +994,7 @@ fn pre_round<A: Allocator + Copy>(
     let mut cursor = 0usize;
     // Each poll supplies fresh entry arguments. An expression reading one
     // directly cannot reuse a result computed before suspension.
-    let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) {
+    let poll_params = if view.has_suspend() {
         view.params(Block(0)).len()
     } else {
         0

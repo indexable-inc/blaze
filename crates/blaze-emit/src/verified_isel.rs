@@ -577,7 +577,16 @@ pub fn count_verified_isel_ops(view: View<'_>) -> u32 {
         // Register and immediate forms both count. Only Iconst and Select
         // require a particular operand shape to have any matching rule.
         let small = op == Op::Iconst && view.data.get(inst).is_some_and(|&v| v <= u32::from(u16::MAX));
-        let cmp = op == Op::Select && view.op(view.operands(inst).value().index()) == Op::Icmp;
+        let cmp = op == Op::Select && {
+            let cond = view.operands(inst).value().index();
+            view.op(cond) == Op::Icmp && {
+                let mut operands = view.operands(cond);
+                let _cond = operands.int_cond();
+                let lhs = view.ty(operands.value());
+                let rhs = view.ty(operands.value());
+                lhs == rhs && lhs.is_scalar() && lhs.bits(view.head.ptr_bits) == 64
+            }
+        };
         let Some(rule) = select_verified_rule_for_lir_op(op, view.flags(inst), false, small, cmp) else {
             continue;
         };

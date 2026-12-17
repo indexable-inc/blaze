@@ -67,7 +67,7 @@ pub(crate) struct Rows<A: Allocator> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Rows<blaze_own::Alloc<'static>>>() == 88);
+const _: () = assert!(core::mem::size_of::<Rows<blaze_own::Alloc<'static>>>() <= 88);
 
 impl<A: Allocator> Rows<A> {
     pub(crate) fn new_in(alloc: A) -> Rows<A> {

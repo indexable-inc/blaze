@@ -39,7 +39,7 @@ pub(super) fn within_nest_budget(view: &View<'_>) -> bool {
         && view.extra.len() <= 8192
         // Resume replaces entry arguments. Dominating assumptions and
         // loop-invariant bounds are only valid within a single poll.
-        && !view.ops.contains(&Op::Suspend.to_byte())
+        && !view.has_suspend()
 }
 
 /// A rotated loop executes once before testing its bound. Only a positive

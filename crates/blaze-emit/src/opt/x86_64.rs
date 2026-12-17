@@ -811,7 +811,7 @@ pub(crate) fn mem_bytes_of(ty: Ty) -> Option<(u8, bool)> {
     }
     if ty.is_scalar() && ty.is_int() {
         let b = match ty.bits(64) {
-            8 => 1,
+            1 | 8 => 1,
             16 => 2,
             32 => 4,
             64 => 8,
@@ -824,9 +824,6 @@ pub(crate) fn mem_bytes_of(ty: Ty) -> Option<(u8, bool)> {
 
 /// Atomic i1 uses one byte, with padding ignored on reads and cleared on writes.
 fn atomic_bytes(ty: Ty) -> Option<u8> {
-    if ty == Ty::I1 {
-        return Some(1);
-    }
     let (bytes, fp) = mem_bytes_of(ty)?;
     (!fp).then_some(bytes)
 }
@@ -1542,12 +1539,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             }
             Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat if vec_ty.is_none() => {
                 if (!matches!(ty.bits(64), 8 | 16 | 32 | 64) && !is_i128_ty(ty)) || is_fp_ty(ty).is_some() {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 sat/bitrev width" });
+                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 saturating arithmetic width" });
                 }
             }
             Op::Bitrev => {
-                if (!matches!(ty.bits(64), 8 | 16 | 32 | 64) && !is_i128_ty(ty)) || is_fp_ty(ty).is_some() {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 sat/bitrev width" });
+                if !i128_ty && !(ty.is_scalar() && ty.is_int() && matches!(ty.bits(64), 1 | 8 | 16 | 32 | 64)) {
+                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 bitrev width" });
                 }
             }
             Op::Project if asm_checked.is_none() => {
@@ -1570,6 +1567,19 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                         tier: TIER,
                         inst: Some(u32_of(inst)),
                         what: "unsupported x86-64 switch scrutinee",
+                    });
+                }
+            }
+            Op::AtomicLoad | Op::AtomicStore => {
+                let access_ty = if op == Op::AtomicStore {
+                    let at = to_idx(at_u32(view.data, inst));
+                    ty_at(view.tys, to_idx(at_u32(view.extra, at)))
+                } else {
+                    ty
+                };
+                if atomic_bytes(access_ty).is_none() {
+                    return Err(TierError::Refused {
+                        tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 atomic load/store type",
                     });
                 }
             }
@@ -1601,7 +1611,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
             | Op::Cancelled | Op::GpuDiscard | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
             | Op::Asm | Op::TlsAddr | Op::Frem | Op::Load | Op::Store
-            | Op::AtomicLoad | Op::AtomicStore | Op::Fence | Op::MaskedLoad
+            | Op::Fence | Op::MaskedLoad
             | Op::MaskedStore | Op::Gather | Op::Scatter | Op::GpuBarrier | Op::Udiv | Op::Sdiv
             | Op::Urem | Op::Srem | Op::DynAlloca | Op::StackRestore | Op::Param | Op::Iconst
             | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
@@ -2870,7 +2880,10 @@ fn emit_opt_x64_inner<'a>(
     let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc)
         .map_err(|error| super::MidendError::Pass { pass: super::MidendPass::ReorderBlocksRpo, error }.into_tier())?;
     let view = rpo_owned.as_ref().map_or(view, |r| r.func().view());
+    let old_inst_of_new = rpo_owned.as_ref().map(|r| r.old_inst_of_new());
 
+    // Keep every refusal in RPO coordinates until it crosses this scope.
+    BrandedAlloc::scope(alloc, |balloc| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let func_sig = view.sig(SigId(view.head.sig));
 
     let len = view.len();
@@ -2934,10 +2947,10 @@ fn emit_opt_x64_inner<'a>(
             if view.op(term) != Op::Br {
                 return None;
             }
-            let orig_inst = rpo_owned
-                .as_ref()
-                .and_then(|r| r.old_inst_of_new().get(term).copied())
-                .unwrap_or(term);
+            let orig_inst = match old_inst_of_new {
+                Some(map) => *map.get(term)?,
+                None => term,
+            };
             profile.branch_counts(body, u32_of(orig_inst))
         };
         compute_block_layout_with_pgo(&view, Some(&cb), alloc)
@@ -2993,9 +3006,8 @@ fn emit_opt_x64_inner<'a>(
         && view.slots.iter().all(|s| s.align <= 12)
     {
         const X64_FRAME_LIMIT: u64 = 0x7fff_ffff;
-        let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc) else {
-            return Err(FRAME_OVERFLOW);
-        };
+        let packed = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc)
+            .map_err(|err| super::slot_error(TIER, err))?;
         let mut packed_slots = with alloc = alloc { scratch_vec(cap::Vec::<i32>::with_capacity(packed.slot_at.len())) };
         for &off in packed.slot_at.as_slice() {
             let Ok(off_i32) = i32::try_from(off) else {
@@ -3023,7 +3035,6 @@ fn emit_opt_x64_inner<'a>(
     };
 
     // 1. Precompute block ownership, use counts, constants, and loop depths (single-slab SoAs).
-    BrandedAlloc::scope(alloc, |balloc| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let mut inst_soa = LinearGuard::new(
         X64InstTable::from_elem_in(
             balloc,
@@ -3089,14 +3100,14 @@ fn emit_opt_x64_inner<'a>(
             set_at(const_u64, i, extract_const_u64(&view, i));
             set_at(last_use, i, i);
             if !ordinals.is_empty() && view.op(i) == Op::Unreachable {
-                let old = match &rpo_owned {
-                    Some(r) => *r.old_inst_of_new().get(i).ok_or(TierError::Refused {
-                        tier: TIER, inst: Some(u32_of(i)), what: "missing x86-64 instruction mapping",
+                let old = match old_inst_of_new {
+                    Some(map) => *map.get(i).ok_or(TierError::Refused {
+                        tier: TIER, inst: None, what: "missing x86-64 instruction mapping",
                     })?,
                     None => i,
                 };
                 let ordinal = *ordinals.get(old).ok_or(TierError::Refused {
-                    tier: TIER, inst: Some(u32_of(old)), what: "missing x86-64 trap ordinal",
+                    tier: TIER, inst: Some(u32_of(i)), what: "missing x86-64 trap ordinal",
                 })?;
                 if ordinal != u32::MAX {
                     set_at(fusion, i, X64Fusion::Unreachable { ordinal });
@@ -4149,6 +4160,14 @@ fn emit_opt_x64_inner<'a>(
         )?
     };
     Ok((emitted, stats))
+    }).map_err(|mut error| {
+        if let (Some(map), TierError::Refused { inst: Some(inst), .. }) = (old_inst_of_new, &mut error) {
+            let Some(&old) = map.get(to_idx(*inst)) else {
+                return TierError::Refused { tier: TIER, inst: None, what: "missing x86-64 instruction mapping" };
+            };
+            *inst = u32_of(old);
+        }
+        error
     })
 }
 
@@ -7000,6 +7019,9 @@ fn emit_x64_alu_mem_inst<'a>(
                         match addr {
                             X64ScalarAddr::Disp(base, off) => x64::load_disp(&mut (&mut code.0, alloc), bytes, dst, base, off),
                             X64ScalarAddr::Sib(base, idx, scale) => x64::load_sib(&mut code.0, bytes, dst, base, idx, scale),
+                        }
+                        if ty == Ty::I1 {
+                            X64EmitCtx::narrow_x64(&mut code.0, dst, 1);
                         }
                     }
                     if let Some(s) = sp {
@@ -10783,7 +10805,7 @@ mod tests {
                 assert_eq!(emitted.code.last().copied(), Some(0xc3));
             }
         }
-        for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+        for ty in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
             b.set_signature(sig);
@@ -12001,6 +12023,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordinary_i1_memory_masks_the_loaded_byte_before_store() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let bit = b.load(Ty::I1, Flags::NONE, p, 0, MemAttrs::aligned(0));
+        b.store(Flags::NONE, bit, p, 1, MemAttrs::aligned(0));
+        b.ret(&[]);
+        let func = must_ok_msg(b.finish_verified(), "ordinary i1 memory LIR verifies");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i1 memory emits");
+        let expected = [
+            0x44, 0x0f, 0xb6, 0x07, // movzx r8d, byte ptr [rdi]
+            0x41, 0x83, 0xe0, 0x01, // and r8d, 1
+            0x44, 0x88, 0x47, 0x01, // mov byte ptr [rdi + 1], r8b
+        ];
+        assert!(emitted.code.windows(expected.len()).any(|w| w == expected));
     }
 
     #[test]
