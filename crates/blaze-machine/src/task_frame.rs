@@ -133,16 +133,18 @@ impl<A, M> TaskFrame<A, M, NoPlant> {
 #[cfg(test)]
 #[test]
 fn ticket_reuse_waits_for_drain() {
+    use crate::{must_err, must_ok};
+
     let mut frame = TaskFrame::new((), ());
-    let first = frame.start_dma().unwrap();
+    let first = must_ok(frame.start_dma());
     frame.next_ticket = u32::MAX - 1;
-    let last = frame.start_dma().unwrap();
-    frame.try_complete_dma(last).unwrap();
-    assert_eq!(frame.start_dma().unwrap_err().in_flight_dma, 1);
-    frame.try_complete_dma(first).unwrap();
-    let reused = frame.start_dma().unwrap();
+    let last = must_ok(frame.start_dma());
+    must_ok(frame.try_complete_dma(last));
+    assert_eq!(must_err(frame.start_dma()).in_flight_dma, 1);
+    must_ok(frame.try_complete_dma(first));
+    let reused = must_ok(frame.start_dma());
     assert_eq!(reused.id(), 0);
-    frame.try_complete_dma(reused).unwrap();
+    must_ok(frame.try_complete_dma(reused));
 }
 
 impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {

@@ -111,6 +111,15 @@
         "crates/blaze-site-gen/src/html.rs",
         "crates/blaze-site-gen/src/pages/mod.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Propagate configuration errors in the published RFC test example.",
+      "mechanism": "Return Result from reads_defaults and use ? before checking the port. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-site-gen/src/world/rfcs.rs"
+      ]
     }
   ],
   "open": [

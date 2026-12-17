@@ -1,6 +1,17 @@
 use blaze_sim::Config;
 
-use crate::prelude::*;
+use crate::prelude::{
+    AccessAxis, AddF32, AddU32, AddressMode, BankConfig, Candidate, Chunks, CuteLayout, Filter,
+    Flat, Global, Grid, IVec3, IVec4, InstanceIndex, Linear, Mat2, Mat3, Mat4, MaxF32, MemorySpace,
+    MinF32, Monoid, OptGoal, Position, ProceduralAabb, RawOut, Ray, RayFlags, RayQuery, Reg, RtHit,
+    Sampler, Schedule, Shared, SharedMem, SpaceKind, Swizzle, TargetModel, TensorMem, Texture2d,
+    Texture2dWrite, Thread, TileView, Tiles, Tlas, Triangle, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4,
+    Vendor, VertexIndex, Worklist, WorklistStats, abs, asfloat, asint, asuint, at, atan2, ceil, cos,
+    cross, distance, dot, exp, exp2, f16tof32, f32tof16, faceforward, floor, fma, frac, fract,
+    ivec2, ivec3, ivec4, lerp, ln, log2, normalize, pow, reflect, refract, round, rsqrt, select,
+    sign, sin, smoothstep, sqrt, tan, to_f32, trunc, uvec2, uvec3, uvec4, vec2, vec3,
+    vec4, workgroup_barrier, workgroup_shared,
+};
 use crate::{Field, FieldKind, Interp, Kind, Out, Slot, Stage, Table, ValueTy};
 
 #[repr(C)]

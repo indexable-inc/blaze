@@ -8911,7 +8911,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let tp = self.place_of(t);
                 self.b.assign(tp, Operand::Copy(ip), self.span(e));
             }
-            // Indexing an immutable `static` (e.g. `&INFO[self as usize]`) or a promotable
+            // Indexing an immutable `static` (e.g. `&INFO[index]`) or a promotable
             // `Freeze` constant array borrows `'static` storage directly rather than a stack
             // temporary that would die with the fn.
             if static_base {

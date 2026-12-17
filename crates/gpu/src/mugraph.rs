@@ -1486,9 +1486,16 @@ fn search(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ElemOp, MemLevel, MuGraph, MuGraphError, MuGraphStats, MuOp, NodeId, ReduceKind, SplitMix64,
+        SuperoptBudget, SuperoptPlant, TensorArithmetic, TensorShape, TilePolicy, VerifiedMuGraph,
+        evaluate, live_nodes, search, superoptimize_mugraph,
+    };
+    use crate::schedule::TargetModel;
     use alloc::boxed::Box;
     use alloc::format;
+    use blaze_own::cap::Vec;
+    use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_sim::{Broken, Config, Tape};
     use core::fmt;
 

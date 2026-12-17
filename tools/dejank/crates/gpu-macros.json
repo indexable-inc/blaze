@@ -79,6 +79,16 @@
       "summary": "Verified that no panicking extraction calls required removal.",
       "mechanism": "Scanned all of src with rg, including multiline calls. No source changes.",
       "files": []
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Remove both generated glob imports and preserve shader index width.",
+      "mechanism": "Resolve types and shared array lengths in the entry scope. Lower host index widening to the original GPU index. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
     }
   ],
   "open": [],

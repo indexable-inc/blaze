@@ -1453,8 +1453,18 @@ impl<'a> Responses<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::{Vec, cap};
+
+    use super::{
+        Canon, Decode, MAX_VARS, P_WF, RespGoal, Responses, T_BOOL, T_CANON, T_FNPTR,
+        T_RE_PLACEHOLDER, bad_word, header, var_kind_word, word_node,
+    };
+    use crate::assembly::Via;
+    use crate::error::SolveError;
+    use crate::guarded::guard;
+    use crate::term::{Certainty, Def, FnPtrHeader, GoalSource, Pred, TyKind, VarKind};
     use crate::testing::tys::TestTys;
+    use crate::tys::{Relate, Tys};
 
     #[test]
     fn unused_binders_survive_decode_and_fold() -> Result<(), SolveError> {

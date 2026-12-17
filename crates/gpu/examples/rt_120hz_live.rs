@@ -27,6 +27,9 @@
 //! - `1` / `2` / `4`: switch samples-per-pixel live (1, 2, or 4 SPP)
 //! - `Esc` / `Q` or close button: quit
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
 use blaze_silicon::{
     FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
     MetalBuffer, MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
@@ -37,7 +40,13 @@ use gpu::diff::{
     EvalVal, emit_msl_bwd_diff, emit_msl_symbolic_grad, eval_bwd_diff_fn, eval_symbolic_grad_fn,
 };
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
-use gpu::prelude::*;
+use gpu::math::to_usize;
+use gpu::prelude::{
+    RtHit, Texture2d, Texture2dWrite, Thread, Tlas, UVec3, UVec4, Vec2, Vec3, Vec4, abs, asfloat,
+    asuint, at, cos, cross, dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract,
+    sin, to_f32, to_u32, uvec2, uvec4, vec2, vec3, vec4,
+};
+use numeric::{f32_from_usize, f64_from_u64, f64_from_usize};
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -949,7 +958,7 @@ fn oct_encode(n: Vec3) -> u32 {
         oy = ty;
     }
     // Round before biasing. Both lanes are exact integers in 384..=32384.
-    let pack = |v: f32| ((v.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0) as u32;
+    let pack = |v: f32| to_u32((v.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0);
     pack(ox) | (pack(oy) << 16)
 }
 
@@ -1055,8 +1064,8 @@ fn build_gallery_pillars(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let mut next_vertex = 0;
     push_box(verts, idxs, &mut next_vertex, [0.0, -1.03, 0.0], [1.15, 0.12, 1.15]);
     push_box(verts, idxs, &mut next_vertex, [0.0, -0.86, 0.0], [0.85, 0.06, 0.85]);
-    for k in 0..6 {
-        let ang = (k as f32) * (TAU / 6.0) + 0.35;
+    for k in 0u8..6 {
+        let ang = f32::from(k) * (TAU / 6.0) + 0.35;
         let r = 5.4;
         let x = r * ang.cos();
         let z = r * ang.sin();
@@ -1068,11 +1077,11 @@ fn build_gallery_pillars(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
 fn build_uv_sphere(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let (seg_u, seg_v) = (64_u32, 32_u32);
     for iv in 0..=seg_v {
-        let phi = PI * (iv as f32) / (seg_v as f32);
+        let phi = PI * to_f32(iv) / to_f32(seg_v);
         let sin_p = phi.sin();
         let cos_p = phi.cos();
         for iu in 0..=seg_u {
-            let theta = TAU * (iu as f32) / (seg_u as f32);
+            let theta = TAU * to_f32(iu) / to_f32(seg_u);
             let x = sin_p * theta.cos();
             let y = cos_p;
             let z = sin_p * theta.sin();
@@ -1100,7 +1109,7 @@ fn build_torus_knot(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let tube_r = 0.21_f32;
 
     for iu in 0..=seg_u {
-        let t = TAU * (iu as f32) / (seg_u as f32);
+        let t = TAU * to_f32(iu) / to_f32(seg_u);
         let c = knot_pos(t);
         let tangent = normalize(knot_pos(t + 0.002) - knot_pos(t - 0.002));
         let up = vec3(0.0, 1.0, 0.0);
@@ -1112,7 +1121,7 @@ fn build_torus_knot(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
         let b = normalize(cross(tangent, n));
 
         for iv in 0..=seg_v {
-            let a = TAU * (iv as f32) / (seg_v as f32);
+            let a = TAU * to_f32(iv) / to_f32(seg_v);
             let dir = normalize(n * a.cos() + b * a.sin());
             let p = c + dir * tube_r;
             verts.push(make_vertex([p.x, p.y, p.z], [dir.x, dir.y, dir.z]));
@@ -1133,7 +1142,7 @@ fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let bot = vec3(0.0, -1.35, 0.0);
     let mut ring = [Vec3::splat(0.0); 6];
     for (k, slot) in ring.iter_mut().enumerate() {
-        let a = (k as f32) * (TAU / 6.0);
+        let a = f32_from_usize(k) * (TAU / 6.0);
         *slot = vec3(a.cos() * 0.72, 0.0, a.sin() * 0.72);
     }
     let mut next_vertex = 0;
@@ -1294,7 +1303,7 @@ fn run() -> Result<(), String> {
             return Err(format!("invalid triangle index count {count} at offset {i0}"));
         }
         let tris = count / 3;
-        Ok((MeshRange { offsets: uvec4(v0, i0, tris, 0) }, tris as usize))
+        Ok((MeshRange { offsets: uvec4(v0, i0, tris, 0) }, to_usize(tris)))
     };
     let (m_floor, t_floor) = append_mesh(build_gallery_floor)?;
     let (m_pillars, t_pillars) = append_mesh(build_gallery_pillars)?;
@@ -1317,13 +1326,13 @@ fn run() -> Result<(), String> {
     let build_compacted_blas =
         |mr: MeshRange, tris: usize| -> Result<(MetalAccelStruct, usize), String> {
             let mesh_indices = indices
-                .get(mr.offsets.y as usize..)
+                .get(to_usize(mr.offsets.y)..)
                 .and_then(|tail| tail.get(..tris.checked_mul(3)?))
                 .ok_or("BLAS index range exceeds the scene")?;
             let last = mesh_indices.iter().copied().max().ok_or("empty BLAS")?;
             let mesh_vertices = vertices
-                .get(mr.offsets.x as usize..)
-                .and_then(|tail| tail.get(..=last as usize))
+                .get(to_usize(mr.offsets.x)..)
+                .and_then(|tail| tail.get(..=to_usize(last)))
                 .ok_or("BLAS vertex range exceeds the scene")?;
             let vb = metal
                 .new_typed_buffer_from_slice(mesh_vertices)
@@ -1354,7 +1363,7 @@ fn run() -> Result<(), String> {
         .ok_or("compacted BLAS byte count overflow")?;
     let knot_ratio = blas_knot.compacted_ratio(raw_knot);
     let saved_pct = if total_uncompacted > 0 {
-        (1.0 - (total_compacted as f64) / (total_uncompacted as f64)) * 100.0
+        (1.0 - f64_from_usize(total_compacted) / f64_from_usize(total_uncompacted)) * 100.0
     } else {
         0.0
     };
@@ -1577,7 +1586,7 @@ fn run() -> Result<(), String> {
             [1.00, 0.48, 0.28], // sunset coral
         ];
         for k in 0..NUM_LIGHTS {
-            let fk = k as f32;
+            let fk = f32_from_usize(k);
             let (pos, radius, color, intensity) = if k == 0 {
                 let ang = -t * 0.95 + 0.4;
                 (
@@ -1595,10 +1604,10 @@ fn run() -> Result<(), String> {
                     16.0,
                 )
             } else {
-                let idx = (k - 2) as f32;
+                let idx = f32_from_usize(k - 2);
                 let dir_sign = if k % 2 == 0 { 1.0 } else { -1.0 };
                 let ang = dir_sign * t * (0.42 + 0.04 * (idx % 5.0)) + idx * (TAU / 14.0);
-                let ring_r = 2.65 + 0.55 * (idx * 1.3 + t * 0.5).sin().abs() + 0.75 * ((k % 3) as f32 * 0.5);
+                let ring_r = 2.65 + 0.55 * (idx * 1.3 + t * 0.5).sin().abs() + 0.75 * (f32_from_usize(k % 3) * 0.5);
                 let y = 0.25 + 1.85 * (0.5 + 0.5 * (t * 0.85 + fk * 0.9).sin());
                 (
                     [ring_r * ang.cos(), y, ring_r * ang.sin()],
@@ -1662,8 +1671,8 @@ fn run() -> Result<(), String> {
          {NUM_INSTANCES} TLAS instances, {NUM_LIGHTS} ReSTIR lights ({total_instanced_tris} tris) | \
          EDR headroom {init_edr:.2}x | \
          Drag=orbit, Scroll=zoom, Space=pause, R=reset, D=diff, V=SVGF, H=HDR, O=opt, 1/2/4=SPP, Esc=quit",
-        (total_uncompacted as f64) / 1024.0,
-        (total_compacted as f64) / 1024.0,
+        f64_from_usize(total_uncompacted) / 1024.0,
+        f64_from_usize(total_compacted) / 1024.0,
     );
 
     let mut cam_yaw = 0.45_f32;
@@ -1821,7 +1830,7 @@ fn run() -> Result<(), String> {
             ),
         };
 
-        let tg = [(w as usize).div_ceil(8), (h as usize).div_ceil(8), 1];
+        let tg = [to_usize(w).div_ceil(8), to_usize(h).div_ceil(8), 1];
         let hist_in = &hist_tex[hist_ping];
         let hist_out = &hist_tex[1 - hist_ping];
 
@@ -1898,7 +1907,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("present_rt_passes failed: {e}"))?;
 
         if timing.last_gpu_elapsed_ns > 0 {
-            let ns = timing.last_gpu_elapsed_ns as f64;
+            let ns = f64_from_u64(timing.last_gpu_elapsed_ns);
             gpu_ns_ema = if gpu_ns_ema == 0.0 { ns } else { gpu_ns_ema * 0.90 + ns * 0.10 };
         }
         if timing.presented {
@@ -1910,10 +1919,10 @@ fn run() -> Result<(), String> {
 
         let hud_dt = hud_timer.elapsed().as_secs_f64();
         if hud_dt >= 0.25 && hud_frames > 0 {
-            let fps = (hud_frames as f64) / hud_dt;
+            let fps = f64::from(hud_frames) / hud_dt;
             let gpu_ms = gpu_ns_ema / 1e6;
             // ~4.6 hardware rays/sample average (primary + 1 ReSTIR shadow + 1 sun shadow + ~1.6 bounces)
-            let est_rays_per_frame = (w as f64) * (h as f64) * (spp as f64) * 4.6;
+            let est_rays_per_frame = f64::from(w) * f64::from(h) * f64::from(spp) * 4.6;
             let grays_per_sec =
                 if gpu_ns_ema > 0.0 { est_rays_per_frame / gpu_ns_ema } else { 0.0 };
             let hdr_tag = if hdr_mode { format!("HDR {edr_headroom:.1}x") } else { "SDR".into() };

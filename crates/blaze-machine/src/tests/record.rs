@@ -1,13 +1,21 @@
 //! Deterministic transcript recording and replay through scripts.
 
-use super::*;
+use core::num::NonZeroU32;
+
+use blaze_own::FixedString;
+
+use super::{ConnToken, ExchangePlant, HttpExchange, NetErr, TransportAns, TransportReq};
+use crate::{
+    DriveError, DriveOpts, GraceBudget, Handler, Perform, RaceOutcome, RecordHandler, ScriptError,
+    Stopped, TranscriptEntry, drive, must_ok, must_some,
+};
 
 #[test]
 fn truncated_recording_rejects_even_an_empty_run() {
-    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let conn = ConnToken { slot: 0, generation: must_some(NonZeroU32::new(1)) };
     let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
     let mut recorder = RecordHandler::<_, TransportReq, TransportAns, 0>::with_capacity(&mut live);
-    recorder.perform(TransportReq::Close { conn }, |_| ()).unwrap();
+    must_ok(recorder.perform(TransportReq::Close { conn }, |_| ()));
     let mut replay = recorder.into_script();
     assert_eq!(replay.finish_run(), Err(ScriptError::CapacityExceeded { cap: 0, dropped: 1 }));
     let mut source = FixedString::<128>::new();
@@ -53,7 +61,7 @@ impl crate::RecordableRequest for TransportReq {
 
 #[test]
 fn record_handler_replays_live_machine_as_zero_io_script() {
-    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let conn = ConnToken { slot: 0, generation: must_some(NonZeroU32::new(1)) };
 
     // 1. Record a full multi-step live run (3 partial sends + 3 partial recvs + 1 close = 7 steps).
     let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
@@ -88,7 +96,7 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     // Verify copy-pasteable `Script` source emission.
     let mut src = FixedString::<4096>::new();
     assert_eq!(recorder.emit_script_source(&mut src), Ok(()));
-    let text = src.text().expect("recorded script source fits in 4096 bytes");
+    let text = must_ok(src.text());
     assert!(text.contains("let mut script = Script::new();"), "missing header:\n{text}");
     assert!(text.contains("script.expect_answer("), "missing expect_answer:\n{text}");
     assert!(text.contains("Send {"), "missing Send request:\n{text}");
@@ -126,16 +134,16 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
 
     let mut cancel_src = FixedString::<2048>::new();
     assert_eq!(cancel_rec.emit_script_source(&mut cancel_src), Ok(()));
-    let cancel_text = cancel_src.text().expect("cancel script source fits in 2048 bytes");
+    let cancel_text = must_ok(cancel_src.text());
     assert!(cancel_text.contains("script.expect_stop("), "missing expect_stop:\n{cancel_text}");
     assert!(cancel_text.contains("Stopped::cancelled("), "missing Stopped::cancelled:\n{cancel_text}");
 
     let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
     let mut custom = RecordHandler::<_, TransportReq, TransportAns, 65>::with_capacity(&mut live);
     for _ in 0..65 {
-        custom.perform(TransportReq::Close { conn }, |_| ()).unwrap();
+        must_ok(custom.perform(TransportReq::Close { conn }, |_| ()));
     }
     let mut source = FixedString::<8192>::new();
-    custom.emit_script_source(&mut source).unwrap();
-    assert!(source.text().unwrap().starts_with("let mut script = Script::<_, _, 65>::with_capacity();"));
+    must_ok(custom.emit_script_source(&mut source));
+    assert!(must_ok(source.text()).starts_with("let mut script = Script::<_, _, 65>::with_capacity();"));
 }

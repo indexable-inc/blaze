@@ -2,7 +2,15 @@
 //! The body plan is lofted between cubic Bézier half-sections. Its load waterline
 //! and sheer are also the paths used to sweep the longitudinal fittings.
 
-use super::*;
+use super::{
+    RtVertex, bulwark_top_cpu, hull_half_beam_cpu, main_deck_y_cpu, make_vertex, mesh_len,
+    push_disc_cap, push_quad, push_tapered_cyl,
+};
+use super::numeric::f32_from_usize;
+use core::f32::consts::{PI, TAU};
+use gpu::math::round_f32;
+use gpu::prelude::{Vec3, cross, normalize, to_f32, vec3};
+use gpu::vessel_blueprint::weather_deck_y;
 use blaze_cad_field::BezierCurve3;
 use blaze_units::Length;
 
@@ -17,7 +25,7 @@ fn curve(points: [[f32; 3]; 4]) -> BezierCurve3 {
 
 fn on_curve(curve: &BezierCurve3, t: f32) -> Vec3 {
     let p = curve.eval(f64::from(t));
-    vec3(p.x as f32, p.y as f32, p.z as f32)
+    vec3(round_f32(p.x), round_f32(p.y), round_f32(p.z))
 }
 
 // Separate lower body, window belt and topsides at design waterlines so the
@@ -71,7 +79,7 @@ pub(super) fn deck_strip(
     bounds1: [f32; 2],
 ) {
     let deck = |bounds: [f32; 2], z, i| {
-        let x = bounds[0] + (bounds[1] - bounds[0]) * i as f32 / 8.0;
+        let x = bounds[0] + (bounds[1] - bounds[0]) * to_f32(i) / 8.0;
         [x, deck_height(x, z), z]
     };
     for i in 0..8 {
@@ -103,10 +111,10 @@ fn plate(
         let fore = section((z - 0.005).max(-10.6), side, band);
         let aft = section((z + 0.005).min(8.8), side, band);
         for i in 0..=steps {
-            let t = i as f32 / steps as f32;
+            let t = to_f32(i) / to_f32(steps);
             let p = on_curve(&c, t);
             let d = c.derivative(f64::from(t));
-            let tangent = vec3(d.x as f32, d.y as f32, d.z as f32);
+            let tangent = vec3(round_f32(d.x), round_f32(d.y), round_f32(d.z));
             let n = cross(tangent, on_curve(&aft, t) - on_curve(&fore, t)) * side;
             verts.push(make_vertex(point(p), point(n)));
         }
@@ -141,7 +149,7 @@ fn sweep(
         let across = normalize(cross(vec3(0.0, 1.0, 0.0), tangent));
         let up = cross(tangent, across);
         for k in 0..12 {
-            let (s, c) = (TAU * k as f32 / 12.0).sin_cos();
+            let (s, c) = (TAU * to_f32(k) / 12.0).sin_cos();
             let p = center(z) + across * (width * c) + up * (height * s);
             verts.push(make_vertex(point(p), point(across * (c / width) + up * (s / height))));
             if i > 0 {
@@ -173,8 +181,8 @@ fn deadlight(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32, side: f32
         vec3(side * (width + relief), y, z)
     };
     for k in 0..48 {
-        let a = TAU * k as f32 / 48.0;
-        let b = TAU * (k + 1) as f32 / 48.0;
+        let a = TAU * to_f32(k) / 48.0;
+        let b = TAU * to_f32(k + 1) / 48.0;
         for r in 0..4 {
             let [p, q, s, t] = [rim(a, r), rim(b, r), rim(b, r + 1), rim(a, r + 1)].map(point);
             if side > 0.0 {
@@ -280,8 +288,8 @@ pub(super) fn shell(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32, st
         let c = section(8.8, 1.0, band);
         let mirror = |p: Vec3| point(vec3(-p.x, p.y, p.z));
         for i in 0..12 {
-            let a = on_curve(&c, i as f32 / 12.0);
-            let b = on_curve(&c, (i + 1) as f32 / 12.0);
+            let a = on_curve(&c, to_f32(i) / 12.0);
+            let b = on_curve(&c, to_f32(i + 1) / 12.0);
             push_quad(verts, idx, base, point(a), point(b), mirror(b), mirror(a));
         }
     }
@@ -291,7 +299,7 @@ pub(super) fn shell(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32, st
         push_tapered_cyl(verts, idx, base, vec3(-w, y, 8.8), vec3(w, y, 8.8), r, r, 8);
     }
     for n in 0..=19 {
-        let z = -10.36 + 19.16 * n as f32 / 19.0;
+        let z = -10.36 + 19.16 * to_f32(n) / 19.0;
         for side in [-1.0, 1.0] {
             let x = side * (hull_half_beam_cpu(z) - 0.06).max(0.0);
             let y = plating_height(z);
@@ -333,16 +341,16 @@ fn carving(
     let c = curve(controls);
     let first = mesh_len(verts) - base;
     for i in 0..=16 {
-        let t = i as f32 / 16.0;
+        let t = to_f32(i) / 16.0;
         let u = 1.0 - t;
         let p = on_curve(&c, t);
         let d = c.derivative(f64::from(t));
-        let tangent = normalize(vec3(d.x as f32, d.y as f32, d.z as f32));
+        let tangent = normalize(vec3(round_f32(d.x), round_f32(d.y), round_f32(d.z)));
         let wide = normalize(cross(plane, tangent));
         let out = normalize(cross(tangent, wide));
         let r = u * u * breadth[0] + 2.0 * u * t * breadth[1] + t * t * breadth[2];
         for j in 0..8 {
-            let (s, k) = (TAU * j as f32 / 8.0).sin_cos();
+            let (s, k) = (TAU * to_f32(j) / 8.0).sin_cos();
             let v = p + wide * (r * k) + out * (r * relief * s);
             verts.push(make_vertex(point(v), point(wide * k + out * (s / relief))));
             if i > 0 {
@@ -369,7 +377,7 @@ fn transom_badge(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
     push_tapered_cyl(verts, idx, base, hub - face * 0.17, hub, 0.71, 0.65, 32);
     push_disc_cap(verts, idx, base, hub, face, 0.65, 32);
     for k in 0..8 {
-        let (s, c) = (k as f32 * PI * 0.25).sin_cos();
+        let (s, c) = (to_f32(k) * PI * 0.25).sin_cos();
         let radial = vec3(s, c, 0.0);
         let across = vec3(c, -s, 0.0);
         let tip = hub + radial * if k % 2 == 0 { 0.99 } else { 0.64 } + face * 0.033;
@@ -387,7 +395,7 @@ fn transom_badge(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
     }
     for side in [-1.0, 1.0] {
         for k in 0..4 {
-            let t = k as f32 / 3.0;
+            let t = to_f32(k) / 3.0;
             carving(
                 verts,
                 idx,
@@ -443,7 +451,7 @@ fn figurehead(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
         push_tapered_cyl(verts, idx, base, eye, eye + normal * 0.05, 0.083, 0.057, 10);
         push_disc_cap(verts, idx, base, eye + normal * 0.05, normal, 0.057, 10);
         for i in 0..4 {
-            let f = i as f32 / 3.0;
+            let f = to_f32(i) / 3.0;
             carving(
                 verts,
                 idx,
@@ -483,7 +491,7 @@ fn figurehead(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
 pub(super) fn bow_fittings(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
     figurehead(verts, idx, base);
     let span = hull_half_beam_cpu(-7.3) - 0.22;
-    let samples: [f32; 17] = std::array::from_fn(|i| i as f32 / 16.0);
+    let samples: [f32; 17] = std::array::from_fn(|i| f32_from_usize(i) / 16.0);
     for side in [-1.0, 1.0] {
         let x = side * span;
         let davit = curve([
@@ -541,12 +549,12 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
         let u = (x / half(z)).clamp(-1.0, 1.0);
         4.43 + 0.79 * aft(z).powi(2) + 0.24 * (1.0 - u * u)
     };
-    let zs: [f32; 25] = std::array::from_fn(|i| 3.16 + 5.79 * i as f32 / 24.0);
+    let zs: [f32; 25] = std::array::from_fn(|i| 3.16 + 5.79 * f32_from_usize(i) / 24.0);
     for span in zs.windows(2) {
         let [a, b] = [span[0], span[1]];
         for j in 0..12 {
             let at = |i, z| {
-                let x = half(z) * (i as f32 / 6.0 - 1.0);
+                let x = half(z) * (to_f32(i) / 6.0 - 1.0);
                 [x, roof(x, z), z]
             };
             push_quad(verts, idx, base, at(j, a), at(j, b), at(j + 1, b), at(j + 1, a));
@@ -587,8 +595,8 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
     for z in [3.16, 8.95] {
         let low = 4.30 + 0.65 * aft(z).powi(2);
         for j in 0..12 {
-            let a = half(z) * (j as f32 / 6.0 - 1.0);
-            let b = half(z) * ((j + 1) as f32 / 6.0 - 1.0);
+            let a = half(z) * (to_f32(j) / 6.0 - 1.0);
+            let b = half(z) * (to_f32(j + 1) / 6.0 - 1.0);
             push_quad(
                 verts,
                 idx,
@@ -656,7 +664,7 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
         }
     }
     // A convex projecting gallery runs around the aft lookout window.
-    let xs: [f32; 33] = std::array::from_fn(|i| -2.95 + 5.9 * i as f32 / 32.0);
+    let xs: [f32; 33] = std::array::from_fn(|i| -2.95 + 5.9 * f32_from_usize(i) / 32.0);
     let bulge = |x: f32| 9.40 - 0.52 * (x / 2.95).powi(2);
     for s in xs.windows(2) {
         let (a, b) = (s[0], s[1]);
@@ -717,7 +725,7 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
         sweep(verts, idx, base, &xs, |x| vec3(x, y, bulge(x)), r, h);
     }
     for j in 0..=14 {
-        let x = -2.95 + 5.9 * j as f32 / 14.0;
+        let x = -2.95 + 5.9 * to_f32(j) / 14.0;
         let z = bulge(x);
         for (bottom, top, r0, r1) in
             [(2.77, 2.94, 0.095, 0.068), (2.94, 3.18, 0.066, 0.102), (3.18, 3.51, 0.102, 0.064)]
@@ -760,7 +768,7 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
             0.83,
         );
         for j in 0..3 {
-            let t = j as f32 / 2.0;
+            let t = to_f32(j) / 2.0;
             carving(
                 verts,
                 idx,
@@ -782,7 +790,7 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
     push_tapered_cyl(verts, idx, base, hub - face * 0.13, hub, 0.416, 0.395, 24);
     push_disc_cap(verts, idx, base, hub, face, 0.395, 24);
     for k in 0..8 {
-        let (s, c) = (k as f32 * PI * 0.25).sin_cos();
+        let (s, c) = (to_f32(k) * PI * 0.25).sin_cos();
         let d = vec3(s, c, 0.0);
         let t = vec3(c, -s, 0.0);
         let root = hub + face * 0.13;

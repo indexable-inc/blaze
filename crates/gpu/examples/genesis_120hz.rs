@@ -27,13 +27,20 @@
 //! - `R`: Instant restart run
 //! - `Esc` / `Q`: Unlock cursor / Quit
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
 use blaze_silicon::{
     FRAME_RING_LEN, LiveMetalWindow, MetalBuf, MetalDevice, MetalLanguageVersion, MetalTexFormat,
     MetalTexture2d, RtComputePass,
 };
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrFn, IrTy, ShaderModule, emit_msl};
-use gpu::prelude::*;
+use gpu::prelude::{
+    Texture2d, Texture2dWrite, Thread, UVec3, UVec4, Vec2, Vec3, Vec4, abs, atan2, cos, cross,
+    dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract, sin, smoothstep, sqrt,
+    to_f32, uvec2, uvec4, vec2, vec3, vec4,
+};
 use std::env;
 use std::process::ExitCode;
 use std::sync::Once;
@@ -1963,7 +1970,7 @@ fn build_relic_course(lap: u32) -> [Vec4; 8] {
 }
 
 fn format_mm_ss(secs: f32) -> String {
-    let tenths = (secs.max(0.0) * 10.0).round() as u64;
+    let tenths = numeric::u64_from_f64(f64::from((secs.max(0.0) * 10.0).round()));
     format!("{:02}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 

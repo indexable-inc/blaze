@@ -1740,8 +1740,15 @@ fn nonfinite_literals_preserve_sign_and_nan_payload() -> fmt::Result {
 
 #[cfg(test)]
 mod resource_tests {
-    use super::*;
-    use crate::entry::{ParamDesc, layout, sizes_slot};
+    use super::{
+        IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderLang, ShaderModule, StackWriter,
+        emit_msl, emit_wgsl, emit_wgsl_pipeline, write_msl_expr, write_msl_varyings_struct,
+        write_wgsl_varyings_struct,
+    };
+    use crate::entry::{
+        EntryDesc, Field, FieldKind, Interp, Kind, Out, ParamDesc, Stage, ValueTy, layout, sizes_slot,
+    };
+    use core::fmt;
 
     const PARAMS: [ParamDesc; 1] = match layout(["buf"], [Kind::Storage { stride: 48 }]) {
         Ok(params) => params,

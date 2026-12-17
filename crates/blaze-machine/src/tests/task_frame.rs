@@ -1,22 +1,25 @@
 //! Cross-thread frame moves and DMA cancellation drain simulation.
 
-use super::*;
+use blaze_own::{BrandedAlloc, Inline};
+use blaze_sim::{Broke, Config};
+
+use crate::{FixedVec, TaskFrame, TaskFramePlant, must_err, must_ok};
 
 #[test]
 fn misrouted_dma_can_still_drain_the_owner() {
     let mut owner = TaskFrame::new(1u8, 2u8);
     let mut other = TaskFrame::new((), ());
-    let ticket = owner.start_dma().unwrap();
-    let peer = other.start_dma().unwrap();
+    let ticket = must_ok(owner.start_dma());
+    let peer = must_ok(other.start_dma());
     assert_eq!(peer.id(), ticket.id());
-    let returned = other.try_complete_dma(ticket).unwrap_err();
+    let returned = must_err(other.try_complete_dma(ticket));
     assert_eq!(other.in_flight_dma(), 1);
     assert_eq!(owner.state(), Some(&2));
-    assert_eq!(owner.try_parts().unwrap_err().in_flight_dma, 1);
-    assert_eq!(owner.try_parts_mut().unwrap_err().in_flight_dma, 1);
-    other.try_complete_dma(peer).unwrap();
-    owner.try_complete_dma(returned).unwrap();
-    assert_eq!(owner.try_parts().unwrap(), (&1, &2));
+    assert_eq!(must_err(owner.try_parts()).in_flight_dma, 1);
+    assert_eq!(must_err(owner.try_parts_mut()).in_flight_dma, 1);
+    must_ok(other.try_complete_dma(peer));
+    must_ok(owner.try_complete_dma(returned));
+    assert_eq!(must_ok(owner.try_parts()), (&1, &2));
 }
 
 #[test]
@@ -30,7 +33,7 @@ fn task_frame_moves_across_threads_without_pin() {
     // Move `TaskFrame` by value into a `Send + Unpin` job: proves cross-thread transferability
     // with zero `Pin` and zero OS threads in unit tests (decision D72).
     let moved_job = assert_send_and_unpin(move || {
-        let (inline, state) = frame.try_into_parts().expect("no DMA in flight");
+        let (inline, state) = must_ok(frame.try_into_parts());
         BrandedAlloc::scope(&inline, |alloc| {
             let mut buf = blaze_own::cap::BrandedVecIdx::<u8, u32>::new();
             buf.push(alloc, 1);
@@ -60,14 +63,14 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                         result = Err(Broke::Oracle("DMA submission refused below the ticket limit".into()));
                         break;
                     };
-                    live.push(ticket).expect("at most one ticket per operation");
+                    must_ok(live.push(ticket));
                 }
                 1 => {
                     // Kernel CQE arrives for one in-flight (or cancelled) DMA op in any order.
                     if !live.is_empty() {
                         let idx = tape.index(live.len(), "complete_idx");
                         let ticket = live.remove_swap(idx);
-                        frame.try_complete_dma(ticket).unwrap();
+                        must_ok(frame.try_complete_dma(ticket));
                     }
                 }
                 2 => {
@@ -90,7 +93,7 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                 _ => {
                     // Drain all remaining tickets then verify reset succeeds.
                     while let Some(ticket) = live.pop() {
-                        frame.try_complete_dma(ticket).unwrap();
+                        must_ok(frame.try_complete_dma(ticket));
                     }
                     if frame.try_reset(|epoch| *epoch += 1).is_err() {
                         result = Err(Broke::Oracle("drained TaskFrame refused reset".into()));
@@ -101,7 +104,7 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
         }
         // Return every ticket even when a planted bug trips the oracle.
         while let Some(ticket) = live.pop() {
-            frame.try_complete_dma(ticket).unwrap();
+            must_ok(frame.try_complete_dma(ticket));
         }
         result?;
         if frame.in_flight_dma() != 0 {
@@ -123,8 +126,8 @@ fn drained_frame_drops_state_before_its_arena() {
     }
     let order = Cell::new(0);
     let mut frame = TaskFrame::new(Witness(&order, 2), Witness(&order, 1));
-    let ticket = frame.start_dma().unwrap();
-    frame.try_complete_dma(ticket).unwrap();
+    let ticket = must_ok(frame.start_dma());
+    must_ok(frame.try_complete_dma(ticket));
     assert_eq!(order.get(), 0);
     drop(frame);
     assert_eq!(order.get(), 12);
@@ -133,12 +136,12 @@ fn drained_frame_drops_state_before_its_arena() {
 #[test]
 fn busy_frame_refuses_mutable_access_to_the_arena() {
     let mut frame = TaskFrame::new(1u8, ());
-    let ticket = frame.start_dma().unwrap();
-    assert_eq!(frame.try_parts_mut().unwrap_err().in_flight_dma, 1);
-    frame.try_complete_dma(ticket).unwrap();
-    let (arena, _) = frame.try_parts_mut().unwrap();
+    let ticket = must_ok(frame.start_dma());
+    assert_eq!(must_err(frame.try_parts_mut()).in_flight_dma, 1);
+    must_ok(frame.try_complete_dma(ticket));
+    let (arena, _) = must_ok(frame.try_parts_mut());
     *arena = 2;
-    assert_eq!(frame.try_into_parts().unwrap(), (2, ()));
+    assert_eq!(must_ok(frame.try_into_parts()), (2, ()));
 }
 
 #[test]

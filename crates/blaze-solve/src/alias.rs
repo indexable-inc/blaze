@@ -1378,7 +1378,12 @@ fn merge_normalizes_to(m: &mut Merger<'_, '_>, cands: &[Done]) -> Result<Option<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AliasKind, AssocDef, AssocKind, AssocTy, BuiltinSource, CapVec, Certainty, Cx, Def, Done,
+        List, Merger, Portable, Pred, Rigid, Rule, SolveError, Source, Stop, TraitDef, Ty, TyKind,
+        TypingMode, Tys, Via, cand, checked_member, eq_revealing, fold, guard, merge_normalizes_to,
+        projection_signature,
+    };
     use crate::testing::parse::parse_file;
     use crate::testing::run::{PRELUDE, Report, run_text};
 

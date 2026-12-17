@@ -3596,7 +3596,9 @@ mod wave26c_select_keyed_tests {
     use blaze_typeck::regions::{Arity, Count, LifetimeParams, RegionCol};
     use blaze_typeck::{ExprId, ItemKey, Name, PNode, PTy, PortableTys, Projected, Selected as TcSelected};
 
-    use super::*;
+    use super::{
+        Ask, AskArgs, CallSel, Facts, Keyed, LastMatch, List, NotSelected, OnceCell, Region, Selected, Selection, Unkeyed, Variance,
+    };
 
     const TEST_TR: ItemKey = ItemKey(0x26c3_01);
 

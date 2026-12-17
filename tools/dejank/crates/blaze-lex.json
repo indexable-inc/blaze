@@ -106,6 +106,17 @@
         "crates/blaze-lex/src/monoid.rs",
         "crates/blaze-lex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace two test globs and remove two expects and one numeric cast from the cost example.",
+      "mechanism": "Name the test imports and match None in the bracket fixture. Widen token lengths with idx and combine two exact u32 halves for rates. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-lex/examples/cost.rs",
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/opaque.rs"
+      ]
     }
   ],
   "open": [],

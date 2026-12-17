@@ -1,6 +1,8 @@
 //! Hopcroft minimization and rejection of forged quotients.
 
-use super::*;
+use crate::{
+    EdgeKind, GraphEdge, HandleOp, HandleSlot, MachineGraph, StateId, StateNode, must_ok, verify_graph,
+};
 
 #[test]
 fn minimization_preserves_handles_and_rejects_forged_quotients() {
@@ -28,7 +30,7 @@ fn minimization_preserves_handles_and_rejects_forged_quotients() {
         edges: &EDGES,
     };
     assert_eq!(verify_graph(&graph), Ok(()));
-    let mut candidate = minimize_graph_unverified_with(&graph, NoPlant).unwrap();
+    let mut candidate = must_ok(minimize_graph_unverified_with(&graph, NoPlant));
     assert!(!candidate.map.are_equivalent(LIVE, EMPTY));
     assert_eq!(verify_graph(&candidate.graph.as_machine_graph()), Ok(()));
     assert!(verify_minimality(&graph, &candidate).is_ok());
@@ -36,7 +38,7 @@ fn minimization_preserves_handles_and_rejects_forged_quotients() {
     let [entry, ..] = STATES;
     let mut oversized = [entry; MAX_GRAPH_STATES + 1];
     for (i, state) in oversized.iter_mut().enumerate() {
-        state.id = StateId(u16::try_from(i).unwrap());
+        state.id = StateId(must_ok(u16::try_from(i)));
     }
     let too_many = MachineGraph { states: &oversized, ..graph };
     assert!(verify_minimality(&too_many, &candidate).is_err());
@@ -145,7 +147,7 @@ fn myhill_nerode_collapses_bisimilar_states_prunes_unreachable_and_preserves_ver
         edges: &EDGES,
     };
 
-    let minimized = minimize_graph(&graph).expect("minimization must succeed");
+    let minimized = must_ok(minimize_graph(&graph));
     assert_eq!(minimized.proof.original_states(), 6);
     assert_eq!(minimized.proof.reachable_states(), 5);
     assert_eq!(minimized.proof.minimized_states(), 3);
@@ -164,14 +166,13 @@ fn myhill_nerode_collapses_bisimilar_states_prunes_unreachable_and_preserves_ver
     assert_eq!(verify_graph(&min_view), Ok(()));
 
     // Idempotence: minimizing the minimized graph collapses 0 states.
-    let again = minimize_graph(&min_view).expect("idempotent minimization must succeed");
+    let again = must_ok(minimize_graph(&min_view));
     assert_eq!(again.proof.minimized_states(), 3);
     assert_eq!(again.proof.collapsed_states(), 0);
 
     // Planted-bug control 1: `SplitEquivalent` preserves bisimulation but breaks minimality;
     // `verify_minimality` must catch `NotMinimal`.
-    let non_minimal = minimize_graph_unverified_with(&graph, MinimizePlant::SplitEquivalent)
-        .expect("unverified candidate builds");
+    let non_minimal = must_ok(minimize_graph_unverified_with(&graph, MinimizePlant::SplitEquivalent));
     assert_eq!(non_minimal.graph.states.len(), 4);
     assert!(matches!(
         verify_minimality(&graph, &non_minimal),
@@ -180,8 +181,7 @@ fn myhill_nerode_collapses_bisimilar_states_prunes_unreachable_and_preserves_ver
 
     // Planted-bug control 2: `CorruptMerge` breaks transition bisimulation; `verify_minimality`
     // must catch it.
-    let corrupted = minimize_graph_unverified_with(&graph, MinimizePlant::CorruptMerge)
-        .expect("corrupted candidate builds");
+    let corrupted = must_ok(minimize_graph_unverified_with(&graph, MinimizePlant::CorruptMerge));
     assert!(verify_minimality(&graph, &corrupted).is_err());
 }
 
@@ -225,15 +225,14 @@ fn myhill_nerode_hopcroft_splits_identical_p0_states_and_catches_skip_refinement
         edges: &EDGES,
     };
 
-    let minimized = minimize_graph(&graph).expect("Hopcroft refinement must succeed");
+    let minimized = must_ok(minimize_graph(&graph));
     assert_eq!(minimized.proof.minimized_states(), 5);
     assert!(minimized.proof.refinement_splits() >= 1);
     assert!(!minimized.map.are_equivalent(S_GOOD, S_BAD));
 
     // Planted-bug control: skipping Hopcroft refinement leaves S_GOOD and S_BAD collapsed in P_0,
     // which `verify_minimality` must catch as `TransitionMismatch`!
-    let unrefined = minimize_graph_unverified_with(&graph, MinimizePlant::SkipRefinement)
-        .expect("unrefined candidate builds");
+    let unrefined = must_ok(minimize_graph_unverified_with(&graph, MinimizePlant::SkipRefinement));
     assert!(unrefined.map.are_equivalent(S_GOOD, S_BAD));
     assert!(matches!(
         verify_minimality(&graph, &unrefined),
@@ -278,7 +277,7 @@ fn myhill_nerode_nondeterministic_bisimulation_collapses_exact_clones() {
         edges: &EDGES,
     };
 
-    let minimized = minimize_graph(&graph).expect("nondet bisimulation must succeed");
+    let minimized = must_ok(minimize_graph(&graph));
     assert!(!minimized.proof.is_deterministic());
     assert_eq!(minimized.proof.minimized_states(), 4);
     assert!(minimized.map.are_equivalent(ND_1, ND_2));

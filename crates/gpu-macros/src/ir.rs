@@ -354,6 +354,8 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
 
 /// Emit `pub const IR_BODY: &'static [::gpu::emit::IrStmt<'static>] = &[...];` for an entry body.
 pub(crate) fn emit_ir_body_const(
+    bindings: &mut TokenStream,
+    entry: &str,
     body_stream: TokenStream,
     vertex_fn_name: Option<&str>,
     span: Span,
@@ -371,20 +373,31 @@ pub(crate) fn emit_ir_body_const(
     p_ident(&mut out, "pub", span);
     p_ident(&mut out, "const", span);
     p_ident(&mut out, "IR_BODY", span);
-    p_punct(&mut out, ':', Spacing::Alone, span);
-    p_punct(&mut out, '&', Spacing::Alone, span);
-    p_punct(&mut out, '\'', Spacing::Joint, span);
-    p_ident(&mut out, "static", span);
+    let mut annotation = TokenStream::new();
+    p_punct(&mut annotation, ':', Spacing::Alone, span);
+    p_punct(&mut annotation, '&', Spacing::Alone, span);
+    p_punct(&mut annotation, '\'', Spacing::Joint, span);
+    p_ident(&mut annotation, "static", span);
     let mut slice_ty = TokenStream::new();
     p_path(&mut slice_ty, &["gpu", "emit", "IrStmt"], span);
     p_punct(&mut slice_ty, '<', Spacing::Alone, span);
     p_punct(&mut slice_ty, '\'', Spacing::Joint, span);
     p_ident(&mut slice_ty, "static", span);
     p_punct(&mut slice_ty, '>', Spacing::Alone, span);
-    p_group(&mut out, Delimiter::Bracket, slice_ty, span);
-    p_punct(&mut out, '=', Spacing::Alone, span);
-    p_punct(&mut out, '&', Spacing::Alone, span);
-    p_group(&mut out, Delimiter::Bracket, lowered, span);
+    p_group(&mut annotation, Delimiter::Bracket, slice_ty, span);
+    p_punct(&mut annotation, '=', Spacing::Alone, span);
+    // Shared array lengths can refer to constants in the shader's scope.
+    let binding = format!("__gpu_entry_ir_{entry}");
+    p_ident(bindings, "const", span);
+    p_ident(bindings, &binding, span);
+    bindings.extend(annotation.clone());
+    p_punct(bindings, '&', Spacing::Alone, span);
+    p_group(bindings, Delimiter::Bracket, lowered, span);
+    p_punct(bindings, ';', Spacing::Alone, span);
+    out.extend(annotation);
+    p_ident(&mut out, "super", span);
+    p_colon2(&mut out, span);
+    p_ident(&mut out, &binding, span);
     p_punct(&mut out, ';', Spacing::Alone, span);
     Ok(out)
 }
@@ -2240,7 +2253,7 @@ fn finalize_call(
 ) -> IrResult<TokenStream> {
     if argc == 1 {
         // GPU indices stay u32 when the host widens them for slice indexing.
-        if callee == "crate::usize_from_u32" {
+        if matches!(callee, "crate::usize_from_u32" | "gpu::math::to_usize") {
             return take(args, 0);
         }
         if let Some((ty, lanes)) = splat_type(callee) {

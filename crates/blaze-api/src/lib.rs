@@ -837,7 +837,6 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 
 // Apply this after JSON/TAB unescaping. Diagnostic text and program output are
 // free-form data, unlike request names, paths and selectors.
-#[blaze::pure]
 fn validate_wire_text(text: &str) -> Result<(), &'static str> {
     if text.chars().any(char::is_control) {
         return Err("control characters are not allowed");
@@ -847,7 +846,6 @@ fn validate_wire_text(text: &str) -> Result<(), &'static str> {
 
 // A selector or path is one CLI option value. A standalone separator
 // would instead end option parsing before the rest of the generated argv.
-#[blaze::pure]
 fn validate_option_value(text: &str) -> Result<(), &'static str> {
     validate_wire_text(text)?;
     if text.is_empty() || text == "--" {
@@ -903,7 +901,6 @@ fn take_args<A: Allocator + Clone>(
 
 /// The test harness parses the words after `--` again. A leading dash there selects
 /// a harness option (for example, `--list` skips execution) instead of a name filter.
-#[blaze::pure]
 pub fn validate_test_filter(filter: &str) -> Result<(), &'static str> {
     validate_wire_text(filter)?;
     if filter.starts_with('-') {

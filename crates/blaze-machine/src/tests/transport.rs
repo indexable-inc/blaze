@@ -1,10 +1,15 @@
 //! Partial sends, reads, timeouts and mandatory connection cleanup.
 
-use super::*;
+use core::num::NonZeroU32;
+
+use super::{ConnToken, ExchangePlant, HttpExchange, NetErr, TransportAns, TransportReq};
+use crate::{
+    DriveError, DriveOpts, GraceBudget, RaceOutcome, Script, ScriptError, Stopped, drive, must_some,
+};
 
 #[test]
 fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
-    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let conn = ConnToken { slot: 0, generation: must_some(NonZeroU32::new(1)) };
 
     // Partial send (4 + 6 = 10), partial recv (3 + 5 = 8), then linear Close -> Done(8).
     let mut script = Script::new();
@@ -66,7 +71,7 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
 
 #[test]
 fn the_oracle_catches_short_send_mishandling() {
-    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let conn = ConnToken { slot: 0, generation: must_some(NonZeroU32::new(1)) };
     let mut script = Script::new();
     script.expect_answer(TransportReq::Send { conn, offset: 0, len: 10 }, TransportAns::Sent(Ok(4)));
     script.expect_answer(TransportReq::Send { conn, offset: 4, len: 6 }, TransportAns::Sent(Ok(6)));
@@ -86,7 +91,7 @@ fn the_oracle_catches_short_send_mishandling() {
 
 #[test]
 fn the_oracle_catches_skipped_close_on_error() {
-    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let conn = ConnToken { slot: 0, generation: must_some(NonZeroU32::new(1)) };
     let mut script = Script::new();
     script.expect_answer(TransportReq::Send { conn, offset: 0, len: 10 }, TransportAns::Sent(Err(NetErr::Reset)));
     script.expect_answer(TransportReq::Close { conn }, TransportAns::Closed(Ok(())));

@@ -39,6 +39,9 @@
 //! - `R`: Start New Voyage
 //! - `Esc` / `Q`: Unlock cursor / Quit
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
 use blaze_silicon::{
     FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
     MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
@@ -47,7 +50,13 @@ use blaze_silicon::{
 use core::f32::consts::{PI, TAU};
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
-use gpu::prelude::*;
+use gpu::math::to_usize;
+use gpu::prelude::{
+    RtHit, Texture2d, Texture2dWrite, Thread, Tlas, UVec3, UVec4, Vec2, Vec3, Vec4, abs, asfloat,
+    asuint, at, cos, cross, dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract,
+    sin, smoothstep, sqrt, to_f32, to_u32, uvec2, uvec4, vec2, vec3, vec4,
+};
+use numeric::{f32_from_usize, f64_from_usize};
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -1467,8 +1476,8 @@ pub fn sea_world_pass(
     }
 
     // Add shimmering vertical golden treasure glint beacons for all active Island & Captain's Chests!
-    for i in 0u32..8u32 {
-        let b: Vec4 = root.beacons[i as usize];
+    for i in 0..8 {
+        let b: Vec4 = root.beacons[i];
         col += eval_treasure_beacon(ro, rd, final_dist, b, time);
     }
 
@@ -1645,8 +1654,8 @@ fn oct_encode(n: Vec3) -> u32 {
         oy = ty;
     }
     // Round before biasing, keeping both packed lanes in 384..=32384.
-    let qx = ((ox.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0) as u32;
-    let qy = ((oy.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0) as u32;
+    let qx = to_u32((ox.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0);
+    let qy = to_u32((oy.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0);
     qx | (qy << 16)
 }
 
@@ -1782,7 +1791,7 @@ fn push_tapered_cyl(
     let v = normalize(cross(axis_n, u));
     let lb = mesh_offset(verts.len())? - base_v;
     for k in 0..=segs {
-        let a = TAU * (k as f32) / (segs as f32);
+        let a = TAU * f32::from(k) / f32::from(segs);
         let dir = u * a.cos() + v * a.sin();
         let q0 = p0 + dir * r0;
         let q1 = p1 + dir * r1;
@@ -1830,9 +1839,9 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Re
     };
 
     for is in 0..=STATIONS {
-        let s = (is as f32) / (STATIONS as f32);
+        let s = to_f32(is) / to_f32(STATIONS);
         for ip in 0..=PROFILE {
-            let u = -1.0 + 2.0 * (ip as f32) / (PROFILE as f32);
+            let u = -1.0 + 2.0 * to_f32(ip) / to_f32(PROFILE);
             let p = hull_point(s, u);
             let ps1 = hull_point((s + 0.015).min(1.0), u);
             let ps0 = hull_point((s - 0.015).max(0.0), u);
@@ -1858,8 +1867,8 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Re
 
     // 2. Main Deck floor (`y = 0.68`) + Raised Stern Quarterdeck (`y = 1.24`, where Captain's Wheel stands!)
     for is in 0..STATIONS {
-        let s0 = (is as f32) / (STATIONS as f32);
-        let s1 = ((is + 1) as f32) / (STATIONS as f32);
+        let s0 = to_f32(is) / to_f32(STATIONS);
+        let s1 = to_f32(is + 1) / to_f32(STATIONS);
         let p0_l = hull_point(s0, -0.82);
         let p0_r = hull_point(s0, 0.82);
         let p1_l = hull_point(s1, -0.82);
@@ -1970,9 +1979,9 @@ fn build_billowing_sail(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Resul
     };
 
     for iv in 0..=SEG_V {
-        let v = (iv as f32) / (SEG_V as f32);
+        let v = to_f32(iv) / to_f32(SEG_V);
         for iu in 0..=SEG_U {
-            let u = -1.0 + 2.0 * (iu as f32) / (SEG_U as f32);
+            let u = -1.0 + 2.0 * to_f32(iu) / to_f32(SEG_U);
             let p = sail_pt(u, v);
             let pu = sail_pt((u + 0.03).min(1.0), v) - sail_pt((u - 0.03).max(-1.0), v);
             let pv = sail_pt(u, (v + 0.03).min(1.0)) - sail_pt(u, (v - 0.03).max(0.0));
@@ -2002,10 +2011,10 @@ fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Me
     let r_maj = 0.56_f32;
     let r_min = 0.055_f32;
     for iu in 0..=SEG_U {
-        let a = TAU * (iu as f32) / (SEG_U as f32);
+        let a = TAU * to_f32(iu) / to_f32(SEG_U);
         let (sa, ca) = a.sin_cos();
         for iv in 0..=SEG_V {
-            let b = TAU * (iv as f32) / (SEG_V as f32);
+            let b = TAU * to_f32(iv) / to_f32(SEG_V);
             let (sb, cb) = b.sin_cos();
             let rad = r_maj + r_min * cb;
             let p = [rad * ca, rad * sa, r_min * sb];
@@ -2026,8 +2035,8 @@ fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Me
     push_tapered_cyl(verts, idxs, v0, vec3(0.0, 0.0, -0.14), vec3(0.0, 0.0, 0.14), 0.13, 0.13, 10)?;
 
     // 8 radial turned spokes with grip handles extending past the rim!
-    for k in 0..8 {
-        let ang = (k as f32) * (TAU / 8.0);
+    for k in 0u8..8 {
+        let ang = f32::from(k) * (TAU / 8.0);
         let dir = vec3(ang.sin(), ang.cos(), 0.0);
         let len = if k == 0 { 0.86 } else { 0.78 };
         push_tapered_cyl(verts, idxs, v0, dir * 0.10, dir * len, 0.036, 0.028, 6)?;
@@ -2057,7 +2066,7 @@ fn build_pirate_cannon(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result
     const RAD_S: u32 = 14;
     for &(pz, pr) in &profile {
         for ir in 0..=RAD_S {
-            let a = TAU * (ir as f32) / (RAD_S as f32);
+            let a = TAU * to_f32(ir) / to_f32(RAD_S);
             let (sa, ca) = a.sin_cos();
             verts.push(make_vertex([pr * ca, 0.24 + pr * sa, pz], [ca, sa, 0.0]));
         }
@@ -2095,7 +2104,7 @@ fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Resul
     for ix in 0..=1 {
         let x = if ix == 0 { -0.55 } else { 0.55 };
         for ia in 0..=ARCH {
-            let ang = PI * (ia as f32) / (ARCH as f32);
+            let ang = PI * to_f32(ia) / to_f32(ARCH);
             let z = -0.37 * ang.cos();
             let y = 0.50 + 0.34 * ang.sin();
             verts.push(make_vertex([x, y, z], [0.0, ang.sin(), -ang.cos()]));
@@ -2113,7 +2122,7 @@ fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Resul
         let center_idx = mesh_offset(verts.len())? - v0;
         verts.push(make_vertex([x, 0.50, 0.0], [side, 0.0, 0.0]));
         for ia in 0..=ARCH {
-            let ang = PI * (ia as f32) / (ARCH as f32);
+            let ang = PI * to_f32(ia) / to_f32(ARCH);
             verts.push(make_vertex([x, 0.50 + 0.34 * ang.sin(), -0.37 * ang.cos()], [side, 0.0, 0.0]));
         }
         for ia in 0..ARCH {
@@ -2134,13 +2143,13 @@ fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Mes
     let i0 = mesh_offset(idxs.len())?;
 
     // 1. Curved leaning segmented trunk (`y = 0.0 -> 4.95`, curving toward `+X = 0.82`)
-    const TRUNK_SEGS: usize = 8;
+    const TRUNK_SEGS: u8 = 8;
     let trunk_center = |t: f32| -> Vec3 {
         vec3(0.82 * (t * t * 0.7 + t * 0.3), t * 4.95, 0.14 * (t * PI).sin())
     };
     for s in 0..TRUNK_SEGS {
-        let t0 = (s as f32) / (TRUNK_SEGS as f32);
-        let t1 = ((s + 1) as f32) / (TRUNK_SEGS as f32);
+        let t0 = f32::from(s) / f32::from(TRUNK_SEGS);
+        let t1 = f32::from(s + 1) / f32::from(TRUNK_SEGS);
         let r0 = 0.30 * (1.0 - 0.52 * t0);
         let r1 = 0.30 * (1.0 - 0.52 * t1);
         push_tapered_cyl(verts, idxs, v0, trunk_center(t0), trunk_center(t1), r0, r1, 7)?;
@@ -2148,20 +2157,20 @@ fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<Mes
 
     // 2. 7 lush arching V-folded tropical palm fronds radiating from crown `(0.82, 4.90, 0.0)`!
     let crown = vec3(0.82, 4.90, 0.0);
-    for f in 0..7 {
-        let yaw = (f as f32) * (TAU / 7.0) + 0.25;
+    for f in 0u8..7 {
+        let yaw = f32::from(f) * (TAU / 7.0) + 0.25;
         let dir = vec3(yaw.cos(), 0.0, yaw.sin());
         let side = vec3(-yaw.sin(), 0.0, yaw.cos());
-        let frond_len = 2.65 + 0.45 * ((f as f32) * 1.9).sin().abs();
+        let frond_len = 2.65 + 0.45 * (f32::from(f) * 1.9).sin().abs();
 
         let frond_spine = |t: f32| -> Vec3 {
             let horiz = t * frond_len;
             let arch_y = 0.92 * (t * PI * 0.72).sin() - 1.15 * t * t;
             crown + dir * horiz + vec3(0.0, arch_y, 0.0)
         };
-        for seg in 0..5 {
-            let t0 = (seg as f32) / 5.0;
-            let t1 = ((seg + 1) as f32) / 5.0;
+        for seg in 0u8..5 {
+            let t0 = f32::from(seg) / 5.0;
+            let t1 = f32::from(seg + 1) / 5.0;
             let s0 = frond_spine(t0);
             let s1 = frond_spine(t1);
             let w0 = 0.52 * (t0 * PI).sin().max(0.08);
@@ -2192,10 +2201,10 @@ fn build_uv_sphere(
     let v0 = mesh_offset(verts.len())?;
     let i0 = mesh_offset(idxs.len())?;
     for iv in 0..=SEG_V {
-        let phi = PI * (iv as f32) / (SEG_V as f32);
+        let phi = PI * to_f32(iv) / to_f32(SEG_V);
         let (sp, cp) = phi.sin_cos();
         for iu in 0..=SEG_U {
-            let theta = TAU * (iu as f32) / (SEG_U as f32);
+            let theta = TAU * to_f32(iu) / to_f32(SEG_U);
             let x = sp * theta.cos();
             let y = cp;
             let z = sp * theta.sin();
@@ -2506,13 +2515,13 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("mesh buffer alloc failed: {e}"))?;
 
     let build_blas = |mr: MeshRange| -> Result<(MetalAccelStruct, usize), String> {
-        let tris = mr.offsets.z as usize;
-        let i_start = mr.offsets.y as usize;
+        let tris = to_usize(mr.offsets.z);
+        let i_start = to_usize(mr.offsets.y);
         let mesh_indices = tris.checked_mul(3)
             .and_then(|n| indices.get(i_start..)?.get(..n))
             .ok_or_else(|| format!("invalid BLAS index range at {i_start} for {tris} triangles"))?;
-        let v_start = mr.offsets.x as usize;
-        let max_v = *mesh_indices.iter().max().ok_or("empty BLAS mesh")? as usize;
+        let v_start = to_usize(mr.offsets.x);
+        let max_v = to_usize(*mesh_indices.iter().max().ok_or("empty BLAS mesh")?);
         let mesh_vertices = vertices.get(v_start..)
             .and_then(|vs| vs.get(..=max_v))
             .ok_or_else(|| format!("invalid BLAS vertex {max_v} relative to {v_start}"))?;
@@ -2613,8 +2622,8 @@ fn run() -> Result<(), String> {
         "SEA OF BLAZE opened on {gpu_name} | {msl_bytes}B Metal 3.2 MSL ({diff_bytes}B gpu::diff) | \
          7 Compacted BLASes {:.1}KB -> {:.1}KB | {MAX_INSTANCES} live TLAS instances | \
          W/S=Sails, A/D=Steer, Click/Space=Fire Cannons, E=Overboard/Board, V=1st/3rd Cam, R=New Voyage",
-        (total_raw as f64) / 1024.0,
-        (total_comp as f64) / 1024.0,
+        f64_from_usize(total_raw) / 1024.0,
+        f64_from_usize(total_comp) / 1024.0,
     );
 
     // 5. Initial Voyage State — Start right at the helm of your Pirate Sloop in 3rd-Person Chase View!
@@ -3286,9 +3295,9 @@ fn run() -> Result<(), String> {
                 [0.36, 0.68, -1.55],
             ];
             for k in 0..5 {
-                if k < chests_plundered as usize {
+                if k < to_usize(chests_plundered) {
                     let dp = ship_pos + quat_rotate(ship_q, vec3(deck_slots[k][0], deck_slots[k][1], deck_slots[k][2]));
-                    let dq = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), (k as f32) * 0.35 - 0.5)));
+                    let dq = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(k) * 0.35 - 0.5)));
                     put_inst(6 + k, 4, [dp.x, dp.y, dp.z], dq, [0.76, 0.76, 0.76], [0.92, 0.70, 0.22], 0.18, [0.0; 3], 0.0, 3);
                 }
             }
@@ -3314,7 +3323,7 @@ fn run() -> Result<(), String> {
             // 20..25: 5 Island Beach Gold Treasure Chests
             for (i, &(c_pos, collected)) in island_chests.iter().enumerate() {
                 if !collected {
-                    let cq = quat_axis_angle(vec3(0.0, 1.0, 0.0), (i as f32) * 1.1 + 0.4);
+                    let cq = quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(i) * 1.1 + 0.4);
                     put_inst(20 + i, 4, [c_pos.x, c_pos.y, c_pos.z], cq, [1.18, 1.18, 1.18], [0.96, 0.74, 0.24], 0.16, [0.0; 3], 0.0, 3);
                 }
             }
@@ -3323,14 +3332,14 @@ fn run() -> Result<(), String> {
             for (j, g) in galleons.iter().enumerate() {
                 if g.captain_chest_active {
                     let cy = caribbean_ocean(vec3(g.captain_chest_pos.x, g.captain_chest_pos.z, sim_time)) - 0.10;
-                    let cq = quat_from_ypr(sim_time * 0.7 + j as f32, 0.12 * (sim_time * 2.0).sin(), 0.12 * (sim_time * 1.7).cos());
+                    let cq = quat_from_ypr(sim_time * 0.7 + f32_from_usize(j), 0.12 * (sim_time * 2.0).sin(), 0.12 * (sim_time * 1.7).cos());
                     put_inst(25 + j, 4, [g.captain_chest_pos.x, cy, g.captain_chest_pos.z], cq, [1.28, 1.28, 1.28], [0.98, 0.78, 0.26], 0.14, [0.15, 0.65, 0.35], 0.0, 3);
                 }
             }
 
             // 28..46: 18 Stylized Tropical Palm Trees gently swaying in the Caribbean trade winds!
             for (i, palm) in palms.iter().enumerate() {
-                let sway = 0.038 * (sim_time * 1.45 + (i as f32) * 0.9).sin();
+                let sway = 0.038 * (sim_time * 1.45 + f32_from_usize(i) * 0.9).sin();
                 let pq = quat_from_ypr(palm.yaw, sway, sway * 0.7);
                 put_inst(28 + i, 5, palm.pos, pq, [palm.scale, palm.scale, palm.scale], [0.22, 0.52, 0.16], 0.62, [0.0; 3], 0.0, 4);
             }
@@ -3375,7 +3384,7 @@ fn run() -> Result<(), String> {
 
         let cam_water_y = caribbean_ocean(vec3(cam_pos.x, cam_pos.z, sim_time));
         let is_underwater_f = if cam_pos.y < cam_water_y { 1.0_f32 } else { 0.0 };
-        let aspect = (w as f32) / (h as f32);
+        let aspect = to_f32(w) / to_f32(h);
 
         let root = root_ring[slot].try_as_mut_slice()
             .map_err(|e| format!("root_ring[{slot}] mapping failed: {e}"))?
@@ -3396,7 +3405,7 @@ fn run() -> Result<(), String> {
             beacons,
         };
 
-        let tg = [w.div_ceil(8) as usize, h.div_ceil(8) as usize, 1];
+        let tg = [to_usize(w.div_ceil(8)), to_usize(h.div_ceil(8)), 1];
         let p1_bufs = [
             (sea_world_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
             (sea_world_pass::typed::vertices.index(), vtx_buf.raw_buffer_ref()),
@@ -3454,7 +3463,7 @@ fn run() -> Result<(), String> {
 
         let hud_dt = hud_timer.elapsed().as_secs_f64();
         if hud_dt >= 0.25 && hud_frames > 0 {
-            let fps = (hud_frames as f64) / hud_dt;
+            let fps = f64::from(hud_frames) / hud_dt;
             let knots = to_u32((ship_speed * 1.94384).round());
             let gold_str = format_gold(gold);
             let mode_tag = if victory_cooldown > 0.0 {

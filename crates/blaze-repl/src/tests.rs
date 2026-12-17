@@ -2885,7 +2885,7 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
                 .map(|response| response.drop_with(alloc)),
             "too many bare diagnostics",
         );
-        let reason = blaze_own::format_in!(alloc, "{bare_err}");
+        let reason = blaze_own::text::format(alloc, core::format_args!("{bare_err}"));
         assert!(reason.as_str().contains("too many session diagnostics"));
         reply.push('}');
         let err = require_err(

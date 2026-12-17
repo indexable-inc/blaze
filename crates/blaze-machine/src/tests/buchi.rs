@@ -1,6 +1,8 @@
 //! Fairness and livelock witnesses with planted controls.
 
-use super::*;
+use crate::{
+    EdgeKind, GraphEdge, HandleOp, MachineGraph, StateId, StateNode, must_err, must_ok, must_some,
+};
 
 #[test]
 fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_controls() {
@@ -35,8 +37,7 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
 
     // 1. Without fairness: `Waiting -> Waiting` is an infinite starvation cycle.
     let unfair_spec = LivenessSpec::new(&REQ, &ACC);
-    let err = verify_buchi_liveness(&graph, &unfair_spec)
-        .expect_err("without fairness, retry self-loop must violate liveness");
+    let err = must_err(verify_buchi_liveness(&graph, &unfair_spec));
     let BuchiError::LivenessViolation(lasso) = err else {
         panic!("expected LivenessViolation, got {err:?}");
     };
@@ -61,8 +62,7 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     // 2. With strong fairness on `(Waiting, "ack")`: liveness holds!
     const STRONG_FAIR: [FairnessRule; 1] = [FairnessRule::StrongEdge { from: WAITING, label: "ack" }];
     let fair_spec = LivenessSpec::with_fairness(&REQ, &ACC, &STRONG_FAIR);
-    let proof = verify_buchi_liveness(&graph, &fair_spec)
-        .expect("with strong fairness on ack, retry loop must prove live");
+    let proof = must_ok(verify_buchi_liveness(&graph, &fair_spec));
     assert_eq!(proof.states_explored(), 2);
     assert_eq!(proof.request_states_monitored(), 1);
     assert_eq!(proof.fairness_rules_count(), 1);
@@ -86,7 +86,7 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     let [_, _, ack] = &mut cancel_edges;
     ack.kind = EdgeKind::CancelCleanup { to: INIT };
     let cancel_graph = MachineGraph { edges: &cancel_edges, ..graph };
-    let err = verify_buchi_liveness(&cancel_graph, &fair_spec).unwrap_err();
+    let err = must_err(verify_buchi_liveness(&cancel_graph, &fair_spec));
     let BuchiError::LivenessViolation(witness) = err else {
         panic!("expected starvation on disabled cancel edge, got {err:?}");
     };
@@ -134,7 +134,7 @@ fn buchi_catches_livelock_cycle_even_under_fairness_and_composes_with_myhill_ner
     const FAIR: [FairnessRule; 1] = [FairnessRule::StrongEdge { from: REQ, label: "fast_reply" }];
     let spec = LivenessSpec::with_fairness(&REQ_SET, &ACC_SET, &FAIR);
 
-    let err = verify_buchi_liveness(&graph, &spec).expect_err("Ping<->Pong livelock must be caught");
+    let err = must_err(verify_buchi_liveness(&graph, &spec));
     let BuchiError::LivenessViolation(lasso) = err else {
         panic!("expected LivenessViolation, got {err:?}");
     };
@@ -170,12 +170,12 @@ fn buchi_catches_livelock_cycle_even_under_fairness_and_composes_with_myhill_ner
         states: &D_STATES,
         edges: &D_EDGES,
     };
-    let min_daemon = minimize_graph(&daemon).expect("daemon minimization succeeds");
+    let min_daemon = must_ok(minimize_graph(&daemon));
     assert_eq!(min_daemon.proof.minimized_states(), 2);
     assert!(min_daemon.map.are_equivalent(D_WORK_A, D_WORK_B));
 
-    let min_idle = min_daemon.map.map_state(D_IDLE).expect("idle mapped");
-    let min_work = min_daemon.map.map_state(D_WORK_A).expect("work mapped");
+    let min_idle = must_some(min_daemon.map.map_state(D_IDLE));
+    let min_work = must_some(min_daemon.map.map_state(D_WORK_A));
     let min_reqs = [min_work];
     let min_accs = [min_idle];
     let min_spec = LivenessSpec::new(&min_reqs, &min_accs);
@@ -194,9 +194,9 @@ fn buchi_reports_oversized_fair_cycle_without_truncating_it() {
     }; MAX_GRAPH_STATES + 1];
     let [advance @ .., wait] = &mut edges;
     for (i, (state, edge)) in states.iter_mut().zip(advance).enumerate() {
-        state.id = StateId(u16::try_from(i).unwrap());
+        state.id = StateId(must_ok(u16::try_from(i)));
         edge.from = state.id;
-        let to = StateId(u16::try_from((i + 1) % MAX_GRAPH_STATES).unwrap());
+        let to = StateId(must_ok(u16::try_from((i + 1) % MAX_GRAPH_STATES)));
         edge.kind = EdgeKind::Ask { to };
     }
     wait.label = "wait";
@@ -250,7 +250,7 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     const FAIR: [FairnessRule; 1] = [FairnessRule::StrongEdge { from: SPIN_A, label: "fair_detour" }];
     let spec = LivenessSpec::with_fairness(&REQS, &ACCS, &FAIR);
 
-    let err = verify_buchi_liveness(&graph, &spec).expect_err("fair detour still livelocks");
+    let err = must_err(verify_buchi_liveness(&graph, &spec));
     let BuchiError::LivenessViolation(lasso) = err else {
         panic!("expected LivenessViolation, got {err:?}");
     };
@@ -267,7 +267,7 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     let [fair_detour] = FAIR;
     let rules = [FairnessRule::StrongEdge { from: DETOUR, label: "nested" }, fair_detour];
     let spec = LivenessSpec::with_fairness(&REQS, &ACCS, &rules);
-    let err = verify_buchi_liveness(&nested, &spec).unwrap_err();
+    let err = must_err(verify_buchi_liveness(&nested, &spec));
     let BuchiError::LivenessViolation(witness) = err else {
         panic!("expected fair nested detour, got {err:?}");
     };

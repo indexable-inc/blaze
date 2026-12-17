@@ -3,30 +3,41 @@
 use blaze_machine::{BufferRing, Handler, LeaseError, RingGroupId, TaskFrame, with_brand};
 use core::cell::Cell;
 
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
 #[test]
 fn misrouted_return_can_still_drain_the_owner() {
     with_brand(|brand| {
         let group = RingGroupId(9);
-        let mut owner = BufferRing::new(group, 1, brand).unwrap();
-        let mut peer = BufferRing::new(group, 1, brand).unwrap();
-        let lease = owner.acquire_for_rx(u32::MAX).unwrap();
-        let other = peer.acquire_for_rx(0).unwrap();
+        let mut owner = must_ok(BufferRing::new(group, 1, brand));
+        let mut peer = must_ok(BufferRing::new(group, 1, brand));
+        let lease = must_ok(owner.acquire_for_rx(u32::MAX));
+        let other = must_ok(peer.acquire_for_rx(0));
         let id = lease.buf_id();
         assert_eq!(other.buf_id(), id);
 
-        let (request, error) = peer.try_release(lease.into_return()).unwrap_err();
+        let Err((request, error)) = peer.try_release(lease.into_return()) else {
+            panic!("peer accepted another ring's lease");
+        };
         assert_eq!(error, LeaseError::InvalidBufId { buf_id: id });
         assert_eq!(request.lease.len(), u32::MAX);
         assert!(peer.is_in_flight(id));
         assert!(owner.is_in_flight(id));
         assert_eq!((peer.available(), owner.available()), (0, 0));
 
-        owner.try_release(request).unwrap();
-        let replacement = owner.acquire_for_rx(1).unwrap();
+        must_ok(owner.try_release(request));
+        let replacement = must_ok(owner.acquire_for_rx(1));
         assert_eq!(replacement.buf_id(), id);
-        peer.discard(other.into_return()).unwrap();
+        must_ok(peer.discard(other.into_return()));
         assert!(owner.is_in_flight(id));
-        owner.discard(replacement.into_return()).unwrap();
+        must_ok(owner.discard(replacement.into_return()));
         assert_eq!(peer.verify_drained(), Ok(()));
         assert_eq!(owner.verify_drained(), Ok(()));
     });
@@ -43,9 +54,9 @@ fn abandoning_partially_drained_dma_retains_both_owners() {
 
     let drops = Cell::new(0);
     let mut frame = TaskFrame::new(Witness(&drops), Witness(&drops));
-    let pending = frame.start_dma().unwrap();
-    let completed = frame.start_dma().unwrap();
-    frame.try_complete_dma(completed).unwrap();
+    let pending = must_ok(frame.start_dma());
+    let completed = must_ok(frame.start_dma());
+    must_ok(frame.try_complete_dma(completed));
     let Err((frame, busy)) = frame.try_into_parts() else {
         panic!("frame released before the last completion");
     };

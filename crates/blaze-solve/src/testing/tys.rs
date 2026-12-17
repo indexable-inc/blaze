@@ -226,7 +226,12 @@ impl TestTys {
 }
 
 fn same_head(a: TyKind, b: TyKind) -> bool {
-    use TyKind::*;
+    use TyKind::{
+        Adt, Alias, Array, Bool, Bound, Canonical, Char, Closure, ConstParam, ConstValue,
+        Coroutine, Dynamic, Error, ExAuto, ExProj, ExTrait, Float, FnDef, FnPtr, Foreign,
+        Infer, Int, Never, OutRef, Param, Pat, Placeholder, RawPtr, ReBound, ReErased,
+        ReParam, RePlaceholder, ReStatic, Record, Ref, Slice, Str, Tuple, Uint, Union,
+    };
     match (a, b) {
         (Int(x), Int(y)) => x == y,
         (Uint(x), Uint(y)) => x == y,

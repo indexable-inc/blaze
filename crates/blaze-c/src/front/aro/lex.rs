@@ -933,7 +933,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     TokenKind::Ellipsis
                 }
-                (Some(b'*'), _) if is_cxx => {
+                (Some(b'*'), Some(_) | None) if is_cxx => {
                     self.pos += 1;
                     TokenKind::DotStar
                 }
@@ -975,15 +975,15 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     TokenKind::ArrowStar
                 }
-                (Some(b'>'), _) => {
+                (Some(b'>'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::Arrow
                 }
-                (Some(b'-'), _) => {
+                (Some(b'-'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::MinusMinus
                 }
-                (Some(b'='), _) => {
+                (Some(b'='), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::MinusEq
                 }
@@ -1006,12 +1006,12 @@ impl<'src> Lexer<'src> {
                 }
             }
             b'%' => match (next, next2) {
-                (Some(b'='), _) => {
+                (Some(b'='), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::PercentEq
                 }
                 // Digraph `%>` -> `}`
-                (Some(b'>'), _) => {
+                (Some(b'>'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::RBrace
                 }
@@ -1021,7 +1021,7 @@ impl<'src> Lexer<'src> {
                     TokenKind::HashHash
                 }
                 // Digraph `%:` -> `#`
-                (Some(b':'), _) => {
+                (Some(b':'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::Hash
                 }
@@ -1070,7 +1070,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     TokenKind::LtLtEq
                 }
-                (Some(b'<'), _) => {
+                (Some(b'<'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::LtLt
                 }
@@ -1078,12 +1078,12 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     TokenKind::Spaceship
                 }
-                (Some(b'='), _) => {
+                (Some(b'='), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::LtEq
                 }
                 // Digraph `<:` -> `[` (in C++ `<::` is `<` followed by `::`, not `[` `:`, unless `<:::` or `<::>`)
-                (Some(b':'), _)
+                (Some(b':'), Some(_) | None)
                     if !(is_cxx
                         && next2 == Some(b':')
                         && !matches!(self.peek_at(2), Some(b':' | b'>'))) =>
@@ -1092,7 +1092,7 @@ impl<'src> Lexer<'src> {
                     TokenKind::LBracket
                 }
                 // Digraph `<%` -> `{`
-                (Some(b'%'), _) => {
+                (Some(b'%'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::LBrace
                 }
@@ -1103,11 +1103,11 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     TokenKind::GtGtEq
                 }
-                (Some(b'>'), _) => {
+                (Some(b'>'), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::GtGt
                 }
-                (Some(b'='), _) => {
+                (Some(b'='), Some(_) | None) => {
                     self.pos += 1;
                     TokenKind::GtEq
                 }

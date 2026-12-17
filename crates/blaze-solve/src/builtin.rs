@@ -2162,9 +2162,15 @@ pub(crate) fn usize_ty<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>) -> Result<Ty
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{portable_params, union_heads};
+    use blaze_own::Vec;
+    use crate::error::{Malformed, SolveError, Stop};
+    use crate::facts::Portable;
+    use crate::fold::Scratch;
+    use crate::term::{AliasKind, Def, List, Polarity, Pred, Rigid, Shape, Ty, TyKind, VarKind};
     use crate::testing::parse::parse_file;
     use crate::testing::run::{PRELUDE, Report, run_text};
+    use crate::tys::Tys;
 
     #[test]
     fn builtin_witnesses() -> crate::testing::parse::Parsed<()> {

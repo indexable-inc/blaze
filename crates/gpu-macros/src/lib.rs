@@ -647,6 +647,33 @@ fn push_const_arms(out: &mut TokenStream, span: Span) {
     push_group(out, Delimiter::Brace, arms, span);
 }
 
+// Resolve signature types in the original scope, including relative paths,
+// const arguments and imports with local names. Alias the pointee of a
+// resource so the alias itself needs no elided reference lifetime.
+fn entry_type_name(entry: &str, index: usize) -> String {
+    format!("__Gpu{index}For{entry}")
+}
+
+fn entry_type(
+    out: &mut TokenStream,
+    entry: &str,
+    index: usize,
+    ty: &[TokenTree],
+    span: Span,
+) -> TokenStream {
+    let name = entry_type_name(entry, index);
+    push_ident(out, "type", span);
+    push_ident(out, &name, span);
+    push_punct(out, '=', Spacing::Alone, span);
+    push_tokens(out, ty);
+    push_punct(out, ';', Spacing::Alone, span);
+    let mut path = TokenStream::new();
+    push_ident(&mut path, "super", span);
+    push_colon2(&mut path, span);
+    push_ident(&mut path, &name, span);
+    path
+}
+
 fn emit_entry(
     original: TokenStream,
     f: ParsedFn,
@@ -657,6 +684,8 @@ fn emit_entry(
     let mut out = original;
     let span = f.name.span();
     let name_s = f.name.to_string();
+    let entry = name_s.strip_prefix("r#").unwrap_or(&name_s);
+    let mut bindings = TokenStream::new();
     let n = f.params.len();
 
     // #[doc = "..."]
@@ -669,13 +698,6 @@ fn emit_entry(
     out.extend([TokenTree::Ident(f.name.clone())]);
 
     let mut body = TokenStream::new();
-
-    // use super::*;
-    push_ident(&mut body, "use", span);
-    push_ident(&mut body, "super", span);
-    push_colon2(&mut body, span);
-    push_punct(&mut body, '*', Spacing::Alone, span);
-    push_punct(&mut body, ';', Spacing::Alone, span);
 
     // const NAMES: [&str; N] = ["a", "b", ...];
     push_ident(&mut body, "const", span);
@@ -707,10 +729,16 @@ fn emit_entry(
     push_group(&mut body, Delimiter::Bracket, kinds_ty, span);
     push_punct(&mut body, '=', Spacing::Alone, span);
     let mut kinds_arr = TokenStream::new();
-    for p in &f.params {
+    for (i, p) in f.params.iter().enumerate() {
         let pspan = p.ident.span();
         push_punct(&mut kinds_arr, '<', Spacing::Alone, pspan);
-        push_tokens(&mut kinds_arr, &p.ty);
+        let ty = if let Some(pointee) = strip_shared_ref(&p.ty) {
+            push_punct(&mut kinds_arr, '&', Spacing::Alone, pspan);
+            pointee
+        } else {
+            &p.ty
+        };
+        kinds_arr.extend(entry_type(&mut bindings, entry, i, ty, pspan));
         push_ident(&mut kinds_arr, "as", pspan);
         push_path(&mut kinds_arr, &["gpu", "Param"], pspan);
         push_punct(&mut kinds_arr, '>', Spacing::Alone, pspan);
@@ -773,7 +801,7 @@ fn emit_entry(
     push_ident(&mut entry_fields, "out", span);
     push_punct(&mut entry_fields, ':', Spacing::Alone, span);
     push_punct(&mut entry_fields, '<', Spacing::Alone, span);
-    push_tokens(&mut entry_fields, &f.ret_ty);
+    entry_fields.extend(entry_type(&mut bindings, entry, n, &f.ret_ty, span));
     push_ident(&mut entry_fields, "as", span);
     push_path(&mut entry_fields, &["gpu", "Output"], span);
     push_punct(&mut entry_fields, '>', Spacing::Alone, span);
@@ -834,20 +862,17 @@ fn emit_entry(
     push_ident(&mut body, "mod", span);
     push_ident(&mut body, "typed", span);
     let mut typed_body = TokenStream::new();
-    // use super::super::*;
-    push_ident(&mut typed_body, "use", span);
-    push_ident(&mut typed_body, "super", span);
-    push_colon2(&mut typed_body, span);
-    push_ident(&mut typed_body, "super", span);
-    push_colon2(&mut typed_body, span);
-    push_punct(&mut typed_body, '*', Spacing::Alone, span);
-    push_punct(&mut typed_body, ';', Spacing::Alone, span);
-
     for (i, p) in f.params.iter().enumerate() {
-        let Some(pointee) = strip_shared_ref(&p.ty) else {
+        if strip_shared_ref(&p.ty).is_none() {
             continue;
-        };
+        }
         let pspan = p.ident.span();
+        let mut pointee = TokenStream::new();
+        push_ident(&mut pointee, "super", pspan);
+        push_colon2(&mut pointee, pspan);
+        push_ident(&mut pointee, "super", pspan);
+        push_colon2(&mut pointee, pspan);
+        push_ident(&mut pointee, &entry_type_name(entry, i), pspan);
         push_doc_attr(&mut typed_body, "Statically typed resource binding slot.", pspan);
         push_ident(&mut typed_body, "pub", pspan);
         push_ident(&mut typed_body, "const", pspan);
@@ -857,7 +882,7 @@ fn emit_entry(
         push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
         // <Pointee as ::gpu::ResourceParam>::Elem
         push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
-        push_tokens(&mut typed_body, pointee);
+        typed_body.extend(pointee.clone());
         push_ident(&mut typed_body, "as", pspan);
         push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
         push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
@@ -866,7 +891,7 @@ fn emit_entry(
         push_punct(&mut typed_body, ',', Spacing::Alone, pspan);
         // <Pointee as ::gpu::ResourceParam>::Access
         push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
-        push_tokens(&mut typed_body, pointee);
+        typed_body.extend(pointee);
         push_ident(&mut typed_body, "as", pspan);
         push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
         push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
@@ -891,13 +916,20 @@ fn emit_entry(
     push_group(&mut body, Delimiter::Brace, typed_body, span);
 
     if emit_ir {
-        match ir::emit_ir_body_const(f.body_stream, is_vertex.then_some(name_s.as_str()), span) {
+        match ir::emit_ir_body_const(
+            &mut bindings,
+            entry,
+            f.body_stream,
+            is_vertex.then_some(name_s.as_str()),
+            span,
+        ) {
             Ok(ir) => body.extend(ir),
             Err(message) => return Error::new(span, message).into_tokens(),
         }
     }
 
     push_group(&mut out, Delimiter::Brace, body, span);
+    out.extend(bindings);
     out
 }
 

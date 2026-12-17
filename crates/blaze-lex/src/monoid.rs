@@ -467,9 +467,15 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, STACK_CAPACITY,
+        StackMonoid, StackOverflow, checked_reduce_braces_chunks, classify_all_brackets_16,
+        classify_brace_lanes_16, classify_brace_masks_16, classify_hazard_and_braces_16, fold_braces,
+        prefix_scan_braces_16, reduce_braces_chunks, scan_brackets, scan_brackets_checked,
+    };
     use crate::classify::{Structure, select_at};
-    use crate::{SkipError, skip_body};
+    use crate::{Cpu, SkipError, skip_body};
+    use blaze_int::idx;
     use rustc_lexer::FrontmatterAllowed as ReferenceFrontmatter;
 
     fn fixture_text(bytes: &[u8]) -> &str {
@@ -745,7 +751,7 @@ mod tests {
     #[test]
     fn fast_chunks_and_exact_mixed_nesting() {
         let text = "{ let accumulator = input.iter().map(|value| [value, value + 1]);\n\
-                    match accumulator.next() { Some([first, second]) => { first + second } _ => 0 } }";
+                    match accumulator.next() { Some([first, second]) => { first + second } None => 0 } }";
         assert!(assert_parity(text) > 0);
         assert_parity("([)]");
         for suffix in [b"])}", b")}]"] {

@@ -2020,7 +2020,11 @@ pub fn infer_tile_layouts(
 
 #[cfg(test)]
 mod cute_tests {
-    use super::*;
+    use super::{
+        AccessAxis, BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind,
+        LayoutEdgeKind, LayoutGraph, LayoutInferError, LayoutNode, MAX_MODES, Mode, Shared, SpaceKind,
+        Swizzle, TileView, TvLayout, infer_tile_layouts, start_async_copy,
+    };
     use crate::schedule::TargetModel;
     use blaze_sim::Config;
 

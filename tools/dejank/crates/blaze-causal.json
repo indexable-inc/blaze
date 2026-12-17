@@ -85,6 +85,15 @@
       "files": [
         "crates/blaze-causal/src/parquet.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 66 unwrap and expect calls in causal tests.",
+      "mechanism": "Use caller-tracked test helpers with operation-specific diagnostics. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],

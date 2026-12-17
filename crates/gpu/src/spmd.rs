@@ -236,7 +236,7 @@ impl<T> From<Uniform<T>> for Varying<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SubgroupUniform, Uniform, Varying};
     use crate::entry::Thread;
     use crate::vec::uvec3;
     use crate::worklist::{AddF32, AddU32, MaxF32, MinF32, reduce_tree};

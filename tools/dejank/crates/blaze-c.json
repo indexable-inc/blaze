@@ -68,6 +68,21 @@
         "crates/blaze-c/src/key.rs",
         "crates/blaze-c/src/model.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 576 test extractions and make finite enum cases explicit.",
+      "mechanism": "Use test-only caller-tracked helpers for Result and Option. Spell out token and lookahead variants and narrow test assertions. All 61 remaining wildcard arms match integers, strings or byte slices. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-c/src/front/aro/ast.rs",
+        "crates/blaze-c/src/front/aro/lex.rs",
+        "crates/blaze-c/src/front/aro/pp.rs",
+        "crates/blaze-c/src/front/aro/tests.rs",
+        "crates/blaze-c/src/grammar.rs",
+        "crates/blaze-c/src/lib.rs",
+        "crates/blaze-c/src/tests.rs"
+      ]
     }
   ],
   "open": [],

@@ -189,6 +189,27 @@
         "crates/blaze-solve/src/why_no.rs",
         "crates/blaze-solve/src/witness.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replaced 13 glob imports, 17 expect calls and 3 numeric casts.",
+      "mechanism": "Used explicit imports, caller-tracked Result checks and split u64 conversion. Two fixtures now match IDs with explicit Shape guards. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-solve/examples/cost.rs",
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/for_fields.rs",
+        "crates/blaze-solve/src/tests/mod.rs"
+      ]
     }
   ],
   "open": [

@@ -960,7 +960,6 @@ fn take_workers_opt<A: Allocator + Clone>(
 
 /// Keep one triple per list entry. The CLI splits each `--target` on commas,
 /// and treats a standalone `--` as the start of passthrough arguments.
-#[blaze::pure]
 pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
     crate::validate_option_value(entry)?;
     if entry.trim().is_empty() || entry.contains(',') {

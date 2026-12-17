@@ -1,22 +1,25 @@
 //! Kernel provided-buffer ring and linear lease return.
 
-use super::*;
+use crate::{
+    BufferRing, DriveError, DriveOpts, LeaseError, LeasePlant, LeasedBuf, Machine, ReturnBuf,
+    RingBufId, RingGroupId, Turn, drive, must_err, must_ok, with_brand,
+};
 
 #[test]
 fn zero_word_and_partial_word_rings_respect_capacity_on_discard() {
     with_brand(|brand| {
         let group = RingGroupId(7);
-        let mut empty = BufferRing::<0>::with_words(group, 0, brand).unwrap();
-        assert_eq!(empty.acquire_for_rx(0).unwrap_err(), LeaseError::RingEmpty);
-        let mut ring = BufferRing::<2>::with_words(group, 65, brand).unwrap();
+        let mut empty = must_ok(BufferRing::<0>::with_words(group, 0, brand));
+        assert_eq!(must_err(empty.acquire_for_rx(0)), LeaseError::RingEmpty);
+        let mut ring = must_ok(BufferRing::<2>::with_words(group, 65, brand));
         let live: [LeasedBuf<'_>; 65] = core::array::from_fn(|index| {
-            let lease = ring.acquire_for_rx(u32::MAX).unwrap();
+            let lease = must_ok(ring.acquire_for_rx(u32::MAX));
             assert_eq!(usize::from(lease.buf_id().0), index);
             lease
         });
-        assert_eq!(ring.acquire_for_rx(1).unwrap_err(), LeaseError::RingEmpty);
+        assert_eq!(must_err(ring.acquire_for_rx(1)), LeaseError::RingEmpty);
         for lease in live {
-            ring.discard(lease.into_return()).unwrap();
+            must_ok(ring.discard(lease.into_return()));
         }
         assert_eq!(ring.verify_drained(), Ok(()));
     });
@@ -65,10 +68,10 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
     with_brand(|brand| {
         let group = RingGroupId(3);
         assert_eq!(
-            BufferRing::new(group, 513, brand).unwrap_err(),
+            must_err(BufferRing::new(group, 513, brand)),
             LeaseError::CapacityExceeded { requested: 513, max: 512 }
         );
-        let mut ring = BufferRing::new(group, 2, brand).expect("capacity fits");
+        let mut ring = must_ok(BufferRing::new(group, 2, brand));
         assert_eq!(ring.group(), group);
         assert_eq!(ring.capacity(), 2);
         assert_eq!(ring.outstanding(), 0);
@@ -76,8 +79,8 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         assert_eq!(ring.verify_drained(), Ok(()));
 
         // Acquire both slots from the 2-buffer ring.
-        let b0 = ring.acquire_for_rx(128).expect("slot 0 available");
-        let b1 = ring.acquire_for_rx(256).expect("slot 1 available");
+        let b0 = must_ok(ring.acquire_for_rx(128));
+        let b1 = must_ok(ring.acquire_for_rx(256));
         assert_eq!(b0.group(), group);
         assert_eq!(b0.len(), 128);
         assert!(!b0.is_empty());
@@ -133,8 +136,8 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
             ring.release(ReturnBuf::new(wrong_group)),
             Err(LeaseError::InvalidBufId { buf_id: id0 })
         );
-        let mut peer_ring = BufferRing::new(group, 2, brand).expect("peer ring");
-        let peer_lease = peer_ring.acquire_for_rx(32).expect("peer lease");
+        let mut peer_ring = must_ok(BufferRing::new(group, 2, brand));
+        let peer_lease = must_ok(peer_ring.acquire_for_rx(32));
         let peer_id = peer_lease.buf_id();
         assert_eq!(
             ring.release(ReturnBuf::new(peer_lease)),
@@ -142,7 +145,7 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         );
 
         // Re-acquire the freed slot and return it via `ReturnBuf` as a `Machine` request.
-        let b2 = ring.acquire_for_rx(96).expect("returned slot is reusable");
+        let b2 = must_ok(ring.acquire_for_rx(96));
         assert_eq!(b2.buf_id(), id0);
         assert_eq!(ring.outstanding(), 2);
         let driven = drive(
@@ -160,7 +163,7 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         assert_eq!(ring.verify_drained(), Ok(()));
 
         // A rejected request still owns its lease even before submission.
-        let pending = ring.acquire_for_rx(96).unwrap();
+        let pending = must_ok(ring.acquire_for_rx(96));
         let rejected = drive(
             &mut ring,
             &mut (),

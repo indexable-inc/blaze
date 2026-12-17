@@ -62,6 +62,15 @@
       "files": [
         "crates/blaze-alloc-count/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace the test glob and 15 unwrap or expect calls.",
+      "mechanism": "Import test dependencies explicitly, check reservation failure directly and share caller-tracked checks for measurements and panic payloads. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-alloc-count/src/lib.rs"
+      ]
     }
   ],
   "open": [],

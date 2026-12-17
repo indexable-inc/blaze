@@ -190,20 +190,18 @@ impl Facts for World {
     }
 
     fn impls(&self, _: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
-        let impls: &'static [Def] = match (t, shape) {
-            (TR_CODEC, Shape::Int(IntTy::I32)) => &[IMPL_CODEC_I32, IMPL_CODEC_BLANKET],
-            (TR_CODEC, Shape::Bool) => &[IMPL_CODEC_BOOL, IMPL_CODEC_BLANKET],
-            (TR_CODEC, Shape::Adt(ADT_POS)) if self.with_explicit_pos_impl => {
+        let impls: &'static [Def] = match t {
+            TR_CODEC if shape == Shape::Int(IntTy::I32) => &[IMPL_CODEC_I32, IMPL_CODEC_BLANKET],
+            TR_CODEC if shape == Shape::Bool => &[IMPL_CODEC_BOOL, IMPL_CODEC_BLANKET],
+            TR_CODEC if shape == Shape::Adt(ADT_POS) && self.with_explicit_pos_impl => {
                 &[IMPL_CODEC_POS_EXPLICIT, IMPL_CODEC_BLANKET]
             }
-            (TR_CODEC, _) => &[IMPL_CODEC_BLANKET],
-            (TR_TAG, Shape::Int(IntTy::I32)) => &[IMPL_TAG_I32_U8],
-            (TR_TAG, Shape::Bool) => &[IMPL_TAG_BOOL_U8],
-            (TR_TAG, _) => &[],
-            (TR_COINDUCTIVE, Shape::Int(IntTy::I32)) => &[IMPL_COIND_I32, IMPL_COIND_BLANKET],
-            (TR_COINDUCTIVE, _) => &[IMPL_COIND_BLANKET],
-            (TR_ASSOC, Shape::Adt(ADT_WRAPPER)) => &[IMPL_ASSOC_WRAPPER],
-            (TR_ASSOC, _) => &[],
+            TR_CODEC => &[IMPL_CODEC_BLANKET],
+            TR_TAG if shape == Shape::Int(IntTy::I32) => &[IMPL_TAG_I32_U8],
+            TR_TAG if shape == Shape::Bool => &[IMPL_TAG_BOOL_U8],
+            TR_COINDUCTIVE if shape == Shape::Int(IntTy::I32) => &[IMPL_COIND_I32, IMPL_COIND_BLANKET],
+            TR_COINDUCTIVE => &[IMPL_COIND_BLANKET],
+            TR_ASSOC if shape == Shape::Adt(ADT_WRAPPER) => &[IMPL_ASSOC_WRAPPER],
             _ => &[],
         };
         Ok(ImplSet { impls, columns: EMPTY_COLS, digest: crate::len64(impls.len()) })
