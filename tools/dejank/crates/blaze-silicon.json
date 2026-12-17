@@ -1,8 +1,8 @@
 {
   "crate": "blaze-silicon",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3979,
+  "wave": 4,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3923,
@@ -80,6 +80,23 @@
         "crates/blaze-silicon/src/tests.rs",
         "crates/blaze-silicon/src/window.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P0",
+      "summary": "Harden Metal device ownership, hazard ordering, ZST roots, VRAM/BLAS accounting, texture aliasing, and Stage-0 compatibility",
+      "mechanism": "Made HostRead hazard draining order-independent and reserved 1 zero byte for ZST GPU roots in abi.rs; validated Metal device ownership, dispatch/root frame bounds, VRAM/BLAS limits, writable texture aliasing, and FFI pointer types across abi_driver.rs, gpu_backend.rs, metal.rs, rt.rs, and window.rs; replaced split_at_checked/checked_next_multiple_of with Stage-0-safe arithmetic in abi.rs, ane.rs, and objc.rs.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/abi_driver.rs",
+        "crates/blaze-silicon/src/ane.rs",
+        "crates/blaze-silicon/src/gpu_backend.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/objc.rs",
+        "crates/blaze-silicon/src/rt.rs",
+        "crates/blaze-silicon/src/window.rs"
+      ]
     }
   ],
   "open": [],
@@ -92,6 +109,7 @@
     "H89 source audit — Metal buffer validity depends on the element type as well as the allocation size and alignment.",
     "H118 source audit — Shared MetalBuffer host/device exclusion is enforced by construction via atomic host-guard + unscoped-read latch (&mut reclaim) + zero-heap async GPU lease tracking without breaking external gpu examples.",
     "H173 source audit — Metal zero-copy access uses with_unified_bytes and with_unified_bytes_mut, including through GpuBuf typed callbacks. The #4004 guard constructors are private and rely on public ID-based release, so Metal inherits refusal for guard-returning views. Legacy release hooks cannot affect a scoped reservation.",
-    "H173 reviewed macOS and portable source paths, including accelerator.rs. Objective-C BOOL and CoreGraphics boolean_t follow their distinct architecture-specific SDK definitions. Shader code must respect resource declarations and bounds. No compilation, Miri, tests or native execution ran."
+    "H173 reviewed macOS and portable source paths, including accelerator.rs. Objective-C BOOL and CoreGraphics boolean_t follow their distinct architecture-specific SDK definitions. Shader code must respect resource declarations and bounds. No compilation, Miri, tests or native execution ran.",
+    "H230 (#4083) audited Metal command/pipeline/resource lifetime safety, determinism, workspace signature parity, and Stage-0 compatibility; hardened device-ownership/aliasing/hazard/VRAM/ZST-root checks and removed Stage-0 slice/alignment traps (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

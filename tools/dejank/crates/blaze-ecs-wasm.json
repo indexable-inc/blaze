@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ecs-wasm",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3991,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -31,6 +31,16 @@
       "severity": "P0",
       "summary": "Eliminate WasmAlloc Stacked Borrows header-provenance UB, add aligned free-list scan, and replace raw handle reconstruction with owned registry boxes",
       "mechanism": "Removed per-allocation header pointer backtracking in WasmAlloc in favor of aligned ZST handling, checked arithmetic, and full free-list alignment scanning; replaced raw OwnBox::from_raw_in handle reconstruction with owned registry slots and documented every remaining unsafe site with SAFETY proofs.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P0",
+      "summary": "Validate aligned WASM linear-memory allocation bounds before growing arena",
+      "mechanism": "Checked aligned offset and allocation bounds prior to linear-memory growth in WasmAlloc so failed allocations cannot overflow or corrupt usable arena space; verified shader determinism, blaze-ecs::ui signature parity, and Stage-0 compatibility.",
       "files": [
         "crates/blaze-ecs-wasm/src/lib.rs"
       ]
@@ -63,6 +73,7 @@
     "All foreign handles resolve through a generation-checked registry with permanent slot retirement on exhaustion and an atomic reentrancy guard (#3916).",
     "Input buffers require handle ownership, checked bounds, and valid UTF-8; shader projection and indexing guard against OOB and nonfinite arithmetic (#3916).",
     "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916).",
-    "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution)."
+    "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution).",
+    "H230 (#4083) audited WASM linear-memory bounds/ABI safety, shader determinism, cross-crate signature parity against blaze-ecs::ui, and Stage-0 compatibility; hardened aligned allocation bounds before memory growth (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

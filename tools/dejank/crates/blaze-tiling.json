@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tiling",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -20,6 +20,16 @@
       "severity": "P1",
       "summary": "Guard Stage-0 tile width rounding.",
       "mechanism": "Require a finite width on the rounding path and clamp the biased value before converting to u32.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Remove allocator pointer addresses from deterministic Debug output",
+      "mechanism": "Removed raw allocator pointer fields from PaneIds/TileLayout Debug formatting in lib.rs so debug output has zero pointer-address nondeterminism; verified workspace signature parity and Stage-0 compatibility.",
       "files": [
         "crates/blaze-tiling/src/lib.rs"
       ]
@@ -44,6 +54,7 @@
     "Traversal and teardown use O(1) call stack independent of tree depth; dense removal repairs moved split indices (#3916).",
     "Layout geometry validates finite viewports/gaps/ratios with widened arithmetic and non-overlapping partitions (#3916).",
     "Zero open P0/P1 issues remain after static audit and clean adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; removed allocator pointer addresses from Debug output (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

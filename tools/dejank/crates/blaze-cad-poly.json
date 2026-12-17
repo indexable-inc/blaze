@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-poly",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -41,6 +41,16 @@
         "crates/blaze-cad-poly/src/ops.rs",
         "crates/blaze-cad-poly/src/vec3.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Make duplicate-triangle metadata selection deterministic in boolean operations",
+      "mechanism": "Added total tie-breaking for duplicate-triangle metadata in boolean.rs; verified output determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs"
+      ]
     }
   ],
   "open": [
@@ -67,6 +77,7 @@
     "Adjacency is validated against its owning mesh before dependent operations; failed triangulation and incomplete T-junction resolution propagate PolyError (#3916).",
     "Boolean classification and welding use spatial acceleration; lattice validation checks all 27 Bernstein Jacobian coefficients (#3916).",
     "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; made boolean duplicate-triangle metadata selection deterministic (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

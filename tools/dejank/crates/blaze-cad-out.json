@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-out",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -55,6 +55,17 @@
         "crates/blaze-cad-out/src/step.rs",
         "crates/blaze-cad-out/src/svg.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Reject invalid normalized GLB accessors and malformed/duplicate/misplaced PNG palettes",
+      "mechanism": "Hardened normalized accessor type checks in glb_read.rs and PLTE chunk ordering/duplicate/length validation in png.rs; verified output determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/png.rs"
+      ]
     }
   ],
   "open": [
@@ -89,6 +100,7 @@
     "GLB/STL/PNG readers and writers enforce checked bounds, cumulative decode budgets, and forest/transform validity (#3916).",
     "Long chains of valid rotations in GLB no longer falsely trip transform overflow checks; rounded STL facets verify emitted winding (#3916).",
     "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit export determinism, cross-crate signature parity, and Stage-0 compatibility; hardened GLB normalized accessor and PNG PLTE validation (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

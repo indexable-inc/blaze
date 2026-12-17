@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-print",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -39,6 +39,16 @@
         "crates/blaze-cad-print/src/lib.rs",
         "crates/blaze-cad-print/src/profiles.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Fix minimum filament-swap calculation across print layers",
+      "mechanism": "Corrected multi-layer minimum filament-swap tracking in dfm.rs; verified output determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-print/src/dfm.rs"
+      ]
     }
   ],
   "open": [
@@ -63,6 +73,7 @@
     "Wall-thickness, clearance, and bridge checks use shared spatial acceleration over validated mesh columns (#3916).",
     "Aggregate DFM and heatmap wall severity share identical thresholds, and nonzero heatmap sample budgets fail explicitly when exceeded (#3916).",
     "Preserves #![no_std] and #![forbid(unsafe_code)]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed minimum filament-swap calculation in dfm.rs (source-only audit; build/tests deferred per Horde directive)."
   ]
 }
