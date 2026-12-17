@@ -109,7 +109,7 @@ fn eight(cx: &Cx) -> (Vec<Result<u64, TaskError>>, Result<(), TaskError>) {
         match at {
             5 => panic!("task 5 panics (planted by the threads test)"),
             6 => Err("task 6 fails".to_string()),
-            at => Ok((at as u64) * (at as u64)),
+            at => Ok(crate::int::Cast::<usize, u64>::widen(at).pow(2)),
         }
     };
     let scope = cx.scope();
@@ -157,7 +157,7 @@ fn a_panic_in_one_task_of_eight_leaves_seven_results_and_one_typed_error() {
         if at == 3 {
             panic!("task 3 panics (planted by the threads test)");
         }
-        Ok(at as u64 + 100)
+        Ok(crate::int::Cast::<usize, u64>::widen(at) + 100)
     };
     let scope = cx.scope();
     let mut out = Vec::new();
@@ -508,7 +508,7 @@ static STARTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 /// The driver's starter, counted by worker.
 fn counted(pool: &Pool, at: u32) {
-    STARTS[at as usize].fetch_add(1, Ordering::SeqCst);
+    STARTS[crate::int::idx(at)].fetch_add(1, Ordering::SeqCst);
     pool::starter(pool, at);
 }
 
@@ -628,7 +628,7 @@ fn workers_start_as_tasks_ask_not_one_a_core() {
                     }
                     std::hint::spin_loop();
                 }
-                Ok::<u64, String>(at as u64)
+                Ok::<u64, String>(crate::int::Cast::<usize, u64>::widen(at))
             })
         })
         .collect();
@@ -669,7 +669,7 @@ fn threads_now() -> u32 {
 /// The threads of this process, as the platform counts them: the entries of `/proc/self/task`.
 #[cfg(target_os = "linux")]
 fn threads_now() -> u32 {
-    std::fs::read_dir("/proc/self/task").expect("/proc/self/task").count() as u32
+    u32::try_from(std::fs::read_dir("/proc/self/task").expect("/proc/self/task").count()).unwrap()
 }
 
 /// Set in the child that [`a_program_that_spawns_nothing_starts_no_thread`] runs.
@@ -744,13 +744,13 @@ fn batch_bytes(workers: u32, reversed: bool, by_arrival: bool) -> (Vec<u8>, supe
         let index = batch.may_overlap("square", TASK_FRAME, move |_cx| Ok::<_, String>((key, u64::from(key) * u64::from(key) + 1)));
         assert_eq!(index.expect("room for a handle"), at, "an index is the spawn's place in its batch");
     }
-    let mut seen = vec![0u32; KEYS as usize];
-    let mut merged = vec![0u64; KEYS as usize];
+    let mut seen = vec![0u32; crate::int::idx(KEYS)];
+    let mut merged = vec![0u64; crate::int::idx(KEYS)];
     let mut arrived = Vec::new();
     batch.join_each(&cx, |joined| {
-        seen[joined.index as usize] += 1;
+        seen[crate::int::idx(joined.index)] += 1;
         let (key, made) = joined.result.expect("no task fails");
-        merged[key as usize] = made;
+        merged[crate::int::idx(key)] = made;
         arrived.push(made);
     });
     let counts = scope.join_counts();
@@ -958,8 +958,12 @@ fn lost_searcher_starvation_model_and_planted_control() {
     }
 
     fn explore(plant: IdlePlant) -> (u32, u32) {
-        let mut stack: blaze_own::Vec<([u8; MAX_STEPS], usize), TestHeap> = blaze_own::Vec::new_in(TestHeap);
-        stack.push(([0u8; MAX_STEPS], 0));
+        let storage = blaze_own::Erased::new(TestHeap);
+        let alloc = storage.handle();
+        let mut stack = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<([u8; MAX_STEPS], usize)>::new(), move |v| {
+            blaze_own::DropWith::drop_with(v, alloc)
+        });
+        with alloc = alloc { stack.push(([0u8; MAX_STEPS], 0)) };
         let mut completed = 0u32;
         let mut deadlocks = 0u32;
         while let Some((tape, len)) = stack.pop() {
@@ -976,7 +980,7 @@ fn lost_searcher_starvation_model_and_planted_control() {
                             if (mask & (1u8 << actor)) != 0 {
                                 let mut next = tape;
                                 next[len] = actor;
-                                stack.push((next, len + 1));
+                                with alloc = alloc { stack.push((next, len + 1)) };
                             }
                         }
                     }

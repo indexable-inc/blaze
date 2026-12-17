@@ -365,8 +365,8 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
         args.push(text(word("arg")));
     }
     let mut env = Vec::new_in(a());
-    for at in 0..tape.below(4, "vars") {
-        env.push((text(["PATH", "HOME", "CC", "Z"][at as usize]), text(word("value"))));
+    for at in 0..tape.index(4, "vars") {
+        env.push((text(["PATH", "HOME", "CC", "Z"][at]), text(word("value"))));
     }
     let mut spec = RunSpec::defaults(args, env, text("/w"), a());
     const NAMES: [&str; 4] = ["data", "api", "vars", "io"];

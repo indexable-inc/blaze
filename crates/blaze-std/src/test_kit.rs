@@ -6,8 +6,8 @@
 //! | piece | what |
 //! |---|---|
 //! | [`catch`](crate::test::catch), [`expect_panic`](crate::test::expect_panic), [`Caught`](crate::test::Caught) | a panic as a value with its message and place, its own output suppressed (rt/caught.rs) |
-//! | [`text!`](crate::test::text), [`Text`], [`owned`] | text in the test arena: derefs to `str`, compares with `str` both ways |
-//! | [`List`], [`collect`] | a vector in the test arena: `Vec`'s surface, no allocator at a call |
+//! | [`text!`](crate::test::text), [`Text`] | text in the test arena: derefs to `str`, compares with `str` both ways |
+//! | [`List`], [`collect`] | a growable list in the test arena with slice access |
 //! | `with_arena`, `TestArena`, `TestArenaOpts` | an arena of the test's own for code that takes an `Arena<'a>`: one body (`with_arena(\|arena\| ..)`) or a loop of cases over one arena `reset` between them; freed when it ends (blaze-own testing.rs) |
 //! | [`Disp`] | a part that has only `Display` (an error not yet moved to `Show`), through `fmt`, named |
 //! | `blaze_sim::broke!` | a property's failure from parts (blaze-sim) |
@@ -39,15 +39,14 @@
 //! | `{x:?}`, `{x:x}`, `{x:#x}`, `{x:.3}` | `Dbg(&x)`, `Hex(x)`, `"0x", Hex(x)`, `Fixed(x, 3)`; any other spec: `show_with(\|o\| _ = o.<writer>(..))` (blaze-text's table) |
 //! | `format!(..)` | `text!(..)` (a [`Text`]) |
 //! | `x.to_string()` of a value | `text!(x)` |
-//! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `owned(s)` |
+//! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `Text::from(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |
 //! | `s.push_str(t)`, `s.push(c)`, `s.as_str()`, `&s[..]` | the same |
-//! | `s.replace(from, to)` of a `&str` (a `String`) | `replace(s, from, to)` (a `Text`) |
 //! | `write!(s, "a{}", x)` into a `String` | `s.str("a"); x.show(&mut s)` (blaze-text `Writes` and `Show`; a `Text` is a `Put`), or `write!(s, ..)` as it was (a `Text` is a `fmt::Write`) |
 //! | a `String` handed to an API taking `&mut impl fmt::Write` | a `Text` (it is a `fmt::Write`) |
 //! | `.collect::<String>()` | `.collect::<Text>()` |
 //! | `Vec<T>`, `Vec::new()`, `Vec::with_capacity(n)` | `List<T>`, `List::new()`, `List::with_capacity(n)` |
-//! | `v.push(x)`, `pop`, `insert`, `remove`, `retain`, `dedup`, `extend`, `truncate`, `clear`, slice methods | the same |
+//! | `v.push(x)`, `extend`, slice methods | the same |
 //! | `.collect::<Vec<_>>()` | `.collect::<List<_>>()`, or `collect(it)` |
 //! | `std::panic::catch_unwind(AssertUnwindSafe(f))` | `catch(f)` |
 //! | `.unwrap_err().downcast_ref::<String>()` / `::<&str>()` of a caught payload | `catch(f).err().expect("a panic").message()` |
@@ -79,6 +78,7 @@ use core::{
 use blaze_own::{
     cap::{String, VecDeque},
     replace_linear,
+    testing::arena,
 };
 use blaze_text::{DebugForm, Put, PutDisplay as _, Show, Writes as _};
 
@@ -91,7 +91,7 @@ pub use blaze_text::{Put as __Put, Show as __Show};
 pub type Part<'a> = &'a dyn Fn(&mut dyn Put);
 
 /// The marker a cut file name ends with.
-pub const CUT: &str = " [cut]";
+pub(crate) const CUT: &str = " [cut]";
 
 // ---------------------------------------------------------------------------------------------
 // The fixed sink that cuts.
@@ -102,7 +102,7 @@ pub const CUT: &str = " [cut]";
 /// output keeps as much as fits; everything written after the cut is dropped, so the text is
 /// always a true start of the line, never one with a hole.
 #[derive(Clone, Copy)]
-pub struct Clip<const N: usize> {
+pub(crate) struct Clip<const N: usize> {
     bytes: [u8; N],
     len: usize,
     cut: bool,
@@ -124,12 +124,6 @@ impl<const N: usize> Clip<N> {
     /// Whether a write did not fit and the text is a start of what was written.
     pub const fn is_cut(&self) -> bool {
         self.cut
-    }
-}
-
-impl<const N: usize> Default for Clip<N> {
-    fn default() -> Clip<N> {
-        Clip::new()
     }
 }
 
@@ -168,12 +162,7 @@ impl<T: fmt::Display> Show for Disp<'_, T> {
 // ---------------------------------------------------------------------------------------------
 // The arena's containers.
 
-fn arena() -> blaze_own::Arena<'static> {
-    blaze_own::testing::arena()
-}
-
-/// A vector in the test arena with `Vec`'s surface and no allocator at any call (the module's
-/// "test arena"). Its slice methods (`len`, `iter`, `sort`, `contains`, `first`, ..) come from
+/// A growable list in the test arena. Its slice methods (`len`, `iter`, `sort`, `contains`, `first`, ..) come from
 /// `Deref<Target = [T]>`.
 ///
 /// A deque permits consuming iteration from either end without moving the elements.
@@ -198,65 +187,6 @@ impl<T> List<T> {
 
     pub fn push(&mut self, value: T) {
         with alloc = arena().alloc() { self.0.push_back(value) }
-    }
-
-    pub fn pop(&mut self) -> Option<T> {
-        self.0.pop_back()
-    }
-
-    /// `value` at `at`, the later ones moved up (linear).
-    pub fn insert(&mut self, at: usize, value: T) {
-        assert!(at <= self.len(), "list insertion index out of bounds");
-        self.push(value);
-        self[at..].rotate_right(1);
-    }
-
-    /// The value at `at`, the later ones moved down (linear).
-    pub fn remove(&mut self, at: usize) -> T {
-        self[at..].rotate_left(1);
-        self.pop().expect("rotated a nonempty suffix")
-    }
-
-    pub fn swap_remove(&mut self, at: usize) -> T {
-        let last = self.len().checked_sub(1).expect("swap_remove on empty list");
-        self.swap(at, last);
-        self.pop().expect("swapped a live item")
-    }
-
-    pub fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn reserve(&mut self, additional: usize) {
-        with alloc = arena().alloc() { self.0.reserve(additional) }
-    }
-
-    /// Keeps the values `keep` says yes to, in order.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        self.compact(|_, item| keep(item));
-    }
-
-    fn compact(&mut self, mut keep: impl FnMut(&[T], &T) -> bool) {
-        let mut kept = 0;
-        for read in 0..self.len() {
-            if keep(&self[..kept], &self[read]) {
-                self.swap(kept, read);
-                kept += 1;
-            }
-        }
-        self.truncate(kept);
-    }
-
-    /// Drops each value equal to the one before it.
-    pub fn dedup(&mut self)
-    where
-        T: PartialEq,
-    {
-        self.compact(|kept, item| kept.last() != Some(item));
     }
 
     pub fn extend_from_slice(&mut self, items: &[T])
@@ -353,7 +283,8 @@ impl<T> Iterator for IntoIter<T> {
 
 impl<T> DoubleEndedIterator for IntoIter<T> {
     fn next_back(&mut self) -> Option<T> {
-        self.0.pop()
+        let List(items) = &mut self.0;
+        items.pop_back()
     }
 }
 
@@ -467,7 +398,7 @@ impl Drop for Text {
 
 impl Clone for Text {
     fn clone(&self) -> Text {
-        owned(self.as_str())
+        Text::from(self.as_str())
     }
 }
 
@@ -491,30 +422,6 @@ impl Text {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
-/// `text` in a [`Text`] (`String::from(text)`, `text.to_owned()`).
-pub fn owned(text: &str) -> Text {
-    with alloc = arena().alloc() { Text(String::from_str(text)) }
-}
-
-/// `text` with every match of `from` replaced by `to`, in a [`Text`] (`text.replace(from, to)`
-/// of a `&str`, by the same rule: matches left to right, none overlapping, and an empty `from`
-/// matching at each character boundary).
-pub fn replace(text: &str, from: &str, to: &str) -> Text {
-    let mut out = Text::with_capacity(text.len());
-    let mut kept = 0;
-    for (at, found) in text.match_indices(from) {
-        out.push_str(&text[kept..at]);
-        out.push_str(to);
-        kept = at + found.len();
-    }
-    out.push_str(&text[kept..]);
-    out
 }
 
 /// `text!`'s build: every part, in order, into one [`Text`].
@@ -566,7 +473,7 @@ impl Borrow<str> for Text {
 
 impl From<&str> for Text {
     fn from(text: &str) -> Text {
-        owned(text)
+        with alloc = arena().alloc() { Text(String::from_str(text)) }
     }
 }
 
@@ -695,7 +602,7 @@ impl<'a> Extend<&'a str> for Text {
 mod tests {
     use blaze_text::{Dbg, Put};
 
-    use super::{Clip, List, Text, collect, owned};
+    use super::{Clip, List, Text, collect};
     use crate::__bstd_test_text as text;
 
     /// The cut: a write past the room keeps the longest whole-character start and says so;
@@ -720,7 +627,7 @@ mod tests {
         assert_eq!("x7 a \"a\"", built);
         assert_eq!(*built, *"x7 a \"a\"");
         assert_ne!(built, text!("x", n));
-        assert_eq!(owned("w"), Text::from("w"));
+        assert_eq!("w", Text::from("w"));
         let mut grown = Text::new();
         grown.push_str("ab");
         grown.push('c');
@@ -728,38 +635,20 @@ mod tests {
         assert_eq!("xyz".chars().collect::<Text>(), "xyz");
     }
 
-    /// `replace` gives what `str::replace` gives (std as the oracle), the empty pattern too; the
-    /// control is a pattern that is not there, which leaves the text as it was.
     #[test]
-    fn replace_gives_what_str_replace_gave() {
-        for (text, from, to) in [("a-b-c", "-", "+"), ("aaa", "aa", "b"), ("héé", "é", "e"), ("ab", "", "|"), ("", "x", "y")] {
-            assert_eq!(super::replace(text, from, to), text.replace(from, to).as_str(), "{text:?} {from:?} {to:?}");
-        }
-        assert_eq!(super::replace("abc", "z", "y"), "abc");
-    }
-
-    #[test]
-    fn a_list_has_vec_s_surface() {
+    fn a_list_collects_sorts_and_moves_values() {
         let mut list = collect([3, 1, 2]);
         list.push(0);
         list.sort();
         assert_eq!(list, [0, 1, 2, 3]);
-        list.insert(1, 9);
-        assert_eq!(list.remove(0), 0);
-        assert_eq!(list, [9, 1, 2, 3]);
-        list.retain(|x| *x != 2);
-        assert_eq!(list, [9, 1, 3]);
-        let mut runs = collect([1, 1, 2, 2, 2, 1]);
-        runs.dedup();
-        assert_eq!(runs, [1, 2, 1]);
         assert_eq!(collect((0..3).map(|x| x * 2)), [0, 2, 4]);
         assert_eq!(collect([1, 2]).into_iter().collect::<List<_>>(), [1, 2]);
         let empty: List<u8> = List::new();
         assert!(empty.is_empty());
         // Values with a destructor are dropped once each, by the list or by its taker.
-        let texts = collect([owned("a"), owned("b")]);
+        let texts = collect([Text::from("a"), Text::from("b")]);
         let taken: List<Text> = texts.into_iter().collect();
-        assert_eq!(taken, [owned("a"), owned("b")]);
+        assert_eq!(taken, [Text::from("a"), Text::from("b")]);
     }
 
     #[test]

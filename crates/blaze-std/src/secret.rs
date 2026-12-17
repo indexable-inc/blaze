@@ -213,7 +213,7 @@ macro_rules! impl_zeroize_prim {
                 fn zeroize(&mut self) {
                     // SAFETY: `self` is a valid, aligned, exclusively borrowed primitive value.
                     unsafe {
-                        ptr::write_volatile(self, 0 as $ty);
+                        ptr::write_volatile::<$ty>(self, 0);
                     }
                     compiler_fence(Ordering::SeqCst);
                 }

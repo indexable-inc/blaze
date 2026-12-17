@@ -614,12 +614,12 @@ mod tests {
         };
         let mut encoder = Encoder::hardware(&gpu, &config).expect("a hardware HEVC session");
         let mut packets = Vec::new();
-        for i in 0..10i64 {
-            let shade = (i * 20) as u8;
+        for i in 0..10u8 {
+            let shade = i * 20;
             let heap = blaze_own::testing::heap();
             let luma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(shade, 128 * 64, heap.alloc()) };
             let chroma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(128, 128 * 32, heap.alloc()) };
-            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i * 20, 20, 600)).expect("a frame");
+            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i64::from(i) * 20, 20, 600)).expect("a frame");
             encoder.send(&frame).expect("the encoder takes the frame");
             while let Some(p) = encoder.receive(heap.alloc()).expect("a packet") {
                 packets.push(p);

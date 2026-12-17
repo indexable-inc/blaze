@@ -451,7 +451,7 @@ mod tests {
             assert_eq!(lines.as_slice(), TEXT, "buffer of {size}: the lines are the file");
             let want: std::vec::Vec<std::vec::Vec<u8>> = TEXT.split_inclusive(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
             assert_eq!(each, want, "buffer of {size}: each line once, its feed kept");
-            assert_eq!(reader.into_parts().inner.position(), TEXT.len() as u64);
+            assert_eq!(reader.into_parts().inner.position(), crate::int::Cast::<usize, u64>::widen(TEXT.len()));
         }
     }
 

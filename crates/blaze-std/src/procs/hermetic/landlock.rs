@@ -2419,6 +2419,7 @@ mod nix_closure_tests {
                 (target_flags, 0, b"libz.so.1", b"/opt/custom/libz.so.1"),
                 (other_flags, 0, b"libz.so.1", b"/usr/lib/wrong-arch/libz.so.1"),
             ];
+            let field = |n: usize| u32::try_from(n).expect("test cache fits in u32");
             let str_base = 48 + entries.len() * 24;
             let mut strings = Vec::new();
             let mut offsets = Vec::new();
@@ -2429,16 +2430,16 @@ mod nix_closure_tests {
                 let v_off = str_base + strings.len();
                 strings.extend_from_slice(val);
                 strings.push(0);
-                offsets.push((flags, hwcap, k_off as u32, v_off as u32));
+                offsets.push((flags, hwcap, field(k_off), field(v_off)));
             }
             let mut subdir_offs = [0u32; 3];
             for (slot, name) in subdir_offs.iter_mut().zip([b"x86-64-v2\0".as_slice(), b"x86-64-v3\0", b"x86-64-v4\0"]) {
-                *slot = (str_base + strings.len()) as u32;
+                *slot = field(str_base + strings.len());
                 strings.extend_from_slice(name);
             }
             buf.extend_from_slice(b"glibc-ld.so.cache1.1");
-            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&field(entries.len()).to_le_bytes());
+            buf.extend_from_slice(&field(strings.len()).to_le_bytes());
             buf.resize(base_off + 48, 0);
             for (flags, hwcap, k_off, v_off) in offsets {
                 buf.extend_from_slice(&flags.to_le_bytes());
@@ -2452,7 +2453,7 @@ mod nix_closure_tests {
                 buf.push(0);
             }
             // Per glibc `elf/dl-cache.h`, `extension_offset` and section `offset` are file-relative.
-            let ext_off = buf.len() as u32;
+            let ext_off = field(buf.len());
             buf[base_off + 32..base_off + 36].copy_from_slice(&ext_off.to_le_bytes());
             let data_off = ext_off + 8 + 16;
             buf.extend_from_slice(&0xeaa4_2174u32.to_le_bytes());

@@ -48,9 +48,8 @@ pub enum Op {
 }
 
 /// Which [`Result`] check failed, and so which variant came instead.
-#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub enum Expected {
+enum Expected {
     /// [`expect_err`] was handed an `Ok`.
     Err,
     /// [`expect_ok`] was handed an `Err`.
@@ -82,11 +81,10 @@ pub fn failed(op: Op, left: Side<'_>, right: Side<'_>, message: Option<Side<'_>>
 }
 
 /// The panic of [`expect_err`] or [`expect_ok`] handed the other variant: its value's debug form.
-#[doc(hidden)]
 #[cold]
 #[inline(never)]
 #[track_caller]
-pub fn unexpected(expected: Expected, value: Side<'_>) -> ! {
+fn unexpected(expected: Expected, value: Side<'_>) -> ! {
     let (called, came) = match expected {
         Expected::Err => ("expect_err", "Ok"),
         Expected::Ok => ("expect_ok", "Err"),

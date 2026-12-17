@@ -4,6 +4,7 @@
 //! lost when `main` fails, and that the integer writer says what `core::fmt` says.
 
 use crate::{
+    int::Int,
     entry::{Error, Status, run_in},
     io::{Io, Limits, SimWorld},
     out::{BUFFER, Stream},
@@ -35,7 +36,7 @@ fn lines_to_a_pipe_are_written_a_buffer_at_a_time() {
     let (bytes, writes) = handed(&io);
     println!("1000 lines, {} bytes, to a pipe: {writes} writes", bytes.len());
     assert_eq!(bytes, expected, "exactly the lines, in order");
-    assert!(writes <= crate::chunks_for(expected.len(), BUFFER) as u64, "{writes} writes");
+    assert!(writes <= crate::chunks_for(expected.len(), BUFFER).widen_to::<u64>(), "{writes} writes");
     assert_eq!(writes, 2);
 }
 
@@ -69,7 +70,7 @@ fn a_text_larger_than_the_buffer_goes_through_whole() {
     let io = Io::sim(43);
     let cx = super::root(&io);
     let out = io.out().expect("Io::sim offers out");
-    let big: String = (0..3 * BUFFER).map(|at| char::from(b'a' + (at % 26) as u8)).collect();
+    let big: String = (0..3 * BUFFER).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("remainder below 26"))).collect();
     out.line(&cx, "a").unwrap();
     out.line(&cx, "b").unwrap();
     out.line(&cx, big.as_str()).unwrap();
@@ -111,18 +112,23 @@ fn the_integer_writer_agrees_with_core_fmt() {
     let cx = super::root(&io);
     let out = io.out().expect("Io::sim offers out");
     let mut expected = String::new();
-    let mut values = 0;
-    macro_rules! each {
-        ($($value:expr),* $(,)?) => {$(
-            let value = $value;
-            out.line(&cx, value).unwrap();
-            out.line_with(&cx, |o| o.int(value)).unwrap();
-            expected.push_str(&format!("{value}\n{value}\n"));
-            values += 1;
-        )*};
+    fn write_pair(
+        out: &crate::out::Out,
+        cx: &crate::Cx,
+        expected: &mut String,
+        value: impl blaze_text::Integer + blaze_text::Show + core::fmt::Display,
+    ) {
+        out.line(cx, value).unwrap();
+        out.line_with(cx, |o| o.int(value)).unwrap();
+        expected.push_str(&format!("{value}\n{value}\n"));
     }
-    each!(0u64, 9u64, 10u64, 99u64, 100u64, u64::MAX, i64::MIN, u128::MAX);
+    let unsigned = [0, 9, 10, 99, 100, u64::MAX];
+    for value in unsigned {
+        write_pair(&out, &cx, &mut expected, value);
+    }
+    write_pair(&out, &cx, &mut expected, i64::MIN);
+    write_pair(&out, &cx, &mut expected, u128::MAX);
     let (bytes, _) = handed(&io);
-    println!("integers agree with core::fmt: {values} values");
+    println!("integers agree with core::fmt: {} values", unsigned.len() + 2);
     assert_eq!(bytes, expected);
 }

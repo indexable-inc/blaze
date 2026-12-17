@@ -16,6 +16,7 @@
 use blaze_own::{Alloc, Vec as OwnVec, testing::heap};
 use blaze_sim::{Config, Tape};
 
+use crate::int::idx;
 use crate::video::{Colour, ContentLight, Layout, Mastering, MuxError, Muxer, Packet, Track};
 
 const TIMESCALE: u32 = 90_000;
@@ -40,17 +41,18 @@ fn packet(data: Vec<u8>, dts: i64, pts: i64, duration: u32, key: bool) -> Packet
 /// rising by 1 to 3 ticks of `unit`, presentation at decode plus one or two units (so never
 /// before the first's), a key frame every `gop`, bytes random.
 fn draw_packets(tape: &Tape) -> Vec<Packet<Alloc<'static>>> {
-    let count = tape.int_in(1..=40u64, "packets") as usize;
-    let gop = tape.int_in(1..=12u64, "gop") as usize;
+    let count = tape.int_in(1..=40usize, "packets");
+    let gop = tape.int_in(1..=12usize, "gop");
     let unit = *tape.one_of(&[1i64, 1001, 3000], "unit");
-    let mut dts = tape.int_in(0..=1u64 << 40, "first dts") as i64 - (1 << 39);
+    let first = tape.int_in(0..=1u64 << 40, "first dts");
+    let mut dts = i64::try_from(first).expect("40-bit range") - (1 << 39);
     let mut packets = Vec::with_capacity(count);
     for i in 0..count {
-        let len = tape.int_in(1..=200u64, "len") as usize;
-        let data = (0..len).map(|_| tape.int_in(0..=255u64, "byte") as u8).collect();
-        let offset = if i == 0 { unit } else { unit * tape.int_in(1..=2u64, "offset units") as i64 };
-        let step = unit * tape.int_in(1..=3u64, "step units") as i64;
-        packets.push(packet(data, dts, dts + offset, step as u32, i % gop == 0));
+        let len = tape.int_in(1..=200usize, "len");
+        let data = (0..len).map(|_| tape.int_in(0..=255u8, "byte")).collect();
+        let offset = if i == 0 { unit } else { unit * tape.int_in(1..=2i64, "offset units") };
+        let step = unit * tape.int_in(1..=3i64, "step units");
+        packets.push(packet(data, dts, dts + offset, u32::try_from(step).expect("step at most 9000"), i % gop == 0));
         dts += step;
     }
     packets
@@ -84,9 +86,12 @@ fn atoms(bytes: &[u8], base: usize) -> Result<Vec<Atom<'_>>, String> {
         }
         let kind: [u8; 4] = bytes[i + 4..i + 8].try_into().expect("4 bytes");
         let (size, header) = match be32(bytes, i) {
-            1 if bytes.len() - i >= 16 => (be64(bytes, i + 8) as usize, 16),
+            1 if bytes.len() - i >= 16 => {
+                let size = usize::try_from(be64(bytes, i + 8)).map_err(|_| format!("box size exceeds usize at byte {}", base + i))?;
+                (size, 16)
+            }
             1 => return Err(format!("box {} at byte {} has a cut-short largesize", kind.escape_ascii(), base + i)),
-            size => (size as usize, 8),
+            size => (idx(size), 8),
         };
         if size < header || size > bytes.len() - i {
             return Err(format!(
@@ -152,7 +157,7 @@ fn expected(packets: &[Packet<Alloc<'static>>]) -> Vec<Got> {
             dt: p.dts - d0,
             offset: p.pts - p.dts,
             duration: match packets.get(i + 1) {
-                Some(next) => (next.dts - p.dts) as u32,
+                Some(next) => u32::try_from(next.dts - p.dts).expect("valid sample duration"),
                 None => p.duration,
             },
             key: p.key,
@@ -176,18 +181,18 @@ fn read_progressive(file: &[u8]) -> (Vec<Got>, u64) {
     let tables = children(&stbl, 0);
     let stsz = need(&tables, b"stsz");
     assert_eq!(be32(stsz.body, 4), 0, "sizes are each sample's");
-    let count = be32(stsz.body, 8) as usize;
-    let sizes: Vec<usize> = (0..count).map(|i| be32(stsz.body, 12 + 4 * i) as usize).collect();
+    let count = idx(be32(stsz.body, 8));
+    let sizes: Vec<usize> = (0..count).map(|i| idx(be32(stsz.body, 12 + 4 * i))).collect();
     let stts = need(&tables, b"stts");
     let mut durations = Vec::new();
-    for e in 0..be32(stts.body, 4) as usize {
+    for e in 0..idx(be32(stts.body, 4)) {
         let (n, delta) = (be32(stts.body, 8 + 8 * e), be32(stts.body, 12 + 8 * e));
-        durations.extend(std::iter::repeat_n(delta, n as usize));
+        durations.extend(std::iter::repeat_n(delta, idx(n)));
     }
     let mut offsets = vec![0i64; count];
     if let Some(ctts) = find(&tables, b"ctts") {
         let mut i = 0;
-        for e in 0..be32(ctts.body, 4) as usize {
+        for e in 0..idx(be32(ctts.body, 4)) {
             let (n, offset) = (be32(ctts.body, 8 + 8 * e), be32(ctts.body, 12 + 8 * e));
             for _ in 0..n {
                 offsets[i] = i64::from(offset);
@@ -199,16 +204,16 @@ fn read_progressive(file: &[u8]) -> (Vec<Got>, u64) {
     let mut keys = vec![true; count];
     if let Some(stss) = find(&tables, b"stss") {
         keys = vec![false; count];
-        for e in 0..be32(stss.body, 4) as usize {
-            keys[be32(stss.body, 8 + 4 * e) as usize - 1] = true;
+        for e in 0..idx(be32(stss.body, 4)) {
+            keys[idx(be32(stss.body, 8 + 4 * e)) - 1] = true;
         }
     }
     let stsc = need(&tables, b"stsc");
     assert_eq!(be32(stsc.body, 4), 1, "one stsc run");
-    assert_eq!(be32(stsc.body, 12) as usize, count, "every sample in the one chunk");
+    assert_eq!(idx(be32(stsc.body, 12)), count, "every sample in the one chunk");
     let stco = need(&tables, b"stco");
     assert_eq!(be32(stco.body, 4), 1, "one chunk");
-    let chunk = be32(stco.body, 8) as usize;
+    let chunk = idx(be32(stco.body, 8));
     let mdat = need(&top, b"mdat");
     assert_eq!(chunk, mdat.body_at, "stco points at mdat's first byte");
     assert_eq!(durations.len(), count, "stts covers every sample");
@@ -244,22 +249,22 @@ fn read_fragmented(file: &[u8]) -> (Vec<Got>, u64) {
         let (moof, mdat) = (pair[0], pair[1]);
         let inside = children(&moof, 0);
         let mfhd = need(&inside, b"mfhd");
-        assert_eq!(be32(mfhd.body, 4) as usize, n + 1, "fragments are numbered from 1");
+        assert_eq!(idx(be32(mfhd.body, 4)), n + 1, "fragments are numbered from 1");
         let traf = children(&need(&inside, b"traf"), 0);
         let tfhd = need(&traf, b"tfhd");
         assert_eq!(be32(tfhd.body, 0) & 0x00FF_FFFF, 0x02_0000, "data offsets count from the moof");
         let tfdt = need(&traf, b"tfdt");
         assert_eq!(tfdt.body[0], 1, "tfdt is version 1");
-        let mut dt = be64(tfdt.body, 4) as i64;
+        let mut dt = i64::try_from(be64(tfdt.body, 4)).expect("decode time fits i64");
         let trun = need(&traf, b"trun");
         assert_eq!(be32(trun.body, 0) & 0x00FF_FFFF, 0xF01, "trun has data offset and every sample field");
-        let count = be32(trun.body, 4) as usize;
-        let mut at_byte = moof.at + be32(trun.body, 8) as usize;
+        let count = idx(be32(trun.body, 4));
+        let mut at_byte = moof.at + idx(be32(trun.body, 8));
         assert_eq!(at_byte, mdat.body_at, "fragment {n}'s data offset points at its mdat");
         for i in 0..count {
             let e = 12 + 16 * i;
             let (duration, size, flags, offset) =
-                (be32(trun.body, e), be32(trun.body, e + 4) as usize, be32(trun.body, e + 8), be32(trun.body, e + 12));
+                (be32(trun.body, e), idx(be32(trun.body, e + 4)), be32(trun.body, e + 8), be32(trun.body, e + 12));
             got.push(Got {
                 data: file[at_byte..at_byte + size].to_vec(),
                 dt,
@@ -306,7 +311,7 @@ fn muxed_boxes_read_back_as_the_packets() {
             Layout::Fragmented => read_fragmented(&file),
         };
         assert_eq!(got, expected(&packets), "the samples read back are the packets ({layout:?})");
-        assert_eq!(start as i64, packets[0].pts - packets[0].dts, "the edit starts at the first presentation");
+        assert_eq!(i64::try_from(start).expect("media time fits i64"), packets[0].pts - packets[0].dts, "the edit starts at the first presentation");
         let again = mux(&packets, layout, colour, !pieces).expect("valid packets mux");
         assert!(file == again, "the same packets give the same bytes, in pieces or whole ({layout:?})");
     });

@@ -5424,6 +5424,7 @@ mod tests {
             tcp: Tcp,
             rt: &mut SimActorRuntime<WorldEnvelope>,
         ) -> bool {
+            let low = crate::int::Cast::<i32, u8>::truncate;
             let Ok(msg) = rt.exec_recv(self_ref, actors.recv::<PlayerMsg>()) else {
                 return false;
             };
@@ -5434,14 +5435,14 @@ mod tests {
                 }
                 PlayerMsg::Ack { shard_coords, x, y } => {
                     let conn = self.conn.expect("attached conn");
-                    let frame = [b'A', shard_coords.0 as u8, shard_coords.1 as u8, x as u8, y as u8];
+                    let frame = [b'A', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
                     rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
                         .expect("tcp send ack ok");
                 }
                 PlayerMsg::ShardMigrated { new_shard, shard_coords, x, y } => {
                     self.shard = Some(new_shard);
                     let conn = self.conn.expect("attached conn");
-                    let frame = [b'M', shard_coords.0 as u8, shard_coords.1 as u8, x as u8, y as u8];
+                    let frame = [b'M', low(shard_coords.0), low(shard_coords.1), low(x), low(y)];
                     rt.exec_tcp_send(self_ref.raw_id(), tcp.send(conn, &frame))
                         .expect("tcp send migration ack ok");
                 }
@@ -5463,8 +5464,8 @@ mod tests {
                 return false;
             };
             assert_eq!(bytes.len(), 2);
-            let dx = bytes[0] as i8 as i32;
-            let dy = bytes[1] as i8 as i32;
+            let dx = i32::from(i8::from_ne_bytes([bytes[0]]));
+            let dy = i32::from(i8::from_ne_bytes([bytes[1]]));
             rt.exec_send(shard.send(ShardMsg::Move { entity_id: self.entity_id, dx, dy }))
                 .expect("send move to active shard ok");
             true

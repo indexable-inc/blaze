@@ -357,7 +357,7 @@ mod model {
         }
         let mut seen = [0u32; TASKS];
         for index in sim.delivered.iter() {
-            seen[*index as usize] += 1;
+            seen[crate::int::idx(*index)] += 1;
         }
         assert_eq!(seen, [1; TASKS], "an index was delivered other than once");
     }

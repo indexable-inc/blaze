@@ -95,7 +95,7 @@ struct Values {
 fn values(tape: &Tape) -> Values {
     let seed = tape.next_u64("sim seed");
     let memo = tape.coin("memo");
-    let entries = tape.int_in(0..=16u64, "entries") as usize;
+    let entries = tape.int_in(0..=16usize, "entries");
     // Few values, so calls repeat and differ in one argument or in the point alone.
     let calls = (0..tape.int_in(1..=32u64, "calls")).map(|_| asked(tape, 3)).collect();
     Values { seed, memo, entries, calls }
@@ -185,7 +185,7 @@ fn limits(tape: &Tape) -> Limits {
     let seed = tape.next_u64("sim seed");
     // From an arena too small for one entry to one with room for all.
     let bytes = *tape.one_of(&[256usize, 2048, 16 << 10, ROOMY], "memo bytes");
-    let limit = MemoLimit { entries: tape.int_in(0..=12u64, "entries") as usize, bytes };
+    let limit = MemoLimit { entries: tape.int_in(0..=12usize, "entries"), bytes };
     let calls = (0..tape.int_in(1..=96u64, "calls")).map(|_| asked(tape, 7)).collect();
     Limits { seed, limit, calls }
 }

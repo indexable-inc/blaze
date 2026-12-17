@@ -1869,7 +1869,7 @@ mod tests {
         assert_eq!(decode_frame_prefix(&[0, 0, 0, 0]), Err(RpcError::EmptyFrame));
 
         // Oversized frame refused.
-        let too_big = ((MAX_RPC_FRAME_BYTES as u32) + 1).to_be_bytes();
+        let too_big = (u32::try_from(MAX_RPC_FRAME_BYTES).unwrap() + 1).to_be_bytes();
         assert_eq!(
             decode_frame_prefix(&too_big),
             Err(RpcError::FrameTooLarge { len: MAX_RPC_FRAME_BYTES + 1, max: MAX_RPC_FRAME_BYTES })

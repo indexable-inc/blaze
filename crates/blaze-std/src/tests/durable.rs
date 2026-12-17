@@ -84,17 +84,17 @@ fn plan(tape: &Tape) -> Plan {
     let latency_us = *tape.one_of(&[0, 50, 2_000], "latency us");
     let acts = (0..tape.int_in(1..=40u64, "acts"))
         .map(|_| {
-            let at = tape.int_in(0..=2u64, "at") as usize;
+            let at = tape.int_in(0..=2usize, "at");
             let durable = *tape.one_of(&DURABLE, "durable");
             match tape.int_in(0..=13u64, "act") {
-                0..=4 => Act::Publish { at, len: tape.int_in(0..=48u64, "len") as usize, durable },
-                5 => Act::Clone { at, from: tape.int_in(0..=2u64, "from") as usize, durable },
-                6 => Act::Copy { at, from: tape.int_in(0..=2u64, "from") as usize, chunk: tape.int_in(1..=32u64, "chunk") as usize, durable },
+                0..=4 => Act::Publish { at, len: tape.int_in(0..=48usize, "len"), durable },
+                5 => Act::Clone { at, from: tape.int_in(0..=2usize, "from"), durable },
+                6 => Act::Copy { at, from: tape.int_in(0..=2usize, "from"), chunk: tape.int_in(1..=32usize, "chunk"), durable },
                 7 => Act::Derive {
                     at,
-                    from: tape.int_in(0..=2u64, "from") as usize,
+                    from: tape.int_in(0..=2usize, "from"),
                     offset: tape.int_in(0..=56u64, "offset"),
-                    len: tape.int_in(0..=16u64, "len") as usize,
+                    len: tape.int_in(0..=16usize, "len"),
                 },
                 8 => Act::Remove { at, durable },
                 9 | 10 => Act::Read { at },
@@ -248,7 +248,8 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                     continue;
                 };
                 let bytes = next(len);
-                let (start, end) = (offset as usize, offset as usize + bytes.len());
+                let start = usize::try_from(offset).expect("small test offset");
+                let end = start + bytes.len();
                 if content.len() < end {
                     content.resize(end, 0);
                 }

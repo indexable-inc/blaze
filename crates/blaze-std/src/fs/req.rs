@@ -731,10 +731,9 @@ mod tests {
         fn readback_direct<B: DirectFsBackend>(
             backend: &mut B,
             target: &FileName,
-            expected_len: usize,
+            expected: &[u8],
             alloc: blaze_own::Alloc<'static>,
-        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-            let mut out = blaze_own::Vec::new_in(alloc);
+        ) {
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(22), brand, alloc);
                 let ro = handler.root().narrow_read_only();
@@ -750,7 +749,7 @@ mod tests {
                     file.read_into(ReadIntoOpts {
                         at: ByteOffset(0),
                         buf: DmaBuf::with_capacity_in(
-                            ByteLen(u32::try_from(expected_len + 32).expect("len fits u32")),
+                            ByteLen(u32::try_from(expected.len() + 32).expect("len fits u32")),
                             alloc,
                         ),
                     }),
@@ -767,8 +766,8 @@ mod tests {
                     }
                     Err(err) => panic!("read_into handler ok: {err:?}"),
                 };
-                assert_eq!(filled.filled, ByteLen(expected_len as u32));
-                out.extend_from_slice(filled.buf.as_slice());
+                assert_eq!(filled.filled, ByteLen(u32::try_from(expected.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), expected);
                 filled.buf.release();
                 assert_eq!(
                     handler
@@ -781,7 +780,6 @@ mod tests {
                 );
                 assert_eq!(handler.finish_checked(), Ok(()));
             });
-            out
         }
 
         fn publish_and_readback<B: DirectFsBackend>(
@@ -791,8 +789,7 @@ mod tests {
             target: &FileName,
             payload: &[u8],
             alloc: blaze_own::Alloc<'static>,
-        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-            let mut out = blaze_own::Vec::new_in(alloc);
+        ) {
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(21), brand, alloc);
                 let root = handler.root();
@@ -838,8 +835,8 @@ mod tests {
                     }
                     Err(err) => panic!("read_into handler ok: {err:?}"),
                 };
-                assert_eq!(filled.filled, ByteLen(payload.len() as u32));
-                out.extend_from_slice(filled.buf.as_slice());
+                assert_eq!(filled.filled, ByteLen(u32::try_from(payload.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), payload);
                 filled.buf.release();
                 assert_eq!(
                     handler
@@ -852,7 +849,6 @@ mod tests {
                 );
                 assert_eq!(handler.finish_checked(), Ok(()));
             });
-            out
         }
 
         let h = heap();
@@ -867,8 +863,8 @@ mod tests {
         let tmp = FileName::new("record.tmp").expect("valid tmp name");
         let target = FileName::new("record.bin").expect("valid target name");
         let mut payload = [0u8; 2048];
-        for (i, slot) in payload.iter_mut().enumerate() {
-            *slot = ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8;
+        for (i, slot) in (0u8..=u8::MAX).cycle().zip(&mut payload) {
+            *slot = i.wrapping_mul(29).wrapping_add(11);
         }
 
         // 1. Publish durably via `publish_atomic_direct` over `NativeDirectFs` AND `Sim`
@@ -906,8 +902,7 @@ mod tests {
         assert_eq!(sim.contents(&target).as_slice(), payload.as_slice());
 
         // Real OS temp dir holds the exact published bytes and no leftover tmp file.
-        let disk_bytes = readback_direct(&mut native, &target, payload.len(), h.alloc());
-        assert_eq!(disk_bytes.as_slice(), payload.as_slice());
+        readback_direct(&mut native, &target, &payload, h.alloc());
         assert!(!dir.join("record.tmp").exists(), "native tmp must not remain after rename");
 
         // 2. Drive `AtomicPublishMachine` via `publish_atomic_machine` over caller-owned
@@ -916,12 +911,8 @@ mod tests {
         let target2 = FileName::new("record2.bin").expect("valid target2 name");
         let payload2 = b"blaze-direct-atomic-publish-machine-v2";
 
-        let native_readback =
-            publish_and_readback(&cx, &mut native, &tmp2, &target2, payload2, h.alloc());
-        let sim_readback =
-            publish_and_readback(&cx, &mut sim, &tmp2, &target2, payload2, h.alloc());
-        assert_eq!(native_readback.as_slice(), payload2);
-        assert_eq!(native_readback, sim_readback);
+        publish_and_readback(&cx, &mut native, &tmp2, &target2, payload2, h.alloc());
+        publish_and_readback(&cx, &mut sim, &tmp2, &target2, payload2, h.alloc());
 
         drop(dir);
         assert!(!root_path.exists(), "temp dir guard must clean up {}", root_path.display());

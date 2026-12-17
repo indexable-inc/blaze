@@ -1606,7 +1606,7 @@ impl Pool {
     /// Steals by worker `at` from its own group and from the others: for a test.
     #[cfg(test)]
     pub(crate) fn steals(&self, at: u32) -> (u64, u64) {
-        let worker = &self.shared().workers[at as usize].0;
+        let worker = &self.shared().workers[idx(at)].0;
         (worker.stole_near.load(Ordering::Relaxed), worker.stole_far.load(Ordering::Relaxed))
     }
 
@@ -1626,7 +1626,7 @@ impl Pool {
     #[cfg(test)]
     pub(crate) fn victims(&self, at: u32) -> Vec<u32, Global> {
         let shared = self.shared();
-        let me = shared.workers[at as usize].0.group as usize;
+        let me = idx(shared.workers[idx(at)].0.group);
         let groups = shared.groups.len();
         let mut order = Vec::new_in(Global);
         for step in 0..groups {

@@ -13,9 +13,9 @@
 //!   with, and is the one place that happens.
 //! - [`run_in`] is the same on an `Io` its caller made: a test hands it [`Io::sim`], so a
 //!   program's `main` runs in the simulation with no process (std.md, "Io").
-//! - [`Outcome`] is the rule for what `main` may return, as a trait: `()`, a [`Status`], or a
-//!   `Result` of one of those and an error that can be shown. [`Error`] is the error a `main`
-//!   that uses `?` on more than one area's errors returns.
+//! - [`Outcome`] is the rule for what `main` may return, as a trait: `()`, a [`Status`], an
+//!   [`Exit`], or a `Result` of one of those and an error that can be shown. [`Error`] is the
+//!   error a `main` that uses `?` on more than one area's errors returns.
 //!
 //! The root context's bounds are bstd's to pick, since `main` has no caller: they are the
 //! named constants [`MAIN_BUDGET`] and [`MAIN_SCRATCH`] (std.md, "The second rule": a bound
@@ -84,6 +84,12 @@ impl Outcome for () {
 impl Outcome for Status {
     fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
         self
+    }
+}
+
+impl Outcome for Exit {
+    fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
+        self.0
     }
 }
 

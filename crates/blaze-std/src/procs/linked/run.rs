@@ -940,19 +940,6 @@ impl OutPipe {
 mod windows_tests {
     use super::*;
 
-    fn drain(pipe: &OutPipe, bound: Deadline) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        let mut buf = [0u8; 256];
-        loop {
-            match pipe.read(&mut buf, bound).expect("OutPipe::read") {
-                Read::Bytes(n) => out.extend_from_slice(&buf[..n]),
-                Read::Closed => break,
-                Read::Deadline => panic!("OutPipe::read hit deadline before child closed pipe"),
-            }
-        }
-        out
-    }
-
     #[test]
     fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
@@ -973,12 +960,21 @@ mod windows_tests {
         };
         let Started { child, pipes } = spawner.start(&cx, &hello_spec).expect("Spawner::start hello");
         let stdout = pipes.stdout.expect("stdout OutPipe");
-        let got = drain(&stdout, bound);
+        let mut buf = [0u8; 256];
+        let mut used = 0;
+        loop {
+            assert!(used < buf.len(), "unexpectedly long output from echo hello");
+            match stdout.read(&mut buf[used..], bound).expect("OutPipe::read") {
+                Read::Bytes(n) => used += n,
+                Read::Closed => break,
+                Read::Deadline => panic!("OutPipe::read hit deadline before child closed pipe"),
+            }
+        }
         let Waited::Ended(exit) = child.wait(bound).expect("Run::wait") else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(0));
-        assert_eq!(core::str::from_utf8(&got).expect("utf8").trim(), "hello");
+        assert_eq!(core::str::from_utf8(&buf[..used]).expect("utf8").trim(), "hello");
 
         // 2. Exit::Exited(7)
         let exit7_spec = RunSpec {

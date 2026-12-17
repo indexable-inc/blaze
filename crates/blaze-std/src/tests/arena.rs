@@ -19,8 +19,8 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let limit = tape.int_in(64..=8192u64, "limit") as usize;
-    let appends = (0..tape.int_in(1..=24u64, "appends")).map(|_| tape.int_in(0..=2048u64, "append len") as usize).collect();
+    let limit = tape.int_in(64..=8192usize, "limit");
+    let appends = (0..tape.int_in(1..=24u64, "appends")).map(|_| tape.int_in(0..=2048usize, "append len")).collect();
     Plan { seed, limit, appends }
 }
 
@@ -30,7 +30,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let mut bytes = arena.bytes();
     let mut model: Vec<u8> = Vec::new();
     for (at, &len) in plan.appends.iter().enumerate() {
-        let chunk = vec![at as u8; len];
+        let chunk = vec![u8::try_from(at).expect("at most 24 appends"); len];
         match bytes.try_extend(&chunk) {
             Ok(()) => model.extend_from_slice(&chunk),
             Err(Stopped::OutOfMemory { arena: "test arena", asked }) if asked >= len => {}

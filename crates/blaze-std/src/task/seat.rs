@@ -144,7 +144,7 @@ mod tests {
     #[test]
     fn seats_are_taken_up_to_their_count_and_given_back() {
         let seats = Seats::new();
-        let mut held = [0u32; SEATS as usize];
+        let mut held = [0u32; crate::int::idx(SEATS)];
         for slot in held.iter_mut() {
             *slot = seats.take().expect("a free seat");
         }

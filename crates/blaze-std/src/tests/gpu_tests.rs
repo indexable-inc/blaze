@@ -316,13 +316,13 @@ fn grid_validation_and_deterministic_scoped_compute_dispatch() {
     let n = 50usize;
     let x = gpu.buffer_in(n, 4u32, cx.frame()).expect("x");
     let mut y = gpu.buffer_in(n, 10u32, cx.frame()).expect("y");
-    let grid = Grid::cover_1d(n as u32, 16).expect("saxpy grid");
+    let grid = Grid::cover_1d(u32::try_from(n).expect("50 threads"), 16).expect("saxpy grid");
     let saxpy_stats = gpu
         .scope(&cx, |s| {
             let x_slice = x.as_slice();
             let y_slice = y.as_mut_slice();
             s.dispatch(grid, |tid| {
-                let i = tid.global[0] as usize;
+                let i = crate::int::idx(tid.global[0]);
                 if i < n {
                     y_slice[i] = 3 * x_slice[i] + y_slice[i];
                 }
@@ -435,7 +435,7 @@ fn offscreen_render_target_operations_budget_and_cancellation() {
     assert_eq!(rt.get_pixel(3, 4), Some([255, 0, 128, 255]));
 
     // Deterministic fill_shader pass.
-    rt.fill_shader(&cx, |x, y| [(x * 16) as u8, (y * 16) as u8, 42, 255])
+    rt.fill_shader(&cx, |x, y| [u8::try_from(x * 16).expect("8x8 target"), u8::try_from(y * 16).expect("8x8 target"), 42, 255])
         .expect("fill_shader");
     assert_eq!(rt.get_pixel(3, 5), Some([48, 80, 42, 255]));
     assert_eq!(rt.pixels_mut().len(), 256);

@@ -14,6 +14,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, root, world};
 use crate::{
+    int::Int,
     Cx, Plant, Stopped,
     mem::Bytes,
     net::{Addr, Conn, HostPort, Listener},
@@ -65,13 +66,13 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let only = tape.coin("narrowed").then(|| tape.int_in(0..=1u64, "only origin") as usize);
+    let only = tape.coin("narrowed").then(|| tape.int_in(0..=1usize, "only origin"));
     let asks = (0..tape.int_in(1..=8u64, "asks"))
         .map(|_| Ask {
-            origin: tape.int_in(0..=1u64, "origin") as usize,
-            target: tape.int_in(0..=3u64, "target") as usize,
-            method: tape.int_in(0..=3u64, "method") as usize,
-            body: tape.int_in(0..=300u64, "body") as usize,
+            origin: tape.int_in(0..=1usize, "origin"),
+            target: tape.int_in(0..=3usize, "target"),
+            method: tape.int_in(0..=3usize, "method"),
+            body: tape.int_in(0..=300usize, "body"),
             framing: *tape.one_of(&[Framing::Length, Framing::Chunked, Framing::Close], "framing"),
         })
         .collect();
@@ -87,7 +88,7 @@ fn application(request: &Request<'_>, into: &mut Bytes<'_>) -> Result<u16, Stopp
     } else if target.starts_with("/big") {
         // More than one receive's worth.
         for at in 0..40_000u32 {
-            into.try_extend(&[(at % 251) as u8])?;
+            into.try_extend(&[u8::try_from(at % 251).expect("remainder below 251")])?;
         }
         Ok(200)
     } else if target == "/echo" {
@@ -213,7 +214,7 @@ fn asked(
     ask: &Ask,
 ) -> Result<(), String> {
     let url = url(ask);
-    let body = vec![ask.body as u8; ask.body];
+    let body = vec![ask.body.truncate_to::<u8>(); ask.body];
     let request = Request { method: METHODS[ask.method], url: &url, headers: &[], body: &body, range: None };
     let (mut faked, mut made) = (cx.bytes(), cx.bytes());
     let fake: Result<Response, HttpError> = fake.request(cx, &request, &mut faked);

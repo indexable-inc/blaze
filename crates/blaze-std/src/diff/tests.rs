@@ -125,7 +125,7 @@ fn draw_text<A: Allocator>(tape: &Tape, label: &'static str, alloc: A) -> OwnStr
     let n = usize::try_from(tape.int_in(0..=14, label)).unwrap_or(0);
     let mut out = OwnString::new_in(alloc);
     for i in 0..n {
-        let pick = usize::try_from(tape.below(LINE_POOL.len() as u64, "line")).unwrap_or(0);
+        let pick = tape.index(LINE_POOL.len(), "line");
         out.push_str(LINE_POOL[pick]);
         if i + 1 < n || tape.coin("trailing newline") {
             out.push('\n');
@@ -483,7 +483,7 @@ fn property_parse_patch_hostile_input_never_panics() {
         let count = usize::try_from(tape.int_in(0..=16, "frags")).unwrap_or(0);
         let mut text = OwnString::new_in(h.alloc());
         for _ in 0..count {
-            let idx = usize::try_from(tape.below(FRAGS.len() as u64, "frag")).unwrap_or(0);
+            let idx = tape.index(FRAGS.len(), "frag");
             text.push_str(FRAGS[idx]);
         }
         let limits = ParsePatchLimits { most_bytes: 512, most_hunks: 4, most_lines: 16 };

@@ -68,7 +68,7 @@ fn dist_brackets(tape: &Tape, plant: DistPlant) -> Result<(), Broken<DistBroken>
     }
     values.sort_unstable();
     for permille in [1u32, 250, 500, 900, 990, 1000] {
-        let rank = ((values.len() as u128 * u128::from(permille) + 999) / 1000).max(1) as usize;
+        let rank = ((values.len() * crate::int::idx(permille) + 999) / 1000).max(1);
         let want = values[rank - 1];
         let got = dist.at_permille(permille, plant).ok_or(Broken::Harness(format!("no {permille}‰ of {n} values")))?;
         if !got.holds(want) {
@@ -127,17 +127,17 @@ fn brute(task: u64, tasks: &[TaskRec], waits: &[WaitRec]) -> u64 {
 }
 
 fn chain_longest(tape: &Tape, plant: ChainPlant) -> Result<(), Broken<ChainBroken>> {
-    let n = 1 + tape.index(8, "tasks");
+    let n = 1 + tape.below(8, "tasks");
     let mut tasks: StdVec<TaskRec> = StdVec::new();
     let mut waits: StdVec<WaitRec> = StdVec::new();
-    for at in 0..n as u64 {
+    for at in 0..n {
         let own = tape.below(1_000, "own ns");
         tasks.push(TaskRec { task: at, name: "task", start: at * 10_000, end: at * 10_000 + 5_000, own_ns: own });
         for k in 0..tape.below(4, "waits") {
             let start = at * 10_000 + k * 100;
             let ns = tape.below(2_000, "wait ns");
             // Only on later tasks: the waits make no circle.
-            let later = (at + 1..n as u64).count() as u64;
+            let later = n - at - 1;
             let target = if later > 0 && tape.coin("on a task") {
                 Target::Task(at + 1 + tape.below(later, "which"))
             } else {
@@ -146,7 +146,7 @@ fn chain_longest(tape: &Tape, plant: ChainPlant) -> Result<(), Broken<ChainBroke
             waits.push(WaitRec { task: at, on: "w", target, start, end: start + ns });
         }
     }
-    let want = (0..n as u64).map(|t| brute(t, &tasks, &waits)).max().unwrap_or(0);
+    let want = (0..n).map(|t| brute(t, &tasks, &waits)).max().unwrap_or(0);
     let alloc = blaze_own::testing::heap().shared();
     let got = longest_chain(&tasks, &waits, Partial::default(), alloc, plant)
         .map_err(|e| Broken::Harness(format!("the chain: {e}")))?
@@ -233,7 +233,7 @@ struct Truth {
 }
 
 fn run(tape: &Tape, plant: TelemetryPlant) -> Result<(), Broken<RunBroken>> {
-    let workers = 1 + tape.below(4, "workers") as u32;
+    let workers = 1 + u32::try_from(tape.below(4, "workers")).unwrap();
     let level = [Level::Totals, Level::Spans, Level::Detail][tape.index(3, "level")];
     let alloc = blaze_own::testing::heap().shared();
     let harness = |e: TelemetryError| Broken::Harness(format!("{e}"));
@@ -266,10 +266,11 @@ fn run(tape: &Tape, plant: TelemetryPlant) -> Result<(), Broken<RunBroken>> {
                     truth.waits.1 += ns;
                 }
                 2 => {
-                    let call = Call::ALL[tape.index(Call::ALL.len(), "call")];
+                    let at = tape.index(Call::ALL.len(), "call");
+                    let call = Call::ALL[at];
                     let bytes = tape.below(1 << 20, "bytes");
                     cell.effect(call, bytes, ns);
-                    let row = &mut truth.effects[call as usize];
+                    let row = &mut truth.effects[at];
                     *row = (row.0 + 1, row.1 + bytes, row.2 + ns);
                 }
                 _ => {
@@ -313,7 +314,7 @@ fn run(tape: &Tape, plant: TelemetryPlant) -> Result<(), Broken<RunBroken>> {
     }
     for (at, call) in Call::ALL.iter().enumerate() {
         let row = &report.effects()[at];
-        if (row.count, row.bytes, row.ns) != truth.effects[*call as usize] {
+        if (row.count, row.bytes, row.ns) != truth.effects[at] {
             return Err(Broken::Oracle(RunBroken::Effect { call: call.name() }));
         }
     }
@@ -360,10 +361,10 @@ fn two_merge_orders_of_more_than_eight_wait_keys_encode_equal_bytes() {
             let mut cell = Cell::new(CellOpts { worker, level }, alloc).expect("a cell");
             cell.pool().started(0);
             let waits: StdVec<(&'static str, Option<u64>, u64)> = if worker == 0 {
-                NAMES[..8].iter().enumerate().map(|(at, name)| (*name, None, 100 + at as u64)).collect()
+                NAMES[..8].iter().enumerate().map(|(at, name)| (*name, None, 100 + crate::int::Cast::<usize, u64>::widen(at))).collect()
             } else {
                 let mut waits: StdVec<(&'static str, Option<u64>, u64)> =
-                    NAMES[8..].iter().enumerate().map(|(at, name)| (*name, None, 1000 + at as u64)).collect();
+                    NAMES[8..].iter().enumerate().map(|(at, name)| (*name, None, 1000 + crate::int::Cast::<usize, u64>::widen(at))).collect();
                 waits.push(("y", Some(1), 105));
                 waits.push(("z", Some(1), 105));
                 waits
@@ -470,8 +471,8 @@ fn nested_inline_tasks_and_spans_never_double_subtract_or_underflow() {
     let tally = Tally::ZERO;
     let allocs = |n: u64| {
         let mut b = Brief::ZERO;
-        b.v[super::Field::Allocs as usize] = n;
-        b.v[super::Field::Frees as usize] = n / 2;
+        b.v[super::Field::Allocs.index()] = n;
+        b.v[super::Field::Frees.index()] = n / 2;
         b
     };
 
@@ -565,11 +566,12 @@ const FUNC_NAMES: [&str; 8] = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"];
 impl Symbolize for Fake {
     fn find(&self, address: u64) -> Option<(u32, &str)> {
         let k = (address / 0x1000).checked_sub(1)?;
-        FUNC_NAMES.get(k as usize).map(|name| (k as u32, *name))
+        let Ok(key) = u32::try_from(k) else { return None };
+        self.name(key).map(|name| (key, name))
     }
 
     fn name(&self, index: u32) -> Option<&str> {
-        FUNC_NAMES.get(index as usize).copied()
+        FUNC_NAMES.get(crate::int::idx(index)).copied()
     }
 }
 
@@ -627,24 +629,24 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
         let is_parked = tape.one_in(4, "parked");
         // A chain of `depth` records at 16-byte steps from BASE; its last record's next is 0,
         // or (a corrupt one) past the stack's top.
-        let depth = tape.below(4, "depth") as usize;
+        let depth = tape.index(4, "depth");
         let mut words = [0u64; WORDS];
         let leaf = tape.below(9, "leaf");
         let mut callers = [0u64; 3];
         for (at, caller) in callers.iter_mut().enumerate().take(depth) {
             *caller = tape.below(8, "caller");
-            words[2 * at] = if at + 1 < depth { BASE + 16 * (at as u64 + 1) } else { 0 };
+            words[2 * at] = if at + 1 < depth { BASE + 16 * (crate::int::Cast::<usize, u64>::widen(at) + 1) } else { 0 };
             words[2 * at + 1] = func(*caller);
         }
         if depth > 0 && tape.one_in(3, "corrupt") {
             words[2 * (depth - 1)] = TOP + 16;
-            words[(TOP + 16 - BASE) as usize / 8 + 1] = func(0);
+            words[usize::try_from((TOP + 16 - BASE) / 8).unwrap() + 1] = func(0);
         }
         let read = |at: u64| -> u64 {
             if !(BASE..TOP).contains(&at) {
                 reads_past.set(reads_past.get().wrapping_add(1));
             }
-            at.checked_sub(BASE).and_then(|off| words.get(off as usize / 8)).copied().unwrap_or(0)
+            at.checked_sub(BASE).and_then(|off| words.get(crate::int::Cast::<u64, usize>::saturate(off / 8))).copied().unwrap_or(0)
         };
         let pc = if leaf == 8 { 0x9_0000 } else { func(leaf) };
         let fp = if depth > 0 { BASE } else { 0 };
@@ -654,8 +656,8 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
             parked += 1;
         } else {
             on_cpu += 1;
-            let leaf_key = if leaf == 8 { OUTSIDE } else { leaf as u32 };
-            let caller_key = if depth > 0 { callers[0] as u32 } else { NO_CALLER };
+            let leaf_key = if leaf == 8 { OUTSIDE } else { u32::try_from(leaf).unwrap() };
+            let caller_key = if depth > 0 { u32::try_from(callers[0]).unwrap() } else { NO_CALLER };
             truth.push((tick, leaf_key, caller_key));
         }
     }
@@ -665,7 +667,7 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
     if ring.seen() != on_cpu || ring.parked() != parked {
         return Err(Broken::Oracle(SampleBroken::Counts { seen: ring.seen(), on_cpu, parked: ring.parked(), want_parked: parked }));
     }
-    let stride = ring.stride() as usize;
+    let stride = usize::try_from(ring.stride()).unwrap();
     for (k, sample) in ring.samples().iter().enumerate() {
         if truth.get(k * stride).map(|t| t.0) != Some(sample.tick) {
             return Err(Broken::Oracle(SampleBroken::Kept { k }));
@@ -680,8 +682,8 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
     for k in 0..ring.samples().len() {
         let leaf = truth[k * stride].1;
         match want.iter_mut().find(|(key, _)| *key == leaf) {
-            Some(row) => row.1 += stride as u64,
-            None => want.push((leaf, stride as u64)),
+            Some(row) => row.1 += ring.stride(),
+            None => want.push((leaf, ring.stride())),
         }
     }
     for (key, ticks) in &want {
@@ -705,7 +707,7 @@ fn the_sampler_keeps_a_uniform_ring_and_folds_exact_counts() {
 fn the_walk_stops_at_a_corrupt_record_a_cycle_and_the_stack_end() {
     let stack = Stack { low: BASE, high: BASE + 64 };
     let words = [BASE + 16, func(1), BASE + 16, func(2), BASE + 48, func(3), 0, 0];
-    let read = |at: u64| at.checked_sub(BASE).and_then(|off| words.get((off / 8) as usize)).copied().unwrap_or(0);
+    let read = |at: u64| at.checked_sub(BASE).and_then(|off| words.get(crate::int::Cast::<u64, usize>::saturate(off / 8))).copied().unwrap_or(0);
     // A cycle: the second record points at itself.
     let walked = walk(BASE, stack, read, SamplerPlant::None.sys());
     assert_eq!((walked.depth, walked.stop), (2, Stop::NotAbove));

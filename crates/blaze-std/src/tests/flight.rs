@@ -21,6 +21,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, root, world};
 use crate::{
+    int::Int,
     Plant, Stopped,
     sync::{
         Flight, FlightError,
@@ -42,7 +43,7 @@ struct Plan {
 }
 
 fn plan(tape: &Tape) -> Plan {
-    let capacity = tape.int_in(1..=4u64, "capacity") as usize;
+    let capacity = tape.int_in(1..=4usize, "capacity");
     let ops = (0..tape.int_in(1..=40u64, "ops"))
         .map(|_| match tape.int_in(0..=2u64, "op") {
             0 | 1 => Op::Ask(tape.int_in(0..=5u8, "key")),
@@ -83,7 +84,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 }
             },
             Op::Finish { pick, ok } if !computing.is_empty() => {
-                let (key, attempt) = computing.remove(pick as usize % computing.len());
+                let (key, attempt) = computing.remove(pick.truncate_to::<usize>() % computing.len());
                 let removed = table.finish(attempt, ok);
                 if removed.is_some() == ok {
                     return Err(format!("step {step}: only failed attempts should be removed"));

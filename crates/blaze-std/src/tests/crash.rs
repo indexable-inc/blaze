@@ -42,9 +42,9 @@ fn plan(tape: &Tape) -> Plan {
     let fail_syncs = tape.one_in(4, "fail syncs");
     let acts = (0..tape.int_in(1..=32u64, "acts"))
         .map(|_| match tape.int_in(0..=9u64, "act") {
-            0..=3 => Act::Append(tape.int_in(0..=64u64, "append len") as usize),
+            0..=3 => Act::Append(tape.int_in(0..=64usize, "append len")),
             4 | 5 => Act::Sync,
-            6 => Act::Replace(tape.int_in(0..=64u64, "replace len") as usize),
+            6 => Act::Replace(tape.int_in(0..=64usize, "replace len")),
             7 => Act::Read,
             _ => Act::Crash,
         })

@@ -465,9 +465,9 @@ mod tests {
             Some(Color::Rgb(12, 200, 99)),
         ];
         blaze_sim::check(Config::cases(256), |tape| {
-            let word = WORDS[usize::try_from(tape.below(WORDS.len() as u64, "word")).unwrap_or(0)];
-            let fg = COLORS[usize::try_from(tape.below(COLORS.len() as u64, "fg")).unwrap_or(0)];
-            let bg = COLORS[usize::try_from(tape.below(COLORS.len() as u64, "bg")).unwrap_or(0)];
+            let word = WORDS[tape.index(WORDS.len(), "word")];
+            let fg = COLORS[tape.index(COLORS.len(), "fg")];
+            let bg = COLORS[tape.index(COLORS.len(), "bg")];
             let mut st = Style::new();
             if let Some(c) = fg {
                 st = st.fg(c);

@@ -2616,11 +2616,7 @@ mod tests {
         let h = heap();
         let toks =
             split_command_line_in("blaze run 'my arg' \"two\\ words\" ", h.alloc()).expect("split");
-        let mut strs = blaze_own::Vec::new_in(h.alloc());
-        for s in toks.as_slice() {
-            strs.push(s.as_str());
-        }
-        assert_eq!(strs.as_slice(), &["blaze", "run", "my arg", "two words", ""]);
+        assert!(toks.iter().map(|s| s.as_str()).eq(["blaze", "run", "my arg", "two words", ""]));
 
         let cands = [
             Candidate::new_in("github:BurntSushi/ripgrep", "Fast search\ttool", h.alloc()).expect("c1"),
@@ -2642,7 +2638,8 @@ mod tests {
             "git", "github:", "github:foo/bar", "'quoted arg'", "\"esc\\\"q\"", " ",
         ];
         blaze_sim::check(blaze_sim::Config::cases(128), |tape| {
-            let n = tape.int_in(0usize..=8, "n");
+            const MAX_TOKENS: usize = 8;
+            let n = tape.int_in(0usize..=MAX_TOKENS, "n");
             let mut line = blaze_own::String::new_in(h.alloc());
             for i in 0..n {
                 if i > 0 {
@@ -2651,12 +2648,14 @@ mod tests {
                 line.push_str(TOKENS[tape.index(TOKENS.len(), "tok")]);
             }
             let parts = split_command_line_in(line.as_str(), h.alloc()).expect("split");
-            let mut refs = blaze_own::Vec::new_in(h.alloc());
-            for p in parts.as_slice() {
-                refs.push(p.as_str());
+            // Each fragment has at most one internal space, plus a possible trailing empty word.
+            let mut words = [""; 2 * MAX_TOKENS + 1];
+            let refs = &mut words[..parts.len()];
+            for (word, part) in refs.iter_mut().zip(parts.as_slice()) {
+                *word = part.as_str();
             }
             let cursor = tape.int_in(0usize..=refs.len(), "cursor");
-            let _ = plan_completions_in(&APP_SPEC, refs.as_slice(), cursor, h.alloc()).expect("plan");
+            let _ = plan_completions_in(&APP_SPEC, refs, cursor, h.alloc()).expect("plan");
         });
     }
 }

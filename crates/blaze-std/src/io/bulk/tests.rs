@@ -213,7 +213,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let offset = cursor + gap;
         let mut payload = Vec::with_capacity(len);
         for b in 0..len {
-            let v = ((i.wrapping_mul(31) ^ b.wrapping_mul(17) ^ (seed as usize)) & 0xff) as u8;
+            let v = (i.wrapping_mul(31) ^ b.wrapping_mul(17)).to_le_bytes()[0] ^ seed.to_le_bytes()[0];
             payload.push(v | 1);
         }
         slices.push((offset, payload));
@@ -228,14 +228,14 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
     {
         let mut writer = harness
             .io
-            .open_writer(out_path, total_bytes as u64)
+            .open_writer(out_path, crate::int::Cast::<usize, u64>::widen(total_bytes))
             .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         let mut fixed_specs = Vec::with_capacity(slices.len());
         for (slot_idx, (off, data)) in slices.iter().enumerate() {
             pool.write_slot(slot_idx, 0, data)
                 .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
             fixed_specs.push(FixedSliceWrite {
-                file_offset: *off as u64,
+                file_offset: crate::int::Cast::<usize, u64>::widen(*off),
                 slot_index: slot_idx,
                 slot_offset: 0,
                 len: data.len(),
@@ -247,7 +247,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         writer.sync_full().map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
     }
     let stats_after_write = harness.io.stats();
-    if stats_after_write.fixed_writes < PARALLEL_SLICES as u64 {
+    if stats_after_write.fixed_writes < crate::int::Cast::<usize, u64>::widen(PARALLEL_SLICES) {
         return Err(Broken::Oracle(BulkBroken::CausalStatsZero { what: "fixed_writes" }));
     }
     if shuffle {
@@ -373,7 +373,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let len = tape.int_in(20..=slot_bytes.min(96), "source len");
         let mut body = Vec::with_capacity(len);
         for b in 0..len {
-            body.push(b'a' + (((f + b) % 26) as u8));
+            body.push(b'a' + u8::try_from((f + b) % 26).unwrap());
         }
         harness.io.seed_file(&path, &body);
         source_paths.push(path);
@@ -401,7 +401,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         }
     }
     let stats_after_read = harness.io.stats();
-    if stats_after_read.fixed_reads < file_count as u64 {
+    if stats_after_read.fixed_reads < crate::int::Cast::<usize, u64>::widen(file_count) {
         return Err(Broken::Oracle(BulkBroken::CausalStatsZero { what: "fixed_reads" }));
     }
     if harness.io.short_read_retries() > 0 {
@@ -491,7 +491,7 @@ fn read_one_byte_at_a_time(
     let slot = pool.slot_slice(0).expect("slot");
     assert_eq!(&slot[..outcome.bytes_read], &body[..outcome.bytes_read]);
     assert_eq!(io.stats().fixed_reads, 1);
-    assert_eq!(io.stats().short_io_retries, outcome.bytes_read.saturating_sub(1) as u64);
+    assert_eq!(io.stats().short_io_retries, crate::int::Cast::<usize, u64>::widen(outcome.bytes_read.saturating_sub(1)));
     outcome
 }
 
@@ -596,7 +596,7 @@ fn short_read_retry_exhaustion_reports_the_last_accepted_offset() {
             expected: cap,
         })
     );
-    assert_eq!(stats.short_io_retries, MAX_SHORT_IO_RETRIES as u64);
+    assert_eq!(stats.short_io_retries, crate::int::Cast::<usize, u64>::widen(MAX_SHORT_IO_RETRIES));
     assert_eq!(stats.fixed_reads, 0);
 }
 
@@ -616,7 +616,7 @@ fn capacity_probe_shares_the_read_retry_budget_and_reports_its_errno() {
         read.next_action(),
         ReadAction::Error(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Again })
     );
-    assert_eq!(stats.short_io_retries, MAX_SHORT_IO_RETRIES as u64);
+    assert_eq!(stats.short_io_retries, crate::int::Cast::<usize, u64>::widen(MAX_SHORT_IO_RETRIES));
     assert_eq!(stats.fixed_reads, 0);
 }
 

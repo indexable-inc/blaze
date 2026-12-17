@@ -626,7 +626,7 @@ mod tests {
         for i in 0..(MAX_MARKS + 10) {
             let tag = format!("t{i}");
             let note = format!("event-{i}");
-            rec.mark(i as u64 * 100, &tag, &note);
+            rec.mark(crate::int::Cast::<usize, u64>::widen(i) * 100, &tag, &note);
         }
         let snap = rec.snapshot_in(alloc);
         assert_eq!(snap.marks.len(), MAX_MARKS);
@@ -634,7 +634,7 @@ mod tests {
         // Oldest 10 evicted; remaining marks are in strict chronological insertion order.
         assert_eq!(snap.marks[0].at_ns, 1_000);
         assert_eq!(snap.marks[0].tag.as_str(), "t10");
-        assert_eq!(snap.marks[MAX_MARKS - 1].at_ns, (MAX_MARKS as u64 + 9) * 100);
+        assert_eq!(snap.marks[MAX_MARKS - 1].at_ns, (crate::int::Cast::<usize, u64>::widen(MAX_MARKS) + 9) * 100);
         assert_eq!(snap.marks[MAX_MARKS - 1].tag.as_str(), format!("t{}", MAX_MARKS + 9).as_str());
 
         // Multi-byte UTF-8 truncation never splits a code point.

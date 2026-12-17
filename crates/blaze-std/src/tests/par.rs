@@ -31,7 +31,7 @@ fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let n = tape.int_in(0..=96u64, "items");
     let items = (0..n).map(|_| tape.int_in(0..=1000u64, "item")).collect();
-    let grain = tape.int_in(1..=12u64, "grain") as usize;
+    let grain = tape.int_in(1..=12usize, "grain");
     Plan { seed, items, grain }
 }
 

@@ -363,7 +363,7 @@ fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
     assert!(matches!(ragged, Err(ParError::Ragged { first: 4, other: 64 })));
 
     // 2. `for_each_dynamic` visits every index exactly once on simulated pool.
-    let items: Vec<u64> = (0..128).collect();
+    let items: Vec<usize> = (0..128).collect();
     let seen: Vec<AtomicUsize> = (0..items.len()).map(|_| AtomicUsize::new(0)).collect();
     let dyn_res = par::for_each_dynamic(
         &cx,
@@ -373,7 +373,7 @@ fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
         64 * 1024,
         |_wcx, start, slice| {
             for (off, &val) in slice.iter().enumerate() {
-                assert_eq!(val as usize, start + off);
+                assert_eq!(val, start + off);
                 seen[start + off].fetch_add(1, Ordering::Relaxed);
             }
         },
