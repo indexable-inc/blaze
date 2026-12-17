@@ -374,7 +374,7 @@ impl<'a> LoadingImage<'a> {
             None => MAX_SIZE - 1,
         };
         if img.compression == Compression::ZlibDeflate {
-            img.data = with alloc = img.data.storage.alloc { inflate_payload(&img.data, expected)? };
+            img.data = inflate_payload(&img.data, expected, img.data.storage.alloc)?;
             img.compression = Compression::None;
         }
         if img.format == Format::Png {
@@ -431,13 +431,16 @@ fn pixel_bytes(width: u32, height: u32, bpp: u32) -> Result<usize, ImageError> {
 fn inflate_payload<'a>(
     input: &[u8],
     max_out: usize,
-) -> Result<Payload<'a>, ImageError> using alloc: Alloc<'a> {
+    alloc: Alloc<'a>,
+) -> Result<Payload<'a>, ImageError> {
     let most_out = u64::try_from(max_out).map_err(|_| ImageError::DimensionsTooLarge)?;
     let limits = InflateLimits { most_out, most_ratio: MAX_RATIO, most_header: 0 };
     let mut out = Payload::new(alloc);
     let mut size = input.len().clamp(8, 64 * 1024).min(max_out);
     loop {
-        out.storage.bytes.try_resize(size, 0).map_err(|_| ImageError::OutOfMemory)?;
+        with alloc = alloc {
+            out.storage.bytes.try_resize(size, 0).map_err(|_| ImageError::OutOfMemory)?;
+        };
         let mut decoder = ZlibInto::new(limits);
         if let Err(error) = decoder.feed(input, out.storage.bytes.as_mut_slice()) {
             if matches!(error.why, Why::OutputOver { .. }) && size < max_out {
@@ -556,14 +559,12 @@ mod tests {
     fn zlib_accepts_trailing_bytes_but_requires_the_checksum() {
         let mut bytes = RGB_ZLIB.to_vec();
         bytes.extend_from_slice(b"trailing");
-        with alloc = alloc() {
-            assert_eq!(inflate_payload(&bytes, MAX_SIZE - 1).unwrap().len(), 128 * 96 * 3);
-            assert_eq!(inflate_payload(&bytes, 3).unwrap_err(), ImageError::DecompressionFailed);
-            assert_eq!(
-                inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1], MAX_SIZE - 1).unwrap_err(),
-                ImageError::DecompressionFailed,
-            );
-        }
+        assert_eq!(inflate_payload(&bytes, MAX_SIZE - 1, alloc()).unwrap().len(), 128 * 96 * 3);
+        assert_eq!(inflate_payload(&bytes, 3, alloc()).unwrap_err(), ImageError::DecompressionFailed);
+        assert_eq!(
+            inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1], MAX_SIZE - 1, alloc()).unwrap_err(),
+            ImageError::DecompressionFailed,
+        );
     }
 
     // ghostty graphics_image.zig:650 "image load: rgb, not compressed, direct"

@@ -49,7 +49,7 @@ use blaze_build_script::{
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
 use blaze_own::blaze_int::Cast;
-use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, FixedVec, Heap, LinearGuard};
 #[cfg(unix)]
 use blaze_sys::{
@@ -160,7 +160,7 @@ impl core::fmt::Debug for ProbeBytes<'_> {
 pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<ProbeBytes<'a>> {
     let file = open_regular(path)?;
     let mut out = ProbeBytes(LinearGuard::new((CapVec::new(), alloc), |(bytes, alloc)| bytes.drop_with(alloc)));
-    with alloc = alloc { read_probe(file, cap, &mut out.0.0)?; }
+    read_probe(file, cap, &mut out.0.0, alloc)?;
     Ok(out)
 }
 
@@ -185,7 +185,7 @@ fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Res
     Ok(file)
 }
 
-fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: impl FnMut(&[u8])) -> io::Result<()> {
+fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
         let n = match reader.read(&mut buf) {
@@ -195,20 +195,15 @@ fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: imp
             Err(e) => return Err(e),
         };
         remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
-        append(buf.get(..n).ok_or(io::ErrorKind::InvalidData)?);
+        append(buf.get(..n).ok_or(io::ErrorKind::InvalidData)?)?;
     }
 }
 
-fn read_probe(reader: impl io::Read, cap: usize, out: &mut CapVec<u8>) -> io::Result<()> using alloc: Alloc<'_> {
+fn read_probe(reader: impl io::Read, cap: usize, out: &mut CapVec<u8>, alloc: Alloc<'_>) -> io::Result<()> {
     read_bounded(reader, cap, |chunk| {
-        with alloc = alloc { out.extend_from_slice(chunk); }
+        (with alloc = alloc { out.try_extend_from_slice(chunk) })
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))
     })
-}
-
-fn join_parts(parts: &[&str], out: &mut CapString) using alloc: Alloc<'_> {
-    for part in parts {
-        out.push_str(part);
-    }
 }
 
 #[cfg(unix)]
@@ -227,13 +222,6 @@ pub enum RpcReadyError {
     Read { path: PathBuf, source: io::Error },
     /// Decoding `<folder>/rpc/ready` bytes failed.
     Decode { path: PathBuf, source: fact_shim::ShimError },
-}
-
-impl RpcReadyError {
-    /// Formats the path and cause in the caller's allocator.
-    pub fn describe_in(&self) -> CapString using alloc: Alloc<'_> {
-        CapString::from_str(blaze_own::format_in!(alloc, "{self}").as_str())
-    }
 }
 
 impl core::fmt::Display for RpcReadyError {
@@ -258,6 +246,7 @@ pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> 
             if bytes.try_extend(chunk.iter().copied()).is_err() {
                 fits = Err(fact_shim::ShimError::RpcReady);
             }
+            Ok(())
         })
     });
     match read {
@@ -273,7 +262,8 @@ pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> 
 fn collect_probe_env<'s>(
     snippet: &'s [u8],
     env_pairs: &mut CapVec<(&'s str, std::string::String)>,
-) -> Result<(), std::string::String> using alloc: Alloc<'_> {
+    alloc: Alloc<'_>,
+) -> Result<(), std::string::String> {
     let Some(names) = probe_check::needed_env_names(snippet) else {
         return Err(format!("probe exceeds {} quoted names", probe_check::MOST_NAMES));
     };
@@ -284,7 +274,9 @@ fn collect_probe_env<'s>(
                 if env_pairs.len() >= MAX_RPC_ENV {
                     return Err(format!("probe exceeds {MAX_RPC_ENV} environment variables"));
                 }
-                env_pairs.push((name, value));
+                with alloc = alloc {
+                    env_pairs.try_push((name, value)).map_err(|error| error.why.to_string())?;
+                }
             }
             Err(std::env::VarError::NotPresent) => {}
             Err(std::env::VarError::NotUnicode(_)) => return Err(format!("{name} is not UTF-8")),
@@ -325,16 +317,16 @@ pub fn rpc_ask_rustc_probe<'a>(
     let mut req_bytes = GuardedVec::new_in(alloc);
     with alloc = alloc {
         let mut env_owned = LinearGuard::new(CapVec::new(), |pairs| pairs.drop_with(alloc));
-        if let Err(why) = collect_probe_env(snippet, &mut env_owned) {
+        if let Err(why) = collect_probe_env(snippet, &mut env_owned, alloc) {
             return fail(&why);
         }
         let stdout_read = match stdout_is_read() {
             Ok(read) => read,
             Err(e) => return fail(&format!("inspecting stdout: {e}")),
         };
-        let mut env_refs = LinearGuard::new(CapVec::with_capacity(env_owned.len()), |pairs| pairs.drop_with(alloc));
-        for (k, v) in env_owned.iter() {
-            env_refs.push((*k, v.as_str()));
+        let mut env_refs = LinearGuard::new(CapVec::new(), |pairs| pairs.drop_with(alloc));
+        if let Err(e) = env_refs.try_extend_from_iter(env_owned.iter().map(|(k, v)| (*k, v.as_str()))) {
+            return fail(&format!("collecting environment references: {e}"));
         }
         if let Err(e) = fact_shim::encode_probe_rpc_request(
             &ready.token,
@@ -448,7 +440,7 @@ pub fn rpc_ask_rustc_probe<'a>(
     }
     let mut res_bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
     let read = open_regular(&res_path).and_then(|file| {
-        with alloc = alloc { read_probe(file, MAX_RPC_RES_BYTES, &mut res_bytes) }
+        read_probe(file, MAX_RPC_RES_BYTES, &mut res_bytes, alloc)
     });
     if let Err(e) = read {
         return fail_and_remove(&format!("reading {}: {e}", res_path.display()), &[&res_path]);
@@ -521,35 +513,34 @@ pub fn rpc_ask_rustc_probe<'a>(
 /// and why; it never runs the machine's tool.
 pub fn shim_main(heap: &Heap) -> i32 {
     let alloc = heap.alloc();
-    let mut argv = GuardedVec::new_in(alloc);
+    let mut argv = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
     for arg in std::env::args_os() {
         let Ok(arg) = arg.into_string() else { return say_refused("an argument is not UTF-8") };
-        argv.push(arg);
+        with alloc = alloc {
+            if let Err(error) = argv.try_push(arg) {
+                return say_refused(format_args!("collecting arguments: {}", error.why));
+            }
+        }
     }
     let Some((argv0, rest)) = argv.as_slice().split_first() else { return say_refused("no argv[0]") };
     let mut args = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
     with alloc = alloc {
-        args.extend_from_iter(rest.iter().map(|arg| arg.as_str()));
+        if let Err(error) = args.try_extend_from_iter(rest.iter().map(|arg| arg.as_str())) {
+            return say_refused(format_args!("collecting argument references: {error}"));
+        }
     }
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
-        return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
+        return say_refused(format_args!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
     let folder = std::path::PathBuf::from(folder);
     let say_err = |label: &str, msg: &str| -> i32 {
-        let mut text = LinearGuard::new(CapString::new(), |text| text.drop_with(alloc));
-        with alloc = alloc {
-            join_parts(&["`", argv0, "`: "], &mut text);
-            if !label.is_empty() {
-                join_parts(&[label, ": "], &mut text);
-            }
-            text.push_str(msg);
+        if label.is_empty() {
+            say_refused(format_args!("`{argv0}`: {msg}"))
+        } else {
+            say_refused(format_args!("`{argv0}`: {label}: {msg}"))
         }
-        say_refused(text.as_str())
     };
-    let say_rpc_error = |err: RpcReadyError| {
-        let text = LinearGuard::new(with alloc = alloc { err.describe_in() }, |text| text.drop_with(alloc));
-        say_err("", text.as_str())
-    };
+    let say_rpc_error = |err: RpcReadyError| say_refused(format_args!("`{argv0}`: {err}"));
     let pins_path = folder.join(PINS_FILE);
     let pins_bytes = match read_file_capped(&pins_path, MAX_FACT_FILE_BYTES, alloc) {
         Ok(bytes) => bytes,
@@ -578,11 +569,9 @@ pub fn shim_main(heap: &Heap) -> i32 {
                 };
                 let mut snippet = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
                 let (label, read) = match compile.input {
-                    Snippet::Stdin => ("reading probe stdin", with alloc = alloc {
-                        read_probe(io::stdin().lock(), PROBE_READ_LIMIT, &mut snippet)
-                    }),
+                    Snippet::Stdin => ("reading probe stdin", read_probe(io::stdin().lock(), PROBE_READ_LIMIT, &mut snippet, alloc)),
                     Snippet::File(path) => (path, open_regular(Path::new(path)).and_then(|file| {
-                        with alloc = alloc { read_probe(file, PROBE_READ_LIMIT, &mut snippet) }
+                        read_probe(file, PROBE_READ_LIMIT, &mut snippet, alloc)
                     })),
                 };
                 if let Err(e) = read {
@@ -651,7 +640,7 @@ pub fn shim_main(heap: &Heap) -> i32 {
         return say_refused("short write to the native fact receipt log");
     }
     if let Err(e) = logged {
-        return say_refused(&format!("`{argv0}`: its log {}: {e}", log.display()));
+        return say_refused(format_args!("`{argv0}`: its log {}: {e}", log.display()));
     }
     if let Err(e) = printed {
         return say_err("printing reply", &e.to_string());
@@ -671,7 +660,7 @@ fn write_record(writer: &mut impl io::Write, record: &[u8]) -> io::Result<usize>
     }
 }
 
-fn say_refused(why: &str) -> i32 {
+fn say_refused(why: impl core::fmt::Display) -> i32 {
     let _ = writeln!(std::io::stderr(), "{SHIM_NAME}: refused (D112 interim, rule 3): {why}");
     REFUSED_CODE
 }
@@ -697,7 +686,13 @@ mod tests {
             }
         }
         let mut bytes = std::vec::Vec::new();
-        read_bounded(Input(0), 2, |chunk| bytes.extend_from_slice(chunk)).expect("interrupted read");
+        read_bounded(Input(0), 2, |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        }).expect("interrupted read");
+        let error = read_bounded(Input(0), 2, |_| Err(io::ErrorKind::OutOfMemory.into()))
+            .expect_err("append refused");
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(bytes.as_slice(), &[1, 3]);
     }
 
@@ -706,15 +701,13 @@ mod tests {
         let alloc = Heap::process().alloc();
         let input = [0x5au8; 8193];
         let mut bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
-        with alloc = alloc {
-            read_probe(input.as_slice(), input.len(), &mut bytes).expect("exact limit");
-            assert_eq!(bytes.as_slice(), input.as_slice());
-            bytes.clear();
-            let err = read_probe(input.as_slice(), input.len() - 1, &mut bytes)
-                .expect_err("one byte too many");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(bytes.as_slice(), &input[..8192]);
-        }
+        read_probe(input.as_slice(), input.len(), &mut bytes, alloc).expect("exact limit");
+        assert_eq!(bytes.as_slice(), input.as_slice());
+        bytes.clear();
+        let err = read_probe(input.as_slice(), input.len() - 1, &mut bytes, alloc)
+            .expect_err("one byte too many");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(bytes.as_slice(), &input[..8192]);
     }
 
     #[test]

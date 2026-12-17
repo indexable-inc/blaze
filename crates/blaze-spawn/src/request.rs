@@ -337,9 +337,10 @@ impl SpawnRequest {
         None
     }
 
-    /// The one encoding: the layout word, then every field in declared order.
-    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
-        self.write_record(out);
+    /// Append the layout word and fields in declared order. On allocation
+    /// refusal the caller's original bytes are unchanged.
+    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) -> Result<(), blaze_own::AllocFailure> {
+        crate::append_record(out, |sink| self.write_record(sink))
     }
 
     fn write_record(&self, out: &mut impl RecordBytes) {
@@ -424,7 +425,7 @@ impl SpawnRequest {
             if arg.contains('\0') {
                 return Err(Malformed::NotCanonical { field: "args" });
             }
-            Ok(String::from_str(arg))
+            String::try_from_str(arg).map_err(Malformed::Allocation)
         })?;
         take.record_list(&mut request.env, |take| with alloc = alloc {
             let name = take.str("env")?;
@@ -432,25 +433,27 @@ impl SpawnRequest {
             if !valid_env_entry(name, value) {
                 return Err(Malformed::NotCanonical { field: "env" });
             }
-            Ok((String::from_str(name), String::from_str(value)))
+            decode_pair(name, value)
         })?;
-        request.cwd.push_str(take.str("cwd")?);
-        request.stdin.extend_from_slice(take.bytes()?);
+        request.cwd.try_push_str(take.str("cwd")?).map_err(Malformed::Allocation)?;
+        request.stdin.try_extend_from_slice(take.bytes()?).map_err(Malformed::Allocation)?;
         take.record_list(&mut request.reads, |take| with alloc = alloc {
             let tag = take.u8()?;
             let path = take.str("reads")?;
             let digest = take.id()?;
             match tag {
-                1 => Ok(Input::File { path: String::from_str(path), digest }),
-                2 => Ok(Input::Tree { path: String::from_str(path), digest }),
+                1 => Ok(Input::File { path: String::try_from_str(path).map_err(Malformed::Allocation)?, digest }),
+                2 => Ok(Input::Tree { path: String::try_from_str(path).map_err(Malformed::Allocation)?, digest }),
                 0 | 3..=u8::MAX => Err(Malformed::NotCanonical { field: "reads" }),
             }
         })?;
-        take.record_list(&mut request.writes, |take| with alloc = alloc { Ok(String::from_str(take.str("writes")?)) })?;
+        take.record_list(&mut request.writes, |take| with alloc = alloc {
+            String::try_from_str(take.str("writes")?).map_err(Malformed::Allocation)
+        })?;
         take.record_list(&mut request.present, |take| with alloc = alloc {
             let path = take.str("present")?;
             let digest = take.id()?;
-            Ok((String::from_str(path), digest))
+            Ok((String::try_from_str(path).map_err(Malformed::Allocation)?, digest))
         })?;
         take.end()?;
 
@@ -489,6 +492,15 @@ fn put_tool(put: &mut Put<'_, impl RecordBytes>, tool: &Tool) {
     put.str(&tool.guest_path, "tool guest path");
 }
 
+fn decode_pair(first: &str, second: &str) -> Result<(String, String), Malformed> using alloc: Alloc<'_> {
+    let first = LinearGuard::new(
+        String::try_from_str(first).map_err(Malformed::Allocation)?,
+        |text| text.drop_with(alloc),
+    );
+    let second = String::try_from_str(second).map_err(Malformed::Allocation)?;
+    Ok((LinearGuard::dismiss(first), second))
+}
+
 fn take_tool(take: &mut Take<'_>, field: &'static str) -> Result<Tool, Malformed> using alloc: Alloc<'_> {
     let name = take.str(field)?;
     if !valid_tool_name(name) {
@@ -496,7 +508,8 @@ fn take_tool(take: &mut Take<'_>, field: &'static str) -> Result<Tool, Malformed
     }
     let digest = take.array::<32>()?;
     let guest_path = take.str(field)?;
-    Ok(Tool { name: String::from_str(name), digest, guest_path: String::from_str(guest_path) })
+    let (name, guest_path) = decode_pair(name, guest_path)?;
+    Ok(Tool { name, digest, guest_path })
 }
 
 impl DropWith<Alloc<'_>> for Tool {

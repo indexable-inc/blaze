@@ -1002,7 +1002,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         encode: impl FnOnce(crate::reply::Out<'_, 'a>) -> Result<(), AllocFailure>,
     ) {
         let start = self.replies.len();
-        if encode(&mut self.replies).is_err() || self.replies.len() > self.opts.caps.replies {
+        if encode(crate::reply::Out::terminal(&mut self.replies)).is_err()
+            || self.replies.len() > self.opts.caps.replies
+        {
             self.replies.truncate(start);
             self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
         }

@@ -1856,23 +1856,21 @@ impl LinuxMsghdr {
 
 /// Encodes one 8-byte-aligned `struct linux_dirent64` entry.
 ///
-/// Returns `None` for an invalid filename component or an oversized record.
+/// Reports invalid names, record overflow or allocation failure as guest errno.
 pub fn encode_linux_dirent64<'a>(
     ino: u64,
     next_off: i64,
     d_type: u8,
     name: &str,
-) -> Option<GuardedVec<'a, u8>> using alloc: Alloc<'a> {
+) -> Result<GuardedVec<'a, u8>, u16> using alloc: Alloc<'a> {
     let name_bytes = name.as_bytes();
-    let raw_len = 19usize.checked_add(name_bytes.len())?.checked_add(1)?;
-    let aligned_len = raw_len.checked_add(7)? & !7usize;
-    let Ok(reclen) = u16::try_from(aligned_len) else {
-        return None;
-    };
+    let raw_len = 20usize.checked_add(name_bytes.len()).ok_or(EOVERFLOW)?;
+    let aligned_len = raw_len.checked_add(7).ok_or(EOVERFLOW)? & !7usize;
+    let reclen = u16::try_from(aligned_len).map_err(|_| EOVERFLOW)?;
     if name_bytes.is_empty() || name_bytes.contains(&0) || name_bytes.contains(&b'/') {
-        return None;
+        return Err(EINVAL);
     }
-    let mut out = GuardedVec::with_capacity(aligned_len);
+    let mut out = GuardedVec::with_capacity(aligned_len).map_err(|_| ENOMEM)?;
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&next_off.to_le_bytes());
     out.extend_from_slice(&reclen.to_le_bytes());
@@ -1882,5 +1880,5 @@ pub fn encode_linux_dirent64<'a>(
     while out.len() < aligned_len {
         out.push(0);
     }
-    Some(out)
+    Ok(out)
 }

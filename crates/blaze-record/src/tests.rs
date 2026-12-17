@@ -12,7 +12,7 @@ use core::cell::{Cell, RefCell};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use blaze_rng::SplitMix64;
 
 /// The test's root allocator capability (D102).
@@ -22,7 +22,7 @@ fn heap() -> Alloc<'static> {
 
 use crate::{
     AnswerKey, Bounds, Counts, Digest, Error, Filing, Found, Kept, Kind, LAYOUT, ListError,
-    ListRef, Placed, Slot, Store, Tally, Walked, chain::first_open_for_tests, empty_list,
+    ListRef, Placed, Slot, Store, Tally, Walked, WriteError, chain::first_open_for_tests, empty_list,
     keep_answer, list_key, lookup, walk, write_list, write_list_with,
 };
 
@@ -178,8 +178,11 @@ fn file(
         Bug::None | Bug::AnswerKeyedWithoutARead => {}
     }
     let base = base_key(base);
-    let mut list = OwnVec::new_in(heap());
-    write_list(&mut list, &base, b"", reads.iter().map(|&(read, _)| name(read)));
+    let mut list = buffer();
+    with alloc = heap() {
+        write_list(&mut list, &base, b"", reads.iter().map(|&(read, _)| name(read)))
+            .map_err(|error| (step, Failure::Other, format!("{error:?}")))?;
+    }
     let placed = Filing::new_in(base, bounds, heap()).place(store, &list).map_err(other(step))?;
     if placed == Placed::Full {
         return Ok(placed);
@@ -374,10 +377,27 @@ fn a_full_chain_is_counted_and_stays_correct() {
     assert!(said_full >= full, "a filing hit the bound after a lookup that did not say so");
 }
 
-fn list_of(base: &ContentId, read: u8) -> OwnVec<u8, Alloc<'static>> {
-    let mut list = OwnVec::new_in(heap());
-    write_list(&mut list, base, b"", [name(read)]);
+type Buffer = LinearGuard<CapVec<u8>, fn(CapVec<u8>)>;
+
+fn buffer() -> Buffer {
+    LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(heap()))
+}
+
+fn list_of(base: &ContentId, read: u8) -> Buffer {
+    let mut list = buffer();
+    with alloc = heap() { write_list(&mut list, base, b"", [name(read)]).unwrap(); }
     list
+}
+
+#[test]
+fn placement_refusal_precedes_the_write_once_put() {
+    let base = base_key(0);
+    let store = Memory::default();
+    let list = list_of(&base, 0);
+    let mut filing = Filing::new_in(base, ROOMY, blaze_own::testing::FailAt::at(heap(), 0));
+    assert!(matches!(filing.place(&store, &list), Err(Error::Placement { .. })));
+    assert!(store.log.borrow().is_empty());
+    assert!(matches!(filing.place(&store, &list), Ok(Placed::Written(_))));
 }
 
 #[test]
@@ -473,7 +493,7 @@ fn a_walk_shows_the_lists_a_lookup_searches_and_ends_where_its_visitor_says() {
     let base = base_key(1);
     let store = Memory::default();
     // Three generations of lists: 0 and 1 full, 2 open with one list.
-    let lists: Vec<OwnVec<u8, Alloc<'static>>> = (0..5_u8).map(|read| list_of(&base, read)).collect();
+    let lists: Vec<Buffer> = (0..5_u8).map(|read| list_of(&base, read)).collect();
     for list in &lists {
         let placed = Filing::new_in(base, bounds, heap()).place(&store, list).unwrap();
         assert!(matches!(placed, Placed::Written(_)), "{placed:?}");
@@ -566,8 +586,8 @@ fn a_tally_counts_lookups_hits_lists_and_reads_valued() {
 
     // Two lists of three reads each, and an answer under the second.
     let list = |reads: [u8; 3]| {
-        let mut list = OwnVec::new_in(heap());
-        write_list(&mut list, &base, b"", reads.map(name));
+        let mut list = buffer();
+        with alloc = heap() { write_list(&mut list, &base, b"", reads.map(name)).unwrap(); }
         list
     };
     let (one, two) = (list([0, 1, 2]), list([3, 4, 5]));
@@ -653,34 +673,53 @@ fn one_filing_places_two_lists_in_two_slots() {
     assert_eq!(puts[0], puts[1]);
 }
 
+#[test]
+fn a_failed_note_chunk_cannot_publish_a_partial_list() {
+    let failing = blaze_own::Erased::new(blaze_own::testing::FailAt::at(heap(), 1));
+    let mut bytes = LinearGuard::new(CapVec::<u8>::new(), |v| v.drop_with(failing.handle()));
+    with alloc = failing.handle() {
+        let result = write_list_with(&mut bytes, &base_key(0), |append| {
+            let refused = append(&[0; 4096]);
+            assert!(matches!(refused, Err(WriteError::Allocation(_))));
+            assert_eq!(append(b"tail"), refused);
+            Ok(())
+        }, core::iter::empty::<&[u8]>());
+        assert!(matches!(result, Err(WriteError::Allocation(_))));
+        assert!(bytes.is_empty());
+    }
+}
+
 /// Invariant: a read-list reads back as written; bytes of another layout, another base or
 /// cut anywhere are refused by name and never read as a shorter list.
 #[test]
 fn a_read_list_round_trips_and_refuses_what_is_not_one() {
     let base = base_key(2);
     let names: [&[u8]; 3] = [b"", b"a name", &[0xff; 70]];
-    let mut bytes = OwnVec::new_in(heap());
-    bytes.extend_from_slice(&[9, 9]);
-    write_list(&mut bytes, &base, b"note", names);
+    let mut bytes = buffer();
+    let mut in_place = buffer();
+    let mut none = buffer();
+    with alloc = heap() {
+        bytes.extend_from_slice(&[9, 9]);
+        write_list(&mut bytes, &base, b"note", names).unwrap();
+        in_place.extend_from_slice(&[9, 9]);
+        let failed = write_list_with(&mut in_place, &base, |append| {
+            append(b"partial")?;
+            Err(WriteError::NoteTooLong)
+        }, names);
+        assert_eq!(failed, Err(WriteError::NoteTooLong));
+        assert_eq!(in_place.as_slice(), &[9, 9]);
+        write_list_with(&mut in_place, &base, |append| {
+            append(b"no")?;
+            append(b"te")
+        }, names).unwrap();
+        write_list(&mut none, &base, b"", core::iter::empty::<&[u8]>()).unwrap();
+    }
     let list = &bytes[2..];
     let read = ListRef::open(list, &base).unwrap();
     assert_eq!(read.note(), b"note");
     assert_eq!(read.len(), 3);
     assert_eq!(read.reads().collect::<Vec<_>>(), names);
-    let mut in_place = OwnVec::new_in(heap());
-    in_place.extend_from_slice(&[9, 9]);
-    write_list_with(
-        &mut in_place,
-        &base,
-        |out| {
-            out.extend_from_slice(b"no");
-            out.extend_from_slice(b"te");
-        },
-        names,
-    );
-    assert_eq!(in_place, bytes, "a note written in place gives the same list");
-    let mut none = OwnVec::new_in(heap());
-    write_list(&mut none, &base, b"", core::iter::empty::<&[u8]>());
+    assert_eq!(in_place.as_slice(), bytes.as_slice(), "a note written in place gives the same list");
     assert_eq!(empty_list(&base)[..], none[..], "the list of no reads, without a buffer");
     assert!(ListRef::open(&empty_list(&base), &base).unwrap().is_empty());
 

@@ -388,11 +388,14 @@ pub fn bundle_signing_message(
     final_chain_hash: &[u8; 32],
     event_count: u64,
 ) -> [u8; BUNDLE_SIGNING_MESSAGE_LEN] {
-    let mut msg = [0u8; BUNDLE_SIGNING_MESSAGE_LEN];
-    msg[0..24].copy_from_slice(&DOMAIN_BUNDLE_SIG_24);
-    msg[24..56].copy_from_slice(header_digest);
-    msg[56..88].copy_from_slice(final_chain_hash);
-    msg[88..96].copy_from_slice(&event_count.to_le_bytes());
+    let mut msg = [0u8; DOMAIN_BUNDLE_SIG_24.len() + 32 + 32 + 8];
+    let bytes = DOMAIN_BUNDLE_SIG_24.into_iter()
+        .chain(*header_digest)
+        .chain(*final_chain_hash)
+        .chain(event_count.to_le_bytes());
+    for (dst, byte) in msg.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
     msg
 }
 
@@ -1369,13 +1372,16 @@ fn encode_header_bytes(
     initial_seed: u64,
     program_digest: &[u8; 32],
 ) -> [u8; HEADER_LEN] {
-    let mut out = [0u8; HEADER_LEN];
-    out[0..8].copy_from_slice(&LOG_MAGIC);
-    out[8..10].copy_from_slice(&version.to_le_bytes());
-    out[10..12].copy_from_slice(&flags.to_le_bytes());
-    out[12..16].copy_from_slice(&0u32.to_le_bytes());
-    out[16..24].copy_from_slice(&initial_seed.to_le_bytes());
-    out[24..56].copy_from_slice(program_digest);
+    let mut out = [0u8; LOG_MAGIC.len() + 2 + 2 + 4 + 8 + 32];
+    let bytes = LOG_MAGIC.into_iter()
+        .chain(version.to_le_bytes())
+        .chain(flags.to_le_bytes())
+        .chain(0u32.to_le_bytes())
+        .chain(initial_seed.to_le_bytes())
+        .chain(*program_digest);
+    for (dst, byte) in out.iter_mut().zip(bytes) {
+        *dst = byte;
+    }
     out
 }
 

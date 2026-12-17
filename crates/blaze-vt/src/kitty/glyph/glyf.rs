@@ -213,10 +213,6 @@ impl<'d> Entry<'d> {
         // Validate the complete flag and coordinate streams before reserving
         // storage from attacker-controlled contour and point counts.
         self.size()?;
-        with alloc = alloc { self.decode_outline() }
-    }
-
-    fn decode_outline<'a>(&self) -> Result<Outline<'a>, GlyfError> using alloc: Alloc<'a> {
         let num_contours = usize::try_from(self.header.number_of_contours)
             .map_err(|_| GlyfError::CompositeNotSupported)?;
         let oom = |_| GlyfError::OutOfMemory;
@@ -238,7 +234,7 @@ impl<'d> Entry<'d> {
             return Ok(outline);
         }
         let OutlineData { contours, points } = &mut outline.storage.0;
-        contours.try_reserve(num_contours).map_err(oom)?;
+        with alloc = alloc { contours.try_reserve(num_contours).map_err(oom)?; };
         let mut prev: i64 = -1;
         for _ in 0..num_contours {
             let index = r.u16()?;
@@ -246,33 +242,34 @@ impl<'d> Entry<'d> {
                 return Err(GlyfError::EndPointsOutOfOrder);
             }
             prev = i64::from(index);
-            contours.try_push(index).map_err(|_| GlyfError::OutOfMemory)?;
+            with alloc = alloc {
+                contours.try_push(index).map_err(|_| GlyfError::OutOfMemory)?;
+            };
         }
         let point_count = usize::from(*contours.last().ok_or(GlyfError::EndOfStream)?) + 1;
         if r.u16()? > 0 {
             return Err(GlyfError::InstructionsNotSupported);
         }
         let mut flags = LinearGuard::new(Vec::<Flags>::new(), |v| v.drop_with(alloc));
-        flags.try_reserve(point_count).map_err(oom)?;
+        with alloc = alloc { flags.try_reserve(point_count).map_err(oom)?; };
         while flags.len() < point_count {
             let flag = Flags(r.byte()?);
-            flags.push(flag);
-            if flag.has(Flags::REPEAT) {
-                let count = usize::from(r.byte()?);
-                if flags.len() + count > point_count {
-                    return Err(GlyfError::TooManyPoints);
-                }
-                for _ in 0..count {
-                    flags.push(flag);
-                }
+            let repeat = if flag.has(Flags::REPEAT) { usize::from(r.byte()?) } else { 0 };
+            let end = flags.len() + 1 + repeat;
+            if end > point_count {
+                return Err(GlyfError::TooManyPoints);
             }
+            with alloc = alloc { flags.try_resize(end, flag).map_err(oom)?; };
         }
-        points.try_reserve(point_count).map_err(oom)?;
+        with alloc = alloc { points.try_reserve(point_count).map_err(oom)?; };
         let mut x: i32 = 0;
         for &flag in flags.iter() {
             let dx = delta(&mut r, flag, Flags::X_SHORT, Flags::X_SAME_OR_POSITIVE)?;
             x = x.checked_add(dx).ok_or(GlyfError::CoordinateOverflow)?;
-            points.push(Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) });
+            let point = Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) };
+            with alloc = alloc {
+                points.try_push(point).map_err(|_| GlyfError::OutOfMemory)?;
+            };
         }
         let mut y: i32 = 0;
         for (&flag, point) in flags.iter().zip(points.iter_mut()) {

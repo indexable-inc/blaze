@@ -72,9 +72,27 @@
         "crates/blaze-fact-shim/src/lib.rs",
         "crates/blaze-fact-shim/src/print_cfg.rs"
       ]
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Propagate bounded read and argument allocation errors and avoid allocating readiness diagnostics.",
+      "mechanism": "Use try_extend_from_slice, try_extend_from_iter and try_push on guarded cap buffers. Propagate append failures as I/O errors. Remove RpcReadyError::describe_in and write its existing Display directly to the refusal stream.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H406 preserves format_rustc_subject, whose std String growth can overflow, and rpc_ask_rustc_probe, whose guarded reply construction still uses infallible allocation.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs"
+      ],
+      "blocked_by": "blaze-proc-macro calls format_rustc_subject in crates/blaze-proc-macro/src/native_facts.rs. rpc_ask_rustc_probe is re-exported and called in crates/blaze-proc-macro/src/native_facts.rs and called in crates/blaze-proc-macro/tests/native_probe_rpc.rs. A fallible reply also requires the blaze-build-script guarded APIs in crates/blaze-build-script/src/guarded.rs."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -88,6 +106,7 @@
     "H264 static audit. Reviewed all three source files against origin/main, including fact pins, probe RPCs, allocator guards, digest formatting and platform-specific FIFO and wait APIs. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
     "H289 static audit. Checked BLAZE_FACT_SHIM_RUN, pins, receipt digest, rpc/ready v1, 16-byte token, LE u64 timeout, req.fifo, BLZP_REQ1 (8 MiB) and BLZP_RES1 (2 MiB), LE u32 lengths and 32-byte key and digest against blaze-build-script and blaze-proc-macro native_facts. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all six safe-by-default rules. Reviewed all three production files. RPC environment reservations are limited to 256 entries and cfg output uses ordered collections. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Use guarded argument, environment and file buffers and explicit length widening. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Use guarded argument, environment and file buffers and explicit length widening. No compilation, lint execution or tests ran.",
+    "H406 static audit. No external callers of RpcReadyError::describe_in found. ProbeBytes retains its allocator and releases its cap buffer on all exits. cap::Vec growth and decode_probes require with alloc bindings. The parser recognizes with and using across editions in crates/parser/src/syntax_kind/keywords.rs. No builds or tests ran."
   ]
 }

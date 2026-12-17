@@ -30,7 +30,7 @@
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use crate::dcs::{Decrqss, XtGetTcap};
 pub use crate::osc::Clipboard;
@@ -39,18 +39,41 @@ pub use crate::screen::CursorShape;
 use crate::style::{Color, Rgb, Style, Underline};
 use crate::terminfo::{self, Cap};
 
-/// The buffer replies go to.
-pub type Out<'v, 'a> = &'v mut Vec<u8, Alloc<'a>>;
+/// A single reply's append-only destination. The caller retains the buffer.
+pub struct Out<'v, 'a>(Destination<'v, 'a>);
+
+enum Destination<'v, 'a> {
+    Buffer(&'v mut Vec<u8>, Alloc<'a>),
+    // Terminal::take_replies transfers this allocation directly to the host.
+    Terminal(&'v mut blaze_own::Vec<u8, Alloc<'a>>),
+}
+
+impl<'v, 'a> Out<'v, 'a> {
+    /// Use the same allocator that owns `buffer` for growth and eventual release.
+    pub fn new(buffer: &'v mut Vec<u8>, alloc: Alloc<'a>) -> Self {
+        Self(Destination::Buffer(buffer, alloc))
+    }
+
+    pub(crate) fn terminal(buffer: &'v mut blaze_own::Vec<u8, Alloc<'a>>) -> Self {
+        Self(Destination::Terminal(buffer))
+    }
+}
 
 /// Appends what `f` writes, or nothing if any piece is refused.
 fn emit(out: Out<'_, '_>, f: impl FnOnce(&mut W<'_, '_>)) -> Result<(), AllocFailure> {
-    let start = out.len();
+    let start = match &out.0 {
+        Destination::Buffer(buf, _) => buf.len(),
+        Destination::Terminal(buf) => buf.len(),
+    };
     let mut w = W { out, failed: None };
     f(&mut w);
     match w.failed {
         None => Ok(()),
         Some(why) => {
-            w.out.truncate(start);
+            match w.out.0 {
+                Destination::Buffer(buf, _) => buf.truncate(start),
+                Destination::Terminal(buf) => buf.truncate(start),
+            }
             Err(why)
         }
     }
@@ -58,14 +81,18 @@ fn emit(out: Out<'_, '_>, f: impl FnOnce(&mut W<'_, '_>)) -> Result<(), AllocFai
 
 /// A writer that remembers the first refusal and writes nothing after it.
 struct W<'v, 'a> {
-    out: &'v mut Vec<u8, Alloc<'a>>,
+    out: Out<'v, 'a>,
     failed: Option<AllocFailure>,
 }
 
 impl W<'_, '_> {
     fn bytes(&mut self, b: &[u8]) {
         if self.failed.is_none() {
-            if let Err(why) = self.out.try_extend_from_slice(b) {
+            let result = match &mut self.out.0 {
+                Destination::Buffer(buf, owner) => with alloc = *owner { buf.try_extend_from_slice(b) },
+                Destination::Terminal(buf) => buf.try_extend_from_slice(b),
+            };
+            if let Err(why) = result {
                 self.failed = Some(why);
             }
         }

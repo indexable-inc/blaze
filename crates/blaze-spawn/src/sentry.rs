@@ -742,8 +742,8 @@ fn resolve_guest_path<'a>(
         if canonical.as_str().len() + 1 + part.len() >= MAX_PATH_LEN {
             return Err(SentryErrno::ENAMETOOLONG);
         }
-        canonical.push('/');
-        canonical.push_str(part);
+        canonical.try_push('/').map_err(|_| SentryErrno::ENOSPC)?;
+        canonical.try_push_str(part).map_err(|_| SentryErrno::ENOSPC)?;
     }
 
     let Some(mount) = MountRoot::from_canonical_path(canonical.as_str()) else {
@@ -763,11 +763,13 @@ pub struct ReadLog<'a> {
 impl Clone for ReadLog<'_> {
     fn clone(&self) -> Self {
         with alloc = self.alloc {
-            let mut entries = Vec::with_capacity(self.entries.len());
+            let mut entries = LinearGuard::new(Vec::with_capacity(self.entries.len()), |v: Vec<Seen>| {
+                v.drop_with_alloc_elems(self.alloc);
+            });
             for row in self.entries.iter() {
-                entries.push(row.clone_in());
+                entries.push(row.with_path(String::from_str(row.path())));
             }
-            Self { entries, alloc: self.alloc }
+            Self { entries: LinearGuard::dismiss(entries), alloc: self.alloc }
         }
     }
 }
@@ -801,21 +803,24 @@ impl<'a> ReadLog<'a> {
         if path.len() >= MAX_PATH_LEN {
             return Err(SentryErrno::ENAMETOOLONG);
         }
-        self.push_bounded(Seen::Read { path: with alloc = self.alloc { String::from_str(path) }, digest })
+        let path = with alloc = self.alloc { String::try_from_str(path) }.map_err(|_| SentryErrno::ENOSPC)?;
+        self.push_bounded(Seen::Read { path, digest })
     }
 
     pub fn record_miss(&mut self, path: &str) -> Result<(), SentryErrno> {
         if path.len() >= MAX_PATH_LEN {
             return Err(SentryErrno::ENAMETOOLONG);
         }
-        self.push_bounded(Seen::Miss { path: with alloc = self.alloc { String::from_str(path) } })
+        let path = with alloc = self.alloc { String::try_from_str(path) }.map_err(|_| SentryErrno::ENOSPC)?;
+        self.push_bounded(Seen::Miss { path })
     }
 
     pub fn record_list(&mut self, path: &str, digest: ContentId) -> Result<(), SentryErrno> {
         if path.len() >= MAX_PATH_LEN {
             return Err(SentryErrno::ENAMETOOLONG);
         }
-        self.push_bounded(Seen::List { path: with alloc = self.alloc { String::from_str(path) }, digest })
+        let path = with alloc = self.alloc { String::try_from_str(path) }.map_err(|_| SentryErrno::ENOSPC)?;
+        self.push_bounded(Seen::List { path, digest })
     }
 
     pub fn record_env_read(&mut self, name: &str, value: Option<&str>) -> Result<(), SentryErrno> {
@@ -823,9 +828,12 @@ impl<'a> ReadLog<'a> {
             return Err(SentryErrno::EINVAL);
         }
         let key = with alloc = self.alloc {
-            let mut key = String::from_str("env:");
-            key.push_str(name);
-            key
+            let mut key = LinearGuard::new(
+                String::try_from_str("env:").map_err(|_| SentryErrno::ENOSPC)?,
+                |s: String| s.drop_with(self.alloc),
+            );
+            key.try_push_str(name).map_err(|_| SentryErrno::ENOSPC)?;
+            LinearGuard::dismiss(key)
         };
         match value {
             Some(v) => self.push_bounded(Seen::Read { path: key, digest: env_digest(v.as_bytes()) }),
@@ -838,36 +846,43 @@ impl<'a> ReadLog<'a> {
             row.drop_with(self.alloc);
             return Err(SentryErrno::ENOSPC);
         }
-        with alloc = self.alloc { self.entries.push(row) }
+        let pushed = with alloc = self.alloc { self.entries.try_push(row) };
+        if let Err(refused) = pushed {
+            refused.value.drop_with(self.alloc);
+            return Err(SentryErrno::ENOSPC);
+        }
         Ok(())
     }
 
     // Sort references so digesting a log never clones its paths. Only the exported
     // SpawnAnswer needs to own a copy of each distinct row.
-    fn sorted_rows<'scratch>(&self) -> GuardedVec<'scratch, &Seen> using alloc: Alloc<'scratch> {
-        let mut rows = GuardedVec::with_capacity(self.entries.len());
+    fn sorted_rows<'scratch>(&self) -> Result<GuardedVec<'scratch, &Seen>, blaze_own::AllocFailure> using alloc: Alloc<'scratch> {
+        let mut rows = GuardedVec::new();
+        rows.try_reserve(self.entries.len())?;
         for row in self.entries.iter() {
             rows.push(row);
         }
         rows.as_mut_slice().sort_unstable_by(|a, b| compare_seen(a, b));
         rows.dedup();
-        rows
+        Ok(rows)
     }
 
     /// Exports all recorded rows sorted strictly by `(path, kind)` and deduplicated, ready for
     /// [`crate::SpawnAnswer::new`].
-    pub fn canonical_entries(&self) -> Vec<Seen> using alloc: Alloc<'_> {
-        let sorted = self.sorted_rows();
-        let mut out = Vec::with_capacity(sorted.len());
+    pub fn canonical_entries(&self) -> Result<Vec<Seen>, blaze_own::AllocFailure> using alloc: Alloc<'_> {
+        let sorted = self.sorted_rows()?;
+        let mut out = LinearGuard::new(Vec::try_with_capacity(sorted.len())?, move |v: Vec<Seen>| {
+            v.drop_with_alloc_elems(alloc);
+        });
         for &row in sorted.iter() {
-            out.push(row.clone_in());
+            out.push(row.with_path(String::try_from_str(row.path())?));
         }
-        out
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Deterministic Rule-21 BLAKE3 digest over the canonical sorted, deduplicated read log.
-    pub fn digest(&self) -> ContentId using alloc: Alloc<'_> {
-        let sorted = self.sorted_rows();
+    pub fn digest(&self) -> Result<ContentId, blaze_own::AllocFailure> using alloc: Alloc<'_> {
+        let sorted = self.sorted_rows()?;
         let mut hasher = Hasher::new(READLOG_DOMAIN);
         let count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
         hasher.update(&count.to_le_bytes());
@@ -881,7 +896,7 @@ impl<'a> ReadLog<'a> {
                 Seen::Miss { .. } => {}
             }
         }
-        hasher.finish()
+        Ok(hasher.finish())
     }
 }
 
@@ -1081,8 +1096,8 @@ pub enum GuestRpcMsg<'a> {
 
 impl<'a> GuestRpcMsg<'a> {
     /// Encodes `self` into a canonical little-endian binary frame reusing [`Put`].
-    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
-        Put::record(out, |put| self.write_fields(put));
+    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) -> Result<(), blaze_own::AllocFailure> {
+        crate::append_record(out, |sink| Put::record(sink, |put| self.write_fields(put)))
     }
 
     fn write_fields(&self, put: &mut Put<'_, impl crate::RecordBytes>) {
@@ -1184,8 +1199,8 @@ impl<'a> GuestRpcMsg<'a> {
                 let call_id = RpcCallId(take.u64()?);
                 let step_key = take.id()?;
                 let macro_id = take.id()?;
-                let macro_name = GuardedString::from_str(take.str("macro_name")?);
-                let input_tokens = GuardedVec::from_slice(take.bytes()?);
+                let macro_name = GuardedString::try_from_str(take.str("macro_name")?).map_err(Malformed::Allocation)?;
+                let input_tokens = GuardedVec::try_from_slice(take.bytes()?).map_err(Malformed::Allocation)?;
                 let cfg_digest = take.id()?;
                 GuestRpcMsg::MacroExpand(MacroExpandRpc {
                     call_id,
@@ -1199,7 +1214,7 @@ impl<'a> GuestRpcMsg<'a> {
             2 => {
                 let call_id = RpcCallId(take.u64()?);
                 let step_key = take.id()?;
-                let program = GuardedString::from_str(take.str("program")?);
+                let program = GuardedString::try_from_str(take.str("program")?).map_err(Malformed::Allocation)?;
                 let program_digest = take.array::<32>()?;
                 let arg_count = usize::try_from(take.count()?)
                     .map_err(|_| Malformed::NotCanonical { field: "args" })?;
@@ -1207,11 +1222,12 @@ impl<'a> GuestRpcMsg<'a> {
                     return Err(Malformed::NotCanonical { field: "args" });
                 }
                 let mut args = GuardedVec::new();
+                args.try_reserve(arg_count).map_err(Malformed::Allocation)?;
                 for _ in 0..arg_count {
-                    args.push(GuardedString::from_str(take.str("args")?));
+                    args.push(GuardedString::try_from_str(take.str("args")?).map_err(Malformed::Allocation)?);
                 }
-                let cwd = GuardedString::from_str(take.str("cwd")?);
-                let stdin = GuardedVec::from_slice(take.bytes()?);
+                let cwd = GuardedString::try_from_str(take.str("cwd")?).map_err(Malformed::Allocation)?;
+                let stdin = GuardedVec::try_from_slice(take.bytes()?).map_err(Malformed::Allocation)?;
                 GuestRpcMsg::SpawnTool(SpawnToolRpc {
                     call_id,
                     step_key,
@@ -1225,7 +1241,7 @@ impl<'a> GuestRpcMsg<'a> {
             3 => GuestRpcMsg::ResetEphemeral { step_key: take.id()? },
             4 => GuestRpcMsg::MacroExpandReply {
                 call_id: RpcCallId(take.u64()?),
-                output_tokens: GuardedVec::from_slice(take.bytes()?),
+                output_tokens: GuardedVec::try_from_slice(take.bytes()?).map_err(Malformed::Allocation)?,
                 read_log_digest: take.id()?,
                 output_digest: take.id()?,
             },
@@ -1236,8 +1252,8 @@ impl<'a> GuestRpcMsg<'a> {
                     2 => Status::Signal(take.u8()?),
                     _ => return Err(Malformed::NotCanonical { field: "status" }),
                 };
-                let stdout = GuardedVec::from_slice(take.bytes()?);
-                let stderr = GuardedVec::from_slice(take.bytes()?);
+                let stdout = GuardedVec::try_from_slice(take.bytes()?).map_err(Malformed::Allocation)?;
+                let stderr = GuardedVec::try_from_slice(take.bytes()?).map_err(Malformed::Allocation)?;
                 let read_log_digest = take.id()?;
                 let output_digest = take.id()?;
                 GuestRpcMsg::SpawnToolReply {
@@ -1531,7 +1547,7 @@ impl<'a> DeterministicSentry<'a> {
                             GuardedString::from_str(fixed_name),
                             GuardedString::from_str(fixed_val),
                         ),
-                    );
+                    ).map_err(|_| SentryInitError::InvalidEnvironment)?;
                 }
             }
         }
@@ -1596,7 +1612,7 @@ impl<'a> DeterministicSentry<'a> {
                 return Err(SentryInitError::InvalidCwd);
             }
         }
-        let out_nodes = clone_vfs_nodes(out_baseline.as_slice());
+        let out_nodes = out_baseline.clone();
         Ok(DeterministicSentry {
             alloc,
             step_key: opts.step_key,
@@ -1720,7 +1736,7 @@ impl<'a> DeterministicSentry<'a> {
         self.step_tick = 0;
         self.prng_counter = 0;
         self.tmp_nodes.clear();
-        self.out_nodes = with alloc = self.alloc { clone_vfs_nodes(self.out_baseline.as_slice()) };
+        self.out_nodes = self.out_baseline.clone();
         self.next_ephemeral_inode = self.ephemeral_inode_base;
         self.open_fds.clear();
         self.next_fd = FIRST_GUEST_FD;
@@ -1839,7 +1855,9 @@ impl<'a> DeterministicSentry<'a> {
                 }) {
                     return GuestRpcMsg::Error { call_id: req.call_id, errno };
                 }
-                let read_log_digest = self.read_log.digest();
+                let Ok(read_log_digest) = self.read_log.digest() else {
+                    return GuestRpcMsg::Error { call_id: req.call_id, errno: SentryErrno::ENOSPC };
+                };
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::MacroExpandReply {
                     call_id: req.call_id,
@@ -1887,7 +1905,9 @@ impl<'a> DeterministicSentry<'a> {
                 }) {
                     return GuestRpcMsg::Error { call_id: req.call_id, errno };
                 }
-                let read_log_digest = self.read_log.digest();
+                let Ok(read_log_digest) = self.read_log.digest() else {
+                    return GuestRpcMsg::Error { call_id: req.call_id, errno: SentryErrno::ENOSPC };
+                };
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::SpawnToolReply {
                     call_id: req.call_id,
@@ -1913,17 +1933,19 @@ impl<'a> DeterministicSentry<'a> {
 
     /// Collects all files currently written under `/out` in canonical path-sorted order for
     /// [`crate::SpawnAnswer::written`].
-    pub fn collect_written(&self) -> Vec<Written> using alloc: Alloc<'_> {
-        let mut written = Vec::new();
+    pub fn collect_written(&self) -> Result<Vec<Written>, blaze_own::AllocFailure> using alloc: Alloc<'_> {
+        let mut written = LinearGuard::new(Vec::new(), move |v: Vec<Written>| {
+            v.drop_with_alloc_elems(alloc);
+        });
         for node in self.out_nodes.iter() {
             if node.kind == VirtualNodeKind::File {
-                written.push(Written {
-                    path: String::from_str(node.path.as_str()),
-                    bytes: Some(Vec::from_slice(node.bytes.as_slice())),
-                });
+                written.try_reserve(1)?;
+                let path = LinearGuard::new(String::try_from_str(node.path.as_str())?, move |s: String| s.drop_with(alloc));
+                let bytes = Vec::try_from_slice(node.bytes.as_slice())?;
+                written.push(Written { path: LinearGuard::dismiss(path), bytes: Some(bytes) });
             }
         }
-        written
+        Ok(LinearGuard::dismiss(written))
     }
 
     /// Canonical BLAKE3 digest over all files currently written under `/out`.
@@ -1953,14 +1975,15 @@ impl<'a> DeterministicSentry<'a> {
             return Err(SentryErrno::EINVAL);
         }
         let target = usize::from(len);
-        let mut out = GuardedVec::with_capacity(target);
+        let mut out = GuardedVec::with_capacity(target).map_err(|_| SentryErrno::ENOSPC)?;
         while out.len() < target {
             let ctr = self.prng_counter;
             self.prng_counter = ctr.checked_add(1).ok_or(SentryErrno::ENOSPC)?;
             let block = ContentId::keyed_of(&self.step_key.0, PRNG_DOMAIN, &ctr.to_le_bytes());
             let need = target - out.len();
             let take = need.min(block.0.len());
-            out.extend_from_slice(block.0.get(..take).ok_or(SentryErrno::EINVAL)?);
+            out.try_extend_from_slice(block.0.get(..take).ok_or(SentryErrno::EINVAL)?)
+                .map_err(|_| SentryErrno::ENOSPC)?;
         }
         Ok(out)
     }
@@ -2107,8 +2130,8 @@ impl<'a> DeterministicSentry<'a> {
             return TrapReply::Errno(SentryErrno::ENOSPC);
         }
         if !data.is_empty() {
-            if end > node.bytes.len() {
-                node.bytes.resize(end, 0);
+            if end > node.bytes.len() && node.bytes.resize(end, 0).is_err() {
+                return TrapReply::Errno(SentryErrno::ENOSPC);
             }
             let Some(dst) = node.bytes.as_mut_slice().get_mut(start..end) else {
                 return TrapReply::Errno(SentryErrno::ENOSPC);
@@ -2126,8 +2149,10 @@ impl<'a> DeterministicSentry<'a> {
         let Some(idx) = self.open_fds.iter().position(|entry| entry.fd == fd) else {
             return TrapReply::Errno(SentryErrno::EBADF);
         };
-        let _ = self.open_fds.remove_shift(idx);
-        TrapReply::Closed
+        match self.open_fds.remove_shift(idx) {
+            Some(_) => TrapReply::Closed,
+            None => TrapReply::Errno(SentryErrno::EBADF),
+        }
     }
 
     fn handle_stat(&mut self, raw_path: &str) -> TrapReply<'a> using alloc: Alloc<'a> {
@@ -2412,6 +2437,7 @@ impl<'a> DeterministicSentry<'a> {
             return Err(SentryErrno::ENOSPC);
         }
 
+        nodes.try_reserve(missing).map_err(|_| SentryErrno::ENOSPC)?;
         // Preserve the original inode order (immediate parent first, leaf last).
         let base = self.next_ephemeral_inode;
         let count = u64::try_from(missing).map_err(|_| SentryErrno::ENOSPC)?;
@@ -2426,7 +2452,8 @@ impl<'a> DeterministicSentry<'a> {
                 next_dir += 1;
                 (VirtualNodeKind::Dir, dir, GuardedVec::new())
             };
-            nodes.insert_shift(at, VfsNode { path: GuardedString::from_str(path), kind, inode: ino, bytes });
+            nodes.insert_shift(at, VfsNode { path: GuardedString::from_str(path), kind, inode: ino, bytes })
+                .map_err(|_| SentryErrno::ENOSPC)?;
         }
         Ok((inode, u64::try_from(data.len()).unwrap_or(u64::MAX)))
     }
@@ -2480,19 +2507,6 @@ fn finalize_mount_nodes<'a>(
         nodes.push(VfsNode { path, kind, inode, bytes });
     }
     Ok((nodes, next_inode))
-}
-
-fn clone_vfs_nodes<'a>(src: &[VfsNode<'a>]) -> GuardedVec<'a, VfsNode<'a>> using alloc: Alloc<'a> {
-    let mut out = GuardedVec::with_capacity(src.len());
-    for node in src {
-        out.push(VfsNode {
-            path: GuardedString::from_str(node.path.as_str()),
-            kind: node.kind,
-            inode: node.inode,
-            bytes: GuardedVec::from_slice(node.bytes.as_slice()),
-        });
-    }
-    out
 }
 
 fn direct_child_name<'p>(dir_path: &str, candidate: &'p str) -> Option<&'p str> {

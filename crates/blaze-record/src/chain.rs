@@ -8,7 +8,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_ids::ContentId;
-use blaze_own::{Erased, cap::Vec};
+use blaze_own::{AllocFailure, Erased, cap::Vec};
 
 use crate::{
     keys::{AnswerKey, Digest, Slot, list_key},
@@ -195,6 +195,8 @@ impl fmt::Display for Doing {
 /// Why a lookup or a filing stopped. Never a miss: a miss is [`Found::Miss`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E> {
+    /// The filing could not reserve a slot in its placement table.
+    Placement { at: Slot, why: AllocFailure },
     /// The store could not read, or would not keep, the value under `key`.
     Store { doing: Doing, key: ContentId, error: E },
     /// The slot `at` of the base's chain holds what is no read-list of that base.
@@ -206,6 +208,9 @@ pub enum Error<E> {
 impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Placement { at, why } => {
+                write!(f, "remembering generation {} slot {}: {why}", at.generation, at.n)
+            }
             Error::Store { doing, key, error } => write!(f, "{doing} under {key:x}: {error}"),
             Error::List { at, why } => {
                 write!(f, "generation {} slot {} of the chain holds {why}", at.generation, at.n)
@@ -490,11 +495,13 @@ impl<'a, A: Allocator> Filing<'a, A> {
         self
     }
 
-    fn remember(&mut self, at: Slot, list: &'a [u8]) {
+    fn remember<E>(&mut self, at: Slot, list: &'a [u8]) -> Result<(), Error<E>> {
         if !self.forgetful {
-            // alloc: one entry a list placed, for the length of one base's flush
-            with alloc = self.alloc.handle() { self.placed.push((at, list)); }
+            with alloc = self.alloc.handle() {
+                self.placed.try_push((at, list)).map_err(|error| Error::Placement { at, why: error.why })?;
+            }
         }
+        Ok(())
     }
 
     fn placed_at(&self, at: Slot) -> Option<&'a [u8]> {
@@ -566,7 +573,7 @@ impl<'a, A: Allocator> Filing<'a, A> {
             let key = list_key(&self.base, at);
             match occupied(store, &self.base, at, &key, || {})? {
                 Some(held) if S::bytes(&held) == list => {
-                    self.remember(at, list);
+                    self.remember(at, list)?;
                     return Ok(Some(Placed::Kept(at)));
                 }
                 Some(_) => continue,
@@ -577,14 +584,20 @@ impl<'a, A: Allocator> Filing<'a, A> {
             }
             // A bad write would permanently poison this write-once chain.
             ListRef::open(list, &self.base).map_err(|why| Error::List { at, why })?;
+            // A successful put cannot be undone. Reserve its placement before publishing.
+            if !self.forgetful {
+                with alloc = self.alloc.handle() {
+                    self.placed.try_reserve(1).map_err(|why| Error::Placement { at, why })?;
+                }
+            }
             match store.put(Kind::List, key, list) {
                 Ok(()) => {
-                    self.remember(at, list);
+                    self.remember(at, list)?;
                     return Ok(Some(Placed::Written(at)));
                 }
                 Err(error) => match occupied(store, &self.base, at, &key, || {})? {
                     Some(held) if S::bytes(&held) == list => {
-                        self.remember(at, list);
+                        self.remember(at, list)?;
                         return Ok(Some(Placed::Kept(at)));
                     }
                     Some(_) => continue,

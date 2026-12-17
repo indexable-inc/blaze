@@ -23,9 +23,8 @@
 //! `DW_EH_PE_datarel | DW_EH_PE_sdata4`, then the binary search table of (initial location, FDE
 //! address) pairs, both relative to the header's start, sorted by initial location.
 //!
-//! The writers append to a byte sink. The caller reserves [`unwind_info_len`] or
-//! [`eh_frame_hdr_len`] bytes first (with `try_reserve`, as `layout::lay` does), so an
-//! allocation failure is the caller's typed error, not a panic here.
+//! The byte writers reserve space fallibly in a caller-owned buffer. Callers with a
+//! different sink can measure it with [`unwind_info_len`] and use [`write_unwind_info`].
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -40,7 +39,7 @@
 #[cfg(test)]
 extern crate std;
 
-use blaze_own::{Alloc, Int, blaze_int::idx, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, Int, blaze_int::idx, cap::Vec};
 
 /// One function's unwind row, at image-relative addresses (base 0 is the image's header).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,18 +188,38 @@ pub fn unwind_info_len(rows: &[Row]) -> Result<usize, UnwindInfoError> {
     shape(rows)?.len()
 }
 
-/// Appends Mach-O `__unwind_info` for `rows` (sorted by start, not overlapping) to `out`. A row's
-/// personality and LSDA bits are set here from its `personality` and `lsda`; the rest of its
-/// encoding is kept as given.
-pub fn unwind_info(rows: &[Row], out: &mut impl Extend<u8>) -> Result<(), UnwindInfoError> {
-    write_unwind_info(rows, |word| out.extend(word.to_le_bytes()))
+/// Failure before committing a Mach-O index to a byte buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppendError {
+    Index(UnwindInfoError),
+    Allocation(AllocFailure),
 }
 
-/// Emits the same index one word at a time, allowing the caller to provide the
-/// allocation capability when appending each little-endian word.
-pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
+/// Append Mach-O `__unwind_info` to a buffer owned by `alloc`. On error the
+/// caller's original bytes are unchanged.
+pub fn unwind_info(rows: &[Row], out: &mut Vec<u8>, alloc: Alloc<'_>) -> Result<(), AppendError> {
+    let s = shape(rows).map_err(AppendError::Index)?;
+    let len = s.len().map_err(AppendError::Index)?;
+    let start = out.len();
+    with alloc = alloc {
+        out.try_reserve(len).map_err(AppendError::Allocation)?;
+        if let Err(error) = emit_index(rows, s, |word| out.extend_from_slice(&word.to_le_bytes())) {
+            out.truncate(start);
+            return Err(AppendError::Index(error));
+        }
+    }
+    Ok(())
+}
+
+/// Emit the same index one word at a time. The caller supplies the sink for
+/// each little-endian word.
+pub fn write_unwind_info(rows: &[Row], put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
     let s = shape(rows)?;
     s.len()?; // All page and LSDA offsets below fit both usize and u32.
+    emit_index(rows, s, put32)
+}
+
+fn emit_index(rows: &[Row], s: Shape, mut put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
     let pages = s.pages();
     let lsda_base = s.lsda_base();
     let pages_base = s.pages_base();
@@ -636,6 +655,20 @@ mod tests {
             assert_eq!(write_unwind_info(&rows[..n], |_| bytes += 4), Ok(()));
             assert_eq!(bytes, len);
         }
+    }
+
+    #[test]
+    fn index_refusal_preserves_the_prefix() {
+        let failing = blaze_own::Erased::new(blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 1));
+        let alloc = failing.handle();
+        let mut out = blaze_own::LinearGuard::new(Vec::new(), |v| blaze_own::DropWith::drop_with(v, alloc));
+        assert_eq!(super::unwind_info(&[], &mut out, alloc), Ok(()));
+        let mut prefix = [0u8; 40];
+        prefix.copy_from_slice(out.as_slice());
+        assert!(matches!(super::unwind_info(&[ROW], &mut out, alloc), Err(super::AppendError::Allocation(_))));
+        assert_eq!(out.as_slice(), prefix.as_slice());
+        assert!(matches!(super::unwind_info(&[ROW, ROW], &mut out, alloc), Err(super::AppendError::Index(_))));
+        assert_eq!(out.as_slice(), prefix.as_slice());
     }
 
     #[test]

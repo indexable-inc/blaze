@@ -343,6 +343,7 @@ impl Event {
         bytes: u64,
         caller_frames: [u64; 3],
     ) -> Event {
+        let [c, d, e] = caller_frames;
         let kind = match op {
             AllocOp::Free | AllocOp::RustDealloc => EventKind::Free.tag(),
             AllocOp::Malloc
@@ -363,9 +364,9 @@ impl Event {
             ts_ns,
             a: ptr,
             b: bytes,
-            c: caller_frames[0],
-            d: caller_frames[1],
-            e: caller_frames[2],
+            c,
+            d,
+            e,
         }
     }
 
@@ -424,6 +425,7 @@ impl Event {
         parent_thread: u32,
         spawn_frames: [u64; 3],
     ) -> Event {
+        let [c, d, e] = spawn_frames;
         Event {
             kind: EventKind::ThreadBirth.tag(),
             flags: 0,
@@ -434,9 +436,9 @@ impl Event {
             ts_ns,
             a: blaze_own::blaze_int::Cast::<u32, u64>::widen(parent_thread),
             b: 0,
-            c: spawn_frames[0],
-            d: spawn_frames[1],
-            e: spawn_frames[2],
+            c,
+            d,
+            e,
         }
     }
 

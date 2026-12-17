@@ -177,7 +177,7 @@ fn draw_request(tape: &Tape) -> SpawnRequest {
 
 fn encoded_request(request: &SpawnRequest) -> GuardedVec<'static, u8> {
     let mut out = GuardedVec::new_in(g());
-    request.encode(&mut out);
+    request.encode(&mut out).expect("encode request");
     out
 }
 
@@ -396,7 +396,7 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
         }));
         if let Some(row) = seen.first() {
             with alloc = g() {
-                let copy = row.clone_in();
+                let copy = row.with_path(String::from_str(row.path()));
                 seen.push(copy);
             }
         }
@@ -407,7 +407,7 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
             bytes: file.bytes.as_ref().map(|bytes| with alloc = g() { bytes.clone_in() }),
         }));
         tape.shuffle(&mut written_shuffled, "written order");
-        let mut seen_shuffled = list(seen.iter().map(|row| with alloc = g() { row.clone_in() }));
+        let mut seen_shuffled = list(seen.iter().map(|row| with alloc = g() { row.with_path(String::from_str(row.path())) }));
         tape.shuffle(&mut seen_shuffled, "seen order");
         // Two rows of one path and kind with different digests are refused; the drawn rows can
         // hold such a pair, and then both orders must refuse it alike.
@@ -531,6 +531,36 @@ fn intermediate_symlink_is_resolved_before_parent_component() {
 }
 
 #[test]
+fn refused_page_allocation_and_cow_keep_the_live_snapshot() {
+    use crate::elf64::LINUX_PAGE_SIZE;
+    use crate::linux_abi::{ENOMEM, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    use crate::linux_vm::GuestAddressSpace;
+
+    let failures = blaze_own::testing::FailAt::never(blaze_own::testing::Counting::new(g()));
+    let erased = blaze_own::Erased::new(&failures);
+    {
+        let mut vm = GuestAddressSpace::new(erased.handle());
+        let page = LINUX_PAGE_SIZE;
+        vm.map_region(page, page, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, "data")
+            .expect("map page");
+        failures.fail_at(failures.seen());
+        assert_eq!(vm.write_u32(page, 7), Err(ENOMEM));
+        assert_eq!(vm.resident_pages(), 0);
+        vm.write_u32(page, 7).expect("seed frame");
+        let snapshot = vm.clone();
+        failures.fail_at(failures.seen());
+        assert_eq!(vm.write_u32(page, 8), Err(ENOMEM));
+        assert_eq!(vm.read_u32(page), Ok(7));
+        assert_eq!(vm.cow_splits, 0);
+        vm.write_u32(page, 9).expect("retry COW");
+        assert_eq!(vm.cow_splits, 1);
+        assert_eq!(vm.read_u32(page), Ok(9));
+        assert_eq!(snapshot.read_u32(page), Ok(7));
+    }
+    failures.inner().assert_empty();
+}
+
+#[test]
 fn failed_cross_page_write_preserves_the_first_page() {
     use crate::elf64::LINUX_PAGE_SIZE;
     use crate::linux_abi::{EFAULT, ENOMEM, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
@@ -613,6 +643,7 @@ fn initial_stack_refuses_embedded_nuls_and_underflow() {
         envp: &["LANG=C"],
     };
     let (sp, bytes) = with alloc = g() { build_initial_stack(&params) }.expect("valid stack");
+    let bytes = bytes.as_slice();
     assert_eq!(sp & 15, 0);
     assert_eq!(params.stack_top - sp, u64::try_from(bytes.len()).expect("stack length fits"));
     assert_eq!(&bytes[..8], &2u64.to_le_bytes());

@@ -2,19 +2,66 @@
 //! single call. Elements must have ordinary drop glue (including other guards).
 use core::fmt;
 
-use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{String, Vec, VecDeque};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 // The callback accepts *any* allocator lifetime so the guard is covariant
 // in the allocator borrow. Only the original grant is ever installed.
-type Guard<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+pub(crate) type Guard<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
 
-fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guard<'a, T> {
+pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guard<'a, T> {
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
     let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
     LinearGuard::new((value, alloc), cleanup)
+}
+
+/// Snapshot-owned stdin, pipe or socket bytes. A snapshot may outlive its source.
+pub(crate) struct ByteQueue<'a>(Guard<'a, VecDeque<u8>>);
+
+impl<'a> ByteQueue<'a> {
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self(guard(VecDeque::new(), alloc))
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        // The exact size hint reserves the complete batch before writing the first byte.
+        with alloc = self.0.1 { self.0.0.try_extend(bytes.iter().copied()) }
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<u8> {
+        self.0.0.pop_front()
+    }
+}
+
+impl core::ops::Deref for ByteQueue<'_> {
+    type Target = VecDeque<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.0
+    }
+}
+
+impl Clone for ByteQueue<'_> {
+    fn clone(&self) -> Self {
+        let alloc = self.0.1;
+        let mut copy = Self::new_in(alloc);
+        with alloc = alloc { copy.0.0.extend(self.iter().copied()) }
+        copy
+    }
+}
+
+impl fmt::Debug for ByteQueue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum InsertError {
+    OutOfBounds { index: usize, len: usize },
+    Allocation(AllocFailure),
 }
 
 /// An owned sequence. Only the slice is exposed, keeping storage paired with its grant.
@@ -30,12 +77,12 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     /// Reserve at most 1 MiB up front. Grow beyond that only as elements arrive.
-    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
+    pub fn with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         let limit = (1usize << 20) / core::mem::size_of::<T>().max(1);
-        Self(guard(Vec::with_capacity(capacity.min(limit)), alloc))
+        Ok(Self(guard(Vec::try_with_capacity(capacity.min(limit))?, alloc)))
     }
 
-    pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
+    pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
         with alloc = alloc { Self::with_capacity(capacity) }
     }
 
@@ -73,7 +120,11 @@ impl<'a, T> GuardedVec<'a, T> {
 
     // Leave element parameters unmarked so Blaze rejects raw linear values.
     // Teardown runs ordinary element drops and only frees the outer buffer.
-    pub fn push(&mut self, value: T) {
+    pub fn try_push(&mut self, value: T) -> Result<(), blaze_own::Refused<T>> {
+        with alloc = self.alloc() { self.0.0.try_push(value) }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
         with alloc = self.alloc() { self.0.0.push(value) }
     }
 
@@ -81,12 +132,25 @@ impl<'a, T> GuardedVec<'a, T> {
         self.0.0.pop()
     }
 
-    pub fn insert_shift(&mut self, index: usize, value: T) {
-        with alloc = self.alloc() { self.0.0.insert_shift(index, value) }
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc() { self.0.0.try_reserve(additional) }
     }
 
-    pub fn remove_shift(&mut self, index: usize) -> T {
-        self.0.0.remove_shift(index)
+    pub fn insert_shift(&mut self, index: usize, value: T) -> Result<(), InsertError> {
+        if index > self.len() {
+            return Err(InsertError::OutOfBounds { index, len: self.len() });
+        }
+        let result = with alloc = self.alloc() { self.0.0.try_insert_shift(index, value) };
+        result.map_err(|refused| InsertError::Allocation(refused.why))
+    }
+
+    pub fn remove_shift(&mut self, index: usize) -> Option<T> {
+        self.get(index)?;
+        Some(self.0.0.remove_shift(index))
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.0.truncate(len);
     }
 
     pub fn clear(&mut self) {
@@ -109,7 +173,7 @@ impl<'a, T> GuardedVec<'a, T> {
                 }
             }
         }
-        self.0.0.truncate(kept);
+        self.truncate(kept);
     }
 
     pub fn dedup(&mut self)
@@ -121,39 +185,32 @@ impl<'a, T> GuardedVec<'a, T> {
 }
 
 impl<'a, T: Clone> GuardedVec<'a, T> {
-    pub fn from_slice(values: &[T]) -> Self using alloc: Alloc<'a> {
+    pub fn try_from_slice(values: &[T]) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        Ok(Self(guard(Vec::try_from_slice(values)?, alloc)))
+    }
+
+    pub(crate) fn from_slice(values: &[T]) -> Self using alloc: Alloc<'a> {
         Self(guard(Vec::from_slice(values), alloc))
     }
 
-    pub fn from_slice_in(values: &[T], alloc: Alloc<'a>) -> Self {
+    pub(crate) fn from_slice_in(values: &[T], alloc: Alloc<'a>) -> Self {
         with alloc = alloc { Self::from_slice(values) }
     }
 
-    pub fn from_elem(value: T, len: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::from_elem(value, len), alloc))
+    pub fn from_elem(value: T, len: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        Ok(Self(guard(Vec::try_from_elem(value, len)?, alloc)))
     }
 
-    pub fn extend_from_slice(&mut self, values: &[T]) {
+    pub fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), AllocFailure> {
+        with alloc = self.alloc() { self.0.0.try_extend_from_slice(values) }
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, values: &[T]) {
         with alloc = self.alloc() { self.0.0.extend_from_slice(values) }
     }
 
-    pub fn resize(&mut self, len: usize, value: T) {
-        with alloc = self.alloc() { self.0.0.resize(len, value) }
-    }
-}
-
-/// As with slices, callers must supply an in-bounds index. Use `get` for guest offsets.
-impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for GuardedVec<'_, T> {
-    type Output = I::Output;
-
-    fn index(&self, index: I) -> &Self::Output {
-        core::ops::Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for GuardedVec<'_, T> {
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        core::ops::IndexMut::index_mut(self.as_mut_slice(), index)
+    pub fn resize(&mut self, len: usize, value: T) -> Result<(), AllocFailure> {
+        with alloc = self.alloc() { self.0.0.try_resize(len, value) }
     }
 }
 
@@ -224,11 +281,15 @@ impl<'a> GuardedString<'a> {
         with alloc = alloc { Self::new() }
     }
 
-    pub fn from_str(text: &str) -> Self using alloc: Alloc<'a> {
+    pub fn try_from_str(text: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        Ok(Self(guard(String::try_from_str(text)?, alloc)))
+    }
+
+    pub(crate) fn from_str(text: &str) -> Self using alloc: Alloc<'a> {
         Self(guard(String::from_str(text), alloc))
     }
 
-    pub fn from_str_in(text: &str, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn from_str_in(text: &str, alloc: Alloc<'a>) -> Self {
         with alloc = alloc { Self::from_str(text) }
     }
 
@@ -248,11 +309,19 @@ impl<'a> GuardedString<'a> {
         self.as_str().is_empty()
     }
 
-    pub fn push_str(&mut self, text: &str) {
+    pub fn try_push_str(&mut self, text: &str) -> Result<(), AllocFailure> {
+        with alloc = self.0.1 { self.0.0.try_push_str(text) }
+    }
+
+    pub fn try_push(&mut self, ch: char) -> Result<(), AllocFailure> {
+        with alloc = self.0.1 { self.0.0.try_push(ch) }
+    }
+
+    pub(crate) fn push_str(&mut self, text: &str) {
         with alloc = self.0.1 { self.0.0.push_str(text) }
     }
 
-    pub fn push(&mut self, ch: char) {
+    pub(crate) fn push(&mut self, ch: char) {
         with alloc = self.0.1 { self.0.0.push(ch) }
     }
 }
@@ -273,8 +342,7 @@ impl Eq for GuardedString<'_> {}
 
 impl fmt::Write for GuardedString<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_str(text);
-        Ok(())
+        self.try_push_str(text).map_err(|_| fmt::Error)
     }
 }
 
@@ -306,6 +374,26 @@ impl Ord for GuardedString<'_> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.as_str().cmp(other.as_str())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_indices_and_refused_growth_leave_rows_unchanged() {
+    let heap = blaze_own::testing::heap().alloc();
+    let failures = blaze_own::testing::FailAt::never(blaze_own::testing::Counting::new(heap));
+    let erased = blaze_own::Erased::new(&failures);
+    {
+        let mut rows = GuardedVec::new_in(erased.handle());
+        assert!(matches!(rows.insert_shift(1, 9u8), Err(InsertError::OutOfBounds { .. })));
+        assert_eq!(rows.remove_shift(0), None);
+        failures.fail_at(failures.seen());
+        assert!(matches!(rows.insert_shift(0, 8), Err(InsertError::Allocation(_))));
+        rows.insert_shift(0, 7).expect("insert after refusal");
+        assert!(rows.resize(usize::MAX, 0).is_err());
+        assert_eq!(rows.as_slice(), &[7]);
+        assert_eq!(rows.remove_shift(0), Some(7));
+    }
+    failures.inner().assert_empty();
 }
 
 #[cfg(test)]

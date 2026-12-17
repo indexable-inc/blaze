@@ -177,7 +177,17 @@ fn bzrl01_roundtrip_all_variants_and_sealed_trailer() {
     let table = format_events_tab::<4096>(&verified, EventSeq::ZERO, None, 16).expect("events tab");
     assert!(!table.is_truncated());
     assert!(table.as_str().contains("[[seq kind detail payload_bytes chain_prefix];"));
+    assert!(table.as_str().contains("\"head=0x737465702d626163\""));
     assert!(table.as_str().contains("PanicMarker"));
+}
+
+#[test]
+fn bundle_signing_message_preserves_wire_order() {
+    let msg = crate::bundle_signing_message(&[0xaa; 32], &[0xbb; 32], 0x0102_0304_0506_0708);
+    assert!(msg.starts_with(b"blaze-replay-bundle-v01\0"));
+    assert_eq!(msg.get(24..56), Some([0xaa; 32].as_slice()));
+    assert_eq!(msg.get(56..88), Some([0xbb; 32].as_slice()));
+    assert!(msg.ends_with(&[8, 7, 6, 5, 4, 3, 2, 1]));
 }
 
 #[test]

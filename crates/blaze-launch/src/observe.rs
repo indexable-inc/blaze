@@ -503,13 +503,13 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
 #[cfg(test)]
 mod invalidate_tests {
     use super::*;
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{DropWith, LinearGuard};
 
     #[test]
     fn undeclared_reads_are_lazy_and_unrepresentable_writes_do_nothing() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut obs = Observe::new(1, alloc);
-        let mut writes: Vec<ObserveWrite, Alloc<'static>> = Vec::new_in(alloc);
+        let mut writes = LinearGuard::new(Vec::<ObserveWrite>::new(), |v| v.drop_with(alloc));
         let invalid = Slot(u32::MAX);
         assert_eq!(obs.word(Slot(1)), Slotword::Lazy);
         assert_eq!(obs.body(invalid), None);
@@ -517,12 +517,12 @@ mod invalidate_tests {
         assert_eq!(obs.optimized_body(invalid), None);
         assert_eq!(obs.observed(invalid), None);
         assert!(!obs.is_deoptimized(invalid));
-        obs.publish(Slot(0), 0x1000, &mut writes);
+        obs.publish(Slot(0), 0x1000, &mut (&mut *writes, alloc));
         writes.clear();
-        obs.publish(invalid, 0x2000, &mut writes);
-        obs.route_via_gate(invalid, 0x3000, &mut writes);
-        obs.publish_optimized(invalid, 0x4000, &[], &mut writes);
-        obs.publish_optimized(Slot(0), 0x5000, &[Slot(1), invalid], &mut writes);
+        obs.publish(invalid, 0x2000, &mut (&mut *writes, alloc));
+        obs.route_via_gate(invalid, 0x3000, &mut (&mut *writes, alloc));
+        obs.publish_optimized(invalid, 0x4000, &[], &mut (&mut *writes, alloc));
+        obs.publish_optimized(Slot(0), 0x5000, &[Slot(1), invalid], &mut (&mut *writes, alloc));
         assert!(writes.is_empty());
         assert_eq!(obs.len(), 1);
         assert_eq!(obs.body(Slot(0)), Some(0x1000));
@@ -531,24 +531,24 @@ mod invalidate_tests {
 
     #[test]
     fn invalidate_inliners_retreats_only_callers_that_inlined_edited_callee() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut obs = Observe::new(4, alloc);
-        let mut writes: Vec<ObserveWrite, Alloc<'static>> = Vec::new_in(alloc);
+        let mut writes = LinearGuard::new(Vec::<ObserveWrite>::new(), |v| v.drop_with(alloc));
 
         // Publish fast bodies for callee (slot 1), caller_a (slot 2), caller_b (slot 3).
-        obs.publish(Slot(1), 0x1000, &mut writes);
-        obs.publish(Slot(2), 0x2000, &mut writes);
-        obs.publish(Slot(3), 0x3000, &mut writes);
+        obs.publish(Slot(1), 0x1000, &mut (&mut *writes, alloc));
+        obs.publish(Slot(2), 0x2000, &mut (&mut *writes, alloc));
+        obs.publish(Slot(3), 0x3000, &mut (&mut *writes, alloc));
         // Promote caller_a (inlined callee 1) and caller_b (inlined nothing).
-        obs.publish_optimized(Slot(2), 0x2100, &[Slot(1)], &mut writes);
-        obs.publish_optimized(Slot(3), 0x3100, &[], &mut writes);
+        obs.publish_optimized(Slot(2), 0x2100, &[Slot(1)], &mut (&mut *writes, alloc));
+        obs.publish_optimized(Slot(3), 0x3100, &[], &mut (&mut *writes, alloc));
         assert_eq!(obs.body(Slot(2)), Some(0x2100));
         assert_eq!(obs.body(Slot(3)), Some(0x3100));
 
         // Hot-patch callee 1 -> 0x1200 and invalidate inliners.
         writes.clear();
-        obs.publish(Slot(1), 0x1200, &mut writes);
-        let retreated = obs.invalidate_inliners(Slot(1), &mut writes);
+        obs.publish(Slot(1), 0x1200, &mut (&mut *writes, alloc));
+        let retreated = obs.invalidate_inliners(Slot(1), &mut (&mut *writes, alloc));
         assert_eq!(retreated, 1);
         assert_eq!(obs.body(Slot(1)), Some(0x1200));
         assert_eq!(obs.body(Slot(2)), Some(0x2000), "caller_a must retreat to fast body");

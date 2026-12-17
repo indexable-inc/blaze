@@ -1,6 +1,6 @@
 {
   "crate": "blaze-launch",
-  "status": "clean",
+  "status": "dirty",
   "wave": 2,
   "last_pr": 4181,
   "fixed": [
@@ -163,9 +163,44 @@
       "summary": "Audit the exported test entry macro and launch errors.",
       "mechanism": "Tests in src/tests/run_wire.rs and blaze-launcher/src/unix.rs use the two-argument blaze_test_entry! form with a caller-supplied reporter. Both forms resolve std::panic in the caller. Only the single-argument form emits unsafe guest FFI calls. Keeping these in the exported macro preserves the non-test no_std and forbid(unsafe_code) constraints. Public wire errors stay unchanged.",
       "files": []
+    },
+    {
+      "lane": "H406",
+      "severity": "P1",
+      "summary": "Report launch table allocation failures before publication and remove runtime indexing from heat, telemetry, register and record ID reads.",
+      "mechanism": "Stage, commit, thread registration and frame reports use fallible growth. Build retirement lists while the edit is still staged and reserve the batch before emitting writes. Exercise all three retirement allocation refusals and retry. Destructure fixed arrays and exact heat rows. Use guarded cap::Vec sinks in observation and placement tests.",
+      "files": [
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/telemetry.rs",
+        "crates/blaze-launch/src/tests.rs",
+        "crates/blaze-launch/src/wire/fault.rs",
+        "crates/blaze-launch/src/wire/tier_up.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H406 retained TierUpUp::encode, TierUpDown::encode and the blaze_own::Vec implementations of sink::Bytes and sink::Items. Port callers to encode_into and capability buffers before removing them.",
+      "files": [
+        "crates/blaze-launch/src/wire/tier_up.rs",
+        "crates/blaze-launch/src/sink.rs"
+      ],
+      "blocked_by": "crates/blaze-cli/src/own_process.rs calls TierUpUp::encode in encode_tier_up and TierUpDown::encode in append_tier_up_ready and append_tier_up_skip. crates/blaze-ladder/tests/witness_generics.rs calls TierUpDown::encode for Enable and Ready and passes legacy wire and action buffers to Bytes and Items. crates/blaze-launch-rt/src/run_mode/in_process.rs passes a legacy buffer from recv_into to recv_into_sink."
+    },
+    {
+      "severity": "P1",
+      "summary": "H406 retained infallible observation growth and output sink contracts. A refusing allocator can panic in slot or inline table growth or a caller-owned sink.",
+      "files": [
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/sink.rs"
+      ],
+      "blocked_by": "crates/blaze-launch-rt/src/run_mode.rs uses Observe::new, publish, publish_optimized and route_via_gate and implements Items::push. These observation APIs reach planted and ensure_slots. Port the driver to propagate failures before changing these signatures. Output sinks also reach crates/blaze-launch-rt/src/drive.rs, crates/blaze-launch-rt/src/run_mode/in_process.rs and crates/blaze-ladder/tests/witness_generics.rs."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -180,6 +215,7 @@
     "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-cbor, blaze-leb128, blaze-hex, blaze-blake3 or blaze-sim. Replaced one div_ceil, five next_multiple_of, three is_none_or and two is_multiple_of calls. No requested Stage-0 constructs remain. No builds or tests ran.",
     "H289 static audit. Verified deterministic CBOR with BE u32 length up to 16 MiB, patch 3, run 7, tier-up 4, hot-patch reply 1 and BT\\x01 tags 0/1/2 with BE u16 payload up to 4096. Checked launch-rt heat (16384 LE u32 pairs) against CLI BPG1 in BPG3 (12-byte header, 104-byte contexts), bztelem1 v2 (64-byte events, alignment 8), blazeimg v1 and record layout 1 tags 0..14 distinct from tier bzcode10 (104-byte header, 19 sections aligned to 8). BZBA01\\0\\0 v1 uses 80-byte header, 112-byte rows, 8-byte alignment, native kinds 0..2, eager bit 0, 64 natives, 512 MiB image and 256 MiB native budget. Entry flags use bits 3..5. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
-    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private launch, observation, image and placement tables and replace silent casts. No compilation, lint execution or tests ran."
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private launch, observation, image and placement tables and replace silent casts. No compilation, lint execution or tests ran.",
+    "H406 source review only. Image fields use alloc::vec::Vec and alloc::string::String. Batch::drop releases both capability lists on refusal, and the launch owner releases reserved capacity. The private placement interner takes an explicit Alloc from pool and its inline test, binding it locally for growth. No public signature changed. No compilation or tests ran."
   ]
 }

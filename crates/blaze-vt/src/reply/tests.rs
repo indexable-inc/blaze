@@ -5,21 +5,18 @@
 
 use alloc::vec::Vec as StdVec;
 
-use blaze_own::{Alloc, Erased, Inline, Vec, testing};
+use blaze_own::{DropWith, Erased, Inline, LinearGuard, testing};
 
 use super::*;
 use crate::dcs::{DcsCommand, DcsHandler, DcsOpts};
 use crate::parser::Dcs;
 use crate::style::{Flags, Rgb, Style};
 
-fn buf() -> Vec<u8, Alloc<'static>> {
-    Vec::new_in(testing::heap().alloc())
-}
-
 /// The bytes one encoder call appends.
 fn bytes(f: impl FnOnce(Out<'_, '_>) -> Result<(), AllocFailure>) -> StdVec<u8> {
-    let mut out = buf();
-    f(&mut out).expect("the test heap grants");
+    let alloc = testing::heap().alloc();
+    let mut out = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    f(Out::new(&mut out, alloc)).expect("the test heap grants");
     out.as_slice().to_vec()
 }
 
@@ -555,12 +552,16 @@ fn osc_color_query_responses() {
         }),
         b"\x1b]4;2;rgb:1212/3434/5656\x1b\\",
     );
-    let mut out = buf();
-    osc_color(&mut out, OscColor::Foreground, c(1, 2, 3), RgbFormat::Bits16, Terminator::St)
-        .unwrap();
-    osc_color(&mut out, OscColor::Background, c(4, 5, 6), RgbFormat::Bits16, Terminator::St)
-        .unwrap();
-    osc_color(&mut out, OscColor::Cursor, c(7, 8, 9), RgbFormat::Bits16, Terminator::St).unwrap();
+    let alloc = testing::heap().alloc();
+    let mut out = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    for (key, color) in [
+        (OscColor::Foreground, c(1, 2, 3)),
+        (OscColor::Background, c(4, 5, 6)),
+        (OscColor::Cursor, c(7, 8, 9)),
+    ] {
+        osc_color(Out::new(&mut out, alloc), key, color, RgbFormat::Bits16, Terminator::St)
+            .unwrap();
+    }
     eq(
         out.as_slice(),
         b"\x1b]10;rgb:0101/0202/0303\x1b\\\x1b]11;rgb:0404/0505/0606\x1b\\\x1b]12;rgb:0707/0808/0909\x1b\\",
@@ -738,7 +739,8 @@ fn a_refused_reply_leaves_the_buffer_as_it_was() {
     blaze_sim::check(blaze_sim::Config::cases(300), |tape| {
         let inline = Inline::<256>::new();
         let erased = Erased::new(&inline);
-        let mut out = Vec::new_in(erased.handle());
+        let alloc = erased.handle();
+        let mut out = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let style = with(|s| {
             s.flags.bold = tape.coin("bold");
             s.fg = Color::Rgb(Rgb { r: 255, g: 255, b: 255 });
@@ -749,17 +751,17 @@ fn a_refused_reply_leaves_the_buffer_as_it_was() {
         for _ in 0..tape.int_in(1..=12usize, "replies") {
             let before = out.as_slice().to_vec();
             let r = match tape.int_in(0..=4u8, "which") {
-                0 => title_report(&mut out, &title),
-                1 => decrqss(&mut out, Decrqss::Sgr, &state(&style)),
-                2 => size_report(&mut out, SizeReport::Mode2048, TEST_SIZE),
+                0 => title_report(Out::new(&mut out, alloc), &title),
+                1 => decrqss(Out::new(&mut out, alloc), Decrqss::Sgr, &state(&style)),
+                2 => size_report(Out::new(&mut out, alloc), SizeReport::Mode2048, TEST_SIZE),
                 3 => osc_color(
-                    &mut out,
+                    Out::new(&mut out, alloc),
                     OscColor::Palette(7),
                     Rgb { r: 1, g: 2, b: 3 },
                     RgbFormat::Bits16,
                     Terminator::St,
                 ),
-                _ => xtversion(&mut out, &title),
+                _ => xtversion(Out::new(&mut out, alloc), &title),
             };
             match r {
                 Ok(()) => assert!(out.as_slice().starts_with(&before)),

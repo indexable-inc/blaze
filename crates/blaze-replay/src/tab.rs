@@ -148,15 +148,18 @@ impl<const N: usize> TabBuf<N> {
         }
     }
 
-    pub(crate) fn push_hex_bytes(&mut self, bytes: &[u8]) {
+    fn push_hex_bytes<'a>(&mut self, bytes: impl IntoIterator<Item = &'a u8>) {
         for &b in bytes {
-            let pair = blaze_hex::byte(b);
-            self.push_byte(pair[0]);
-            self.push_byte(pair[1]);
+            if self.truncated {
+                break;
+            }
+            let [hi, lo] = blaze_hex::byte(b);
+            self.push_byte(hi);
+            self.push_byte(lo);
         }
     }
 
-    pub(crate) fn push_hex_literal(&mut self, bytes: &[u8]) {
+    fn push_hex_literal<'a>(&mut self, bytes: impl IntoIterator<Item = &'a u8>) {
         self.push_str("0x[");
         self.push_hex_bytes(bytes);
         self.push_byte(b']');
@@ -295,7 +298,7 @@ pub fn format_events_tab<const N: usize>(
         out.push_str(", ");
         out.push_usize(rec.event.payload_len());
         out.push_str(", ");
-        out.push_hex_literal(&rec.chain_hash[..8]);
+        out.push_hex_literal(rec.chain_hash.iter().take(8));
         out.push_byte(b']');
         emitted += 1;
     }
@@ -348,7 +351,7 @@ pub fn format_timeline_tab<const N: usize>(
         out.push_str(", ");
         out.push_quoted(cp.outcome);
         out.push_str(", ");
-        out.push_hex_literal(&cp.state_digest[..8]);
+        out.push_hex_literal(cp.state_digest.iter().take(8));
         out.push_byte(b']');
     }
     if !checkpoints.is_empty() {
@@ -379,7 +382,7 @@ pub fn format_watch_tab<const N: usize>(expr_name: &str, changes: &[WatchChange]
         out.push_str(", ");
         out.push_i64(change.new_value);
         out.push_str(", ");
-        out.push_hex_literal(&change.state_digest[..8]);
+        out.push_hex_literal(change.state_digest.iter().take(8));
         out.push_byte(b']');
     }
     if !changes.is_empty() {
@@ -398,7 +401,7 @@ fn push_event_detail<const N: usize>(out: &mut TabBuf<N>, ev: &BoundaryEvent<'_>
         }
         BoundaryEvent::RngDraw { bytes } | BoundaryEvent::UserInput { bytes } => {
             out.push_str("\"head=0x");
-            out.push_hex_bytes(bytes.get(..8).unwrap_or(bytes));
+            out.push_hex_bytes(bytes.iter().take(8));
             out.push_byte(b'"');
         }
         BoundaryEvent::NetRecv { conn_id, .. } => {
@@ -420,7 +423,7 @@ fn push_event_detail<const N: usize>(out: &mut TabBuf<N>, ev: &BoundaryEvent<'_>
         }
         BoundaryEvent::FsRead { path_hash, .. } => {
             out.push_str("\"path=0x");
-            out.push_hex_bytes(&path_hash[..8]);
+            out.push_hex_bytes(path_hash.iter().take(8));
             out.push_byte(b'"');
         }
         BoundaryEvent::PanicMarker { msg, .. } => {
