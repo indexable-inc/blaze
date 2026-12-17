@@ -172,7 +172,8 @@ pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<Ve
         },
     };
     with alloc = alloc {
-        let mut out = Vec::try_with_capacity(prefix.len() + rest.len()).map_err(|_| ResolveError::Alloc)?;
+        let len = prefix.len().checked_add(rest.len()).ok_or(ResolveError::Alloc)?;
+        let mut out = Vec::try_with_capacity(len).map_err(|_| ResolveError::Alloc)?;
         out.extend_from_slice(prefix);
         out.extend_from_slice(rest);
         Ok(out)
@@ -312,7 +313,7 @@ fn weak_bind(bind: Bind) -> bool {
 fn merge<'a>(name: &'a [u8], old: Definition<'a>, new: Definition<'a>) -> Result<Definition<'a>, ResolveError<'a>> {
     match (old.strength, new.strength) {
         (Strength::Strong, Strength::Strong) => Err(ResolveError::Duplicate { name, first: old.from, second: new.from }),
-        (Strength::Strong, _) | (Strength::Weak, Strength::Weak | Strength::Common { .. }) => Ok(old),
+        (Strength::Strong | Strength::Weak, Strength::Weak | Strength::Common { .. }) => Ok(old),
         (Strength::Weak, Strength::Strong) | (Strength::Common { .. }, Strength::Strong | Strength::Weak) => Ok(new),
         (Strength::Common { size: a, align_log2: x }, Strength::Common { size: b, align_log2: y }) => {
             let keep = if b > a { new } else { old };
@@ -409,8 +410,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
     /// Rust export and is lazy pulls its member.
     fn drain_queue(&mut self) -> Result<(), ResolveError<'a>> using alloc: Alloc<'_> {
         let mut head = 0;
-        while head < self.queue.len() {
-            let name = self.queue[head];
+        while let Some(&name) = self.queue.get(head) {
             head += 1;
             if self.names.get(&name).is_some_and(|state| state.def.is_some()) || self.rust.contains_key(&name) {
                 continue;
@@ -428,12 +428,14 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let Resolver { platform, inputs, slots, rust, names, groups, queue, plan, .. } = self;
         let Plan { objects, dropped, .. } = plan;
         // `slot` came from `add_slot` (the lazy table or the eager list): always in range.
-        let entry = &mut slots[slot as usize];
+        let slot = usize::try_from(slot).map_err(|_| ResolveError::Alloc)?;
+        let entry = slots.get_mut(slot).ok_or(ResolveError::Alloc)?;
+        let input_index = usize::try_from(entry.input).map_err(|_| ResolveError::Alloc)?;
+        let from = inputs.get(input_index).ok_or(ResolveError::Alloc)?.from;
         let Some(object) = entry.object.take() else {
             return Ok(());
         };
         let (input, member, name) = (entry.input, entry.member, entry.name);
-        let from = inputs[input as usize].from;
         let too_many = ResolveError::Ar { from, why: ArError::TooMany { most: u32::MAX } };
         let Ok(index) = u32::try_from(objects.len()) else {
             object.drop_with(alloc);
@@ -443,7 +445,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             refused.value.drop_with(alloc);
             ResolveError::Alloc
         })?;
-        let object = &objects[index as usize].object;
+        let object = &objects.last().ok_or(ResolveError::Alloc)?.object;
 
         let start = dropped.len();
         for group in object.groups.iter() {
@@ -580,7 +582,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
                     Resolution::Common { object, symbol, size, align_log2 }
                 }
-                Some(Definition { object, symbol, .. }) => Resolution::Defined { object, symbol },
+                Some(Definition { object, symbol, strength: Strength::Strong | Strength::Weak, .. }) => Resolution::Defined { object, symbol },
                 None if self.rust.contains_key(&name) => {
                     let overridden_alias = NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok());
                     if !state.member_ref && !overridden_alias {

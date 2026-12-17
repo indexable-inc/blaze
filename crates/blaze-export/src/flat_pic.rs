@@ -245,8 +245,9 @@ pub fn export_flat_pic(
         );
         for &sym in order {
             if let Ok(idx) = canonical.as_slice().binary_search(&sym) {
-                if !seen[idx] {
-                    seen[idx] = true;
+                let visited = seen.get_mut(idx).ok_or(FlatPicError::SizeOverflow)?;
+                if !*visited {
+                    *visited = true;
                     hot_order.push(sym);
                 }
             }
@@ -325,12 +326,15 @@ pub fn export_flat_pic(
             return Err(FlatPicError::SizeOverflow);
         }
         let pad_u64 = laid.const_at.checked_sub(code_len).ok_or(FlatPicError::SizeOverflow)?;
-        let pad = u64_to_usize_checked(pad_u64).ok_or(FlatPicError::SizeOverflow)?;
+        let pad = usize::try_from(pad_u64).map_err(|_| FlatPicError::SizeOverflow)?;
         let total = laid.const_at.checked_add(rodata_len).ok_or(FlatPicError::SizeOverflow)?;
         (laid.const_at, pad, total)
     };
-    let total_usize = u64_to_usize_checked(total_len).ok_or(FlatPicError::SizeOverflow)?;
-    let fn_count = usize_to_u32_checked(laid.placed.len()).ok_or(FlatPicError::SizeOverflow)?;
+    let total_usize = usize::try_from(total_len).map_err(|_| FlatPicError::SizeOverflow)?;
+    if isize::try_from(total_usize).is_err() {
+        return Err(FlatPicError::SizeOverflow);
+    }
+    let fn_count = u32::try_from(laid.placed.len()).map_err(|_| FlatPicError::SizeOverflow)?;
 
     let stub = encode_entry_stub(arch, laid.entry)?;
     if stub.starts_with(b"\x7fELF") {
@@ -363,39 +367,6 @@ pub fn export_flat_pic(
     })
 }
 
-fn u64_to_usize_checked(v: u64) -> Option<usize> {
-    if v > usize_to_u64(usize::MAX) {
-        None
-    } else {
-        let mut out = [0u8; core::mem::size_of::<usize>()];
-        let src = v.to_le_bytes();
-        let copy_len = out.len().min(src.len());
-        if let (Some(dst), Some(bytes)) = (out.get_mut(..copy_len), src.get(..copy_len)) {
-            dst.copy_from_slice(bytes);
-        }
-        Some(usize::from_le_bytes(out))
-    }
-}
-
-fn usize_to_u32_checked(v: usize) -> Option<u32> {
-    let v64 = usize_to_u64(v);
-    if v64 > u64::from(u32::MAX) {
-        None
-    } else {
-        let [b0, b1, b2, b3, ..] = v64.to_le_bytes();
-        Some(u32::from_le_bytes([b0, b1, b2, b3]))
-    }
-}
-
-fn u64_to_i32_checked(v: u64) -> Option<i32> {
-    if v > u64::from(i32::MAX.cast_unsigned()) {
-        None
-    } else {
-        let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-        Some(i32::from_le_bytes([b0, b1, b2, b3]))
-    }
-}
-
 /// Encodes the 16-byte unconditional entry branch stub at image offset `0x0` jumping to `entry_off`,
 /// padded with architecture trap instructions (`brk #0` on AArch64, `int3` on x86-64).
 fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], FlatPicError> {
@@ -411,7 +382,7 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
         }
         FlatPicArch::LinuxX86_64 => {
             let disp_u64 = entry_off.checked_sub(5).ok_or(FlatPicError::SizeOverflow)?;
-            let disp = u64_to_i32_checked(disp_u64).ok_or(FlatPicError::StubOutOfReach(
+            let disp = i32::try_from(disp_u64).map_err(|_| FlatPicError::StubOutOfReach(
                 a64::OutOfReach { what: "jmp rel32 (2 GiB)", from: 0, to: entry_off },
             ))?;
             stub[0] = 0xE9;

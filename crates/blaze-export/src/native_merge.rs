@@ -122,7 +122,7 @@ pub enum MergeError {
     TooLarge { what: &'static str, len: u64 },
     /// A native count or index cannot be represented in the target integer.
     Integer { what: &'static str, len: u64, cause: core::num::TryFromIntError },
-    /// Allocation failed while collecting distinct native libraries.
+    /// Allocation failed while preparing the native image.
     Alloc(blaze_own::AllocFailure),
 }
 
@@ -145,7 +145,7 @@ impl fmt::Display for MergeError {
             MergeError::Shape { what, at } => write!(f, "the native image breaks {what} at {at:#x}"),
             MergeError::TooLarge { what, len } => write!(f, "{what} ({len:#x}) is past its field"),
             MergeError::Integer { what, len, cause } => write!(f, "{what} ({len:#x}) is past its field: {cause}"),
-            MergeError::Alloc(cause) => write!(f, "collecting native libraries: {cause}"),
+            MergeError::Alloc(cause) => write!(f, "preparing the native image: {cause}"),
         }
     }
 }
@@ -222,8 +222,8 @@ impl Merged<'_> {
     }
 
     /// The file offset of executable image offset `at`, the block's file start being `file`.
-    pub(crate) fn file_of(&self, at: u64, file: u64) -> u64 {
-        if at >= self.text_at { at - self.text_at + file } else { at }
+    pub(crate) fn file_of(&self, at: u64, file: u64) -> Result<u64, MergeError> {
+        if at >= self.text_at { checked_offset(file, at - self.text_at, "a native file offset") } else { Ok(at) }
     }
 }
 
@@ -326,8 +326,8 @@ impl MergedElf<'_> {
     }
 
     /// The file offset of executable image offset `at`, the block's file start being `file`.
-    pub(crate) fn file_of(&self, at: u64, file: u64) -> u64 {
-        if at >= self.text_at { at - self.text_at + file } else { at }
+    pub(crate) fn file_of(&self, at: u64, file: u64) -> Result<u64, MergeError> {
+        if at >= self.text_at { checked_offset(file, at - self.text_at, "a native file offset") } else { Ok(at) }
     }
 }
 
@@ -460,15 +460,15 @@ fn resolve_words(
     exports: &[CExport<'_>],
     strip_underscore: bool,
 ) -> Result<Vec<u64>, MergeError> using alloc: Alloc<'_> {
-    let mut word_at = LinearGuard::new(Vec::with_capacity(image.words.len()), |v| v.free());
+    let mut word_at = LinearGuard::new(Vec::try_with_capacity(image.words.len()).map_err(MergeError::Alloc)?, |v| v.free());
     // Placement order is unrelated to export order. Index only exported symbols and
     // keep their first placement, as in the single-word lookup.
     let multiple = image.words.len() > 1;
     let capacity = if multiple { exports.len() } else { 0 };
-    let mut homes = LinearGuard::new(Map::<Symbol, Option<u64>>::with_capacity(capacity), |m| m.free());
+    let mut homes = LinearGuard::new(Map::<Symbol, Option<u64>>::try_with_capacity(capacity).map_err(MergeError::Alloc)?, |m| m.free());
     if multiple {
         for export in exports {
-            homes.insert(export.symbol, None);
+            let _ = homes.try_insert(export.symbol, None).map_err(|e| MergeError::Alloc(e.why))?;
         }
         for p in laid.placed.iter() {
             if let Some(slot) = homes.get_mut(&p.symbol) {
@@ -481,11 +481,8 @@ fn resolve_words(
     for (k, &word) in image.words.iter().enumerate() {
         let missing = MergeError::RustWordMissing { word: u32_of_usize(k, "a word index")? };
         let name = if strip_underscore { word.strip_prefix(b"_").ok_or(missing)? } else { word };
-        let symbol = exports
-            .binary_search_by(|e| e.name.cmp(name))
-            .ok()
-            .and_then(|i| exports.get(i).map(|e| e.symbol))
-            .ok_or(missing)?;
+        let i = exports.binary_search_by(|e| e.name.cmp(name)).map_err(|_| missing)?;
+        let symbol = exports.get(i).ok_or(missing)?.symbol;
         let at = if multiple {
             homes.get(&symbol).copied().flatten()
         } else {
@@ -511,7 +508,7 @@ fn resolve_direct(
             } else {
                 mangled.clear();
                 mangled.push(b'_');
-                mangled.extend_from_slice(import.name.as_bytes());
+                mangled.try_extend_from_slice(import.name.as_bytes()).map_err(MergeError::Alloc)?;
                 &mangled[..]
             }
         } else {
@@ -519,7 +516,7 @@ fn resolve_direct(
         };
         if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle)) {
             let at = checked_offset(image.exports[i].1, shift, "a shifted native export")?;
-            direct.push((u32_of_usize(k, "a program import row")?, at));
+            direct.try_push((u32_of_usize(k, "a program import row")?, at)).map_err(|e| MergeError::Alloc(e.why))?;
         }
     }
     Ok(LinearGuard::dismiss(direct))
@@ -553,24 +550,18 @@ pub fn merge<'i>(
     let mut rows = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
         if let NativeFix::Import { index, addend } = f.to {
-            rows.push((index, addend));
+            rows.try_push((index, addend)).map_err(|e| MergeError::Alloc(e.why))?;
         }
     }
     rows.sort_unstable();
-    let mut distinct = 0;
-    for k in 0..rows.len() {
-        let row = rows[k];
-        if distinct == 0 || rows[distinct - 1] != row {
-            rows[distinct] = row;
-            distinct += 1;
-        }
-    }
-    rows.truncate(distinct);
+    crate::layout::dedup_by(&mut rows, |a, b| a == b);
     // The program's imports the image defines: bound to the definition, moved (`exports` of
     // the image are sorted by their mangled name).
     let direct = LinearGuard::new(resolve_direct(laid, image, shift, true)?, |v| v.free());
-    let first_row = u32_of_usize(laid.imports.len() - direct.len(), "a chained import base")?;
-    let mut imports = LinearGuard::new(Vec::with_capacity(rows.len()), |v| v.free());
+    let unbound = laid.imports.len().checked_sub(direct.len())
+        .ok_or(MergeError::Shape { what: "more direct bindings than program imports", at: shift })?;
+    let first_row = u32_of_usize(unbound, "a chained import base")?;
+    let mut imports = LinearGuard::new(Vec::try_with_capacity(rows.len()).map_err(MergeError::Alloc)?, |v| v.free());
     for &(index, addend) in rows.iter() {
         let idx = usize_of_u32(index, "an import index of the native image")?;
         let row = image.imports.get(idx).ok_or(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
@@ -579,7 +570,9 @@ pub fn merge<'i>(
 
     // The fixups: the image's, moved; then each word's cell, a rebase to its function.
     let (words_at, _, _) = region(Region::Words)?;
-    let mut fixups = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
+    let count = image.fixups.len().checked_add(image.words.len())
+        .ok_or(MergeError::TooLarge { what: "native fixup count", len: u64::MAX })?;
+    let mut fixups = LinearGuard::new(Vec::try_with_capacity(count).map_err(MergeError::Alloc)?, |v| v.free());
     // An executable image offset as a chained rebase's 36-bit target, refused where it is made.
     let target36 = |offset: u64| macho::Target36::new(offset).ok_or(MergeError::TooLarge { what: macho::REBASE_TOO_FAR, len: offset });
     for f in image.fixups.iter() {
@@ -593,7 +586,7 @@ pub fn merge<'i>(
             NativeFix::Import { index, addend } => {
                 let k = rows.binary_search(&(index, addend))
                     .map_err(|insertion| MergeError::ImportRowMissing { index, addend, insertion })?;
-                let row = u64::from(first_row) + u64_of_usize(k, "an import row")?;
+                let row = checked_offset(u64::from(first_row), u64_of_usize(k, "an import row")?, "a chained import index")?;
                 let import = u32::try_from(row)
                     .map_err(|cause| MergeError::Integer { what: "a chained import index", len: row, cause })?;
                 Chain::Bind { import }
@@ -605,8 +598,8 @@ pub fn merge<'i>(
             }
         };
         let at = checked_offset(f.at, shift, "a shifted native fixup")?;
-        if at < blocks.data_at || checked_offset(at, 8, "a shifted native fixup end")? > blocks.file_end {
-            return Err(MergeError::Shape { what: "a fixup outside writable file bytes", at: f.at });
+        if !at.is_multiple_of(4) || at < blocks.data_at || checked_offset(at, 8, "a shifted native fixup end")? > blocks.file_end {
+            return Err(MergeError::Shape { what: "a fixup outside writable file bytes or not 4-aligned", at: f.at });
         }
         fixups.push((at, to));
     }
@@ -756,13 +749,15 @@ pub fn merge_elf<'i>(
     // ELF C names carry no leading underscore.
     let word_at = LinearGuard::new(resolve_words(laid, image, exports, false)?, |v| v.free());
     let direct = LinearGuard::new(resolve_direct(laid, image, shift, false)?, |v| v.free());
-    let mut imports = LinearGuard::new(Vec::with_capacity(image.imports.len()), |v| v.free());
+    let mut imports = LinearGuard::new(Vec::try_with_capacity(image.imports.len()).map_err(MergeError::Alloc)?, |v| v.free());
     for imp in image.imports.iter() {
         imports.push(ElfImport { name: imp.name, weak: imp.weak });
     }
 
     let words_reg = region(Region::Words)?;
-    let mut relative = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
+    let count = image.fixups.len().checked_add(image.words.len())
+        .ok_or(MergeError::TooLarge { what: "native fixup count", len: u64::MAX })?;
+    let mut relative = LinearGuard::new(Vec::try_with_capacity(count).map_err(MergeError::Alloc)?, |v| v.free());
     let mut other = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
         if !f.at.is_multiple_of(8) || f.at < got_at || checked_offset(f.at, 8, "a native fixup end")? > init_end {
@@ -784,7 +779,7 @@ pub fn merge_elf<'i>(
                 if idx >= image.imports.len() {
                     return Err(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) });
                 }
-                other.push(ElfRela { at: target_at, kind: ElfRelaKind::Import { import: index, addend, got: f.at < got_end } });
+                other.try_push(ElfRela { at: target_at, kind: ElfRelaKind::Import { import: index, addend, got: f.at < got_end } }).map_err(|e| MergeError::Alloc(e.why))?;
             }
             NativeFix::Word { index } => {
                 let idx = usize_of_u32(index, "a Rust word index of the native image")?;
@@ -815,7 +810,7 @@ pub fn merge_elf<'i>(
         if offset >= tls_len {
             return Err(MergeError::Shape { what: "a TLS relocation's offset past the TLS template", at });
         }
-        other.push(ElfRela { at: checked_offset(at, shift, "a shifted native TLS relocation")?, kind });
+        other.try_push(ElfRela { at: checked_offset(at, shift, "a shifted native TLS relocation")?, kind }).map_err(|e| MergeError::Alloc(e.why))?;
     }
     relative.sort_unstable_by_key(|&(at, _)| at);
     for pair in relative.windows(2) {

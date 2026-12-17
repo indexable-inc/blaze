@@ -28,7 +28,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 mod bytes;
 pub mod bundle;

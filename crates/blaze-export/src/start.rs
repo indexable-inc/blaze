@@ -46,6 +46,8 @@ const X0: Reg = Reg::new(0);
 const X1: Reg = Reg::new(1);
 const X2: Reg = Reg::new(2);
 const X3: Reg = Reg::new(3);
+
+// Used only by the constants below. A bad immediate fails constant evaluation.
 const fn pair_instruction(word: Option<u32>) -> u32 {
     match word {
         Some(word) => word,
@@ -125,11 +127,21 @@ impl Start {
         free_records(self.records, alloc);
     }
 
-    /// The made records as `bzcode10` [`RecordView`]s to place, read in place.
+    /// Read the valid prefix of the made records. If the public record bytes have
+    /// been modified, use [`Self::try_views`] to diagnose the first invalid record.
     pub fn views(&self) -> impl Iterator<Item = (Symbol, RecordView<'_>)> {
-        self.records.iter().map(|(symbol, bytes)| match read(bytes) {
-            Ok(view) => (*symbol, view),
-            Err(error) => unreachable!("start record {symbol} failed to decode immediately after encoding: {error}"),
+        self.try_views().map_while(|result| match result {
+            Ok(pair) => Some(pair),
+            Err(_) => None,
+        }).fuse()
+    }
+
+    /// Decode each record in place, retaining its symbol on a format error.
+    pub fn try_views(&self) -> impl Iterator<Item = Result<(Symbol, RecordView<'_>), ExportError>> {
+        self.records.iter().map(|(symbol, bytes)| {
+            read(bytes)
+                .map(|view| (*symbol, view))
+                .map_err(|error| ExportError::Record { symbol: *symbol, error })
         })
     }
 }
@@ -596,7 +608,7 @@ pub fn main_of(entry: Entry) -> Symbol {
 ///    `.init_array` entries, calls `c_main(argc, argv, envp)`, and exits via Linux `exit_group`
 ///    syscall (`x8 = 94`, `svc #0`).
 fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    let insts: [u32; 50] = [
+    let insts: [u32; STATIC_PIE_DESC_OFF_A64 / 4] = [
         0x1000_0009, // 0x00: adr x9, #0 (runtime _start address)
         MOV_X29_0,   // 0x04: mov x29, #0
         MOV_X30_0,   // 0x08: mov x30, #0
@@ -652,7 +664,6 @@ fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, Expor
     for inst in insts {
         e.code.extend_from_slice(&inst.to_le_bytes());
     }
-    debug_assert_eq!(e.code.len(), STATIC_PIE_DESC_OFF_A64);
     for word in STATIC_PIE_DESC_MAGIC {
         e.code.extend_from_slice(&word.to_le_bytes());
     }

@@ -85,7 +85,7 @@ impl FixTo {
     /// image address. Total: every pointer splits so; whether the address is an image place is
     /// the layout's to check (layout.rs `Reach::Rebase`).
     pub const fn rebase(pointer: u64) -> FixTo {
-        FixTo::Rebase { address: Addr56(pointer & Addr56::MASK), high8: (pointer >> 56) as u8 }
+        FixTo::Rebase { address: Addr56(pointer & Addr56::MASK), high8: pointer.to_be_bytes()[0] }
     }
 }
 

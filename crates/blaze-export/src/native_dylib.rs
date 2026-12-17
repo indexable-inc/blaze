@@ -253,11 +253,14 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         match f.to {
             FixTo::Rebase { .. } | FixTo::DsoHandle => {}
             FixTo::Import { index, addend } => {
-                if index as usize >= n_imports {
+                let idx = usize::try_from(index).map_err(|cause| DylibError::Integer {
+                    what: "a native import index", len: u64::from(index), at: Some(f.at), cause,
+                })?;
+                if idx >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
                 if addend != 0 {
-                    extra.push((index, addend));
+                    extra.try_push((index, addend)).map_err(|e| DylibError::Alloc(e.why))?;
                 }
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic fixup.
@@ -266,7 +269,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
     extra.sort_unstable();
     crate::layout::dedup_by(&mut extra, |a, b| a == b);
-    let mut chains = LinearGuard::new(Vec::<(u64, Chain)>::with_capacity(image.fixups.len()), move |v| v.drop_with(alloc));
+    let mut chains = LinearGuard::new(Vec::<(u64, Chain)>::try_with_capacity(image.fixups.len()).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for f in image.fixups.iter() {
         let to = match f.to {
             FixTo::Rebase { address, high8 } => {
@@ -299,7 +302,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
     chain_segs.push(ChainSeg { vm: vm_end, vm_size: 0, fixups: false }); // __LINKEDIT
     let import_count = n_imports.checked_add(extra.len()).ok_or(DylibError::TooLarge { what: "chained import count", len: n_imports as u64 })?;
-    let mut all_imports = LinearGuard::new(Vec::<ChainImport<'a>>::with_capacity(import_count), move |v| v.drop_with(alloc));
+    let mut all_imports = LinearGuard::new(Vec::<ChainImport<'a>>::try_with_capacity(import_count).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for row in image.imports.iter() {
         all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend: 0 });
     }
@@ -323,7 +326,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let blob = LinearGuard::new(blob, move |v| v.drop_with(alloc));
     let slots = LinearGuard::new(slots, move |v| v.drop_with(alloc));
     let trie = LinearGuard::new(export_trie(image, thread_vars)?, move |v| v.drop_with(alloc));
-    let mut nsect = LinearGuard::new(Vec::<u8>::with_capacity(image.exports.len()), move |v| v.drop_with(alloc));
+    let mut nsect = LinearGuard::new(Vec::<u8>::try_with_capacity(image.exports.len()).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for &(_, at) in image.exports.iter() {
         let inside = sects.iter().position(|s| at.checked_sub(s.at).is_some_and(|off| off < s.len));
         let k = inside.or_else(|| sects.iter().position(|s| at.checked_sub(s.at) == Some(s.len))).ok_or(shape("an export outside every section", at))?;
@@ -342,46 +345,56 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         }
         let install = library.install();
         if install != macho::LIB_SYSTEM && seen.try_insert(install, ()).map_err(|e| DylibError::Alloc(e.why))?.is_none() {
-            paths.push(install);
+            paths.try_push(install).map_err(|e| DylibError::Alloc(e.why))?;
         }
     }
 
     // Record absolute file offsets as each __LINKEDIT table starts.
     let mut link = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let link_at = |len: usize| file_end.checked_add(len as u64).ok_or(shape("__LINKEDIT file offset overflows", file_end));
-    link.extend_from_slice(&blob);
-    bytes::pad(&mut link, 8);
+    link.try_extend_from_slice(&blob).map_err(DylibError::Alloc)?;
+    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let trie_at = link_at(link.len())?;
-    link.extend_from_slice(&trie);
-    bytes::pad(&mut link, 8);
+    link.try_extend_from_slice(&trie).map_err(DylibError::Alloc)?;
+    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let starts_at = link_at(link.len())?;
-    link.push(0); // function starts: none (the terminating zero)
-    bytes::pad(&mut link, 8);
+    link.try_push(0).map_err(|e| DylibError::Alloc(e.why))?; // function starts: none (the terminating zero)
+    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let symtab_at = link_at(link.len())?;
     let starts_len = symtab_at.checked_sub(starts_at).ok_or(shape("function starts length underflows", starts_at))?;
+    let sym_bytes = image.exports.len().checked_mul(16)
+        .ok_or(shape("symbol table length overflows", symtab_at))?;
+    link.try_reserve(sym_bytes).map_err(DylibError::Alloc)?;
     let mut strx = 2u64;
-    for (k, &(name, at)) in image.exports.iter().enumerate() {
-        if strx > u64::from(u32::MAX) {
-            return Err(DylibError::TooLarge { what: "an export name's 32-bit string offset", len: strx });
-        }
+    for (&(name, at), &section) in image.exports.iter().zip(nsect.iter()) {
+        let offset = u32::try_from(strx).map_err(|cause| DylibError::Integer {
+            what: "an export name's 32-bit string offset", len: strx, at: Some(at), cause,
+        })?;
         // `nlist_64`: n_strx, n_type, n_sect, n_desc, n_value.
-        bytes::u32(&mut link, strx as u32);
+        bytes::u32(&mut link, offset);
         bytes::u8(&mut link, N_SECT_EXT);
-        bytes::u8(&mut link, nsect[k]);
+        bytes::u8(&mut link, section);
         bytes::u16(&mut link, 0);
         bytes::u64(&mut link, at);
         strx = strx.checked_add(name.len() as u64).and_then(|end| end.checked_add(1))
             .ok_or(shape("export string offset overflows", at))?;
     }
     let strtab_at = link_at(link.len())?;
+    let string_bytes = usize::try_from(strx).map_err(|cause| DylibError::Integer {
+        what: "string table length", len: strx, at: Some(strtab_at), cause,
+    })?;
+    if strtab_at.checked_add(strx).is_none_or(|end| end > u64::from(u32::MAX)) {
+        return Err(DylibError::TooLarge { what: "string table end", len: strx });
+    }
+    link.try_reserve(string_bytes).map_err(DylibError::Alloc)?;
     link.extend_from_slice(b" \0");
     for &(name, _) in image.exports.iter() {
         link.extend_from_slice(name);
-        link.push(0);
+        link.try_push(0).map_err(|e| DylibError::Alloc(e.why))?;
     }
-    bytes::pad(&mut link, 8);
+    bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let strtab_len = link_at(link.len())?.checked_sub(strtab_at).ok_or(shape("string table length underflows", strtab_at))?;
-    bytes::pad(&mut link, sign::ALIGNMENT);
+    bytes::pad(&mut link, sign::ALIGNMENT).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let code_limit = link_at(link.len())?;
     let sig_len = sign::len(identifier, code_limit);
     let file_size = code_limit.checked_add(sig_len).ok_or(shape("signed file size overflows", code_limit))?;
@@ -397,8 +410,11 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     // list's, never a hand count (one short once left LC_CODE_SIGNATURE unread: every image
     // refused at `dlopen` as "missing code signature"), and the room the image keeps before
     // `Text` (`Layout::header_reserve`) is checked against the list in every build.
+    let file_index = |len: u64| usize::try_from(len).map_err(|cause| DylibError::Integer {
+        what: "native file offset", len, at: None, cause,
+    });
     out.clear();
-    out.try_reserve(file_size as usize).map_err(DylibError::Alloc)?;
+    out.try_reserve(file_index(file_size)?).map_err(DylibError::Alloc)?;
     let mut cmds = Commands::new();
     for seg in segs.iter() {
         let segment = Segment { name: seg.name, vmaddr: seg.vm, vm_size: seg.vm_size, file: seg.file, file_size: seg.file_size, prot: seg.prot, flags: seg.flags };
@@ -440,11 +456,13 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     out.extend_from_slice(&header);
 
     // The image's bytes at their addresses, the chained slots in them, then `__LINKEDIT`.
-    out.resize(image.file_start as usize, 0);
+    out.resize(file_index(image.file_start)?, 0);
     out.extend_from_slice(&image.bytes);
-    out.resize(file_end as usize, 0);
+    out.resize(file_index(file_end)?, 0);
     for &(at, value) in slots.iter() {
-        bytes::set64(out, at as usize, value);
+        let slot = out.get_mut(file_index(at)?..).and_then(|tail| tail.get_mut(..8))
+            .ok_or(shape("chained slot outside file", at))?;
+        slot.copy_from_slice(&value.to_le_bytes());
     }
     out.extend_from_slice(&link);
 
@@ -462,7 +480,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
 
 fn export_trie<'a>(image: &Image<'a>, thread_vars: &Placed) -> Result<Vec<u8>, DylibError<'a>> using alloc: Alloc<'_> {
     let tlv_end = thread_vars.at.checked_add(thread_vars.len).ok_or(shape("ThreadVars end overflows", thread_vars.at))?;
-    let mut entries = Vec::<(&'a [u8], u64, u64)>::with_capacity(image.exports.len());
+    let mut entries = Vec::<(&'a [u8], u64, u64)>::try_with_capacity(image.exports.len()).map_err(DylibError::Alloc)?;
     for &(name, at) in image.exports.iter() {
         let in_tlv = at >= thread_vars.at && at < tlv_end;
         let flags = if in_tlv { EXPORT_KIND_THREAD_LOCAL } else { EXPORT_KIND_REGULAR };

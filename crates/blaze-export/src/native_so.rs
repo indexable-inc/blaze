@@ -212,6 +212,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let rel_tlsdesc = arch.rel_tlsdesc();
     let add = |at: u64, len: u64| at.checked_add(len).ok_or(shape("an ELF range exceeds 64 bits", at));
     let up = |at: u64, to: u64| at.checked_next_multiple_of(to).ok_or(shape("ELF alignment exceeds 64 bits", at));
+    let index_of = |len: u64| usize::try_from(len).map_err(|cause| SoError::Integer {
+        what: "an ELF file offset or table index", len, at: None, cause,
+    });
     let alignment = |log2: u8, at: u64| 1u64.checked_shl(u32::from(log2)).ok_or(shape("an invalid section alignment", at));
     let region = |r: Region| image.region(r).ok_or(SoError::Shape { what: "a region the image does not list", at: 0 });
     let text = region(Region::Text)?;
@@ -281,7 +284,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
             }
             FixTo::DsoHandle => relative.push(Rela { at: f.at, info: rel_relative, addend: 0 }),
             FixTo::Import { index, addend } => {
-                if index as usize >= n_imports {
+                if index_of(u64::from(index))? >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
                 let kind = if addend == 0 && f.at < got_end { rel_glob_dat } else { rel_abs64 };
@@ -367,7 +370,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     }
     // The tables' indices: `.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.dynamic` follow.
     let section_limit = SoError::TooLarge { what: "the dynamic section indices", len: sections.len() as u64 };
-    let dynsym_index = (sections.len() as u32).checked_add(2).ok_or(section_limit)?;
+    let dynsym_index = u32::try_from(sections.len()).map_err(|_| section_limit)?.checked_add(2).ok_or(section_limit)?;
     let dynstr_index = dynsym_index.checked_add(1).ok_or(section_limit)?;
 
     // `.dynstr` and `.dynsym`: imports, then exports in bucket order.
@@ -399,21 +402,21 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let nbuckets = (n_exports32 / 4).max(1);
     let mask_words = n_exports32.div_ceil(8).next_power_of_two();
     // (bucket, index in `image.exports`, hash): the hashed symbols' order.
-    let mut order = LinearGuard::new(Vec::<(u32, u32, u32)>::with_capacity(n_exports), move |v| v.drop_with(alloc));
+    let mut order = LinearGuard::new(Vec::<(u32, usize, u32)>::with_capacity(n_exports), move |v| v.drop_with(alloc));
     for (k, &(name, _)) in image.exports.iter().enumerate() {
         let h = gnu_hash(name);
-        order.push((h % nbuckets, k as u32, h));
+        order.push((h % nbuckets, k, h));
     }
     order.sort_unstable();
     for &(_, k, _) in order.iter() {
-        let (name, at) = image.exports[k as usize];
+        let (name, at) = *image.exports.get(k).ok_or(shape("ELF export index", k as u64))?;
         let found = sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr).is_some_and(|d| d < s.size));
         let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr) == Some(s.size)));
         let index = found.ok_or(shape("an export outside every region", at))?;
         let shndx = u16::try_from(index).map_err(|cause| SoError::Integer {
             what: "an export in a section past 16-bit st_shndx", len: index as u64, at: Some(at), cause,
         })?;
-        let (kind, value) = match sections[index].0 {
+        let (kind, value) = match sections.get(index).ok_or(shape("ELF export section", at))?.0 {
             Some(Region::Text) => (STT_FUNC, at),
             Some(Region::ThreadData | Region::ThreadZero) => (STT_TLS, at.checked_sub(tls_at).ok_or(shape("a TLS export before the template", at))?),
             None | Some(
@@ -426,17 +429,19 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     }
 
     // `.gnu.hash`: header, bloom words, buckets, chains (glibc's `_dl_setup_hash` reads it so).
-    let mut bloom = Vec::<u64>::new();
-    bloom.resize(mask_words as usize, 0);
-    let mut buckets = Vec::<u32>::new();
-    buckets.resize(nbuckets as usize, 0);
-    let mut chains = Vec::<u32>::with_capacity(n_exports);
+    let mut bloom = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
+    bloom.resize(index_of(u64::from(mask_words))?, 0);
+    let mut buckets = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
+    buckets.resize(index_of(u64::from(nbuckets))?, 0);
+    let mut chains = LinearGuard::new(Vec::<u32>::with_capacity(n_exports), move |v| v.drop_with(alloc));
     let mut symbols = order.iter().zip(symoffset..=last_symbol).peekable();
     while let Some((&(b, _, h), index)) = symbols.next() {
-        let word = ((h / 64) % mask_words) as usize;
-        bloom[word] |= (1u64 << (h % 64)) | (1u64 << ((h >> BLOOM_SHIFT) % 64));
-        if buckets[b as usize] == 0 {
-            buckets[b as usize] = index;
+        let word = u64::from((h / 64) % mask_words);
+        let bits = bloom.get_mut(index_of(word)?).ok_or(shape("GNU bloom word", word))?;
+        *bits |= (1u64 << (h % 64)) | (1u64 << ((h >> BLOOM_SHIFT) % 64));
+        let bucket = buckets.get_mut(index_of(u64::from(b))?).ok_or(shape("GNU hash bucket", u64::from(b)))?;
+        if *bucket == 0 {
+            *bucket = index;
         }
         let last_in_bucket = symbols.peek().is_none_or(|(n, _)| n.0 != b);
         chains.push((h & !1) | u32::from(last_in_bucket));
@@ -456,9 +461,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         bytes::u32(&mut hash, c);
     }
 
-    bloom.free();
-    buckets.free();
-    chains.free();
+    drop(bloom);
+    drop(buckets);
+    drop(chains);
 
     // Load 3 (`.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`) right after the file bytes, at the
     // next free page of address space with its offset's congruence.
@@ -469,10 +474,10 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         meta.extend_from_slice(&elf::rela(r.at, r.info, r.addend.cast_unsigned()));
     }
     let rela_len = meta.len() as u64;
-    bytes::pad(&mut meta, 8);
+    bytes::pad(&mut meta, 8).ok_or(shape("ELF metadata alignment", meta.len() as u64))?;
     let hash_at = meta.len() as u64;
     meta.extend_from_slice(&hash);
-    bytes::pad(&mut meta, 8);
+    bytes::pad(&mut meta, 8).ok_or(shape("ELF metadata alignment", meta.len() as u64))?;
     let dynsym_at = meta.len() as u64;
     meta.extend_from_slice(&dynsym);
     let dynstr_at = meta.len() as u64;
@@ -567,7 +572,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         elf::phdr(&mut ph, PT_GNU_RELRO, PF_R, got.at, got.at, relro_len, relro_len, 1);
     }
     elf::phdr(&mut ph, PT_GNU_STACK, rw, 0, 0, 0, 0, 16);
-    let phnum = (ph.len() as u64 / PHDR) as u16;
+    let phnum = u16::try_from(ph.len() as u64 / PHDR).map_err(|cause| SoError::Integer {
+        what: "ELF program header count", len: ph.len() as u64 / PHDR, at: None, cause,
+    })?;
     let header_end = add(EHDR, ph.len() as u64)?;
     if header_end > text.at.min(image.file_start) {
         return Err(SoError::TooLarge { what: "the ELF header and program headers past the image's header room", len: header_end });
@@ -598,25 +605,30 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     bytes::u16(&mut header, shstrndx);
     out.extend_from_slice(&header);
     out.extend_from_slice(&ph);
-    out.resize(image.file_start as usize, 0);
+    out.resize(index_of(image.file_start)?, 0);
     out.extend_from_slice(&image.bytes);
     // RELA: each relocated cell's bytes are 0 (the value is the addend), and the launcher's
     // cells stay 0 until it writes them.
+    let clear_word = |out: &mut [u8], at: u64| -> Result<(), SoError<'a>> {
+        out.get_mut(index_of(at)?..).and_then(|tail| tail.get_mut(..8))
+            .ok_or(shape("a relocation word outside the file", at))?.fill(0);
+        Ok(())
+    };
     for r in relative.iter().chain(other.iter()) {
-        bytes::set64(out, r.at as usize, 0);
+        clear_word(out, r.at)?;
         if r.info == rel_tlsdesc {
-            bytes::set64(out, add(r.at, 8)? as usize, 0);
+            clear_word(out, add(r.at, 8)?)?;
         }
     }
     for &at in launcher_cells.iter() {
-        bytes::set64(out, at as usize, 0);
+        clear_word(out, at)?;
     }
-    out.resize(meta_off as usize, 0);
+    out.resize(index_of(meta_off)?, 0);
     out.extend_from_slice(&meta);
-    out.resize(dyn_off as usize, 0);
+    out.resize(index_of(dyn_off)?, 0);
     out.extend_from_slice(&dyn_bytes);
     out.extend_from_slice(&shstr);
-    out.resize(shoff as usize, 0);
+    out.resize(index_of(shoff)?, 0);
     for (_, s) in sections.iter() {
         header.clear();
         s.write(&mut header);

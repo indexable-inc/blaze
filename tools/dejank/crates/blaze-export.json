@@ -80,19 +80,65 @@
         "crates/blaze-export/src/lib.rs",
         "crates/blaze-export/src/unwind_info.rs"
       ]
+    },
+    {
+      "lane": "H174",
+      "severity": "P1",
+      "summary": "Reject malformed image ranges and overflowing layout calculations, and isolate signing, DWARF and ICF cores.",
+      "mechanism": "Check offsets, table extents, alignment, narrowing conversions and allocation requests before use. Propagate errors through layout, emission and patch planning. Keep layout types, runner dispatch and exporter errors in adapters. Forbid unsafe code in all configurations.",
+      "files": [
+        "crates/blaze-export/src/bundle.rs",
+        "crates/blaze-export/src/bytes.rs",
+        "crates/blaze-export/src/check.rs",
+        "crates/blaze-export/src/commands.rs",
+        "crates/blaze-export/src/dwarf.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/error.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/flat_pic.rs",
+        "crates/blaze-export/src/icf.rs",
+        "crates/blaze-export/src/inplace_patch.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/lib.rs",
+        "crates/blaze-export/src/linker_diff.rs",
+        "crates/blaze-export/src/linker_diff_elf.rs",
+        "crates/blaze-export/src/linker_diff_macho.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/macho_format.rs",
+        "crates/blaze-export/src/native_dylib.rs",
+        "crates/blaze-export/src/native_merge.rs",
+        "crates/blaze-export/src/native_so.rs",
+        "crates/blaze-export/src/optimized_tests.rs",
+        "crates/blaze-export/src/overlay.rs",
+        "crates/blaze-export/src/par.rs",
+        "crates/blaze-export/src/pe.rs",
+        "crates/blaze-export/src/sign.rs",
+        "crates/blaze-export/src/start.rs",
+        "crates/blaze-export/src/synthetic.rs",
+        "tools/dejank/crates/blaze-export.json"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
-    "split_candidates": [],
-    "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code. H126 shares unwind indexing with blaze-native through blaze-unwind."
+    "split_candidates": [
+      "sign.rs codesign core",
+      "dwarf.rs line program codec",
+      "icf.rs record folding core",
+      "macho_format.rs export trie and bytes.rs field codecs"
+    ],
+    "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code. H126 shares unwind indexing with blaze-native through blaze-unwind. H174 keeps public entry points in blaze-export. Signing needs an exporter adapter for patch spans, parallel jobs and output storage. DWARF projects Placed and Platform into function ranges and instruction size. ICF consumes record views and hashing jobs, leaving data deduplication, relocation tags and test controls in the adapter. The Mach-O trie uses the lower-level bytes module, which has no exporter dependencies. No crate was extracted and no manifest changed."
   },
   "conclusions": [
     "native_merge uses an O(1) word map instead of linear scanning (#3873).",
     "H21 (#3897) eliminated layout overflow, quadratic placement/CIE/sort cliffs, and finite-enum wildcards.",
     "H72 (#3931) propagated structured RunnerError/ExportError::Runner across all 38 parallel dispatch sites while keeping BootstrapExportRunner compatible.",
     "H99 preserves the blaze_export::exttsp API through re-exports and keeps the chain length limit and page-aware ordering crate-private in blaze-export.",
-    "H126 uses the same unwind writer and error type with and without native linking. Space wire values come from blaze-code."
+    "H126 uses the same unwind writer and error type with and without native linking. Space wire values come from blaze-code.",
+    "H174 found no unsafe blocks or functions in src, including tests. The crate now forbids unsafe code.",
+    "H174 added checked range, size and alignment handling and malformed-input regression cases. Fixed-width field accesses still rely on validated enclosing records.",
+    "H174 found no let-chains, precise capture bounds or allow attributes in src. The signing, DWARF and ICF cores are separated from exporter adapters. Verification was static only."
   ]
 }

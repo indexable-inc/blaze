@@ -1,11 +1,9 @@
 //! DWARF 4 line tables for linked, little-endian executables.
 
 use blaze_code::record::Symbol;
-use blaze_leb128::{read_i64, read_u64, LebError};
+use blaze_leb128::{encode_i64, encode_u64, read_i64, read_u64, LebError};
 use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
 use core::fmt;
-
-use crate::{bytes::{sleb, uleb}, input::Platform, layout::Placed};
 
 const LINE_BASE: i64 = -5;
 const LINE_RANGE: u8 = 14;
@@ -93,14 +91,33 @@ impl From<LebError> for DwarfError {
     }
 }
 
-// Encode directly into the public return buffer. blaze_leb128 writes into that
-// storage too, so returning a section never needs a second allocation or copy.
+fn allocation(error: blaze_own::AllocFailure) -> DwarfError {
+    match error {
+        blaze_own::AllocFailure::CapacityOverflow { .. } => DwarfError::Invalid("DWARF line table capacity overflow"),
+        blaze_own::AllocFailure::Refused { .. } => DwarfError::Invalid("DWARF line table allocation refused"),
+    }
+}
+
+fn refused<T: Copy>(error: blaze_own::Refused<T>) -> DwarfError {
+    allocation(error.why)
+}
+
+fn append_leb(
+    out: &mut Vec<u8>,
+    encoded: ([u8; blaze_leb128::MAX_LEN], usize),
+) -> Result<(), DwarfError> using alloc: Alloc<'_> {
+    let (bytes, len) = encoded;
+    let used = bytes.get(..len).ok_or(DwarfError::Invalid("invalid LEB128 encoding length"))?;
+    out.try_extend_from_slice(used).map_err(allocation)
+}
+
+// Encode directly into the public return buffer without copying the finished section.
 fn name(out: &mut Vec<u8>, text: &str) -> Result<(), DwarfError> using alloc: Alloc<'_> {
     if text.is_empty() || text.as_bytes().contains(&0) {
         return Err(DwarfError::Invalid("invalid DWARF path component"));
     }
-    out.extend_from_slice(text.as_bytes());
-    out.push(0);
+    out.try_extend_from_slice(text.as_bytes()).map_err(allocation)?;
+    out.try_push(0).map_err(refused)?;
     Ok(())
 }
 
@@ -120,22 +137,24 @@ impl<'a> Encoder<'a> {
         if min_inst_len == 0 {
             return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
         }
-        bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
-        bytes.extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE as u8, LINE_RANGE, OPCODE_BASE]);
-        bytes.extend_from_slice(&STANDARD_LENGTHS);
+        bytes.try_extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]).map_err(allocation)?;
+        bytes.try_extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE.to_le_bytes()[0], LINE_RANGE, OPCODE_BASE]).map_err(allocation)?;
+        bytes.try_extend_from_slice(&STANDARD_LENGTHS).map_err(allocation)?;
         for dir in directories {
             name(bytes, dir)?;
         }
-        bytes.push(0);
+        bytes.try_push(0).map_err(refused)?;
         for file in files {
-            if file.dir_index as usize > directories.len() {
+            let dir = usize::try_from(file.dir_index)
+                .map_err(|cause| DwarfError::Integer { what: "DWARF directory index overflow", cause })?;
+            if dir > directories.len() {
                 return Err(DwarfError::Invalid("DWARF directory index out of bounds"));
             }
             name(bytes, file.name)?;
-            uleb(bytes, u64::from(file.dir_index));
-            bytes.extend_from_slice(&[0, 0]); // Modification time and file size.
+            append_leb(bytes, encode_u64(u64::from(file.dir_index)))?;
+            bytes.try_extend_from_slice(&[0, 0]).map_err(allocation)?; // Modification time and file size.
         }
-        bytes.push(0);
+        bytes.try_push(0).map_err(refused)?;
         let header_len = u32::try_from(bytes.len() - 10)
             .map_err(|cause| DwarfError::Integer { what: "DWARF header too large", cause })?;
         bytes[6..10].copy_from_slice(&header_len.to_le_bytes());
@@ -156,12 +175,12 @@ impl<'a> Encoder<'a> {
         order.clear();
         let sorted = rows.windows(2).all(|pair| pair[0].address_offset <= pair[1].address_offset);
         if !sorted {
-            order.extend_from_iter(0..rows.len());
+            order.try_extend_from_iter(0..rows.len()).map_err(allocation)?;
             // Preserve input order for rows at the same address.
             order.sort_unstable_by_key(|&i| (rows[i].address_offset, i));
         }
-        self.bytes.extend_from_slice(&[0, 9, 2]);
-        self.bytes.extend_from_slice(&start.to_le_bytes());
+        self.bytes.try_extend_from_slice(&[0, 9, 2]).map_err(allocation)?;
+        self.bytes.try_extend_from_slice(&start.to_le_bytes()).map_err(allocation)?;
         let mut previous = DebugLineRow {
             address_offset: start,
             file_idx: 1,
@@ -177,35 +196,37 @@ impl<'a> Encoder<'a> {
             if row.address_offset < start || row.address_offset >= end {
                 return Err(DwarfError::Invalid("DWARF row outside its function"));
             }
-            if row.file_idx == 0 || row.file_idx as usize > self.file_count {
+            let file = usize::try_from(row.file_idx)
+                .map_err(|cause| DwarfError::Integer { what: "DWARF file index overflow", cause })?;
+            if file == 0 || file > self.file_count {
                 return Err(DwarfError::Invalid("DWARF file index out of bounds"));
             }
-            self.row(previous, row);
+            self.row(previous, row)?;
             previous = row;
         }
-        self.advance_pc(end - previous.address_offset);
-        self.bytes.extend_from_slice(&[0, 1, 1]);
+        self.advance_pc(end - previous.address_offset)?;
+        self.bytes.try_extend_from_slice(&[0, 1, 1]).map_err(allocation)?;
         Ok(())
     }
 
-    fn row(&mut self, previous: DebugLineRow, row: DebugLineRow) using alloc: Alloc<'_> {
+    fn row(&mut self, previous: DebugLineRow, row: DebugLineRow) -> Result<(), DwarfError> using alloc: Alloc<'_> {
         let out = &mut *self.bytes;
         if row.file_idx != previous.file_idx {
-            out.push(4);
-            uleb(out, u64::from(row.file_idx));
+            out.try_push(4).map_err(refused)?;
+            append_leb(out, encode_u64(u64::from(row.file_idx)))?;
         }
         if row.column != previous.column {
-            out.push(5);
-            uleb(out, u64::from(row.column));
+            out.try_push(5).map_err(refused)?;
+            append_leb(out, encode_u64(u64::from(row.column)))?;
         }
         if row.is_stmt != previous.is_stmt {
-            out.push(6);
+            out.try_push(6).map_err(refused)?;
         }
         if row.prologue_end {
-            out.push(10);
+            out.try_push(10).map_err(refused)?;
         }
         if row.epilogue_begin {
-            out.push(11);
+            out.try_push(11).map_err(refused)?;
         }
         let pc_delta = row.address_offset - previous.address_offset;
         let line_delta = i64::from(row.line) - i64::from(previous.line);
@@ -214,47 +235,54 @@ impl<'a> Encoder<'a> {
         if (LINE_BASE..LINE_BASE + i64::from(LINE_RANGE)).contains(&line_delta)
             && pc_delta.is_multiple_of(min_inst_len)
         {
-            let opcode = u64::from(OPCODE_BASE) + (line_delta - LINE_BASE) as u64;
+            let opcode = u64::from(OPCODE_BASE) + line_delta.abs_diff(LINE_BASE);
             let operations = pc_delta / min_inst_len;
             if operations <= (u64::from(u8::MAX) - opcode) / line_range {
-                out.push((opcode + operations * line_range) as u8);
-                return;
+                let byte = u8::try_from(opcode + operations * line_range)
+                    .map_err(|cause| DwarfError::Integer { what: "DWARF special opcode overflow", cause })?;
+                out.try_push(byte).map_err(refused)?;
+                return Ok(());
             }
         }
         if line_delta != 0 {
-            out.push(3);
-            sleb(out, line_delta);
+            out.try_push(3).map_err(refused)?;
+            append_leb(out, encode_i64(line_delta))?;
         }
-        self.advance_pc(pc_delta);
-        self.bytes.push(1);
+        self.advance_pc(pc_delta)?;
+        self.bytes.try_push(1).map_err(refused)?;
+        Ok(())
     }
 
-    fn advance_pc(&mut self, delta: u64) using alloc: Alloc<'_> {
+    fn advance_pc(&mut self, delta: u64) -> Result<(), DwarfError> using alloc: Alloc<'_> {
         let out = &mut *self.bytes;
         let min_inst_len = u64::from(self.min_inst_len);
         let operations = delta / min_inst_len;
         let remainder = delta % min_inst_len;
         let const_operations = u64::from((u8::MAX - OPCODE_BASE) / LINE_RANGE);
         if operations == const_operations {
-            out.push(8);
+            out.try_push(8).map_err(refused)?;
         } else if operations != 0 {
-            out.push(2);
-            uleb(out, operations);
+            out.try_push(2).map_err(refused)?;
+            append_leb(out, encode_u64(operations))?;
         }
         if remainder != 0 {
             // DW_LNS_fixed_advance_pc measures bytes even on fixed-width targets.
-            out.push(9);
-            out.extend_from_slice(&(remainder as u16).to_le_bytes());
+            out.try_push(9).map_err(refused)?;
+            let advance = u16::try_from(remainder)
+                .map_err(|cause| DwarfError::Integer { what: "DWARF fixed advance overflow", cause })?;
+            out.try_extend_from_slice(&advance.to_le_bytes()).map_err(allocation)?;
         }
+        Ok(())
     }
 
     fn finish(self) -> Result<(), DwarfError> {
         // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
-        let unit_len = self.bytes.len() - 4;
+        let unit_len = u32::try_from(self.bytes.len() - 4)
+            .map_err(|cause| DwarfError::Integer { what: "DWARF line unit too large", cause })?;
         if unit_len >= 0xffff_fff0 {
             return Err(DwarfError::Invalid("DWARF line unit too large"));
         }
-        self.bytes[..4].copy_from_slice(&(unit_len as u32).to_le_bytes());
+        self.bytes[..4].copy_from_slice(&unit_len.to_le_bytes());
         Ok(())
     }
 }
@@ -276,24 +304,56 @@ pub fn encode_debug_line(
     Ok(LinearGuard::dismiss(bytes))
 }
 
-/// Resolve functions after final placement. Folded functions share bytes, so their address uses
-/// the canonical function's lines if present, or the lowest-symbol alias with lines otherwise.
-pub fn encode_debug_line_for_layout(
+// Keep exporter-specific types at the API boundary. Projection is lazy so the
+// encoder only allocates the one sorted copy it already needs.
+mod adapter {
+    use super::{DebugLineInfo, DwarfError, FunctionRange, encode_placed};
+    use blaze_own::{Alloc, cap::Vec};
+    use crate::{input::Platform, layout::Placed};
+
+    /// Resolve functions after final placement. Folded functions share bytes, so their address uses
+    /// the canonical function's lines if present, or the lowest-symbol alias with lines otherwise.
+    pub fn encode_debug_line_for_layout(
+        info: &DebugLineInfo<'_>,
+        placed: &[Placed],
+        platform: Platform,
+        image_base: u64,
+    ) -> Result<Vec<u8>, DwarfError> using alloc: Alloc<'_> {
+        let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
+        let ranges = placed.iter().map(|item| FunctionRange {
+            symbol: item.symbol, at: item.at, len: item.len, folded: item.folded,
+        });
+        encode_placed(info, ranges, min_inst_len, image_base)
+    }
+}
+
+pub use adapter::encode_debug_line_for_layout;
+
+#[derive(Clone, Copy)]
+struct FunctionRange {
+    symbol: Symbol,
+    at: u64,
+    len: u64,
+    folded: bool,
+}
+
+fn encode_placed(
     info: &DebugLineInfo<'_>,
-    placed: &[Placed],
-    platform: Platform,
+    placed: impl Iterator<Item = FunctionRange>,
+    min_inst_len: u8,
     image_base: u64,
 ) -> Result<Vec<u8>, DwarfError> using alloc: Alloc<'_> {
     if info.functions.iter().all(|function| function.rows.is_empty()) {
         return Ok(Vec::new());
     }
-    let mut by_symbol = LinearGuard::new(Vec::from_slice(placed), move |v| v.drop_with(alloc));
+    let mut by_symbol = LinearGuard::new(Vec::<FunctionRange>::new(), move |v| v.drop_with(alloc));
+    by_symbol.try_extend_from_iter(placed).map_err(allocation)?;
     by_symbol.sort_unstable_by_key(|item| item.symbol);
     let mut resolved = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
         let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
             .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
-        resolved.push((by_symbol[i], function.rows));
+        resolved.try_push((by_symbol[i], function.rows)).map_err(refused)?;
     }
     resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
     for pair in resolved.windows(2) {
@@ -301,7 +361,6 @@ pub fn encode_debug_line_for_layout(
             return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
         }
     }
-    let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
     let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut encoder = Encoder::new(info.directories, info.files, min_inst_len, &mut bytes)?;
     let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
@@ -411,7 +470,8 @@ impl<'r> Reader<'r> {
     }
 
     fn string(&mut self) -> Result<&'r str, DwarfError> {
-        let len = self.bytes[self.at..].iter().position(|&b| b == 0)
+        let tail = self.bytes.get(self.at..).ok_or(DwarfError::Invalid("DWARF cursor out of bounds"))?;
+        let len = tail.iter().position(|&b| b == 0)
             .ok_or(DwarfError::Invalid("unterminated DWARF path component"))?;
         let bytes = self.take(len + 1)?;
         core::str::from_utf8(&bytes[..len]).map_err(DwarfError::PathEncoding)
@@ -420,7 +480,9 @@ impl<'r> Reader<'r> {
     fn file(&mut self, name: &'r str, directory_count: usize) -> Result<DebugLineFile<'r>, DwarfError> {
         let dir_index = u32::try_from(self.uleb()?)
             .map_err(|cause| DwarfError::Integer { what: "DWARF directory index overflow", cause })?;
-        if dir_index as usize > directory_count {
+        let dir = usize::try_from(dir_index)
+            .map_err(|cause| DwarfError::Integer { what: "DWARF directory index overflow", cause })?;
+        if dir > directory_count {
             return Err(DwarfError::Invalid("DWARF directory index out of bounds"));
         }
         self.uleb()?; // Modification time.
@@ -449,7 +511,7 @@ impl<'r> LineHeader<'r> {
             min_inst_len: u64::from(min_inst_len),
             max_ops: u64::from(max_ops),
             default_is_stmt: default_is_stmt == 1,
-            line_base: i64::from(line_base as i8),
+            line_base: i64::from(i8::from_le_bytes([line_base])),
             line_range,
             opcode_base,
             standard_lengths: reader.take(usize::from(opcode_base - 1))?,
@@ -503,10 +565,18 @@ impl State {
         directories: &[&'r str],
         files: &[DebugLineFile<'r>],
     ) -> Result<ResolvedLine<'r>, DwarfError> {
-        let file = self.file.checked_sub(1).and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| files.get(index))
+        let file_idx = usize::try_from(self.file)
+            .map_err(|cause| DwarfError::Integer { what: "DWARF file index overflow", cause })?;
+        let file = file_idx.checked_sub(1).and_then(|index| files.get(index))
             .ok_or(DwarfError::Invalid("DWARF file index out of bounds"))?;
-        let dir = file.dir_index.checked_sub(1).map(|index| directories[index as usize]);
+        let dir = match file.dir_index.checked_sub(1) {
+            None => None,
+            Some(index) => {
+                let index = usize::try_from(index)
+                    .map_err(|cause| DwarfError::Integer { what: "DWARF directory index overflow", cause })?;
+                Some(*directories.get(index).ok_or(DwarfError::Invalid("DWARF directory index out of bounds"))?)
+            }
+        };
         let row = ResolvedLine {
             address: self.address,
             directory: dir,
@@ -540,7 +610,7 @@ fn close_row<'r>(
             return Err(DwarfError::Invalid("DWARF line sequence goes backwards"));
         }
         if line.address < end {
-            ranges.push(LineRange { line, end, max_end: end });
+            ranges.try_push(LineRange { line, end, max_end: end }).map_err(refused)?;
         }
     }
     Ok(())
@@ -570,7 +640,7 @@ fn decode_unit<'r>(
         if name.is_empty() {
             break;
         }
-        directories.push(name);
+        directories.try_push(name).map_err(refused)?;
     }
     let mut files = LinearGuard::new(Vec::<DebugLineFile<'_>>::new(), move |v| v.drop_with(alloc));
     loop {
@@ -578,7 +648,7 @@ fn decode_unit<'r>(
         if name.is_empty() {
             break;
         }
-        files.push(prologue.file(name, directories.len())?);
+        files.try_push(prologue.file(name, directories.len())?).map_err(refused)?;
     }
     if !prologue.empty() {
         return Err(DwarfError::Invalid("extra bytes in DWARF line header"));
@@ -613,7 +683,7 @@ fn decode_unit<'r>(
                         if name.is_empty() {
                             return Err(DwarfError::Invalid("empty DWARF define_file name"));
                         }
-                        files.push(operand.file(name, directories.len())?);
+                        files.try_push(operand.file(name, directories.len())?).map_err(refused)?;
                     }
                     4 => state.discriminator = operand.uleb()?,
                     _ => {
@@ -650,7 +720,9 @@ fn decode_unit<'r>(
                     11 => state.epilogue_begin = true,
                     12 => state.isa = unit.uleb()?,
                     _ => {
-                        for _ in 0..header.standard_lengths[usize::from(standard - 1)] {
+                        let count = header.standard_lengths.get(usize::from(standard - 1))
+                            .ok_or(DwarfError::Invalid("missing DWARF standard opcode length"))?;
+                        for _ in 0..*count {
                             blaze_leb128::skip(unit.bytes, &mut unit.at)?;
                         }
                     }
@@ -711,6 +783,7 @@ pub fn decode_debug_line<'r: 'a, 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{input::Platform, layout::Placed};
     use blaze_mem::{Frame, Tag};
 
     const START: u64 = 0xf000_0000_0000_0000;
@@ -720,11 +793,29 @@ mod tests {
         DebugLineFile { name: "other.rs", dir_index: 0 },
     ];
 
+    fn program_offset(bytes: &[u8]) -> usize {
+        let len = u32::from_le_bytes(bytes[6..10].try_into().unwrap());
+        10 + usize::try_from(len).unwrap()
+    }
+
     const fn row(address_offset: u64, line: u32) -> DebugLineRow {
         DebugLineRow {
             address_offset, file_idx: 1, line, column: 0, is_stmt: true,
             prologue_end: false, epilogue_begin: false,
         }
+    }
+
+    #[test]
+    fn rejects_untrusted_file_and_directory_indices() {
+        let mut state = State::new(true);
+        state.file = u64::MAX;
+        assert!(state.emit(&DIRS, &FILES).is_err());
+        state.file = 1;
+        let files = [DebugLineFile { name: "bad.rs", dir_index: 2 }];
+        assert!(matches!(
+            state.emit(&DIRS, &files),
+            Err(DwarfError::Invalid("DWARF directory index out of bounds"))
+        ));
     }
 
     #[test]
@@ -756,7 +847,7 @@ mod tests {
             let bytes = with alloc = alloc { encode_debug_line(&program, min_inst_len).unwrap() };
             let bytes = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
             assert_eq!(bytes[10], min_inst_len);
-            let start_of_code = 10 + crate::bytes::get32(&bytes, 6) as usize;
+            let start_of_code = program_offset(&bytes);
             // `set_address`, then `prologue_end` and two known special opcodes.
             assert_eq!(&bytes[start_of_code..start_of_code + 3], &[0, 9, 2]);
             assert_eq!(&bytes[start_of_code + 11..start_of_code + 14], &[10, 22, 30]);
@@ -793,7 +884,7 @@ mod tests {
         let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
         let bytes = with alloc = alloc { encode_debug_line(&program, 4).unwrap() };
         let mut bytes = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
-        let delta_opcode = 10 + crate::bytes::get32(&bytes, 6) as usize + 11;
+        let delta_opcode = program_offset(&bytes) + 11;
         assert_eq!(&bytes[delta_opcode..delta_opcode + 2], &[3, 16]);
         assert_eq!(decode_debug_line(&bytes, bump).unwrap().lookup_address(START).unwrap().line, 17);
         bytes[delta_opcode + 1] = 15;

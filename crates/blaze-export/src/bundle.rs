@@ -156,7 +156,7 @@ impl MachoLayout {
         let linkedit = self.linkedit.ok_or(BundleError::MachoSignature)?;
         if text.offset != 0 || text.size < self.commands_end || text.size > linkedit.offset
             || signature.offset < linkedit.offset || !signature.offset.is_multiple_of(sign::ALIGNMENT as u64)
-            || signature.size == 0 || signature.offset + signature.size != file_len
+            || signature.size == 0 || signature.offset.checked_add(signature.size) != Some(file_len)
             || linkedit.offset.checked_add(linkedit.size) != Some(file_len)
         {
             return Err(BundleError::MachoSignature);
@@ -235,7 +235,8 @@ fn macho_layout<E>(
                 {
                     return Err(bad_commands);
                 }
-                let field = match &command[8..24] {
+                let name = command.get(8..24).ok_or(LocateError::Format(BundleError::MachoCommands))?;
+                let field = match name {
                     b"__TEXT\0\0\0\0\0\0\0\0\0\0" => Some(&mut layout.text),
                     b"__LINKEDIT\0\0\0\0\0\0" => Some(&mut layout.linkedit),
                     _ => None,
@@ -336,9 +337,9 @@ pub fn assemble(
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
             .map_err(|cause| BundleError::Integer { what: "signature size", cause })?;
         let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
-        let filesize = u64::from(file_end) - linkedit.offset;
+        let filesize = u64::from(file_end).checked_sub(linkedit.offset).ok_or(BundleError::MachoSignature)?;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
-        let vmsize = filesize.next_multiple_of(page);
+        let vmsize = filesize.checked_next_multiple_of(page).ok_or(BundleError::TooLarge)?;
         linkedit.vmaddr.checked_add(vmsize).ok_or(BundleError::TooLarge)?;
         Some((signature, text, linkedit, dataoff, datasize, filesize, vmsize))
     } else {
@@ -354,7 +355,7 @@ pub fn assemble(
         .map_err(|cause| BundleError::Integer { what: "payload offset", cause })?;
     let launcher = launcher.get(..payload_offset).ok_or(BundleError::Bounds)?;
     let marker = launcher_marker(launcher)?;
-    let mut out = LinearGuard::new(Vec::with_capacity(final_len), move |v| v.drop_with(alloc));
+    let mut out = LinearGuard::new(Vec::try_with_capacity(final_len).map_err(|_| BundleError::TooLarge)?, move |v| v.drop_with(alloc));
     out.extend_from_slice(launcher);
     *out.get_mut(marker + BUNDLE_LAUNCHER_MARKER.len() - 1).ok_or(BundleError::LauncherMarker)? = BUNDLE_REQUIRED_BYTE;
     out.extend_from_slice(payload);
@@ -368,10 +369,14 @@ pub fn assemble(
             .map_err(|cause| BundleError::Integer { what: "__LINKEDIT command offset", cause })?;
         let signature_command = usize::try_from(signature.command)
             .map_err(|cause| BundleError::Integer { what: "signature command offset", cause })?;
-        bytes::set64(&mut out, linkedit_command + 32, vmsize);
-        bytes::set64(&mut out, linkedit_command + 48, filesize);
-        bytes::set32(&mut out, signature_command + 8, dataoff);
-        bytes::set32(&mut out, signature_command + 12, datasize);
+        let segment = out.as_mut_slice().get_mut(linkedit_command..).and_then(|tail| tail.get_mut(..56))
+            .ok_or(BundleError::MachoCommands)?;
+        bytes::set64(segment, 32, vmsize);
+        bytes::set64(segment, 48, filesize);
+        let signature = out.as_mut_slice().get_mut(signature_command..).and_then(|tail| tail.get_mut(..16))
+            .ok_or(BundleError::MachoCommands)?;
+        bytes::set32(signature, 8, dataoff);
+        bytes::set32(signature, 12, datasize);
         if !sign::sign(&mut out, SIGNATURE_ID, text.size, true) {
             return Err(BundleError::TooLarge);
         }

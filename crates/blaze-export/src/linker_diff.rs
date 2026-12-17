@@ -816,6 +816,28 @@ mod tests {
     }
 
     #[test]
+    fn defined_macho_symbol_requires_an_existing_section() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // One LC_SYMTAB, one N_SECT symbol named "a", and no segment commands.
+        let mut bytes = [0u8; 75];
+        bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+        bytes[16] = 1;
+        bytes[20] = 24;
+        bytes[32] = 2;
+        bytes[36] = 24;
+        bytes[40] = 56;
+        bytes[44] = 1;
+        bytes[48] = 72;
+        bytes[52] = 3;
+        bytes[56] = 1;
+        bytes[60] = 0x0e;
+        bytes[61] = 1;
+        bytes[73] = b'a';
+        let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(result, Err(super::DiffError::Malformed("Mach-O symbol section")));
+    }
+
+    #[test]
     fn malformed_signature_blob_is_reported_as_invalid() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = fixture(Platform::MacosArm64);
