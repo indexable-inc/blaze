@@ -318,7 +318,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             if !alloc.live {
                 return Ok(Err("an access to a dead slot"));
             }
-            if offset < 0 || offset.checked_add(size).is_none_or(|end| end > i128::from(alloc.size)) {
+            if offset < 0 || offset.checked_add(size).map_or(true, |end| end > i128::from(alloc.size)) {
                 return Ok(Err("an access out of its slot"));
             }
         }

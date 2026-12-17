@@ -539,7 +539,7 @@ fn slot_tag_load(view: View<'_>, inst: usize, slots: &[SlotTagHistory]) -> Optio
     let mut o = view.operands(inst);
     let slot = direct_slot(view, o.value())?;
     let offset = o.offset();
-    let bytes = ty.bits(view.head.ptr_bits).div_ceil(8);
+    let bytes = crate::arith::ceil_div_u32(ty.bits(view.head.ptr_bits), 8);
     let record = view.slots[slot as usize];
     if slots[slot as usize].escapes
         || offset < 0
@@ -602,9 +602,9 @@ fn slot_tag_write(view: View<'_>, inst: usize, tag: SlotTag) -> Option<Option<Va
                 return Some(None);
             }
             let start = i64::from(offset);
-            let end = start + i64::from(bits.div_ceil(8));
+            let end = start + i64::from(crate::arith::ceil_div_u32(bits, 8));
             let tag_start = i64::from(tag.offset);
-            let tag_end = tag_start + i64::from(tag.ty.bits(view.head.ptr_bits).div_ceil(8));
+            let tag_end = tag_start + i64::from(crate::arith::ceil_div_u32(tag.ty.bits(view.head.ptr_bits), 8));
             (start < tag_end && tag_start < end).then_some(None)
         }
         other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
@@ -1501,7 +1501,7 @@ fn collect_relational_facts<P: RulePlantPolicy>(
             scan_budget -= 1;
             let f = out[idx];
             let doms_term = if f.dom_block == h {
-                f.after_inst.is_none_or(|ai| ai < h_term)
+                f.after_inst.map_or(true, |ai| ai < h_term)
             } else {
                 cfg.strictly_dominates(f.dom_block, h)
             };
@@ -1605,7 +1605,7 @@ fn prove_icmp_at<P: RulePlantPolicy>(
         }
         *rel_fuel -= 1;
         let doms = if f.dom_block == at_block {
-            f.after_inst.is_none_or(|ai| at_inst > ai)
+            f.after_inst.map_or(true, |ai| at_inst > ai)
         } else {
             cfg.strictly_dominates(f.dom_block, at_block)
         };
@@ -2240,7 +2240,7 @@ impl<P: RulePlantPolicy> verified_rules::VerifiedRuleEnv for EgraphRuleEnv<'_, '
                 continue;
             }
             let dom_ok = if f.dom_block == self.block {
-                f.after_inst.is_none_or(|ai| self.inst > ai)
+                f.after_inst.map_or(true, |ai| self.inst > ai)
             } else {
                 self.cfg.dominates(f.dom_block, self.block)
             };

@@ -324,7 +324,7 @@ fn is_stride_aligned_end(view: &View<'_>, iv_init: u32, bound: u32, elem_shift: 
     };
     let oi = to_idx(off_v);
     if let Some(c) = super::decode::const_i64(view, oi) {
-        return (c.cast_unsigned() & (elem_bytes - 1)) == 0;
+        return (c as u64 & (elem_bytes - 1)) == 0;
     }
     let op = view.op(oi);
     if op == Op::Shl {
@@ -1415,7 +1415,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                                         && src_ty.is_int()
                                         && supported_elem(src_ty, vec_bytes).is_some()
                                     {
-                                        if max_mem_ty.is_none_or(|prev| src_ty.bits(64) > prev.bits(64)) {
+                                        if max_mem_ty.map_or(true, |prev| src_ty.bits(64) > prev.bits(64)) {
                                             max_mem_ty = Some(src_ty);
                                             saw_mixed_mem = true;
                                         }
@@ -1762,7 +1762,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         && p_ty.is_int()
                         && p_ty.bits(64) > elem_ty.bits(64)
                         && supported_elem(p_ty, vec_bytes).is_some()
-                        && widest_red_ty.is_none_or(|w| p_ty.bits(64) > w.bits(64))
+                        && widest_red_ty.map_or(true, |w| p_ty.bits(64) > w.bits(64))
                     {
                         widest_red_ty = Some(p_ty);
                     }
@@ -1885,7 +1885,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 }
                 let idx = to_idx(at(view.data, inst));
                 let ptr = at(view.extra, idx);
-                let off = at(view.extra, idx + 1).cast_signed();
+                let off = at(view.extra, idx + 1) as i32;
                 let addr_match = match iv_kind {
                     IvKind::Counted { .. } => {
                         match_unit_stride_addr(view, ptr, off, iv_inst, mem_shift, is_not_inv_blk, inst_block)
@@ -1923,7 +1923,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 let idx = to_idx(at(view.data, inst));
                 let sv = at(view.extra, idx);
                 let ptr = at(view.extra, idx + 1);
-                let off = at(view.extra, idx + 2).cast_signed();
+                let off = at(view.extra, idx + 2) as i32;
                 let mem_ty = Ty(at(view.tys, to_idx(sv)));
                 let Some(mem_shift) = elem_shift_of(mem_ty) else {
                     bad_body = true;
@@ -2638,7 +2638,7 @@ fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
         let st_idx = to_idx(at(view.data, to_idx(store_inst)));
         let store_val = at(view.extra, st_idx);
         let store_ptr = at(view.extra, st_idx + 1);
-        let store_off = at(view.extra, st_idx + 2).cast_signed();
+        let store_off = at(view.extra, st_idx + 2) as i32;
         if Ty(at(view.tys, to_idx(store_val))) != elem_ty {
             continue;
         }
@@ -2736,7 +2736,7 @@ fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
         // Verify `Load` and `Store` address the exact same unit-stride location.
         let ld_idx = to_idx(at(view.data, to_idx(load_inst)));
         let load_ptr = at(view.extra, ld_idx);
-        let load_off = at(view.extra, ld_idx + 1).cast_signed();
+        let load_off = at(view.extra, ld_idx + 1) as i32;
         let (ld_addr, st_addr) = match iv_kind {
             IvKind::Counted { .. } => (
                 match_unit_stride_addr(view, load_ptr, load_off, iv_inst, elem_shift, is_not_inv_blk, inst_block),
@@ -3068,14 +3068,14 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
             let emit_load_at = |func: &mut Func<A>, k: i32| -> u32 {
                 let idx = to_u32(func.extra.len());
                 func.extra.push(p_param);
-                func.extra.push(plan.const_off.wrapping_add(k.wrapping_mul(elem_bytes_i32)).cast_unsigned());
+                func.extra.push(plan.const_off.wrapping_add(k.wrapping_mul(elem_bytes_i32)) as u32);
                 push_inst(func, Op::Load, Flags::NONE, plan.elem_ty, idx, plan.load_mem_attr)
             };
             let emit_store_at = |func: &mut Func<A>, k: i32, val: u32| {
                 let idx = to_u32(func.extra.len());
                 func.extra.push(val);
                 func.extra.push(p_param);
-                func.extra.push(plan.const_off.wrapping_add(k.wrapping_mul(elem_bytes_i32)).cast_unsigned());
+                func.extra.push(plan.const_off.wrapping_add(k.wrapping_mul(elem_bytes_i32)) as u32);
                 push_inst(func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.store_mem_attr);
             };
 
@@ -3582,7 +3582,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     let eff_data = emit_data_val(func.ops.len(), eff, fixups);
                     let mut addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, eff_data, 0);
                     if const_off != 0 {
-                        let k_off = push_iconst(func, Ty::I64, i64::from(const_off).cast_unsigned());
+                        let k_off = push_iconst(func, Ty::I64, i64::from(const_off) as u64);
                         addr = push_bin(func, Op::Add, Flags::NONE, Ty::I64, addr, k_off);
                     }
                     if add_iv_init && !iv_starts_zero {
@@ -3604,7 +3604,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                  -> EmitVal {
                     let mut ptr = eff;
                     if const_off != 0 {
-                        let k_off = push_iconst(func, Ty::I64, i64::from(const_off).cast_unsigned());
+                        let k_off = push_iconst(func, Ty::I64, i64::from(const_off) as u64);
                         ptr = EmitVal::New(push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, ptr, EmitVal::New(k_off), out_fixups));
                     }
                     if add_iv_init && !iv_starts_zero {
@@ -4219,12 +4219,12 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let si = at(&load_stream_idx, lidx);
                 let vptr = at(&ptr_params, si);
                 let load_ty = if has_popcnt { loop_vec_ty } else { ld.mem_vec_ty };
-                let lane_bytes_i32 = (plan.lanes << ld.mem_shift).cast_signed();
+                let lane_bytes_i32 = (plan.lanes << ld.mem_shift) as i32;
                 for (u, vm) in vmaps.iter_mut().enumerate() {
                     let idx = to_u32(func.extra.len());
                     func.extra.push(vptr);
                     let u_i32 = i32::try_from(u).unwrap_or(0);
-                    func.extra.push(ld.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)).cast_unsigned());
+                    func.extra.push(ld.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)) as u32);
                     let q = push_inst(&mut func, Op::Load, Flags::NONE, load_ty, idx, ld.mem_attr);
                     set_at(vm, to_idx(ld.inst), q);
                 }
@@ -4399,14 +4399,14 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             for (sidx, st) in plan.stores.iter().enumerate() {
                 let si = at(&store_stream_idx, sidx);
                 let dptr = at(&ptr_params, si);
-                let lane_bytes_i32 = (plan.lanes << st.mem_shift).cast_signed();
+                let lane_bytes_i32 = (plan.lanes << st.mem_shift) as i32;
                 for (u, vm) in vmaps.iter().enumerate() {
                     let sv = at(vm, to_idx(st.store_val));
                     let idx = to_u32(func.extra.len());
                     func.extra.push(sv);
                     func.extra.push(dptr);
                     let u_i32 = i32::try_from(u).unwrap_or(0);
-                    func.extra.push(st.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)).cast_unsigned());
+                    func.extra.push(st.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)) as u32);
                     push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, st.mem_attr);
                 }
                 let is_last_store_of_stream =

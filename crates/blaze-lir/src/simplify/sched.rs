@@ -250,7 +250,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    let words = len.div_ceil(64);
+    let words = crate::arith::ceil_div_usize(len, 64);
     if blocks == 0
         || words == 0
         || blocks > MAX_LIVENESS_BLOCKS

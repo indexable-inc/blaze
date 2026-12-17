@@ -749,7 +749,7 @@ fn slow_half<A: Allocator + Copy>(
                 values[x] = j as u32;
             } else {
                 spills = true;
-                let size = Ty(v.tys[x]).bits(v.head.ptr_bits).div_ceil(8);
+                let size = crate::arith::ceil_div_u32(Ty(v.tys[x]).bits(v.head.ptr_bits), 8);
                 let slot = f.slots.len() as u32;
                 f.slots.push(SlotRec {
                     size, align: size.trailing_zeros() as u8, kind: SlotKind::Temp as u8, pad: [0; 2],

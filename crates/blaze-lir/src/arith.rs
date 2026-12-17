@@ -15,6 +15,15 @@ use crate::{FloatCond, IntCond, Op, Ty};
 #[path = "eval/float.rs"]
 pub(crate) mod float;
 
+// Add the rounding bit after division so even the maximum numerator fits.
+pub(crate) const fn ceil_div_u32(n: u32, d: u32) -> u32 {
+    n / d + (n % d != 0) as u32
+}
+
+pub(crate) const fn ceil_div_usize(n: usize, d: usize) -> usize {
+    n / d + (n % d != 0) as usize
+}
+
 // Group the rejected operations by evaluator. Each dispatch still has to account for every
 // opcode, including new ones, without repeating the entire set of unrelated operations.
 macro_rules! int_binary {

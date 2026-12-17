@@ -558,7 +558,7 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
         return Ok(());
     }
     let blocks = view.blocks();
-    let words = slots.div_ceil(64);
+    let words = crate::arith::ceil_div_usize(slots, 64);
 
     // Per-block transfer functions: last SlotAddr/SlotDead per slot in the block.
     let mut gen_bits = filled(blocks * words, 0u64, alloc);

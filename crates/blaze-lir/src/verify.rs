@@ -1258,7 +1258,7 @@ fn check_memory(
         if let Some(MemoryFact::Slot(id)) = fact(operands.value()) {
             let slot = view.slots[id.index()];
             let access = if op == Op::Cmpxchg { view.ty(operands.value()) } else { stored };
-            let bytes = access.bits(view.head.ptr_bits).div_ceil(8);
+            let bytes = crate::arith::ceil_div_u32(access.bits(view.head.ptr_bits), 8);
             // The stream checks the complete slot table only at finish.
             if slot.align >= 32 || bytes > slot.size || (1u32 << slot.align) < bytes {
                 return Err("an atomic access wider than its slot or its alignment");

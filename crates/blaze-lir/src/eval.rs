@@ -383,15 +383,15 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     // Plain ptr_add wraps at the target address width. Provenance-free
                     // pointers store unsigned addresses, slot offsets are signed.
                     let bits = self.view.head.ptr_bits;
-                    let sum = offset.wrapping_add(by).cast_unsigned();
+                    let sum = offset.wrapping_add(by) as u128;
                     let offset = if slot == Val::NO_SLOT {
-                        (sum & crate::arith::mask(bits)).cast_signed()
+                        (sum & crate::arith::mask(bits)) as i128
                     } else {
                         sext(sum, bits)
                     };
                     Val::Ptr { slot, offset }
                 } else {
-                    if sext(by.cast_unsigned(), self.view.head.ptr_bits) != by {
+                    if sext(by as u128, self.view.head.ptr_bits) != by {
                         return undefined("an `inbounds` step outside target isize");
                     }
                     match self.inbounds(inst, slot, offset, by)? {

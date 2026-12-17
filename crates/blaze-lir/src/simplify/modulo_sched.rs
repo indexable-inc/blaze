@@ -618,7 +618,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                     if matches!(op, Op::Udiv | Op::Urem) {
                         let idx = to_idx(at(view.data, inst));
                         let rhs = to_idx(at(view.extra, idx + 1));
-                        if Narrow.const_u64(view, rhs).is_none_or(|d| d == 0) {
+                        if Narrow.const_u64(view, rhs).map_or(true, |d| d == 0) {
                             body_ok = false;
                             break;
                         }
@@ -887,10 +887,9 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         if matches!(shape, LoopShape::HeaderBody { .. }) {
             alu_ops = alu_ops.saturating_add(1);
         }
-        let res_mii = alu_ops
-            .div_ceil(M5_ALU_PORTS)
-            .max(fp_ops.div_ceil(M5_FP_PORTS))
-            .max(ldst_ops.div_ceil(M5_LDST_PORTS))
+        let res_mii = crate::arith::ceil_div_u32(alu_ops, M5_ALU_PORTS)
+            .max(crate::arith::ceil_div_u32(fp_ops, M5_FP_PORTS))
+            .max(crate::arith::ceil_div_u32(ldst_ops, M5_LDST_PORTS))
             .max(1);
 
         // Compute `RecMII`: maximum intra-iteration latency path from each loop-carried param `p`

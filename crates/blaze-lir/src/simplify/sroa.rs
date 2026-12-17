@@ -214,7 +214,7 @@ fn constant(view: &View<'_>, value: u32) -> Option<i128> {
 
 /// The bytes a scalar or fixed-width vector of `ty` takes.
 fn bytes(ty: Ty, ptr_bits: u32) -> i128 {
-    i128::from(ty.bits(ptr_bits).div_ceil(8))
+    i128::from(crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8))
 }
 
 /// True for fixed-width native 128-bit SIMD vectors (`<16 x i8>`, `<8 x i16>`, `<4 x i32>`,
@@ -248,7 +248,7 @@ fn candidates_in(
     end: i128,
     ptr_bits: u32,
 ) -> &[(u32, i128, u16)] {
-    let width = i128::from(ptr_bits.max(128).div_ceil(8));
+    let width = i128::from(crate::arith::ceil_div_u32(ptr_bits.max(128), 8));
     let lo = fields.partition_point(|f| (f.0, f.1) <= (slot, start - width));
     let hi = fields.partition_point(|f| (f.0, f.1) < (slot, end));
     &fields[lo..hi]
@@ -608,7 +608,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                             (to_idx(at_u32(view.extra, extra)), extra + 2)
                         };
                         let ty = Ty(at_u16(view.tys, value));
-                        let off = i128::from(at_u32(view.extra, off_idx).cast_signed());
+                        let off = i128::from(at_u32(view.extra, off_idx) as i32);
                         match base.checked_add(off) {
                             Some(total) if is_sroa_ty(ty) && total >= 0 && total <= slot_size - bytes(ty, ptr_bits) => {
                                 partner_fields.push((s, total, ty.0));
@@ -1033,7 +1033,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         SlotOperand::Load => {
                             let load_ty = Ty(at_u16(view.tys, inst));
                             let extra_at = to_idx(at_u32(view.data, inst));
-                            let load_off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
+                            let load_off = i128::from(at_u32(view.extra, extra_at + 1) as i32);
                             if !is_sroa_ty(load_ty) || load_ty.is_none() || load_off < 0 {
                                 uses_ok = false;
                                 break;
@@ -1153,7 +1153,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                             SlotOperand::Load => {
                                 let ty = Ty(at_u16(view.tys, inst));
                                 let off = i128::from(
-                                    at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1).cast_signed(),
+                                    at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1) as i32,
                                 );
                                 if let Some(total) = base.checked_add(off) {
                                     if is_sroa_ty(ty)
@@ -1172,7 +1172,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 let extra_at = to_idx(at_u32(view.data, inst));
                                 let stored = at_u32(view.extra, extra_at);
                                 let ty = Ty(at_u16(view.tys, to_idx(stored)));
-                                let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
+                                let off = i128::from(at_u32(view.extra, extra_at + 2) as i32);
                                 if let Some(total) = base.checked_add(off) {
                                     if is_sroa_ty(ty)
                                         && total >= 0
@@ -1428,7 +1428,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         if let Some(&(off_i32, load_ty)) = plan_fields.get(f_idx) {
                             let extra_start = to_u32(out.func.extra.len());
                             out.value(arg_val, at);
-                            out.func.extra.push(off_i32.cast_unsigned());
+                            out.func.extra.push(off_i32 as u32);
                             let ld = out.raw(Op::Load, 0, load_ty.0, extra_start, 0, term_loc);
                             with alloc = wave_alloc { edge_loads.push(ld) };
                         }

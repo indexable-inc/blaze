@@ -732,10 +732,10 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Ule | IntCond::Eq => tighten(c),
                     IntCond::Ult if c > 0 => tighten(c - 1),
-                    IntCond::Sle if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
+                    IntCond::Sle if (c as i64) >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c)
                     }
-                    IntCond::Slt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
+                    IntCond::Slt if (c as i64) > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c - 1)
                     }
                     IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Uge
@@ -747,10 +747,10 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Uge | IntCond::Eq => tighten(c),
                     IntCond::Ugt if c > 0 => tighten(c - 1),
-                    IntCond::Sge if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
+                    IntCond::Sge if (c as i64) >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c)
                     }
-                    IntCond::Sgt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
+                    IntCond::Sgt if (c as i64) > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c - 1)
                     }
                     IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt
@@ -847,7 +847,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
         let lo_i = if extent.iv_init == NONE {
             0u64
         } else if let Some(c) = Narrow.const_u64(view, to_idx(extent.iv_init)) {
-            if extent.is_signed && c.cast_signed() < 0 {
+            if extent.is_signed && (c as i64) < 0 {
                 return false;
             }
             c
@@ -945,8 +945,8 @@ pub fn provably_noalias_loop_accesses_with_escape(
         .is_some_and(|cap_max| {
             u128::from(max_total_coeff)
                 .checked_mul(u128::from(cap_max))
-                .and_then(|bytes| bytes.checked_add(const_span.cast_unsigned()))
-                .is_some_and(|total| total <= u128::from(i64::MAX.cast_unsigned()))
+                .and_then(|bytes| bytes.checked_add(const_span as u128))
+                .is_some_and(|total| total <= u128::from(i64::MAX as u64))
         })
 }
 
@@ -1113,7 +1113,7 @@ mod tests {
             } else {
                 -999
             };
-            let v = d.iconst(Ty::I32, init_v.cast_unsigned().into());
+            let v = d.iconst(Ty::I32, u128::from(init_v as u32));
             let off = i32::try_from(idx * 4).expect("fixture value fits");
             d.store(Flags::NONE, v, base, off, MemAttrs::aligned(2));
         }
@@ -1145,7 +1145,7 @@ mod tests {
         .expect("eval driver runs");
         match outcome {
             Outcome::Returned(vals) => match vals.first().copied() {
-                Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits").cast_signed(),
+                Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits") as i64,
                 other => panic!("expected Int return, got {other:?}"),
             },
             other => panic!("expected Returned, got {other:?}"),
@@ -1604,7 +1604,7 @@ mod tests {
             .expect("eval runs")
             {
                 Outcome::Returned(vals) => match vals.first().copied() {
-                    Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits").cast_signed(),
+                    Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits") as i64,
                     other => panic!("unexpected return: {other:?}"),
                 },
                 other => panic!("unexpected outcome: {other:?}"),

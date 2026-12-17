@@ -735,8 +735,8 @@ fn prop_folds_float_int_conversions_and_fdiv_bit_exact_against_eval() {
     // 2. Differential check across SitoFp, UitoFp, Fpext, Fptrunc, FptoUi, FptoSi, Bitcast
     //    including negative, NaN, and out-of-range saturation cases.
     let cases: &[(Op, Ty, Ty, u128)] = &[
-        (Op::SitoFp, Ty::I32, Ty::F64, u128::from((-42i32).cast_unsigned())),
-        (Op::SitoFp, Ty::I64, Ty::F32, u128::from(i64::MIN.cast_unsigned())),
+        (Op::SitoFp, Ty::I32, Ty::F64, u128::from((-42i32) as u32)),
+        (Op::SitoFp, Ty::I64, Ty::F32, u128::from(i64::MIN as u64)),
         (Op::UitoFp, Ty::I64, Ty::F64, u128::from(u64::MAX)),
         (Op::Fpext, Ty::F32, Ty::F64, u128::from((-3.25f32).to_bits())),
         (Op::Fptrunc, Ty::F64, Ty::F32, u128::from(core::f64::consts::PI.to_bits())),

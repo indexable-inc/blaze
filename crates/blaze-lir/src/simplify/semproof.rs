@@ -410,8 +410,8 @@ impl<'a> CertifiedParamProof<'a> {
                     "signed range {lo}..={hi} out of bv{width} bounds {min_s}..={max_s} for `{item_name}`"
                 )));
             }
-            let lo_u = lo.cast_unsigned() & mask;
-            let hi_u = hi.cast_unsigned() & mask;
+            let lo_u = lo as u64 & mask;
+            let hi_u = hi as u64 & mask;
             let unsigned_range = if lo >= 0 || hi < 0 { Some((lo_u, hi_u)) } else { None };
             (lo_u, hi_u, BvCmp::Sge, BvCmp::Sle, unsigned_range)
         } else {

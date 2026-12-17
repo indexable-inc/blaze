@@ -1430,7 +1430,7 @@ impl<'id> ProjectedPortableWeights<'id> {
         );
         let mut old_to_new = LinearGuard::new(
             with alloc = scratch_alloc { Vec::with_capacity(targets.len()) },
-            move |v: Vec<(PortableBodyKey, BodyId)>| with alloc = scratch_alloc { v.free() },
+            move |v: Vec<(PortableBodyKey, MatchConfidence, BodyId)>| with alloc = scratch_alloc { v.free() },
         );
 
         for &(body, query) in targets {
@@ -1447,11 +1447,12 @@ impl<'id> ProjectedPortableWeights<'id> {
             if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
                 with alloc = scratch_alloc { raw_bodies.push(BodyWeight { body, weight: m.decayed_weight }) };
                 with alloc = scratch_alloc { matched_targets.push((body, m)) };
-                with alloc = scratch_alloc { old_to_new.push((m.matched_key, body)) };
+                with alloc = scratch_alloc { old_to_new.push((m.matched_key, m.confidence, body)) };
             }
         }
 
-        old_to_new.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Rank matches for each old target by confidence, then by BodyId.
+        old_to_new.sort_unstable();
 
         let calls_slice = self.calls.as_slice();
         let indirects_slice = self.indirects.as_slice();
@@ -1493,16 +1494,11 @@ impl<'id> ProjectedPortableWeights<'id> {
                     if ind.key.caller != m.matched_key {
                         break;
                     }
-                    let target = match old_to_new
-                        .as_slice()
-                        .binary_search_by_key(&ind.key.target, |row| row.0)
-                    {
-                        Ok(idx) => old_to_new.as_slice().get(idx).map_or(
-                            BodyId(ind.key.target.item_body_digest),
-                            |row| row.1,
-                        ),
-                        Err(_) => BodyId(ind.key.target.item_body_digest),
-                    };
+                    let rows = old_to_new.as_slice();
+                    let idx = rows.partition_point(|row| row.0 < ind.key.target);
+                    let target = rows.get(idx)
+                        .filter(|row| row.0 == ind.key.target)
+                        .map_or(BodyId(ind.key.target.item_body_digest), |row| row.2);
                     let w = policy.decay_weight(ind.weight, m.confidence);
                     if w > 0 {
                         let mut entry = IndirectSiteEntry {

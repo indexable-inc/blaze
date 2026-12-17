@@ -1850,7 +1850,7 @@ pub fn aegraph_optimize<'a>(
                                 Some((resolve(&mut eg, &inst_class, ptr)?, off))
                             });
                             if let Some((ptr_cls, raw_off)) = read {
-                                let off = raw_off.cast_signed();
+                                let off = raw_off as i32;
                                 let mem_attrs = view.mem_attrs(inst);
                                 let align = mem_attrs.map_or(0, |m| m.align);
                                 let range_id = mem_attrs.map_or(0, |m| m.range);
@@ -1892,7 +1892,7 @@ pub fn aegraph_optimize<'a>(
                                     Some((value, address, off, view.tys[u32_ix(val)]))
                                 });
                             if let Some((val_cls, ptr_cls, raw_off, val_ty)) = write {
-                                let off = raw_off.cast_signed();
+                                let off = raw_off as i32;
                                 let align = view.mem_attrs(inst).map_or(0, |m| m.align);
                                 mem_known.push((ptr_cls.0, off, val_ty, align, 0, val_cls.0));
                             }
@@ -4286,7 +4286,7 @@ pub(super) fn try_emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, 
         }
         return push_raw_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0, loc);
     };
-    push_raw_inst(func, Op::Iconst, Flags::NONE, ty, small.cast_unsigned(), 0, loc)
+    push_raw_inst(func, Op::Iconst, Flags::NONE, ty, small as u32, 0, loc)
 }
 
 #[inline]
@@ -5124,14 +5124,14 @@ mod tests {
         for &(x, y) in inputs {
             let ref_res = eval::run_in(
                 func.view(),
-                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
+                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
                 10_000,
                 alloc,
             )
             .expect("reference eval");
             let opt_res = eval::run_in(
                 opt_view,
-                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
+                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
                 10_000,
                 alloc,
             )
@@ -5284,14 +5284,14 @@ mod tests {
         for &(x, y) in &[(3i64, 4i64), (-11, 29), (1000, -500)] {
             let r1 = eval::run_in(
                 func.view(),
-                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
+                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
                 10_000,
                 alloc,
             )
             .unwrap();
             let r2 = eval::run_in(
                 ov,
-                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
+                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
                 10_000,
                 alloc,
             )
@@ -5314,9 +5314,9 @@ mod tests {
 
         for &(n, a, k) in &[(0i64, 5i64, 9i64), (1, 10, 20), (17, -3, 42)] {
             let args = [
-                Val::Int(u128::from(n.cast_unsigned())),
-                Val::Int(u128::from(a.cast_unsigned())),
-                Val::Int(u128::from(k.cast_unsigned())),
+                Val::Int(u128::from(n as u64)),
+                Val::Int(u128::from(a as u64)),
+                Val::Int(u128::from(k as u64)),
             ];
             let r_ref = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
             let r_new = eval::run_in(single_out.func.view(), &args, 100_000, alloc).unwrap();

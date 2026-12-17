@@ -147,10 +147,10 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
                 if sr == 0 && cr >= 0 {
-                    let factor = cr.cast_unsigned();
+                    let factor = cr as u64;
                     with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(cr)?)) };
                 } else if sl == 0 && cl >= 0 {
-                    let factor = cl.cast_unsigned();
+                    let factor = cl as u64;
                     with alloc = wave_alloc { vals.push((sr.checked_mul(factor)?, cr.checked_mul(cl)?)) };
                 } else {
                     return None;
@@ -158,7 +158,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
             }
             IvFrame::CombineShl(factor) => {
                 let (sl, cl) = vals.pop()?;
-                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor.cast_signed())?)) };
+                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor as i64)?)) };
             }
             IvFrame::CombineAdd => {
                 let (sr, cr) = vals.pop()?;
@@ -183,7 +183,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 } else {
                     return None;
                 };
-                if field < 0 || !disjoint_field(stride, offset.cast_unsigned(), field.cast_unsigned()) {
+                if field < 0 || !disjoint_field(stride, offset as u64, field as u64) {
                     return None;
                 }
                 with alloc = wave_alloc { vals.push((stride, offset.checked_add(field)?)) };
@@ -449,7 +449,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             continue;
         }
         let slot_size = u64::from(slot_rec.size);
-        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(i32::MAX.cast_unsigned())) {
+        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(i32::MAX as u32)) {
             continue;
         }
         let slot_id = to_u32(slot_idx);
@@ -576,12 +576,12 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     break;
                 }
                 let p = at(v.extra, idx + 1);
-                let o = at(v.extra, idx + 2).cast_signed();
+                let o = at(v.extra, idx + 2) as i32;
                 let t = Ty(at(v.tys, to_idx(val)));
                 (p, o, t)
             } else {
                 let p = at(v.extra, idx);
-                let o = at(v.extra, idx + 1).cast_signed();
+                let o = at(v.extra, idx + 1) as i32;
                 let t = Ty(at(v.tys, inst));
                 (p, o, t)
             };
@@ -608,7 +608,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 else {
                     continue;
                 };
-                if scale < 16 || !slot_size.is_multiple_of(scale) || slot_size / scale < 2 {
+                if scale < 16 || slot_size % scale != 0 || slot_size / scale < 2 {
                     continue;
                 }
                 if total_off < 0 {

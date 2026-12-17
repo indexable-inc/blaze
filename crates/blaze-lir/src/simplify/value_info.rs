@@ -522,8 +522,8 @@ impl ValFact {
             if (cand_zeros & ones) == 0 {
                 zeros = cand_zeros;
             }
-            let u_lo = slo.cast_unsigned() & mask;
-            let u_hi = shi.cast_unsigned() & mask;
+            let u_lo = slo as u128 & mask;
+            let u_hi = shi as u128 & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -535,8 +535,8 @@ impl ValFact {
             if (zeros & cand_ones) == 0 {
                 ones = cand_ones;
             }
-            let u_lo = slo.cast_unsigned() & mask;
-            let u_hi = shi.cast_unsigned() & mask;
+            let u_lo = slo as u128 & mask;
+            let u_hi = shi as u128 & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -595,7 +595,7 @@ impl ValFact {
         }
 
         if slo == shi {
-            let c = slo.cast_unsigned() & mask;
+            let c = slo as u128 & mask;
             if (c & ones) == ones && (c & zeros) == 0 {
                 lo = c;
                 hi = c;
@@ -1475,7 +1475,7 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
                 .get(b)
                 .copied()
                 .and_then(BlockKind::from_byte)
-                .is_none_or(BlockKind::is_landing);
+                .map_or(true, BlockKind::is_landing);
             if is_landing {
                 set_at(targets_only.as_mut_slice(), b, false);
             }
@@ -3613,7 +3613,7 @@ impl<'id> ValueInfo<'id> {
             if analyzer.cur_entries.is_empty() {
                 Vec::new()
             } else {
-                with alloc = scratch_alloc { Vec::from_elem(0u64, len.div_ceil(64)) }
+                with alloc = scratch_alloc { Vec::from_elem(0u64, crate::arith::ceil_div_usize(len, 64)) }
             },
             move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
@@ -4243,8 +4243,8 @@ mod tests {
             assert_eq!(info.known_bits(guarded, offset.index()).zeros, !7u128);
 
             // Negative control on `entry` and `unguarded` (no `< 8` guard): upper bound must exceed 64.
-            assert!(info.max_u64(entry, sel.index()).is_none_or(|m| m > 64));
-            assert!(info.max_u64(unguarded, sel.index()).is_none_or(|m| m > 64));
+            assert!(info.max_u64(entry, sel.index()).map_or(true, |m| m > 64));
+            assert!(info.max_u64(unguarded, sel.index()).map_or(true, |m| m > 64));
             // On `unguarded`, `!(offset < 8)` implies `offset >= 8` (nonzero).
             assert!(info.is_nonzero(unguarded, offset.index()));
             assert_eq!(info.range(unguarded, offset.index()).lo, 8);

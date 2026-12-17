@@ -177,7 +177,7 @@ pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     if buffer.starts_with(pack_wire::MAGIC) {
         return decode_packed(buffer, alloc);
     }
-    if (buffer.as_ptr() as usize).is_multiple_of(blaze_format::ALIGN) {
+    if (buffer.as_ptr() as usize) % blaze_format::ALIGN == 0 {
         return Ok(read(buffer)?.to_func_in(alloc));
     }
     let aligned = blaze_format::AlignedIn::copy_from(buffer, alloc);
@@ -540,7 +540,7 @@ mod tests {
             assert_eq!(read_to_func_in(bytes, TestHeap).unwrap().view(), view);
             let mut shifted = blaze_own::Vec::with_capacity_in(bytes.len() + 1, TestHeap);
             let offset =
-                usize::from((shifted.as_ptr() as usize).is_multiple_of(blaze_format::ALIGN));
+                usize::from((shifted.as_ptr() as usize) % blaze_format::ALIGN == 0);
             shifted.resize(offset, 0);
             shifted.extend_from_slice(bytes);
             assert_eq!(read_to_func_in(&shifted[offset..], TestHeap).unwrap().view(), view);

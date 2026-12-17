@@ -514,7 +514,7 @@ pub(crate) fn int_to_float(op: Op, bits: u128, width: u32, to: Ty) -> Result<u12
 /// the target precision. The remainder stays below twice the root plus one.
 fn sqrt(format: Format, mut m: u128, e: i32) -> u128 {
     m <<= e & 1;
-    let pairs = bit_len(m).div_ceil(2);
+    let pairs = crate::arith::ceil_div_u32(bit_len(m), 2);
     let digits = format.frac + 3;
     let mut root = 0u128;
     let mut rem = 0u128;

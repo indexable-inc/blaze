@@ -159,7 +159,7 @@ fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>)
     if n == 0 {
         return Ok(());
     }
-    let tags = out.zeros(n.div_ceil(4));
+    let tags = out.zeros(crate::arith::ceil_div_usize(n, 4));
     for (i, value) in values.enumerate() {
         let len = 4 - (value | 1).leading_zeros() as usize / 8;
         out.tag_bits(tags + i / 4, ((len - 1) << (2 * (i % 4))) as u8)?;
@@ -180,7 +180,7 @@ impl Column<'_> {
         if n == 0 {
             return self.exact(0);
         }
-        let tags = n.div_ceil(4);
+        let tags = crate::arith::ceil_div_usize(n, 4);
         let codes = self.bytes.get(..tags).ok_or(Error::Truncated)?;
         if n % 4 != 0 && codes[tags - 1] >> (2 * (n % 4)) != 0 {
             return Err(Error::CorruptStream);
@@ -207,7 +207,7 @@ impl Column<'_> {
     // check_groups proved the length, including four readable bytes after
     // the final lane. Keep the incomplete group out of the common path.
     fn groups(self, n: usize, mut emit: impl FnMut(u32) -> Result<()>) -> Result<()> {
-        let (tags, mut data) = self.bytes.split_at(n.div_ceil(4));
+        let (tags, mut data) = self.bytes.split_at(crate::arith::ceil_div_usize(n, 4));
         for &tag in &tags[..n / 4] {
             let (values, width) = unpack_group(tag, data);
             for value in values {
@@ -631,7 +631,7 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
         return Err(Error::CorruptStream);
     }
     let valid =
-        |ty: Ty| ty.is_valid() && ty.compound_row().is_none_or(|r| (r as usize) < compounds);
+        |ty: Ty| ty.is_valid() && ty.compound_row().map_or(true, |r| (r as usize) < compounds);
     if n == 0 {
         col.exact(2 + 2 * col.n)?;
         for pair in bytes.chunks_exact(2) {
@@ -655,7 +655,7 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
     let payload = if n == 1 {
         0
     } else if n <= 16 {
-        col.n.div_ceil(2)
+        crate::arith::ceil_div_usize(col.n, 2)
     } else {
         col.n
     };
@@ -749,7 +749,7 @@ macro_rules! encode {
 
 macro_rules! check {
     (ops, u8, $c:expr) => {
-        if $c.n.div_ceil(85) > $c.bytes.len() || $c.bytes.len() > $c.n {
+        if crate::arith::ceil_div_usize($c.n, 85) > $c.bytes.len() || $c.bytes.len() > $c.n {
             return Err(Error::CorruptStream);
         }
     };
@@ -1520,7 +1520,7 @@ mod codec_tests {
             let expected = match n {
                 0 => 0,
                 1 => 4,
-                2..=16 => 2 + 2 * n + count.div_ceil(2),
+                2..=16 => 2 + 2 * n + crate::arith::ceil_div_usize(count, 2),
                 17..=256 => 2 + 2 * n + count,
                 257.. => 2 + 2 * count,
             };

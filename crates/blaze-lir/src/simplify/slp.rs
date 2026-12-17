@@ -279,12 +279,12 @@ fn build_slp_tree<A: Allocator + Copy>(
                     }
                     let at0 = to_idx(at(view.data, v0_idx));
                     let (base0, off0) =
-                        decompose_ptr_off(view, at(view.extra, at0), at(view.extra, at0 + 1).cast_signed());
+                        decompose_ptr_off(view, at(view.extra, at0), at(view.extra, at0 + 1) as i32);
                     let off0_i32 = i32::try_from(off0).ok()?;
                     for (k, &vk) in lanes_vals.iter().enumerate().skip(1) {
                         let atk = to_idx(at(view.data, to_idx(vk)));
                         let (bk, ok) =
-                            decompose_ptr_off(view, at(view.extra, atk), at(view.extra, atk + 1).cast_signed());
+                            decompose_ptr_off(view, at(view.extra, atk), at(view.extra, atk + 1) as i32);
                         let k_i64 = i64::try_from(k).ok()?;
                         if bk != base0 || ok != off0 + k_i64 * elem_bytes {
                             return None;
@@ -403,7 +403,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 i += 1;
                 continue;
             }
-            let (base0, off0) = decompose_ptr_off(&view, at(view.extra, at0 + 1), at(view.extra, at0 + 2).cast_signed());
+            let (base0, off0) = decompose_ptr_off(&view, at(view.extra, at0 + 1), at(view.extra, at0 + 2) as i32);
             let Ok(off0_i32) = i32::try_from(off0) else {
                 i += 1;
                 continue;
@@ -423,7 +423,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 let atk = to_idx(at(view.data, sk));
                 let vk = at(view.extra, atk);
                 let (bk, ok) =
-                    decompose_ptr_off(&view, at(view.extra, atk + 1), at(view.extra, atk + 2).cast_signed());
+                    decompose_ptr_off(&view, at(view.extra, atk + 1), at(view.extra, atk + 2) as i32);
                 let k_i64 = i64::try_from(k).unwrap_or(0);
                 if Ty(at(view.tys, to_idx(vk))) != store_ty || bk != base0 || ok != off0 + k_i64 * stride {
                     contiguous = false;
@@ -520,7 +520,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                         SlpNode::Load { base, off, mem_attr } => {
                             let idx = to_u32(func.extra.len());
                             push_mapped_extra(&mut func, &val_map, base, &mut fixups);
-                            func.extra.push(off.cast_unsigned());
+                            func.extra.push(off as u32);
                             push_inst(&mut func, Op::Load, Flags::NONE, plan.vec_ty, idx, mem_attr)
                         }
                         SlpNode::Splat(s) => {
@@ -552,7 +552,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 let idx = to_u32(func.extra.len());
                 func.extra.push(at(&emitted_nodes, plan.root));
                 push_mapped_extra(&mut func, &val_map, plan.dst_base, &mut fixups);
-                func.extra.push(plan.dst_off.cast_unsigned());
+                func.extra.push(plan.dst_off as u32);
                 set_at(&mut val_map, inst, push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.dst_attr));
                 continue;
             }
@@ -626,7 +626,7 @@ fn memchr_extent(view: &View<'_>, ptr: u32, preheader: Block) -> Option<u64> {
     // PtrAdd interprets even an unsigned loop index as a signed offset.
     let Ok(offset) = u64::try_from(offset) else { return None };
     let remaining = bytes.checked_sub(offset)?;
-    Some(remaining.min(i64::MAX.cast_unsigned()))
+    Some(remaining.min(i64::MAX as u64))
 }
 
 /// Recognizes a scalar `memchr` byte-search loop (`while i < n { if ptr[i] == needle { found(i); } i += 1; }`)
@@ -759,7 +759,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         }
         let lat = to_idx(at(view.data, load_i));
         let ptr_v = to_idx(at(view.extra, lat));
-        let off = at(view.extra, lat + 1).cast_signed();
+        let off = at(view.extra, lat + 1) as i32;
         if off != 0 || view.op(ptr_v) != Op::PtrAdd {
             continue;
         }

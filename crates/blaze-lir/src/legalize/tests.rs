@@ -76,7 +76,7 @@ fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(int)]);
         b.set_signature(sig);
-        let slot = b.slot(1 + lanes.div_ceil(8), 0, SlotKind::Temp);
+        let slot = b.slot(1 + crate::arith::ceil_div_u32(lanes, 8), 0, SlotKind::Temp);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let ptr = b.slot_addr(slot);

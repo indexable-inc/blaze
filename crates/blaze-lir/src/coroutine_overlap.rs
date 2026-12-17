@@ -49,7 +49,7 @@ pub(super) struct Addressed<A: Allocator> {
 pub(super) fn addressed<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result<Addressed<A>, CoroutineError> {
     let view = &body.view;
     let (blocks, slots) = (view.blocks(), view.slots.len());
-    let words = slots.div_ceil(64);
+    let words = crate::arith::ceil_div_usize(slots, 64);
     let held = |b: usize| body.in_poll[b] || body.in_drop[b];
     // Per block: the slots whose last marker in it is an address or a `slot_live` (`made`),
     // or a `slot_dead` (`ended`); the slots that may be addressed where it starts and ends.
@@ -117,7 +117,7 @@ fn each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
 }
 
 /// The conflict matrix of the kept slots (those `kept` marks, numbered by rising slot): row
-/// `i` (`kept_count.div_ceil(64)` words) holds bit `j` when some instruction of a held block
+/// `i` (`ceil(kept_count / 64)` words) holds bit `j` when some instruction of a held block
 /// has both storage-live. A row may hold its own bit; [`offsets`] ignores it.
 pub(super) fn conflicts<A: Allocator + Copy>(
     body: &Body<'_, A>,
@@ -135,7 +135,7 @@ pub(super) fn conflicts<A: Allocator + Copy>(
             n += 1;
         }
     }
-    let rw = n.div_ceil(64);
+    let rw = crate::arith::ceil_div_usize(n, 64);
     let mut matrix = filled(n * rw, 0u64, alloc);
     // Planted (test builds only): every pair conflicts, so no two kept slots share bytes.
     if cfg!(test) && plant == Plant::NoOverlap {
@@ -210,7 +210,7 @@ pub(super) fn offsets<A: Allocator + Copy>(
     alloc: &A,
 ) -> Result<Vec<u32, A>, CoroutineError> {
     let n = sizes.len();
-    let rw = n.div_ceil(64);
+    let rw = crate::arith::ceil_div_usize(n, 64);
     let mut order = Vec::with_capacity_in(n, *alloc);
     order.extend(0..n);
     order.sort_unstable_by_key(|&i| (Reverse(sizes[i].0), i));

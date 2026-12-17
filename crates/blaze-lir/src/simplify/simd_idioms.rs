@@ -152,7 +152,7 @@ fn push_unary<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32) -> u32 {
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32, attr: u32) -> u32 {
     let idx = to_u32(func.extra.len());
     func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Load, Flags::NONE, ty, idx, attr)
 }
 
@@ -166,7 +166,7 @@ fn push_load_emit<A: Allocator>(
 ) -> u32 {
     let idx = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Load, Flags::NONE, ty, idx, attr)
 }
 
@@ -174,7 +174,7 @@ fn push_store<A: Allocator>(func: &mut Func<A>, val: u32, ptr: u32, off: i32, at
     let idx = to_u32(func.extra.len());
     func.extra.push(val);
     func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Store, Flags::NONE, Ty::NONE, idx, attr)
 }
 
@@ -794,7 +794,7 @@ fn match_unit_i8_load(
     }
     let lat = to_idx(at(view.data, load_inst));
     let ptr_v = at(view.extra, lat);
-    let off = at(view.extra, lat + 1).cast_signed();
+    let off = at(view.extra, lat + 1) as i32;
     match_unit_i8_ptr(view, cfg, lp, ptr_v, off)
 }
 
@@ -807,7 +807,7 @@ fn emit_offset_base<A: Allocator>(
     if off == 0 {
         base
     } else {
-        let koff = push_iconst(func, Ty::I64, i64::from(off).cast_unsigned());
+        let koff = push_iconst(func, Ty::I64, i64::from(off) as u64);
         EmitVal::New(push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base, EmitVal::New(koff), fixups))
     }
 }
@@ -1090,7 +1090,7 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod:
             let sat = to_idx(at(view.data, st));
             let val_v = at(view.extra, sat);
             let dst_ptr = at(view.extra, sat + 1);
-            let dst_off = at(view.extra, sat + 2).cast_signed();
+            let dst_off = at(view.extra, sat + 2) as i32;
             if Ty(at(view.tys, to_idx(val_v))) != Ty::I8 {
                 continue;
             }
@@ -1149,7 +1149,7 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod:
         }
         let llat = to_idx(at(view.data, lut_load_inst));
         let lut_ptr = to_idx(at(view.extra, llat));
-        let lut_off = at(view.extra, llat + 1).cast_signed();
+        let lut_off = at(view.extra, llat + 1) as i32;
         if view.op(lut_ptr) != Op::PtrAdd {
             continue;
         }
@@ -3488,7 +3488,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         }
         let tlat = to_idx(at(view.data, table_load_inst));
         let t_ptr = to_idx(at(view.extra, tlat));
-        let table_off = at(view.extra, tlat + 1).cast_signed();
+        let table_off = at(view.extra, tlat + 1) as i32;
         if at(&cfg.inst_block, t_ptr) != body || view.op(t_ptr) != Op::PtrAdd {
             continue;
         }
@@ -3513,7 +3513,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         // Verify `byte_load_inst` is a unit-stride byte stream driven by `iv_inst`.
         let blat = to_idx(at(view.data, byte_load_inst));
         let b_ptr = at(view.extra, blat);
-        let b_off = at(view.extra, blat + 1).cast_signed();
+        let b_off = at(view.extra, blat + 1) as i32;
         let (iv_kind, src_off) = if is_ptr_iv {
             let mut cur = b_ptr;
             let mut total_off = b_off;
@@ -4495,9 +4495,9 @@ mod tests {
         );
 
         let vals = [-100i32, -1i32, 0i32, 42i32];
-        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x.cast_unsigned())));
+        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x as u32)));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals[idx].cast_unsigned())));
+            let args = perm.map(|idx| Val::Int(u128::from(vals[idx] as u32)));
             let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
             let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
             assert_eq!(r_orig, r_opt);
@@ -4558,9 +4558,9 @@ mod tests {
         );
 
         let vals = [-500i32, -7i32, 13i32, 999i32];
-        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x.cast_unsigned())));
+        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x as u32)));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals[idx].cast_unsigned())));
+            let args = perm.map(|idx| Val::Int(u128::from(vals[idx] as u32)));
             let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
             let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
             assert_eq!(r_orig, r_opt);
@@ -4576,9 +4576,9 @@ mod tests {
         let f4 = emit_sort4_network(Ty::I32, true, TestHeap).unwrap();
         verify(f4.view()).unwrap();
         let vals4 = [-20i32, -1i32, 7i32, 100i32];
-        let want4: [Val; 4] = vals4.map(|x| Val::Int(u128::from(x.cast_unsigned())));
+        let want4: [Val; 4] = vals4.map(|x| Val::Int(u128::from(x as u32)));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals4[idx].cast_unsigned())));
+            let args = perm.map(|idx| Val::Int(u128::from(vals4[idx] as u32)));
             match eval::run_in(f4.view(), &args, 10_000, TestHeap).unwrap() {
                 Outcome::Returned(r) => assert_eq!(r.as_slice(), &want4),
                 other => panic!("unexpected outcome: {other:?}"),

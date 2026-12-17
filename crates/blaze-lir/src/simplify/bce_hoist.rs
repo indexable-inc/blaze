@@ -1163,9 +1163,9 @@ fn is_const_empty_bound(tv: TermVal, ty: Ty, is_signed: bool) -> bool {
         return false;
     }
     if ty == Ty::I32 {
-        trunc_u32(c).cast_signed() <= 0
+        (trunc_u32(c) as i32) <= 0
     } else {
-        c.cast_signed() <= 0
+        (c as i64) <= 0
     }
 }
 

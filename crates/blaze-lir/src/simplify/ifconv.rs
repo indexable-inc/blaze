@@ -3452,7 +3452,7 @@ mod tests {
 
         let cases: &[(u128, u128)] = &[
             (1, 0),
-            (0, u128::from(i32::MAX.cast_unsigned())),
+            (0, u128::from(i32::MAX as u32)),
             (1, 10),
             (0, 10),
         ];

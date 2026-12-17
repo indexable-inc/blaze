@@ -960,7 +960,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         let mut stats = StaleMatchStats::ZERO;
         let mut current_bodies = OwnVec::with_capacity_in(current.len(), alloc);
         let mut matched = OwnVec::with_capacity_in(current.len(), alloc);
-        let mut old_to_new: OwnVec<(BodyId, BodyId), A> =
+        let mut old_to_new: OwnVec<(BodyId, MatchConfidence, BodyId), A> =
             OwnVec::with_capacity_in(current.len(), alloc);
 
         let mut raw_bodies = OwnVec::with_capacity_in(self.bodies.len().saturating_add(current.len()), alloc);
@@ -980,13 +980,15 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
                 raw_bodies.push(BodyWeight { body: cur.body, weight: m.decayed_weight });
                 matched.push((cur.body, m));
-                old_to_new.push((m.matched_body, cur.body));
+                old_to_new.push((m.matched_body, m.confidence, cur.body));
             }
         }
 
         current_bodies.sort_unstable();
         current_bodies.dedup();
-        old_to_new.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Several current bodies can match one old target. The first row for
+        // each target has the strongest confidence, then the lowest BodyId.
+        old_to_new.sort_unstable();
 
         // Remap direct & indirect call sites for matched bodies whose CFG shape stayed identical.
         for &(cur_body, m) in matched.iter() {
@@ -1009,8 +1011,9 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                 if let Some(mut remapped) = ind.decayed(pm, 1_000) {
                     remapped.caller = cur_body;
                     for slot in remapped.top_targets.iter_mut().filter(|s| s.count > 0) {
-                        if let Ok(idx) = old_to_new.binary_search_by_key(&slot.target, |row| row.0) {
-                            slot.target = old_to_new[idx].1;
+                        let idx = old_to_new.partition_point(|row| row.0 < slot.target);
+                        if let Some(row) = old_to_new.get(idx).filter(|row| row.0 == slot.target) {
+                            slot.target = row.2;
                         }
                     }
                     remapped.normalize();
@@ -1317,15 +1320,20 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         const TRAILER: usize = 32;
 
         fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], PgoRecordError> {
-            let (field, rest) = input.split_first_chunk::<N>().ok_or(PgoRecordError::TooShort)?;
+            if input.len() < N {
+                return Err(PgoRecordError::TooShort);
+            }
+            let (field, rest) = input.split_at(N);
+            let mut bytes = [0u8; N];
+            bytes.copy_from_slice(field);
             *input = rest;
-            Ok(*field)
+            Ok(bytes)
         }
 
         if bytes.len() < HEADER + TRAILER {
             return Err(PgoRecordError::TooShort);
         }
-        let (payload, trailer) = bytes.split_last_chunk::<TRAILER>().ok_or(PgoRecordError::TooShort)?;
+        let (payload, trailer) = bytes.split_at(bytes.len() - TRAILER);
         let mut input = payload;
         if take::<4>(&mut input)? != PGO_MAGIC {
             return Err(PgoRecordError::BadMagic);
@@ -1368,7 +1376,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
         let mut hasher = blaze_ids::Hasher::new(PGO_RECORD_DOMAIN);
         hasher.update(payload);
-        if hasher.finish().0 != *trailer {
+        if hasher.finish().0.as_slice() != trailer {
             return Err(PgoRecordError::BadDigest);
         }
 
