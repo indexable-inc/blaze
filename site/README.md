@@ -23,7 +23,21 @@ as static assets. The normal site build needs no TypeScript, Bun or Node.
 - **`site/static/js/hero.js`** renders the opening scene and builds its model in a worker.
   It uses `brand/first-fire.sim`, `js/hero-sound.js` and the samples in `sound/`.
 
+## Docs and installer help
+
+The three guides in `crates/blaze-site-gen/src/pages/docs/` have their own HTML,
+styles and compiler diagrams. The generator publishes these templates under
+`/blaze/docs/`, includes all headings in search and adds each page to the sitemap.
+Keep Fira Code and its license together under `site/static/fonts/`.
+
+The homepage loads `site/static/install-help.js` with `install-help.css` from the
+generator. When editing an install command, check both rows on both OS tabs.
+Hover, focus and tap each part, dismiss with Escape, and confirm that Copy
+preserves the command without the prompt. Run `site/verify-routes.sh site/dist`
+to catch missing assets, search topics and retired links before publishing.
+
 ## Check the opening scene
+
 
 Serve `site/dist/` at `/blaze/` on localhost. Serve the gzipped `.sim` bytes without a
 `Content-Encoding` header because the renderer decompresses them. On a WebGPU desktop with
@@ -109,6 +123,15 @@ Before publishing, compare the candidate with the active Worker version and
 preserve its entry point, routes, asset binding, V1 service binding, R2 bindings,
 rate limit and secrets. Keep a rollback version. The local staging files under
 `site/.gen/` are ignored and may be absent or stale.
+
+The Worker strips the `/blaze` mount before serving assets. Keep its explicit redirects
+in sync with `site/static/_redirects`. The old Paper HTML paths redirect to Docs,
+including the query string. Leave the PDF and RFC routes retired.
+
+For the legacy homepage the Worker adds the Docs link to `nav.bar-links` and
+loads both installer help assets in the head. It routes `/docs/*`, the guide fonts
+and art, `/install-help.js` and `/install-help.css` to current assets. Change the V1
+HTML ETag suffix when changing these injections to avoid stale markup.
 
 The legacy homepage and installer use the V1 service. The active Worker filters
 retired links from that homepage and serves current docs, search and sitemap

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1612">
+<title>How it works · Blaze Docs</title>
+<meta name="description" content="How Blaze generates native Rust code and decides what to check and test after an edit.">
+<link rel="icon" href="/blaze/brand/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/blaze/fonts/Jersey10-Regular-subset.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/blaze/fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/blaze/docs/docs.css">
+<link rel="stylesheet" href="/blaze/docs/syntax.css">
+<link rel="stylesheet" href="/blaze/docs/how-it-works/diagrams.css?v=2">
+</head>
+<body>
+<main>
+<article>
+<header>
+  <img class="art" src="/blaze/brand/first-fire.webp" alt="" width="1200" height="675" fetchpriority="high">
+  <nav aria-label="Site">
+    <a class="brand" href="/blaze/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/blaze/brand/lockup-dark.png"><img src="/blaze/brand/fire/header-dark.webp" width="688" height="368" alt="Blaze"></picture></a>
+    <a class="back" href="/blaze/"><span>Back to Blaze</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a>
+  </nav>
+  <div class="title">
+    <p class="label">Blaze Docs</p>
+    <h1>How it works</h1>
+  </div>
+</header>
+<div class="layout">
+<nav class="contents" aria-label="Documentation">
+  <a href="/blaze/docs/">Why we made Blaze</a>
+  <a href="/blaze/docs/language/">Language features</a>
+  <a href="/blaze/docs/how-it-works/" aria-current="page">How it works</a>
+</nav>
+<div class="essay">
+  <p class="lead">Blaze generates native code for Rust with its own backend. It can compile a function when you first call it and reuse the result on later calls.</p>
+
+  <h2 id="machine-code">Where Blaze replaces LLVM</h2>
+  <p>By default, <code>rustc</code> uses LLVM to generate machine code. Blaze picks instructions, assigns registers and writes machine code itself.</p>
+  <figure class="pipeline">
+    <div class="origin">
+      <svg aria-hidden="true" width="20" height="24" viewBox="0 0 20 24" fill="currentColor">
+        <path fill-rule="evenodd" d="M2 0h10v2h2v2h2v2h2v18H0V0h2v22h14V8h-6V2H2z"/>
+        <path d="M4 10h8v2H4zM4 14h10v2H4zM4 18h6v2H4z"/>
+      </svg>
+      Rust source
+    </div>
+    <div class="lanes">
+      <ol aria-label="Default rustc build">
+        <li>rustc frontend</li>
+        <li>LLVM</li>
+        <li>Native code</li>
+      </ol>
+      <ol aria-label="Blaze build">
+        <li>Blaze frontend</li>
+        <li>Blaze native emitter</li>
+        <li>Native code</li>
+      </ol>
+    </div>
+  </figure>
+  <p>Blaze parses individual Rust items, checks types and borrows, then turns each concrete function into machine code for ARM64 or x86-64. C and C++ dependencies may still use Clang.</p>
+  <h2 id="first-call">What happens on the first call?</h2>
+  <p>By default, Blaze compiles code just in time (JIT). The first time you call a function, Blaze looks for reusable machine code. If it finds none, it compiles the function. Either way, it saves the address in a call slot so later calls go straight to that address.</p>
+  <p>Exporting a standalone executable is a separate step.</p>
+
+  <h2 id="after-an-edit">What changes after an edit?</h2>
+  <p>Suppose <code>value()</code> returns <code>1</code> as a <code>u8</code>. Another function, <code>caller()</code>, returns that value. A test expects <code>caller()</code> to return <code>1</code>.</p>
+  <fieldset class="edits">
+    <legend>Choose an edit</legend>
+    <div class="choices">
+      <label><input type="radio" name="edit" value="body" checked aria-describedby="body-result"><span>Change the value</span></label>
+      <label><input type="radio" name="edit" value="type" aria-describedby="type-result"><span>Change the type</span></label>
+    </div>
+    <div class="flow">
+      <div class="work">
+        <div class="step"><span>Function</span><span>Recheck</span></div>
+        <pre><code><span class="keyword">fn</span> <span class="function">value</span>() -&gt; <span class="body-case type">u8</span><mark class="type-case">u16</mark> { <mark class="body-case">2</mark><span class="type-case number">2</span> }</code></pre>
+      </div>
+      <div class="work dependent">
+        <div class="step"><span>Caller</span><span class="body-case">Reuse type check</span><span class="type-case">Recheck</span></div>
+        <pre><code><span class="keyword">fn</span> <span class="function">caller</span>() -&gt; <span class="type">u8</span> { <span class="function">value</span>() }</code></pre>
+      </div>
+      <div class="work test-step">
+        <div class="step"><span>Test</span><span class="body-case">Rerun</span><span class="type-case">Blocked</span></div>
+        <pre><code><span class="function">assert_eq!</span>(<span class="function">caller</span>(), <span class="number">1</span>);</code></pre>
+      </div>
+    </div>
+    <div class="outcome" aria-live="polite" aria-atomic="true">
+      <div class="body-case" id="body-result"><strong>The test fails.</strong> Changing <code>1</code> to <code>2</code> leaves the return type alone. Blaze can reuse the type check for <code>caller()</code>, but the test now gets <code>2</code>.</div>
+      <div class="type-case" id="type-result"><strong>The test can’t run.</strong> Keep <code>2</code> and change the return type to <code>u16</code>. Blaze rechecks <code>caller()</code> and finds a mismatch. It promises a <code>u8</code> but returns a <code>u16</code>.</div>
+    </div>
+  </fieldset>
+  <p class="source">The type checks follow a <a href="https://github.com/indexable-inc/blaze/blob/77246cffac/crates/blaze-cli/src/tests/engine_edit_rows_tests.rs#L989-L1043">Blaze compiler test</a>. The assertion illustrates how the same edits affect a test that calls the function.</p>
+  <p>Blaze can reuse a passing test when its code and tracked inputs still match. A change to a file the test reads can also make it run again.</p>
+  <footer><a class="back" rel="prev" href="/blaze/docs/language/"><span>Language features</span><svg aria-hidden="true" viewBox="0 0 16 14" width="16" height="14" fill="currentColor" shape-rendering="crispEdges"><path d="M8 0h2v2H8zM10 2h2v2h-2zM12 4h2v2h-2zM0 6h16v2H0zM12 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2H8z"/></svg></a>
+    </footer>
+</div>
+</div>
+</article>
+</main>
+</body>
+</html>

@@ -240,7 +240,9 @@ fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     out.push_str("</a><a class=\"bar-by lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"");
     write_href(out, served, "/brand/yc.svg");
     out.push_str("\" width=\"14\" height=\"14\" alt=\"\" />Backed by Y Combinator</a></div><nav class=\"bar-links\" aria-label=\"Primary\">");
-    out.push_str("<a class=\"lnk hud-chip\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub<span class=\"chip-ext\" aria-hidden=\"true\">\u{2197}</span></a></nav></header>\n");
+    out.push_str("<a class=\"lnk hud-chip\" href=\"");
+    write_href(out, served, "/docs/");
+    out.push_str("\">Docs</a><a class=\"lnk hud-chip\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub<span class=\"chip-ext\" aria-hidden=\"true\">\u{2197}</span></a></nav></header>\n");
 }
 
 fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag: &str) {
@@ -387,6 +389,10 @@ pub(crate) fn render_home<'a>(
     doc.script_module_shim(served, "/blaze_shim.js", "/blaze_site.wasm");
     doc.raw("<script type=\"module\" src=\"");
     write_href(&mut doc.buf, served, "/first-fire.js");
+    doc.raw("\"></script>\n");
+    doc.link_stylesheet(served, "/install-help.css");
+    doc.raw("<script type=\"module\" src=\"");
+    write_href(&mut doc.buf, served, "/install-help.js");
     doc.raw("\"></script>\n</head>\n<body class=\"home\">\n");
     write_defs(&mut doc.buf);
 
