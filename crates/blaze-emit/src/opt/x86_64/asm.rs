@@ -139,7 +139,7 @@ struct Block {
 
 /// The register explicit operand `name` names, or why it is refused.
 fn explicit(name: &[u8]) -> Result<XReg, &'static str> {
-    if [&b"xmm"[..], b"ymm", b"zmm", b"k"].iter().any(|p| name.starts_with(p)) {
+    if [b"xmm".as_slice(), b"ymm", b"zmm", b"k"].iter().any(|p| name.starts_with(p)) {
         return Err("a vector or mask register as an x86-64 `asm!` operand (the x86-64 assembler takes general registers only)");
     }
     let g = assemble::gpr(name).ok_or("a register name the x86-64 `asm!` rules have not")?;
@@ -482,11 +482,12 @@ pub(super) fn emit<'a>(
     for p in block.placed.iter().flatten() {
         let Some(v) = p.input else { continue };
         if let X64Loc::Gpr(r) = at_loc(ctx.loc_of, to_idx(v)) {
-            moves[n] = (p.reg, r);
+            *moves.get_mut(n).ok_or(refused(inst, "too many x86-64 input moves"))? = (p.reg, r);
             n += 1;
         }
     }
-    parallel_move(code, &mut moves[..n]);
+    let inputs = moves.get_mut(..n).ok_or(refused(inst, "invalid x86-64 input move count"))?;
+    parallel_move(code, inputs);
     for p in block.placed.iter().flatten() {
         let Some(v) = p.input else { continue };
         match at_loc(ctx.loc_of, to_idx(v)) {
@@ -563,47 +564,40 @@ fn project<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, inst: us
 
 /// The moves `(dst, src)` of general registers at once (distinct destinations): each one whose
 /// destination no other move reads, then each cycle left by `xchg`.
-fn parallel_move(code: &mut Vec<u8, Alloc<'_>>, moves: &mut [(XReg, XReg)]) {
-    let mut n = moves.len();
-    loop {
+fn parallel_move(code: &mut Vec<u8, Alloc<'_>>, mut moves: &mut [(XReg, XReg)]) {
+    while !moves.is_empty() {
+        // Remove identities before identifying cycles. Preserve swap-removal order.
         let mut i = 0;
-        while i < n {
-            if moves[i].0 == moves[i].1 {
-                n -= 1;
-                moves.swap(i, n);
-            } else {
+        while let Some(&(dst, src)) = moves.get(i) {
+            if dst != src {
                 i += 1;
+            } else {
+                let Some((last, rest)) = moves.split_last_mut() else { return };
+                if let Some(slot) = rest.get_mut(i) {
+                    *slot = *last;
+                }
+                moves = rest;
             }
         }
-        if n == 0 {
-            return;
-        }
-        let mut sources = 0u16;
-        for &(_, src) in &moves[..n] {
-            sources |= 1u16 << src;
-        }
-        let ready = (0..n).find(|&i| sources & (1u16 << moves[i].0) == 0);
-        match ready {
-            Some(i) => {
-                let (d, s) = moves[i];
-                x64::mov_rr(code, true, d, s);
-                n -= 1;
-                moves.swap(i, n);
-            }
-            // Only cycles are left: `xchg` puts `s`'s value in `d` and `d`'s in `s`, where the
-            // one move that read `d` now reads it.
-            None => {
-                let (d, s) = moves[0];
-                x64::xchg_rr(code, true, d, s);
-                n -= 1;
-                moves.swap(0, n);
-                for m in moves[..n].iter_mut() {
-                    if m.1 == d {
-                        m.1 = s;
-                    }
+        let sources = moves.iter().fold(0u16, |bits, &(_, src)| bits | (1u16 << src));
+        let ready = moves.iter().position(|&(dst, _)| sources & (1u16 << dst) == 0);
+        let Some((last, rest)) = moves.split_last_mut() else { return };
+        let (d, s) = match rest.get_mut(ready.unwrap_or(0)) {
+            Some(slot) => core::mem::replace(slot, *last),
+            None => *last,
+        };
+        if ready.is_some() {
+            x64::mov_rr(code, true, d, s);
+        } else {
+            // Only cycles remain. The move that read d now reads s.
+            x64::xchg_rr(code, true, d, s);
+            for m in rest.iter_mut() {
+                if m.1 == d {
+                    m.1 = s;
                 }
             }
         }
+        moves = rest;
     }
 }
 

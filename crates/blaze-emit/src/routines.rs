@@ -115,8 +115,8 @@ mod tests {
     fn one_f128_add_calls_addtf3_only() {
         let func = add_f128();
         let mut places = RoutinePlaces::NONE;
-        for (k, r) in SoftFloat::ALL.into_iter().enumerate() {
-            places.bind(r, 100 + k as u32);
+        for (place, r) in (100u32..).zip(SoftFloat::ALL) {
+            places.bind(r, place);
         }
         let heap = blaze_own::testing::heap();
         let alloc: Alloc<'_> = heap.alloc();
@@ -126,12 +126,12 @@ mod tests {
         let legal = legal.expect("an f128 add is rewritten");
         let view = legal.view();
         assert_eq!(view.refs.len(), 1, "unused routines must not add references");
-        let add_place = 100 + SoftFloat::AddTf3 as u32;
+        let add_place = 100 + SoftFloat::AddTf3.bit().trailing_zeros();
         let text = blaze_lir::print(view);
         let row = view
             .refs
             .iter()
-            .position(|r| r.kind == RefKind::Func as u32 && r.place == add_place)
+            .position(|r| RefKind::from_word(r.kind) == Some(RefKind::Func) && r.place == add_place)
             .unwrap_or_else(|| panic!("no reference row at __addtf3's place {add_place}:\n{text}"));
         assert!(text.lines().any(|l| l.contains("= call") && l.contains(&format!("ref{row}"))), "no call of ref{row} (__addtf3):\n{text}");
         assert!(!text.contains("fadd"), "an `fadd` is left:\n{text}");

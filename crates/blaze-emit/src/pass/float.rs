@@ -81,7 +81,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let op = self.view.op(inst);
         let view = self.view;
         let mut o = view.operands(inst);
-        let result = || Self::float_ty(view.ty(Value(inst as u32)));
+        let result_ty = view.ty(super::inst_value(inst)?);
+        let result = || Self::float_ty(result_ty);
         match kind {
             FloatOp::Fconst => {
                 let double = result().ok_or(unsupported(inst, op, "a float constant of other than `f32`"))?;
@@ -92,11 +93,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             FloatOp::FconstWide => {
-                let words = o.constant();
-                if result() != Some(true) || words.len() != 2 {
+                let (Some(true), &[a, b]) = (result(), o.constant()) else {
                     return Err(unsupported(inst, op, "a wide float constant of other than `f64` (`f16`, `f128`)"));
-                }
-                self.mov_imm(X9, u64::from(words[0]) | (u64::from(words[1]) << 32));
+                };
+                self.mov_imm(X9, u64::from(a) | (u64::from(b) << 32));
                 self.st(X9, inst);
             }
             FloatOp::Fneg => {
@@ -152,7 +152,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.fst(V0, inst, to);
             }
             // To and from `i128`: the runtime's routines (pass/runtime.rs).
-            FloatOp::FptoSi | FloatOp::FptoUi if Self::is_wide(view.ty(Value(inst as u32))) => return self.float_to_wide(inst, op),
+            FloatOp::FptoSi | FloatOp::FptoUi if Self::is_wide(result_ty) => return self.float_to_wide(inst, op),
             FloatOp::SitoFp | FloatOp::UitoFp if Self::is_wide(view.ty(view.operands(inst).value())) => return self.wide_to_float(inst, op),
             FloatOp::FptoSi | FloatOp::FptoUi => {
                 let a = o.value();
@@ -166,13 +166,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::fcvtz(signed, width == 64, double, X9, V0));
                 if width < 32 {
                     // Saturated at 32 bits; clamped again to the narrower type's range.
-                    let max = (1u64 << (width - signed as u32)) - 1;
+                    let max = (1u64 << (width - u32::from(signed))) - 1;
                     if signed {
                         self.put(enc::sext(X9, X9, 32));
                         self.mov_imm(X10, max);
                         self.put(enc::cmp(X9, X10));
                         self.put(enc::csel(X9, X10, X9, Cond::Gt));
-                        self.mov_imm(X10, (-(max as i64) - 1) as u64);
+                        self.mov_imm(X10, !max);
                         self.put(enc::cmp(X9, X10));
                         self.put(enc::csel(X9, X10, X9, Cond::Lt));
                     } else {
@@ -199,7 +199,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             // The same bits under another type of their width: the cell is already right.
             FloatOp::Bitcast => {
                 let a = o.value();
-                let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
+                let (from, to) = (view.ty(a), result_ty);
                 let bits = |t: Ty| match Self::float_ty(t) {
                     Some(d) => Some(if d { 64 } else { 32 }),
                     None => self.width(t),

@@ -80,7 +80,7 @@ mod x64_run_tests;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
-use blaze_code::record::{TrapRow, TrapSource};
+use blaze_code::record::TrapSource;
 use blaze_lir::{
     Block, Op, Verified,
     amac::{AmacOpts, interleave_amac_loops},
@@ -125,7 +125,7 @@ use blaze_lir::{
     Func, Ty, VerifiedFunc, VerifyError, View,
     legalize::{LegalizeError, VectorTarget},
 };
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap};
 use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
@@ -1139,8 +1139,9 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     let ifc_changed = if st.view().blocks() >= 3 || st.plants(MidendPass::IfConvert) {
         let cur_view = st.view();
         let o = if let Some((prof, body_key)) = bpg2.filter(|(prof, key)| !prof.body_branches(*key).is_empty()) {
-            let mut taken_permille: blaze_own::Vec<u16, Alloc<'a>> =
-                blaze_own::Vec::with_capacity_in(cur_view.blocks(), alloc);
+            let mut taken_permille = with alloc = alloc {
+                crate::scratch_vec(cap::Vec::with_capacity(cur_view.blocks()))
+            };
             for b in 0..cur_view.blocks() {
                 let permille = if let Some(entry) = prof.block_branch_policy(&cur_view, body_key, b)
                     .filter(|entry| entry.total() > 0)
@@ -1161,7 +1162,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 } else {
                     u16::MAX
                 };
-                taken_permille.push(permille);
+                with alloc = alloc { taken_permille.push(permille); }
             }
             let opts = IfConvOpts {
                 max_rounds: 32,
@@ -2015,8 +2016,10 @@ fn enable_tbl(machine: Machine, view: View<'_>) -> bool {
             if view.op(i) != Op::And {
                 return false;
             }
-            let at = crate::scalar::to_idx(view.data[i]);
-            view.extra[at..at + 2].iter().any(|&v| {
+            let Some(&start) = view.data.get(i) else { return true };
+            let at = crate::scalar::to_idx(start);
+            let Some(args) = view.extra.get(at..at.saturating_add(2)) else { return true };
+            args.iter().any(|&v| {
                 x86_64::extract_const_u64(&view, crate::scalar::to_idx(v)) == Some(63)
             })
         }),
@@ -2302,13 +2305,23 @@ impl Tier for Optimizer {
 /// Temporary columns for binding source identities through MidOpt and
 /// restoring selector-visible opcodes and explicit codes before selection.
 struct TrapColumns<'a> {
-    ops: blaze_own::Vec<u8, Alloc<'a>>,
-    data: blaze_own::Vec<u32, Alloc<'a>>,
+    ops: cap::Vec<u8>,
+    data: cap::Vec<u32>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for TrapColumns<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.ops.clear_and_free();
+            self.data.clear_and_free();
+        }
+    }
 }
 
 impl<'a> TrapColumns<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
-        Self { ops: blaze_own::Vec::new_in(alloc), data: blaze_own::Vec::new_in(alloc) }
+        Self { ops: cap::Vec::new(), data: cap::Vec::new(), alloc }
     }
 
     fn verified<'v>(&'v self, view: View<'v>, alloc: Alloc<'a>) -> Result<Verified<'v>, RecordEmitError> {
@@ -2327,8 +2340,10 @@ impl<'a> TrapColumns<'a> {
             return Ok(input);
         }
         let view = input.view();
-        self.ops.extend_from_slice(view.ops);
-        self.data.extend_from_slice(view.data);
+        with alloc = self.alloc {
+            self.ops.extend_from_slice(view.ops);
+            self.data.extend_from_slice(view.data);
+        }
         let too_many = RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" });
         let unreachables = bind_traps(&mut self.ops, &mut self.data, |origin| {
             let id = u32::try_from(origins.len()).ok()?;
@@ -2360,22 +2375,30 @@ impl<'a> TrapColumns<'a> {
             return Ok(input);
         }
         let view = input.view();
-        self.ops.extend_from_slice(view.ops);
-        self.data.extend_from_slice(view.data);
+        with alloc = self.alloc {
+            self.ops.extend_from_slice(view.ops);
+            self.data.extend_from_slice(view.data);
+        }
         // x64 maps instructions back through RPO. Misel numbers Unreachable
         // in input order. Newly synthesized sinks have no original source.
         if arch == Arch::X86_64 {
             ordinals.resize(view.len(), u32::MAX);
         }
+        let mut mapped = Some(());
         restore_traps(&mut self.ops, &mut self.data, origins, |i, _, source| {
             // bind_traps checks the local count, so MAX is never a source ordinal.
             let ordinal = source.unwrap_or(u32::MAX);
             if arch == Arch::X86_64 {
-                ordinals[i] = ordinal;
+                let Some(slot) = ordinals.get_mut(i) else {
+                    mapped = None;
+                    return;
+                };
+                *slot = ordinal;
             } else {
                 ordinals.push(ordinal);
             }
         }).ok_or(RecordEmitError::Emit(EmitError::Record { why: "unknown LIR trap identity or ordinal overflow" }))?;
+        mapped.ok_or(RecordEmitError::Emit(EmitError::Record { why: "trap instruction outside ordinal table" }))?;
         self.verified(view, alloc)
     }
 }
@@ -2408,25 +2431,23 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
         return;
     }
     let traps_sorted = traps.is_sorted_by_key(|s| s.ordinal);
-    let sorted_idx: blaze_own::Vec<(u32, usize), Alloc<'a>> = if traps_sorted {
-        blaze_own::Vec::new_in(alloc)
-    } else {
-        let mut v = blaze_own::Vec::with_capacity_in(traps.len(), alloc);
-        for (idx, s) in traps.iter().enumerate() {
-            v.push((s.ordinal, idx));
+    let mut sorted_idx = crate::guard_scratch(cap::Vec::new(), alloc);
+    if !traps_sorted {
+        with alloc = alloc {
+            sorted_idx.reserve(traps.len());
+            for (idx, s) in traps.iter().enumerate() {
+                sorted_idx.push((s.ordinal, idx));
+            }
         }
-        v.sort_unstable();
-        v
-    };
+        sorted_idx.sort_unstable();
+    }
     let sorted_slice = sorted_idx.as_slice();
-    let mut kept = 0;
-    for index in 0..emitted.traps.len() {
-        let row = emitted.traps[index];
+    emitted.traps.retain_mut(|row| {
         if let Some((0, ordinal)) = row.site {
             let source = if traps_sorted {
-                let direct_idx = usize::try_from(ordinal).unwrap_or(usize::MAX);
+                let direct_idx = blaze_own::blaze_int::idx(ordinal);
                 traps.get(direct_idx).filter(|s| {
-                    s.ordinal == ordinal && (direct_idx == 0 || traps[direct_idx - 1].ordinal < ordinal)
+                    s.ordinal == ordinal && (direct_idx == 0 || traps.get(direct_idx - 1).is_some_and(|prev| prev.ordinal < ordinal))
                 }).or_else(|| {
                     let pos = traps.partition_point(|s| s.ordinal < ordinal);
                     traps.get(pos).filter(|s| s.ordinal == ordinal)
@@ -2438,22 +2459,13 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
                     .filter(|&&(ord, _)| ord == ordinal)
                     .and_then(|&(_, orig_idx)| traps.get(orig_idx))
             };
-            if let Some(source) = source {
-                emitted.traps[kept] = TrapRow {
-                    at: row.at,
-                    kind: source.kind,
-                    site: source.site,
-                    held: row.held,
-                    subject: source.subject,
-                };
-                kept += 1;
-            }
-        } else {
-            emitted.traps[kept] = row;
-            kept += 1;
+            let Some(source) = source else { return false };
+            row.kind = source.kind;
+            row.site = source.site;
+            row.subject = source.subject;
         }
-    }
-    emitted.traps.truncate(kept);
+        true
+    });
 }
 
 /// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
@@ -2947,8 +2959,8 @@ fn try_emit_opt_a64_core<'a>(
         }
     };
     resolve_trap_layout(&mut emitted, traps, &ordinals, alloc)?;
-    let insts = u32::try_from(emitted.code.len())
-        .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+    let insts = crate::scalar::u32_of(emitted.code.len())
+        .ok_or(RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
     // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
     // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
     // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
@@ -3105,13 +3117,13 @@ pub fn finish_stream<'a>(
         let count = (0..view.blocks()).filter(|&b| {
             view.op(view.terminator(Block(crate::scalar::u32_or_max(b)))) == Op::Unreachable
         }).count();
-        let count = u32::try_from(count)
-            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" }))?;
+        let count = crate::scalar::u32_of(count)
+            .ok_or(RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" }))?;
         TrapColumns::validate_sources(traps, count)?;
     }
     apply_trap_sources(record, traps, alloc);
-    u32::try_from(record.code.len())
-        .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))
+    crate::scalar::u32_of(record.code.len())
+        .ok_or(RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal record emitter threading profile, plant, and optional BPG2 view")]
@@ -3191,8 +3203,8 @@ fn emit_opt_record_planted_with_bpg2<'a>(
             &emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, &ordinals, alloc,
         ).map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         apply_trap_sources(&mut emitted, traps, alloc);
-        let insts = u32::try_from(emitted.code.len())
-            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+        let insts = crate::scalar::u32_of(emitted.code.len())
+            .ok_or(RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
         return Ok(OptRecordMade {
             record: emitted,
             insts,

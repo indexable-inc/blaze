@@ -416,7 +416,7 @@ fn the_record_round_trips_through_its_view() {
 fn a_name_that_is_not_an_identifier_is_refused() {
     let mut b = builder();
     assert!(matches!(b.name("not an identifier"), Err(ModelError::BadName { .. })));
-    assert!(matches!(b.header(Root::Package, "/abs.h"), Err(ModelError::BadHeader { .. })));
+    assert!(matches!(b.header(Root::Package, "/abs.h"), Err(ModelError::BadHeader { error: PlaceError::Absolute, .. })));
 }
 
 // ------------------------------------------------------------------- the rendering
@@ -429,7 +429,7 @@ fn a_struct_renders_with_its_layout_asserted() {
     let (x, y) = (b.name("x").unwrap(), b.name("y").unwrap());
     record(&mut b, "point", body(8, 4, None, &[field(Some(x), int, 0), field(Some(y), int, 32)], &[])).unwrap();
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
-    assert!(rust.starts_with("pub mod m {\n#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]\n"));
+    assert!(rust.starts_with("pub mod m {\nconst _: () = {\n"));
     assert_has(
         &rust,
         "#[repr(C)]\n#[derive(Clone, Copy)]\npub struct point {\n    pub x: ::core::ffi::c_int,\n    pub y: ::core::ffi::c_int,\n}\nconst _: () = {\n    ::core::assert!(::core::mem::size_of::<point>() == 8);\n    ::core::assert!(::core::mem::align_of::<point>() == 4);\n    ::core::assert!(::core::mem::offset_of!(point, x) == 0);\n    ::core::assert!(::core::mem::offset_of!(point, y) == 4);\n};\n",
@@ -472,6 +472,24 @@ fn packed_record_cannot_contain_an_aligned_type_transitively() {
 }
 
 #[test]
+fn bitfield_conversion_keeps_low_bytes_across_storage_widths() {
+    let mut b = builder();
+    let uint = Types::new(false).uint(&mut b).unwrap();
+    let byte = b.ty(CType::Int { kind: IntKind::UChar, size: 1, align: 1, signed: false, quals: Quals::NONE }).unwrap();
+    let mut small = field(Some(b.name("small").unwrap()), byte, 0);
+    small.bitfield = Some(Bitfield { width: 5, unit: 0 });
+    let mut wide = field(Some(b.name("wide").unwrap()), uint, 32);
+    wide.bitfield = Some(Bitfield { width: 6, unit: 1 });
+    record(&mut b, "mixed", body(8, 4, None, &[small, wide], &[(0, 4), (4, 1)])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "let [b0, ..] = ((self.__bitfield_0 >> 0) & 0x1f).to_le_bytes(); ::core::ffi::c_uchar::from_le_bytes([b0, ])");
+    assert_has(&rust, "let v = ::core::primitive::u32::from(value) & 0x1f;");
+    assert_has(&rust, "::core::ffi::c_uint::from(((self.__bitfield_1 >> 0) & 0x3f))");
+    assert_has(&rust, "let [b0, ..] = value.to_le_bytes(); ::core::primitive::u8::from_le_bytes([b0, ])");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
 fn bitfields_render_as_a_unit_and_accessors() {
     let mut b = builder();
     let mut t = Types::new(false);
@@ -486,9 +504,9 @@ fn bitfields_render_as_a_unit_and_accessors() {
     assert_has(&rust, "pub struct flags {\n    pub __bitfield_0: ::core::primitive::u32,\n}\n");
     assert_has(
         &rust,
-        "    pub fn s(&self) -> ::core::ffi::c_int {\n        ((((self.__bitfield_0 >> 3) << 27) as ::core::primitive::i32) >> 27) as ::core::ffi::c_int\n    }\n    pub fn set_s(&mut self, value: ::core::ffi::c_int) {\n        let v = (value as ::core::primitive::u32) & 0x1f;\n        self.__bitfield_0 = (self.__bitfield_0 & !(0x1f << 3)) | (v << 3);\n    }\n",
+        "    pub fn s(&self) -> ::core::ffi::c_int {\n        (::core::primitive::i32::from_ne_bytes(((self.__bitfield_0 >> 3) << 27).to_ne_bytes()) >> 27)\n    }\n    pub fn set_s(&mut self, value: ::core::ffi::c_int) {\n        let v = ::core::primitive::u32::from_ne_bytes((value).to_ne_bytes()) & 0x1f;\n        self.__bitfield_0 = (self.__bitfield_0 & !(0x1f << 3)) | (v << 3);\n    }\n",
     );
-    assert_has(&rust, "    pub fn a(&self) -> ::core::ffi::c_uint {\n        ((self.__bitfield_0 >> 0) & 0x7) as ::core::ffi::c_uint\n    }\n");
+    assert_has(&rust, "    pub fn a(&self) -> ::core::ffi::c_uint {\n        ((self.__bitfield_0 >> 0) & 0x7)\n    }\n");
     assert!(findings.is_empty(), "{findings:?}");
 }
 
@@ -989,17 +1007,18 @@ fn a_header_variable_is_the_units_and_its_slots_read_it() {
 #[inline]
 pub unsafe fn PyArray_Type() -> *mut PyTypeObject {
     let table = unsafe { (PyArray_API()).read() };
-    ::core::assert!(!table.is_null(), "`PyArray_API` is null: the library's import call has not run");
-    (unsafe { table.add(2).read() }) as *mut PyTypeObject
+    if table.is_null() { return ::core::ptr::null_mut(); }
+    unsafe { table.add(2).read() }.cast()
 }
 "##,
     );
-    // The function slot is callable: a function of the entry's signature.
-    assert_has(&rust, "#[inline]\npub unsafe fn PyArray_GetNDArrayCVersion() -> ::core::ffi::c_uint {\n    let table = unsafe { (PyArray_API()).read() };\n");
+    // The wrapper reports an uninitialized table or absent entry without calling it.
+    assert_has(&rust, "if table.is_null() { return ::core::option::Option::None; }");
+    assert_has(&rust, "#[inline]\npub unsafe fn PyArray_GetNDArrayCVersion() -> ::core::option::Option<::core::ffi::c_uint> {\n    let table = unsafe { (PyArray_API()).read() };\n");
     assert_has(&rust, "unsafe { ::core::mem::transmute(table.add(0).read()) };\n");
     assert_has(
         &rust,
-        "    let ::core::option::Option::Some(f) = entry else {\n        ::core::panic!(\"`PyArray_API[0]` is null: the library's table has no entry there\")\n    };\n    unsafe { f() }\n}\n",
+        "    let f = entry?;\n    ::core::option::Option::Some(unsafe { f() })\n}\n",
     );
     assert!(findings.is_empty(), "{findings:?}");
     // Without a unit the variable has no instance: it and its slots are findings.
@@ -1980,7 +1999,7 @@ fn malformed_macro_parameters_are_refused_before_slicing_or_shifting() {
     req.macro_fns[0].params_start = 0;
     req.macro_params[0].ty.depth = 9;
     let result = with alloc = heap() { render(bytes.as_slice(), &req, Some(test_unit())) };
-    assert!(matches!(result, Err(RenderError::MacroFn { fault: MacroFnFault::UnknownType { part: 0 }, .. })));
+    assert!(matches!(result, Err(RenderError::MacroFn { fault: MacroFnFault::InvalidSpelling { part: 0, cause: Unexpressed::NotAValue }, .. })));
 }
 
 #[test]

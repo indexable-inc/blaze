@@ -219,7 +219,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 // reads the slot's low 4 bytes (little-endian), of a `long`, a pointer or a
                 // `double` all 8.
                 self.ld_sp(X9, self.cell_of(value.index()) + area);
-                self.st_sp_sized(Size::X, X9, base + offset);
+                self.st_sp_sized(Size::X, base + offset);
             }
         }
         Ok(area)

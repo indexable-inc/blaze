@@ -55,6 +55,8 @@ pub enum PlaceError {
     Byte { at: u32 },
     /// Longer than [`RelPath::MOST`].
     TooLong,
+    /// A byte offset cannot be represented in a path diagnostic.
+    OffsetOverflow { at: usize, error: core::num::TryFromIntError },
 }
 
 impl<'t> RelPath<'t> {
@@ -74,7 +76,7 @@ impl<'t> RelPath<'t> {
         {
             return Err(PlaceError::Absolute);
         }
-        let position = |at: usize| u32::try_from(at).map_err(|_| PlaceError::TooLong);
+        let position = |at: usize| u32::try_from(at).map_err(|error| PlaceError::OffsetOverflow { at, error });
         if let Some(at) = text.bytes().position(|b| b == b'\\' || b == 0) {
             return Err(PlaceError::Byte { at: position(at)? });
         }

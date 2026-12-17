@@ -26,7 +26,7 @@ use core::alloc::Allocator;
 
 use blaze_code::record::{PositionField, PositionPart, PositionRow};
 use blaze_lir::func::{DataId, RefId, RefKind};
-use blaze_own::Vec;
+use blaze_own::{blaze_int::idx, cap::Vec};
 
 use super::{DATA_ALIGN_PAST, Label, MOST_DATA_ALIGN, Pass, unsupported};
 use crate::{
@@ -75,23 +75,24 @@ pub(crate) struct WordRow {
 
 /// What the pass keeps in the record form, beside the code: every vector is the caller's, made
 /// before the pass in the allocator it named.
+#[blaze::linear]
 pub(crate) struct Form<A: Allocator> {
     /// In the order emitted, so by offset.
-    pub(crate) sites: Vec<SiteRow, A>,
+    pub(crate) sites: Vec<SiteRow>,
     /// The data rows holding addresses, each at its alignment (8 at least, a 4 KiB page at
     /// most) from the part's first byte.
-    pub(crate) relro: Vec<u8, A>,
+    pub(crate) relro: Vec<u8>,
     /// log2 of the alignment the code's first byte is placed at: the most of the code's data
     /// rows' (blaze-code record.rs `CodeRecord::code_align`), at least 16 bytes.
     pub(crate) code_align: u8,
     /// log2 of the alignment the relro part's first byte is placed at, as `code_align` for
     /// its rows, at least 8 bytes.
     pub(crate) relro_align: u8,
-    pub(crate) words: Vec<WordRow, A>,
-    pub(crate) positions: Vec<PositionRow, A>,
+    pub(crate) words: Vec<WordRow>,
+    pub(crate) positions: Vec<PositionRow>,
     /// Per placed data row, where it starts: in the code for a row holding no address, in the
     /// relro part for one that does.
-    pub(crate) data_at: Vec<u32, A>,
+    pub(crate) data_at: Vec<u32>,
     /// The bytes of instructions: what follows in the code is the data rows holding no
     /// address, and nothing else.
     pub(crate) insts: u32,
@@ -100,29 +101,39 @@ pub(crate) struct Form<A: Allocator> {
     /// Per `unreachable` instruction in layout order, its `brk`'s offset and where the value
     /// a switch fell through on is held there (pass.rs `held_at_unreachable`): what a build's
     /// `TrapSource` ordinal names (record.rs makes the trap rows).
-    pub(crate) unreachables: Vec<(u32, blaze_code::record::Held), A>,
-}
-
-impl<A: Allocator + Clone> Form<A> {
-    pub(crate) fn new_in(alloc: A) -> Form<A> {
-        Form {
-            sites: Vec::new_in(alloc.clone()),
-            relro: Vec::new_in(alloc.clone()),
-            code_align: blaze_code::record::LEAST_CODE_ALIGN,
-            relro_align: blaze_code::record::LEAST_RELRO_ALIGN,
-            words: Vec::new_in(alloc.clone()),
-            positions: Vec::new_in(alloc.clone()),
-            data_at: Vec::new_in(alloc.clone()),
-            insts: 0,
-            unwind: super::unwind::Rows::new_in(alloc.clone()),
-            unreachables: Vec::new_in(alloc),
-        }
-    }
+    pub(crate) unreachables: Vec<(u32, blaze_code::record::Held)>,
 }
 
 impl<A: Allocator> Form<A> {
+    pub(super) fn unreachable(&mut self, at: u32, held: blaze_code::record::Held) {
+        with alloc = self.unwind.alloc.handle() { self.unreachables.push((at, held)); }
+    }
+
+    pub(crate) fn new_in(alloc: A) -> Form<A> {
+        Form {
+            sites: Vec::new(),
+            relro: Vec::new(),
+            code_align: blaze_code::record::LEAST_CODE_ALIGN,
+            relro_align: blaze_code::record::LEAST_RELRO_ALIGN,
+            words: Vec::new(),
+            positions: Vec::new(),
+            data_at: Vec::new(),
+            insts: 0,
+            unwind: super::unwind::Rows::new_in(alloc),
+            unreachables: Vec::new(),
+        }
+    }
+
     #[blaze::consumes]
     pub(crate) fn free(self) {
+        with alloc = self.unwind.alloc.handle() {
+            self.sites.free();
+            self.relro.free();
+            self.words.free();
+            self.positions.free();
+            self.data_at.free();
+            self.unreachables.free();
+        }
         self.unwind.free();
     }
 }
@@ -139,7 +150,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     pub(super) fn site(&mut self, at: u32, call: bool, to: SiteTo) {
         if let Some(form) = self.record.as_mut() {
-            form.sites.push(SiteRow { at, call, to });
+            with alloc = form.unwind.alloc.handle() { form.sites.push(SiteRow { at, call, to }); }
         }
     }
 
@@ -173,7 +184,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// The place of function reference `r`, refused unless it is a function's.
     pub(super) fn func_place(&self, inst: usize, op: blaze_lir::Op, r: RefId) -> Result<u32, EmitError> {
         let rec = self.view.reference(r);
-        match rec.kind == RefKind::Func as u32 {
+        match RefKind::from_word(rec.kind) == Some(RefKind::Func) {
             true => Ok(rec.place),
             false => Err(unsupported(inst, op, "a reference to a static or thread-local where a function is called or its address taken")),
         }
@@ -208,16 +219,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
         };
         let mut at = 0;
         // The list grows as it is walked: a row reached only from another row's address.
-        while at < self.placed.len() {
-            let row = self.placed[at];
-            let rec = view.datas[row as usize];
+        while let Some(&row) = self.placed.get(at) {
+            let rec = view.datas.get(idx(row)).ok_or(EmitError::Data { row, why: "missing data row" })?;
             if rec.align > MOST_DATA_ALIGN {
                 return Err(EmitError::Data { row, why: DATA_ALIGN_PAST });
             }
             let align = 8usize.max(1 << rec.align);
             // The row's part asks its placement for the row's alignment (record.rs
             // `code_align`, `relro_align`): its offset there is a multiple of it.
-            let log2 = rec.align as u8;
+            let Ok(log2) = u8::try_from(rec.align) else {
+                return Err(EmitError::Data { row, why: DATA_ALIGN_PAST });
+            };
             let relocs = view.data_relocs_of(DataId(row));
             let bytes = view.data_bytes_of(DataId(row));
             let (part, start, placed) = if relocs.is_empty() {
@@ -225,32 +237,33 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.pad_to(align);
                 let start = self.code.len();
                 self.code.extend_from_slice(bytes);
-                (PositionPart::Code, start, &mut self.code[start..])
+                (PositionPart::Code, start, self.code.get_mut(start..).ok_or(EmitError::Data { row, why: "missing code bytes" })?)
             } else {
                 form.relro_align = form.relro_align.max(log2);
                 while form.relro.len() % align != 0 {
-                    form.relro.push(0);
+                    with alloc = form.unwind.alloc.handle() { form.relro.push(0); }
                 }
                 let start = form.relro.len();
-                form.relro.extend_from_slice(bytes);
-                (PositionPart::Relro, start, &mut form.relro[start..])
+                with alloc = form.unwind.alloc.handle() { form.relro.extend_from_slice(bytes); }
+                (PositionPart::Relro, start, form.relro.get_mut(start..).ok_or(EmitError::Data { row, why: "missing relro bytes" })?)
             };
-            let start = u32::try_from(start)
-                .map_err(|_| EmitError::TooLarge { what: "a data row's offset in its record part (4 GiB)" })?;
-            form.data_at.push(start);
+            let Ok(start) = u32::try_from(start) else {
+                return Err(EmitError::Data { row, why: "row offset exceeds u32 in its record part" });
+            };
+            with alloc = form.unwind.alloc.handle() { form.data_at.push(start); }
             for p in view.data_positions_of(DataId(row)) {
                 let field = match blaze_lir::PositionField::from_word(p.field) {
                     Some(blaze_lir::PositionField::Line) => PositionField::Line,
                     Some(blaze_lir::PositionField::Col) => PositionField::Col,
                     None => return Err(EmitError::Data { row, why: "a source position of no known field" }),
                 };
-                let offset = p.offset as usize;
+                let offset = idx(p.offset);
                 let slot = placed.get_mut(offset..).and_then(|tail| tail.get_mut(..4))
                     .ok_or(EmitError::Data { row, why: "a source position past its row's end" })?;
                 slot.fill(0);
                 let at = start.checked_add(p.offset)
                     .ok_or(EmitError::TooLarge { what: "a source position's offset in its record part (4 GiB)" })?;
-                form.positions.push(PositionRow { part, at, item: p.item_key(), site: p.site, field });
+                with alloc = form.unwind.alloc.handle() { form.positions.push(PositionRow { part, at, item: p.item_key(), site: p.site, field }); }
             }
             for r in relocs {
                 if u64::from(r.offset) + 8 > u64::from(rec.bytes_len) {
@@ -262,14 +275,15 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let word = start.checked_add(r.offset).ok_or(too_large)?;
                 // The image writes the whole word: the record's bytes there are zero whatever
                 // the row held.
-                form.relro[word as usize..word as usize + 8].fill(0);
+                form.relro.get_mut(idx(word)..).and_then(|tail| tail.get_mut(..8))
+                    .ok_or(EmitError::Data { row, why: "relocation outside relro" })?.fill(0);
                 let target = view.reference(RefId(r.target));
                 let to = match RefKind::from_word(target.kind) {
                     Some(RefKind::Static) => RelocTo::Static(target.place),
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Func) => RelocTo::Func(target.place),
                     Some(RefKind::Data) => {
-                        let index = self.place_data(target.place);
+                        let index = self.place_data(target.place)?;
                         with alloc = scratch { inner.push((word, index, r.addend)); }
                         continue;
                     }
@@ -277,22 +291,24 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         return Err(EmitError::Data { row, why: "the address of a thread-local in data (it differs per thread)" });
                     }
                 };
-                form.words.push(WordRow { at: word, to: WordTo::Import(to), addend: r.addend });
+                with alloc = form.unwind.alloc.handle() { form.words.push(WordRow { at: word, to: WordTo::Import(to), addend: r.addend }); }
             }
             at += 1;
         }
         // The last data row can end mid-word. Fixed ARM64 slots require whole words.
         self.pad_to(4);
         for &(word, index, addend) in inner.iter() {
-            let row = self.placed[index as usize];
+            let &row = self.placed.get(idx(index))
+                .ok_or(EmitError::Record { why: "missing relocation target row" })?;
             let to = match view.data_relocs_of(DataId(row)).is_empty() {
                 true => WordTo::OwnCode,
                 false => WordTo::OwnRelro,
             };
-            let addend = i64::from(form.data_at[index as usize])
+            let addend = i64::from(*form.data_at.get(idx(index))
+                .ok_or(EmitError::Data { row, why: "missing relocation target offset" })?)
                 .checked_add(addend)
                 .ok_or(EmitError::Data { row, why: "an addend past what a word holds" })?;
-            form.words.push(WordRow { at: word, to, addend });
+            with alloc = form.unwind.alloc.handle() { form.words.push(WordRow { at: word, to, addend }); }
         }
         self.settle(0, 0, &form.data_at)
     }

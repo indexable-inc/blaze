@@ -24,6 +24,7 @@
 //! The model owns the machine-IR dependency and fusion facts consumed by the
 //! scheduler. It depends on mfunc, blaze_tier target descriptors and blaze_own.
 
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, blaze_int::idx as to_idx_u32, cap::BrandedVec};
 use blaze_tier::{Machine, Os};
 
 use super::mfunc::{
@@ -70,11 +71,6 @@ const PORT_MASK_MEM: u8 = PORT_LOAD_ONLY | PORT_STORE_ONLY | PORT_LDST_SHARED;
 // -----------------------------------------------------------------------------
 // Zero-`as` numeric helpers
 // -----------------------------------------------------------------------------
-
-#[inline]
-fn to_idx_u32(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
 
 #[inline]
 fn u16_of(v: u32) -> u16 {
@@ -334,45 +330,44 @@ impl FacileTarget {
     /// Total integer ALU ports (`INT_PURE + INT_MUL + INT_BR`).
     #[inline]
     pub const fn int_alu_ports(self) -> u8 {
-        self.port_caps[0].saturating_add(self.port_caps[1]).saturating_add(self.port_caps[2])
+        let [alu, mul, branch, ..] = self.port_caps;
+        alu.saturating_add(mul).saturating_add(branch)
     }
 
     /// Total load-capable ports (`LOAD_ONLY + LDST_SHARED`).
     #[inline]
     pub const fn load_ports(self) -> u8 {
-        self.port_caps[3].saturating_add(self.port_caps[5])
+        let [_, _, _, load, _, shared, _] = self.port_caps;
+        load.saturating_add(shared)
     }
 
     /// Total store-capable ports (`STORE_ONLY + LDST_SHARED`).
     #[inline]
     pub const fn store_ports(self) -> u8 {
-        self.port_caps[4].saturating_add(self.port_caps[5])
+        let [_, _, _, _, store, shared, _] = self.port_caps;
+        store.saturating_add(shared)
     }
 
     /// Total FP/SIMD ports (`FP_SIMD`).
     #[inline]
     pub const fn fp_simd_ports(self) -> u8 {
-        self.port_caps[6]
+        let [.., fp] = self.port_caps;
+        fp
     }
 
     /// Total branch execution ports (`INT_BR`).
     #[inline]
     pub const fn branch_ports(self) -> u8 {
-        self.port_caps[2]
+        let [_, _, branch, ..] = self.port_caps;
+        branch
     }
 
     /// Bitmask of port groups whose capacity is strictly positive.
     #[inline]
-    const fn active_port_mask(self) -> u8 {
-        let mut mask = 0u8;
-        let mut g = 0usize;
-        while g < NUM_PORT_GROUPS {
-            if self.port_caps[g] > 0 {
-                mask |= 1u8 << g;
-            }
-            g += 1;
-        }
-        mask
+    fn active_port_mask(self) -> u8 {
+        self.port_caps.iter().enumerate().fold(0, |mask, (g, &cap)| {
+            mask | (u8::from(cap != 0) << g)
+        })
     }
 
     /// Maps a [`TargetModel`] to its calibrated [`FacileTarget`].
@@ -494,6 +489,10 @@ pub const fn pareto_strictly_better(
     after: FacileCostVector,
     is_loop: bool,
 ) -> ParetoVerdict {
+    // A failed graph bound cannot establish a strict scheduling improvement.
+    if before.fused_uops == u32::MAX || after.fused_uops == u32::MAX {
+        return ParetoVerdict::Rejected(ParetoRejectReason::NoStrictTimingWin);
+    }
     if after.fused_uops > before.fused_uops {
         return ParetoVerdict::Rejected(ParetoRejectReason::FusedUopsRegressed {
             before: before.fused_uops,
@@ -1258,16 +1257,16 @@ fn compute_hall_ports_mc(uops_by_mask: &[u32; NUM_PORT_SUBSETS], target: FacileT
     let mut sos = *uops_by_mask;
     for bit in 0..NUM_PORT_GROUPS {
         let step = 1usize << bit;
-        for s in 0..NUM_PORT_SUBSETS {
-            if (s & step) != 0 {
-                sos[s] = sos[s].saturating_add(sos[s ^ step]);
+        for group in sos.chunks_exact_mut(2 * step) {
+            let (lower, upper) = group.split_at_mut(step);
+            for (dst, &src) in upper.iter_mut().zip(lower.iter()) {
+                *dst = dst.saturating_add(src);
             }
         }
     }
 
     let mut max_mc = 0u32;
-    for s in 1..NUM_PORT_SUBSETS {
-        let uops = sos[s];
+    for (s, &uops) in sos.iter().enumerate().skip(1) {
         if uops == 0 {
             continue;
         }
@@ -1330,8 +1329,7 @@ fn compute_peak_regs(
 
     // Each instruction's simultaneous set also covers its live-in and live-out.
     let mut peak = 0u32;
-    for i in (0..n).rev() {
-        let ci = infos[i];
+    for (ci, &pressure) in infos.iter().zip(virtual_pressure).take(n).rev() {
         let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
         let df = ci.regs.phys_fp_defs;
         let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
@@ -1341,7 +1339,7 @@ fn compute_peak_regs(
         let during = (live_gpr | dg | ug)
             .count_ones()
             .saturating_add((live_fp | df | uf).count_ones())
-            .saturating_add(virtual_pressure[i]);
+            .saturating_add(pressure);
         if during > peak {
             peak = during;
         }
@@ -1355,42 +1353,37 @@ fn compute_peak_regs(
 
 /// Exact Karp maximum cycle mean (in millicycles) on a small directed graph `adj[0..m][0..m]`
 /// where every edge has loop distance `d = 1` and non-negative integer latency (`-1` = no edge).
-fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize) -> u32 {
+fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize) -> Option<u32> {
     if m == 0 {
-        return 0;
+        return Some(0);
     }
     const NEG_INF: i32 = i32::MIN / 4;
     let mut dp = [[NEG_INF; MAX_REC_NODES]; MAX_REC_NODES + 1];
-    for cell in dp[0].iter_mut().take(m) {
-        *cell = 0;
-    }
-
+    dp.first_mut()?.get_mut(..m)?.fill(0);
     for k in 0..m {
-        for (u, row) in adj.iter().enumerate().take(m) {
-            let cur = dp[k][u];
+        let (past, future) = dp.split_at_mut_checked(k + 1)?;
+        let next = future.first_mut()?;
+        for (&cur, row) in past.last()?.iter().zip(adj).take(m) {
             if cur <= NEG_INF / 2 {
                 continue;
             }
-            for (v, &w) in row.iter().enumerate().take(m) {
+            for (best, &w) in next.iter_mut().zip(row).take(m) {
                 if w >= 0 {
-                    let cand = cur.saturating_add(w);
-                    if cand > dp[k + 1][v] {
-                        dp[k + 1][v] = cand;
-                    }
+                    *best = (*best).max(cur.saturating_add(w));
                 }
             }
         }
     }
 
     let mut best_mc = 0u32;
-    for (v, &fm) in dp[m].iter().enumerate().take(m) {
+    for (v, &fm) in dp.get(m)?.iter().enumerate().take(m) {
         if fm <= NEG_INF / 2 {
             continue;
         }
         let mut min_ratio_mc = u32::MAX;
         let mut saw_any = false;
         for (k, dp_row) in dp.iter().enumerate().take(m) {
-            let fk = dp_row[v];
+            let fk = *dp_row.get(v)?;
             if fk <= NEG_INF / 2 {
                 continue;
             }
@@ -1399,8 +1392,8 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
             let ratio_mc = if diff <= 0 {
                 0
             } else {
-                let num = u64::try_from(diff).unwrap_or(0).saturating_mul(1000);
-                let den = u64::try_from(m - k).unwrap_or(1);
+                let num = u64::from(diff.unsigned_abs()).saturating_mul(1000);
+                let Ok(den) = u64::try_from(m - k) else { return None };
                 u32::try_from(num / den + u64::from(num % den != 0)).unwrap_or(u32::MAX)
             };
             if ratio_mc < min_ratio_mc {
@@ -1411,7 +1404,7 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
             best_mc = min_ratio_mc;
         }
     }
-    best_mc
+    Some(best_mc)
 }
 
 fn copy_operands<'a>(func: &'a MFunc<'_>, op: MOp) -> &'a [(MReg, MReg)] {
@@ -1429,16 +1422,37 @@ fn analyze_indexed_ops(
     is_loop: bool,
     target: FacileTarget,
 ) -> FacileCostVector {
+    BrandedAlloc::scope(*func.copy_pairs.allocator(), |alloc| {
+        analyze_graph(func, inst_indices, is_loop, target, alloc)
+    }).unwrap_or(FacileCostVector {
+        // Reserve saturated costs for an inconsistent internal graph. The
+        // Pareto gate rejects this value for either side of a comparison.
+        t_loop_millicycles: u32::MAX,
+        l_crit_millicycles: u32::MAX,
+        fused_uops: u32::MAX,
+        peak_regs: u16::MAX,
+        code_bytes: u32::MAX,
+        binding_bottleneck: FacileBottleneck::Frontend,
+    })
+}
+
+fn analyze_graph(
+    func: &MFunc<'_>,
+    inst_indices: &[usize],
+    is_loop: bool,
+    target: FacileTarget,
+    alloc: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Option<FacileCostVector> {
     let n = inst_indices.len().min(FACILE_MAX_INSTS);
     if n == 0 {
-        return FacileCostVector {
+        return Some(FacileCostVector {
             t_loop_millicycles: 0,
             l_crit_millicycles: 0,
             fused_uops: 0,
             peak_regs: 0,
             code_bytes: 0,
             binding_bottleneck: FacileBottleneck::Frontend,
-        };
+        });
     }
 
     let active_ports = target.active_port_mask();
@@ -1446,50 +1460,43 @@ fn analyze_indexed_ops(
     let mut infos = [FacileOpInfo::EMPTY; FACILE_MAX_INSTS];
 
     for (i, &g_idx) in inst_indices.iter().enumerate().take(n) {
-        let op = func.ops.get(g_idx).copied().unwrap_or(MOp::Nop);
+        let op = func.ops.get(g_idx).copied()?;
         let flags = func.flags.get(g_idx).copied().unwrap_or(MInstFlags::NONE);
         let vdef = func.vflag_def.get(g_idx).copied().unwrap_or(NO_VFLAG);
         let vuse = func.vflag_use.get(g_idx).copied().unwrap_or(NO_VFLAG);
-        ops[i] = op;
-        infos[i] = classify_facile_op(op, flags, vdef, vuse, target);
+        *ops.get_mut(i)? = op;
+        *infos.get_mut(i)? = classify_facile_op(op, flags, vdef, vuse, target);
     }
 
     // 1. Apply exact target macro-op fusion across adjacent instruction pairs.
     let mut fused_zero_edge = [false; FACILE_MAX_INSTS];
     let mut i = 0usize;
     while i + 1 < n {
-        let a = ops[i];
-        let b = ops[i + 1];
-        if target.fuses_cmp_br && ((is_cmp_br_fusible(&a) && is_flag_cond_branch(&b)) || is_cbz_pair(&a, &b)) {
-            infos[i].port_mask = clamp_port_mask(PORT_INT_BR, active_ports);
-            infos[i + 1].decode_uops = 0;
-            infos[i + 1].issue_uops = 0;
-            infos[i + 1].port_uops = 0;
-            infos[i + 1].port_mask = 0;
-            infos[i + 1].lat = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
+        let a = ops.get(i).copied()?;
+        let b = ops.get(i + 1).copied()?;
+        let branch = target.fuses_cmp_br
+            && ((is_cmp_br_fusible(&a) && is_flag_cond_branch(&b)) || is_cbz_pair(&a, &b));
+        if branch || (target.fuses_adrp_add && is_adrp_add_pair(&a, &b)) {
+            if branch {
+                infos.get_mut(i)?.port_mask = clamp_port_mask(PORT_INT_BR, active_ports);
+            }
+            let second = infos.get_mut(i + 1)?;
+            second.decode_uops = 0;
+            second.issue_uops = 0;
+            second.port_uops = 0;
+            second.port_mask = 0;
+            second.lat = 0;
+        } else if target.fuses_adrp_add && is_adrp_ldr_pair(&a, &b) {
+            let first = infos.get_mut(i)?;
+            first.port_uops = 0;
+            first.port_mask = 0;
+            infos.get_mut(i + 1)?.decode_uops = 0;
+        } else {
+            i += 1;
             continue;
         }
-        if target.fuses_adrp_add && is_adrp_add_pair(&a, &b) {
-            infos[i + 1].decode_uops = 0;
-            infos[i + 1].issue_uops = 0;
-            infos[i + 1].port_uops = 0;
-            infos[i + 1].port_mask = 0;
-            infos[i + 1].lat = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
-            continue;
-        }
-        if target.fuses_adrp_add && is_adrp_ldr_pair(&a, &b) {
-            infos[i].port_uops = 0;
-            infos[i].port_mask = 0;
-            infos[i + 1].decode_uops = 0;
-            fused_zero_edge[i + 1] = true;
-            i += 2;
-            continue;
-        }
-        i += 1;
+        *fused_zero_edge.get_mut(i + 1)? = true;
+        i += 2;
     }
 
     // 2. Accumulate frontend, issue, code bytes, and Hall port-mask histograms.
@@ -1504,7 +1511,8 @@ fn analyze_indexed_ops(
         code_bytes = code_bytes.saturating_add(u32::from(ci.code_bytes));
         if ci.port_uops > 0 && ci.port_mask != 0 {
             let m = usize::from(ci.port_mask) & (NUM_PORT_SUBSETS - 1);
-            uops_by_mask[m] = uops_by_mask[m].saturating_add(u32::from(ci.port_uops));
+            let bucket = uops_by_mask.get_mut(m)?;
+            *bucket = bucket.saturating_add(u32::from(ci.port_uops));
         }
     }
 
@@ -1522,30 +1530,33 @@ fn analyze_indexed_ops(
 
     // Parallel copies bypass the four-use/three-def RegEffects limit. Size
     // the sweep for both operands of every pair, including repeated sources.
-    let capacity = infos[..n].iter().zip(&ops[..n]).map(|(ci, &op)| {
+    let capacity = infos.get(..n)?.iter().zip(ops.get(..n)?).map(|(ci, &op)| {
         ci.regs.vreg_uses_slice().len() + ci.regs.vreg_defs_slice().len()
             + 2 * copy_operands(func, op).len()
     }).sum::<usize>();
     let mut stack_events = [(0u32, 0u8, false); 7 * FACILE_MAX_INSTS];
-    let mut overflow = blaze_own::Vec::new_in(*func.copy_pairs.allocator());
-    let events = if capacity <= stack_events.len() {
-        &mut stack_events[..capacity]
+    let overflow_len = if capacity > stack_events.len() { capacity } else { 0 };
+    let mut overflow = LinearGuard::new(
+        BrandedVec::from_elem_in(alloc, (0u32, 0u8, false), overflow_len),
+        |v| v.free(alloc),
+    );
+    let events = if overflow_len == 0 {
+        stack_events.get_mut(..capacity)?
     } else {
-        overflow.resize(capacity, (0u32, 0u8, false));
-        &mut overflow[..]
+        overflow.as_mut_slice()
     };
     let mut count = 0usize;
     for (i, ci) in infos.iter_mut().take(n).enumerate() {
-        let pos = i as u8; // At most 128 instructions per window.
+        let Ok(pos) = u8::try_from(i) else { return None }; // At most 128 instructions per window.
         for &id in ci.regs.vreg_uses_slice() {
-            events[count] = (id, pos, false);
+            *events.get_mut(count)? = (id, pos, false);
             count += 1;
         }
         for &id in ci.regs.vreg_defs_slice() {
-            events[count] = (id, pos, true);
+            *events.get_mut(count)? = (id, pos, true);
             count += 1;
         }
-        for &(dst, src) in copy_operands(func, ops[i]) {
+        for &(dst, src) in copy_operands(func, ops.get(i).copied()?) {
             for (reg, def) in [(src, false), (dst, true)] {
                 let (gpr, fp) = if def {
                     (&mut ci.regs.phys_gpr_defs, &mut ci.regs.phys_fp_defs)
@@ -1554,7 +1565,7 @@ fn analyze_indexed_ops(
                 };
                 match reg {
                     MReg::V(v) => {
-                        events[count] = (v.0, pos, def);
+                        *events.get_mut(count)? = (v.0, pos, def);
                         count += 1;
                     }
                     MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
@@ -1566,67 +1577,67 @@ fn analyze_indexed_ops(
         }
     }
     // Sorting uses before defs makes simultaneous swaps read the old values.
-    let events = &mut events[..count];
+    let events = events.get_mut(..count)?;
     events.sort_unstable();
     // Bound each later latch lookup to two events per instruction, even
     // when a copy broadcasts one source to thousands of destinations.
     let mut unique = 0usize;
     for i in 0..count {
-        if unique == 0 || events[i] != events[unique - 1] {
-            events[unique] = events[i];
+        if unique == 0 || events.get(i).copied()? != events.get(unique - 1).copied()? {
+            *events.get_mut(unique)? = events.get(i).copied()?;
             unique += 1;
         }
     }
-    let events = &events[..unique];
+    let events = events.get(..unique)?;
     let mut pressure_delta = [0i32; FACILE_MAX_INSTS + 1];
     let mut cursor = 0usize;
     while cursor < events.len() {
-        let id = events[cursor].0;
-        let upward = !events[cursor].2;
+        let id = events.get(cursor).copied()?.0;
+        let upward = !events.get(cursor).copied()?.2;
         let mut last_def = None::<usize>;
         let mut next = 0usize;
         let mut unconsumed = false;
-        while cursor < events.len() && events[cursor].0 == id {
-            let (_, pos, def) = events[cursor];
+        while cursor < events.len() && events.get(cursor).copied()?.0 == id {
+            let (_, pos, def) = events.get(cursor).copied()?;
             let v = usize::from(pos);
             if def {
                 last_def = Some(v);
             } else if let Some(u) = last_def {
-                d0_reg_succs[u] |= 1u128 << v;
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
             // A use extends liveness back to the previous event. A def
             // starts a new interval. Count a read-modify-write only once.
             if next <= v {
-                pressure_delta[if def { v } else { next }] += 1;
-                pressure_delta[v + 1] -= 1;
+                *pressure_delta.get_mut(if def { v } else { next })? += 1;
+                *pressure_delta.get_mut(v + 1)? -= 1;
             }
             next = v + 1;
             unconsumed = def;
             cursor += 1;
         }
         if unconsumed || (is_loop && upward) {
-            pressure_delta[next] += 1;
-            pressure_delta[n] -= 1;
+            *pressure_delta.get_mut(next)? += 1;
+            *pressure_delta.get_mut(n)? -= 1;
         }
     }
     let mut virtual_pressure = [0u32; FACILE_MAX_INSTS];
     let mut live = 0u32;
     for i in 0..n {
-        live = live.saturating_add_signed(pressure_delta[i]);
-        virtual_pressure[i] = live;
+        live = live.saturating_add_signed(pressure_delta.get(i).copied()?);
+        *virtual_pressure.get_mut(i)? = live;
     }
 
-    let has_store = infos[..n].iter().any(|ci| ci.mem.is_store);
+    let has_store = infos.get(..n)?.iter().any(|ci| ci.mem.is_store);
     for v in 0..n {
-        let iv = infos[v];
+        let iv = infos.get(v).copied()?;
 
         // Physical GPR RAW edges from most recent defs.
         let mut g_uses = iv.regs.phys_gpr_uses;
         while g_uses != 0 {
             let r = to_idx_u32(g_uses.trailing_zeros());
             g_uses &= g_uses - 1;
-            if let Some(u) = last_gpr_def[r] {
-                d0_reg_succs[u] |= 1u128 << v;
+            if let Some(u) = last_gpr_def.get(r).copied()? {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
         // Physical FP/SIMD RAW edges from most recent defs.
@@ -1634,14 +1645,14 @@ fn analyze_indexed_ops(
         while f_uses != 0 {
             let r = to_idx_u32(f_uses.trailing_zeros());
             f_uses &= f_uses - 1;
-            if let Some(u) = last_fp_def[r] {
-                d0_reg_succs[u] |= 1u128 << v;
+            if let Some(u) = last_fp_def.get(r).copied()? {
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
         // Architectural flag RAW edge.
         if iv.regs.reads_flags {
             if let Some(u) = last_flag_def {
-                d0_reg_succs[u] |= 1u128 << v;
+                *d0_reg_succs.get_mut(u)? |= 1u128 << v;
             }
         }
         // Scan only the intervening updates, including the wraparound
@@ -1652,9 +1663,9 @@ fn analyze_indexed_ops(
             let steps = if is_loop { v + n } else { v };
             for step in 0..steps {
                 let u = if step < v { v - 1 - step } else { n - 1 - (step - v) };
-                let ci = infos[u];
+                let ci = infos.get(u).copied()?;
                 if let Some(base) = iv.mem.base {
-                    if matches!(ops[u], MOp::ParallelCopy { .. }) && matches!(base, MReg::V(_)) {
+                    if matches!(ops.get(u).copied()?, MOp::ParallelCopy { .. }) && matches!(base, MReg::V(_)) {
                         delta = None;
                     }
                     delta = delta.and_then(|d| base_delta(ci, base, d));
@@ -1670,9 +1681,9 @@ fn analyze_indexed_ops(
                     }
                 }
                 if step < v {
-                    d0_mem_succs[u] |= 1u128 << v;
+                    *d0_mem_succs.get_mut(u)? |= 1u128 << v;
                 } else {
-                    d1_mem_succs[u] |= 1u128 << v;
+                    *d1_mem_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
         }
@@ -1682,13 +1693,13 @@ fn analyze_indexed_ops(
         while g_defs != 0 {
             let r = to_idx_u32(g_defs.trailing_zeros());
             g_defs &= g_defs - 1;
-            last_gpr_def[r] = Some(v);
+            *last_gpr_def.get_mut(r)? = Some(v);
         }
         let mut f_defs = iv.regs.phys_fp_defs;
         while f_defs != 0 {
             let r = to_idx_u32(f_defs.trailing_zeros());
             f_defs &= f_defs - 1;
-            last_fp_def[r] = Some(v);
+            *last_fp_def.get_mut(r)? = Some(v);
         }
         if iv.regs.writes_flags {
             last_flag_def = Some(v);
@@ -1700,31 +1711,29 @@ fn analyze_indexed_ops(
     let mut crit_start = [0u32; FACILE_MAX_INSTS];
     let mut l_crit_cycles = 0u32;
     for u in 0..n {
-        let u_start = crit_start[u];
-        let u_lat = u32::from(infos[u].lat);
+        let u_start = crit_start.get(u).copied()?;
+        let u_lat = u32::from(infos.get(u).copied()?.lat);
         let u_done = u_start.saturating_add(u_lat);
         if u_done > l_crit_cycles {
             l_crit_cycles = u_done;
         }
 
-        let mut rmask = d0_reg_succs[u];
+        let mut rmask = d0_reg_succs.get(u).copied()?;
         while rmask != 0 {
             let v = to_idx_u32(rmask.trailing_zeros());
             rmask &= rmask - 1;
-            let edge_w = if v == u + 1 && fused_zero_edge[v] { 0 } else { u_lat };
+            let edge_w = if v == u + 1 && fused_zero_edge.get(v).copied()? { 0 } else { u_lat };
             let cand = u_start.saturating_add(edge_w);
-            if cand > crit_start[v] {
-                crit_start[v] = cand;
-            }
+            let best = crit_start.get_mut(v)?;
+            *best = (*best).max(cand);
         }
-        let mut mmask = d0_mem_succs[u];
+        let mut mmask = d0_mem_succs.get(u).copied()?;
         while mmask != 0 {
             let v = to_idx_u32(mmask.trailing_zeros());
             mmask &= mmask - 1;
             let cand = u_start.saturating_add(u32::from(fwd_lat));
-            if cand > crit_start[v] {
-                crit_start[v] = cand;
-            }
+            let best = crit_start.get_mut(v)?;
+            *best = (*best).max(cand);
         }
     }
     // At most 128 byte-sized latencies plus one forwarding delay.
@@ -1742,26 +1751,26 @@ fn analyze_indexed_ops(
         let mut killed_fp = 0u32;
         let mut killed_flags = false;
         for v in 0..n {
-            let iv = infos[v];
+            let iv = infos.get(v).copied()?;
             let mut g_up = iv.regs.phys_gpr_uses & !killed_gpr;
             while g_up != 0 {
                 let r = to_idx_u32(g_up.trailing_zeros());
                 g_up &= g_up - 1;
-                if let Some(u) = last_gpr_def[r] {
-                    d1_reg_succs[u] |= 1u128 << v;
+                if let Some(u) = last_gpr_def.get(r).copied()? {
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
             let mut f_up = iv.regs.phys_fp_uses & !killed_fp;
             while f_up != 0 {
                 let r = to_idx_u32(f_up.trailing_zeros());
                 f_up &= f_up - 1;
-                if let Some(u) = last_fp_def[r] {
-                    d1_reg_succs[u] |= 1u128 << v;
+                if let Some(u) = last_fp_def.get(r).copied()? {
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
             if iv.regs.reads_flags && !killed_flags {
                 if let Some(u) = last_flag_def {
-                    d1_reg_succs[u] |= 1u128 << v;
+                    *d1_reg_succs.get_mut(u)? |= 1u128 << v;
                 }
             }
             killed_flags |= iv.regs.writes_flags;
@@ -1776,17 +1785,17 @@ fn analyze_indexed_ops(
                     let end = events.partition_point(|&(id, pos, _)| {
                         id < vs.0 || (id == vs.0 && usize::from(pos) < p_idx)
                     });
-                    let producer = events[..end].iter().rev()
+                    let producer = events.get(..end)?.iter().rev()
                         .take_while(|event| event.0 == vs.0)
                         .find(|event| event.2);
                     if let Some(&(_, pos, _)) = producer {
                         let u = usize::from(pos);
                         let start = events.partition_point(|event| event.0 < vd.0);
-                        for &(id, use_pos, def) in &events[start..] {
+                        for &(id, use_pos, def) in events.get(start..)? {
                             if id != vd.0 || def {
                                 break;
                             }
-                            d1_reg_succs[u] |= 1u128 << use_pos;
+                            *d1_reg_succs.get_mut(u)? |= 1u128 << use_pos;
                         }
                     }
                 }
@@ -1798,8 +1807,8 @@ fn analyze_indexed_ops(
         let mut reg_targets = 0u128;
         let mut mem_targets = 0u128;
         for u in 0..n {
-            reg_targets |= d1_reg_succs[u];
-            mem_targets |= d1_mem_succs[u];
+            reg_targets |= d1_reg_succs.get(u).copied()?;
+            mem_targets |= d1_mem_succs.get(u).copied()?;
         }
         let all_targets = reg_targets | mem_targets;
         let exact_all = to_idx_u32(all_targets.count_ones()) <= MAX_REC_NODES;
@@ -1808,15 +1817,15 @@ fn analyze_indexed_ops(
         if !exact_reg {
             // A register-only backedge costs its producer's latency (at least one).
             for u in 0..n {
-                if d1_reg_succs[u] != 0 {
-                    let path = crit_start[u] + u32::from(infos[u].lat.max(1));
+                if d1_reg_succs.get(u).copied()? != 0 {
+                    let path = crit_start.get(u).copied()? + u32::from(infos.get(u).copied()?.lat.max(1));
                     rec_mii_reg_mc = rec_mii_reg_mc.max(path * 1000);
                 }
             }
         }
         if !exact_all {
             // Only charge forwarding latency to a graph with memory edges.
-            if mem_targets == 0 && d0_mem_succs[..n].iter().all(|&mask| mask == 0) {
+            if mem_targets == 0 && d0_mem_succs.get(..n)?.iter().all(|&mask| mask == 0) {
                 rec_mii_all_mc = rec_mii_reg_mc;
             } else {
                 rec_mii_all_mc = rec_mii_reg_mc.max((l_crit_cycles + u32::from(fwd_lat)) * 1000);
@@ -1828,8 +1837,9 @@ fn analyze_indexed_ops(
         while exact_reg && targets != 0 {
             let tgt = to_idx_u32(targets.trailing_zeros());
             targets &= targets - 1;
-            inst_to_node[tgt] = m as u8; // exact_reg limits the graph to MAX_REC_NODES.
-            rec_nodes[m] = tgt;
+            let Ok(node) = u8::try_from(m) else { return None };
+            *inst_to_node.get_mut(tgt)? = node;
+            *rec_nodes.get_mut(m)? = tgt;
             m += 1;
         }
 
@@ -1839,82 +1849,81 @@ fn analyze_indexed_ops(
             let mut adj_all = [[-1i32; MAX_REC_NODES]; MAX_REC_NODES];
 
             for src_node in 0..m {
-                let start_inst = rec_nodes[src_node];
+                let start_inst = rec_nodes.get(src_node).copied()?;
                 let mut dist_reg = [-1i32; FACILE_MAX_INSTS];
                 let mut dist_all = [-1i32; FACILE_MAX_INSTS];
-                dist_reg[start_inst] = 0;
+                *dist_reg.get_mut(start_inst)? = 0;
                 if exact_all {
-                    dist_all[start_inst] = 0;
+                    *dist_all.get_mut(start_inst)? = 0;
                 }
 
                 for u in start_inst..n {
-                    let dr = dist_reg[u];
-                    let da = dist_all[u];
+                    let dr = dist_reg.get(u).copied()?;
+                    let da = dist_all.get(u).copied()?;
                     if dr < 0 && da < 0 {
                         continue;
                     }
-                    let u_lat = i32::from(infos[u].lat);
-                    let mut rmask = d0_reg_succs[u];
+                    let u_lat = i32::from(infos.get(u).copied()?.lat);
+                    let mut rmask = d0_reg_succs.get(u).copied()?;
                     while rmask != 0 {
                         let v = to_idx_u32(rmask.trailing_zeros());
                         rmask &= rmask - 1;
-                        let edge_w = if v == u + 1 && fused_zero_edge[v] { 0 } else { u_lat };
+                        let edge_w = if v == u + 1 && fused_zero_edge.get(v).copied()? { 0 } else { u_lat };
                         if dr >= 0 {
                             let cand = dr.saturating_add(edge_w);
-                            if cand > dist_reg[v] {
-                                dist_reg[v] = cand;
-                            }
+                            let best = dist_reg.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                         if da >= 0 {
                             let cand = da.saturating_add(edge_w);
-                            if cand > dist_all[v] {
-                                dist_all[v] = cand;
-                            }
+                            let best = dist_all.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                     }
                     if da >= 0 {
-                        let mut mmask = d0_mem_succs[u];
+                        let mut mmask = d0_mem_succs.get(u).copied()?;
                         while mmask != 0 {
                             let v = to_idx_u32(mmask.trailing_zeros());
                             mmask &= mmask - 1;
                             let cand = da.saturating_add(fwd_lat);
-                            if cand > dist_all[v] {
-                                dist_all[v] = cand;
-                            }
+                            let best = dist_all.get_mut(v)?;
+                            *best = (*best).max(cand);
                         }
                     }
                 }
 
                 for from in 0..n {
-                    let mut mask = d1_reg_succs[from];
+                    let mut mask = d1_reg_succs.get(from).copied()?;
                     if exact_all {
-                        mask |= d1_mem_succs[from];
+                        mask |= d1_mem_succs.get(from).copied()?;
                     }
                     while mask != 0 {
                         let to = to_idx_u32(mask.trailing_zeros());
                         mask &= mask - 1;
-                        let dst = usize::from(inst_to_node[to]);
+                        let dst = usize::from(inst_to_node.get(to).copied()?);
                         let bit = 1u128 << to;
                         let mut lat = 0i32;
-                        if d1_reg_succs[from] & bit != 0 {
-                            lat = i32::from(infos[from].lat.max(1));
-                            if dist_reg[from] >= 0 {
-                                adj_reg[src_node][dst] = adj_reg[src_node][dst].max(dist_reg[from] + lat);
+                        if d1_reg_succs.get(from).copied()? & bit != 0 {
+                            lat = i32::from(infos.get(from).copied()?.lat.max(1));
+                            if dist_reg.get(from).copied()? >= 0 {
+                                let edge = adj_reg.get_mut(src_node)?.get_mut(dst)?;
+                                *edge = (*edge).max(dist_reg.get(from).copied()? + lat);
                             }
                         }
-                        if d1_mem_succs[from] & bit != 0 {
+                        if d1_mem_succs.get(from).copied()? & bit != 0 {
                             lat = lat.max(fwd_lat);
                         }
-                        if dist_all[from] >= 0 {
-                            adj_all[src_node][dst] = adj_all[src_node][dst].max(dist_all[from] + lat);
+                        if dist_all.get(from).copied()? >= 0 {
+                            let edge = adj_all.get_mut(src_node)?.get_mut(dst)?;
+                            *edge = (*edge).max(dist_all.get(from).copied()? + lat);
                         }
                     }
                 }
             }
 
-            rec_mii_reg_mc = karp_max_cycle_mean_mc(&adj_reg, m);
+            rec_mii_reg_mc = karp_max_cycle_mean_mc(&adj_reg, m)?;
             if exact_all {
-                rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m);
+                rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m)?;
             } else {
                 rec_mii_all_mc = rec_mii_all_mc.max(rec_mii_reg_mc);
             }
@@ -1941,14 +1950,14 @@ fn analyze_indexed_ops(
         FacileBottleneck::Frontend
     };
 
-    FacileCostVector {
+    Some(FacileCostVector {
         t_loop_millicycles,
         l_crit_millicycles,
         fused_uops,
         peak_regs,
         code_bytes,
         binding_bottleneck,
-    }
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -2004,18 +2013,19 @@ pub fn analyze_window_with_order(
     let body_len = order.len().min(max_body);
     let mut indices = [0usize; FACILE_MAX_INSTS];
     let mut count = 0usize;
+    let mut slots = indices.iter_mut();
 
     for &local in order.iter().take(body_len) {
         let g = w_start.saturating_add(local);
-        if g < n_ops {
-            indices[count] = g;
+        if g < n_ops && let Some(slot) = slots.next() {
+            *slot = g;
             count += 1;
         }
     }
     if include_tail_branch {
         let tail = w_start.saturating_add(order.len());
-        if tail < n_ops && count < FACILE_MAX_INSTS {
-            indices[count] = tail;
+        if tail < n_ops && let Some(slot) = slots.next() {
+            *slot = tail;
             count += 1;
         }
     }

@@ -843,7 +843,7 @@ impl Parser<'_> {
                         NodeId::NONE
                     } else {
                         let len = self.expression(ASSIGNMENT, depth + 1)?;
-                        let _ = self.check_literal_bound(len, !self.strict_c())?;
+                        let _literal_value = self.check_literal_bound(len, !self.strict_c())?;
                         len
                     };
                     self.require_token(T::RBracket)?;

@@ -21,9 +21,10 @@ pub(crate) const fn align_u64(n: u64, align: u64) -> Option<u64> {
 #[inline]
 #[blaze::pure]
 pub(crate) const fn align_u32(n: u32, align: u32) -> Option<u32> {
-    match align_u64(n as u64, align as u64) {
-        Some(aligned) if aligned <= u32::MAX as u64 => Some(aligned as u32),
-        Some(_) | None => None,
+    match n.checked_rem(align) {
+        None => None,
+        Some(0) => Some(n),
+        Some(rem) => n.checked_add(align - rem),
     }
 }
 

@@ -102,12 +102,12 @@ const NAMES: [[&str; 4]; 16] = [
 
 /// Register `reg`'s name at `bits` (64, 32, 16 or 8).
 pub(super) fn name(reg: XReg, bits: u32) -> Option<&'static str> {
-    let row = NAMES.get(usize::from(reg))?;
+    let &[qword, dword, word, byte] = NAMES.get(usize::from(reg))?;
     match bits {
-        64 => Some(row[0]),
-        32 => Some(row[1]),
-        16 => Some(row[2]),
-        8 => Some(row[3]),
+        64 => Some(qword),
+        32 => Some(dword),
+        16 => Some(word),
+        8 => Some(byte),
         _ => None,
     }
 }
@@ -121,7 +121,7 @@ pub(super) fn gpr(token: &[u8]) -> Option<Gpr> {
     }
     NAMES.iter().enumerate().find_map(|(n, row)| {
         let width = row.iter().position(|name| name.as_bytes() == &*lower)?;
-        Some(Gpr { reg: XReg::try_from(n).ok()?, bits: [64, 32, 16, 8][width] })
+        Some(Gpr { reg: XReg::try_from(n).ok()?, bits: *[64, 32, 16, 8].get(width)? })
     })
 }
 
@@ -227,7 +227,7 @@ fn strip_size_ptr(mut s: &[u8]) -> Result<(Option<MemSize>, &[u8]), &'static str
 /// Parses `[qword ptr] fs:[0]` or `[word|dword|qword|xmmword ptr] [base (+|-) disp]`.
 fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
     let (size, rest) = strip_size_ptr(token)?;
-    if rest.len() >= 3 && rest[..2].eq_ignore_ascii_case(b"fs") && rest[2] == b':' {
+    if rest.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"fs:")) {
         if size.is_some() && size != Some(MemSize::Qword) {
             return Err("an `fs:[0]` operand of other than `qword ptr` width in an x86-64 `asm!` template");
         }
@@ -252,20 +252,24 @@ fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
     }
     // Split `[base]` vs `[base + disp]` / `[base - disp]`.
     if let Some(op_pos) = inner.iter().position(|&b| b == b'+' || b == b'-') {
-        let base_tok = inner[..op_pos].trim_ascii();
-        let sign = inner[op_pos];
-        let disp_tok = inner[op_pos + 1..].trim_ascii();
+        let Some((base_tok, [sign, disp_tok @ ..])) = inner.split_at_checked(op_pos) else {
+            return Err("a missing displacement operator in an x86-64 `asm!` template");
+        };
+        let base_tok = base_tok.trim_ascii();
+        let disp_tok = disp_tok.trim_ascii();
         let base = gpr(base_tok).ok_or("a memory base that is not a 64-bit general register in an x86-64 `asm!` template")?;
         if base.bits != 64 {
             return Err("a non-64-bit base register in an x86-64 `asm!` memory operand");
         }
         let raw = parse_int(disp_tok).ok_or("a non-integer memory displacement in an x86-64 `asm!` template")?;
-        let signed = if sign == b'-' {
+        let signed = if *sign == b'-' {
             raw.checked_neg().ok_or("a memory displacement overflow in an x86-64 `asm!` template")?
         } else {
             raw
         };
-        let disp = i32::try_from(signed).map_err(|_| "a memory displacement outside i32 range in an x86-64 `asm!` template")?;
+        let Ok(disp) = i32::try_from(signed) else {
+            return Err("a memory displacement outside i32 range in an x86-64 `asm!` template");
+        };
         Ok(MemOp::BaseDisp { base: base.reg, disp, size })
     } else {
         let base = gpr(inner).ok_or("a memory base that is not a 64-bit general register in an x86-64 `asm!` template")?;
@@ -321,7 +325,7 @@ impl<S: ByteSink> State<'_, S> {
         let old = self.labels.insert(num, LocalLabel { last: Some(here), pending: None });
         let mut pending = old.and_then(|label| label.pending);
         while let Some(i) = pending {
-            let (disp_at, previous) = self.forward[i];
+            let &(disp_at, previous) = self.forward.get(i).ok_or("invalid x86-64 forward label index")?;
             self.patch_rel32(disp_at, here)?;
             pending = previous;
         }
@@ -350,7 +354,9 @@ impl<S: ByteSink> State<'_, S> {
     }
 
     fn record_sym(&mut self, disp_at: usize, sym: u32) -> Result<(), &'static str> using alloc: Alloc<'_> {
-        let disp_at = u32::try_from(disp_at).map_err(|_| "an x86-64 `asm!` code offset past u32")?;
+        let Ok(disp_at) = u32::try_from(disp_at) else {
+            return Err("an x86-64 `asm!` symbol displacement offset past u32");
+        };
         self.sym_sites.push(SymSite { disp_at, sym });
         Ok(())
     }
@@ -377,8 +383,7 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
     let mut stmt = [0u8; STATEMENT_MOST];
     let mut len = 0usize;
     let mut i = 0usize;
-    while i < text.len() {
-        let byte = text[i];
+    while let Some(&byte) = text.get(i) {
         let next = text.get(i + 1).copied();
         match (byte, next) {
             (b'/', Some(b'*')) => {
@@ -390,20 +395,20 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
                 continue;
             }
             (b'#', _) | (b'/', Some(b'/')) => {
-                while i < text.len() && text[i] != b'\n' {
+                while text.get(i).is_some_and(|&b| b != b'\n') {
                     i += 1;
                 }
                 continue;
             }
             (b'\n' | b';', _) => {
-                statement(&stmt[..len], &mut st)?;
+                statement(stmt.get(..len).ok_or("invalid x86-64 statement length")?, &mut st)?;
                 len = 0;
             }
             (_, Some(_) | None) => push(&mut stmt, &mut len, byte)?,
         }
         i += 1;
     }
-    statement(&stmt[..len], &mut st)?;
+    statement(stmt.get(..len).ok_or("invalid x86-64 statement length")?, &mut st)?;
     if st.labels.values().any(|label| label.pending.is_some()) {
         return Err("an undefined forward local label in an x86-64 `asm!` template");
     }
@@ -494,30 +499,21 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 /// One statement, its comments gone.
 fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
-    let stmt = stmt.trim_ascii_end();
-    let mut at = 0;
+    let mut stmt = stmt.trim_ascii();
     let (mnemonic, rest) = loop {
-        while at < stmt.len() && stmt[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        if at == stmt.len() {
+        if stmt.is_empty() {
             return Ok(());
         }
-        let start = at;
-        while at < stmt.len() && !stmt[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        let first = &stmt[start..at];
-        while at < stmt.len() && stmt[at].is_ascii_whitespace() {
-            at += 1;
-        }
+        let mut words = stmt.splitn(2, u8::is_ascii_whitespace);
+        let first = words.next().ok_or("missing x86-64 mnemonic")?;
+        stmt = words.next().unwrap_or_default().trim_ascii_start();
         let label = if let Some(digits) = first.strip_suffix(b":") {
             digits
-        } else if stmt.get(at) == Some(&b':') {
-            at += 1;
+        } else if let Some(tail) = stmt.strip_prefix(b":") {
+            stmt = tail.trim_ascii_start();
             first
         } else {
-            break (first, &stmt[at..]);
+            break (first, stmt);
         };
         if label.is_empty() || !label.iter().all(u8::is_ascii_digit) {
             return Err("a non-numeric label in an x86-64 `asm!` template");
@@ -730,13 +726,15 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         let dst = gpr_32_64(a)?;
         if let Some(imm) = parse_int(b) {
             // Only a 64-bit destination sign-extends the imm32 field.
-            let imm32 = if dst.bits == 32 {
-                u32::try_from(imm)
-                    .map(|v| v as i32)
-                    .or_else(|_| i32::try_from(imm))
-                    .map_err(|_| "an x86-64 `asm!` ALU immediate outside signed or unsigned 32-bit range")?
+            let imm32 = if let Ok(value) = i32::try_from(imm) {
+                value
+            } else if dst.bits == 32 {
+                let Ok(value) = u32::try_from(imm) else {
+                    return Err("an x86-64 `asm!` ALU immediate outside signed or unsigned 32-bit range");
+                };
+                value.cast_signed()
             } else {
-                i32::try_from(imm).map_err(|_| "an x86-64 `asm!` ALU immediate outside i32 range")?
+                return Err("an x86-64 `asm!` ALU immediate outside i32 range");
             };
             x64::alu_ri(st.code, dst.bits == 64, ri_ext, dst.reg, imm32);
             return Ok(());

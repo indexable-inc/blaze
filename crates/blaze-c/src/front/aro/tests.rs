@@ -200,9 +200,9 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
         assert_eq!(sf.line_col(s_int.at), (1, 4));
 
         // Advance to `foo` (after `a`, `;`, `\n`).
-        let _ = lex.next_token();
-        let _ = lex.next_token();
-        let _ = lex.next_token();
+        assert_eq!(lex.next_token().bytes(sf.spliced_bytes()), b"a");
+        assert_eq!(lex.next_token().bytes(sf.spliced_bytes()), b";");
+        assert_eq!(lex.next_token().kind, TokenKind::Newline);
         let t_foo = lex.next_token();
         assert_eq!(t_foo.bytes(sf.spliced_bytes()), b"foo");
         let s_foo = sf.span_of(t_foo.start, t_foo.end());

@@ -34,6 +34,7 @@
 //! function reference place to which the call site will be bound.
 
 use core::alloc::Allocator;
+use blaze_own::blaze_int::idx;
 
 use blaze_lir::{
     Op, Ty, Value,
@@ -134,21 +135,17 @@ fn render(p: Placed, modifier: u32) -> Result<([u8; 3], usize), &'static str> {
         (Bank::X, Some('w')) => b'w',
         (Bank::X, Some(_) | None) => return Err("a template modifier the `reg` class has not (`x`, `w`)"),
         (Bank::V, Some('\0' | 'v')) => b'v',
-        (Bank::V, Some(m @ ('b' | 'h' | 's' | 'd' | 'q'))) => m as u8,
+        (Bank::V, Some(m @ ('b' | 'h' | 's' | 'd' | 'q'))) => {
+            let Ok(byte) = u8::try_from(m) else { return Err("non-ASCII SIMD register modifier") };
+            byte
+        }
         (Bank::V, Some(_) | None) => return Err("a template modifier the `vreg` class has not (`v`, `b`, `h`, `s`, `d`, `q`)"),
     };
-    let mut out = [letter, 0, 0];
-    // `reg` is below 32.
-    Ok(match p.reg {
-        n @ 0..=9 => {
-            out[1] = b'0' + n as u8;
-            (out, 2)
-        }
-        n => {
-            out[1] = b'0' + (n / 10) as u8;
-            out[2] = b'0' + (n % 10) as u8;
-            (out, 3)
-        }
+    let Ok(n @ 0..=31) = u8::try_from(p.reg) else { return Err("register number exceeds 31") };
+    Ok(if n < 10 {
+        ([letter, b'0' + n, 0], 2)
+    } else {
+        ([letter, b'0' + n / 10, b'0' + n % 10], 3)
     })
 }
 
@@ -183,7 +180,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
 
         // The result's members: none, the one output's type, or a pair.
-        let result = view.ty(Value(inst as u32));
+        let Value(inst_id) = super::inst_value(inst)?;
+        let result = view.ty(Value(inst_id));
         let outputs = operands.iter().filter(|it| AsmOperandKind::from_byte(it.kind).is_some_and(AsmOperandKind::gives)).count();
         let pair = match outputs {
             0 | 1 => None,
@@ -204,7 +202,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         });
         let (mut x_used, mut v_used) = (0u32, 0u32);
         let (mut next_input, mut next_member) = (0usize, 0u32);
-        for (i, rec) in operands.iter().enumerate() {
+        for (slot, rec) in placed.iter_mut().zip(operands) {
             let kind = AsmOperandKind::from_byte(rec.kind).ok_or(unsupported(inst, op, "an `asm!` operand of no known kind"))?;
             match kind {
                 AsmOperandKind::Sym => {
@@ -216,12 +214,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         let (index, via) = self.literal(inst, op, ref_id)?;
                         SymTarget::Literal { index, via }
                     };
-                    let sym = u32::try_from(syms.len())
-                        .map_err(|_| unsupported(inst, op, "too many `sym` operands in an `asm!` block"))?;
+                    let Ok(sym) = u32::try_from(syms.len()) else {
+                        return Err(unsupported(inst, op, "the inline assembly symbol index exceeds u32"));
+                    };
                     with alloc = scratch { syms.push(target); }
-                    if let Some(slot) = placed.get_mut(i) {
-                        *slot = Some(Placed { bank: Bank::X, reg: 0, class: false, sym, input: None, member: None });
-                    }
+                    *slot = Some(Placed { bank: Bank::X, reg: 0, class: false, sym, input: None, member: None });
                     continue;
                 }
                 AsmOperandKind::Label => return Err(unsupported(inst, op, "a `label` operand of `asm!` outside an `asm_br`")),
@@ -244,9 +241,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 false => None,
             };
             if rec.class != 0 {
-                if let Some(slot) = placed.get_mut(i) {
-                    *slot = Some(Placed { bank: Bank::X, reg: u32::MAX, class: true, sym: u32::MAX, input, member });
-                }
+                *slot = Some(Placed { bank: Bank::X, reg: u32::MAX, class: true, sym: u32::MAX, input, member });
                 continue;
             }
             let name = view.asm_str(rec.reg_first, rec.reg_len);
@@ -259,20 +254,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 return Err(unsupported(inst, op, "two `asm!` operands in one explicit register"));
             }
             *used |= 1 << reg;
-            if let Some(slot) = placed.get_mut(i) {
-                *slot = Some(Placed { bank, reg, class: false, sym: u32::MAX, input, member });
-            }
+            *slot = Some(Placed { bank, reg, class: false, sym: u32::MAX, input, member });
         }
-        for (i, rec) in operands.iter().enumerate() {
-            let Some(p) = placed[i].as_mut() else { continue };
+        for (slot, rec) in placed.iter_mut().zip(operands) {
+            let p = slot.as_mut().ok_or(unsupported(inst, op, "unplaced inline assembly operand"))?;
             if !p.class {
                 continue;
             }
             let name = view.asm_str(rec.reg_first, rec.reg_len);
             let (bank, low16) = class(name).map_err(|why| unsupported(inst, op, why))?;
             let (pool, used): (&[u32], &mut u32) = match bank {
-                Bank::X => (&X_POOL[..], &mut x_used),
-                Bank::V => (&V_POOL[..], &mut v_used),
+                Bank::X => (&X_POOL, &mut x_used),
+                Bank::V => (&V_POOL, &mut v_used),
             };
             let free = pool.iter().copied().find(|&r| *used & (1 << r) == 0 && (!low16 || r < 16));
             let reg = free.ok_or(unsupported(inst, op, "an `asm!` block of more class operands than the class has free registers"))?;
@@ -302,7 +295,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
         // 4. The template.
         let mut reader = Assembler::new(Dialect::of(self.isa.os), self.code, &syms, self.scratch);
-        let refused = |e: crate::asm::AsmError| EmitError::Asm { inst: inst as u32, line: e.line, why: e.why, token: e.token };
+        let refused = |e: crate::asm::AsmError| EmitError::Asm { inst: inst_id, line: e.line, why: e.why, token: e.token };
         for piece in view.asm_pieces_of(id) {
             match piece.kind {
                 AsmPieceRec::TEXT => {
@@ -311,7 +304,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 AsmPieceRec::OPERAND => {
                     let p = placed
-                        .get(piece.a as usize)
+                        .get(idx(piece.a))
                         .copied()
                         .flatten()
                         .ok_or(unsupported(inst, op, "an `asm!` placeholder past its operands"))?;
@@ -319,34 +312,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         if piece.b != 0 {
                             return Err(unsupported(inst, op, "a template modifier on a `sym` operand"));
                         }
-                        let mut buf = [0u8; 16];
-                        if let Some(prefix) = buf.get_mut(..4) {
-                            prefix.copy_from_slice(b"$sym");
-                        }
-                        let mut len = 4usize;
-                        let mut v = p.sym;
-                        let mut digits = [0u8; 10];
-                        let mut nd = 0usize;
-                        loop {
-                            if let (Ok(d), Some(slot)) = (u8::try_from(v % 10), digits.get_mut(nd)) {
-                                *slot = b'0' + d;
-                                nd += 1;
-                            }
-                            v /= 10;
-                            if v == 0 {
-                                break;
-                            }
-                        }
-                        if let Some(written) = digits.get(..nd) {
-                            for &d in written.iter().rev() {
-                                if let Some(slot) = buf.get_mut(len) {
-                                    *slot = d;
-                                    len += 1;
-                                }
-                            }
-                        }
-                        if let Some(slice) = buf.get(..len) {
-                            reader.feed(slice).map_err(refused)?;
+                        // A symbol consumes one of the 32 operand slots.
+                        let Ok(n @ 0..=31) = u8::try_from(p.sym) else {
+                            return Err(unsupported(inst, op, "symbol number exceeds 31"));
+                        };
+                        if n < 10 {
+                            reader.feed(&[b'$', b's', b'y', b'm', b'0' + n]).map_err(refused)?;
+                        } else {
+                            reader.feed(&[b'$', b's', b'y', b'm', b'0' + n / 10, b'0' + n % 10]).map_err(refused)?;
                         }
                         continue;
                     }
@@ -354,7 +327,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         return Err(unsupported(inst, op, "an `asm!` placeholder naming an explicit register operand"));
                     }
                     let (name, len) = render(p, piece.b).map_err(|why| unsupported(inst, op, why))?;
-                    reader.feed(&name[..len]).map_err(refused)?;
+                    let bytes = name.get(..len).ok_or(unsupported(inst, op, "register name exceeds three bytes"))?;
+                    reader.feed(bytes).map_err(refused)?;
                 }
                 _ => return Err(unsupported(inst, op, "an `asm!` template piece of no known kind")),
             }
@@ -362,7 +336,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let sym_sites = reader.finish().map_err(refused)?;
         let sym_sites = with alloc = scratch { super::scratch_vec(sym_sites) };
         for s in sym_sites.iter() {
-            let sym = usize::try_from(s.sym).map_err(|_| unsupported(inst, op, "an unrepresentable `sym` index"))?;
+            let sym = idx(s.sym);
             let &target = syms.get(sym).ok_or(unsupported(inst, op, "an assembler site past its `sym` operands"))?;
             match target {
                 SymTarget::Record { place } => {
@@ -371,8 +345,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 SymTarget::Literal { index, .. } => {
                     // The assembler already emitted the loads in site order. Queue
                     // their short fields for islands just as put_to does.
-                    let patch = u32::try_from(self.patches.len())
-                        .map_err(|_| EmitError::TooLarge { what: "the inline assembly patch index" })?;
+                    let Ok(patch) = u32::try_from(self.patches.len()) else {
+                        return Err(EmitError::TooLarge { what: "the inline assembly patch index (u32)" });
+                    };
                     let to = Label::Literal(index);
                     with alloc = self.scratch {
                         self.patches.push(Patch { at: s.at, field: Field::Imm19, to });
@@ -387,7 +362,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let Some(member) = p.member else { continue };
             let (ty, off) = match pair {
                 None => (result, self.cell_of(inst)),
-                Some(tys) => (tys[member as usize], self.value_word_at(inst, member)),
+                Some(tys) => {
+                    let &ty = tys.get(idx(member)).ok_or(unsupported(inst, op, "output index outside the result pair"))?;
+                    (ty, self.value_word_at(inst, member))
+                }
             };
             let bits = bits_of(self.width(ty), ty).map_err(|why| unsupported(inst, op, why))?;
             match (p.bank, bits) {

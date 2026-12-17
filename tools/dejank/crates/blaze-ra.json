@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H340 moved the full, chordal and fast allocators with their pure tests. The test-support feature shares fixtures with the emitter's native and allocation harnesses.",
-    "Production dependencies include only blaze-cfg-layout, blaze-enc-a64, blaze-own and blaze-tier. Static review only."
+    "Production dependencies include only blaze-cfg-layout, blaze-enc-a64, blaze-own and blaze-tier. Static review only.",
+    "H387 moved metadata, allocator scratch and test vectors to capability storage. Builders record exhausted IDs and propagate BuilderLimit to verification and allocation. Casts fell from 13 to 0 and production expect calls from 7 to 0. Of 105 production legacy Vec constructor sites, 25 remain for mutable MFunc columns and output transferred into them. ScratchVecGuard implements Deref and DerefMut, so the workspace edition remains. Source inspection only, without builds or tests."
   ]
 }

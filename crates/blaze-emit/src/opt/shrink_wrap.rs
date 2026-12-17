@@ -261,23 +261,24 @@ struct EntryCopies {
 impl EntryCopies {
     fn defer(&mut self, func: &MFunc<'_>, i: usize) -> bool {
         // Exclude IP0/IP1 (veneer scratch), platform X18, and all frame and saved registers.
-        let MOp::Mov {
+        let Some(&MOp::Mov {
             dst: MReg::P(PReg::Gpr(dst)),
             src: MReg::P(PReg::Gpr(src @ 0..=15)),
             ..
-        } = func.ops[i] else {
+        }) = func.ops.get(i) else {
             return false;
         };
         if !a64_abi::is_callee_saved_gpr(dst, false)
             || self.dsts & (1 << dst) != 0
-            || func.flags[i] != MInstFlags::NONE
-            || func.note_idx[i] != NO_NOTE
-            || func.vflag_def[i] != NO_VFLAG
-            || func.vflag_use[i] != NO_VFLAG
+            || func.flags.get(i).copied() != Some(MInstFlags::NONE)
+            || func.note_idx.get(i).copied() != Some(NO_NOTE)
+            || func.vflag_def.get(i).copied() != Some(NO_VFLAG)
+            || func.vflag_use.get(i).copied() != Some(NO_VFLAG)
         {
             return false;
         }
-        self.insts[self.len] = i;
+        let Some(slot) = self.insts.get_mut(self.len) else { return false };
+        *slot = i;
         self.len += 1;
         self.dsts |= 1 << dst;
         self.srcs |= 1 << src;
@@ -285,7 +286,7 @@ impl EntryCopies {
     }
 
     fn insts(&self) -> &[usize] {
-        &self.insts[..self.len]
+        self.insts.get(..self.len).unwrap_or_default()
     }
 
     // Only substitute ordinary GPR reads. A W copy clears the upper half,
@@ -293,7 +294,7 @@ impl EntryCopies {
     fn rewrite(&self, func: &MFunc<'_>, op: &mut MOp, clobbered: u64) -> bool {
         let replace = |reg: &mut MReg, wide: bool| {
             for &i in self.insts() {
-                let MOp::Mov { dst, src: MReg::P(PReg::Gpr(src)), wide: full } = func.ops[i]
+                let Some(&MOp::Mov { dst, src: MReg::P(PReg::Gpr(src)), wide: full }) = func.ops.get(i)
                 else {
                     return false;
                 };
@@ -373,11 +374,11 @@ fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64, entry: Option<&mut EntryCo
         return false;
     }
     let mut head = note_head;
-    for _ in 0..func.notes.len() {
+    for _ in 0..func.notes().len() {
         if head == NO_NOTE {
             break;
         }
-        let Some(note) = func.notes.get(usize::try_from(head).unwrap_or(usize::MAX)) else {
+        let Some(note) = func.notes().get(usize::try_from(head).unwrap_or(usize::MAX)) else {
             return false;
         };
         if matches!(note.kind, MNoteKind::Trap { .. } | MNoteKind::Unwind { .. }) {
@@ -414,7 +415,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
                     || flags.contains(MInstFlags::CALL))
         })
         // The unwind landing targets live outside MFunc and are missing from the rebuilt CFG.
-        || func.notes.iter().any(|note| matches!(note.kind,
+        || func.notes().iter().any(|note| matches!(note.kind,
             MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. }))
     {
         return None;
@@ -467,9 +468,8 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
         state.clean = (body_start..range.end).all(|i| {
             let clean = skip.contains(&i)
                 || clean_inst(func, i, saved, before_branch.then_some(&mut copies));
-            before_branch = before_branch
-                && func.ops[i].branch_target().is_none()
-                && !func.ops[i].is_unconditional_terminator();
+            let Some(op) = func.ops.get(i) else { return false };
+            before_branch = before_branch && op.branch_target().is_none() && !op.is_unconditional_terminator();
             clean
         });
     }
@@ -558,9 +558,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
         return None;
     }
     let mut rebuilt = MFunc::with_rebuild_capacity(func, false, extra_insts, preheader_count, alloc);
-    rebuilt.notes.extend_from_slice(&func.notes);
-    rebuilt.vreg_class.extend_from_slice(&func.vreg_class);
-    rebuilt.copy_pairs.extend_from_slice(&func.copy_pairs);
+    rebuilt.copy_metadata_from(func);
     for &align in func.block_align16.iter() {
         rebuilt.new_block(align);
     }
@@ -606,16 +604,16 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
                 if active.len != 0 {
                     let (uses, defs) = explicit_phys_masks(&op, &func.copy_pairs);
                     if uses & active.dsts != 0 {
-                        if func.flags[i].contains(MInstFlags::PINNED)
-                            || func.note_idx[i] != NO_NOTE
+                        if func.flags.get(i)?.contains(MInstFlags::PINNED)
+                            || func.note_idx.get(i).copied() != Some(NO_NOTE)
                             || !active.rewrite(func, &mut op, clobbered)
                         {
                             return None;
                         }
                         if matches!(op, MOp::Mov { dst, src, wide: true } if dst == src)
-                            && func.flags[i].is_empty()
-                            && func.vflag_def[i] == NO_VFLAG
-                            && func.vflag_use[i] == NO_VFLAG
+                            && func.flags.get(i)?.is_empty()
+                            && *func.vflag_def.get(i)? == NO_VFLAG
+                            && *func.vflag_use.get(i)? == NO_VFLAG
                         {
                             continue;
                         }

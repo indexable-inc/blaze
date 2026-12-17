@@ -23,7 +23,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 
-use crate::place::{RelPath, Root};
+use crate::place::{PlaceError, RelPath, Root};
 use crate::{NONE, at, narrow};
 
 /// A name, by number into the model's (or the record's) name table. [`NONE`] is no name.
@@ -1389,7 +1389,7 @@ pub enum ModelError {
     /// A name that is not a C identifier (empty, or a byte outside `[A-Za-z0-9_$]`).
     BadName { name: Name },
     /// A header path [`crate::place::RelPath`] refuses.
-    BadHeader { header: u32 },
+    BadHeader { header: u32, error: PlaceError },
     /// A linkage the declaration cannot have: an `inline` variable, or a variable of internal
     /// linkage that is only declared ([`VarInit::Absent`]: C makes a file-scope `static`
     /// a tentative definition, which is [`VarInit::Zero`]).
@@ -1550,7 +1550,7 @@ impl<'a> DeclsBuilder<'a> {
     /// The header at `path` under `root`, as the front end read it.
     pub fn header(&mut self, root: Root, path: &str) -> Result<HeaderId, ModelError> {
         let k = count(self.headers.len(), "headers")?;
-        let rel = RelPath::new(path).map_err(|_| ModelError::BadHeader { header: k })?;
+        let rel = RelPath::new(path).map_err(|error| ModelError::BadHeader { header: k, error })?;
         with alloc = self.alloc { self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] }); }
         Ok(HeaderId(k))
     }

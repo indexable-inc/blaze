@@ -363,7 +363,7 @@ impl RenderKey {
     /// `unit`: the import's unit the rendering binds bodies and header-local variables to
     /// ([`UnitKey`]); `None` when there is none (each such declaration is then a finding).
     pub fn of(import: ImportKey, request: &Request<'_>, unit: Option<UnitKey>) -> RenderKey {
-        let mut h = Hasher::new("blaze-c render key");
+        let mut h = Hasher::new("blaze-c render key v2");
         h.id(&import.0);
         h.part(request.module.as_bytes());
         h.opt_part(request.link.map(str::as_bytes));
@@ -494,6 +494,8 @@ pub enum ReadsError {
     /// One place answered twice with different bytes (or once present, once absent) during one
     /// import: the file changed under it. The entry is by its index in the sorted list.
     Changed { entry: u32 },
+    /// The encoded record would exceed the signed relative offset range.
+    RecordTooLarge { bytes: usize, error: core::num::TryFromIntError },
     TooMany,
 }
 
@@ -622,7 +624,7 @@ impl<'a> ReadList<'a> {
             .and_then(|n| n.checked_add(core::mem::size_of::<ReadsRoot>()))
             .and_then(|n| n.checked_add(blaze_format_core::HEADER_LEN + blaze_format_core::ALIGN - 1))
             .ok_or(ReadsError::TooMany)?;
-        i32::try_from(bytes).map_err(|_| ReadsError::TooMany)?;
+        i32::try_from(bytes).map_err(|error| ReadsError::RecordTooLarge { bytes, error })?;
         let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: Some(bytes) });
         let rows = {
             let mut rows = crate::scoped(Vec::<ReadRow>::with_capacity(self.entries.len()));
@@ -685,6 +687,7 @@ pub enum ReadsOpenError {
     /// Row `row` is not a read: a path outside the text or not a [`RelPath`], a root or presence
     /// byte no value has, rows out of order or repeated.
     Invalid { row: u32, what: &'static str },
+    PathUtf8 { row: u32, error: core::str::Utf8Error },
     Path { row: u32, error: PlaceError },
 }
 
@@ -709,7 +712,7 @@ impl<'b> ReadsView<'b> {
                 return Err(bad("a presence byte, padding or absent digest that is not zero"));
             }
             let bytes = text.get(at(row.start)..at(row.end)).ok_or(bad("a path outside the text"))?;
-            let path = core::str::from_utf8(bytes).map_err(|_| bad("a path that is not UTF-8"))?;
+            let path = core::str::from_utf8(bytes).map_err(|error| ReadsOpenError::PathUtf8 { row: row_no, error })?;
             RelPath::new(path).map_err(|error| ReadsOpenError::Path { row: row_no, error })?;
             if last.is_some_and(|l| l >= (root, path)) {
                 return Err(bad("rows out of order or repeated"));

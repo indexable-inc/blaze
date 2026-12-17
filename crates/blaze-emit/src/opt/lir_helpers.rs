@@ -7,7 +7,7 @@ use blaze_code::record::{
 };
 use blaze_lir::func::{DataId, RefId, RefKind};
 use blaze_lir::{Ty, View};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::BrandedVec};
 use blaze_tier::{Emitted, Named, Names, Outside, TierError, TierName};
 
 /// Preferred caller-saved scratch allocation order for interprocedural register-avoidance
@@ -114,34 +114,8 @@ pub(crate) fn is_vec_mask_ty(ty: Ty) -> Option<u32> {
 }
 
 /// Visits every value operand read by `inst` (including block-edge arguments).
-pub(crate) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    use blaze_lir::op::{Field, Layout, Word as Operand, walk};
-    match view.op(inst).info().layout {
-        Layout::None => {}
-        Layout::Data(field) => {
-            if field == Field::Value {
-                if let Some(&value) = view.data.get(inst) {
-                    f(value);
-                }
-            }
-        }
-        Layout::Extra(fields) => {
-            let (Some(&start), Some(&ty)) = (view.data.get(inst), view.tys.get(inst)) else {
-                return;
-            };
-            let Some(words) = view.extra.get(idx(start)..) else {
-                return;
-            };
-            // Selection uses verified LIR. Like cfg::for_each_succ, stop at a malformed
-            // operand if given a truncated view. The visitor itself never fails.
-            let _ = walk::<()>(words, fields, Ty(ty), view.tys, &mut |word| {
-                if let Operand::Value(value) = word {
-                    f(value);
-                }
-                Ok(())
-            });
-        }
-    }
+pub(crate) fn for_each_use(view: &View<'_>, inst: usize, f: impl FnMut(u32)) {
+    view.each_value(inst, f);
 }
 
 pub(super) use super::pgo::for_each_succ;
@@ -293,7 +267,7 @@ impl DataOutput<'_, '_> {
                 start.saturating_add(p.offset)
             } else {
                 let at = start.checked_add(p.offset).ok_or_else(|| data_too_large("relro position offset"))?;
-                let begin = usize::try_from(at).map_err(|_| data_too_large("relro position offset"))?;
+                let begin = blaze_own::blaze_int::idx(at);
                 let slot = bytes.get_mut(begin..begin.saturating_add(4))
                     .ok_or(DataError::Unsupported("data position past row end"))?;
                 slot.fill(0);
@@ -374,112 +348,114 @@ pub(super) fn place_data_rows<'a>(
     if let Some(off) = offsets.get(root.index()).copied().flatten() {
         return Ok(off);
     }
-    let mut queue: Vec<DataId, Alloc<'a>> = Vec::new_in(alloc);
-    let mut pending: Vec<(u32, DataId, i64), Alloc<'a>> = Vec::new_in(alloc);
-    queue.push(root);
-    let mut cursor = 0usize;
-    while let Some(&row) = queue.get(cursor) {
-        cursor += 1;
-        let data = tables.datas.get(row.index()).ok_or(Unsupported("missing data row"))?;
-        let slot = offsets.get_mut(row.index()).ok_or(Unsupported("missing data relro offset"))?;
-        if slot.is_some() {
-            continue;
-        }
-        let Some(pow) = u8::try_from(data.align).ok().filter(|&a| a <= MOST_PART_ALIGN) else {
-            return Err(Unsupported("data align > 4 KiB"));
-        };
-        let (bytes, align_pow) = match &mut out {
-            Emitted(o) => (&mut o.relro, &mut o.relro_align),
-            Selected(o, _) | Direct(o, _) => (&mut *o.relro, &mut o.relro_align),
-        };
-        let align = 1u32 << u32::from(pow);
-        let align = if direct { align } else { align.max(8) };
-        let relocs = tables.data_relocs_of(row);
-        let size_error = if direct { "relro" } else { "relro bytes" };
-        let cur = u32::try_from(bytes.len()).map_err(|_| data_too_large(size_error))?;
-        let mut start = super::misel::align_up_u32(cur, align).ok_or_else(|| data_too_large(size_error))?;
-        // Word.at must be 8-aligned. A packed row can put the first pointer
-        // at a nonzero byte offset, so align the pointer, preserving row alignment.
-        if let (true, Some(first)) = (direct, relocs.first()) {
-            let at = start.checked_add(first.offset).ok_or_else(|| data_too_large("relro word offset"))?;
-            let padding = (8 - at % 8) % 8;
-            if padding % align != 0 {
-                return Err(Unsupported("invalid data reloc offset"));
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut queue = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut pending = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        queue.push(cx, root);
+        let mut cursor = 0usize;
+        while let Some(&row) = queue.get(cursor) {
+            cursor += 1;
+            let data = tables.datas.get(row.index()).ok_or(Unsupported("missing data row"))?;
+            let slot = offsets.get_mut(row.index()).ok_or(Unsupported("missing data relro offset"))?;
+            if slot.is_some() {
+                continue;
             }
-            start = start.checked_add(padding).ok_or_else(|| data_too_large(size_error))?;
-        }
-        with alloc = alloc {
-            for _ in cur..start {
-                bytes.push(0);
-            }
-            *align_pow = (*align_pow).max(pow);
-            let payload = tables.data_bytes_of(row);
-            if !direct && payload.is_empty() {
-                bytes.extend_from_slice(&[0; 8]);
-            } else {
-                bytes.extend_from_slice(payload);
-            }
-        }
-        *slot = Some(start);
-
-        if !direct {
-            with alloc = alloc { out.place_positions(tables, row, start)?; }
-        }
-        for r in relocs {
-            let at = start.checked_add(r.offset).ok_or_else(|| data_too_large("relro word offset"))?;
-            if at % 8 != 0 || u64::from(r.offset) + 8 > u64::from(data.bytes_len) {
-                return Err(Unsupported("invalid data reloc offset"));
-            }
-            if !direct {
-                let begin = usize::try_from(at).map_err(|_| data_too_large("relro word offset"))?;
-                let bytes = match &mut out {
-                    Emitted(o) => &mut o.relro,
-                    Selected(o, _) | Direct(o, _) => &mut *o.relro,
-                };
-                let slot = bytes.get_mut(begin..begin.saturating_add(8))
-                    .ok_or(Unsupported("invalid data reloc offset"))?;
-                slot.fill(0);
-            }
-            let target = tables.refs.get(RefId(r.target).index())
-                .ok_or(Unsupported("data reloc target out of bounds"))?;
-            let place = target.place;
-            let (of, space, allow_c) = match RefKind::from_word(target.kind) {
-                Some(RefKind::Static) => (Outside::Static(place), Space::Static, true),
-                Some(RefKind::Vtable) => (Outside::Vtable(place), Space::Vtable, false),
-                Some(RefKind::Func) => (Outside::Func(place), Space::Func, true),
-                Some(RefKind::Data) => {
-                    let next = DataId(place);
-                    if offsets.get(next.index()).copied().flatten().is_none() {
-                        queue.push(next);
-                    }
-                    pending.push((at, next, r.addend));
-                    continue;
-                }
-                Some(RefKind::Tls) | None => {
-                    let what = if direct { "unsupported reloc in data row" } else { "tls reloc in data" };
-                    return Err(Unsupported(what));
-                }
+            let Some(pow) = u8::try_from(data.align).ok().filter(|&a| a <= MOST_PART_ALIGN) else {
+                return Err(Unsupported("data align > 4 KiB"));
             };
-            let target = match &mut out {
-                Emitted(o) => resolve_outside_emitted(names, of, space, allow_c, o, inst),
-                Selected(_, targets) | Direct(_, targets) => {
-                    targets.intern_outside(of, space, allow_c, names, inst)
+            let (bytes, align_pow) = match &mut out {
+                Emitted(o) => (&mut o.relro, &mut o.relro_align),
+                Selected(o, _) | Direct(o, _) => (&mut *o.relro, &mut o.relro_align),
+            };
+            let align = 1u32 << u32::from(pow);
+            let align = if direct { align } else { align.max(8) };
+            let relocs = tables.data_relocs_of(row);
+            let size_error = if direct { "relro" } else { "relro bytes" };
+            let cur = crate::scalar::u32_of(bytes.len()).ok_or_else(|| data_too_large(size_error))?;
+            let mut start = super::misel::align_up_u32(cur, align).ok_or_else(|| data_too_large(size_error))?;
+            // Word.at must be 8-aligned. A packed row can put the first pointer
+            // at a nonzero byte offset, so align the pointer, preserving row alignment.
+            if let (true, Some(first)) = (direct, relocs.first()) {
+                let at = start.checked_add(first.offset).ok_or_else(|| data_too_large("relro word offset"))?;
+                let padding = (8 - at % 8) % 8;
+                if padding % align != 0 {
+                    return Err(Unsupported("invalid data reloc offset"));
                 }
-            }.map_err(Tier)?;
-            with alloc = alloc { out.push_word(Word { at, target, addend: r.addend }); }
+                start = start.checked_add(padding).ok_or_else(|| data_too_large(size_error))?;
+            }
+            with alloc = alloc {
+                for _ in cur..start {
+                    bytes.push(0);
+                }
+                *align_pow = (*align_pow).max(pow);
+                let payload = tables.data_bytes_of(row);
+                if !direct && payload.is_empty() {
+                    bytes.extend_from_slice(&[0; 8]);
+                } else {
+                    bytes.extend_from_slice(payload);
+                }
+            }
+            *slot = Some(start);
+
+            if !direct {
+                with alloc = alloc { out.place_positions(tables, row, start)?; }
+            }
+            for r in relocs {
+                let at = start.checked_add(r.offset).ok_or_else(|| data_too_large("relro word offset"))?;
+                if at % 8 != 0 || u64::from(r.offset) + 8 > u64::from(data.bytes_len) {
+                    return Err(Unsupported("invalid data reloc offset"));
+                }
+                if !direct {
+                    let begin = blaze_own::blaze_int::idx(at);
+                    let bytes = match &mut out {
+                        Emitted(o) => &mut o.relro,
+                        Selected(o, _) | Direct(o, _) => &mut *o.relro,
+                    };
+                    let slot = bytes.get_mut(begin..begin.saturating_add(8))
+                        .ok_or(Unsupported("invalid data reloc offset"))?;
+                    slot.fill(0);
+                }
+                let target = tables.refs.get(RefId(r.target).index())
+                    .ok_or(Unsupported("data reloc target out of bounds"))?;
+                let place = target.place;
+                let (of, space, allow_c) = match RefKind::from_word(target.kind) {
+                    Some(RefKind::Static) => (Outside::Static(place), Space::Static, true),
+                    Some(RefKind::Vtable) => (Outside::Vtable(place), Space::Vtable, false),
+                    Some(RefKind::Func) => (Outside::Func(place), Space::Func, true),
+                    Some(RefKind::Data) => {
+                        let next = DataId(place);
+                        if offsets.get(next.index()).copied().flatten().is_none() {
+                            queue.push(cx, next);
+                        }
+                        pending.push(cx, (at, next, r.addend));
+                        continue;
+                    }
+                    Some(RefKind::Tls) | None => {
+                        let what = if direct { "unsupported reloc in data row" } else { "tls reloc in data" };
+                        return Err(Unsupported(what));
+                    }
+                };
+                let target = match &mut out {
+                    Emitted(o) => resolve_outside_emitted(names, of, space, allow_c, o, inst),
+                    Selected(_, targets) | Direct(_, targets) => {
+                        targets.intern_outside(of, space, allow_c, names, inst)
+                    }
+                }.map_err(Tier)?;
+                with alloc = alloc { out.push_word(Word { at, target, addend: r.addend }); }
+            }
+            if direct {
+                with alloc = alloc { out.place_positions(tables, row, start)?; }
+            }
         }
-        if direct {
-            with alloc = alloc { out.place_positions(tables, row, start)?; }
+        for &(at, row, addend) in pending.iter() {
+            let off = offsets.get(row.index()).copied().flatten()
+                .ok_or(Unsupported("missing data relro offset"))?;
+            // Match the record placer's wrapping address arithmetic in every tier.
+            let addend = i64::from(off).wrapping_add(addend);
+            with alloc = alloc { out.push_word(Word { at, target: OWN_RELRO, addend }); }
         }
-    }
-    for &(at, row, addend) in pending.iter() {
-        let off = offsets.get(row.index()).copied().flatten()
-            .ok_or(Unsupported("missing data relro offset"))?;
-        // Match the record placer's wrapping address arithmetic in every tier.
-        let addend = i64::from(off).wrapping_add(addend);
-        with alloc = alloc { out.push_word(Word { at, target: OWN_RELRO, addend }); }
-    }
-    offsets.get(root.index()).copied().flatten().ok_or(Unsupported(
-        if direct { "data placement failed" } else { "missing root data relro offset" },
-    ))
+        offsets.get(root.index()).copied().flatten().ok_or(Unsupported(
+            if direct { "data placement failed" } else { "missing root data relro offset" },
+        ))
+    })
 }

@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Op, Value};
+use blaze_lir::Op;
 
 use super::{BitOp, EmitError, IntBinary, OverflowOp, Pass, mask, unsupported};
 use crate::enc::{self, Cond, X9, X10, X11, X12, ZR};
@@ -128,7 +128,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return self.wide_overflow(inst, kind);
         }
         let width = self.width_of(inst, op, a)?;
-        if !self.is_pair(self.view.ty(Value(inst as u32))) {
+        if !self.is_pair(self.view.ty(super::inst_value(inst)?)) {
             return Err(unsupported(inst, op, "an overflow operation whose result is not a pair"));
         }
         self.ld(X9, a);

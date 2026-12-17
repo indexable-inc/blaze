@@ -397,7 +397,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
     let mut n_unwinds = 0usize;
     let mut n_tables = 0usize;
     let mut n_stubs = 0usize;
-    for note in func.notes.iter() {
+    for note in func.notes().iter() {
         match note.kind {
             MNoteKind::Reloc { .. } => n_relocs += 1,
             MNoteKind::Trap { .. } => n_traps += 1,
@@ -418,7 +418,9 @@ pub(super) fn mencode_preverified_with_metering<'a>(
     let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::with_capacity_in(n_traps, alloc);
     let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::with_capacity_in(n_unwinds, alloc);
     let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::with_capacity_in(n_tables, alloc);
-    let mut local_stub_sites: Vec<(LocalStubKind, u32), Alloc<'a>> = Vec::with_capacity_in(n_stubs, alloc);
+    let mut local_stub_sites = with alloc = alloc {
+        crate::scratch_vec(cap::Vec::with_capacity(n_stubs))
+    };
     let mut relaxed_branches: u32 = 0;
 
     // Final 1-pass emission: every block offset & displacement is exact!
@@ -451,7 +453,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             }
             let mut cur_note = func.note_idx.get(i).copied().unwrap_or(NO_NOTE);
             while cur_note != NO_NOTE {
-                let Some(&note) = func.notes.get(to_idx(cur_note)) else {
+                let Some(&note) = func.notes().get(to_idx(cur_note)) else {
                     break;
                 };
                 match note.kind {
@@ -475,7 +477,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                         }
                     }
                     MNoteKind::LocalStub { kind } => {
-                        local_stub_sites.push((kind, word_idx));
+                        with alloc = alloc { local_stub_sites.push((kind, word_idx)); }
                     }
                     MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                 }
@@ -533,10 +535,8 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                     if !(IMM26_MIN_WORDS..=IMM26_MAX_WORDS).contains(&delta64) {
                         return Err(MEncodeError::CodeTooLarge);
                     }
-                    let delta = i32::try_from(delta64).map_err(|_| MEncodeError::CodeTooLarge)?;
-                    if let Some(slot) = words.get_mut(to_idx(bl_w)) {
-                        *slot = enc::bl(delta);
-                    }
+                    let delta = stub_w.wrapping_sub(bl_w).cast_signed();
+                    *words.get_mut(to_idx(bl_w)).ok_or(MEncodeError::CodeTooLarge)? = enc::bl(delta);
                 }
             }
         }
@@ -585,8 +585,8 @@ fn encode_mov_imm_words(rd: u32, imm: u64, wide: bool) -> ([u32; 4], u32) {
     let mut out = [0u32; 4];
     match mov_imm_plan(imm, wide, rd != enc::ZR) {
         MovImmPlan::Logical(nrs) => {
-            out[0] = enc::sf(wide, enc::orr_imm_nrs(rd, enc::ZR, nrs));
-            (out, 1)
+            let word = enc::sf(wide, enc::orr_imm_nrs(rd, enc::ZR, nrs));
+            ([word, 0, 0, 0], 1)
         }
         MovImmPlan::MoveWide { invert, mut mask } => {
             let count = mask.count_ones();
@@ -636,18 +636,10 @@ fn branch_delta_i32(
         .copied()
         .ok_or(MEncodeError::InvalidOperand { inst })?;
     let delta = i64::from(target_word) - i64::from(from_word);
-    if !(min_words..=max_words).contains(&delta) {
-        return Err(MEncodeError::BranchOutOfRange {
-            inst,
-            target,
-            word_delta: delta,
-        });
+    match i32::try_from(delta) {
+        Ok(words) if (min_words..=max_words).contains(&delta) => Ok(words),
+        Ok(_) | Err(_) => Err(MEncodeError::BranchOutOfRange { inst, target, word_delta: delta }),
     }
-    i32::try_from(delta).map_err(|_| MEncodeError::BranchOutOfRange {
-        inst,
-        target,
-        word_delta: delta,
-    })
 }
 
 fn shift_bits(shift: Option<MShift>) -> u32 {
@@ -677,10 +669,10 @@ fn encode_mem_single(
     match addr {
         AddrMode::BaseOff { base, off } => {
             let rn = req_gpr_or_sp(inst, base)?;
-            let bytes = i32::try_from(size.byte_size()).unwrap_or(16);
+            let bytes = size.byte_size().cast_signed();
             if size == MemSize::Q128 {
                 if off >= 0 && (off % 16) == 0 && (off / 16) <= 4095 {
-                    let imm12 = u32::try_from(off / 16).map_err(|_| MEncodeError::InvalidOperand { inst })?;
+                    let imm12 = (off / 16).cast_unsigned();
                     return Ok(if is_load {
                         enc::ldr_q(rt, rn, imm12)
                     } else {
@@ -699,7 +691,7 @@ fn encode_mem_single(
 
             let enc_sz = size.to_enc_size().ok_or(MEncodeError::InvalidOperand { inst })?;
             let mut word = if off >= 0 && (off % bytes) == 0 && (off / bytes) <= 4095 {
-                let imm12 = u32::try_from(off / bytes).map_err(|_| MEncodeError::InvalidOperand { inst })?;
+                let imm12 = (off / bytes).cast_unsigned();
                 if is_load {
                     enc::ldr(enc_sz, rt, rn, imm12)
                 } else {
@@ -2778,8 +2770,8 @@ mod tests {
         });
         leaked.ret_live_fps = src.ret_live_fps;
         leaked.entry_live_phys = src.entry_live_phys;
-        for &note in src.notes.iter() {
-            leaked.notes.push(note);
+        for &note in src.notes().iter() {
+            leaked.push_note(note);
         }
         for &align in src.block_align16.iter() {
             leaked.new_block(align);
@@ -2805,14 +2797,14 @@ mod tests {
             rebuilt.vflag_def.capacity(),
             rebuilt.vflag_use.capacity(),
             rebuilt.note_idx.capacity(),
-            rebuilt.notes.capacity(),
+            rebuilt.notes().capacity(),
             rebuilt.block_insts.capacity(),
             rebuilt.block_order.capacity(),
             rebuilt.block_align16.capacity(),
         );
         let bytes_after_reserve = clean_arena.used();
-        for &note in src.notes.iter() {
-            rebuilt.notes.push(note);
+        for &note in src.notes().iter() {
+            rebuilt.push_note(note);
         }
         for &align in src.block_align16.iter() {
             rebuilt.new_block(align);
@@ -2833,7 +2825,7 @@ mod tests {
                 rebuilt.vflag_def.capacity(),
                 rebuilt.vflag_use.capacity(),
                 rebuilt.note_idx.capacity(),
-                rebuilt.notes.capacity(),
+                rebuilt.notes().capacity(),
                 rebuilt.block_insts.capacity(),
                 rebuilt.block_order.capacity(),
                 rebuilt.block_align16.capacity(),

@@ -172,7 +172,7 @@ pub(crate) fn emit_record_sourced<'a>(
             let low_at = row.at + 4;
             match row.to {
                 SiteTo::Relro(index) => {
-                    let Some(&offset) = form.data_at.get(index as usize) else {
+                    let Some(&offset) = form.data_at.get(crate::scalar::to_idx(index)) else {
                         return Err(RecordEmitError::Emit(EmitError::Record { why: "relro site names a missing data row" }));
                     };
                     let addend = i64::from(offset);
@@ -205,8 +205,8 @@ pub(crate) fn emit_record_sourced<'a>(
             pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
         }
         for source in traps {
-            let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
-                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
+            let Some(&(at, held)) = form.unreachables.get(crate::scalar::to_idx(source.ordinal)) else {
+                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: crate::scalar::u32_or_max(form.unreachables.len()) });
             };
             record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
         }

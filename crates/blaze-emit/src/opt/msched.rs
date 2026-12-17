@@ -30,9 +30,10 @@
 //!    glued while reordering all five SoA columns (`ops`, `flags`, `vflag_def`, `vflag_use`,
 //!    `note_idx`) in lockstep with zero note remapping.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::{BrandedVec, Vec}};
+use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
 use crate::scalar::{
-    at, ceil_usize, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of, vec_filled,
+    at, ceil_usize, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of,
 };
 
 pub use super::facile::{CalibratedTargetOpts, TargetModel};
@@ -281,11 +282,11 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
 
     // A trap site must retain fault order even without MAY_TRAP. Memory
     // operations already participate in the trap DAG below.
-    let n_notes = func.notes.len();
+    let n_notes = func.notes().len();
     let mut cur = at(&func.note_idx, idx, NO_NOTE);
     let mut steps = 0usize;
     while cur != NO_NOTE && steps < n_notes {
-        let Some(note) = func.notes.get(to_idx(cur)) else {
+        let Some(note) = func.notes().get(to_idx(cur)) else {
             break;
         };
         if matches!(note.kind, MNoteKind::Volatile | MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
@@ -355,19 +356,30 @@ fn mem_base_vreg(op: &MOp) -> Option<u32> {
 /// Hybrid physical (`u32` GPR + `u32` FP) + virtual (`[u64; vwords]`) register set with
 /// O(touched) `clear()` via `dirty_words` so per-block resets never scan empty megabyte bitsets.
 struct HybridRegSet<'a> {
+    alloc: Alloc<'a>,
     gpr: u32,
     fp: u32,
-    vwords: Vec<u64, Alloc<'a>>,
-    dirty_words: Vec<usize, Alloc<'a>>,
+    vwords: Vec<u64>,
+    dirty_words: Vec<usize>,
+}
+
+impl Drop for HybridRegSet<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.vwords.clear_and_free();
+            self.dirty_words.clear_and_free();
+        }
+    }
 }
 
 impl<'a> HybridRegSet<'a> {
     fn new(num_vwords: usize, alloc: Alloc<'a>) -> Self {
         Self {
+            alloc,
             gpr: 0,
             fp: 0,
-            vwords: vec_filled(num_vwords, 0u64, alloc),
-            dirty_words: Vec::new_in(alloc),
+            vwords: with alloc = alloc { Vec::from_elem(0u64, num_vwords) },
+            dirty_words: Vec::new(),
         }
     }
 
@@ -418,7 +430,7 @@ impl<'a> HybridRegSet<'a> {
         let w = to_idx(id >> 6);
         if let Some(slot) = self.vwords.get_mut(w) {
             if *slot == 0 {
-                self.dirty_words.push(w);
+                with alloc = self.alloc { self.dirty_words.push(w); }
             }
             *slot |= 1u64 << (id & 63);
         }
@@ -577,9 +589,9 @@ fn compute_block_use_def(
 /// Result of natural-loop & loop-carried recurrence analysis over an [`MFunc`].
 struct LoopAnalysis<'a> {
     /// Per-instruction flag: `true` if the instruction closes a loop-carried recurrence.
-    is_recurrence: Vec<bool, Alloc<'a>>,
+    is_recurrence: ScratchVecGuard<'a, bool>,
     /// Per-block flag: `true` if the basic block lies inside any natural loop.
-    in_loop_block: Vec<bool, Alloc<'a>>,
+    in_loop_block: ScratchVecGuard<'a, bool>,
 }
 
 /// Identifies loop-carried recurrence-closing instructions and natural-loop blocks across all
@@ -591,394 +603,396 @@ fn analyze_loop_recurrences<'a>(
 ) -> LoopAnalysis<'a> {
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
-    let mut is_recurrence = vec_filled(n_ops, false, alloc);
-    let mut summary_ready: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
+    let mut is_recurrence = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_ops)) };
+    let mut summary_ready = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
 
     if n_ops == 0 || n_blocks == 0 || func.block_order.is_empty() {
         return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
     }
 
-    // Map each `MBlock` index to its position in `block_order`.
-    let mut order_pos = vec_filled(n_blocks, usize::MAX, alloc);
-    for (pos, &blk) in func.block_order.iter().enumerate() {
-        let b = to_idx(blk.0);
-        if b < n_blocks && at(&order_pos, b, usize::MAX) == usize::MAX {
-            set(&mut order_pos, b, pos);
+    BrandedAlloc::scope(alloc, |cx| {
+        // Map each `MBlock` index to its position in `block_order`.
+        let mut order_pos = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, n_blocks), |v| v.free(cx));
+        for (pos, &blk) in func.block_order.iter().enumerate() {
+            let b = to_idx(blk.0);
+            if b < n_blocks && at(&order_pos, b, usize::MAX) == usize::MAX {
+                set(&mut order_pos, b, pos);
+            }
         }
-    }
 
-    // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
-    //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
-    //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
-    //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
-    let mut header_backedge_ends = vec_filled(n_blocks, (usize::MAX, usize::MAX), alloc);
-    let mut backedges: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut headers: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+        // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
+        //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
+        //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
+        //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
+        let mut header_backedge_ends = LinearGuard::new(BrandedVec::from_elem_in(cx, (usize::MAX, usize::MAX), n_blocks), |v| v.free(cx));
+        let mut backedges = LinearGuard::new(BrandedVec::<(usize, usize)>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut headers = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
 
-    for &blk in func.block_order.iter() {
-        let b = to_idx(blk.0);
-        if b >= n_blocks {
-            continue;
-        }
-        let b_pos = at(&order_pos, b, usize::MAX);
-        if b_pos == usize::MAX {
-            continue;
-        }
-        for_each_block_succ(func, blk, |succ| {
-            let h = to_idx(succ.0);
-            if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
-                let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
-                let edge_idx = backedges.len();
-                backedges.push((b, usize::MAX));
-                if head == usize::MAX {
-                    set(&mut header_backedge_ends, h, (edge_idx, edge_idx));
-                    headers.push(h);
-                } else {
-                    if let Some(prev_slot) = backedges.get_mut(tail) {
-                        prev_slot.1 = edge_idx;
+        for &blk in func.block_order.iter() {
+            let b = to_idx(blk.0);
+            if b >= n_blocks {
+                continue;
+            }
+            let b_pos = at(&order_pos, b, usize::MAX);
+            if b_pos == usize::MAX {
+                continue;
+            }
+            for_each_block_succ(func, blk, |succ| {
+                let h = to_idx(succ.0);
+                if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
+                    let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
+                    let edge_idx = backedges.len();
+                    backedges.push(cx, (b, usize::MAX));
+                    if head == usize::MAX {
+                        set(&mut header_backedge_ends, h, (edge_idx, edge_idx));
+                        headers.push(cx, h);
+                    } else {
+                        if let Some(prev_slot) = backedges.get_mut(tail) {
+                            prev_slot.1 = edge_idx;
+                        }
+                        set(&mut header_backedge_ends, h, (head, edge_idx));
                     }
-                    set(&mut header_backedge_ends, h, (head, edge_idx));
                 }
-            }
-        });
-    }
-
-    if headers.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
-    }
-
-    let num_vregs = func.vreg_class.len();
-    let num_vwords = ceil_usize(num_vregs, 64);
-
-    // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
-    // hundreds of loop headers never accumulate bump-arena allocations or scan all function
-    // vregs per loop.
-    let mut block_to_slot = vec_filled(n_blocks, usize::MAX, alloc);
-    let mut worklist: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut needed = HybridRegSet::new(num_vwords, alloc);
-    let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
-    let mut copy_add_srcs: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
-    let mut copy_kill_dsts: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
-    let mut vreg_to_local = vec_filled(num_vregs, u32::MAX, alloc);
-    let mut local_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    // Every visited block belongs to a loop, so summary_ready also supplies in_loop_block.
-    let mut blk_masks: Vec<BlockMasks, Alloc<'a>> = vec_filled(n_blocks, BlockMasks::default(), alloc);
-    let mut blk_up_v_range: Vec<(usize, usize), Alloc<'a>> = vec_filled(n_blocks, (0, 0), alloc);
-    let mut blk_def_v_range: Vec<(usize, usize), Alloc<'a>> = vec_filled(n_blocks, (0, 0), alloc);
-    let mut blk_up_v_data: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut blk_def_v_data: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut effect_start: Vec<usize, Alloc<'a>> = vec_filled(n_blocks, 0, alloc);
-    let mut effects: Vec<RegEffects, Alloc<'a>> = Vec::new_in(alloc);
-    let mut up_stamp: Vec<usize, Alloc<'a>> = vec_filled(num_vregs, usize::MAX, alloc);
-    let mut def_stamp: Vec<usize, Alloc<'a>> = vec_filled(num_vregs, usize::MAX, alloc);
-    let mut live_in_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut live_in_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut def_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
-    let mut live_in_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
-
-    for &h in headers.iter() {
-        let h_pos = at(&order_pos, h, usize::MAX);
-        loop_blocks.clear();
-        worklist.clear();
-
-        // 2. Collect natural loop body blocks for header `h`.
-        set(&mut block_to_slot, h, 0usize);
-        loop_blocks.push(h);
-
-        let mut edge_cur = at(&header_backedge_ends, h, (usize::MAX, usize::MAX)).0;
-        while edge_cur != usize::MAX {
-            let Some(&(b, next_edge)) = backedges.get(edge_cur) else {
-                break;
-            };
-            edge_cur = next_edge;
-            if at(&block_to_slot, b, usize::MAX) == usize::MAX {
-                let slot: usize = loop_blocks.len();
-                set(&mut block_to_slot, b, slot);
-                loop_blocks.push(b);
-                worklist.push(b);
-            }
+            });
         }
 
-        // Natural-loop body: walk predecessors back from each latch (the `block_preds` CSR is
-        // built by `schedule_mfunc` before this analysis runs).
-        while let Some(cur) = worklist.pop() {
-            for &pred in func.block_preds(MBlock(u32_of(cur))) {
-                let p = to_idx(pred.0);
-                if p < n_blocks
-                    && at(&order_pos, p, usize::MAX) >= h_pos
-                    && at(&block_to_slot, p, usize::MAX) == usize::MAX
-                {
+        if headers.is_empty() {
+            return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
+        }
+
+        let num_vregs = func.vreg_class().len();
+        let num_vwords = ceil_usize(num_vregs, 64);
+
+        // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
+        // hundreds of loop headers never accumulate bump-arena allocations or scan all function
+        // vregs per loop.
+        let mut block_to_slot = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, n_blocks), |v| v.free(cx));
+        let mut worklist = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut needed = HybridRegSet::new(num_vwords, alloc);
+        let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
+        let mut copy_add_srcs = LinearGuard::new(BrandedVec::<MReg>::new(), |v| v.free(cx));
+        let mut copy_kill_dsts = LinearGuard::new(BrandedVec::<MReg>::new(), |v| v.free(cx));
+        let mut vreg_to_local = LinearGuard::new(BrandedVec::from_elem_in(cx, u32::MAX, num_vregs), |v| v.free(cx));
+        let mut local_to_vreg = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut loop_blocks = LinearGuard::new(BrandedVec::<usize>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        // Every visited block belongs to a loop, so summary_ready also supplies in_loop_block.
+        let mut blk_masks = LinearGuard::new(BrandedVec::from_elem_in(cx, BlockMasks::default(), n_blocks), |v| v.free(cx));
+        let mut blk_up_v_range = LinearGuard::new(BrandedVec::from_elem_in(cx, (0, 0), n_blocks), |v| v.free(cx));
+        let mut blk_def_v_range = LinearGuard::new(BrandedVec::from_elem_in(cx, (0, 0), n_blocks), |v| v.free(cx));
+        let mut blk_up_v_data = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut blk_def_v_data = LinearGuard::new(BrandedVec::<u32>::new(), |v| v.free(cx));
+        let mut effect_start = LinearGuard::new(BrandedVec::from_elem_in(cx, 0, n_blocks), |v| v.free(cx));
+        let mut effects = LinearGuard::new(BrandedVec::<RegEffects>::new(), |v| v.free(cx));
+        let mut up_stamp = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, num_vregs), |v| v.free(cx));
+        let mut def_stamp = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, num_vregs), |v| v.free(cx));
+        let mut live_in_gpr = LinearGuard::new(BrandedVec::<u32>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut live_in_fp = LinearGuard::new(BrandedVec::<u32>::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut def_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
+        let mut live_in_v = LinearGuard::new(BrandedVec::<u64>::new(), |v| v.free(cx));
+
+        for &h in headers.iter() {
+            let h_pos = at(&order_pos, h, usize::MAX);
+            loop_blocks.clear();
+            worklist.clear();
+
+            // 2. Collect natural loop body blocks for header `h`.
+            set(&mut block_to_slot, h, 0usize);
+            loop_blocks.push(cx, h);
+
+            let mut edge_cur = at(&header_backedge_ends, h, (usize::MAX, usize::MAX)).0;
+            while edge_cur != usize::MAX {
+                let Some(&(b, next_edge)) = backedges.get(edge_cur) else {
+                    break;
+                };
+                edge_cur = next_edge;
+                if at(&block_to_slot, b, usize::MAX) == usize::MAX {
                     let slot: usize = loop_blocks.len();
-                    set(&mut block_to_slot, p, slot);
-                    loop_blocks.push(p);
-                    worklist.push(p);
+                    set(&mut block_to_slot, b, slot);
+                    loop_blocks.push(cx, b);
+                    worklist.push(cx, b);
                 }
             }
-        }
 
-        // 2a. Classify each block once. Block indices double as sparse VReg stamps.
-        // Nested loops reuse both the summaries and the per-instruction register effects.
-        for &b in loop_blocks.iter() {
-            if at(&summary_ready, b, false) {
-                continue;
+            // Natural-loop body: walk predecessors back from each latch (the `block_preds` CSR is
+            // built by `schedule_mfunc` before this analysis runs).
+            while let Some(cur) = worklist.pop() {
+                for &pred in func.block_preds(MBlock(u32_of(cur))) {
+                    let p = to_idx(pred.0);
+                    if p < n_blocks
+                        && at(&order_pos, p, usize::MAX) >= h_pos
+                        && at(&block_to_slot, p, usize::MAX) == usize::MAX
+                    {
+                        let slot: usize = loop_blocks.len();
+                        set(&mut block_to_slot, p, slot);
+                        loop_blocks.push(cx, p);
+                        worklist.push(cx, p);
+                    }
+                }
             }
-            let up_start: usize = blk_up_v_data.len();
-            let def_start: usize = blk_def_v_data.len();
-            set(&mut effect_start, b, effects.len());
-            let masks: BlockMasks = compute_block_use_def(
-                func,
-                b,
-                target,
-                |v, is_def| {
+
+            // 2a. Classify each block once. Block indices double as sparse VReg stamps.
+            // Nested loops reuse both the summaries and the per-instruction register effects.
+            for &b in loop_blocks.iter() {
+                if at(&summary_ready, b, false) {
+                    continue;
+                }
+                let up_start: usize = blk_up_v_data.len();
+                let def_start: usize = blk_def_v_data.len();
+                set(&mut effect_start, b, effects.len());
+                let masks: BlockMasks = compute_block_use_def(
+                    func,
+                    b,
+                    target,
+                    |v, is_def| {
+                        let vi = to_idx(v);
+                        if vi >= num_vregs || at(&def_stamp, vi, usize::MAX) == b {
+                            return;
+                        }
+                        if is_def {
+                            set(&mut def_stamp, vi, b);
+                            blk_def_v_data.push(cx, v);
+                        } else if at(&up_stamp, vi, usize::MAX) != b {
+                            set(&mut up_stamp, vi, b);
+                            blk_up_v_data.push(cx, v);
+                        }
+                    },
+                    |regs| effects.push(cx, regs),
+                );
+                set(&mut blk_masks, b, masks);
+                set(&mut blk_up_v_range, b, (up_start, blk_up_v_data.len()));
+                set(&mut blk_def_v_range, b, (def_start, blk_def_v_data.len()));
+                set(&mut summary_ready, b, true);
+            }
+            let k_len: usize = loop_blocks.len();
+
+            // 2b. Compact only upward-exposed VRegs, preserving first-use order.
+            for &b in loop_blocks.iter() {
+                let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+                for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
                     let vi = to_idx(v);
-                    if vi >= num_vregs || at(&def_stamp, vi, usize::MAX) == b {
-                        return;
+                    if at(&vreg_to_local, vi, u32::MAX) == u32::MAX {
+                        set(&mut vreg_to_local, vi, u32_of(local_to_vreg.len()));
+                        local_to_vreg.push(cx, v);
                     }
-                    if is_def {
-                        set(&mut def_stamp, vi, b);
-                        blk_def_v_data.push(v);
-                    } else if at(&up_stamp, vi, usize::MAX) != b {
-                        set(&mut up_stamp, vi, b);
-                        blk_up_v_data.push(v);
-                    }
-                },
-                |regs| effects.push(regs),
-            );
-            set(&mut blk_masks, b, masks);
-            set(&mut blk_up_v_range, b, (up_start, blk_up_v_data.len()));
-            set(&mut blk_def_v_range, b, (def_start, blk_def_v_data.len()));
-            set(&mut summary_ready, b, true);
-        }
-        let k_len: usize = loop_blocks.len();
-
-        // 2b. Compact only upward-exposed VRegs, preserving first-use order.
-        for &b in loop_blocks.iter() {
-            let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
-            for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
-                let vi = to_idx(v);
-                if at(&vreg_to_local, vi, u32::MAX) == u32::MAX {
-                    set(&mut vreg_to_local, vi, u32_of(local_to_vreg.len()));
-                    local_to_vreg.push(v);
                 }
             }
-        }
 
-        let loop_vwords = ceil_usize(local_to_vreg.len(), 64);
-        let raw_total_vwords = k_len.saturating_mul(loop_vwords);
-        let active_vwords = if raw_total_vwords <= MAX_SSA_LIVENESS_WORDS {
-            loop_vwords
-        } else {
-            0
-        };
-        let total_vwords = k_len.saturating_mul(active_vwords);
+            let loop_vwords = ceil_usize(local_to_vreg.len(), 64);
+            let raw_total_vwords = k_len.saturating_mul(loop_vwords);
+            let active_vwords = if raw_total_vwords <= MAX_SSA_LIVENESS_WORDS {
+                loop_vwords
+            } else {
+                0
+            };
+            let total_vwords = k_len.saturating_mul(active_vwords);
 
-        // 2c. Seed live-in directly from the block rows in loop-local numbering.
-        live_in_gpr.clear();
-        live_in_fp.clear();
-        live_in_v.clear();
-        live_in_v.resize(total_vwords, 0u64);
-        def_v.clear();
-        def_v.resize(total_vwords, 0u64);
-        for (slot, &b) in loop_blocks.iter().enumerate() {
-            let masks: BlockMasks = at(&blk_masks, b, BlockMasks::default());
-            live_in_gpr.push(masks.up_gpr);
-            live_in_fp.push(masks.up_fp);
-            if active_vwords == 0 {
-                continue;
-            }
-            let base = slot * active_vwords;
-            let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
-            for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
-                let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
-                bitor_at(&mut live_in_v, base + to_idx(id >> 6), 1u64 << (id & 63));
-            }
-            let (lo, hi): (usize, usize) = at(&blk_def_v_range, b, (0, 0));
-            for &v in blk_def_v_data.get(lo..hi).unwrap_or(&[]) {
-                let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
-                if id != u32::MAX {
-                    bitor_at(&mut def_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+            // 2c. Seed live-in directly from the block rows in loop-local numbering.
+            live_in_gpr.clear();
+            live_in_fp.clear();
+            live_in_v.clear();
+            live_in_v.resize(cx, total_vwords, 0u64);
+            def_v.clear();
+            def_v.resize(cx, total_vwords, 0u64);
+            for (slot, &b) in loop_blocks.iter().enumerate() {
+                let masks: BlockMasks = at(&blk_masks, b, BlockMasks::default());
+                live_in_gpr.push(cx, masks.up_gpr);
+                live_in_fp.push(cx, masks.up_fp);
+                if active_vwords == 0 {
+                    continue;
+                }
+                let base = slot * active_vwords;
+                let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+                for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
+                    let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                    bitor_at(&mut live_in_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+                }
+                let (lo, hi): (usize, usize) = at(&blk_def_v_range, b, (0, 0));
+                for &v in blk_def_v_data.get(lo..hi).unwrap_or(&[]) {
+                    let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                    if id != u32::MAX {
+                        bitor_at(&mut def_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+                    }
                 }
             }
-        }
 
-        // 3. Bounded backward liveness inside the natural loop body.
-        if k_len > 1 {
-            for _ in 0..MAX_LOOP_LIVENESS_ITERS {
-                let mut changed = false;
-                for slot in (0..k_len).rev() {
-                    let b_idx = at(&loop_blocks, slot, 0usize);
-                    let vbase = slot * active_vwords;
-                    let mut out_gpr = 0u32;
-                    let mut out_fp = 0u32;
+            // 3. Bounded backward liveness inside the natural loop body.
+            if k_len > 1 {
+                for _ in 0..MAX_LOOP_LIVENESS_ITERS {
+                    let mut changed = false;
+                    for slot in (0..k_len).rev() {
+                        let b_idx = at(&loop_blocks, slot, 0usize);
+                        let vbase = slot * active_vwords;
+                        let mut out_gpr = 0u32;
+                        let mut out_fp = 0u32;
 
-                    for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
-                        let s = to_idx(succ.0);
-                        if s < n_blocks {
-                            let s_slot = at(&block_to_slot, s, usize::MAX);
-                            if s_slot != usize::MAX {
-                                out_gpr |= at(&live_in_gpr, s_slot, 0u32);
-                                out_fp |= at(&live_in_fp, s_slot, 0u32);
-                                let svbase = s_slot * active_vwords;
-                                for w in 0..active_vwords {
-                                    let add = at(&live_in_v, svbase + w, 0u64)
-                                        & !at(&def_v, vbase + w, 0u64);
-                                    if let Some(cell) = live_in_v.get_mut(vbase + w) {
-                                        let next = *cell | add;
-                                        if next != *cell {
-                                            *cell = next;
-                                            changed = true;
+                        for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
+                            let s = to_idx(succ.0);
+                            if s < n_blocks {
+                                let s_slot = at(&block_to_slot, s, usize::MAX);
+                                if s_slot != usize::MAX {
+                                    out_gpr |= at(&live_in_gpr, s_slot, 0u32);
+                                    out_fp |= at(&live_in_fp, s_slot, 0u32);
+                                    let svbase = s_slot * active_vwords;
+                                    for w in 0..active_vwords {
+                                        let add = at(&live_in_v, svbase + w, 0u64)
+                                            & !at(&def_v, vbase + w, 0u64);
+                                        if let Some(cell) = live_in_v.get_mut(vbase + w) {
+                                            let next = *cell | add;
+                                            if next != *cell {
+                                                *cell = next;
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    });
+                        });
 
-                    let prev_g = at(&live_in_gpr, slot, 0u32);
-                    let prev_f = at(&live_in_fp, slot, 0u32);
-                    let masks: BlockMasks = at(&blk_masks, b_idx, BlockMasks::default());
-                    let new_g = prev_g | (out_gpr & !masks.def_gpr);
-                    let new_f = prev_f | (out_fp & !masks.def_fp);
-                    if new_g != prev_g || new_f != prev_f {
-                        set(&mut live_in_gpr, slot, new_g);
-                        set(&mut live_in_fp, slot, new_f);
-                        changed = true;
+                        let prev_g = at(&live_in_gpr, slot, 0u32);
+                        let prev_f = at(&live_in_fp, slot, 0u32);
+                        let masks: BlockMasks = at(&blk_masks, b_idx, BlockMasks::default());
+                        let new_g = prev_g | (out_gpr & !masks.def_gpr);
+                        let new_f = prev_f | (out_fp & !masks.def_fp);
+                        if new_g != prev_g || new_f != prev_f {
+                            set(&mut live_in_gpr, slot, new_g);
+                            set(&mut live_in_fp, slot, new_f);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
                     }
                 }
-                if !changed {
-                    break;
-                }
             }
-        }
 
-        // 4. For each block in the loop body, mark instructions defining loop-carried registers
-        //    (live-in to header `h` AND live into an in-loop successor) without further in-block
-        //    non-terminator/non-branch-cmp consumers (including values fed into a latch `ParallelCopy`).
-        let hdr_live_gpr = at(&live_in_gpr, 0, 0u32);
-        let hdr_live_fp = at(&live_in_fp, 0, 0u32);
-        for &b_idx in loop_blocks.iter() {
-            needed.clear();
-            consumed_later.clear();
+            // 4. For each block in the loop body, mark instructions defining loop-carried registers
+            //    (live-in to header `h` AND live into an in-loop successor) without further in-block
+            //    non-terminator/non-branch-cmp consumers (including values fed into a latch `ParallelCopy`).
+            let hdr_live_gpr = at(&live_in_gpr, 0, 0u32);
+            let hdr_live_fp = at(&live_in_fp, 0, 0u32);
+            for &b_idx in loop_blocks.iter() {
+                needed.clear();
+                consumed_later.clear();
 
-            // Intersect union of in-loop successors' `live_in` with header `h`'s `live_in` (slot 0).
-            for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
-                let s = to_idx(succ.0);
-                if s < n_blocks {
-                    let s_slot = at(&block_to_slot, s, usize::MAX);
-                    if s_slot != usize::MAX {
-                        needed.gpr |= at(&live_in_gpr, s_slot, 0u32) & hdr_live_gpr;
-                        needed.fp |= at(&live_in_fp, s_slot, 0u32) & hdr_live_fp;
-                        let svbase = s_slot * active_vwords;
-                        for w in 0..active_vwords {
-                            let mut bits =
-                                at(&live_in_v, svbase + w, 0u64) & at(&live_in_v, w, 0u64);
-                            while bits != 0 {
-                                let tz = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                if let Some(&orig_v) = local_to_vreg.get(w * 64 + tz) {
-                                    needed.insert_vreg(orig_v);
+                // Intersect union of in-loop successors' `live_in` with header `h`'s `live_in` (slot 0).
+                for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
+                    let s = to_idx(succ.0);
+                    if s < n_blocks {
+                        let s_slot = at(&block_to_slot, s, usize::MAX);
+                        if s_slot != usize::MAX {
+                            needed.gpr |= at(&live_in_gpr, s_slot, 0u32) & hdr_live_gpr;
+                            needed.fp |= at(&live_in_fp, s_slot, 0u32) & hdr_live_fp;
+                            let svbase = s_slot * active_vwords;
+                            for w in 0..active_vwords {
+                                let mut bits =
+                                    at(&live_in_v, svbase + w, 0u64) & at(&live_in_v, w, 0u64);
+                                while bits != 0 {
+                                    let tz = to_idx(bits.trailing_zeros());
+                                    bits &= bits - 1;
+                                    if let Some(&orig_v) = local_to_vreg.get(w * 64 + tz) {
+                                        needed.insert_vreg(orig_v);
+                                    }
                                 }
                             }
                         }
                     }
+                });
+
+                let range = func.block_inst_range(MBlock(u32_of(b_idx)));
+                let end = range.end.min(n_ops);
+                if range.start >= end {
+                    continue;
                 }
-            });
 
-            let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-            let end = range.end.min(n_ops);
-            if range.start >= end {
-                continue;
-            }
+                // Identify trailing flag-setting compare feeding a conditional branch (e.g. `cmp i, n; b.lt loop`)
+                // so a loop IV update feeding only that branch-compare still receives the recurrence boost.
+                let mut branch_cmp_idx = usize::MAX;
+                if end >= range.start + 2 && func.ops.get(end - 1).is_some_and(is_flag_cond_branch) {
+                    let mut scan = end - 1;
+                    while scan > range.start {
+                        scan -= 1;
+                        let Some(op) = func.ops.get(scan) else {
+                            break;
+                        };
+                        if op.writes_flags() {
+                            if matches!(
+                                *op,
+                                MOp::CmpImm { .. }
+                                    | MOp::CmpReg { .. }
+                                    | MOp::TstImm { .. }
+                                    | MOp::TstReg { .. }
+                                    | MOp::FpCmp { .. }
+                            ) {
+                                branch_cmp_idx = scan;
+                            }
+                            break;
+                        }
+                    }
+                }
 
-            // Identify trailing flag-setting compare feeding a conditional branch (e.g. `cmp i, n; b.lt loop`)
-            // so a loop IV update feeding only that branch-compare still receives the recurrence boost.
-            let mut branch_cmp_idx = usize::MAX;
-            if end >= range.start + 2 && func.ops.get(end - 1).is_some_and(is_flag_cond_branch) {
-                let mut scan = end - 1;
-                while scan > range.start {
-                    scan -= 1;
-                    let Some(op) = func.ops.get(scan) else {
-                        break;
+                let offset: usize = at(&effect_start, b_idx, 0);
+                for i in (range.start..end).rev() {
+                    let Some(op) = func.ops.get(i) else {
+                        continue;
                     };
-                    if op.writes_flags() {
-                        if matches!(
-                            *op,
-                            MOp::CmpImm { .. }
-                                | MOp::CmpReg { .. }
-                                | MOp::TstImm { .. }
-                                | MOp::TstReg { .. }
-                                | MOp::FpCmp { .. }
-                        ) {
-                            branch_cmp_idx = scan;
+                    if let MOp::ParallelCopy { start, len } = *op {
+                        let cs = to_idx(start);
+                        let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
+                        copy_add_srcs.clear();
+                        copy_kill_dsts.clear();
+                        for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
+                            if needed.contains_mreg(dst) && !consumed_later.contains_mreg(dst) {
+                                copy_add_srcs.push(cx, src);
+                            }
+                            copy_kill_dsts.push(cx, dst);
                         }
-                        break;
+                        for &dst in copy_kill_dsts.iter() {
+                            needed.remove_mreg(dst);
+                        }
+                        for &src in copy_add_srcs.iter() {
+                            needed.insert_mreg(src);
+                        }
+                        continue;
+                    }
+
+                    if op.is_unconditional_terminator() || op.is_conditional_branch() {
+                        continue;
+                    }
+
+                    let Some(regs) = effects.get(offset + (i - range.start)) else {
+                        continue;
+                    };
+                    let vdefs = regs.vreg_defs_slice();
+                    let vuses = regs.vreg_uses_slice();
+
+                    if !is_sched_barrier(func, i)
+                        && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
+                    {
+                        set(&mut is_recurrence, i, true);
+                    }
+
+                    // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
+                    needed.remove_info_mask(regs.phys_gpr_defs, regs.phys_fp_defs, vdefs);
+
+                    // Record uses as in-block consumers (except a trailing branch-feeding compare).
+                    if i != branch_cmp_idx {
+                        consumed_later.insert_info_mask(regs.phys_gpr_uses, regs.phys_fp_uses, vuses);
                     }
                 }
             }
 
-            let offset: usize = at(&effect_start, b_idx, 0);
-            for i in (range.start..end).rev() {
-                let Some(op) = func.ops.get(i) else {
-                    continue;
-                };
-                if let MOp::ParallelCopy { start, len } = *op {
-                    let cs = to_idx(start);
-                    let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                    copy_add_srcs.clear();
-                    copy_kill_dsts.clear();
-                    for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
-                        if needed.contains_mreg(dst) && !consumed_later.contains_mreg(dst) {
-                            copy_add_srcs.push(src);
-                        }
-                        copy_kill_dsts.push(dst);
-                    }
-                    for &dst in copy_kill_dsts.iter() {
-                        needed.remove_mreg(dst);
-                    }
-                    for &src in copy_add_srcs.iter() {
-                        needed.insert_mreg(src);
-                    }
-                    continue;
-                }
-
-                if op.is_unconditional_terminator() || op.is_conditional_branch() {
-                    continue;
-                }
-
-                let Some(regs) = effects.get(offset + (i - range.start)) else {
-                    continue;
-                };
-                let vdefs = regs.vreg_defs_slice();
-                let vuses = regs.vreg_uses_slice();
-
-                if !is_sched_barrier(func, i)
-                    && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
-                {
-                    set(&mut is_recurrence, i, true);
-                }
-
-                // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
-                needed.remove_info_mask(regs.phys_gpr_defs, regs.phys_fp_defs, vdefs);
-
-                // Record uses as in-block consumers (except a trailing branch-feeding compare).
-                if i != branch_cmp_idx {
-                    consumed_later.insert_info_mask(regs.phys_gpr_uses, regs.phys_fp_uses, vuses);
-                }
+            // Clear `vreg_to_local` and `block_to_slot` entries for next header.
+            for &v in local_to_vreg.iter() {
+                set(&mut vreg_to_local, to_idx(v), u32::MAX);
+            }
+            local_to_vreg.clear();
+            for &b_idx in loop_blocks.iter() {
+                set(&mut block_to_slot, b_idx, usize::MAX);
             }
         }
 
-        // Clear `vreg_to_local` and `block_to_slot` entries for next header.
-        for &v in local_to_vreg.iter() {
-            set(&mut vreg_to_local, to_idx(v), u32::MAX);
-        }
-        local_to_vreg.clear();
-        for &b_idx in loop_blocks.iter() {
-            set(&mut block_to_slot, b_idx, usize::MAX);
-        }
-    }
-
-    LoopAnalysis { is_recurrence, in_loop_block: summary_ready }
+        LoopAnalysis { is_recurrence, in_loop_block: summary_ready }
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -988,38 +1002,52 @@ fn analyze_loop_recurrences<'a>(
 /// Per-function reusable scratch state tracking exact SSA `VReg` liveness and per-window
 /// remaining-use counts (`rem_uses`) in strictly `O(N)` per-window cleanup time.
 struct SsaLiveness<'a> {
+    alloc: Alloc<'a>,
     num_vregs: usize,
     num_vwords: usize,
     /// Bitmask of `VReg`s belonging to the GPR register bank (`Gpr32` / `Gpr64`).
-    gpr_mask: Vec<u64, Alloc<'a>>,
+    gpr_mask: Vec<u64>,
     /// Bitmask of `VReg`s belonging to the FP/SIMD register bank (`Fp32` / `Fp64` / `Vec128`).
-    fp_mask: Vec<u64, Alloc<'a>>,
+    fp_mask: Vec<u64>,
     /// Flat per-block `live_out_v` bitsets (`n_blocks * num_vwords`), or empty if capped.
-    block_live_out_v: Vec<u64, Alloc<'a>>,
+    block_live_out_v: Vec<u64>,
     /// Current backward live `VReg` bitset while scanning a block from bottom to top (`num_vwords`).
-    cur_live_v: Vec<u64, Alloc<'a>>,
+    cur_live_v: Vec<u64>,
     // Keep full counts until the query so removals after saturation stay exact.
     cur_live_gpr: u32,
     cur_live_fp: u32,
     /// Remaining uses in the active window (+1 sentinel if live-out of window), indexed by `VReg.0`.
-    rem_uses: Vec<u16, Alloc<'a>>,
+    rem_uses: Vec<u16>,
     /// Currently-live flag for `VReg`s touched in the active window, indexed by `VReg.0`.
-    vreg_live: Vec<bool, Alloc<'a>>,
+    vreg_live: Vec<bool>,
+}
+
+impl Drop for SsaLiveness<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.gpr_mask.clear_and_free();
+            self.fp_mask.clear_and_free();
+            self.block_live_out_v.clear_and_free();
+            self.cur_live_v.clear_and_free();
+            self.rem_uses.clear_and_free();
+            self.vreg_live.clear_and_free();
+        }
+    }
 }
 
 impl<'a> SsaLiveness<'a> {
     /// Builds [`SsaLiveness`] for an SSA function, computing bounded cross-block `live_out_v`.
     fn new(func: &MFunc<'_>, target: TargetModel, alloc: Alloc<'a>) -> Option<Self> {
-        if !func.is_ssa || func.vreg_class.is_empty() {
+        if !func.is_ssa || func.vreg_class().is_empty() {
             return None;
         }
-        let num_vregs = func.vreg_class.len();
+        let num_vregs = func.vreg_class().len();
         let num_vwords = ceil_usize(num_vregs, 64);
         let n_blocks = func.block_insts.len();
 
-        let mut gpr_mask = vec_filled(num_vwords, 0u64, alloc);
-        let mut fp_mask = vec_filled(num_vwords, 0u64, alloc);
-        for (vi, &cls) in func.vreg_class.iter().enumerate() {
+        let mut gpr_mask = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        let mut fp_mask = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        for (vi, &cls) in func.vreg_class().iter().enumerate() {
             let w = vi >> 6;
             let bit = 1u64 << (vi & 63);
             if cls.is_gpr() {
@@ -1034,8 +1062,8 @@ impl<'a> SsaLiveness<'a> {
             && total_vwords <= MAX_SSA_LIVENESS_WORDS
             && !func.block_order.is_empty()
         {
-            let mut up_v = vec_filled(total_vwords, 0u64, alloc);
-            let mut def_v = vec_filled(total_vwords, 0u64, alloc);
+            let mut up_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
+            let mut def_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
 
             for b in 0..n_blocks {
                 compute_block_use_def(
@@ -1058,8 +1086,8 @@ impl<'a> SsaLiveness<'a> {
                 );
             }
 
-            let mut live_in_v = vec_filled(total_vwords, 0u64, alloc);
-            let mut live_out_v = vec_filled(total_vwords, 0u64, alloc);
+            let mut live_in_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
+            let mut live_out_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
             live_in_v.copy_from_slice(&up_v);
 
             for _ in 0..MAX_LOOP_LIVENESS_ITERS {
@@ -1098,20 +1126,24 @@ impl<'a> SsaLiveness<'a> {
             }
             live_out_v
         } else {
-            Vec::new_in(alloc)
+            guard_scratch(Vec::new(), alloc)
         };
 
+        let cur_live_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, num_vwords)) };
+        let rem_uses = with alloc = alloc { scratch_vec(Vec::from_elem(0u16, num_vregs)) };
+        let vreg_live = with alloc = alloc { scratch_vec(Vec::from_elem(false, num_vregs)) };
         Some(Self {
+            alloc,
             num_vregs,
             num_vwords,
-            gpr_mask,
-            fp_mask,
-            block_live_out_v,
-            cur_live_v: vec_filled(num_vwords, 0u64, alloc),
+            gpr_mask: gpr_mask.into_vec(),
+            fp_mask: fp_mask.into_vec(),
+            block_live_out_v: block_live_out_v.into_vec(),
+            cur_live_v: cur_live_v.into_vec(),
             cur_live_gpr: 0,
             cur_live_fp: 0,
-            rem_uses: vec_filled(num_vregs, 0u16, alloc),
-            vreg_live: vec_filled(num_vregs, false, alloc),
+            rem_uses: rem_uses.into_vec(),
+            vreg_live: vreg_live.into_vec(),
         })
     }
 
@@ -2356,7 +2388,7 @@ fn schedule_window(
                     for &v in u_info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
                         if vi < ssa.num_vregs && at(&ssa.rem_uses, vi, 0u16) == 1 {
-                            if let Some(&cls) = func.vreg_class.get(vi) {
+                            if let Some(&cls) = func.vreg_class().get(vi) {
                                 if cls.is_gpr() {
                                     gpr_kills = gpr_kills.saturating_add(1);
                                 } else if cls.is_fp_or_vec() {
@@ -2368,7 +2400,7 @@ fn schedule_window(
                     for &v in u_info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
                         if vi < ssa.num_vregs {
-                            if let Some(&cls) = func.vreg_class.get(vi) {
+                            if let Some(&cls) = func.vreg_class().get(vi) {
                                 if cls.is_gpr() {
                                     gpr_defs = gpr_defs.saturating_add(1);
                                 } else if cls.is_fp_or_vec() {
@@ -2522,7 +2554,7 @@ fn schedule_window(
                     };
                     if new_rem == 0 && at(&ssa.vreg_live, vi, false) {
                         set(&mut ssa.vreg_live, vi, false);
-                        if let Some(&cls) = func.vreg_class.get(vi) {
+                        if let Some(&cls) = func.vreg_class().get(vi) {
                             if cls.is_gpr() {
                                 cur_gpr_live = cur_gpr_live.saturating_sub(1);
                             } else if cls.is_fp_or_vec() {
@@ -2539,7 +2571,7 @@ fn schedule_window(
                     && !at(&ssa.vreg_live, vi, true)
                 {
                     set(&mut ssa.vreg_live, vi, true);
-                    if let Some(&cls) = func.vreg_class.get(vi) {
+                    if let Some(&cls) = func.vreg_class().get(vi) {
                         if cls.is_gpr() {
                             cur_gpr_live = cur_gpr_live.saturating_add(1);
                         } else if cls.is_fp_or_vec() {
@@ -2735,7 +2767,7 @@ pub fn schedule_mfunc<'a>(
         }
         if range.start < end {
             // Layout order can differ from storage order.
-            let mut occupied = vec_filled(ceil_usize(n_ops, 64), 0u64, alloc);
+            let mut occupied = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, ceil_usize(n_ops, 64))) };
             for &blk in &func.block_order {
                 for i in func.block_inst_range(blk) {
                     let Some(word) = occupied.get_mut(i >> 6) else { return stats };
@@ -2771,7 +2803,7 @@ pub fn schedule_mfunc<'a>(
 
     // 2. Schedule every unique block in `block_order`, splitting at barriers and into <= 128-inst
     //    windows (walked from last window down to first so backward SSA liveness stays exact).
-    let mut visited_block = vec_filled(n_blocks, false, alloc);
+    let mut visited_block = with alloc = alloc { scratch_vec(Vec::from_elem(false, n_blocks)) };
     let num_ord = func.block_order.len();
     for ord_idx in 0..num_ord {
         let Some(&blk) = func.block_order.get(ord_idx) else {
@@ -4287,9 +4319,9 @@ mod tests {
         let n_acc1 = func.note_idx[range.start + pos_acc1];
         assert_ne!(n_ldr0, NO_NOTE);
         assert_ne!(n_acc1, NO_NOTE);
-        assert_eq!(func.notes[to_idx(n_ldr0)].kind, MNoteKind::Trap { trap_idx: 11 });
+        assert_eq!(func.notes()[to_idx(n_ldr0)].kind, MNoteKind::Trap { trap_idx: 11 });
         assert_eq!(
-            func.notes[to_idx(n_acc1)].kind,
+            func.notes()[to_idx(n_acc1)].kind,
             MNoteKind::Reloc { kind: RelocKind::Page21, target: 99, addend: 0 }
         );
         // Verify macro-op fused `subs` stayed glued immediately before `b.ne`.

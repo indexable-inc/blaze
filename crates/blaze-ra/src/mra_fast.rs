@@ -17,7 +17,8 @@
 //! - Supports post-RA `mverify` and reports exact IPRA [`blaze_tier::CallClobbers`],
 //!   callee-saved masks, spill bytes, and `MRaStats::fast_ra_hits = 1`.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, cap};
+use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
 use blaze_tier::RegSet;
 
 use super::{
@@ -28,7 +29,7 @@ use super::{
     swap_remove_fast, to_idx, u32_of, visit_op_defs, visit_op_uses,
 };
 use super::super::mfunc::{
-    AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MOp, MReg, MemSize, NO_NOTE, NO_VFLAG,
+    AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MOp, MReg, MVerifyError, MemSize, NO_NOTE, NO_VFLAG,
     PReg, VReg, VRegClass, VecAluOp, mverify,
 };
 
@@ -229,7 +230,7 @@ const fn lowest_bit(mask: u64) -> u8 {
 
 /// Forward-order micro-snippet builder that flushes reversed into a block's `rev_block` buffer.
 struct Snippet<'a> {
-    insts: Vec<RevInst, Alloc<'a>>,
+    insts: ScratchVecGuard<'a, RevInst>,
     spill_base_reg: PReg,
     protected: u64,
     inst: MInst,
@@ -240,7 +241,7 @@ struct Snippet<'a> {
 impl<'a> Snippet<'a> {
     fn new(opts: MRaOpts<'_>, alloc: Alloc<'a>) -> Self {
         Self {
-            insts: Vec::new_in(alloc),
+            insts: guard_scratch(cap::Vec::new(), alloc),
             spill_base_reg: opts.spill_base_reg,
             protected: u64::from(opts.reserved_gprs),
             inst: MInst(NONE_U32),
@@ -257,11 +258,12 @@ impl<'a> Snippet<'a> {
 
     #[inline]
     fn push(&mut self, op: MOp, flags: MInstFlags, vdef: u32, vuse: u32, note: u32) {
-        self.insts.push(RevInst { op, flags, vdef, vuse, note });
+        let alloc = self.insts.allocator();
+        with alloc = alloc { self.insts.push(RevInst { op, flags, vdef, vuse, note }); }
     }
 
     #[inline]
-    fn flush_reversed_into(&mut self, rev_block: &mut Vec<RevInst, Alloc<'a>>) {
+    fn flush_reversed_into(&mut self, rev_block: &mut cap::Vec<RevInst>) using alloc: Alloc<'_> {
         while let Some(inst) = self.insts.pop() {
             rev_block.push(inst);
         }
@@ -696,7 +698,7 @@ fn check_parallel_copy(
     }
     for &(dst, _) in pairs {
         if let MReg::V(v) = dst {
-            flags[to_idx(v.0)] |= VF_SEEN_DEF;
+            *flags.get_mut(to_idx(v.0)).ok_or(MRaError::InvalidParallelCopy { inst })? |= VF_SEEN_DEF;
         }
     }
     Ok((phys, sources))
@@ -712,13 +714,17 @@ struct CopySlot {
 
 pub(super) struct CopyWorkspace<'a> {
     spill_base: u32,
-    slots: Vec<CopySlot, Alloc<'a>>,
-    ready: Vec<usize, Alloc<'a>>,
+    slots: ScratchVecGuard<'a, CopySlot>,
+    ready: ScratchVecGuard<'a, usize>,
 }
 
 impl<'a> CopyWorkspace<'a> {
     pub(super) fn new(spill_base: u32, alloc: Alloc<'a>) -> Self {
-        Self { spill_base, slots: Vec::new_in(alloc), ready: Vec::new_in(alloc) }
+        Self {
+            spill_base,
+            slots: guard_scratch(cap::Vec::new(), alloc),
+            ready: guard_scratch(cap::Vec::new(), alloc),
+        }
     }
 
     /// SpillSlots allocates all scalar homes in eight-byte units, including S32.
@@ -731,7 +737,7 @@ impl<'a> CopyWorkspace<'a> {
             CopyLoc::Reg(PReg::Sp) => 64,
             CopyLoc::Reg(PReg::Xzr) => 65,
             CopyLoc::Reg(PReg::Nzcv) => 66,
-            CopyLoc::Spill { off, .. } => 67 + to_idx((off - self.spill_base) / 8),
+            CopyLoc::Spill { off, .. } => off.checked_sub(self.spill_base).map_or(usize::MAX, |offset| 67 + to_idx(offset / 8)),
             CopyLoc::Reg(PReg::Gpr(_) | PReg::V(_)) | CopyLoc::Remat { .. } => usize::MAX,
         }
     }
@@ -780,7 +786,7 @@ impl GprFanout {
             } else {
                 NO_REG
             };
-            self.0[usize::from(d)] = source;
+            slice_set(&mut self.0, usize::from(d), source);
         }
     }
 
@@ -791,7 +797,7 @@ impl GprFanout {
             else {
                 continue;
             };
-            if let Some(d) = (0u8..31).find(|&d| self.0[usize::from(d)] == s) {
+            if let Some(d) = (0u8..31).find(|&d| self.0.get(usize::from(d)) == Some(&s)) {
                 // Completed destinations are unique and protected from scratch.
                 // None can be a pending destination (including this move's).
                 // Replacing the sole read of s thus makes its writer ready.
@@ -809,11 +815,12 @@ impl GprFanout {
 /// cycle, and the live source mask protects *every* remaining destination.
 pub(super) fn lower_parallel_copy_locs(
     inst: MInst,
-    pending: &mut Vec<(CopyLoc, CopyLoc), Alloc<'_>>,
+    pending: &mut ScratchVecGuard<'_, (CopyLoc, CopyLoc)>,
     work: &mut CopyWorkspace<'_>,
     mut protected: u64,
     mut emit: impl FnMut(CopyLoc, CopyLoc, u64) -> Result<(), MRaError>,
 ) -> Result<(), MRaError> {
+    let invalid = MRaError::InvalidParallelCopy { inst };
     let keep = |dst, src| dst != src && dst != CopyLoc::Reg(PReg::Xzr);
     if pending.len() <= 1 {
         if let Some((dst, src)) = pending.pop().filter(|&(dst, src)| keep(dst, src)) {
@@ -832,7 +839,7 @@ pub(super) fn lower_parallel_copy_locs(
                 && (!matches!(d, CopyLoc::Reg(_)) || !matches!(s, CopyLoc::Reg(_)))
         })
     }) {
-        let src = pending[i].1;
+        let src = pending.get(i).ok_or(invalid)?.1;
         let mut occupied = protected;
         let mut overwritten = false;
         for (j, &(d, s)) in pending.iter().enumerate() {
@@ -844,7 +851,7 @@ pub(super) fn lower_parallel_copy_locs(
         }
         if overwritten {
             let tmp = pick_cycle_loc(inst, src, occupied)?;
-            pending[i].0 = tmp;
+            pending.get_mut(i).ok_or(invalid)?.0 = tmp;
             deferred = Some(tmp);
         } else {
             protected |= scratch_bit(src);
@@ -856,13 +863,13 @@ pub(super) fn lower_parallel_copy_locs(
         // Reuse the bounded destination scratch as the live source list.
         let mut locations = [sp; 16];
         for (i, &(dst, _)) in pending.iter().enumerate() {
-            if locations[..i].contains(&dst) {
+            if locations.get(..i).ok_or(invalid)?.contains(&dst) {
                 return Err(MRaError::InvalidParallelCopy { inst });
             }
-            locations[i] = dst;
+            *locations.get_mut(i).ok_or(invalid)? = dst;
         }
         for i in (0..pending.len()).rev() {
-            let (dst, src) = pending[i];
+            let (dst, src) = *pending.get(i).ok_or(invalid)?;
             if !keep(dst, src) {
                 protected |= scratch_bit(dst);
                 swap_remove_fast(pending, i);
@@ -874,17 +881,17 @@ pub(super) fn lower_parallel_copy_locs(
             let mut live = protected;
             for (i, &(_, s)) in pending.iter().enumerate() {
                 live |= scratch_bit(s);
-                locations[i] = s;
+                *locations.get_mut(i).ok_or(invalid)? = s;
             }
             let mut ready = None;
             for (i, &(dst, _)) in pending.iter().enumerate() {
-                if !locations[..pending.len()].contains(&dst) {
+                if !locations.get(..pending.len()).ok_or(invalid)?.contains(&dst) {
                     ready = Some(i);
                     break;
                 }
             }
             if let Some(i) = ready {
-                let (dst, source) = pending[i];
+                let (dst, source) = *pending.get(i).ok_or(invalid)?;
                 swap_remove_fast(pending, i);
                 emit(dst, source, live)?;
                 fanout.write(dst, Some(source));
@@ -893,7 +900,7 @@ pub(super) fn lower_parallel_copy_locs(
                 let tmp = pick_cycle_loc(inst, src, live)?;
                 emit(tmp, src, live)?;
                 fanout.write(tmp, None);
-                pending[0].1 = tmp;
+                pending.first_mut().ok_or(invalid)?.1 = tmp;
             }
         }
         if let Some(src) = deferred {
@@ -905,9 +912,10 @@ pub(super) fn lower_parallel_copy_locs(
     // Direct addressing grows only to the largest destination in this function.
     // Each writer enters the ready stack exactly once, on reaching zero readers.
     // Keep slots for scratch registers even when they are only sources.
+    let alloc = work.slots.allocator();
     let empty = CopySlot { writer: NONE_U32, readers: 0 };
     if work.slots.len() < 64 {
-        work.slots.resize(64, empty);
+        with alloc = alloc { work.slots.resize(64, empty); }
     }
     for (i, &(dst, _)) in pending.iter().enumerate() {
         let d = work.index(dst);
@@ -915,9 +923,9 @@ pub(super) fn lower_parallel_copy_locs(
             return Err(MRaError::InvalidParallelCopy { inst });
         }
         if d >= work.slots.len() {
-            work.slots.resize(d + 1, empty);
+            with alloc = alloc { work.slots.resize(d + 1, empty); }
         }
-        let slot = &mut work.slots[d];
+        let slot = work.slots.get_mut(d).ok_or(invalid)?;
         if slot.writer != NONE_U32 {
             return Err(MRaError::InvalidParallelCopy { inst });
         }
@@ -930,18 +938,18 @@ pub(super) fn lower_parallel_copy_locs(
         if !keep(dst, src) {
             protected |= scratch_bit(dst);
             let d = work.index(dst);
-            work.slots[d].writer = NONE_U32;
+            work.slots.get_mut(d).ok_or(invalid)?.writer = NONE_U32;
             remaining -= 1;
             continue;
         }
         if let Some(slot) = work.slots.get_mut(s) {
-            slot.readers += 1;
+            slot.readers = slot.readers.checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
             scratch |= scratch_bit(src);
         }
     }
     for (i, &(dst, src)) in pending.iter().enumerate() {
-        if keep(dst, src) && work.slots[work.index(dst)].readers == 0 {
-            work.ready.push(i);
+        if keep(dst, src) && work.slots.get(work.index(dst)).ok_or(invalid)?.readers == 0 {
+            with alloc = alloc { work.ready.push(i); }
         }
     }
 
@@ -949,33 +957,36 @@ pub(super) fn lower_parallel_copy_locs(
     while remaining != 0 {
         let live = scratch | protected;
         let consumed = if let Some(i) = work.ready.pop() {
-            let (dst, src) = pending[i];
+            let (dst, src) = *pending.get(i).ok_or(invalid)?;
             emit(dst, src, live)?;
             protected |= scratch_bit(dst);
             let d = work.index(dst);
-            work.slots[d].writer = NONE_U32;
+            work.slots.get_mut(d).ok_or(invalid)?.writer = NONE_U32;
             remaining -= 1;
             src
         } else {
-            while work.slots[work.index(pending[scan].0)].writer == NONE_U32 {
+            let src = loop {
+                let &(dst, src) = pending.get(scan).ok_or(invalid)?;
+                if work.slots.get(work.index(dst)).ok_or(invalid)?.writer != NONE_U32 {
+                    break src;
+                }
                 scan += 1;
-            }
-            let src = pending[scan].1;
+            };
             let tmp = pick_cycle_loc(inst, src, live)?;
             emit(tmp, src, live)?;
-            pending[scan].1 = tmp;
+            pending.get_mut(scan).ok_or(invalid)?.1 = tmp;
             let t = work.index(tmp);
-            work.slots[t].readers = 1;
+            work.slots.get_mut(t).ok_or(invalid)?.readers = 1;
             scratch |= scratch_bit(tmp);
             src
         };
         let s = work.index(consumed);
         if let Some(slot) = work.slots.get_mut(s) {
-            slot.readers -= 1;
+            slot.readers = slot.readers.checked_sub(1).ok_or(invalid)?;
             if slot.readers == 0 {
                 scratch &= !scratch_bit(consumed);
                 if slot.writer != NONE_U32 {
-                    work.ready.push(to_idx(slot.writer));
+                    with alloc = alloc { work.ready.push(to_idx(slot.writer)); }
                 }
             }
         }
@@ -1012,7 +1023,7 @@ pub fn allocate_mfunc_fast_with_traffic<'a>(
     opts: MRaOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(MRaOut, TpdeRaStats), MRaError> {
-    allocate_fast(func, opts, None, alloc)
+    with alloc = alloc { allocate_fast(func, opts, None) }
 }
 
 pub fn allocate_mfunc_tpde_forward<'a>(
@@ -1021,15 +1032,15 @@ pub fn allocate_mfunc_tpde_forward<'a>(
     free_on_last_use: bool,
     alloc: Alloc<'a>,
 ) -> Result<(MRaOut, TpdeRaStats), MRaError> {
-    allocate_fast(func, opts, Some(free_on_last_use), alloc)
+    with alloc = alloc { allocate_fast(func, opts, Some(free_on_last_use)) }
 }
 
 fn allocate_fast<'a>(
     func: &mut MFunc<'a>,
     opts: MRaOpts<'_>,
     forward: Option<bool>,
-    alloc: Alloc<'a>,
-) -> Result<(MRaOut, TpdeRaStats), MRaError> {
+) -> Result<(MRaOut, TpdeRaStats), MRaError> using alloc: Alloc<'a> {
+    func.check_build().map_err(MRaError::InputMalformed)?;
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
@@ -1043,7 +1054,7 @@ fn allocate_fast<'a>(
     }
 
     let n_blocks = func.block_insts.len();
-    let n_vregs = func.vreg_class.len();
+    let n_vregs = func.vreg_class().len();
 
     let call_clobbers_bound = BoundCallClobbers::bind(func, opts.call_clobbers, alloc)?;
 
@@ -1057,12 +1068,12 @@ fn allocate_fast<'a>(
     // Pass 1 (Flat O(N) Pre-Scan): Global vs Local VReg Classification + Phys Masks
     // -------------------------------------------------------------------------
     let multi_block = func.block_order.len() > 1;
-    let mut vreg_flags = Vec::new_in(alloc);
-    let mut vreg_def_block = Vec::new_in(alloc);
-    let mut vreg_ext_use_block = Vec::new_in(alloc);
-    let mut vreg_spill_off = Vec::new_in(alloc);
-    let mut vreg_to_reg = Vec::new_in(alloc);
-    let mut remaining_uses: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut vreg_flags = scratch_vec(cap::Vec::new());
+    let mut vreg_def_block = scratch_vec(cap::Vec::new());
+    let mut vreg_ext_use_block = scratch_vec(cap::Vec::new());
+    let mut vreg_spill_off = scratch_vec(cap::Vec::new());
+    let mut vreg_to_reg = scratch_vec(cap::Vec::new());
+    let mut remaining_uses = scratch_vec(cap::Vec::<u32>::new());
     vreg_flags.resize(n_vregs, 0u8);
     vreg_spill_off.resize(n_vregs, NONE_U32);
     vreg_to_reg.resize(n_vregs, NO_REG);
@@ -1084,18 +1095,18 @@ fn allocate_fast<'a>(
     // A declared result can pass through from entry without a physical def.
     // Only call arguments and undeclared FP results depend on written_phys.
     let declared_returns = func.ret_live_phys();
-    let mut p_live_in = Vec::new_in(alloc);
-    let mut p_live_out = Vec::new_in(alloc);
-    let mut p_def = Vec::new_in(alloc);
-    let mut block_flags = Vec::new_in(alloc);
+    let mut p_live_in = scratch_vec(cap::Vec::new());
+    let mut p_live_out = scratch_vec(cap::Vec::new());
+    let mut p_def = scratch_vec(cap::Vec::new());
+    let mut block_flags = scratch_vec(cap::Vec::new());
     if multi_block {
         p_live_in.resize(n_blocks, 0u64);
         p_live_out.resize(n_blocks, 0u64);
         p_def.resize(n_blocks, 0u64);
         block_flags.resize(n_blocks, BlockRaFlags::NONE);
     }
-    let mut upward_uses = Vec::new_in(alloc);
-    let mut earlier_defs = Vec::new_in(alloc);
+    let mut upward_uses = scratch_vec(cap::Vec::new());
+    let mut earlier_defs = scratch_vec(cap::Vec::new());
     let mut self_edge = false;
     let mut single_live_out = 0u64;
     let entry = func.block_order.first().copied();
@@ -1104,12 +1115,15 @@ fn allocate_fast<'a>(
         let mut exposed = 0u64;
         let mut implicit = 0u64;
         let mut defined = 0u64;
-        let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
-        for orig in to_idx(orig_s)..to_idx(orig_e) {
-            let Some(op) = func.ops.get(orig) else {
-                continue;
-            };
-            let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
+        let &(orig_s, orig_e) = func.block_insts.get(b)
+            .ok_or(MRaError::InputMalformed(MVerifyError::BlockOutOfBounds { block: blk }))?;
+        let ops = func.ops.get(to_idx(orig_s)..to_idx(orig_e))
+            .ok_or(MRaError::InputMalformed(MVerifyError::InvalidBlockRange {
+                block: blk, start: orig_s, end: orig_e,
+            }))?;
+        for (offset, op) in ops.iter().enumerate() {
+            let orig = to_idx(orig_s) + offset;
+            let fl = *func.flags.get(orig).ok_or(MRaError::InputMalformed(MVerifyError::ColumnLengthMismatch))?;
             if !multi_block && op.branch_target() == Some(blk) {
                 self_edge = true;
             }
@@ -1209,11 +1223,11 @@ fn allocate_fast<'a>(
     let ret_impl_phys_uses = declared_returns | (written_phys & RET_FP_PHYS_MASK);
     let has_external_use = !upward_uses.is_empty();
     if multi_block {
-        for b in 0..n_blocks {
-            p_live_in[b] |= p_live_out[b] & written_phys;
-            p_live_out[b] = 0;
+        for (input, output) in p_live_in.iter_mut().zip(p_live_out.iter_mut()) {
+            *input |= *output & written_phys;
+            *output = 0;
         }
-        let mut worklist = Vec::new_in(alloc);
+        let mut worklist = scratch_vec(cap::Vec::new());
         super::propagate_phys(
             func,
             LivenessPhase::PhysLive,
@@ -1231,23 +1245,31 @@ fn allocate_fast<'a>(
             } else {
                 Some(super::build_u32_csr(n_vregs, &earlier_defs, alloc)?)
             };
-            let mut def_epoch = Vec::new_in(alloc);
-            let mut live_in_epoch = Vec::new_in(alloc);
+            let mut def_epoch = scratch_vec(cap::Vec::new());
+            let mut live_in_epoch = scratch_vec(cap::Vec::new());
             def_epoch.resize(n_blocks, 0u32);
             live_in_epoch.resize(n_blocks, 0u32);
             worklist.reserve(n_blocks);
             for vi in 0..n_vregs {
-                let roots = subslice(&uses, to_idx(use_off[vi]), to_idx(use_off[vi + 1]));
+                let roots = subslice(
+                    &uses,
+                    to_idx(*use_off.get(vi).ok_or(MRaError::FunctionTooLarge)?),
+                    to_idx(*use_off.get(vi + 1).ok_or(MRaError::FunctionTooLarge)?),
+                );
                 if roots.is_empty() {
                     continue;
                 }
                 let epoch = u32_of(vi + 1).ok_or(MRaError::FunctionTooLarge)?;
-                let last_def = vreg_def_block[vi];
+                let last_def = *vreg_def_block.get(vi).ok_or(MRaError::FunctionTooLarge)?;
                 if last_def != NONE_U32 {
                     slice_set(&mut def_epoch, to_idx(last_def), epoch);
                 }
                 if let Some((off, defs)) = &extra_defs {
-                    for &b in subslice(defs, to_idx(off[vi]), to_idx(off[vi + 1])) {
+                    for &b in subslice(
+                        defs,
+                        to_idx(*off.get(vi).ok_or(MRaError::FunctionTooLarge)?),
+                        to_idx(*off.get(vi + 1).ok_or(MRaError::FunctionTooLarge)?),
+                    ) {
                         slice_set(&mut def_epoch, to_idx(b), epoch);
                     }
                 }
@@ -1259,7 +1281,7 @@ fn allocate_fast<'a>(
                 }
                 super::validate_live_ins(
                     func, root, VReg(epoch - 1), epoch, &def_epoch, &mut live_in_epoch,
-                    &mut worklist, |b| block_flags[b].has(BlockRaFlags::IN_ORDER),
+                    &mut worklist, |b| block_flags.get(b).is_some_and(|flags| flags.has(BlockRaFlags::IN_ORDER)),
                 )?;
             }
         }
@@ -1269,12 +1291,12 @@ fn allocate_fast<'a>(
 
     // 3-color single-predecessor handoff graph in O(B) so edge-local globals (defined in `D` and
     // used only in `S` where `preds(S) == &[D]`) pool spill slots instead of growing O(B) stack!
-    let mut sole_pred: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut blk_color: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    let mut blk_edge_cnt_8: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut blk_edge_cnt_16: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut bank_slots_8: [Vec<u32, Alloc<'a>>; 3] = [Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc)];
-    let mut bank_slots_16: [Vec<u32, Alloc<'a>>; 3] = [Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc)];
+    let mut sole_pred = scratch_vec(cap::Vec::<u32>::new());
+    let mut blk_color = scratch_vec(cap::Vec::<u8>::new());
+    let mut blk_edge_cnt_8 = scratch_vec(cap::Vec::<u32>::new());
+    let mut blk_edge_cnt_16 = scratch_vec(cap::Vec::<u32>::new());
+    let mut bank_slots_8: [ScratchVecGuard<'_, u32>; 3] = core::array::from_fn(|_| guard_scratch(cap::Vec::new(), alloc));
+    let mut bank_slots_16: [ScratchVecGuard<'_, u32>; 3] = core::array::from_fn(|_| guard_scratch(cap::Vec::new(), alloc));
     if has_external_use {
         let entry_blk = func.block_order.first().map_or(NONE_U32, |b| b.0);
         sole_pred.reserve(n_blocks);
@@ -1286,10 +1308,9 @@ fn allocate_fast<'a>(
             let in_order = |i| slice_at(&block_flags, i, BlockRaFlags::NONE).has(BlockRaFlags::IN_ORDER);
             let sp = if b_u32 != entry_blk && in_order(b) {
                 let preds = func.block_preds(MBlock(b_u32));
-                if preds.len() == 1 && preds[0].0 != b_u32 && in_order(to_idx(preds[0].0)) {
-                    preds[0].0
-                } else {
-                    NONE_U32
+                match preds {
+                    [pred] if pred.0 != b_u32 && in_order(to_idx(pred.0)) => pred.0,
+                    [] | [_] | [_, _, ..] => NONE_U32,
                 }
             } else {
                 NONE_U32
@@ -1303,42 +1324,44 @@ fn allocate_fast<'a>(
         // the current path through them, restoring zero as each node unwinds.
         const VISITING: u8 = u8::MAX - 1;
         for start in 0..n_blocks {
-            if blk_color[start] != u8::MAX {
+            if *blk_color.get(start).ok_or(MRaError::FunctionTooLarge)? != u8::MAX {
                 continue;
             }
             let mut cur = u32_of(start).ok_or(MRaError::FunctionTooLarge)?;
             let mut tail = NONE_U32;
-            while cur != NONE_U32 && blk_color[to_idx(cur)] == u8::MAX {
+            while cur != NONE_U32 && *blk_color.get(to_idx(cur)).ok_or(MRaError::FunctionTooLarge)? == u8::MAX {
                 let b = to_idx(cur);
-                blk_color[b] = VISITING;
-                blk_edge_cnt_8[b] = tail;
+                *blk_color.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = VISITING;
+                *blk_edge_cnt_8.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = tail;
                 tail = cur;
-                cur = sole_pred[b];
+                cur = *sole_pred.get(b).ok_or(MRaError::FunctionTooLarge)?;
             }
             // A repeated node on this path closes a cycle. Alternate 0/1
             // from its entry and use 2 on the closing node of an odd cycle.
-            if cur != NONE_U32 && blk_color[to_idx(cur)] == VISITING {
+            if cur != NONE_U32 && *blk_color.get(to_idx(cur)).ok_or(MRaError::FunctionTooLarge)? == VISITING {
                 let mut node = cur;
                 let mut color = 0u8;
                 loop {
                     let b = to_idx(node);
-                    node = sole_pred[b];
+                    node = *sole_pred.get(b).ok_or(MRaError::FunctionTooLarge)?;
                     if node == cur {
-                        blk_color[b] = if color == 0 { 2 } else { 1 };
+                        *blk_color.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = if color == 0 { 2 } else { 1 };
                         break;
                     }
-                    blk_color[b] = color;
+                    *blk_color.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = color;
                     color ^= 1;
                 }
             }
             while tail != NONE_U32 {
                 let b = to_idx(tail);
-                if blk_color[b] == VISITING {
-                    let parent = sole_pred[b];
-                    blk_color[b] = if parent != NONE_U32 && blk_color[to_idx(parent)] == 0 { 1 } else { 0 };
+                if *blk_color.get(b).ok_or(MRaError::FunctionTooLarge)? == VISITING {
+                    let parent = *sole_pred.get(b).ok_or(MRaError::FunctionTooLarge)?;
+                    let flip = parent != NONE_U32
+                        && *blk_color.get(to_idx(parent)).ok_or(MRaError::FunctionTooLarge)? == 0;
+                    *blk_color.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = u8::from(flip);
                 }
-                tail = blk_edge_cnt_8[b];
-                blk_edge_cnt_8[b] = 0;
+                tail = *blk_edge_cnt_8.get(b).ok_or(MRaError::FunctionTooLarge)?;
+                *blk_edge_cnt_8.get_mut(b).ok_or(MRaError::FunctionTooLarge)? = 0;
             }
         }
     }
@@ -1357,7 +1380,7 @@ fn allocate_fast<'a>(
         if (f & (VF_SEEN_DEF | VF_SEEN_USE)) == 0 {
             continue;
         }
-        let cls = slice_at(&func.vreg_class, vi, VRegClass::Gpr64);
+        let cls = slice_at(func.vreg_class(), vi, VRegClass::Gpr64);
         if cls.is_flags() {
             return Err(MRaError::UnsupportedVRegClass {
                 vreg: VReg(u32_of(vi).unwrap_or(0)),
@@ -1377,11 +1400,17 @@ fn allocate_fast<'a>(
 
             let off = if is_edge_local {
                 let db = to_idx(def_b);
-                let col = usize::from(blk_color[db]);
+                let col = usize::from(*blk_color.get(db).ok_or(MRaError::FunctionTooLarge)?);
                 let (count, bank) = if matches!(sz, MemSize::Q128) {
-                    (&mut blk_edge_cnt_16[db], &mut bank_slots_16[col])
+                    (
+                        blk_edge_cnt_16.get_mut(db).ok_or(MRaError::FunctionTooLarge)?,
+                        bank_slots_16.get_mut(col).ok_or(MRaError::FunctionTooLarge)?,
+                    )
                 } else {
-                    (&mut blk_edge_cnt_8[db], &mut bank_slots_8[col])
+                    (
+                        blk_edge_cnt_8.get_mut(db).ok_or(MRaError::FunctionTooLarge)?,
+                        bank_slots_8.get_mut(col).ok_or(MRaError::FunctionTooLarge)?,
+                    )
                 };
                 let slot_idx = to_idx(*count);
                 *count = count.checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
@@ -1418,16 +1447,16 @@ fn allocate_fast<'a>(
         new_block_insts.push((0, 0));
     }
 
-    let mut rev_block: Vec<RevInst, Alloc<'a>> = Vec::with_capacity_in(func.ops.len().min(64), alloc);
+    let mut rev_block = scratch_vec(cap::Vec::with_capacity(func.ops.len().min(64)));
     let mut copy_workspace = CopyWorkspace::new(opts.spill_base_off, alloc);
     let reserved = u64::from(opts.reserved_gprs);
     let mut post_evict = Snippet::new(opts, alloc);
     let mut post_stores = Snippet::new(opts, alloc);
     let mut body_snip = Snippet::new(opts, alloc);
-    let mut pc_pending: Vec<(CopyLoc, CopyLoc), Alloc<'a>> = Vec::new_in(alloc);
-    let mut pc_dst_locs: Vec<Option<CopyLoc>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut phys_after = Vec::new_in(alloc);
-    let mut free_slots = [Vec::new_in(alloc), Vec::new_in(alloc)];
+    let mut pc_pending = scratch_vec(cap::Vec::new());
+    let mut pc_dst_locs = scratch_vec(cap::Vec::<Option<CopyLoc>>::new());
+    let mut phys_after = scratch_vec(cap::Vec::new());
+    let mut free_slots = [scratch_vec(cap::Vec::new()), scratch_vec(cap::Vec::new())];
     let mut tpde_stats = TpdeRaStats::default();
 
     let mut stats = MRaStats { fast_ra_hits: 1, ..MRaStats::default() };
@@ -1435,7 +1464,7 @@ fn allocate_fast<'a>(
 
     let mut st = FastBlockState::new(
         fast_pools,
-        &func.vreg_class,
+        func.vreg_class(),
         &mut vreg_flags,
         &mut vreg_spill_off,
         &mut vreg_to_reg,
@@ -1444,7 +1473,8 @@ fn allocate_fast<'a>(
 
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
+        let &(orig_s, orig_e) = func.block_insts.get(b)
+            .ok_or(MRaError::InputMalformed(MVerifyError::BlockOutOfBounds { block: blk }))?;
         rev_block.clear();
 
         let block_po = if multi_block { slice_at(&p_live_out, b, 0) } else { single_live_out };
@@ -1454,13 +1484,13 @@ fn allocate_fast<'a>(
             let start = to_idx(orig_s);
             let end = to_idx(orig_e);
             phys_after.clear();
-            phys_after.resize(end - start, 0);
+            phys_after.resize(end.checked_sub(start).ok_or(MRaError::FunctionTooLarge)?, 0);
             let mut live = block_po;
             for orig in (start..end).rev() {
                 slice_set(&mut phys_after, orig - start, live);
-                let op = &func.ops[orig];
+                let op = func.ops.get(orig).ok_or(MRaError::FunctionTooLarge)?;
                 let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
-                if is_call_op(op, func.flags[orig]) {
+                if is_call_op(op, *func.flags.get(orig).ok_or(MRaError::FunctionTooLarge)?) {
                     uses |= call_impl_phys_uses;
                     defs |= call_clobbers_bound.checked(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?, blk)?.clobbered.0
                         | (1u64 << 30);
@@ -1478,8 +1508,8 @@ fn allocate_fast<'a>(
             };
             for orig in start..end {
                 let inst = MInst(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?);
-                let op = func.ops[orig];
-                let flags = func.flags[orig];
+                let op = *func.ops.get(orig).ok_or(MRaError::FunctionTooLarge)?;
+                let flags = *func.flags.get(orig).ok_or(MRaError::FunctionTooLarge)?;
                 let call = is_call_op(&op, flags);
                 let clobber = if call {
                     call_clobbers_bound.checked(inst.0, blk)?.clobbered.0 | (1u64 << 30)
@@ -1496,10 +1526,16 @@ fn allocate_fast<'a>(
                 post_stores.begin(inst);
                 body_snip.begin(inst);
                 let (uses, defs) = explicit_phys_masks(&op, &func.copy_pairs);
-                let live_after = phys_after[orig - start];
+                let live_after = *phys_after.get(orig - start).ok_or(MRaError::FunctionTooLarge)?;
                 state.regs.phys_live = (live_after & !(defs | clobber)) | uses | implicit_uses;
                 state.allocate_inst(
-                    RevInst { op, flags, vdef: func.vflag_def[orig], vuse: func.vflag_use[orig], note: func.note_idx[orig] },
+                    RevInst {
+                        op,
+                        flags,
+                        vdef: *func.vflag_def.get(orig).ok_or(MRaError::FunctionTooLarge)?,
+                        vuse: *func.vflag_use.get(orig).ok_or(MRaError::FunctionTooLarge)?,
+                        note: *func.note_idx.get(orig).ok_or(MRaError::FunctionTooLarge)?,
+                    },
                     inst,
                     defs,
                     clobber,
@@ -2015,7 +2051,7 @@ fn allocate_fast<'a>(
         let new_s = u32_of(out_ops.len()).ok_or(MRaError::FunctionTooLarge)?;
         let len = rev_block.len();
         for i in 0..len {
-            let ri = rev_block[if forward.is_some() { i } else { len - i - 1 }];
+            let ri = *rev_block.get(if forward.is_some() { i } else { len - i - 1 }).ok_or(MRaError::FunctionTooLarge)?;
             writes.record(&ri.op);
             out_ops.push(ri.op);
             out_flags.push(ri.flags);
@@ -2065,29 +2101,34 @@ fn allocate_fast<'a>(
 struct ForwardBlock<'s, 'r, 'a> {
     regs: &'s mut FastBlockState<'r>,
     remaining: &'s mut [u32],
-    free_slots: &'s mut [Vec<u32, Alloc<'a>>; 2],
+    free_slots: &'s mut [ScratchVecGuard<'a, u32>; 2],
     free_on_last_use: bool,
     stats: &'s mut TpdeRaStats,
 }
 
+#[inline]
+fn vreg_field<T: Copy>(column: &[T], vreg: VReg) -> Result<T, MRaError> {
+    column.get(to_idx(vreg.0)).copied().ok_or(MRaError::UndefinedVReg { vreg })
+}
+
 impl ForwardBlock<'_, '_, '_> {
     #[inline]
-    fn is_global(&self, v: u32) -> bool {
-        (self.regs.vreg_flags[to_idx(v)] & VF_GLOBAL) != 0
+    fn is_global(&self, v: u32) -> Result<bool, MRaError> {
+        Ok((vreg_field(self.regs.vreg_flags, VReg(v))? & VF_GLOBAL) != 0)
     }
 
     #[inline]
-    fn size(&self, v: u32) -> MemSize {
-        class_spill_size(self.regs.vreg_class[to_idx(v)])
+    fn size(&self, v: u32) -> Result<MemSize, MRaError> {
+        Ok(class_spill_size(vreg_field(self.regs.vreg_class, VReg(v))?))
     }
 
     fn home(&mut self, v: u32) -> Result<(u32, MemSize), MRaError> {
         let vi = to_idx(v);
-        let size = self.size(v);
-        let mut off = self.regs.vreg_spill_off[vi];
+        let size = self.size(v)?;
+        let mut off = self.regs.vreg_spill_off.get(vi).copied().ok_or(MRaError::FunctionTooLarge)?;
         if off == NONE_U32 {
             let bank = usize::from(matches!(size, MemSize::Q128));
-            off = match self.free_slots[bank].pop() {
+            off = match self.free_slots.get_mut(bank).ok_or(MRaError::FunctionTooLarge)?.pop() {
                 Some(recycled) => recycled,
                 None => self.regs.spills.alloc_slot(size)?,
             };
@@ -2096,38 +2137,40 @@ impl ForwardBlock<'_, '_, '_> {
         Ok((off, size))
     }
 
-    fn retire(&mut self, v: u32, on_use: bool) -> Option<u8> {
+    fn retire(&mut self, v: u32, on_use: bool) -> Result<Option<u8>, MRaError> {
         let vi = to_idx(v);
-        if self.remaining[vi] != 0 || self.is_global(v) || (on_use && !self.free_on_last_use) {
-            return None;
+        if self.remaining.get(vi).copied().ok_or(MRaError::FunctionTooLarge)? != 0 || self.is_global(v)? || (on_use && !self.free_on_last_use) {
+            return Ok(None);
         }
-        let off = self.regs.vreg_spill_off[vi];
+        let off = self.regs.vreg_spill_off.get(vi).copied().ok_or(MRaError::FunctionTooLarge)?;
         if off != NONE_U32 {
-            let bank = usize::from(matches!(self.size(v), MemSize::Q128));
-            self.free_slots[bank].push(off);
+            let bank = usize::from(matches!(self.size(v)?, MemSize::Q128));
+            let free = self.free_slots.get_mut(bank).ok_or(MRaError::FunctionTooLarge)?;
+            let alloc = free.allocator();
+            with alloc = alloc { free.push(off); }
             slice_set(self.regs.vreg_spill_off, vi, NONE_U32);
             self.stats.recycled_spill_slots = self.stats.recycled_spill_slots.saturating_add(1);
         }
-        let bit = self.regs.vreg_to_reg[vi];
+        let bit = self.regs.vreg_to_reg.get(vi).copied().ok_or(MRaError::FunctionTooLarge)?;
         if bit == NO_REG {
-            return None;
+            return Ok(None);
         }
         self.regs.free_reg(bit);
         if on_use {
             self.stats.freed_on_last_use = self.stats.freed_on_last_use.saturating_add(1);
         }
-        Some(bit)
+        Ok(Some(bit))
     }
 
-    fn read(&mut self, v: u32) -> bool {
-        let uses = &mut self.remaining[to_idx(v)];
-        *uses -= 1;
-        *uses == 0
+    fn read(&mut self, v: u32) -> Result<bool, MRaError> {
+        let uses = self.remaining.get_mut(to_idx(v)).ok_or(MRaError::UndefinedVReg { vreg: VReg(v) })?;
+        *uses = uses.checked_sub(1).ok_or(MRaError::UndefinedVReg { vreg: VReg(v) })?;
+        Ok(*uses == 0)
     }
 
     fn evict(&mut self, bit: u8, scratch_live: u64, out: &mut Snippet<'_>) -> Result<(), MRaError> {
-        let v = self.regs.reg_to_vreg[usize::from(bit)];
-        if self.regs.vreg_spill_off[to_idx(v)] == NONE_U32 {
+        let v = self.regs.reg_to_vreg.get(usize::from(bit)).copied().ok_or(MRaError::FunctionTooLarge)?;
+        if vreg_field(self.regs.vreg_spill_off, VReg(v))? == NONE_U32 {
             let (off, size) = self.home(v)?;
             out.emit_spill_store_safe(preg_from_bit(bit), off, size, scratch_live, 0)?;
             self.regs.mark_spill_written(v);
@@ -2144,7 +2187,7 @@ impl ForwardBlock<'_, '_, '_> {
         inst: MInst,
         out: &mut Snippet<'_>,
     ) -> Result<u8, MRaError> {
-        let is_fp = self.regs.vreg_class[to_idx(v)].is_fp_or_vec();
+        let is_fp = vreg_field(self.regs.vreg_class, VReg(v))?.is_fp_or_vec();
         let bank = self.regs.pools.bank_all(is_fp);
         let available = bank & !avoid;
         let free = self.regs.free_mask & available;
@@ -2158,8 +2201,8 @@ impl ForwardBlock<'_, '_, '_> {
             while candidates != 0 {
                 let bit = lowest_bit(candidates);
                 candidates &= candidates - 1;
-                let vi = to_idx(self.regs.reg_to_vreg[usize::from(bit)]);
-                let key = (self.regs.vreg_spill_off[vi] != NONE_U32, self.remaining[vi]);
+                let vi = to_idx(self.regs.reg_to_vreg.get(usize::from(bit)).copied().ok_or(MRaError::FunctionTooLarge)?);
+                let key = (self.regs.vreg_spill_off.get(vi).copied().ok_or(MRaError::FunctionTooLarge)? != NONE_U32, self.remaining.get(vi).copied().ok_or(MRaError::FunctionTooLarge)?);
                 if best.map_or(true, |(best_key, _)| key > best_key) {
                     best = Some((key, bit));
                 }
@@ -2176,16 +2219,16 @@ impl ForwardBlock<'_, '_, '_> {
         match r {
             MReg::P(p) => Ok(CopyLoc::Reg(p)),
             MReg::V(v) => {
-                let bit = self.regs.vreg_to_reg[to_idx(v.0)];
+                let bit = vreg_field(self.regs.vreg_to_reg, v)?;
                 if bit != NO_REG {
                     return Ok(CopyLoc::Reg(preg_from_bit(bit)));
                 }
-                let off = self.regs.vreg_spill_off[to_idx(v.0)];
+                let off = vreg_field(self.regs.vreg_spill_off, v)?;
                 if off == NONE_U32 {
                     return Err(MRaError::UndefinedVReg { vreg: v });
                 }
                 self.regs.mark_spill_read(v.0);
-                Ok(CopyLoc::Spill { off, size: self.size(v.0) })
+                Ok(CopyLoc::Spill { off, size: self.size(v.0)? })
             }
         }
     }
@@ -2198,7 +2241,7 @@ impl ForwardBlock<'_, '_, '_> {
         call_clobber: u64,
         live_after: u64,
         copy_pairs: &[(MReg, MReg)],
-        pending: &mut Vec<(CopyLoc, CopyLoc), Alloc<'_>>,
+        pending: &mut ScratchVecGuard<'_, (CopyLoc, CopyLoc)>,
         copy_workspace: &mut CopyWorkspace<'_>,
         out: &mut Snippet<'_>,
         stores: &mut Snippet<'_>,
@@ -2211,10 +2254,10 @@ impl ForwardBlock<'_, '_, '_> {
             while cached != 0 {
                 let bit = lowest_bit(cached);
                 cached &= cached - 1;
-                let v = self.regs.reg_to_vreg[usize::from(bit)];
-                if self.is_global(v)
+                let v = self.regs.reg_to_vreg.get(usize::from(bit)).copied().ok_or(MRaError::FunctionTooLarge)?;
+                if self.is_global(v)?
                     || ((1u64 << bit) & VEC128_CALL_FORBID_MASK != 0
-                        && self.regs.vreg_class[to_idx(v)] == VRegClass::Vec128)
+                        && vreg_field(self.regs.vreg_class, VReg(v))? == VRegClass::Vec128)
                 {
                     conflicts |= 1u64 << bit;
                 }
@@ -2234,8 +2277,8 @@ impl ForwardBlock<'_, '_, '_> {
             // its canonical home. Drop its cache before choosing destinations.
             for &(dst, _) in pairs {
                 let MReg::V(v) = dst else { continue };
-                if self.is_global(v.0) {
-                    let bit = self.regs.vreg_to_reg[to_idx(v.0)];
+                if self.is_global(v.0)? {
+                    let bit = vreg_field(self.regs.vreg_to_reg, v)?;
                     if bit != NO_REG {
                         self.regs.free_reg(bit);
                     }
@@ -2247,11 +2290,11 @@ impl ForwardBlock<'_, '_, '_> {
                 let destination = match dst {
                     MReg::P(p) => CopyLoc::Reg(p),
                     MReg::V(v) => {
-                        if self.is_global(v.0) {
+                        if self.is_global(v.0)? {
                             let (off, size) = self.home(v.0)?;
                             self.regs.mark_spill_written(v.0);
                             CopyLoc::Spill { off, size }
-                        } else if self.remaining[to_idx(v.0)] == 0 {
+                        } else if vreg_field(self.remaining, v)? == 0 {
                             continue;
                         } else if let Some(bit) = self.regs.pools.pick_free(
                             dst_fp == Some(true),
@@ -2270,7 +2313,8 @@ impl ForwardBlock<'_, '_, '_> {
                     stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
                     continue;
                 }
-                pending.push((destination, source));
+                let alloc = pending.allocator();
+                with alloc = alloc { pending.push((destination, source)); }
             }
             let protected = live_before | live_after | out.protected;
             lower_parallel_copy_locs(inst, pending, copy_workspace, protected, |d, s, live| {
@@ -2278,8 +2322,8 @@ impl ForwardBlock<'_, '_, '_> {
             })?;
             for &(_, src) in pairs {
                 let MReg::V(v) = src else { continue };
-                if self.read(v.0) {
-                    self.retire(v.0, true);
+                if self.read(v.0)? {
+                    let _freed = self.retire(v.0, true)?;
                 }
             }
             stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
@@ -2292,44 +2336,44 @@ impl ForwardBlock<'_, '_, '_> {
         let mut read_count = 0;
         visit_op_uses(&row.op, &[], |r| {
             if let MReg::V(v) = r {
-                reads[read_count] = v.0;
+                slice_set(&mut reads, read_count, v.0);
                 read_count += 1;
             }
         });
-        let reads = &reads[..read_count];
+        let reads = reads.get(..read_count).ok_or(MRaError::SpillScratchExhausted { inst })?;
         let mut pinned = live_before | phys_defs;
         for &v in reads {
-            let bit = self.regs.vreg_to_reg[to_idx(v)];
+            let bit = vreg_field(self.regs.vreg_to_reg, VReg(v))?;
             if bit != NO_REG {
                 pinned |= 1u64 << bit;
             }
         }
         let mut read_regs = [NO_REG; 4];
         for (index, &v) in reads.iter().enumerate() {
-            let mut bit = self.regs.vreg_to_reg[to_idx(v)];
+            let mut bit = vreg_field(self.regs.vreg_to_reg, VReg(v))?;
             if bit == NO_REG {
-                let off = self.regs.vreg_spill_off[to_idx(v)];
+                let off = vreg_field(self.regs.vreg_spill_off, VReg(v))?;
                 if off == NONE_U32 {
                     return Err(MRaError::UndefinedVReg { vreg: VReg(v) });
                 }
                 bit = self.pick(v, pinned, None, inst, out)?;
-                out.emit_spill_load_safe(preg_from_bit(bit), off, self.size(v), live_before)?;
+                out.emit_spill_load_safe(preg_from_bit(bit), off, self.size(v)?, live_before)?;
                 self.regs.mark_spill_read(v);
             }
             pinned |= 1u64 << bit;
-            read_regs[index] = bit;
+            *read_regs.get_mut(index).ok_or(MRaError::SpillScratchExhausted { inst })? = bit;
         }
 
         let mut defs = [(NONE_U32, false, NO_REG); 3];
         let mut n_defs = 0;
         remap_op_regs(row.op, |r| r, |r, tied| {
             if let MReg::V(v) = r {
-                defs[n_defs] = (v.0, tied, NO_REG);
+                slice_set(&mut defs, n_defs, (v.0, tied, NO_REG));
                 n_defs += 1;
             }
             r
         });
-        let defs = &mut defs[..n_defs];
+        let defs = defs.get_mut(..n_defs).ok_or(MRaError::SpillScratchExhausted { inst })?;
         let may_overlap = !matches!(
             row.op,
             MOp::Stxr { .. }
@@ -2338,8 +2382,8 @@ impl ForwardBlock<'_, '_, '_> {
         );
         let mut dying = 0u64;
         for &v in reads {
-            if self.read(v) && may_overlap && !defs.iter().any(|&(d, _, _)| d == v) {
-                if let Some(bit) = self.retire(v, true) {
+            if self.read(v)? && may_overlap && !defs.iter().any(|&(d, _, _)| d == v) {
+                if let Some(bit) = self.retire(v, true)? {
                     dying |= 1u64 << bit;
                 }
             }
@@ -2350,25 +2394,28 @@ impl ForwardBlock<'_, '_, '_> {
         let mut n_stores = 0;
         for (v, tied, assigned) in defs.iter_mut() {
             let v = *v;
-            let old = self.regs.vreg_to_reg[to_idx(v)];
+            let old = vreg_field(self.regs.vreg_to_reg, VReg(v))?;
             let bit = if *tied {
+                if old == NO_REG {
+                    return Err(MRaError::UndefinedVReg { vreg: VReg(v) });
+                }
                 old
             } else {
                 if old != NO_REG {
                     self.regs.free_reg(old);
                 }
-                let class = self.regs.vreg_class[to_idx(v)];
+                let class = vreg_field(self.regs.vreg_class, VReg(v))?;
                 let hint = reads.iter().zip(read_regs).find_map(|(&read, bit)| {
                     ((dying & !blocked & (1u64 << bit)) != 0
-                        && self.regs.vreg_class[to_idx(read)] == class).then_some(bit)
+                        && self.regs.vreg_class.get(to_idx(read)) == Some(&class)).then_some(bit)
                 });
                 self.pick(v, blocked, hint, inst, out)?
             };
             *assigned = bit;
             blocked |= 1u64 << bit;
-            if self.is_global(v) {
+            if self.is_global(v)? {
                 let (off, size) = self.home(v)?;
-                stores_to_emit[n_stores] = (preg_from_bit(bit), off, size);
+                *stores_to_emit.get_mut(n_stores).ok_or(MRaError::SpillScratchExhausted { inst })? = (preg_from_bit(bit), off, size);
                 n_stores += 1;
                 self.regs.mark_spill_written(v);
             }
@@ -2377,7 +2424,7 @@ impl ForwardBlock<'_, '_, '_> {
         let mut next_def = defs.iter();
         row.op = super::assign_virtuals(row.op, |v| {
             let i = reads.iter().position(|&read| read == v.0)?;
-            Some(preg_from_bit(read_regs[i]))
+            Some(preg_from_bit(*read_regs.get(i)?))
         }, |v| {
             let &(id, _, bit) = next_def.next()?;
             (id == v.0).then(|| preg_from_bit(bit))
@@ -2390,14 +2437,14 @@ impl ForwardBlock<'_, '_, '_> {
         } else {
             out.push(row.op, row.flags, row.vdef, row.vuse, row.note);
         }
-        emit_def_post_stores(&stores_to_emit[..n_stores], live_after, stores)?;
+        emit_def_post_stores(stores_to_emit.get(..n_stores).ok_or(MRaError::SpillScratchExhausted { inst })?, live_after, stores)?;
         if !may_overlap {
             for &v in reads {
-                self.retire(v, true);
+                let _freed = self.retire(v, true)?;
             }
         }
         for &(v, _, _) in defs.iter() {
-            self.retire(v, false);
+            let _freed = self.retire(v, false)?;
         }
 
         // A reloaded indirect target is read before the call writes its clobbers.
@@ -2472,7 +2519,8 @@ fn emit_def_post_stores(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Vec;
+    use blaze_own::cap::Vec;
+    use crate::guard_scratch;
 
     use super::{CopyLoc, CopyWorkspace, GprFanout, NO_REG, lower_parallel_copy_locs};
     use crate::mfunc::{MInst, MemSize, PReg};
@@ -2489,11 +2537,11 @@ mod tests {
         let triple = [(4, 3), (5, 4), (3, 5), (6, 3)];
         let both = [(1, 0), (0, 1), (4, 3), (5, 4), (3, 5), (2, 1), (6, 3)];
         for moves in [swap.as_slice(), triple.as_slice(), both.as_slice()] {
-            let mut pending = Vec::new_in(alloc);
+            let mut pending = guard_scratch(Vec::new(), alloc);
             let mut state: [usize; 7] = core::array::from_fn(|i| i);
             let mut expected = state;
             for &(d, s) in moves {
-                pending.push((reg(d), reg(s)));
+                with alloc = alloc { pending.push((reg(d), reg(s))); }
                 expected[usize::from(d)] = usize::from(s);
             }
             let mut count = 0;
@@ -2552,10 +2600,9 @@ mod tests {
             (a, b, v(2), v(0)),
             (v(0), v(1), v(2), v(0)),
         ] {
-            let mut pending = Vec::new_in(alloc);
-            pending.push((x, y));
-            pending.push((y, x));
-            pending.push((dst, src));
+            let mut pending = with alloc = alloc {
+                guard_scratch(Vec::from_slice(&[(x, y), (y, x), (dst, src)]), alloc)
+            };
             let mut saves = 0;
             lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, 0, |d, _, _| {
                 if super::scratch_bit(d) != 0 {

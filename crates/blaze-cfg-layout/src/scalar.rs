@@ -1,10 +1,15 @@
 //! Scalar conversions and bounds-checked table access shared by layout and code generation.
 
 /// Round the quotient up without adding to a potentially maximal numerator.
+/// A zero divisor has no finite quotient and returns the size sentinel.
 #[inline]
 #[blaze::pure]
 pub const fn ceil_usize(n: usize, divisor: usize) -> usize {
-    n / divisor + (n % divisor != 0) as usize
+    match n.checked_div(divisor) {
+        Some(q) if n % divisor != 0 => q + 1,
+        Some(q) => q,
+        None => usize::MAX,
+    }
 }
 
 // Index and sentinel conversions keep the destination maximum on overflow.
@@ -32,8 +37,8 @@ pub fn u32_of(v: usize) -> Option<u32> {
 
 #[inline]
 pub const fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 #[inline]
