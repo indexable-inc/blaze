@@ -16,7 +16,7 @@ struct Token<'s> {
 }
 
 #[blaze::pure]
-fn tokens(src: &str) -> impl Iterator<Item = Token<'_>> + Clone {
+fn tokens(src: &str, docs_only: bool) -> impl Iterator<Item = Token<'_>> + Clone {
     let mut rest = src;
     let mut line = 1u32;
     core::iter::from_fn(move || loop {
@@ -39,14 +39,33 @@ fn tokens(src: &str) -> impl Iterator<Item = Token<'_>> + Clone {
         } else {
             rest.get(first.len_utf8()..)?
         };
-        let text = before.get(..before.len() - rest.len())?;
-        if skip.is_none() {
-            return Some(Token { text, start: src.len() - before.len(), line });
-        }
-        for _ in text.match_indices('\n') {
-            line = line.saturating_add(1);
+        let text = before.get(..before.len().checked_sub(rest.len())?)?;
+        let start = src.len().checked_sub(before.len())?;
+        if docs_only {
+            if let Some(doc) = text.strip_prefix("//!") {
+                // Preserve standalone doc lines only. Each prefix scan stops
+                // at the previous newline, and a line has at most one //.
+                let prefix = src.get(..start)?.rsplit('\n').next()?;
+                if prefix.trim().is_empty() {
+                    return Some(Token { text: doc.trim(), start, line });
+                }
+            }
+        } else if skip.is_none() {
+            return Some(Token { text, start, line });
+        } else {
+            for _ in text.match_indices('\n') {
+                line = line.saturating_add(1);
+            }
         }
     })
+}
+
+/// Share literal and comment boundaries with declaration scanning. A raw
+/// string or nested block comment can contain entire lines starting in //!.
+#[blaze::pure]
+pub(crate) fn inner_docs(src: &str) -> impl Iterator<Item = &str> {
+    let input = if src.contains("//!") { src } else { "" };
+    tokens(input, true).map(|token| token.text)
 }
 
 // Return the unconsumed suffix. Every successful branch advances at least
@@ -72,7 +91,7 @@ fn opaque(s: &str) -> Option<&str> {
         let mut depth = 1usize;
         while depth != 0 {
             if let Some(tail) = body.strip_prefix("/*") {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 body = tail;
             } else if let Some(tail) = body.strip_prefix("*/") {
                 depth -= 1;
@@ -105,7 +124,7 @@ fn opaque(s: &str) -> Option<&str> {
     if delimiter == '\'' {
         let mut look = chars.clone();
         let first = look.next()?;
-        if (first == '_' || is_xid_start(first)) && look.next() != Some('\'') {
+        if !s.starts_with("b'") && (first == '_' || is_xid_start(first)) && look.next() != Some('\'') {
             return None;
         }
     } else if delimiter != '"' {
@@ -163,7 +182,7 @@ fn interpolated(mut body: &str) -> &str {
             body = tail.trim_start_matches(is_xid_continue);
         } else {
             if c == '{' {
-                *depth += 1;
+                *depth = depth.saturating_add(1);
             } else if c == '}' {
                 *depth -= 1;
             }
@@ -184,7 +203,7 @@ pub(crate) fn index_source<'a>(
 ) {
     with alloc = alloc {
         let mut words = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
-        let mut stream = tokens(src);
+        let mut stream = tokens(src, false);
         let mut previous = "";
         let mut header_end = 0;
         while let Some(token) = stream.next() {

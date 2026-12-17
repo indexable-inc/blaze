@@ -903,3 +903,91 @@ fn extreme_fusion_keeps_finite_scores_and_stable_id_ties_after_upsert() {
     }
     response.drop_with(output);
 }
+
+#[test]
+fn cochange_group_counts_each_peer_once() {
+    let mut graph = EntityGraph::new_in(heap());
+    graph.add_cochange_group(&[DocId(2), DocId(1), DocId(1), DocId(0)], 1.0);
+    let mut reference = EntityGraph::new_in(heap());
+    reference.add_cochange_group(&[DocId(0), DocId(1), DocId(2)], 1.0);
+    assert_eq!(graph.edges(), reference.edges());
+    assert_eq!(graph.edge_count(), 6);
+}
+
+#[test]
+fn parallel_edges_preserve_small_contributions_and_dangling_mass() {
+    let mut graph = EntityGraph::new_in(heap());
+    let edge = Edge { src: DocId(0), dst: DocId(1), kind: EdgeKind::Link, weight: 1.0 };
+    for weight in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        graph.add_edge(Edge { weight, ..edge });
+    }
+    graph.add_edge(Edge { dst: DocId(0), ..edge });
+    assert_eq!(graph.edge_count(), 0);
+    assert_eq!(graph.compute_pagerank(1, f32::NAN, 10, 0.0).as_slice(), &[1.0]);
+
+    graph.add_edge(edge);
+    for _ in 0..1024 {
+        graph.add_edge(Edge { weight: 1.0 / 67_108_864.0, ..edge });
+    }
+    // Two dangling documents redistribute 2/3 of the initial mass evenly.
+    // At d = 0.75 the normalized base is 0.75, with another 0.75 at doc 1.
+    let first = graph.compute_pagerank(3, 0.75, 1, 0.0);
+    assert_eq!(first.len(), 3);
+    for (&rank, target) in first.iter().zip([0.75, 1.5, 0.75]) {
+        assert!(blaze_math::absf(rank - target) < 1e-6);
+    }
+    let mut reference = EntityGraph::new_in(heap());
+    reference.add_edge(edge);
+    for damping in [f32::MAX, -1.0, f32::NAN, 0.85] {
+        let ranks = graph.compute_pagerank(3, damping, 50, 0.0);
+        let expected = reference.compute_pagerank(3, damping, 50, 0.0);
+        assert_eq!(ranks.len(), 3);
+        assert_eq!(expected.len(), 3);
+        for (&rank, &target) in ranks.iter().zip(expected.iter()) {
+            assert!(blaze_math::absf(rank - target) < 1e-6);
+        }
+        assert!(ranks.iter().all(|r| r.is_finite() && *r >= 0.0));
+    }
+}
+
+#[test]
+fn repeated_multiscript_queries_keep_stable_scores_and_offsets() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let text = "café שלום \u{30000}中";
+    assert!(engine.upsert_doc(DocInput {
+        uri: "unicode", namespace: "test", kind: DocKind::Note, updated_ms: 0,
+        fields: &[
+            FieldSlice::new(FieldKind::Body, text),
+            FieldSlice::new(FieldKind::Title, "café"),
+        ],
+    }).is_ok());
+    let mut repeated = String::new_in(a);
+    for _ in 0..1024 {
+        repeated.push_str("\u{30000}中 שלום cafe\u{301} 🦀\u{10ffff} ");
+    }
+    let expected = engine.search(a, &SearchQuery::simple(text, 0));
+    let actual = engine.search(a, &SearchQuery::simple(repeated.as_str(), 0));
+    assert_eq!(actual.total_matched, 1);
+    assert_eq!(actual.hits.len(), 1);
+    for hit in actual.hits.iter() {
+        assert_eq!(hit.matched_terms.len(), 3);
+        assert_eq!(Some(hit.score), expected.hits.first().map(|h| h.score));
+    }
+    assert_eq!(query_signature(text), query_signature(repeated.as_str()));
+    let mut han_span = None;
+    for_each_token(text, |token, start, end, script| {
+        if script == ScriptKind::Han {
+            assert!(han_span.is_none());
+            assert_eq!(text.get(start..end), Some(token));
+            han_span = Some((start, end));
+        }
+    });
+    assert_eq!(han_span, Some(("café שלום ".len(), text.len())));
+    assert_eq!(ScriptKind::classify_char('\u{31350}'), ScriptKind::Han);
+    actual.drop_with(a);
+    expected.drop_with(a);
+    let empty = engine.search(a, &SearchQuery::simple(" \t\n\u{3000}", 0));
+    assert_eq!(empty.total_matched, 0);
+    empty.drop_with(a);
+}

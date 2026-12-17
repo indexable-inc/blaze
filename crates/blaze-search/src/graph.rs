@@ -15,7 +15,11 @@ pub const MAX_COCHANGE_GROUP: usize = 32;
 
 // The dense rank, next, teleport and outgoing-weight arrays share a 256 MiB budget.
 const MAX_RANK_DOCS: usize = (256 * 1024 * 1024)
-    / (2 * core::mem::size_of::<f32>() + 2 * core::mem::size_of::<f64>());
+    / (core::mem::size_of::<f32>() + 3 * core::mem::size_of::<f64>());
+
+// Even at d = 0.999, the initial error contracts to less than 1e-28
+// after this many steps. A roundoff cycle must not run forever.
+const MAX_RANK_ITERS: usize = 65_536;
 
 /// Log-compressed authority contribution `ln(1 + max(0, pagerank))` for ranking fusion.
 #[inline]
@@ -103,7 +107,12 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             return;
         }
         let capped = docs.get(..docs.len().min(self.max_cochange_group)).unwrap_or(&[]);
-        let n = capped.len();
+        let storage = Erased::new(&self.alloc);
+        let mut peers_in_group = LinearGuard::new(cap::Vec::<DocId>::new(), |v| v.drop_with(storage.handle()));
+        with alloc = storage.handle() { peers_in_group.extend_from_slice(capped); }
+        peers_in_group.as_mut_slice().sort_unstable();
+        peers_in_group.dedup();
+        let n = peers_in_group.len();
         if n < 2 {
             return;
         }
@@ -114,14 +123,11 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             return;
         }
         self.authority_doc_count = None;
-        let storage = Erased::new(&self.alloc);
-        for (i, &src) in capped.iter().enumerate() {
-            for &dst in capped.iter().skip(i + 1) {
-                if src != dst {
-                    let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
-                    with alloc = storage.handle() {
-                        self.edges.extend_from_slice(&[edge, Edge { src: dst, dst: src, ..edge }]);
-                    }
+        for (i, &src) in peers_in_group.iter().enumerate() {
+            for &dst in peers_in_group.iter().skip(i + 1) {
+                let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
+                with alloc = storage.handle() {
+                    self.edges.extend_from_slice(&[edge, Edge { src: dst, dst: src, ..edge }]);
                 }
             }
         }
@@ -241,19 +247,15 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         }
 
         result.fill(narrow(inv_n));
-        let mut scratch = LinearGuard::new(
-            BrandedVec::from_elem_in(cx, 0.0f32, doc_count),
+        // Round once per destination. Rounding after every parallel edge can
+        // lose the entire contribution of a large group of light edges.
+        let mut next = LinearGuard::new(
+            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
             |v| v.drop_with(cx),
         );
-        let mut in_scratch = false;
-        for _ in 0..max_iters {
-            let (rank, next) = if in_scratch {
-                (scratch.as_slice(), &mut *result)
-            } else {
-                (&*result, scratch.as_mut_slice())
-            };
+        for _ in 0..max_iters.min(MAX_RANK_ITERS) {
             let mut dangling_mass = 0.0f64;
-            for (&r, &os) in rank.iter().zip(out_sum.iter()) {
+            for (&r, &os) in result.iter().zip(out_sum.iter()) {
                 if os <= 0.0 {
                     dangling_mass += f64::from(r);
                 }
@@ -261,7 +263,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
 
             let base_scale = (1.0 - f64::from(d)) + f64::from(d) * dangling_mass;
             for (dst_slot, &tp) in next.iter_mut().zip(teleport.iter()) {
-                *dst_slot = narrow(base_scale * tp);
+                *dst_slot = base_scale * tp;
             }
 
             for edge in self.edges.iter() {
@@ -269,38 +271,32 @@ impl<A: Allocator + Clone> EntityGraph<A> {
                 let t = edge.dst.index();
                 if s < doc_count && t < doc_count && s != t && edge.weight.is_finite() && edge.weight > 0.0 {
                     let os = out_sum.get(s).copied().unwrap_or(0.0);
-                    let src_rank = rank.get(s).copied().unwrap_or(0.0);
+                    let src_rank = result.get(s).copied().unwrap_or(0.0);
                     if os > 0.0 {
                         if let Some(dst_slot) = next.get_mut(t) {
-                            *dst_slot += d * src_rank * narrow(f64::from(edge.weight) / os);
+                            *dst_slot += f64::from(d) * f64::from(src_rank) * (f64::from(edge.weight) / os);
                         }
                     }
                 }
             }
 
             let mut diff = 0.0f64;
-            for (&old, &new_val) in rank.iter().zip(next.iter()) {
-                diff += blaze_math::abs(f64::from(new_val) - f64::from(old));
+            for (slot, &new_val) in result.iter_mut().zip(next.iter()) {
+                let rounded = narrow(new_val);
+                diff += blaze_math::abs(f64::from(rounded) - f64::from(*slot));
+                *slot = rounded;
             }
-            in_scratch = !in_scratch;
             if diff < f64::from(tol) {
                 break;
             }
         }
 
         // Normalize so mean authority across all documents equals 1.0.
-        let final_ranks = if in_scratch { scratch.as_slice() } else { &*result };
-        let total_mass: f64 = final_ranks.iter().map(|&v| f64::from(v)).sum();
+        let total_mass: f64 = result.iter().map(|&v| f64::from(v)).sum();
         if total_mass > 0.0 {
             let scale = n / total_mass;
-            if in_scratch {
-                for (slot, &rank) in result.iter_mut().zip(scratch.iter()) {
-                    *slot = narrow(f64::from(rank) * scale);
-                }
-            } else {
-                for slot in result.iter_mut() {
-                    *slot = narrow(f64::from(*slot) * scale);
-                }
+            for slot in result.iter_mut() {
+                *slot = narrow(f64::from(*slot) * scale);
             }
         } else {
             result.fill(1.0);

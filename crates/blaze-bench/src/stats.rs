@@ -246,9 +246,21 @@ pub struct UnpairedStats {
 }
 
 /// Converts a log-ratio `d = ln(candidate / baseline)` to speedup % `(1 - exp(d)) * 100`.
+/// Saturates unrepresentable slowdowns. NaN remains undefined.
 #[inline]
 pub fn log_ratio_to_speedup_pct(log_ratio: f64) -> f64 {
-    (1.0 - exp(log_ratio)) * 100.0
+    if log_ratio.is_nan() {
+        return f64::NAN;
+    }
+    // Avoid cancellation when exp(d) rounds to unity.
+    if fabs(log_ratio) < 1.0e-8 {
+        return -100.0 * log_ratio * (1.0 + 0.5 * log_ratio);
+    }
+    let ratio = exp(log_ratio);
+    if ratio >= f64::MAX / 100.0 {
+        return -f64::MAX;
+    }
+    (1.0 - ratio) * 100.0
 }
 
 /// Converts a speedup threshold in basis points (`bps > 0` means faster) into the corresponding
@@ -400,6 +412,8 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
     let mut w_plus = 0.0f64;
     let mut w_minus = 0.0f64;
     let mut tie_correction = 0.0f64;
+    // Twice the mid-rank is integral even for an even-sized tie group.
+    let mut doubled_ranks = [0usize; 16];
     let mut idx = 0usize;
     let mut ranks = values.iter().peekable();
     while let Some(&d) = ranks.next() {
@@ -409,7 +423,11 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
             positives += usize::from(tied > 0.0);
             end += 1;
         }
-        let avg_rank = 0.5 * usize_to_f64(idx + 1 + end);
+        let doubled = idx + 1 + end;
+        if let Some(group) = doubled_ranks.get_mut(idx..end) {
+            group.fill(doubled);
+        }
+        let avg_rank = 0.5 * usize_to_f64(doubled);
         let tie_len = end - idx;
         if tie_len > 1 {
             let t = usize_to_f64(tie_len);
@@ -443,37 +461,34 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
         0.0
     };
     let z_score = corrected / sd;
-    // Use exact signed-rank permutation distribution for small untied samples (`n <= 16`) so
-    // small-sample p-values are exact (e.g. n=4 all-positive => p = 0.125, never anti-conservative).
-    let two_sided_p = if non_zero_n <= 16 && tie_correction == 0.0 {
-        exact_wilcoxon_two_sided_p(non_zero_n, w_plus.min(w_minus))
+    let two_sided_p = if let Some(ranks) = doubled_ranks.get(..non_zero_n) {
+        exact_wilcoxon_two_sided_p(ranks, 2.0 * w_plus.min(w_minus))
     } else {
         normal_two_sided_p(z_score)
     };
     WilcoxonResult { w_plus, w_minus, non_zero_n, z_score, two_sided_p }
 }
 
-/// Exact two-sided Wilcoxon signed-rank p-value for untied `n <= 16` via subset-sum DP.
-fn exact_wilcoxon_two_sided_p(n: usize, w_min: f64) -> f64 {
-    const MAX_EXACT_SUM: usize = 16 * 17 / 2; // 136
+/// Exact sign permutation distribution for up to 16 observations, including ties.
+fn exact_wilcoxon_two_sided_p(doubled_ranks: &[usize], doubled_min: f64) -> f64 {
+    const MAX_EXACT_SUM: usize = 16 * 17;
     let mut ways = [0u64; MAX_EXACT_SUM + 1];
     let [initial, ..] = &mut ways;
     *initial = 1;
-    for r in 1..=n {
+    for &r in doubled_ranks {
         let previous = ways;
-        let active = r * (r + 1) / 2 + 1;
-        for (sum, addend) in ways.iter_mut().take(active).skip(r).zip(previous.iter()) {
+        for (sum, addend) in ways.iter_mut().skip(r).zip(previous.iter()) {
             *sum = sum.saturating_add(*addend);
         }
     }
     let mut tail = 0u64;
     for (sum, &count) in ways.iter().enumerate() {
-        if usize_to_f64(sum) > w_min {
+        if usize_to_f64(sum) > doubled_min {
             break;
         }
         tail += count;
     }
-    let total = 1u64 << n;
+    let total = 1u64 << doubled_ranks.len();
     (2.0 * u64_to_f64(tail) / u64_to_f64(total)).clamp(0.0, 1.0)
 }
 
@@ -630,7 +645,15 @@ pub fn analyze_paired_scaled(
         let b = u64_to_f64(s.candidate_ns);
         *base = a / batch_f;
         *cand = b / batch_f;
-        *diff = ln(b / a);
+        // Form the integer delta before conversion. Neighboring u64 timings
+        // can become the same double, incorrectly dropping a signed rank.
+        let relative = u64_to_f64(s.candidate_ns.abs_diff(s.baseline_ns)) / a;
+        *diff = if relative < 1.0e-8 {
+            let x = if s.candidate_ns < s.baseline_ns { -relative } else { relative };
+            x * (1.0 - 0.5 * x)
+        } else {
+            ln(b / a)
+        };
     }
 
     // Sort baseline & candidate per-iteration distributions for medians/MAD/IQR.
@@ -703,16 +726,25 @@ pub fn analyze_paired(
 
 /// Reuse the sorted timing buffer after quantiles. A shared reference keeps small
 /// differences near zero, and sorted accumulation makes permutations identical.
-fn centered_log_moments(values: &mut [f64], reference: f64) -> (f64, f64) {
+fn centered_log_moments(values: &mut [f64], reference: f64, offset: f64) -> (f64, f64) {
     let mut mean = 0.0;
     for (i, value) in values.iter_mut().enumerate() {
-        *value = ln(*value / reference);
+        *value = if offset > 0.0 {
+            let x = *value / offset;
+            x * (1.0 - 0.5 * x)
+        } else {
+            ln(*value / reference)
+        };
         mean += (*value - mean) / usize_to_f64(i + 1);
     }
     let mut sum_sq = 0.0;
     for &value in values.iter() {
         let deviation = value - mean;
         sum_sq += deviation * deviation;
+    }
+    // Restore the common log scale only after computing within-group variance.
+    if offset > 0.0 && offset != reference {
+        mean += ln(offset / reference);
     }
     (mean, sum_sq / usize_to_f64(values.len() - 1))
 }
@@ -739,32 +771,55 @@ pub fn analyze_unpaired(
         count: nb,
         max: MAX_PAIRS,
     })?;
+    // Timings clustered within 2^-27 of their minimum can lose all variance
+    // when individually rounded. Keep exact offsets until computing log1p.
+    let bounds = |values: &[u64], first: u64| {
+        values.iter().fold((first, first), |(low, high), &v| (low.min(v), high.max(v)))
+    };
+    let (min_a, max_a) = bounds(baseline_ns, first_a);
+    let (min_b, max_b) = bounds(candidate_ns, first_b);
+    let low = min_a.min(min_b);
+    // Prefer one origin for adjacent medians. Far-apart groups can still
+    // have sub-ULP dispersion independently.
+    let origin = |min: u64, max: u64| {
+        if max - low <= low >> 27 {
+            low
+        } else if max - min <= min >> 27 {
+            min
+        } else {
+            0
+        }
+    };
+    let origin_a = origin(min_a, max_a);
+    let origin_b = origin(min_b, max_b);
+    let offset_a = u64_to_f64(origin_a);
+    let offset_b = u64_to_f64(origin_b);
     for (index, (slot, &ns)) in a_vals.iter_mut().zip(baseline_ns).enumerate() {
         if ns == 0 {
             return Err(StatsError::ZeroDuration { index, baseline_ns: 0, candidate_ns: 1 });
         }
-        *slot = u64_to_f64(ns);
+        *slot = u64_to_f64(ns - origin_a);
     }
     for (index, (slot, &ns)) in b_vals.iter_mut().zip(candidate_ns).enumerate() {
         if ns == 0 {
             return Err(StatsError::ZeroDuration { index, baseline_ns: 1, candidate_ns: 0 });
         }
-        *slot = u64_to_f64(ns);
+        *slot = u64_to_f64(ns - origin_b);
     }
 
     sort_f64(a_vals);
     sort_f64(b_vals);
-    let baseline_median_ns = median_sorted(a_vals);
-    let candidate_median_ns = median_sorted(b_vals);
+    let a_mid = median_sorted(a_vals);
+    let b_mid = median_sorted(b_vals);
+    let baseline_median_ns = offset_a + a_mid;
+    let candidate_median_ns = offset_b + b_mid;
     let baseline_iqr_ns =
         (quantile_sorted(a_vals, 0.75) - quantile_sorted(a_vals, 0.25)).max(0.0);
     let candidate_iqr_ns =
         (quantile_sorted(b_vals, 0.75) - quantile_sorted(b_vals, 0.25)).max(0.0);
     let (welch_t, two_sided_p) = if na < 2 || nb < 2 {
         (0.0, 1.0)
-    } else if baseline_ns.iter().all(|&x| x == first_a)
-        && candidate_ns.iter().all(|&x| x == first_b)
-    {
+    } else if min_a == max_a && min_b == max_b {
         // Adjacent u64 timings can round to the same f64.
         match first_b.cmp(&first_a) {
             core::cmp::Ordering::Greater => (f64::MAX, 0.0),
@@ -772,11 +827,9 @@ pub fn analyze_unpaired(
             core::cmp::Ordering::Equal => (0.0, 1.0),
         }
     } else {
-        let &min_a = a_vals.first().ok_or(StatsError::EmptySamples)?;
-        let &min_b = b_vals.first().ok_or(StatsError::EmptySamples)?;
-        let reference = min_a.min(min_b);
-        let (mean_a, var_a) = centered_log_moments(a_vals, reference);
-        let (mean_b, var_b) = centered_log_moments(b_vals, reference);
+        let reference = u64_to_f64(low);
+        let (mean_a, var_a) = centered_log_moments(a_vals, reference, offset_a);
+        let (mean_b, var_b) = centered_log_moments(b_vals, reference, offset_b);
         let se = sqrt(var_a / usize_to_f64(na) + var_b / usize_to_f64(nb));
         if mean_a == mean_b {
             (0.0, 1.0)
@@ -789,11 +842,12 @@ pub fn analyze_unpaired(
             (-f64::MAX, 0.0)
         }
     };
-    let speedup_pct = if baseline_median_ns > 0.0 {
-        (1.0 - candidate_median_ns / baseline_median_ns) * 100.0
+    let delta = if origin_a == origin_b {
+        a_mid - b_mid
     } else {
-        0.0
+        baseline_median_ns - candidate_median_ns
     };
+    let speedup_pct = delta / baseline_median_ns * 100.0;
 
     Ok(UnpairedStats {
         baseline_median_ns,

@@ -20,7 +20,7 @@
 use core::fmt;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use blaze_toml::Item;
 /// The cause in a config parse error, including transient allocator refusals.
 pub use blaze_toml::What as ParseFailure;
@@ -116,10 +116,10 @@ pub struct NamedDesc {
 }
 
 impl NamedDesc {
-    fn new(name: &str, desc: &str) -> Self using alloc: Alloc<'_> {
-        let name = LinearGuard::new(String::from_str(name), |s| s.drop_with(alloc));
-        let desc = String::from_str(desc);
-        Self { name: LinearGuard::dismiss(name), desc }
+    fn new(name: &str, desc: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let name = LinearGuard::new(String::try_from_str(name)?, |s| s.drop_with(alloc));
+        let desc = String::try_from_str(desc)?;
+        Ok(Self { name: LinearGuard::dismiss(name), desc })
     }
 }
 
@@ -168,8 +168,8 @@ pub struct RejectedValue<'a> {
 }
 
 impl<'a> RejectedValue<'a> {
-    fn new(value: &str) -> Self using alloc: Alloc<'a> {
-        Self { text: String::from_str(value), alloc }
+    fn new(value: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        Ok(Self { text: String::try_from_str(value)?, alloc })
     }
 
     pub fn as_str(&self) -> &str {
@@ -361,19 +361,25 @@ impl<'a> UserConfig<'a> {
     pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Result<Self, blaze_toml::Error> {
         // Read typed nodes in place. Lowering the whole document to a data map
         // duplicates ignored subtrees and turns datetimes into command strings.
-        blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+        // Match the shell's 4 MiB read budget and bound dense arrays independently.
+        let limits = blaze_toml::Limits {
+            most_bytes: 4 << 20,
+            most_nodes: 1 << 16,
+            ..blaze_toml::Limits::SHIPPED
+        };
+        blaze_toml::Document::with_parsed(toml_src, limits, alloc, |doc| {
             with alloc = alloc {
                 Self::parse(doc.root())
             }
-        })
+        })?.map_err(|cause| blaze_toml::Error { at: 0, what: ParseFailure::Memory(cause) })
     }
 
-    fn parse(root: Item<'_, '_, '_>) -> Self using alloc: Alloc<'a> {
+    fn parse(root: Item<'_, '_, '_>) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         let mut cfg = Self::empty_in(alloc);
         for v in root.children() {
             match v.key() {
                 "host" => {
-                    if let Some(rule) = parse_symbol_rule(v) {
+                    if let Some(rule) = parse_symbol_rule(v)? {
                         replace_linear(&mut cfg.host, rule).drop_with(alloc);
                     }
                 }
@@ -381,10 +387,13 @@ impl<'a> UserConfig<'a> {
                     let hosts = v.key() == "hosts";
                     let rules = if hosts { &mut cfg.hosts } else { &mut cfg.projects };
                     for entry in v.children() {
-                        if let Some(rule) = parse_symbol_rule(entry) {
+                        if !rule_key(entry.key()) {
+                            continue;
+                        }
+                        if let Some(rule) = parse_symbol_rule(entry)? {
                             let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
-                            rules.reserve(1);
-                            let mut key = String::from_str(entry.key());
+                            rules.try_reserve(1)?;
+                            let mut key = String::try_from_str(entry.key())?;
                             if hosts {
                                 key.as_mut_str().make_ascii_lowercase();
                             }
@@ -397,9 +406,9 @@ impl<'a> UserConfig<'a> {
                         if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
                             let key = entry.key().trim();
                             let value = text.trim();
-                            if single_line(entry.key()) && !key.is_empty() && !value.is_empty() {
-                                cfg.abbreviations.entries.reserve(1);
-                                cfg.abbreviations.entries.push(NamedDesc::new(key, value));
+                            if rule_key(entry.key()) && !value.is_empty() {
+                                cfg.abbreviations.entries.try_reserve(1)?;
+                                cfg.abbreviations.entries.push(NamedDesc::new(key, value)?);
                             }
                         }
                     }
@@ -422,17 +431,17 @@ impl<'a> UserConfig<'a> {
                 }
                 "terminal" => {
                     if let Some(value) = v.get("alt_screen") {
-                        if let Some(t) = value.as_str() {
+                        if let Some(t) = value.as_str().filter(|s| single_line(s)) {
                             let placement = t.trim();
                             if placement == "pane" {
                                 cfg.alt_screen = AltScreenPlacement::Pane;
                             } else if placement == "inline" {
                                 cfg.alt_screen = AltScreenPlacement::Inline;
                             } else {
-                                cfg.alt_screen_rejected = Some(RejectedValue::new(t));
+                                cfg.alt_screen_rejected = Some(RejectedValue::new(t)?);
                             }
                         } else {
-                            cfg.alt_screen_rejected = Some(RejectedValue::new("<not a string>"));
+                            cfg.alt_screen_rejected = Some(RejectedValue::new("<expected a single-line string>")?);
                         }
                     }
                 }
@@ -440,22 +449,21 @@ impl<'a> UserConfig<'a> {
                     if let Some(value) = v.get("capture_deadline_secs") {
                         // The host adds this duration to a monotonic instant after spawning
                         // the child. Keep headroom even on signed nanosecond clocks.
-                        if let Some(n) = value.as_integer()
-                            && let Ok(seconds) = u32::try_from(n)
-                            && seconds != 0
-                        {
+                        let seconds = value.as_integer().map(u32::try_from);
+                        if let Some(Ok(seconds @ 1..)) = seconds {
                             cfg.external_capture_deadline_secs = u64::from(seconds);
                         } else {
-                            let bad = value.as_str().unwrap_or("<expected whole seconds in 1..=4294967295>");
-                            cfg.external_capture_deadline_rejected = Some(RejectedValue::new(bad));
+                            let bad = value.as_str().filter(|s| single_line(s))
+                                .unwrap_or("<expected whole seconds in 1..=4294967295>");
+                            cfg.external_capture_deadline_rejected = Some(RejectedValue::new(bad)?);
                         }
                     }
                 }
                 "completions" if v.is_table() => {
                     for entry in v.children() {
-                        if let Some(spec) = parse_completion_override(entry) {
+                        if let Some(spec) = parse_completion_override(entry)? {
                             let spec = LinearGuard::new(spec, |s| s.drop_with(alloc));
-                            cfg.completions.reserve(1);
+                            cfg.completions.try_reserve(1)?;
                             cfg.completions.push(LinearGuard::dismiss(spec));
                         }
                     }
@@ -463,18 +471,23 @@ impl<'a> UserConfig<'a> {
                 _ => {}
             }
         }
-        cfg
+        Ok(cfg)
     }
 
     /// Resolve the effective symbol and label override for `(hostname, is_remote)`.
     pub fn resolve_host(&self, hostname: &str, is_remote: bool) -> Option<&SymbolRule> {
         let short = hostname.split('.').next().unwrap_or(hostname);
+        let mut fallback = None;
         for (hk, rule) in self.hosts.iter() {
-            if hk.as_str().eq_ignore_ascii_case(hostname)
-                || hk.as_str().eq_ignore_ascii_case(short)
-            {
+            if hk.as_str().eq_ignore_ascii_case(hostname) {
                 return Some(rule);
             }
+            if fallback.is_none() && hk.as_str().eq_ignore_ascii_case(short) {
+                fallback = Some(rule);
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
         }
         if !is_remote && (self.host.symbol.is_some() || self.host.label.is_some()) {
             return Some(&self.host);
@@ -505,7 +518,7 @@ impl<'a> UserConfig<'a> {
                 continue;
             }
             if let Some(matched_len) = match_path_prefix(norm_cwd, key, home_trim) {
-                let score = matched_len + 100;
+                let score = matched_len.saturating_add(100);
                 if best.map_or(true, |(s, _)| score > s) {
                     best = Some((score, rule));
                 }
@@ -527,7 +540,12 @@ pub fn single_line(text: &str) -> bool {
     !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Option<SymbolRule> using alloc: Alloc<'_> {
+// Bound each name copied into the prompt or editor, including project paths.
+fn rule_key(key: &str) -> bool {
+    key.len() <= 4096 && single_line(key) && !key.trim().is_empty()
+}
+
+fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Result<Option<SymbolRule>, AllocFailure> using alloc: Alloc<'_> {
     // Resolve aliases before allocating so the last matching value wins.
     let mut symbol = v.as_str().filter(|s| single_line(s)).map(str::trim).filter(|s| !s.is_empty());
     let mut label = None;
@@ -543,21 +561,21 @@ fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Option<SymbolRule> using alloc: All
         }
     }
     if symbol.is_none() && label.is_none() {
-        return None;
+        return Ok(None);
     }
     let mut rule = LinearGuard::new(SymbolRule::empty(), |r| r.drop_with(alloc));
     if let Some(s) = symbol {
-        replace_linear(&mut rule.symbol, Some(String::from_str(s))).drop_with(alloc);
+        replace_linear(&mut rule.symbol, Some(String::try_from_str(s)?)).drop_with(alloc);
     }
     if let Some(s) = label {
-        replace_linear(&mut rule.label, Some(String::from_str(s))).drop_with(alloc);
+        replace_linear(&mut rule.label, Some(String::try_from_str(s)?)).drop_with(alloc);
     }
-    Some(LinearGuard::dismiss(rule))
+    Ok(Some(LinearGuard::dismiss(rule)))
 }
 
-fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverride> using alloc: Alloc<'_> {
-    if !v.is_table() || !single_line(v.key()) || v.key().trim().is_empty() {
-        return None;
+fn parse_completion_override(v: Item<'_, '_, '_>) -> Result<Option<CompletionSpecOverride>, AllocFailure> using alloc: Alloc<'_> {
+    if !v.is_table() || !rule_key(v.key()) {
+        return Ok(None);
     }
     let mut spec = LinearGuard::new(
         CompletionSpecOverride {
@@ -582,21 +600,21 @@ fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverri
             if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
                 // The editor inserts these names verbatim as a single shell word.
                 let name = entry.key().trim();
-                if name.is_empty() || !single_line(entry.key()) || !name.chars().all(|c| {
+                if !rule_key(entry.key()) || !name.chars().all(|c| {
                     c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '=' | '/' | '@' | '%')
                 }) {
                     continue;
                 }
-                target.reserve(1);
-                target.push(NamedDesc::new(name, text.trim()));
+                target.try_reserve(1)?;
+                target.push(NamedDesc::new(name, text.trim())?);
             }
         }
     }
     if spec.flags.is_empty() && spec.subcommands.is_empty() {
-        return None;
+        return Ok(None);
     }
-    spec.command.push_str(v.key().trim());
-    Some(LinearGuard::dismiss(spec))
+    spec.command.try_push_str(v.key().trim())?;
+    Ok(Some(LinearGuard::dismiss(spec)))
 }
 
 fn trim_trailing_slash(p: &str) -> &str {
@@ -716,6 +734,78 @@ mod tests {
             })
         );
         counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn owned_rule_refusals_release_partial_config() {
+        let events = blaze_own::testing::every_failure(&test_alloc(), |allocator| {
+            let erased = blaze_own::Erased::new(allocator);
+            let result = UserConfig::parse_in(
+                "[hosts.one]\nsymbol='s'\nlabel='l'\n[abbreviations]\na='b'\n[completions.c.flags]\nf='flag'\n[terminal]\nalt_screen='bad'\n",
+                erased.handle(),
+            );
+            match result {
+                Ok(cfg) => {
+                    let host = cfg.resolve_host("one", true);
+                    assert_eq!(host.and_then(SymbolRule::symbol_str), Some("s"));
+                    assert_eq!(host.and_then(SymbolRule::label_str), Some("l"));
+                    assert_eq!(cfg.abbreviations.iter().count(), 1);
+                    assert!(cfg.completion_override("c").is_some());
+                    assert_eq!(cfg.alt_screen_rejected.as_ref().map(RejectedValue::as_str), Some("bad"));
+                    Ok(())
+                }
+                Err(error) => {
+                    assert!(matches!(error.what, ParseFailure::Memory(AllocFailure::Refused { .. })));
+                    Err(error)
+                }
+            }
+        });
+        assert!(matches!(events, Ok(1..)), "{events:?}");
+    }
+
+    #[test]
+    fn rule_key_limit_counts_utf8_bytes() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut key = String::new();
+            for _ in 0..1024 {
+                key.push_str("👋");
+            }
+            assert!(rule_key(key.as_str()));
+            key.push_str("a");
+            assert!(!rule_key(key.as_str()));
+            key.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn duplicate_and_deep_toml_fail_before_projection() {
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        assert!(matches!(
+            UserConfig::parse_in("[hosts]\na='x'\na='y'", erased.handle()),
+            Err(blaze_toml::Error { what: ParseFailure::Duplicate { .. }, .. })
+        ));
+        assert!(matches!(
+            UserConfig::parse_in("a=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[", erased.handle()),
+            Err(blaze_toml::Error { what: ParseFailure::TooDeep { .. }, .. })
+        ));
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn exact_host_beats_short_and_controls_are_rejected() -> Result<(), blaze_toml::Error> {
+        let cfg = UserConfig::parse_in(
+            "[hosts]\nnode='short'\n'node.test'='full'\n\"bad\\u0000\"='ignored'\n[projects]\n\"/a\\n\"='hidden'\n[terminal]\nalt_screen=\"inline\\n\"",
+            test_alloc(),
+        )?;
+        assert_eq!(cfg.resolve_host("NODE.TEST", true).and_then(SymbolRule::symbol_str), Some("full"));
+        assert_eq!(cfg.resolve_host("node.other", true).and_then(SymbolRule::symbol_str), Some("short"));
+        assert!(cfg.resolve_host("bad\0", true).is_none());
+        assert!(cfg.resolve_project("/a\n", "").is_none());
+        assert!(cfg.alt_screen_rejected.is_some());
+        assert_eq!(cfg.alt_screen, AltScreenPlacement::Pane);
         Ok(())
     }
 

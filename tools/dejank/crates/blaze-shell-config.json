@@ -83,6 +83,8 @@
     "H361 static audit. Configuration parsing and resolution contain no macro definitions, allow attributes or ignored let bindings. No source change needed.",
     "H392 Only blaze-shell and local fixtures call parse_in. They now handle its Result. Storage already uses cap vectors and strings. No blaze-std dependency.",
     "H414 static review confirmed cap strings and vectors, shell reload handling and no macro definitions, allow attributes or production casts. Added unrun tests for empty defaults, exact malformed-header diagnostics and allocator refusals during TOML parsing, including cleanup.",
-    "H446 edition_2026_11_ready=true (static review only). UserConfig owns private rules directly without Deref. Public abbreviations and rejected values retain their original allocators across swaps. Shell callers use iter and as_str."
+    "H446 edition_2026_11_ready=true (static review only). UserConfig owns private rules directly without Deref. Public abbreviations and rejected values retain their original allocators across swaps. Shell callers use iter and as_str.",
+    "H466 P2 (lib.rs). Bound TOML projection and propagate allocation refusal while building rules. Apply parser limits, validate rule keys and guard partially allocated strings and vectors. Prefer an exact hostname over a short-name match.",
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for allocation failures, duplicate and deeply nested TOML, control characters and host precedence. Public UserConfig accessors and fields remain compatible with blaze-shell."
   ]
 }

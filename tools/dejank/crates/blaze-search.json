@@ -163,6 +163,8 @@
     "H361 static audit. No macro definitions or allow attributes. Both discarded format results write primitive values and strings to a growable in-memory explanation buffer.",
     "H392 migrated response and personalized rank ownership and propagated explanation errors. Repository search found bfind callers of compute_pagerank, fold_text_in and encode_bsg1. Those outputs and the blaze-data, JSON and tab wire types retain allocators. No blaze-std dependency or production macros.",
     "H414 static review found no macro definitions, allow attributes or production casts. Search separates words at ->, |> and .match. No workspace callers outside blaze-search use upsert_doc or match IndexError. Added IndexError::Allocation. Kept allocator-bearing bfind and wire signatures. Tests await CI.",
-    "H446 edition_2026_11_ready=true (static review only). The engine and model already use blaze-2026.11. No source changes required."
+    "H446 edition_2026_11_ready=true (static review only). The engine and model already use blaze-2026.11. No source changes required.",
+    "H466 P2 (engine.rs, graph.rs, normalize.rs, tests.rs). Stabilize query scoring and PageRank when evidence repeats. Order branch terms before scoring, rank distinct external documents and canonicalize underflow ties. Deduplicate cochange peers, accumulate incoming rank in f64 and bound iterations.",
+    "H466 edition_2026_11_ready=true (static review only). Han tokenization now includes extensions G and H. Refresh indexes containing these characters. Added unrun tests for repeated peers, parallel edges, dangling mass, extreme damping and repeated multilingual queries."
   ]
 }

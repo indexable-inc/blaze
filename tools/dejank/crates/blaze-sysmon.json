@@ -84,6 +84,8 @@
     "H361 static audit. No macro definitions, allow attributes or ignored let bindings in the monitor core. Platform wait handling belongs to the shell driver.",
     "H392 audit only. Vectors and strings already use cap. The previous-process ABTreeMap supplies the allocator for shell-driven updates and teardown and preserves first-PID precedence via entry. No production unwraps, lossy map_err, trivial macros or blaze-std dependency.",
     "H414 static review found no macro definitions, allow attributes or production casts. Shell signatures are unchanged. Added unrun counting-allocator coverage for duplicate PID precedence, an empty snapshot and engine teardown.",
-    "H446 edition_2026_11_ready=true (static review only). Removed the unused test-only std import. Monitor behavior is unchanged."
+    "H446 edition_2026_11_ready=true (static review only). Removed the unused test-only std import. Monitor behavior is unchanged.",
+    "H466 P2 (lib.rs). Protect process baselines against stale samples and duplicate PIDs. Ignore nonadvancing timestamps, retain the first observation per PID and traverse rows in PID order to stabilize cycle breaks and aggregate totals.",
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for stale timestamps, reset and extreme counters, duplicate PIDs and cyclic parent links."
   ]
 }

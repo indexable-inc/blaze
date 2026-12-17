@@ -23,6 +23,7 @@
     "H361 static audit. No macro definitions or allow attributes. The only ignored binding is a documentation example explaining how a dropped need is diagnosed.",
     "H392 No source changes. Allocation-free Answer and Needed combinators already carry typed failures. No production panic, discarded map_err cause, trivial macro or blaze-std dependency.",
     "H414 confirmed this dependency-free crate carries query answers, with no source parser or allocator. Answer, Must and Needed retain must_use and Needed remains linear. Added coverage for and_then callback count and need propagation. No API changes. Tests await CI.",
-    "H446 edition_2026_11_ready=true (static review only). The query combinators already use blaze-2026.11. No source changes required."
+    "H446 edition_2026_11_ready=true (static review only). The query combinators already use blaze-2026.11. No source changes required.",
+    "H466 edition_2026_11_ready=true (static review only). Answer treats keys as opaque data. No production defect found. Added unrun tests for first-need precedence through 65,536 zip operations with duplicate keys and for preserving empty, escaped and Unicode keys through mapping and transposition."
   ]
 }

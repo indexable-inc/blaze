@@ -519,6 +519,7 @@ impl<'a> DropWith<Alloc<'a>> for FolderProcSummary {
 
 #[derive(Clone, Copy, Debug)]
 struct PrevProcCounters {
+    first_index: usize,
     start_time_secs: u64,
     cpu_time_ns: u64,
     gpu_time_ns: u64,
@@ -628,6 +629,8 @@ impl<'a> SysMonEngine<'a> {
     /// When `paused()` is `true`, snapshots are ignored except for the very first snapshot so the
     /// initial view is never blank.
     ///
+    /// Ignore repeated or stale timestamps so they cannot replace the delta baseline.
+    /// For duplicate PIDs the first observation supplies both counters and display data.
     /// Construct the snapshot with the same allocator used for this engine.
     pub fn ingest(&mut self, #[blaze::consumes] snap: RawSnapshot) {
         with alloc = self.owner.1 { self.owner.0.apply_snapshot(snap) }
@@ -808,9 +811,8 @@ impl<'a> SysMonEngine<'a> {
             };
         }
 
-        // Insert in reverse so the first occurrence wins for duplicate PIDs.
         let mut by_pid = BTreeMap::new();
-        for proc in state.computed_procs.iter().rev() {
+        for proc in state.computed_procs.iter() {
             by_pid.insert(proc.pid, proc);
         }
 
@@ -869,8 +871,7 @@ impl<'a> SysMonEngine<'a> {
             let via_descendant = !direct_match;
             let ancestors = lineage.iter().copied().take(count);
 
-            // Pane attribution starts at the first observation of this PID, even
-            // when a later duplicate names a different parent.
+            // Pane attribution includes the process itself.
             let mut shell_pane = None;
             if !pane_by_pid.is_empty() {
                 let mut cur = proc.pid;
@@ -894,8 +895,10 @@ impl<'a> SysMonEngine<'a> {
                 0
             };
             let parent_name = match by_pid.get(&proc.ppid) {
-                Some(parent) => String::from_str(parent.name.as_str()),
-                None => String::new(),
+                Some(parent) if proc.ppid != 0 && proc.ppid != proc.pid => {
+                    String::from_str(parent.name.as_str())
+                }
+                Some(_) | None => String::new(),
             };
 
             let mut origin_app_pos: Option<usize> = None;
@@ -1012,10 +1015,6 @@ impl<'a> SysMonEngine<'a> {
         pane_by_pid.drop_with(alloc);
         by_pid.drop_with(alloc);
 
-        // Slice sorting permutes the owners and never discards one.
-        fn sort_entries<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
-            rows.sort_unstable_by(compare);
-        }
         sort_entries(entries.as_mut_slice(), |a, b| {
             b.is_hot
                 .cmp(&a.is_hot)
@@ -1052,6 +1051,11 @@ impl<'a> SysMonEngine<'a> {
     }
 }
 
+// Slice sorting permutes the owners and never discards one.
+fn sort_entries<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
+    rows.sort_unstable_by(compare);
+}
+
 fn release_monitor(#[blaze::consumes] (state, alloc): (MonitorState, Alloc<'_>)) {
     state.prev_procs.drop_with(alloc);
     state.rows.drop_with_alloc_elems(alloc);
@@ -1066,15 +1070,18 @@ fn release_monitor(#[blaze::consumes] (state, alloc): (MonitorState, Alloc<'_>))
 impl MonitorState {
     fn apply_snapshot(&mut self, #[blaze::consumes] snap: RawSnapshot) using alloc: Alloc<'_> {
         let mut snap = LinearGuard::new(snap, |s| s.drop_with(alloc));
-        if self.paused && self.sample_count > 0 {
+        if (self.paused && self.sample_count > 0)
+            || self.prev_timestamp_ns.is_some_and(|prev| snap.timestamp_ns <= prev)
+        {
             return;
         }
 
         // Keep both owners guarded until all allocations for the new baseline
         // have succeeded. Reverse insertion makes the first PID win.
         let mut next_prev_procs = LinearGuard::new(BTreeMap::new(), |map| map.drop_with(alloc));
-        for proc in snap.processes.as_mut_slice().iter_mut().rev() {
+        for (first_index, proc) in snap.processes.as_mut_slice().iter_mut().enumerate().rev() {
             next_prev_procs.insert(proc.pid, PrevProcCounters {
+                first_index,
                 start_time_secs: proc.start_time_secs,
                 cpu_time_ns: proc.cpu_time_ns,
                 gpu_time_ns: proc.gpu_time_ns,
@@ -1088,7 +1095,7 @@ impl MonitorState {
                 }
             }
         }
-        let additional = snap.processes.len().saturating_sub(self.computed_procs.len());
+        let additional = next_prev_procs.len().saturating_sub(self.computed_procs.len());
         self.computed_procs.reserve(additional);
         let additional = snap.cores.len().saturating_sub(self.core_utils.len());
         self.core_utils.reserve(additional);
@@ -1133,7 +1140,14 @@ impl MonitorState {
         }
 
         let mut total_threads: u32 = 0;
+        let duplicates = next_prev_procs.len() != snap.processes.len();
         while let Some(proc) = snap.processes.pop() {
+            if duplicates && next_prev_procs.get(&proc.pid)
+                .is_some_and(|p| p.first_index != snap.processes.len())
+            {
+                proc.drop_with(alloc);
+                continue;
+            }
             total_threads = total_threads.saturating_add(proc.threads);
             // Zero means unknown. Distinct known start times prove PID reuse.
             let (cpu_pct, gpu_pct, disk_bps) = match self.prev_procs.get(&proc.pid) {
@@ -1143,16 +1157,17 @@ impl MonitorState {
                             || proc.start_time_secs == 0
                             || prev.start_time_secs == proc.start_time_secs) =>
                 {
-                    let d_cpu = proc.cpu_time_ns.saturating_sub(prev.cpu_time_ns);
-                    let d_gpu = proc.gpu_time_ns.saturating_sub(prev.gpu_time_ns);
+                    let range = 1u128 << 64;
+                    let d_cpu = tick_delta(proc.cpu_time_ns, prev.cpu_time_ns, range);
+                    let d_gpu = tick_delta(proc.gpu_time_ns, prev.gpu_time_ns, range);
                     // A reset in one direction must not cancel progress in the other.
-                    let reads = proc.disk_read_bytes.saturating_sub(prev.disk_read_bytes);
-                    let writes = proc.disk_write_bytes.saturating_sub(prev.disk_write_bytes);
-                    let d_disk = u128::from(reads) + u128::from(writes);
+                    let reads = tick_delta(proc.disk_read_bytes, prev.disk_read_bytes, range);
+                    let writes = tick_delta(proc.disk_write_bytes, prev.disk_write_bytes, range);
+                    let d_disk = reads + writes;
                     // dt_ns >= 1 bounds both percentages by u64::MAX * 100,
                     // well within finite f32 range even for multi-core usage.
-                    let cpu = counter_pct(u128::from(d_cpu), u128::from(dt_ns), f32::MAX);
-                    let gpu = counter_pct(u128::from(d_gpu), u128::from(dt_ns), f32::MAX);
+                    let cpu = counter_pct(d_cpu, u128::from(dt_ns), f32::MAX);
+                    let gpu = counter_pct(d_gpu, u128::from(dt_ns), f32::MAX);
                     let bps = u64::try_from((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
                         .unwrap_or(u64::MAX);
                     (cpu, gpu, bps)
@@ -1177,12 +1192,9 @@ impl MonitorState {
         }
 
         snap.processes.drop_with(alloc);
-        // Restore snapshot order for the tree and folder PID indexes.
-        let mut remaining = self.computed_procs.as_mut_slice();
-        while let [first, middle @ .., last] = remaining {
-            blaze_own::swap_linear(first, last);
-            remaining = middle;
-        }
+        // Canonical traversal makes cycle breaks and floating-point rollups
+        // independent of the host's process enumeration order.
+        sort_entries(self.computed_procs.as_mut_slice(), |a, b| a.pid.cmp(&b.pid));
         replace_linear(&mut self.prev_procs, LinearGuard::dismiss(next_prev_procs)).drop_with(alloc);
         self.prev_timestamp_ns = Some(snap.timestamp_ns);
         self.wall_time_secs = snap.wall_time_secs;
@@ -1300,9 +1312,9 @@ impl MonitorState {
         let query = self.filter.as_str();
         let filtering = !query.is_empty();
 
-        // 1. Map PID -> index (first occurrence wins if duplicates exist).
+        // 1. Map each unique PID to its index.
         let mut pid_to_idx = BTreeMap::new();
-        for (i, proc) in self.computed_procs.iter().enumerate().rev() {
+        for (i, proc) in self.computed_procs.iter().enumerate() {
             pid_to_idx.insert(proc.pid, i);
         }
 
@@ -2935,6 +2947,73 @@ mod tests {
         assert_eq!(helper.subtree_mem_bytes, 3_000);
         assert_eq!(helper.subtree_threads, 9);
         assert_eq!(helper.subtree_disk_bps, 1_750);
+    }
+
+    #[test]
+    fn stale_snapshots_preserve_wrapping_process_counters() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        let snapshot = |timestamp_ns, value, writes| with alloc = alloc {
+            let mut processes = Vec::new();
+            processes.push(make_proc(u32::MAX, 8, "orphan", "", value, value, 1, value, writes, 1));
+            RawSnapshot {
+                timestamp_ns,
+                wall_time_secs: 0,
+                cores: Vec::new(),
+                mem: RawMemSample::default(),
+                gpu: RawGpuSample::empty(),
+                processes,
+                load_avg: [0.0; 3],
+                uptime_secs: 0,
+            }
+        };
+        {
+            let mut engine = SysMonEngine::new_in(alloc);
+            engine.ingest(snapshot(10, u64::MAX, 20));
+            engine.ingest(snapshot(10, 200, 0));
+            engine.ingest(snapshot(9, 500, 0));
+            engine.ingest(snapshot(14, 1, 10));
+            assert_eq!(engine.sample_count(), 2);
+            assert_eq!(engine.cpu_history().len(), 2);
+            assert!(matches!(engine.rows(), [r] if r.pid == u32::MAX && r.depth == 0
+                && r.cpu_pct == 50.0 && r.gpu_pct == 50.0 && r.disk_bps == 500_000_000));
+            engine.ingest(snapshot(15, u64::MAX, u64::MAX));
+            assert!(matches!(engine.rows(), [r] if r.disk_bps == u64::MAX && r.cpu_pct.is_finite()));
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn pid_cycles_and_duplicate_totals_are_order_independent_for_unique_rows() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        for (timestamp_ns, ids) in [(1, [2, 3]), (2, [3, 2])] {
+            with alloc = alloc {
+                let mut processes = Vec::new();
+                for pid in ids {
+                    let parent = if pid == 2 { 3 } else { 2 };
+                    processes.push(make_proc(pid, parent, "worker", "", 0, 0, 5, 0, 0, 1));
+                }
+                processes.push(make_proc(2, 2, "duplicate", "", 0, 0, u64::MAX, 0, 0, u32::MAX));
+                engine.ingest(RawSnapshot {
+                    timestamp_ns,
+                    wall_time_secs: 0,
+                    cores: Vec::new(),
+                    mem: RawMemSample::default(),
+                    gpu: RawGpuSample::empty(),
+                    processes,
+                    load_avg: [0.0; 3],
+                    uptime_secs: 0,
+                });
+            }
+            assert_eq!(engine.process_count(), 2);
+            assert_eq!(engine.thread_count(), 2);
+            assert!(matches!(engine.rows(), [root, child] if root.pid == 3
+                && root.subtree_mem_bytes == 10 && child.pid == 2 && child.depth == 1));
+        }
     }
 
     #[test]

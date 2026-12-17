@@ -367,11 +367,23 @@ impl NoisyVmClock {
 
     /// Advances virtual time for one unit of work with nominal cost `base_ns`, modulated by
     /// shared low-frequency thermal drift, linear throttling, active neighbor-VM spikes, and
-    /// independent micro-jitter.
+    /// independent micro-jitter. Nonfinite parameters or nonpositive work leave the clock
+    /// and random stream untouched. Positive work saturates at the clock limit.
     pub fn record_work(&mut self, base_ns: f64) {
+        if !base_ns.is_finite()
+            || base_ns <= 0.0
+            || !self.profile.drift_amplitude.is_finite()
+            || !self.profile.drift_period_us.is_finite()
+            || !self.profile.throttle_ramp_per_ms.is_finite()
+            || !self.profile.jitter_amplitude.is_finite()
+            || !self.profile.spike_slowdown.is_finite()
+        {
+            return;
+        }
         let elapsed_us = u64_to_f64(self.now_ns) / 1_000.0;
-        let phase = if self.profile.drift_period_us > 0.0 {
-            (2.0 * PI * elapsed_us) / self.profile.drift_period_us
+        let period = self.profile.drift_period_us;
+        let phase = if period > 0.0 {
+            2.0 * PI * ((elapsed_us % period) / period)
         } else {
             0.0
         };
@@ -396,10 +408,14 @@ impl NoisyVmClock {
         let jitter = (2.0 * u - 1.0) * self.profile.jitter_amplitude;
 
         let mult = (1.0 + sinusoid + throttle + spike_factor + jitter).max(0.10);
-        let delta_i = f64_to_i64_round(base_ns * mult).max(1);
-        let delta_ns = match u64::try_from(delta_i) {
-            Ok(v) => v,
-            Err(_) => 1,
+        let duration = base_ns * mult;
+        // Above 2^63 all representable durations are integral. Remove the
+        // high bit before rounding so the signed conversion cannot clip it.
+        let high = 1u64 << 63;
+        let delta_ns = if duration >= u64_to_f64(high) {
+            high.saturating_add(f64_to_i64_round(duration - u64_to_f64(high)).unsigned_abs())
+        } else {
+            f64_to_i64_round(duration).max(1).unsigned_abs()
         };
         self.now_ns = self.now_ns.saturating_add(delta_ns);
         self.spike_remaining_ns = self.spike_remaining_ns.saturating_sub(delta_ns);

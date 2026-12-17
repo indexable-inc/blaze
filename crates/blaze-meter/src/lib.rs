@@ -32,7 +32,7 @@
 //! THE COST, stated (rule 67): an allocation is two thread-local adds (its size class's count
 //! and its bytes); a free two (count, bytes); a counted effect two (its kind's count, then its
 //! time where `Io::call` waits for it, which reads the clock it already reads once more); a
-//! store get one or two; a hash update two. A thread-local add is a load, an add and a store at
+//! store get one or two; a hash update two. A thread-local add is a load, a saturating add and a store at
 //! a fixed offset from the thread pointer on Linux, and on macOS the same after the
 //! `#[thread_local]` access thunk (`tlv_get_addr`, a few instructions after its first call on a
 //! thread). No snapshot is taken per allocation or per effect: snapshots are taken where time
@@ -238,13 +238,13 @@ impl Cells {
         call_ns: [0; CALLS],
     };
 
-    /// `self + other`, cell by cell (wrapping, as the adds are): a thread's cells and the
+    /// `self + other`, saturating each cell: a thread's cells and the
     /// worker's [`Tally`] seen as one ([`Meter::now_with`]).
     pub fn plus(&self, other: &Cells) -> Cells {
         let mut out = *self;
         let add = |into: &mut [u64], from: &[u64]| {
             for (into, from) in into.iter_mut().zip(from) {
-                *into = into.wrapping_add(*from);
+                *into = into.saturating_add(*from);
             }
         };
         add(&mut out.counts, &other.counts);
@@ -586,7 +586,7 @@ impl fmt::Display for Waited {
                 None => write!(f, "{sep}{secs}.{tenths} s on `{}`", row.on)?,
             }
         }
-        if self.other_ns > 0 || first {
+        if self.other_count > 0 || self.other_ns > 0 || first {
             let sep = if first { " " } else { ", " };
             write!(f, "{sep}{}.{} s other", self.other_ns / 1_000_000_000, self.other_ns / 100_000_000 % 10)?;
         }
@@ -776,7 +776,7 @@ impl Locks {
                     }
                 }
             }
-            if got.contended > 0 {
+            if got.contended > 0 || got.ns > 0 {
                 *slot = Some(got);
             }
             rows_count = rows_count.wrapping_add(got.contended);
@@ -792,13 +792,23 @@ impl Locks {
     /// The two together, lock by lock.
     pub fn plus(&self, other: &Locks) -> Locks {
         let mut out = *self;
-        out.overflowed |= other.overflowed;
+        // Detect saturation before merging can hide it inside a single slot.
+        out.overflowed |= other.overflowed || match (self.checked_total(), other.checked_total()) {
+            (Some((count, ns)), Some((more, time))) => count.checked_add(more).is_none() || ns.checked_add(time).is_none(),
+            (None, _) | (Some(_), None) => true,
+        };
         for row in other.rows.iter().flatten() {
             out.accumulate(*row, u64::saturating_add);
         }
         out.other_count = out.other_count.saturating_add(other.other_count);
         out.other_ns = out.other_ns.saturating_add(other.other_ns);
         out
+    }
+
+    fn checked_total(&self) -> Option<(u64, u64)> {
+        self.rows.iter().flatten().try_fold((self.other_count, self.other_ns), |(count, ns), row| {
+            Some((count.checked_add(row.contended)?, ns.checked_add(row.ns)?))
+        })
     }
 
     /// The named rows, longest total wait first, then by lock name.
@@ -850,7 +860,7 @@ impl Tally {
     #[inline(always)]
     pub fn add(&mut self, count: Count, by: u64) {
         if let Some(cell) = self.cells.counts.get_mut(count.index()) {
-            *cell = cell.wrapping_add(by);
+            *cell = cell.saturating_add(by);
         }
     }
 
@@ -858,7 +868,7 @@ impl Tally {
     #[inline(always)]
     pub fn call(&mut self, call: Call) {
         if let Some(cell) = self.cells.calls.get_mut(call.index()) {
-            *cell = cell.wrapping_add(1);
+            *cell = cell.saturating_add(1);
         }
     }
 
@@ -866,7 +876,7 @@ impl Tally {
     #[inline(always)]
     pub fn call_took(&mut self, call: Call, ns: u64) {
         if let Some(cell) = self.cells.call_ns.get_mut(call.index()) {
-            *cell = cell.wrapping_add(ns);
+            *cell = cell.saturating_add(ns);
         }
     }
 
@@ -875,8 +885,8 @@ impl Tally {
     pub fn frame_reset(&mut self, tag: usize, peak: u64) {
         let tag = if tag < TAGS { tag } else { TAGS - 1 };
         if let Some((bytes, resets)) = self.cells.frame_bytes.get_mut(tag).zip(self.cells.frame_resets.get_mut(tag)) {
-            *bytes = bytes.wrapping_add(peak);
-            *resets = resets.wrapping_add(1);
+            *bytes = bytes.saturating_add(peak);
+            *resets = resets.saturating_add(1);
         }
     }
 
@@ -985,7 +995,7 @@ fn with<R>(none: R, f: impl FnOnce(&Local) -> R) -> R {
 #[inline(always)]
 fn bump(cells: &[Cell<u64>], index: usize, by: u64) {
     if let Some(cell) = cells.get(index) {
-        cell.set(cell.get().wrapping_add(by));
+        cell.set(cell.get().saturating_add(by));
     }
 }
 
@@ -1462,17 +1472,20 @@ impl Used {
         self.each(other, u64::checked_add, System::plus, |a, b| a.waited.plus(&b.waited), |a, b| a.locks.plus(&b.locks))
     }
 
-    /// Each counter's larger; the waits, and the lock waits, of the one that waited longer in all.
+    /// Keep the longer waits, breaking equal-time ties by count (including zero-time waits).
     pub fn most(&self, other: &Used) -> Used {
+        fn rank((count, ns): (u64, u64)) -> (u64, u64) {
+            (ns, count)
+        }
         self.each(
             other,
             |a, b| Some(a.max(b)),
             System::most,
-            |a, b| match a.waited.total().1 >= b.waited.total().1 {
+            |a, b| match rank(a.waited.total()) >= rank(b.waited.total()) {
                 true => a.waited,
                 false => b.waited,
             },
-            |a, b| match a.locks.total().1 >= b.locks.total().1 {
+            |a, b| match rank(a.locks.total()) >= rank(b.locks.total()) {
                 true => a.locks,
                 false => b.locks,
             },
@@ -1481,7 +1494,9 @@ impl Used {
 
     /// Each counter divided by `n` (a mean, over `n` stretches summed): rounded down.
     pub fn divided(&self, n: u64) -> Used {
-        let n = n.max(1);
+        if n <= 1 {
+            return *self;
+        }
         let mut cells = self.cells;
         for (_, slice) in cells.groups_mut() {
             for value in slice {
@@ -1502,16 +1517,36 @@ impl Used {
             major_faults: div(s.major_faults),
         };
         let mut waited = self.waited;
-        for row in waited.rows.iter_mut().flatten() {
+        // Keep fractions that add up to a whole wait or nanosecond in other.
+        // Rounding each row independently would falsely report missing waits.
+        let mut count = u128::from(waited.other_count);
+        let mut ns = u128::from(waited.other_ns);
+        let mean = |sum: u128| u64::try_from(sum / u128::from(n)).map_or(u64::MAX, |value| value);
+        for slot in &mut waited.rows {
+            let Some(row) = slot else { continue };
+            count += u128::from(row.count % n);
+            ns += u128::from(row.ns % n);
             row.count /= n;
             row.ns /= n;
+            if row.count == 0 && row.ns == 0 {
+                *slot = None;
+            }
         }
-        waited.other_count /= n;
-        waited.other_ns /= n;
+        waited.other_count = mean(count);
+        waited.other_ns = mean(ns);
         let mut locks = self.locks;
-        for row in locks.rows.iter_mut().flatten() {
+        count = u128::from(locks.other_count);
+        ns = u128::from(locks.other_ns);
+        for slot in &mut locks.rows {
+            let Some(row) = slot else { continue };
+            count += u128::from(row.contended % n);
+            ns += u128::from(row.ns % n);
             row.contended /= n;
             row.ns /= n;
+            if row.contended == 0 && row.ns == 0 {
+                *slot = None;
+                continue;
+            }
             row.reads_behind_write /= n;
             row.writes_behind_read /= n;
             row.unseen_holder /= n;
@@ -1519,8 +1554,8 @@ impl Used {
                 top.caused_ns /= n;
             }
         }
-        locks.other_count /= n;
-        locks.other_ns /= n;
+        locks.other_count = mean(count);
+        locks.other_ns = mean(ns);
         Used { cells, system, waited, locks, overflowed: self.overflowed }
     }
 }

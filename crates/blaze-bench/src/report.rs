@@ -66,6 +66,9 @@ impl<const N: usize> ReportBuf<N> {
 
     #[inline]
     fn push_byte(&mut self, b: u8) {
+        if self.truncated {
+            return;
+        }
         if let Some(slot) = self.bytes.get_mut(self.len) {
             *slot = b;
             self.len += 1;
@@ -75,6 +78,9 @@ impl<const N: usize> ReportBuf<N> {
     }
 
     fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
         let bytes = s.as_bytes();
         let end = self.len.saturating_add(bytes.len());
         if let Some(dst) = self.bytes.get_mut(self.len..end) {
@@ -83,7 +89,6 @@ impl<const N: usize> ReportBuf<N> {
             return;
         }
         // Preserve UTF-8 validity even when truncating mid-string.
-        self.truncated = true;
         let mut char_buf = [0u8; 4];
         for ch in s.chars() {
             let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
@@ -94,6 +99,7 @@ impl<const N: usize> ReportBuf<N> {
                 self.push_byte(b);
             }
         }
+        self.truncated = true;
     }
 
     fn push_unsigned(&mut self, value: impl Into<u128>) {
@@ -408,4 +414,15 @@ fn wide_times_and_percentages_do_not_clip_to_scaled_i64() {
     buf.push_byte(b' ');
     buf.push_fixed(-100.0 * max_time, 2, true);
     assert_eq!(buf.as_str(), "18446744073709551616.00 -1844674407370955161600.00");
+}
+
+#[cfg(test)]
+#[test]
+fn truncated_report_retains_only_a_utf8_prefix() {
+    let mut buf = ReportBuf::<4>::new();
+    buf.push_str("ab🦀");
+    buf.push_byte(b'x');
+    buf.push_str("y");
+    assert!(buf.is_truncated());
+    assert_eq!(buf.as_str(), "ab");
 }
