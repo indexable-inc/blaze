@@ -35,7 +35,7 @@ use crate::rewrite::{Node, children, lower_ite_and_bool_terms};
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
     PrunedObligation, TheoryPartition, VcKind, VcObligation, VcSet, generate_vcs_budgeted,
-    partition_obligations_by_theory, prune_and_isolate_context,
+    classify_goal_theory, partition_obligations_by_theory_budgeted, prune_context_for_slice_budgeted,
 };
 
 const DOMAIN_PROOF_DIGEST: &str = "blaze-verify v1 verified-proof";
@@ -467,7 +467,7 @@ pub fn verify_spec_def_termination<'id>(
     let verdict = discharge_vcs(ir, vcs, None, limits.max_steps, alloc, |ir, pred, remaining| {
         let mut steps = StepBudget::new(remaining);
         let lowered = lower_ite_and_bool_terms(ir, pred, &mut steps, alloc)?;
-        Ok(solve_pred(ir, lowered, budget, &mut steps, &mut 0, alloc, NoPlant).0)
+        Ok(prove_pred_with_step_budget(ir, lowered, budget, &mut steps, alloc))
     })?;
     Ok(SpecVerdict {
         verdict, fuel: UnfoldFuel::Zero, unfolded_spec_digests: CompactVec::new(), contract: None,
@@ -568,8 +568,12 @@ fn discharge_vcs<'id>(
     // Sound Theory Isolation (Verus SOSP '24): partition obligations into isolated theory
     // slices (`LinearInt` -> `BitVector` -> `NonlinearArith`) so fast linear obligations are
     // discharged in pure linear/difference logic without dragging nonlinear/BV axioms in.
-    let part = partition_obligations_by_theory(ir, obs, alloc)?;
+    let mut part_steps = StepBudget::new(limit);
+    part_steps.charge(total_steps)
+        .map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })?;
+    let part = partition_obligations_by_theory_budgeted(ir, obs, &mut part_steps, alloc)?;
     let part = LinearGuard::new(part, move |p: TheoryPartition<'id>| p.free(alloc));
+    total_steps = part_steps.used();
     let slices: [&[VcObligation]; 3] = [
         part.linear_int.as_slice(),
         part.bit_vector.as_slice(),
@@ -609,7 +613,20 @@ fn discharge_vcs<'id>(
         }
     }
 
-    if let Some((ob, reason, hint)) = first_unknown {
+    if let Some((ob, mut reason, mut hint)) = first_unknown {
+        // The solver sees only the remaining steps. Report the whole discharge,
+        // including VC generation, partitioning and any later obligations.
+        if let UnknownReason::StepBudgetExhausted { used, limit: cap }
+            | UnknownReason::IrError(VerifyError::StepBudgetExhausted { used, limit: cap }) =
+            &mut reason
+        {
+            *used = total_steps;
+            *cap = limit;
+        }
+        if let ProofHint::FuelExhausted { used_steps, limit_steps, .. } = &mut hint {
+            *used_steps = u64::from(total_steps);
+            *limit_steps = u64::from(limit);
+        }
         let loop_vc = matches!(
             ob.kind,
             VcKind::LoopBaseCase { .. } | VcKind::LoopInductiveStep { .. }
@@ -693,6 +710,17 @@ fn prove_pred_budgeted<'id>(
     solve_pred(ir, pred, budget, &mut steps, &mut 0, alloc, plant)
 }
 
+/// Spend the caller's step budget and report cumulative usage on every verdict.
+pub(crate) fn prove_pred_with_step_budget<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    steps: &mut StepBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Verdict<'id> {
+    solve_pred(ir, pred, budget, steps, &mut 0, alloc, NoPlant).0
+}
+
 fn solve_pred<'id>(
     ir: &VerifyIr<'id>,
     pred: PredId,
@@ -710,16 +738,14 @@ fn solve_pred<'id>(
         ),
         steps_used,
     };
-    let pruned = match prune_and_isolate_context(ir, pred, alloc) {
+    let isolated = classify_goal_theory(ir, pred, steps).and_then(|target_slice| {
+        prune_context_for_slice_budgeted(ir, pred, target_slice, steps, alloc)
+    });
+    let pruned = match isolated {
         Ok(p) => LinearGuard::new(p, move |p: PrunedObligation<'id>| p.free(alloc)),
         Err(e) => {
-            // Pruning walks have their own arena bound. Account for an
-            // exhausted walk within the remaining shared query allowance.
-            let reason = if let VerifyError::StepBudgetExhausted { used, .. } = e {
-                match steps.charge(used) {
-                    Ok(()) => UnknownReason::IrError(e),
-                    Err((used, limit)) => UnknownReason::StepBudgetExhausted { used, limit },
-                }
+            let reason = if let VerifyError::StepBudgetExhausted { used, limit } = e {
+                UnknownReason::StepBudgetExhausted { used, limit }
             } else {
                 UnknownReason::IrError(e)
             };

@@ -237,6 +237,34 @@ impl Edition {
         }
     }
 
+    /// Whether `expr is Pat` unifies `if let`, `while let` and `matches!`.
+    pub const fn allows_is_pattern_expr(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether functions can declare parameter defaults directly with `fn f(x: T = expr)`.
+    pub const fn allows_fn_param_defaults(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether `unsafe` scopes name their hazards with an [`UnsafeHazardSet`].
+    pub const fn allows_scoped_unsafe_hazards(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether all callables share the effect row syntax `fn(A) -> B / e`.
+    pub const fn unifies_callable_effects(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
     /// Decode a syntax-context discriminant. Unknown values use the default
     /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
@@ -608,6 +636,34 @@ impl BlazeEdition {
         }
     }
 
+    /// See [`Edition::allows_is_pattern_expr`].
+    pub const fn allows_is_pattern_expr(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::allows_fn_param_defaults`].
+    pub const fn allows_fn_param_defaults(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::allows_scoped_unsafe_hazards`].
+    pub const fn allows_scoped_unsafe_hazards(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::unifies_callable_effects`].
+    pub const fn unifies_callable_effects(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -907,6 +963,38 @@ impl PackageEdition {
         }
     }
 
+    /// See [`Edition::allows_is_pattern_expr`].
+    pub const fn allows_is_pattern_expr(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_is_pattern_expr(),
+            None => self.syntax.allows_is_pattern_expr(),
+        }
+    }
+
+    /// See [`Edition::allows_fn_param_defaults`].
+    pub const fn allows_fn_param_defaults(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_fn_param_defaults(),
+            None => self.syntax.allows_fn_param_defaults(),
+        }
+    }
+
+    /// See [`Edition::allows_scoped_unsafe_hazards`].
+    pub const fn allows_scoped_unsafe_hazards(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_scoped_unsafe_hazards(),
+            None => self.syntax.allows_scoped_unsafe_hazards(),
+        }
+    }
+
+    /// See [`Edition::unifies_callable_effects`].
+    pub const fn unifies_callable_effects(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.unifies_callable_effects(),
+            None => self.syntax.unifies_callable_effects(),
+        }
+    }
+
     /// Whether the manifest must reject build scripts and proc-macro targets.
     pub const fn forbids_scripts_and_proc_macros(self) -> bool {
         match self.blaze {
@@ -976,6 +1064,158 @@ impl PackageEdition {
 impl fmt::Display for BlazeEdition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.manifest())
+    }
+}
+
+/// One hazard named in a scoped `unsafe(bounds | ptr)` block.
+/// Its bit follows the canonical `edition::UnsafeHazardSet` layout. Translate
+/// to and from legacy `blaze_ty::unsafe_cap::UnsafeCapSet` by variant, never by raw bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnsafeHazard {
+    Bounds,
+    Ptr,
+    Ffi,
+    Transmute,
+    Uninit,
+    UnionField,
+    InlineAsm,
+    Sync,
+}
+
+impl UnsafeHazard {
+    /// Every hazard in bit order.
+    pub const ALL: [Self; 8] = [
+        Self::Bounds,
+        Self::Ptr,
+        Self::Ffi,
+        Self::Transmute,
+        Self::Uninit,
+        Self::UnionField,
+        Self::InlineAsm,
+        Self::Sync,
+    ];
+
+    /// Accept only the exact source spelling of a single hazard.
+    pub const fn from_name(name: &str) -> Option<Self> {
+        match name.as_bytes() {
+            b"bounds" => Some(Self::Bounds),
+            b"ptr" => Some(Self::Ptr),
+            b"ffi" => Some(Self::Ffi),
+            b"transmute" => Some(Self::Transmute),
+            b"uninit" => Some(Self::Uninit),
+            b"union_field" => Some(Self::UnionField),
+            b"inline_asm" => Some(Self::InlineAsm),
+            b"sync" => Some(Self::Sync),
+            [..] => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bounds => "bounds",
+            Self::Ptr => "ptr",
+            Self::Ffi => "ffi",
+            Self::Transmute => "transmute",
+            Self::Uninit => "uninit",
+            Self::UnionField => "union_field",
+            Self::InlineAsm => "inline_asm",
+            Self::Sync => "sync",
+        }
+    }
+
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Bounds => 1 << 0,
+            Self::Ptr => 1 << 1,
+            Self::Ffi => 1 << 2,
+            Self::Transmute => 1 << 3,
+            Self::Uninit => 1 << 4,
+            Self::UnionField => 1 << 5,
+            Self::InlineAsm => 1 << 6,
+            Self::Sync => 1 << 7,
+        }
+    }
+
+    pub const fn is_dischargeable_by_requires(self) -> bool {
+        UnsafeHazardSet::REQUIRES_DISCHARGEABLE.contains(self)
+    }
+}
+
+/// The hazards of an unsafe scope. Each bit represents one [`UnsafeHazard`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+#[must_use]
+pub struct UnsafeHazardSet(u8);
+
+impl UnsafeHazardSet {
+    pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self(u8::MAX);
+    /// Hazard kinds eligible for verification using `requires(...)` facts.
+    pub const REQUIRES_DISCHARGEABLE: Self = Self::singleton(UnsafeHazard::Bounds);
+
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn singleton(hazard: UnsafeHazard) -> Self {
+        Self(hazard.bit())
+    }
+
+    /// Decode the canonical edition layout. All eight bits name hazards.
+    /// Translate legacy `UnsafeCapSet` variants before constructing this set.
+    pub const fn from_bits_exact(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Return canonical edition bits. Never reuse this byte as a legacy `UnsafeCapSet` mask.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, hazard: UnsafeHazard) -> bool {
+        self.0 & hazard.bit() != 0
+    }
+
+    pub const fn insert(self, hazard: UnsafeHazard) -> Self {
+        self.union(Self::singleton(hazard))
+    }
+
+    pub const fn remove(self, hazard: UnsafeHazard) -> Self {
+        self.difference(Self::singleton(hazard))
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        self.difference(other).is_empty()
+    }
+
+    pub const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Hazard kinds that `requires(...)` can never discharge.
+    pub const fn non_dischargeable_by_requires(self) -> Self {
+        self.difference(Self::REQUIRES_DISCHARGEABLE)
+    }
+
+    /// True for the empty set and bounds alone. This says nothing about proof success.
+    pub const fn is_subset_of_requires_dischargeable(self) -> bool {
+        self.is_subset_of(Self::REQUIRES_DISCHARGEABLE)
     }
 }
 
@@ -1172,8 +1412,56 @@ mod blaze_edition_tests {
 
     use super::{
         BlazeEdition, Edition, Extensions, FileEdition, KnownBlazeEditions, NoEdition, PackageEdition,
-        ParseEditionError, VerificationEnabled,
+        ParseEditionError, UnsafeHazard, UnsafeHazardSet, VerificationEnabled,
     };
+
+    #[test]
+    fn hazard_names_and_bits_are_exact() {
+        const BOUNDS: Option<UnsafeHazard> = UnsafeHazard::from_name("bounds");
+        assert_eq!(BOUNDS, Some(UnsafeHazard::Bounds));
+        let names = ["bounds", "ptr", "ffi", "transmute", "uninit", "union_field", "inline_asm", "sync"];
+        let bits = [1, 2, 4, 8, 16, 32, 64, 128];
+        for ((hazard, name), bit) in UnsafeHazard::ALL.into_iter().zip(names).zip(bits) {
+            assert_eq!(hazard.name(), name);
+            assert_eq!(UnsafeHazard::from_name(hazard.name()), Some(hazard));
+            assert_eq!(hazard.bit(), bit);
+            assert_eq!(hazard.is_dischargeable_by_requires(), hazard == UnsafeHazard::Bounds);
+        }
+        for unknown in ["", "Bounds", "ptr ", "bounds|ptr", "asm", "unknown"] {
+            assert_eq!(UnsafeHazard::from_name(unknown), None);
+        }
+    }
+
+    #[test]
+    fn every_hazard_mask_preserves_all_non_bounds_bits() {
+        assert_eq!(core::mem::size_of::<UnsafeHazardSet>(), 1);
+        assert_eq!(UnsafeHazardSet::default(), UnsafeHazardSet::empty());
+        assert_eq!(UnsafeHazardSet::empty(), UnsafeHazardSet::EMPTY);
+        assert_eq!(UnsafeHazardSet::ALL.bits(), u8::MAX);
+        for bits in 0..=u8::MAX {
+            let set = UnsafeHazardSet::from_bits_exact(bits);
+            assert_eq!(set.bits(), bits);
+            assert_eq!(set.len(), bits.count_ones());
+            assert_eq!(set.is_empty(), bits == 0);
+            assert_eq!(set.non_dischargeable_by_requires().bits(), bits & 0xfe);
+            assert_eq!(set.is_subset_of_requires_dischargeable(), bits <= 1);
+            for hazard in UnsafeHazard::ALL {
+                let singleton = UnsafeHazardSet::singleton(hazard);
+                assert_eq!(singleton.bits(), hazard.bit());
+                assert_eq!(set.contains(hazard), bits & hazard.bit() != 0);
+                assert_eq!(singleton.is_subset_of(set), set.contains(hazard));
+                assert_eq!(set.insert(hazard).bits(), bits | hazard.bit());
+                assert_eq!(set.remove(hazard).bits(), bits & !hazard.bit());
+            }
+            for other_bits in 0..=u8::MAX {
+                let other = UnsafeHazardSet::from_bits_exact(other_bits);
+                assert_eq!(set.union(other).bits(), bits | other_bits);
+                assert_eq!(set.intersection(other).bits(), bits & other_bits);
+                assert_eq!(set.difference(other).bits(), bits & !other_bits);
+                assert_eq!(set.is_subset_of(other), bits & other_bits == bits);
+            }
+        }
+    }
 
     #[test]
     fn edition_discriminants() {
@@ -1291,18 +1579,26 @@ mod blaze_edition_tests {
     }
 
     #[test]
-    fn only_blaze_editions_enable_signature_and_type_capabilities() -> Result<(), NoEdition> {
+    fn only_blaze_editions_enable_language_capabilities() -> Result<(), NoEdition> {
         for syntax in Edition::iter() {
             assert!(!syntax.allows_pub_signature_inference(), "{syntax:?}");
             assert!(!syntax.unifies_const_comptime_params(), "{syntax:?}");
             assert!(!syntax.allows_pattern_widening(), "{syntax:?}");
             assert!(!syntax.allows_explicit_variance(), "{syntax:?}");
+            assert!(!syntax.allows_is_pattern_expr(), "{syntax:?}");
+            assert!(!syntax.allows_fn_param_defaults(), "{syntax:?}");
+            assert!(!syntax.allows_scoped_unsafe_hazards(), "{syntax:?}");
+            assert!(!syntax.unifies_callable_effects(), "{syntax:?}");
         }
         for blaze in BlazeEdition::ALL {
             assert!(blaze.allows_pub_signature_inference(), "{blaze:?}");
             assert!(blaze.unifies_const_comptime_params(), "{blaze:?}");
             assert!(blaze.allows_pattern_widening(), "{blaze:?}");
             assert!(blaze.allows_explicit_variance(), "{blaze:?}");
+            assert!(blaze.allows_is_pattern_expr(), "{blaze:?}");
+            assert!(blaze.allows_fn_param_defaults(), "{blaze:?}");
+            assert!(blaze.allows_scoped_unsafe_hazards(), "{blaze:?}");
+            assert!(blaze.unifies_callable_effects(), "{blaze:?}");
         }
         for manifest in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
             let package = PackageEdition::of_manifest(manifest)?;
@@ -1311,6 +1607,10 @@ mod blaze_edition_tests {
             assert_eq!(package.unifies_const_comptime_params(), enabled, "{package:?}");
             assert_eq!(package.allows_pattern_widening(), enabled, "{package:?}");
             assert_eq!(package.allows_explicit_variance(), enabled, "{package:?}");
+            assert_eq!(package.allows_is_pattern_expr(), enabled, "{package:?}");
+            assert_eq!(package.allows_fn_param_defaults(), enabled, "{package:?}");
+            assert_eq!(package.allows_scoped_unsafe_hazards(), enabled, "{package:?}");
+            assert_eq!(package.unifies_callable_effects(), enabled, "{package:?}");
         }
         Ok(())
     }

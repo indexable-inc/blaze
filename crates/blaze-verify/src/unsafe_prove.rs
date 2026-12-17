@@ -15,13 +15,15 @@
 
 #![blaze::sans_io]
 
+use blaze_own::brand::Brand;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith};
 
 use crate::ProofHint;
 use crate::hint::synthesize_proof_hint;
 use crate::ir::{
-    ExprId, IntSort, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
+    ExprId, IntSort, Model, PredId, ProveBudget, StepBudget, StmtId, VarId, VerifyError, VerifyIr,
+    format_u32_decimal,
 };
 use crate::proof_db::{
     BodyDigest, CertDigest, DigestComponent, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
@@ -30,9 +32,10 @@ use crate::proof_db::{
     domain_point_count, witness_tags,
 };
 use crate::solver::{
-    ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
+    ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred, prove_pred_with_step_budget,
+    verify_contract,
 };
-use crate::vc::VcObligation;
+use crate::vc::{BoundsObligation, VcObligation};
 
 const DOMAIN_UNSAFE_OBLIGATION: &str = "blaze-verify v1 unsafe-obligation";
 const DOMAIN_AXIOM_REASON: &str = "blaze-verify v1 trusted-axiom-reason";
@@ -326,6 +329,221 @@ pub enum UnsafeProveError {
     IrError(VerifyError),
     KernelRejected(KernelReject),
     ProofDbError(ProofDbError),
+}
+
+/// Zero-sized evidence for the access returned by `target.proven(proof)` under
+/// `target.assumptions()`. All `ExprId` and `PredId` handles must belong to `target.ir()`.
+#[derive(Debug)]
+pub struct BoundsDischarge<'id> {
+    _brand: Brand<'id>,
+}
+
+/// Evidence for every obligation in the nonempty slice returned by `target.proven(proof)`.
+/// All `ExprId` and `PredId` handles must belong to `target.ir()`. Callers lowering
+/// an `unsafe(bounds)` block must supply every bounds access in that block.
+#[derive(Debug)]
+pub struct BoundsScopeDischarge<'id> {
+    _brand: Brand<'id>,
+}
+
+/// The exact input of one verification call. Each callback gets a fresh brand
+/// independent of the arena lifetime, even for repeated calls on the same IR.
+///
+/// This example illustrates how the compiler rejects a proof with a mismatched
+/// brand. `blaze-verify` sets `doctest = false`, so the example is not run.
+///
+/// ```compile_fail
+/// use blaze_verify::{BoundsObligation, BoundsDischarge, BoundsTarget};
+/// fn substitute<'a, 'b, 'arena>(
+///     target: BoundsTarget<'a, 'arena, BoundsObligation>, other: BoundsDischarge<'b>,
+/// ) {
+///     let _ = target.proven(other);
+/// }
+/// ```
+pub struct BoundsTarget<'id, 'arena, T: ?Sized> {
+    _brand: Brand<'id>,
+    ir: &'id VerifyIr<'arena>,
+    requires: PredId,
+    accesses: &'id T,
+}
+
+impl<'id, 'arena, T: ?Sized> BoundsTarget<'id, 'arena, T> {
+    pub fn ir(&self) -> &'id VerifyIr<'arena> {
+        self.ir
+    }
+
+    pub fn assumptions(&self) -> PredId {
+        self.requires
+    }
+}
+
+impl<'id> BoundsTarget<'id, '_, BoundsObligation> {
+    pub fn proven(self, _proof: BoundsDischarge<'id>) -> &'id BoundsObligation {
+        self.accesses
+    }
+}
+
+impl<'id> BoundsTarget<'id, '_, [BoundsObligation]> {
+    pub fn proven(self, _proof: BoundsScopeDischarge<'id>) -> &'id [BoundsObligation] {
+        self.accesses
+    }
+}
+
+/// Access indices are zero-based. A counterexample owns its model until released.
+/// `steps_used` includes every preceding access in the scope.
+#[must_use]
+#[derive(Debug)]
+pub enum BoundsFailure<'arena> {
+    EmptyScope,
+    InvalidRequires(VerifyError),
+    InvalidAccess { index: usize, error: VerifyError },
+    Counterexample { index: usize, model: Model<'arena>, steps_used: u32 },
+    Unknown { index: usize, reason: UnknownReason, hint: ProofHint, steps_used: u32 },
+}
+
+impl<'arena> BoundsFailure<'arena> {
+    pub fn free(self, alloc: &BrandedAlloc<'arena, Alloc<'_>>) {
+        match self {
+            Self::EmptyScope | Self::InvalidRequires(_) | Self::InvalidAccess { .. }
+            | Self::Unknown { .. } => {}
+            Self::Counterexample { model, .. } => model.free(alloc),
+        }
+    }
+}
+
+impl<'arena> DropWith<&BrandedAlloc<'arena, Alloc<'_>>> for BoundsFailure<'arena> {
+    fn drop_with(self, alloc: &BrandedAlloc<'arena, Alloc<'_>>) {
+        self.free(alloc);
+    }
+}
+
+/// Prove `requires ==> (0 <= idx && idx < len)` for one access. Use
+/// [`VerifyIr::pred_true`] to rely solely on variable domains.
+/// All `ExprId` and `PredId` handles must belong to `ir`.
+pub fn verify_bounds_hazard<'arena, R>(
+    ir: &mut VerifyIr<'arena>,
+    obligation: BoundsObligation,
+    requires: PredId,
+    alloc: &BrandedAlloc<'arena, Alloc<'_>>,
+    on_proved: impl for<'id> FnOnce(
+        BoundsTarget<'id, 'arena, BoundsObligation>, BoundsDischarge<'id>,
+    ) -> R,
+) -> Result<R, BoundsFailure<'arena>> {
+    check_bounds(ir, core::slice::from_ref(&obligation), requires, alloc)?;
+    let target = BoundsTarget { _brand: Brand::PHANTOM, ir, requires, accesses: &obligation };
+    Ok(on_proved(target, BoundsDischarge { _brand: Brand::PHANTOM }))
+}
+
+/// Prove every obligation in `accesses` under facts valid at every access.
+/// Across all accesses, theory classification, context pruning, and solving share
+/// one cumulative `StepBudget` capped by `ir.limits().max_steps`, as in `prove_pred`
+/// and `discharge_vcs`. Proof digest hashing uses `VerifyIr`'s own per-digest bound.
+/// All `ExprId` and `PredId` handles must belong to `ir`. Callers lowering an
+/// `unsafe(bounds)` block must include every bounds access in that block.
+/// Only a complete successful walk invokes the callback. Other hazards remain open.
+pub fn verify_bounds_scope<'arena, R>(
+    ir: &mut VerifyIr<'arena>,
+    accesses: &[BoundsObligation],
+    requires: PredId,
+    alloc: &BrandedAlloc<'arena, Alloc<'_>>,
+    on_proved: impl for<'id> FnOnce(
+        BoundsTarget<'id, 'arena, [BoundsObligation]>, BoundsScopeDischarge<'id>,
+    ) -> R,
+) -> Result<R, BoundsFailure<'arena>> {
+    check_bounds(ir, accesses, requires, alloc)?;
+    let target = BoundsTarget { _brand: Brand::PHANTOM, ir, requires, accesses };
+    Ok(on_proved(target, BoundsScopeDischarge { _brand: Brand::PHANTOM }))
+}
+
+fn check_bounds<'arena>(
+    ir: &mut VerifyIr<'arena>,
+    accesses: &[BoundsObligation],
+    requires: PredId,
+    alloc: &BrandedAlloc<'arena, Alloc<'_>>,
+) -> Result<(), BoundsFailure<'arena>> {
+    if accesses.is_empty() {
+        return Err(BoundsFailure::EmptyScope);
+    }
+    ir.pred(requires).map_err(BoundsFailure::InvalidRequires)?;
+    if let Err(error) = ir.check_vc_cap(accesses.len()) {
+        // The first excess index fits in usize because the slice is longer.
+        return Err(BoundsFailure::Unknown {
+            index: usize::try_from(ir.limits().max_vcs).unwrap_or(usize::MAX),
+            reason: UnknownReason::IrError(error),
+            hint: ProofHint::opaque_operation(
+                "bounds scope exceeds the verification condition limit",
+                "Split the source block into smaller blocks and verify every access in each.",
+            ),
+            steps_used: 0,
+        });
+    }
+    // Check the entire input before generated nodes can occupy a later access's stale slot.
+    for (index, access) in accesses.iter().enumerate() {
+        let invalid = |error| BoundsFailure::InvalidAccess { index, error };
+        ir.expr(access.idx).map_err(invalid)?;
+        ir.expr(access.len).map_err(invalid)?;
+    }
+    let limit = ir.limits().max_steps;
+    let budget = ProveBudget::from_limits(ir.limits(), 0);
+    let mut steps = StepBudget::new(limit);
+    for (index, access) in accesses.iter().enumerate() {
+        let used = steps.used();
+        if used == limit {
+            return Err(BoundsFailure::Unknown {
+                index,
+                reason: UnknownReason::StepBudgetExhausted { used, limit },
+                hint: ProofHint::fuel_exhausted(
+                    u64::from(used), budget.step_fuel, 0, budget.conflict_fuel, "bounds scope",
+                ),
+                steps_used: used,
+            });
+        }
+        let goal = access.predicate(ir, alloc)
+            .and_then(|bounds| ir.implies(requires, bounds, alloc))
+            .map_err(|error| {
+                let reason = match error {
+                    VerifyError::InvalidVar { .. }
+                    | VerifyError::InvalidFunc { .. }
+                    | VerifyError::InvalidExpr { .. }
+                    | VerifyError::InvalidPred { .. }
+                    | VerifyError::InvalidStmt { .. } => {
+                        return BoundsFailure::InvalidAccess { index, error };
+                    }
+                    VerifyError::AllocFailure => UnknownReason::AllocFailure,
+                    VerifyError::DepthExceeded { depth, limit } => {
+                        UnknownReason::DepthExceeded { depth, limit }
+                    }
+                    VerifyError::StepBudgetExhausted { used, limit } => {
+                        UnknownReason::StepBudgetExhausted { used, limit }
+                    }
+                    VerifyError::TooManyVars { .. }
+                    | VerifyError::TooManyNodes { .. }
+                    | VerifyError::TooManyVcs { .. }
+                    | VerifyError::MissingDecreases { .. }
+                    | VerifyError::MutualRecursionUnsupported { .. }
+                    | VerifyError::InvalidSpecDef { .. }
+                    | VerifyError::SubstitutionArity { .. }
+                    | VerifyError::NonVariableLength { .. }
+                    | VerifyError::TooManyArguments { .. }
+                    | VerifyError::FuncArityMismatch { .. }
+                    | VerifyError::NameTooLong { .. } => UnknownReason::IrError(error),
+                };
+                let hint = synthesize_proof_hint(
+                    ir, requires, reason, budget, u64::from(used), 0, alloc,
+                );
+                BoundsFailure::Unknown { index, reason, hint, steps_used: used }
+            })?;
+        match prove_pred_with_step_budget(ir, goal, budget, &mut steps, alloc) {
+            Verdict::Proved(_) => {}
+            Verdict::Counterexample { model, steps_used, .. } => {
+                return Err(BoundsFailure::Counterexample { index, model, steps_used });
+            }
+            Verdict::Unknown { reason, hint, steps_used, .. } => {
+                return Err(BoundsFailure::Unknown { index, reason, hint, steps_used });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of [`UnsafeObligation::prove_and_discharge`], storing zero allocators.

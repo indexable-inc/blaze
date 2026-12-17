@@ -3,6 +3,7 @@
 use blaze_effects::EffectEdition;
 use blaze_surface::Edition;
 use ::edition::BlazeEdition;
+pub use ::edition::{UnsafeHazard, UnsafeHazardSet};
 
 pub const fn effect_edition(blaze: Option<BlazeEdition>) -> EffectEdition {
     match blaze {
@@ -95,6 +96,34 @@ impl UnitDriverConfig {
         }
     }
 
+    pub const fn allows_is_pattern_expr(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_is_pattern_expr(),
+            None => false,
+        }
+    }
+
+    pub const fn allows_fn_param_defaults(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_fn_param_defaults(),
+            None => false,
+        }
+    }
+
+    pub const fn allows_scoped_unsafe_hazards(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_scoped_unsafe_hazards(),
+            None => false,
+        }
+    }
+
+    pub const fn unifies_callable_effects(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.unifies_callable_effects(),
+            None => false,
+        }
+    }
+
     pub fn using_caps(self) -> bool {
         self.blaze.is_some_and(BlazeEdition::forces_cap_prelude)
     }
@@ -180,7 +209,10 @@ impl FileEdition {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlazeEdition, Edition, EffectEdition, FileEdition, UnitDriverConfig, syntax_of};
+    use super::{
+        BlazeEdition, Edition, EffectEdition, FileEdition, UnitDriverConfig, UnsafeHazard,
+        UnsafeHazardSet, syntax_of,
+    };
 
     #[test]
     fn file_tags_and_native_tags_have_separate_domains() {
@@ -203,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_selects_signature_and_type_capabilities() -> Result<(), ::edition::NoEdition> {
+    fn manifest_selects_language_capabilities() -> Result<(), ::edition::NoEdition> {
         for (manifest, enabled) in [
             ("2015", false),
             ("2018", false),
@@ -218,8 +250,25 @@ mod tests {
             assert_eq!(config.unifies_const_comptime_params(), enabled, "{manifest}");
             assert_eq!(config.allows_pattern_widening(), enabled, "{manifest}");
             assert_eq!(config.allows_explicit_variance(), enabled, "{manifest}");
+            assert_eq!(config.allows_is_pattern_expr(), enabled, "{manifest}");
+            assert_eq!(config.allows_fn_param_defaults(), enabled, "{manifest}");
+            assert_eq!(config.allows_scoped_unsafe_hazards(), enabled, "{manifest}");
+            assert_eq!(config.unifies_callable_effects(), enabled, "{manifest}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn requires_eligibility_preserves_other_scoped_hazards() {
+        let bounds = UnsafeHazardSet::singleton(UnsafeHazard::Bounds);
+        assert_eq!(UnsafeHazardSet::REQUIRES_DISCHARGEABLE, bounds);
+        assert!(UnsafeHazardSet::EMPTY.is_subset_of_requires_dischargeable());
+        for hazard in UnsafeHazard::ALL {
+            assert_eq!(UnsafeHazard::from_name(hazard.name()), Some(hazard));
+            let scoped = bounds.insert(hazard);
+            assert_eq!(scoped.is_subset_of_requires_dischargeable(), hazard == UnsafeHazard::Bounds);
+            assert_eq!(scoped.non_dischargeable_by_requires(), scoped.difference(bounds));
+        }
     }
 
     #[test]

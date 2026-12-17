@@ -26,7 +26,7 @@ Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard libr
   - When helpers could mix allocators, use `bstd::brand::BrandedAlloc::scope` to bind growth and teardown to the same branded capability.
   - Break public APIs freely across `bstd`, compiler, runtime and tools. Port all callers in one change and delete duplicate containers, compatibility shims and deprecated wrappers.
   - Task context: `bstd::cx::Cx` (monotonic deadline, cancellation, span, frame); capabilities narrowed from `bstd::io::Io` (`Fs`/`Dir`, `Net`, `Clock`, `Rng`, `Env`, `Args`, `Out`, ...).
-  - Linear handles (`#[blaze::linear]` / `#[blaze::consumes]`: `Scope`, `Task`, `Pending`, writable `File`, `Conn`) and `#[blaze::args]` options structs (`T::new(TOpts { .. })` with `default_field_values`, rule 83).
+  - Track linear handles (`Scope`, `Task`, `Pending`, writable `File`, `Conn`) with `#[blaze::linear]` and `#[blaze::consumes]`.
 - **Re-exported batteries (`bstd::*`)**:
   - Collections & concurrency: `vec`, `boxed`, `rows`, `soa` (`blaze-own`/`blaze-kit`), `map`/`set`/`hash` (`blaze-hash`/`blaze-hashcons`), `id`, `bits`, `paths`, `sync` (named `RankedLock`, `Swap`, `Flight`, `Chan`), `par`, `sort` (`blaze-radix`/`blaze-sort`), `phf`.
   - Data & formats: `bstd::data` ([`crates/blaze-data`](../../../crates/blaze-data)), `bstd::cbor` ([`crates/blaze-cbor`](../../../crates/blaze-cbor)), `bstd::json` ([`crates/blaze-json`](../../../crates/blaze-json)), `bstd::toml` ([`crates/blaze-toml`](../../../crates/blaze-toml)), `bstd::tab` ([`crates/blaze-tab`](../../../crates/blaze-tab)), `bstd::record` ([`crates/blaze-format`](../../../crates/blaze-format)), `bstd::columns` / `bstd::arrow`.
@@ -75,13 +75,18 @@ Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/editi
 | `denies_glob_imports` | Never use glob imports (`use foo::*`) outside the edition prelude. |
 | `forces_witness_diagnostics` | Include a typed witness and a machine-applicable fix in diagnostics by default. |
 
-### One canonical way per concept
+### One canonical way per concept (`blaze-2026.11`+)
 
+- **Patterns.** Replace `if let`, `while let` and `matches!` with `expr is Pat` in conditions and boolean expressions. Widen integers only when pattern bounds and `TargetLayout` prove the conversion lossless.
+- **Signatures.** Replace `#[blaze::args]` and `TOpts` with direct defaults (`fn f(x: T = expr)`). Use `fn(A) -> B / e` for all callables with effect row `e`.
+- **Inference.** Public (`pub fn`) and private functions infer unambiguous field borrows (`FieldView`), lifetimes and error unions (`-> Result<T, _>`). Annotate only to clarify a contract or resolve ambiguity.
+- **Parameters.** Replace `const N: T` with `comptime N: T`. Declare variance with `out T`, `in T` or `inv T`.
+- **Scoped hazards.** Name only the hazards used in `unsafe(bounds | ptr | ffi | transmute | uninit | union_field | inline_asm | sync)`. Only `unsafe(bounds)` can be discharged by `blaze-verify` when `requires(...)` implies `0 <= idx && idx < len` for every access. The driver does not yet lower these blocks end to end.
 - **Three verification primitives (`blaze-2026.11`+).** State contracts with `requires(...)` and `ensures(...)`. Use erased `proof fn` for lemmas and trait/quotient laws. Replace `law ...: ...;` with `proof fn assoc(...) ensures(...);` in the trait and `proof name(...) {}` with `proof fn assoc(...) {}` in the impl. Migrate `spec fn` to pure `fn` or erased `ghost fn`. Keep erased values and computations in `ghost let` and `ghost { ... }`.
 - **Syntax.** Do not use inferred `.Variant`, Elvis `?:` or interpolated `f"..."` strings. Write `Enum::Variant`, use `Option`/`Result` combinators or `match`, and format with the single macro-free `bstd::fmt::format`/`println` API. Keep `|>` and postfix `.match`.
 - **Effects.** Once `/` and pure-by-default functions are wired, remove and never introduce `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` or `! {..}`.
 - **Errors (Long-Term Blaze Error PL).**
-  - **Types.** Return flat normalized unions of plain error structs (`Result<T, A | B>`). Infer private returns with `-> Result<T, _>`. Use transparent aliases (`type StoreErr = A | B`) and reserve `ErasedError` for open `dyn Trait` boundaries. No wrapper enums, `From`, `thiserror` or `anyhow`.
+  - **Types.** Return flat normalized unions of plain error structs (`Result<T, A | B>`). Use transparent aliases (`type StoreErr = A | B`) and reserve `ErasedError` for open `dyn Trait` boundaries. No wrapper enums, `From`, `thiserror` or `anyhow`.
   - **Propagation.** Pure `?` auto-widens via `TryWidenPlan`. Use `bstd::error::with_scope` for shared context. On failure, `.with_trail_lazy(trail, op, || [])` starts a trail on a raw result and `.note(trail, op, || [])` appends to a traced result. Translate across domains with `into_domain(...)`, preserving root cause and trail. In `const`, `?` turns `Err(e)` into a compile error. Deny Pack 3’s `blaze::lossy_map_err`.
   - **Recovery.** Flow-sensitive `match` narrows the remaining union. Accumulate independent DAG failures with `bstd::error::collect_all`.
   - **ABI.** `Conv::BlazeResult` keeps trails off the hot path. A 4-byte `TrailId` indexes a `#![no_std]` bump arena. Recovery rewinds in one instruction. The optimizer elides discarded trails.

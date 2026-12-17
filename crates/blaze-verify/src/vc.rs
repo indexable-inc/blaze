@@ -269,6 +269,26 @@ impl ProphecyBinding {
     }
 }
 
+/// One array or slice access requiring `0 <= idx && idx < len` in the current IR.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BoundsObligation {
+    pub idx: ExprId,
+    pub len: ExprId,
+}
+
+impl BoundsObligation {
+    pub(crate) fn predicate<'id>(
+        self,
+        ir: &mut VerifyIr<'id>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<PredId, VerifyError> {
+        let zero = ir.const_int(0, alloc)?;
+        let ge_zero = ir.le(zero, self.idx, alloc)?;
+        let lt_len = ir.lt(self.idx, self.len, alloc)?;
+        ir.and(ge_zero, lt_len, alloc)
+    }
+}
+
 /// One standalone verification obligation produced by [`generate_vcs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VcObligation {
@@ -405,9 +425,7 @@ fn generate_vcs_in<'id>(
         if !modified.is_empty() {
             let mut written = false;
             let depth = vc_gen.ir.limits().max_depth;
-            let steps = &mut *vc_gen.budget;
-            visit_exprs(vc_gen.ir, Node::Expr(mu), 0, depth, |expr, _depth| {
-                steps.step()?;
+            visit_exprs(vc_gen.ir, Node::Expr(mu), 0, depth, vc_gen.budget, |expr, _, _| {
                 if let Expr::Var(var) | Expr::Len(var) = expr {
                     written |= modified.as_slice().contains(&var);
                 }
@@ -526,7 +544,7 @@ fn finish_vcs<'id>(
     requires: Option<PredId>,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<VcSet<'id>, VerifyError> {
-    vc_gen.check_vc_cap(after.len())?;
+    vc_gen.ir.check_vc_cap(after.len())?;
 
     let mut out = LinearGuard::new(CompactVec::new(), move |v: CompactVec<VcObligation>| {
         v.drop_with(*alloc.alloc());
@@ -576,23 +594,25 @@ struct VcGen<'a, 'id> {
     plant_drop_inductive: bool,
 }
 
-impl<'a, 'id> VcGen<'a, 'id> {
-    fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
-        let limit = self.ir.limits().max_vcs;
+impl VerifyIr<'_> {
+    pub(crate) fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
+        let limit = self.limits().max_vcs;
         match u32::try_from(count) {
             Ok(n) if n <= limit => Ok(()),
             Ok(n) => Err(VerifyError::TooManyVcs { count: n, limit }),
             Err(_) => Err(VerifyError::TooManyVcs { count: u32::MAX, limit }),
         }
     }
+}
 
+impl<'a, 'id> VcGen<'a, 'id> {
     fn entry_domain(
         &mut self,
         obs: &mut Vec<PendingOb>,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), VerifyError> {
         if let Some(mu) = self.decreases {
-            self.check_vc_cap(obs.len() + 1)?;
+            self.ir.check_vc_cap(obs.len() + 1)?;
             let zero = self.ir.const_int(0, alloc)?;
             let pred = self.ir.le(zero, mu, alloc)?;
             with alloc = *alloc.alloc() {
@@ -610,7 +630,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
     ) -> Result<(), VerifyError> {
         let RecursiveEdge { callee, args_start, args_len, label, path } = edge;
         let mu = self.decreases.ok_or(VerifyError::MissingDecreases { func: callee })?;
-        self.check_vc_cap(obs.len() + 2)?;
+        self.ir.check_vc_cap(obs.len() + 2)?;
         // A caller-supplied rank could decrease even on a call with identical arguments.
         let call_mu = substitute_expr(
             self.ir, mu, self.params, args_start, args_len, self.budget, alloc,
@@ -752,7 +772,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                         alloc,
                     )?;
                 }
-                self.check_vc_cap(obs.len() + 1)?;
+                self.ir.check_vc_cap(obs.len() + 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::CallRequires { callee, label }, pred: requires })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -768,19 +788,16 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 } else {
                     return Ok(());
                 };
-                self.check_vc_cap(obs.len() + 1)?;
+                self.ir.check_vc_cap(obs.len() + 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::Assertion { label }, pred })
                 }.map_err(|_| VerifyError::AllocFailure)?;
                 Ok(())
             }
             Stmt::IndexCheck { idx, len, label } => {
-                let zero = self.ir.const_int(0, alloc)?;
-                let ge_zero = self.ir.le(zero, idx, alloc)?;
-                let lt_len = self.ir.lt(idx, len, alloc)?;
-                let ok = self.ir.and(ge_zero, lt_len, alloc)?;
+                let ok = BoundsObligation { idx, len }.predicate(self.ir, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.check_vc_cap(obs.len() + 1)?;
+                self.ir.check_vc_cap(obs.len() + 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::IndexBounds { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -789,7 +806,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
             Stmt::DisjointCheck { i: lhs, j: rhs, label } => {
                 let ok = self.ir.ne(lhs, rhs, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.check_vc_cap(obs.len() + 1)?;
+                self.ir.check_vc_cap(obs.len() + 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::DisjointIndex { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -802,7 +819,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let hi_ok = self.ir.le(expr, max_e, alloc)?;
                 let ok = self.ir.and(lo_ok, hi_ok, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.check_vc_cap(obs.len() + 1)?;
+                self.ir.check_vc_cap(obs.len() + 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::Overflow { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -839,14 +856,14 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // Branch-local obligations (checks/loops inside then or else).
                 for ob in then_obs {
                     self.budget.step()?;
-                    self.check_vc_cap(combined.len() + 1)?;
+                    self.ir.check_vc_cap(combined.len() + 1)?;
                     let g = self.ir.implies(cond, ob.pred, alloc)?;
                     with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
                 }
                 for ob in else_obs {
                     self.budget.step()?;
-                    self.check_vc_cap(combined.len() + 1)?;
+                    self.ir.check_vc_cap(combined.len() + 1)?;
                     let g = self.ir.implies(not_cond, ob.pred, alloc)?;
                     with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
@@ -918,7 +935,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // the continuation prefix even when one arm contains a loop.
                 for ob in obs.as_slice() {
                     self.budget.step()?;
-                    self.check_vc_cap(result.len() + 1)?;
+                    self.ir.check_vc_cap(result.len() + 1)?;
                     let havoced =
                         substitute_pred(self.ir, ob.pred, exit_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
@@ -927,7 +944,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 }
 
                 // (a) Loop Base Case: `pre ==> invariant` (evaluated in pre-loop state).
-                self.check_vc_cap(result.len() + 1)?;
+                self.ir.check_vc_cap(result.len() + 1)?;
                 with alloc = scratch_alloc {
                     result.try_push(PendingOb {
                         kind: VcKind::LoopBaseCase { loop_stmt: stmt_id },
@@ -938,7 +955,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // (b) Inductive Step & Body Safety Obligations (havoced over `M`, preserving unmodified vars).
                 for ob in body_obs.as_slice() {
                     self.budget.step()?;
-                    self.check_vc_cap(result.len() + 1)?;
+                    self.ir.check_vc_cap(result.len() + 1)?;
                     let havoced =
                         substitute_pred(self.ir, ob.pred, iter_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(iter_guard, havoced, alloc)?;
@@ -1060,8 +1077,17 @@ pub(crate) fn is_const_expr(
     initial_depth: u32,
     max_depth: u32,
 ) -> Result<bool, VerifyError> {
+    is_const_expr_budgeted(ir, expr, initial_depth, max_depth, &mut StepBudget::new(ir.limits().max_steps))
+}
+
+fn is_const_expr_budgeted(
+    ir: &VerifyIr<'_>,
+    expr: ExprId,
+    initial_depth: u32,
+    max_depth: u32,
+    steps: &mut StepBudget,
+) -> Result<bool, VerifyError> {
     let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
-    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
         steps.step()?;
@@ -1091,14 +1117,22 @@ pub(crate) fn is_const_expr(
 
 /// Classifies `pred` into its minimal required [`TheorySlice`].
 pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySlice, VerifyError> {
+    classify_pred_theory_budgeted(ir, pred, &mut StepBudget::new(ir.limits().max_steps))
+}
+
+fn classify_pred_theory_budgeted(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    steps: &mut StepBudget,
+) -> Result<TheorySlice, VerifyError> {
     let max_depth = ir.limits().max_depth;
     let mut has_nonlinear = false;
     let mut has_bv = false;
-    visit_exprs(ir, Node::Pred(pred), 0, max_depth, |expr, depth| {
+    visit_exprs(ir, Node::Pred(pred), 0, max_depth, steps, |expr, depth, steps| {
         match expr {
             Expr::Mul(a, b) => {
-                if !is_const_expr(ir, a, depth + 1, max_depth)?
-                    && !is_const_expr(ir, b, depth + 1, max_depth)?
+                if !is_const_expr_budgeted(ir, a, depth + 1, max_depth, steps)?
+                    && !is_const_expr_budgeted(ir, b, depth + 1, max_depth, steps)?
                 {
                     has_nonlinear = true;
                 }
@@ -1187,10 +1221,10 @@ fn visit_exprs(
     root: Node,
     initial_depth: u32,
     max_depth: u32,
-    mut visit: impl FnMut(Expr, u32) -> Result<(), VerifyError>,
+    steps: &mut StepBudget,
+    mut visit: impl FnMut(Expr, u32, &mut StepBudget) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
     let mut stack = [(root, initial_depth); ITER_STACK_CAP];
-    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
         steps.step()?;
@@ -1202,7 +1236,7 @@ fn visit_exprs(
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         if let Node::Expr(id) = node {
-            visit(ir.expr(id)?, depth)?;
+            visit(ir.expr(id)?, depth, steps)?;
         }
         node.children(ir, depth, |child, level| {
             stack_push(&mut stack, &mut sp, (child, level), level, max_depth)
@@ -1223,11 +1257,16 @@ const fn hypothesis_compatible_with_slice(hyp: TheorySlice, target: TheorySlice)
 }
 
 /// Strips top-level `Implies` wrappers from `pred`, returning the conclusion goal formula.
-pub(crate) fn unwrap_goal(ir: &VerifyIr<'_>, pred: PredId) -> Result<PredId, VerifyError> {
+pub(crate) fn unwrap_goal(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    steps: &mut StepBudget,
+) -> Result<PredId, VerifyError> {
     let max_depth = ir.limits().max_depth;
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(_, rhs) = ir.pred(cur)? {
+        steps.step()?;
         if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
@@ -1307,9 +1346,10 @@ fn collect_pred_syms(
     start: usize,
     initial_depth: u32,
     max_depth: u32,
+    steps: &mut StepBudget,
     scratch: Alloc<'_>,
 ) -> Result<(), VerifyError> {
-    visit_exprs(ir, Node::Pred(pred), initial_depth, max_depth, |expr, _depth| {
+    visit_exprs(ir, Node::Pred(pred), initial_depth, max_depth, steps, |expr, _, _| {
         match expr {
             Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v), scratch),
             Expr::App { func, .. } => push_unique_sym_from(out, start, ReachSym::Func(func), scratch),
@@ -1317,6 +1357,14 @@ fn collect_pred_syms(
             | Expr::Ite { .. } | Expr::Bool(_) => Ok(()),
         }
     })
+}
+
+pub(crate) fn classify_goal_theory(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    steps: &mut StepBudget,
+) -> Result<TheorySlice, VerifyError> {
+    classify_pred_theory_budgeted(ir, unwrap_goal(ir, pred, steps)?, steps)
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)`, classifies `goal`'s [`TheorySlice`],
@@ -1327,9 +1375,9 @@ pub fn prune_and_isolate_context<'id>(
     pred: PredId,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PrunedObligation<'id>, VerifyError> {
-    let goal = unwrap_goal(ir, pred)?;
-    let slice = classify_pred_theory(ir, goal)?;
-    prune_context_for_slice(ir, pred, slice, alloc)
+    let mut steps = StepBudget::new(ir.limits().max_steps);
+    let slice = classify_goal_theory(ir, pred, &mut steps)?;
+    prune_context_for_slice_budgeted(ir, pred, slice, &mut steps, alloc)
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)` and prunes all assumptions unreachable from
@@ -1340,21 +1388,31 @@ pub fn prune_context_for_slice<'id>(
     target_slice: TheorySlice,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PrunedObligation<'id>, VerifyError> {
+    prune_context_for_slice_budgeted(
+        ir, pred, target_slice, &mut StepBudget::new(ir.limits().max_steps), alloc,
+    )
+}
+
+pub(crate) fn prune_context_for_slice_budgeted<'id>(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    target_slice: TheorySlice,
+    steps: &mut StepBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PrunedObligation<'id>, VerifyError> {
     let max_depth = ir.limits().max_depth;
     let scratch = *alloc.alloc();
     // Flattening must not reset the depth allowance of a nested hypothesis.
     let mut all_assumptions = scratch_vec::<(PredId, u32)>(scratch);
-    // A chain of implications and the subsequent reachability fixpoint
-    // share a single allowance, including passes that discover no symbols.
-    let mut steps = StepBudget::new(ir.limits().max_steps);
 
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(lhs, rhs) = ir.pred(cur)? {
+        steps.step()?;
         if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth, &mut steps, scratch)?;
+        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth, steps, scratch)?;
         cur = rhs;
         depth += 1;
     }
@@ -1363,7 +1421,7 @@ pub fn prune_context_for_slice<'id>(
     let m = all_assumptions.len();
     if m == 0 {
         // Even an empty context can have a goal below stripped implications.
-        visit_exprs(ir, Node::Pred(goal), depth, max_depth, |_, _| Ok(()))?;
+        visit_exprs(ir, Node::Pred(goal), depth, max_depth, steps, |_, _, _| Ok(()))?;
         return Ok(PrunedObligation {
             _brand: PhantomData,
             kept_assumptions: CompactVec::new(),
@@ -1375,7 +1433,7 @@ pub fn prune_context_for_slice<'id>(
 
     // Seed reachable symbols from the goal formula.
     let mut reachable = scratch_vec::<ReachSym>(scratch);
-    collect_pred_syms(ir, goal, &mut reachable, 0, depth, max_depth, scratch)?;
+    collect_pred_syms(ir, goal, &mut reachable, 0, depth, max_depth, steps, scratch)?;
     let goal_is_ground = reachable.is_empty();
 
     // Collect symbol spans and theory eligibility for every assumption conjunct.
@@ -1388,13 +1446,13 @@ pub fn prune_context_for_slice<'id>(
     with alloc = scratch { kept_flags.try_reserve(m) }.map_err(|_| VerifyError::AllocFailure)?;
 
     for &(h, hyp_depth) in all_assumptions.as_slice() {
-        let h_slice = classify_pred_theory(ir, h)?;
+        let h_slice = classify_pred_theory_budgeted(ir, h, steps)?;
         let is_ok = hypothesis_compatible_with_slice(h_slice, target_slice);
         with alloc = scratch { eligible.try_push(u8::from(is_ok)) }
             .map_err(|_| VerifyError::AllocFailure)?;
 
         let start = hyp_syms.len();
-        collect_pred_syms(ir, h, &mut hyp_syms, start, hyp_depth, max_depth, scratch)?;
+        collect_pred_syms(ir, h, &mut hyp_syms, start, hyp_depth, max_depth, steps, scratch)?;
         let len = hyp_syms.len() - start;
         with alloc = scratch { hyp_spans.try_push((start, len)) }.map_err(|_| VerifyError::AllocFailure)?;
 
@@ -1466,6 +1524,20 @@ pub fn partition_obligations_by_theory<'id>(
     obligations: &[VcObligation],
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<TheoryPartition<'id>, VerifyError> {
+    partition_obligations_by_theory_budgeted(
+        ir,
+        obligations,
+        &mut StepBudget::new(ir.limits().max_steps),
+        alloc,
+    )
+}
+
+pub(crate) fn partition_obligations_by_theory_budgeted<'id>(
+    ir: &VerifyIr<'_>,
+    obligations: &[VcObligation],
+    steps: &mut StepBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<TheoryPartition<'id>, VerifyError> {
     let mut part = LinearGuard::new(
         TheoryPartition {
             _brand: PhantomData,
@@ -1476,8 +1548,7 @@ pub fn partition_obligations_by_theory<'id>(
         move |p: TheoryPartition<'id>| p.free(alloc),
     );
     for &ob in obligations {
-        let goal = unwrap_goal(ir, ob.pred)?;
-        let slice = classify_pred_theory(ir, goal)?;
+        let slice = classify_goal_theory(ir, ob.pred, steps)?;
         let bucket = match slice {
             TheorySlice::LinearInt => &mut part.linear_int,
             TheorySlice::BitVector => &mut part.bit_vector,
