@@ -1228,12 +1228,15 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     #[blaze::consumes]
     pub fn drop_with_fn<A: Allocator, F: FnMut(T)>(self, alloc: A, teardown: F) {
         // The drain and its closure must finish before this guard frees the buffer.
+        // RawParts has no Drop. Transfer the initialized prefix directly to the guard.
+        let Self { raw } = self;
         let _dealloc = DeallocGuard {
-            ptr: self.raw.ptr_non_null().cast(),
-            layout: self.raw.current_layout(),
+            ptr: raw.ptr_non_null().cast(),
+            layout: raw.current_layout(),
             alloc,
         };
-        self.drop_in_bump_fn(teardown);
+        let mut drain = DrainFnGuard { ptr: raw.ptr_non_null(), rem: raw.len(), teardown };
+        drain.finish();
     }
 
     /// Consumes the vector, tearing down every element `T: DropWith<C>` in reverse order using
@@ -1241,7 +1244,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     ///
     /// Use this for nested linear containers (`Vec<Vec<T>>`, `Vec<String>`, `Vec<GpuBuf>`) whose
     /// elements tear down with a shared/copyable context (`Alloc<'a>`, `&GpuDevice`, etc.).
-    /// `alloc` must own the outer buffer. Prefer [`Self::free_with_each`] in its allocating scope.
+    /// `alloc` must own the outer buffer.
     #[inline]
     #[blaze::consumes]
     pub fn drop_with_each<A: Allocator, C: Copy>(self, alloc: A, elem_cx: C)
@@ -1262,28 +1265,6 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         T: DropWith<Alloc<'a>>,
     {
         self.drop_with_each(alloc, alloc);
-    }
-
-    /// Consumes the vector, tearing down every element `T: DropWith<C>` in reverse order via
-    /// `elem_cx`, and freeing the outer backing block via the active `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free_with_each<C: Copy>(self, elem_cx: C)
-    using alloc: Alloc<'_>
-    where
-        T: DropWith<C>,
-    {
-        self.drop_with_each(alloc, elem_cx);
-    }
-
-    /// Consumes a bump-arena-backed vector, tearing down every linear element in reverse order
-    /// via `teardown` without deallocating the backing buffer (for O(1) bulk-reclaimed arenas).
-    #[blaze::consumes]
-    pub fn drop_in_bump_fn<F: FnMut(T)>(self, teardown: F) {
-        // RawParts has no Drop. Transfer the initialized prefix directly to the guard.
-        let Self { raw } = self;
-        let mut drain = DrainFnGuard { ptr: raw.ptr_non_null(), rem: raw.len(), teardown };
-        drain.finish();
     }
 }
 
@@ -1318,7 +1299,7 @@ impl_vec_index!(VecIdx<T, I>);
 
 /// The scoped counterpart of [`VecIdx`]. Its invariant brand binds every allocation,
 /// growth and release to one [`BrandedAlloc::scope`]. No allocator is stored.
-pub use crate::UnmanagedVecIdx as BrandedVecIdx;
+pub use crate::indexed_vec::BrandedVecIdx;
 
 /// The scoped counterpart of [`Vec`] with native-width lengths.
 pub type BrandedVec<'id, T> = BrandedVecIdx<'id, T, usize>;
@@ -6395,14 +6376,6 @@ mod tests {
         zsts.drop_with_fn(alloc, |elem| elem.drop_with(&mut *zst_drops));
     }
 
-    fn run_bump_custom_handles(registry: &mut HandleRegistry) using alloc: Alloc<'_> {
-        let mut handles: Vec<CustomLinearHandle> = Vec::with_capacity(4);
-        handles.push(CustomLinearHandle::new(10));
-        handles.push(CustomLinearHandle::new(20));
-        handles.push(CustomLinearHandle::new(30));
-        handles.drop_in_bump_fn(|elem| elem.drop_with(&mut *registry));
-    }
-
     #[test]
     fn cap_nested_vec_and_string_drop_with_alloc_elems_zero_leaks() {
         let counting = Counting::new(heap().alloc());
@@ -6461,22 +6434,6 @@ mod tests {
         assert!(empty_reg.closed.is_empty());
         assert_eq!(zst_drops, 3);
         counting.assert_empty();
-    }
-
-    #[test]
-    fn cap_vec_bump_linear_handles_drop_in_bump_fn() {
-        let mut inline = Inline::<512>::new();
-        let mut registry = HandleRegistry::new();
-        {
-            let erased = Erased::new(&inline);
-            with alloc = erased.handle() {
-                run_bump_custom_handles(&mut registry);
-            };
-            assert!(inline.used() > 0);
-        }
-        assert_eq!(registry.closed.as_slice(), &[30, 20, 10]);
-        inline.reset();
-        assert_eq!(inline.used(), 0);
     }
 
     #[test]

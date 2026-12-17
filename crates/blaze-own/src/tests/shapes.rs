@@ -81,7 +81,7 @@ fn shared_segs_readers_see_a_growing_prefix() -> Result<(), Broke> {
                             return;
                         }
                         for i in seen..len {
-                            if segs.get(i).copied() != Some(i as u64 * 3) {
+                            if segs.get(i).copied() != Some(u64::try_from(i).unwrap() * 3) {
                                 *wrong.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("index {i} read wrong"));
                                 return;
                             }
@@ -96,7 +96,7 @@ fn shared_segs_readers_see_a_growing_prefix() -> Result<(), Broke> {
                 *wrong.lock().unwrap_or_else(PoisonError::into_inner) = Some(String::from("a second appender while one is out"));
             }
             for i in 0..total {
-                appender.push(i as u64 * 3);
+                appender.push(u64::try_from(i).unwrap() * 3);
             }
         });
         if let Some(wrong) = wrong.into_inner().unwrap_or_else(PoisonError::into_inner) {

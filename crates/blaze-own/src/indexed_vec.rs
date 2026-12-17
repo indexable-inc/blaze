@@ -1,6 +1,6 @@
 //! Shared index widths and raw storage for [`crate::cap::VecIdx`] and branded collections.
 //!
-//! [`FrameVecIdx`] binds storage to a bump arena. [`UnmanagedVecIdx`] binds growth
+//! `FrameVecIdx` binds storage to a bump arena. [`BrandedVecIdx`] binds growth
 //! and teardown to one branded allocator. Neither stores an allocator.
 //!
 //! | Index | Size on 64-bit targets | Alignment | Maximum length |
@@ -14,16 +14,16 @@
 
 #[cfg(target_pointer_width = "64")]
 use core::mem::size_of;
+#[cfg(test)]
+use core::{fmt, iter::FusedIterator, mem::ManuallyDrop};
 use core::{
     alloc::{Allocator, Layout},
     any::type_name,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
-    fmt,
     hash::{Hash, Hasher},
-    iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, ManuallyDrop},
+    mem::DropGuard,
     ops::{Deref, DerefMut, Index, IndexMut},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
@@ -171,7 +171,7 @@ impl LenIdx for usize {
 
 /// Shared raw storage (`ptr`, `len`, `cap`) for capability and branded vectors.
 ///
-/// Has **no `Drop` impl** so [`UnmanagedVecIdx`] stays purely `#[blaze::linear]` with zero drop glue,
+/// Has **no `Drop` impl** so [`BrandedVecIdx`] stays purely `#[blaze::linear]` with zero drop glue,
 /// while `_owns: PhantomData<T>` declares ownership of `T` for dropck on [`FrameVecIdx`].
 ///
 /// # Invariants
@@ -577,7 +577,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
 /// reset or drop. Growth allocates a fresh slice and copies elements without deallocating the old
 /// bump slice. Dropping a `FrameVecIdx` runs element destructors only (elided for non-`Drop` types)
 /// and performs **zero `deallocate` calls**.
-pub struct FrameVecIdx<'id, T, I: LenIdx> {
+pub(crate) struct FrameVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
     _brand: PhantomData<Brand<'id>>,
 }
@@ -590,7 +590,7 @@ unsafe impl<T: Sync, I: LenIdx> Sync for FrameVecIdx<'_, T, I> {}
 
 // Only the linear vector marks element-preserving mutable receivers with #[blaze::consumes].
 macro_rules! branded_vec_methods {
-    ($grant:ident, $accessor:ident; $($attr:tt)*) => {
+    ($grant:ident, $accessor:ident $(, capacity: $capacity_attr:meta)?; $($attr:tt)*) => {
         #[inline]
         pub fn len(&self) -> usize {
             self.raw.len()
@@ -602,6 +602,7 @@ macro_rules! branded_vec_methods {
         }
 
         /// Capacity in elements (`I::MAX` for zero-sized `T`).
+        $(#[$capacity_attr])?
         #[inline]
         pub fn capacity(&self) -> usize {
             self.raw.capacity()
@@ -632,7 +633,7 @@ macro_rules! branded_vec_methods {
         /// Drops all elements, resetting `len` to 0 while retaining capacity.
         #[inline]
         pub fn clear(&mut self) {
-            self.raw.truncate(0);
+            self.truncate(0);
         }
 
         /// Shortens the vector to `len`, dropping excess elements in place.
@@ -708,22 +709,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         }
     }
 
-    /// Creates a `FrameVecIdx` containing `n` clones of `value` in `arena`.
-    pub fn try_from_elem_in<A: Allocator>(
-        arena: &BrandedBump<'id, A>,
-        value: T,
-        n: usize,
-    ) -> Result<Self, AllocFailure>
-    where
-        T: Clone,
-    {
-        let mut vec = Self::try_with_capacity_in(arena, n)?;
-        // SAFETY: `vec` is empty and has capacity >= `n`.
-        unsafe { vec.raw.extend_elem_unchecked(value, n) };
-        Ok(vec)
-    }
-
-    branded_vec_methods!(BrandedBump, inner;);
+    branded_vec_methods!(BrandedBump, inner, capacity: cfg(test););
 
     /// Reserves room for at least `additional` more elements in `arena` (amortized doubling).
     ///
@@ -777,6 +763,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 
     /// Appends `value`, returning `Err(Refused { value, why })` if growing fails.
+    #[cfg(test)]
     #[blaze::cost(amortized O(1))]
     #[inline]
     pub fn try_push<A: Allocator>(
@@ -833,6 +820,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 }
 
+#[cfg(test)]
 impl<'id, T, I: LenIdx> Default for FrameVecIdx<'id, T, I> {
     #[inline]
     fn default() -> Self {
@@ -861,10 +849,12 @@ unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVecIdx<'id, T, I> {
 }
 
 impl_vec_slice_traits!(LenIdx, FrameVecIdx<'_, T, I>, FrameVecIdx<'_, U, J>);
+#[cfg(test)]
 impl_vec_index!(FrameVecIdx<'_, T, I>);
+#[cfg(test)]
 impl_vec_ref_iter!(LenIdx, FrameVecIdx<'_, T, I>);
 
-/// Branded, linear, heap-backed unmanaged vector (`16` bytes for `I = u32`, `12` bytes for `I = u16`,
+/// Branded, linear, heap-backed vector (`16` bytes for `I = u32`, `12` bytes for `I = u16`,
 /// `24` bytes for `I = usize`).
 ///
 /// Stores **no allocator** and has **no `Drop` impl**. Use [`BrandedAlloc::scope`] and the
@@ -872,32 +862,32 @@ impl_vec_ref_iter!(LenIdx, FrameVecIdx<'_, T, I>);
 /// [`Self::free_elements_with`] or [`DropWith::drop_with`]. The scope keeps the original
 /// allocator live for every access, including reads.
 #[blaze::linear]
-pub struct UnmanagedVecIdx<'id, T, I: LenIdx> {
+pub struct BrandedVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
     _brand: PhantomData<Brand<'id>>,
 }
 
-// SAFETY: `UnmanagedVecIdx` uniquely owns its initialized `T` elements (`T: Send`) and backing
+// SAFETY: `BrandedVecIdx` uniquely owns its initialized `T` elements (`T: Send`) and backing
 // buffer; any subsequent allocation or free still requires `&BrandedAlloc<'id, A>` for `'id`.
-unsafe impl<T: Send, I: LenIdx> Send for UnmanagedVecIdx<'_, T, I> {}
-// SAFETY: a shared `&UnmanagedVecIdx` exposes only `&[T]` (`T: Sync`).
-unsafe impl<T: Sync, I: LenIdx> Sync for UnmanagedVecIdx<'_, T, I> {}
+unsafe impl<T: Send, I: LenIdx> Send for BrandedVecIdx<'_, T, I> {}
+// SAFETY: a shared `&BrandedVecIdx` exposes only `&[T]` (`T: Sync`).
+unsafe impl<T: Sync, I: LenIdx> Sync for BrandedVecIdx<'_, T, I> {}
 
-impl<'id, T, I: LenIdx> Default for UnmanagedVecIdx<'id, T, I> {
+impl<'id, T, I: LenIdx> Default for BrandedVecIdx<'id, T, I> {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
-    /// Creates an empty `UnmanagedVecIdx` with zero allocations (needs no allocator handle).
+impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
+    /// Creates an empty `BrandedVecIdx` with zero allocations (needs no allocator handle).
     #[inline]
     pub const fn new() -> Self {
         Self { raw: RawParts::new(), _brand: PhantomData }
     }
 
-    /// Creates an empty `UnmanagedVecIdx` with room for at least `capacity` elements in `alloc`.
+    /// Creates an empty `BrandedVecIdx` with room for at least `capacity` elements in `alloc`.
     #[inline]
     pub fn try_with_capacity_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
@@ -934,7 +924,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         self.raw
     }
 
-    /// Creates an `UnmanagedVecIdx` containing `n` clones of `value` in `alloc`.
+    /// Creates a `BrandedVecIdx` containing `n` clones of `value` in `alloc`.
     pub fn try_from_elem_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
         value: T,
@@ -945,7 +935,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     {
         let raw = Self::try_with_capacity_in(alloc, n)?.into_raw();
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
-        // the linear `UnmanagedVecIdx` through generic `core::mem::DropGuard`.
+        // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
             unsafe { raw.free_in(alloc.alloc()) };
@@ -967,7 +957,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         }
     }
 
-    /// Creates an `UnmanagedVecIdx` containing clones of `slice` in `alloc`.
+    /// Creates a `BrandedVecIdx` containing clones of `slice` in `alloc`.
     pub fn try_from_slice_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
         slice: &[T],
@@ -977,7 +967,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     {
         let raw = Self::try_with_capacity_in(alloc, slice.len())?.into_raw();
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
-        // the linear `UnmanagedVecIdx` through generic `core::mem::DropGuard`.
+        // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
             unsafe { raw.free_in(alloc.alloc()) };
@@ -987,7 +977,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         Ok(Self { raw: DropGuard::dismiss(guard), _brand: PhantomData })
     }
 
-    /// Creates an `UnmanagedVecIdx` containing clones of `slice` in `alloc`; panics with
+    /// Creates a `BrandedVecIdx` containing clones of `slice` in `alloc`; panics with
     /// [`AllocFailure`] on overflow or OOM.
     #[track_caller]
     pub fn from_slice_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, slice: &[T]) -> Self
@@ -1000,7 +990,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         }
     }
 
-    /// Clones `self` into a fresh `UnmanagedVecIdx` backed by `alloc`.
+    /// Clones `self` into a fresh `BrandedVecIdx` backed by `alloc`.
     #[inline]
     pub fn try_clone_in<A: Allocator>(
         &self,
@@ -1062,7 +1052,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         self.try_grow_cold(alloc, additional, false)
     }
 
-    /// [`UnmanagedVecIdx::try_reserve`], panicking with [`AllocFailure`], naming the allocator, on
+    /// [`BrandedVecIdx::try_reserve`], panicking with [`AllocFailure`], naming the allocator, on
     /// overflow or OOM.
     #[inline]
     #[track_caller]
@@ -1244,7 +1234,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
 }
 
 impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedVecIdx<'id, T, I>
+    for BrandedVecIdx<'id, T, I>
 {
     #[inline]
     #[blaze::consumes]
@@ -1253,9 +1243,9 @@ impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
     }
 }
 
-impl_vec_slice_traits!(LenIdx, UnmanagedVecIdx<'_, T, I>, UnmanagedVecIdx<'_, U, J>);
-impl_vec_index!(UnmanagedVecIdx<'_, T, I>);
-impl_vec_ref_iter!(LenIdx, UnmanagedVecIdx<'_, T, I>);
+impl_vec_slice_traits!(LenIdx, BrandedVecIdx<'_, T, I>, BrandedVecIdx<'_, U, J>);
+impl_vec_index!(BrandedVecIdx<'_, T, I>);
+impl_vec_ref_iter!(LenIdx, BrandedVecIdx<'_, T, I>);
 
 /// Growing methods borrow the arena. Removal and retention only move or drop elements.
 impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
@@ -1279,7 +1269,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
                 return Err(Refused { value, why });
             }
         }
-        let base = self.raw.as_mut_ptr();
+        let base = self.as_mut_ptr();
         // SAFETY: `len < cap` now, so slots `index..=len` are in the block; the tail moves one
         // right (an overlapping copy), then `value` is written into the slot it left.
         unsafe {
@@ -1317,7 +1307,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         if original == 0 {
             return;
         }
-        let base = self.raw.as_mut_ptr();
+        let base = self.as_mut_ptr();
         // Counted empty while it runs: a `keep` or a drop that panics leaves the guard to close
         // the gap and count what is kept, never a slot dropped twice or a hole counted.
         self.raw.len = I::ZERO;
@@ -1351,6 +1341,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Appends every item of `items`; a refused growth is returned, the vector holding what
     /// it held and every item pushed before (the item that did not fit and the rest of the
     /// iterator are dropped).
+    #[cfg(test)]
     pub fn try_extend<A: Allocator>(
         &mut self,
         arena: &BrandedBump<'id, A>,
@@ -1370,12 +1361,12 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 
     /// The elements as a slice that lives as long as the arena borrow: the vector is
-    /// consumed, its block left to the arena (which frees it in bulk). A `T` that needs drop is
-    /// refused at compile time, so no element has a drop to lose; such a vector becomes a
-    /// [`FrameBox`](crate::FrameBox) (`into_boxed_slice`), whose drop drops the elements.
+    /// consumed, its block left to the arena (which frees it in bulk). The elements must
+    /// need no drop because the slice has no owner to run their destructors.
+    #[cfg(test)]
     #[inline]
     pub fn into_slice(self) -> &'id mut [T] {
-        const { assert!(!core::mem::needs_drop::<T>(), "FrameVecIdx::into_slice: elements that need drop go in into_boxed_slice") };
+        const { assert!(!core::mem::needs_drop::<T>(), "FrameVecIdx::into_slice requires elements without drop glue") };
         let this = ManuallyDrop::new(self);
         // SAFETY: slots `0..len` hold initialized values; the block is the arena's, live for
         // `'id` (`Arena`'s points 1 to 4: the vector grew only through an `Arena<'id>`, and no
@@ -1388,7 +1379,8 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
 
 /// A [`FrameVecIdx`] taken by value: its elements, front first (or back first), each moved out
 /// once. Dropping it drops the ones not taken; it frees nothing (the block is the arena's).
-pub struct IntoIter<'id, T> {
+#[cfg(test)]
+pub(crate) struct IntoIter<'id, T> {
     base: NonNull<T>,
     /// The elements not yet taken: `next..end`.
     next: usize,
@@ -1398,10 +1390,13 @@ pub struct IntoIter<'id, T> {
 }
 
 // SAFETY: an `IntoIter` owns the elements not yet taken, as the `FrameVecIdx` it was did.
+#[cfg(test)]
 unsafe impl<T: Send> Send for IntoIter<'_, T> {}
 // SAFETY: `&IntoIter` reaches only `&[T]` (`as_slice`).
+#[cfg(test)]
 unsafe impl<T: Sync> Sync for IntoIter<'_, T> {}
 
+#[cfg(test)]
 impl<'id, T, I: LenIdx> IntoIterator for FrameVecIdx<'id, T, I> {
     type Item = T;
     type IntoIter = IntoIter<'id, T>;
@@ -1414,6 +1409,7 @@ impl<'id, T, I: LenIdx> IntoIterator for FrameVecIdx<'id, T, I> {
     }
 }
 
+#[cfg(test)]
 impl<T> IntoIter<'_, T> {
     /// The elements not yet taken.
     pub fn as_slice(&self) -> &[T] {
@@ -1422,6 +1418,7 @@ impl<T> IntoIter<'_, T> {
     }
 }
 
+#[cfg(test)]
 impl<T> Iterator for IntoIter<'_, T> {
     type Item = T;
 
@@ -1443,6 +1440,7 @@ impl<T> Iterator for IntoIter<'_, T> {
     }
 }
 
+#[cfg(test)]
 impl<T> DoubleEndedIterator for IntoIter<'_, T> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
@@ -1455,9 +1453,12 @@ impl<T> DoubleEndedIterator for IntoIter<'_, T> {
     }
 }
 
+#[cfg(test)]
 impl<T> ExactSizeIterator for IntoIter<'_, T> {}
+#[cfg(test)]
 impl<T> FusedIterator for IntoIter<'_, T> {}
 
+#[cfg(test)]
 impl<T: fmt::Debug> fmt::Debug for IntoIter<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
@@ -1466,6 +1467,7 @@ impl<T: fmt::Debug> fmt::Debug for IntoIter<'_, T> {
 
 // Not `may_dangle` in `'id`: the elements sit in the arena borrowed for `'id`, and dropping them
 // reads that memory (`Arena`'s point 4, as for `FrameVecIdx`).
+#[cfg(test)]
 impl<T> Drop for IntoIter<'_, T> {
     fn drop(&mut self) {
         let (next, end) = (self.next, self.end);
@@ -1506,20 +1508,20 @@ const _: () = {
     // Compact I = u32: strictly 16 bytes (2 ARM64 registers), Option niche = 16 bytes.
     assert!(size_of::<FrameVecIdx<'_, u64, u32>>() == 16);
     assert!(size_of::<Option<FrameVecIdx<'_, u64, u32>>>() == 16);
-    assert!(size_of::<UnmanagedVecIdx<'_, u64, u32>>() == 16);
-    assert!(size_of::<Option<UnmanagedVecIdx<'_, u64, u32>>>() == 16);
+    assert!(size_of::<BrandedVecIdx<'_, u64, u32>>() == 16);
+    assert!(size_of::<Option<BrandedVecIdx<'_, u64, u32>>>() == 16);
     // Small I = u16: strictly 12 bytes (align 4), packs with u32 tag into 16 bytes total!
     assert!(size_of::<FrameVecIdx<'_, u64, u16>>() == 12);
     assert!(size_of::<Option<FrameVecIdx<'_, u64, u16>>>() == 12);
-    assert!(size_of::<UnmanagedVecIdx<'_, u64, u16>>() == 12);
-    assert!(size_of::<Option<UnmanagedVecIdx<'_, u64, u16>>>() == 12);
+    assert!(size_of::<BrandedVecIdx<'_, u64, u16>>() == 12);
+    assert!(size_of::<Option<BrandedVecIdx<'_, u64, u16>>>() == 12);
     assert!(size_of::<(u32, FrameVecIdx<'_, u64, u16>)>() == 16);
-    assert!(size_of::<(u32, UnmanagedVecIdx<'_, u64, u16>)>() == 16);
+    assert!(size_of::<(u32, BrandedVecIdx<'_, u64, u16>)>() == 16);
     // Large I = usize: 24 bytes, Option niche = 24 bytes.
     assert!(size_of::<FrameVecIdx<'_, u64, usize>>() == 24);
     assert!(size_of::<Option<FrameVecIdx<'_, u64, usize>>>() == 24);
-    assert!(size_of::<UnmanagedVecIdx<'_, u64, usize>>() == 24);
-    assert!(size_of::<Option<UnmanagedVecIdx<'_, u64, usize>>>() == 24);
+    assert!(size_of::<BrandedVecIdx<'_, u64, usize>>() == 24);
+    assert!(size_of::<Option<BrandedVecIdx<'_, u64, usize>>>() == 24);
 };
 
 #[cfg(test)]
@@ -1527,7 +1529,7 @@ mod tests {
     use core::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{BrandedAlloc, DropWith, UnmanagedVecIdx};
+    use super::{BrandedAlloc, BrandedVecIdx, DropWith};
     use crate::testing::{Counting, TestHeap};
 
     #[test]
@@ -1535,9 +1537,9 @@ mod tests {
         let first = Counting::new(TestHeap);
         let second = Counting::new(TestHeap);
         let result = BrandedAlloc::scope(&first, |outer| {
-            let source = UnmanagedVecIdx::<u32, u16>::from_slice_in(outer, &[10, 20]);
+            let source = BrandedVecIdx::<u32, u16>::from_slice_in(outer, &[10, 20]);
             let result = BrandedAlloc::scope(&second, |inner| {
-                let mut copy = UnmanagedVecIdx::<u32, u16>::from_slice_in(inner, source.as_slice());
+                let mut copy = BrandedVecIdx::<u32, u16>::from_slice_in(inner, source.as_slice());
                 copy.push(inner, 30);
                 let sum = copy.as_slice().iter().copied().sum::<u32>();
                 copy.drop_with(inner);
@@ -1573,7 +1575,7 @@ mod tests {
         let order = Cell::new(0);
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             BrandedAlloc::scope(&counting, |alloc| {
-                let mut items = UnmanagedVecIdx::<_, u32>::new();
+                let mut items = BrandedVecIdx::<_, u32>::new();
                 for digit in 1..=3 {
                     items.push(alloc, Item { digit, order: &order });
                 }

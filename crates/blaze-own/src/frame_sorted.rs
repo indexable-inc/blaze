@@ -1,10 +1,8 @@
 //! [`FrameSortedMap`] and [`FrameSortedSet`]: ordered by key over one sorted vector in an
 //! arena, holding no allocator (`UNMANAGED-RULES` section 2: "small or read-mostly sorted maps").
-//! Uses `sorted.rs`'s `search`, `range_of`, and `first_unsorted` (one home), with the same costs
-//! (a lookup `O(log n)` compares on one array, an insert or remove `O(n)` moves; build from sorted
-//! entries with `from_sorted` where you can), and a method that may grow takes the arena first
-//! (`map.insert(&arena, k, v)`). It never frees, grows or shrinks through the arena
-//! (`Arena`'s point 1); dropping it drops its entries.
+//! Lookup takes O(log n) comparisons. Insertion and removal move O(n) entries.
+//! Methods that may grow take the arena first (`map.insert(&arena, k, v)`).
+//! Dropping the collection drops its entries and leaves storage to the arena.
 //!
 //! **Size.** 16 bytes, the vector's (pointer, `u32` length, `u32` capacity).
 
@@ -13,7 +11,7 @@ use core::{borrow::Borrow, cmp::Ordering, fmt, mem, ops::RangeBounds};
 use crate::{
     brand::Arena,
     indexed_vec::FrameVecIdx,
-    sorted::{Iter, IterMut, NotSorted, first_unsorted, range_of, search},
+    sorted::{Iter, IterMut, range_of, search},
     vec::{Refused, out_of_bounds},
 };
 
@@ -74,12 +72,6 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
         &mut entry.1
     }
 
-    /// The entries as the sorted vector.
-    #[inline]
-    pub fn into_vec(self) -> FrameVecIdx<'a, (K, V), u32> {
-        self.entries
-    }
-
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
         self.entries.first().map(|(k, v)| (k, v))
     }
@@ -111,15 +103,6 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     #[track_caller]
     pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSortedMap<'a, K, V> {
         FrameSortedMap { entries: FrameVecIdx::with_capacity_in(arena, capacity) }
-    }
-
-    /// Takes over `entries` already strictly increasing by key, checked in `O(n)`; else gives
-    /// where they are not, and the entries are dropped.
-    pub fn from_sorted(entries: FrameVecIdx<'a, (K, V), u32>) -> Result<FrameSortedMap<'a, K, V>, NotSorted> {
-        match first_unsorted(entries.as_slice()) {
-            Some(unsorted) => Err(unsorted),
-            None => Ok(FrameSortedMap { entries }),
-        }
     }
 
     #[inline]
@@ -313,11 +296,6 @@ impl<'a, T> FrameSortedSet<'a, T> {
         self.values.as_slice()
     }
 
-    #[inline]
-    pub fn into_vec(self) -> FrameVecIdx<'a, T, u32> {
-        self.values
-    }
-
     pub fn first(&self) -> Option<&T> {
         self.values.first()
     }
@@ -337,14 +315,6 @@ impl<'a, T> FrameSortedSet<'a, T> {
 }
 
 impl<'a, T: Ord> FrameSortedSet<'a, T> {
-    /// Takes over `values` already strictly increasing, checked in `O(n)`.
-    pub fn from_sorted(values: FrameVecIdx<'a, T, u32>) -> Result<FrameSortedSet<'a, T>, NotSorted> {
-        match values.iter().zip(values.iter().skip(1)).position(|(a, b)| a >= b) {
-            Some(at) => Err(NotSorted { at: at + 1 }),
-            None => Ok(FrameSortedSet { values }),
-        }
-    }
-
     #[inline]
     fn find<Q: Ord + ?Sized>(&self, value: &Q) -> Result<usize, usize>
     where

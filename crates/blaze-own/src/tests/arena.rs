@@ -11,11 +11,11 @@
 //! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
 //! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
 //! one lifetime. `a_lone_growing_vector_takes_its_final_size_once` checks that a lone vector
-//! or string takes about 1x its final size in the arena.
+//! takes about 1x its final size in the arena.
 //!
 //! That the brand keeps a container inside its arena's borrow is a compile-time fact: the
-//! `compile_fail` examples on [`Arena`] (a vector outliving its arena, a slice frozen out of
-//! one), beside the passing one.
+//! `compile_fail` examples on [`Arena`] cover both a collection and a string slice outliving
+//! the arena, beside the passing example.
 
 use std::{
     format,
@@ -28,8 +28,8 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Token, cases, panics, same, tokens};
 use crate::{
-    AllocFailure, Arena, Erased, FrameBox, FrameSortedMap, FrameSortedSet, FrameTexts,
-    FrameVecIdx, Inline, cap,
+    AllocFailure, Arena, Erased, FrameBox, FrameSortedMap, FrameSortedSet, Inline, cap,
+    indexed_vec::FrameVecIdx,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
@@ -63,7 +63,6 @@ fn arena_handles_are_small_and_keep_their_niches() {
     assert_eq!(size_of::<Arena<'_>>(), size_of::<usize>());
     assert_eq!(size_of::<cap::CompactString>(), 16);
     assert_eq!(size_of::<Option<cap::CompactString>>(), 16);
-    assert_eq!(size_of::<crate::FrameSink<'_, '_>>(), 16);
 }
 
 #[test]
@@ -149,9 +148,9 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                     }
                     5 => {
                         let k = tape.index(6, "k");
-                        let iter = (0..k).map(|i| Token::new(v * i as u64));
+                        let iter = (0..k).map(|i| Token::new(v * u64::try_from(i).unwrap()));
                         ours.try_extend(&arena, iter).expect("room for extension");
-                        model.extend((0..k).map(|i| v * i as u64));
+                        model.extend((0..k).map(|i| v * u64::try_from(i).unwrap()));
                     }
                     6 => {
                         let k = tape.index(6, "k");
@@ -318,28 +317,10 @@ fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
     })
 }
 
-/// `frame_format!` writes what `format!` does and takes, for a text with no arguments, its
-/// exact bytes. A preallocated vector clones each item once.
+/// A preallocated vector clones each item once.
 #[test]
-fn frame_format_and_extend_from_slice_match_std() -> Result<(), Broke> {
+fn frame_vec_extend_from_slice_clones_once() -> Result<(), Broke> {
     tokens::fresh();
-    let mut test_arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
-    {
-        let arena = test_arena.arena();
-        let (name, n) = ("naïve", 42_u64);
-        let by_value = frame_format!(arena, "{name}-{n}:{:>4}", n * 2);
-        let by_ref = frame_format!(&arena, "{name}-{n}:{:>4}", n * 2);
-        let want = format!("{name}-{n}:{:>4}", n * 2);
-        same("frame_format! of an arena", by_value.chars(), want.chars())?;
-        same("frame_format! of a borrowed arena", by_ref.chars(), want.chars())?;
-    }
-    test_arena.reset();
-    {
-        let arena = test_arena.arena();
-        let literal = frame_format!(arena, "no arguments");
-        same("a literal's capacity", [literal.capacity(), test_arena.used()].into_iter(), [12, 12].into_iter())?;
-    }
-    test_arena.reset();
     in_arena(|arena| {
         let items: StdVec<Token> = (0..5).map(Token::new).collect();
         let mut copied = FrameVecIdx::<_, u32>::with_capacity_in(&arena, items.len());
@@ -490,9 +471,9 @@ fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
     let mut newest: [Option<usize>; 2] = [None, None];
     for step in 0..tape.index(64, "steps") {
         let (v, k) = (tape.index(2, "vector"), tape.index(2, "arena"));
-        for i in 0..tape.index(9, "pushes") as u64 + 1 {
+        for i in 0..u64::try_from(tape.index(9, "pushes")).unwrap() + 1 {
             let (ptr, cap, extends) = (ours[v].as_ptr(), ours[v].capacity(), counted[k].extends());
-            let value = step as u64 * 16 + i;
+            let value = u64::try_from(step).unwrap() * 16 + i;
             ours[v].push(&arenas[k], value);
             model[v].push(value);
             if ours[v].capacity() == cap {
@@ -547,8 +528,7 @@ fn the_oracle_catches_an_extension_without_the_top_check() {
 }
 
 /// The footprint: a vector grown alone takes one block of its final capacity of the arena (1x),
-/// where one that is never the newest block leaves every old block behind (about 2x). The same
-/// holds for a string.
+/// where one that is never the newest block leaves every old block behind (about 2x).
 #[test]
 fn a_lone_growing_vector_takes_its_final_size_once() {
     const N: u64 = 10_000;
@@ -581,14 +561,6 @@ fn a_lone_growing_vector_takes_its_final_size_once() {
     // Capacities 4, 8, .., 16_384 are all left in the arena: 2 * 16_384 - 4 of them.
     assert_eq!(crowded.used(), (2 * 16_384 - 4) * 8 + fences * 8, "about 2x: every old block left behind");
     assert!(w.iter().copied().eq(0..N));
-
-    let text = TestArena::new(opts());
-    let arena = text.arena();
-    let mut s = crate::FrameStringIdx::<u32>::with_capacity_in(&arena, 0);
-    for _ in 0..N {
-        s.push_str(&arena, "x");
-    }
-    assert_eq!(text.used(), s.capacity(), "a string: 1x");
 }
 
 /// A test arena takes chunks as it needs them, gives all but the first back on `reset`, and
@@ -603,9 +575,9 @@ fn a_test_arena_resets_and_frees() {
         assert_eq!(test.held(), 1 << 10);
         with alloc = arena.alloc() {
             let mut big = cap::Vec::new();
-            big.extend_from_iter((0..5000u32).map(|i| i as u8));
+            big.extend_from_iter((0..=u8::MAX).cycle().take(5000));
             assert!(test.held() > 1 << 10, "a second chunk for what the first could not hold");
-            assert!(big.iter().copied().eq((0..5000u32).map(|i| i as u8)));
+            assert!(big.iter().copied().eq((0..=u8::MAX).cycle().take(5000)));
             big.drop_in_bump();
         }
     }
@@ -696,9 +668,9 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
         let mut ours: FrameSortedMap<'_, u16, Token> = FrameSortedMap::new();
         let mut set: FrameSortedSet<'_, u16> = FrameSortedSet::new();
         let mut model: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
-        let keys = 1 + tape.below(60, "keys") as u16;
+        let keys = 1 + u16::try_from(tape.below(60, "keys")).unwrap();
         for _ in 0..tape.index(80, "steps") {
-            let key = tape.below(u64::from(keys), "key") as u16;
+            let key = u16::try_from(tape.below(u64::from(keys), "key")).unwrap();
             let v = tape.below(1000, "value");
             match tape.below(8, "op") {
                 0 | 1 => {
@@ -736,7 +708,7 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
                     }
                 }
                 _ => {
-                    let m = 2 + tape.below(3, "m") as u16;
+                    let m = 2 + u16::try_from(tape.below(3, "m")).unwrap();
                     ours.retain(|k, _| k % m != 0);
                     set.retain(|k| k % m != 0);
                     model.retain(|k, _| k % m != 0);
@@ -761,49 +733,6 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
         drop(ours);
         tokens::check(0)
     })
-}
-
-/// Compare `FrameTexts` with a `Vec<String>` after each push, pop, lookup or clear.
-fn frame_texts_case(tape: &Tape) -> Result<(), Broke> {
-    in_arena(|arena| {
-        let mut texts = FrameTexts::new();
-        let mut model_texts: StdVec<StdString> = StdVec::new();
-        for _ in 0..tape.index(60, "steps") {
-            match tape.below(6, "op") {
-                0 | 1 => {
-                    let text = *tape.one_of(&["", "a", "naïve", "a longer line of text"], "text");
-                    if texts.push(&arena, text) != model_texts.len() {
-                        return Err(Broke::Oracle(format!("push {text:?}: the index differs from the model")));
-                    }
-                    model_texts.push(StdString::from(text));
-                }
-                2 | 3 => {
-                    if texts.pop() != model_texts.pop().is_some() {
-                        return Err(Broke::Oracle(StdString::from("pop: differs from the model")));
-                    }
-                }
-                4 => {
-                    let at = tape.index(8, "row");
-                    if texts.get(at) != model_texts.get(at).map(StdString::as_str) {
-                        return Err(Broke::Oracle(format!("get {at}: differs from the model")));
-                    }
-                }
-                _ => {
-                    texts.clear();
-                    model_texts.clear();
-                }
-            }
-            if !texts.iter().eq(model_texts.iter().map(StdString::as_str)) || texts.len() != model_texts.len() {
-                return Err(Broke::Oracle(format!("the texts {texts:?} differ from the model's {model_texts:?}")));
-            }
-        }
-        Ok(())
-    })
-}
-
-#[test]
-fn frame_texts_match_std() {
-    blaze_sim::check(cases(300), frame_texts_case);
 }
 
 #[test]

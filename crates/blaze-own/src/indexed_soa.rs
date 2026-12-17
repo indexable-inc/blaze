@@ -56,8 +56,7 @@ use core::{
 };
 
 use crate::{
-    FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, cap,
-    UnmanagedVecIdx, Vec,
+    FrameSoa, LenIdx, Soa, UnmanagedBitCol, Vec, cap,
     bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
     soa::{ColumnAt, Columns, col_start_in, starts_in},
@@ -1450,11 +1449,7 @@ impl_bind_col!(['a, 'id, T, I: LenIdx] cap::VecIdx<T, I> =>
     BrandedCol<'a, 'id, T>, bind_slice;
     BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
 );
-impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] FrameVecIdx<'f, T, I> =>
-    BrandedCol<'a, 'id, T>, bind_slice;
-    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
-);
-impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] UnmanagedVecIdx<'f, T, I> =>
+impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] cap::BrandedVecIdx<'f, T, I> =>
     BrandedCol<'a, 'id, T>, bind_slice;
     BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
 );

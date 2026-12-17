@@ -32,7 +32,7 @@
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
-//! | [`Arena`], [`FrameSink`], [`FrameBytes`], [`FrameTexts`], [`FrameBox`] | borrowed arena storage and its output adapters |
+//! | [`Arena`], [`FrameBytes`], [`FrameBox`] | borrowed arena storage and byte output |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -152,9 +152,7 @@ pub mod fixed;
 pub mod found;
 pub mod frame_box;
 pub mod frame_bytes;
-pub mod frame_flat;
 pub mod frame_sorted;
-pub mod indexed_string;
 pub mod indexed_vec;
 pub mod ghost;
 pub mod heap4;
@@ -193,9 +191,7 @@ pub use heap_arena::{HeapArena, HeapArenaOpts};
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod text;
-pub mod texts;
 pub mod thin_arc;
-pub mod unmanaged_lists;
 pub mod raw_soa;
 pub mod vec;
 pub mod xxhash;
@@ -205,7 +201,7 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AThinArcSlice, Alloc, BBox, Bump, BumpAlloc, Erased,
+    ABTreeMap, ABTreeSet, ABox, ARc, AThinArcSlice, Alloc, BBox, Bump, BumpAlloc, Erased,
     ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
@@ -224,17 +220,15 @@ pub use brand::{
     take_option, with_brand,
 };
 pub use frame_box::FrameBox;
-pub use frame_flat::FrameTexts;
 pub use frame_sorted::{FrameSortedMap, FrameSortedSet};
 pub use frame_bytes::FrameBytes;
-pub use indexed_string::{FrameSink, FrameStringIdx, UnmanagedSink, UnmanagedStringIdx};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
     SeqOp, SliceWriter, common_prefix_len,
 };
 pub use cache_padded::{CACHE_LINE_BYTES, CachePadded};
-pub use indexed_vec::{FrameVecIdx, LenIdx, UnmanagedVecIdx};
+pub use indexed_vec::LenIdx;
 pub use lz77::{
     FseSeqEncTables, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, count_seq_symbols_fast,
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,
@@ -268,7 +262,6 @@ pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, Spin
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
-pub use unmanaged_lists::UnmanagedLists;
 pub use raw_soa::FrameSoa;
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};

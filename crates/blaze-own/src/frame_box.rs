@@ -22,12 +22,9 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use crate::{
-    brand::Arena,
-    error::AllocFailure,
-    indexed_vec::{FrameVecIdx, LenIdx},
-    vec::Refused,
-};
+use crate::{brand::Arena, error::AllocFailure, vec::Refused};
+#[cfg(test)]
+use crate::indexed_vec::{FrameVecIdx, LenIdx};
 
 /// A `T` in the arena borrowed for `'a`, owned: its drop runs `T`'s destructor in place and
 /// frees nothing.
@@ -162,6 +159,7 @@ impl<'a, T: ?Sized> FrameBox<'a, T> {
     }
 }
 
+#[cfg(test)]
 impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// The elements as an owned slice in the arena: the vector is consumed, its block left to
     /// the arena, and the box's drop drops the elements. The form of [`FrameVecIdx::into_slice`]

@@ -44,7 +44,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{BTreeMap, BTreeSet, Box, Rc, ThinArcSlice, VecDeque, brand::Arena};
+use crate::{BTreeMap, BTreeSet, Box, Rc, ThinArcSlice, brand::Arena};
 #[cfg(test)]
 use crate::plant::{self, Plant};
 
@@ -1164,8 +1164,6 @@ impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
 /// A [`Box`] over a [`Bump`] arena handle.
 pub type BBox<'a, T> = Box<T, Bump<'a>>;
 
-/// A [`VecDeque`] over the handle.
-pub type ADeque<'a, T> = VecDeque<T, Alloc<'a>>;
 /// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).
 pub type ABox<'a, T> = Box<T, Alloc<'a>>;
 /// An [`Rc`] over the handle.
