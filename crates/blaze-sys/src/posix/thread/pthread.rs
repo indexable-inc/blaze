@@ -534,8 +534,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[blaze::nopanic]
 fn key_bit(key: pthread_key_t) -> Option<(&'static AtomicU64, u64)> {
     static LIVE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-    let Ok(index) = usize::try_from(key >> 6) else { return None };
-    Some((LIVE.get(index)?, 1u64 << (key & 63)))
+    let Ok(key) = u32::try_from(key) else { return None };
+    let index = crate::u32_to_usize(key >> 6);
+    Some((LIVE.get(index)?, 1u64.wrapping_shl(key)))
 }
 
 /// A new thread key with `destructor`: `pthread_key_create`. [`Errno::Again`] when the
@@ -780,7 +781,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
         // stack slots, without a Rust load. Both outputs are exclusive and above the
         // source. The bounded copy must fill every inspected word before use.
         let status = unsafe {
-            crate::macos::cold::mach_vm_read_overwrite()(
+            crate::macos::cold::read_vm(
                 super::mach_task_self(), crate::usize_to_u64(at), bytes,
                 crate::usize_to_u64(words.as_mut_ptr().expose_provenance()), core::ptr::addr_of_mut!(copied),
             )
@@ -788,7 +789,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
         if status != 0 || copied != bytes {
             return Err(Errno::Fault);
         }
-        for &value in words.iter().take(count) {
+        for &value in words.get(..count).ok_or(Errno::Range)? {
             if value != 0 {
                 return Ok(range.high.saturating_sub(at));
             }

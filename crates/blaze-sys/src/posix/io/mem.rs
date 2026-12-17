@@ -396,9 +396,10 @@ pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<()
         return Err(Errno::Io);
     }
     let address = at.as_ptr().addr();
-    let mask = page - 1;
+    let mask = page.wrapping_sub(1);
     let rounded = len.checked_add(mask).ok_or(Errno::Inval)? & !mask;
-    if address & mask != 0 || address.checked_add(rounded).is_none() || held.len() < rounded / page {
+    let pages = rounded.wrapping_shr(page.trailing_zeros());
+    if address & mask != 0 || address.checked_add(rounded).is_none() || held.len() < pages {
         return Err(Errno::Inval);
     }
     // SAFETY: the kernel inspects page tables only. Alignment and capacity above

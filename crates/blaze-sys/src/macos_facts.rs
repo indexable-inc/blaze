@@ -150,7 +150,9 @@ impl MacFacts {
         }
         // The string's bytes, without the NUL the kernel counts.
         let written = text.get(..len).ok_or(FactsError::Version)?;
-        let version = written.strip_suffix(&[0]).ok_or(FactsError::Version)?;
+        let [version @ .., 0] = written else {
+            return Err(FactsError::Version);
+        };
         // The decimal parser rejects any interior NUL.
         let os = OsVersion::parse(version).ok_or(FactsError::Version)?;
 

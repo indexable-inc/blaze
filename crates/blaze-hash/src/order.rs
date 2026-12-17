@@ -595,7 +595,7 @@ impl<K, V, S, A: Allocator + Clone> IntoIterator for OrderMap<K, V, S, A> {
     #[inline]
     fn into_iter(mut self) -> IntoIter<K, V, A> {
         let alloc = self.table.take_index_allocator();
-        let entries = core::mem::replace(&mut self.entries, Vec::new());
+        let entries = blaze_own::replace_linear(&mut self.entries, Vec::new());
         let (ptr, len, cap) = entries.into_raw_parts();
         // SAFETY: Erased forwarded every request to this exact allocator.
         // Transfer all initialized slots and the unchanged capacity once to

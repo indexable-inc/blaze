@@ -391,7 +391,7 @@ pub struct FixedSliceWrite {
 
 #[blaze::noalloc]
 pub fn validate_disjoint_writes(slices: &[DisjointWrite<'_>]) -> Result<u64, BulkError> {
-    validate_write_ranges(slices.iter().map(|slice| (slice.file_offset, slice.bytes.len())))
+    validate_write_ranges(slices, |slice| (slice.file_offset, slice.bytes.len()))
 }
 
 #[blaze::noalloc]
@@ -414,14 +414,14 @@ pub fn validate_disjoint_fixed_writes(
             return Err(BulkError::BufferTooSmall { needed: end, capacity: pool.slot_bytes() });
         }
     }
-    validate_write_ranges(slices.iter().map(|slice| (slice.file_offset, slice.len)))
+    validate_write_ranges(slices, |slice| (slice.file_offset, slice.len))
 }
 
 #[blaze::noalloc]
-fn validate_write_ranges<I>(ranges: I) -> Result<u64, BulkError>
-where
-    I: Iterator<Item = (u64, usize)> + Clone,
-{
+fn validate_write_ranges<T, #[blaze::noalloc] F: Fn(&T) -> (u64, usize) + Copy>(
+    slices: &[T],
+    range: F,
+) -> Result<u64, BulkError> {
     let overflow: BulkError =
         BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
     let mut total: u64 = 0;
@@ -433,7 +433,10 @@ where
 
     // Single O(N) fast pass: validate every range bound and total byte count, catch immediate
     // adjacent overlaps in O(1), and prove disjointness in O(N) whenever ranges are sorted.
-    for (offset, len) in ranges.clone() {
+    let mut rest = slices;
+    while let Some((slice, tail)) = rest.split_first() {
+        rest = tail;
+        let (offset, len) = range(slice);
         if len == 0 {
             continue;
         }
@@ -466,13 +469,18 @@ where
 
     // Slow path for genuinely out-of-order ranges (no heap allocation permitted here): all
     // individual bounds were already proven <= i64::MAX in the linear pass above.
-    let mut outer: I = ranges;
-    while let Some((first_offset, first_len)) = outer.next() {
+    rest = slices;
+    while let Some((first, tail)) = rest.split_first() {
+        rest = tail;
+        let (first_offset, first_len) = range(first);
         if first_len == 0 {
             continue;
         }
         let first_end: u64 = first_offset.wrapping_add(crate::usize_to_u64(first_len));
-        for (second_offset, second_len) in outer.clone() {
+        let mut others = tail;
+        while let Some((second, next)) = others.split_first() {
+            others = next;
+            let (second_offset, second_len) = range(second);
             if second_len == 0 || second_offset >= first_end {
                 continue;
             }
@@ -745,9 +753,12 @@ mod validate_write_ranges_tests {
 
     #[test]
     fn sorted_disjoint_and_touching_ranges_validate_in_linear_pass() {
-        let count: u64 = 20_000;
-        let total: u64 = crate::test_support::ok(validate_write_ranges((0..count).map(|i| (i * 4096, 4096))));
-        assert_eq!(total, count * 4096);
+        let mut offsets = [0u16; 20_000];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            *offset = crate::test_support::ok(u16::try_from(i));
+        }
+        let total = validate_write_ranges(&offsets, |&offset| (u64::from(offset), 1));
+        assert_eq!(total, Ok(crate::usize_to_u64(offsets.len())));
 
         let slices: [DisjointWrite<'_>; 3] = [
             DisjointWrite { file_offset: 0, bytes: b"abcd" },

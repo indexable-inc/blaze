@@ -89,7 +89,7 @@ mod image {
     impl Drop for Image {
         fn drop(&mut self) {
             // SAFETY: this Image owns one dlopen reference.
-            if unsafe { (self.close)(self.handle.as_ptr()) } != 0 {
+            if unsafe { crate::macos::cold::close_image(self.close, self.handle.as_ptr()) } != 0 {
                 // Drop cannot report a loader error. A second close risks another owner's reference.
             }
         }

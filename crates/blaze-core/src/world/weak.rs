@@ -370,7 +370,9 @@ impl World {
         let id = self.next;
         let mut view = View::from_entries(self.view_of(who));
         view.put(cell, id);
-        let msgs = self.cells.get_mut(cell).ok_or(Refusal::NotACell)?;
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NotACell);
+        };
         let place = insert_at(msgs, at, Msg { id, value, view: View::from_entries(&[]), glued: false });
         let mut published = if releases(order) {
             View::from_entries(&view.entries)
@@ -378,7 +380,12 @@ impl World {
             View::from_entries(&[(cell, id)])
         };
         join_view(&self.cells, &mut published, extra);
-        let m = self.cells.get_mut(cell).and_then(|msgs| msgs.get_mut(place)).ok_or(Refusal::NoMessage)?;
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NoMessage);
+        };
+        let Some(m) = msgs.get_mut_at(place) else {
+            return Err(Refusal::NoMessage);
+        };
         m.view = published;
         put_at(&mut self.views, who, view);
         self.next = id + 1;
@@ -512,7 +519,12 @@ impl World {
         }
         let (value, extra) = (m.value, View::from_entries(&m.view.entries));
         self.read_msg(who, cell, read, success)?;
-        let m = self.cells.get_mut(cell).and_then(|msgs| msgs.get_mut(read)).ok_or(Refusal::NoMessage)?;
+        let Some(msgs) = self.cells.get_mut_at(cell) else {
+            return Err(Refusal::NoMessage);
+        };
+        let Some(m) = msgs.get_mut_at(read) else {
+            return Err(Refusal::NoMessage);
+        };
         m.glued = true;
         self.write_msg(who, cell, read + 1, new, success, &extra.entries)?;
         Ok(Got { value, flag: true })

@@ -384,8 +384,10 @@ pub use crate::macos::cold::_NSGetEnviron;
 ///
 /// Pre-warms the normal child path before `fork()` so this works cleanly under
 /// lazy slot JIT as well as AOT.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// Both targets check the child code after `fork` returns for allocation and panic.
+/// Only Linux extends those guarantees to the entire operation. Darwin's `fork` can
+/// run arbitrary registered `pthread_atfork` handlers.
+#[cfg_attr(target_os = "linux", blaze::noalloc, blaze::nopanic)]
 pub fn fork_atomic_swap(
     target: &core::sync::atomic::AtomicUsize,
     new: usize,
@@ -395,6 +397,68 @@ pub fn fork_atomic_swap(
 
     const WORD: usize = core::mem::size_of::<usize>();
     const LEN: usize = WORD * 2;
+
+    enum SwapPath<'a> {
+        Warm,
+        Child { target: &'a AtomicUsize, new: usize },
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn swap_and_report(path: SwapPath<'_>, wr_fd: crate::Fd) -> Result<(), crate::Errno> {
+        let exit_code = |error: crate::Errno| -> core::ffi::c_int {
+            // wait reports only the low byte. Reserve zero for an unknown failure.
+            let code = error.raw();
+            if code <= 255 { core::ffi::c_int::from(code) } else { 0 }
+        };
+
+        let warm = AtomicUsize::new(0);
+        let (target, new) = match path {
+            SwapPath::Warm => (&warm, 0),
+            SwapPath::Child { target, new } => (target, new),
+        };
+        let prev = target.swap(new, Ordering::SeqCst);
+        let after = target.load(Ordering::SeqCst);
+        let prev_bytes = prev.to_ne_bytes();
+        let after_bytes = after.to_ne_bytes();
+        let mut msg = [0u8; LEN];
+        let mut i = 0;
+        while i < WORD {
+            if let (Some(dst), Some(&b)) = (msg.get_mut(i), prev_bytes.get(i)) {
+                *dst = b;
+            }
+            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD.wrapping_add(i)), after_bytes.get(i)) {
+                *dst = b;
+            }
+            i = i.wrapping_add(1);
+        }
+        let send = |bytes: &[u8]| crate::posix::retry_intr(|| sys_io::write(wr_fd, bytes));
+        if let SwapPath::Warm = path {
+            let _ = core::hint::black_box(exit_code(crate::Errno::Io));
+            let _ = core::hint::black_box(msg.get(0..));
+            let _ = core::hint::black_box(0usize.saturating_add(0));
+            send(&[])?;
+            // Signal zero is a probe. An implementation may reject it as a non-signal.
+            return match sys_sig::raise_signal(0) {
+                Ok(()) | Err(crate::Errno::Inval) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        let mut sent = 0;
+        while sent < LEN {
+            let Some(rest) = msg.get(sent..) else { break };
+            match send(rest) {
+                Ok(0) => sys_sig::exit_now(0),
+                Ok(n) => sent = sent.saturating_add(n),
+                Err(error) => sys_sig::exit_now(exit_code(error)),
+            }
+        }
+        // A denied signal must not strand the parent waiting for the pipe or child.
+        match sys_sig::raise_signal(sys_sig::SIGKILL) {
+            Err(error) => sys_sig::exit_now(exit_code(error)),
+            Ok(()) => sys_sig::exit_now(0),
+        }
+    }
 
     // Only the fork child needs this pipe.
     #[cfg(target_os = "linux")]
@@ -412,16 +476,7 @@ pub fn fork_atomic_swap(
     let wr_fd = wr.fd();
     // Pre-warm the normal child path before `fork()` (lazy slot JIT) using a
     // local atomic so `target` is never written in the parent.
-    let send = |bytes: &[u8]| crate::posix::retry_intr(|| sys_io::write(wr_fd, bytes));
-    send(&[])?;
-    // Signal zero is a probe. An implementation may reject it as a non-signal.
-    match sys_sig::raise_signal(0) {
-        Ok(()) | Err(crate::Errno::Inval) => {}
-        Err(error) => return Err(error),
-    }
-    let warm = AtomicUsize::new(0);
-    let _ = warm.load(Ordering::SeqCst);
-    let _ = warm.swap(0, Ordering::SeqCst);
+    swap_and_report(SwapPath::Warm, wr_fd)?;
 
     #[cfg(target_os = "macos")]
     let pid = {
@@ -445,38 +500,9 @@ pub fn fork_atomic_swap(
     };
 
     if pid == 0 {
-        let prev = target.swap(new, Ordering::SeqCst);
-        let after = target.load(Ordering::SeqCst);
-        let prev_bytes = prev.to_ne_bytes();
-        let after_bytes = after.to_ne_bytes();
-        let mut msg = [0u8; LEN];
-        let mut i = 0;
-        while i < WORD {
-            if let (Some(dst), Some(&b)) = (msg.get_mut(i), prev_bytes.get(i)) {
-                *dst = b;
-            }
-            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD.wrapping_add(i)), after_bytes.get(i)) {
-                *dst = b;
-            }
-            i = i.wrapping_add(1);
-        }
-        let mut sent = 0;
-        while sent < LEN {
-            let Some(rest) = msg.get(sent..) else { break };
-            match send(rest) {
-                Ok(0) => break,
-                Ok(n) => sent = sent.saturating_add(n),
-                Err(_) => break,
-            }
-        }
-        // A denied signal must not strand the parent waiting for the pipe or child.
-        match sys_sig::raise_signal(sys_sig::SIGKILL) {
-            Err(error) => {
-                // wait reports only the low byte. Reserve zero for an unknown failure.
-                let code = error.raw();
-                sys_sig::exit_now(if code <= 255 { i32::from(code) } else { 0 });
-            }
-            Ok(()) => sys_sig::exit_now(0),
+        // Only the warm path returns. Never unwind into parent descriptor cleanup.
+        match swap_and_report(SwapPath::Child { target, new }, wr_fd) {
+            Ok(()) | Err(_) => sys_sig::exit_now(0),
         }
     }
 
@@ -489,7 +515,7 @@ pub fn fork_atomic_swap(
         match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
             Ok(Some((_, status))) => {
                 if let Some(code) = status.exit_code() {
-                    // Only a failed SIGKILL returns from the child via exit_now.
+                    // The child calls exit_now if the pipe write or SIGKILL fails.
                     return Err(match u16::try_from(code) {
                         Ok(0) | Err(_) => crate::Errno::Io,
                         Ok(raw) => crate::Errno::from_raw(raw),

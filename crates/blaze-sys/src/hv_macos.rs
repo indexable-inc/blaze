@@ -410,8 +410,10 @@ impl HvVcpu<'_> {
     #[blaze::nopanic]
     pub fn read_regs(&self) -> Result<HvAarch64Regs, HvMacosError> {
         let mut regs = HvAarch64Regs::default();
-        for (idx, slot) in (0u32..).zip(&mut regs.x) {
-            *slot = self.get_reg(HV_REG_X0.wrapping_add(idx))?;
+        let mut reg = HV_REG_X0;
+        for slot in &mut regs.x {
+            *slot = self.get_reg(reg)?;
+            reg = reg.wrapping_add(1);
         }
         regs.pc = self.get_reg(HV_REG_PC)?;
         regs.pstate = self.get_reg(HV_REG_CPSR)?;
@@ -430,8 +432,10 @@ impl HvVcpu<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), HvMacosError> {
-        for (idx, &val) in (0u32..).zip(&regs.x) {
-            self.set_reg(HV_REG_X0.wrapping_add(idx), val)?;
+        let mut reg = HV_REG_X0;
+        for &val in &regs.x {
+            self.set_reg(reg, val)?;
+            reg = reg.wrapping_add(1);
         }
         self.set_reg(HV_REG_PC, regs.pc)?;
         self.set_reg(HV_REG_CPSR, regs.pstate)?;

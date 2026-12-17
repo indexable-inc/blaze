@@ -473,7 +473,14 @@ mod on_macos {
         // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `MAXPATHLEN` (1024) bytes
         // into `buf`, which is `PATH_MAX` (1024) live writable bytes for the call.
         said(unsafe { fcntl(fd.raw(), F_GETPATH, buf.as_mut_ptr().cast::<c_void>()) })?;
-        buf.iter().position(|&byte| byte == 0).ok_or(Errno::NameTooLong)
+        let mut len = 0usize;
+        while let Some(&byte) = buf.get(len) {
+            if byte == 0 {
+                return Ok(len);
+            }
+            len = len.wrapping_add(1);
+        }
+        Err(Errno::NameTooLong)
     }
 
     /// `fcntl(F_BARRIERFSYNC)`: the file's bytes ordered before any later write reaches the
@@ -977,7 +984,7 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
 #[blaze::nopanic]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int, Errno> {
     // SAFETY: the caller guarantees the device accepts this pointer and all accesses it makes.
-    said(unsafe { crate::macos::cold::ioctl()(fd.raw(), request, arg) })
+    said(unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), request, arg) })
 }
 
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a

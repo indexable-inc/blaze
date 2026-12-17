@@ -268,6 +268,16 @@ pub mod cold {
         unsafe { core::mem::transmute(resolve(&SLOT, names::IOCTL)) }
     }
 
+    /// # Safety
+    /// The request must accept this pointer or ignore it. Meet its buffer and
+    /// lifetime requirements and allow dyld to run on first use.
+    #[blaze::noalloc(trusted = "libSystem ioctl passes the caller's buffer to the kernel")]
+    #[blaze::nopanic(trusted = "libSystem ioctl reports errors through errno")]
+    pub(crate) unsafe fn ioctl_ptr(fd: c_int, request: core::ffi::c_ulong, arg: *mut c_void) -> c_int {
+        // SAFETY: the caller supplies the request's argument at the variadic ABI.
+        unsafe { ioctl()(fd, request, arg) }
+    }
+
     // Keep these bindings private. Exporting the C names would interpose on
     // unrelated async-signal-safe callers that cannot do first-use dyld work.
     #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
@@ -295,6 +305,16 @@ pub mod cold {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and mach/mach_vm.h declares this ABI.
         unsafe { core::mem::transmute(resolve(&SLOT, names::MACH_VM_READ_OVERWRITE)) }
+    }
+
+    /// # Safety
+    /// Provide exclusive output storage for `bytes` at `dest` and one u64 at
+    /// `copied`. Resolve before suspending any thread that may hold the dyld lock.
+    #[blaze::noalloc(trusted = "mach_vm_read_overwrite copies into caller-owned memory")]
+    #[blaze::nopanic(trusted = "mach_vm_read_overwrite returns a Mach status code")]
+    pub(crate) unsafe fn read_vm(task: u32, at: u64, bytes: u64, dest: u64, copied: *mut u64) -> c_int {
+        // SAFETY: the caller guarantees writable storage for both outputs.
+        unsafe { mach_vm_read_overwrite()(task, at, bytes, dest, copied) }
     }
 
     /// `RTLD_LAZY` (`<dlfcn.h>`): standard lazy binding flag for `dlopen`.
@@ -337,7 +357,7 @@ pub mod cold {
                 // only this thread's extra reference, leaving the published handle live.
                 let status = unsafe {
                     let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(close);
-                    call(handle)
+                    close_image(call, handle)
                 };
                 if status != 0 {
                     binding_failed(EXTRA_REFERENCE);
@@ -345,6 +365,16 @@ pub mod cold {
                 winner
             }
         }
+    }
+
+    /// # Safety
+    /// `call` must be libSystem's dlclose. Give up one owned reference to
+    /// libSystem or a system framework with no Rust finalizers.
+    #[blaze::noalloc(trusted = "dyld releases a system image reference without the Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem dlclose reports failure by status")]
+    pub(crate) unsafe fn close_image(call: unsafe extern "C" fn(*mut c_void) -> c_int, handle: *mut c_void) -> c_int {
+        // SAFETY: the caller checked the symbol and owns the reference.
+        unsafe { call(handle) }
     }
 
     /// Look up `name` directly in `libSystem.B.dylib`, bypassing this table's own definitions.
@@ -380,10 +410,12 @@ pub mod cold {
     /// binding through directly imported write and abort without unwinding across C.
     #[cold]
     fn binding_failed(name: &'static CStr) -> ! {
-        for bytes in [b"blaze_sys: libSystem binding failed for ".as_slice(), name.to_bytes(), b"\n"] {
+        let mut parts: &[&[u8]] = &[b"blaze_sys: libSystem binding failed for ", name.to_bytes(), b"\n"];
+        while let Some((&bytes, rest)) = parts.split_first() {
             if crate::posix::io::write(crate::Fd::STDERR, bytes) != Ok(bytes.len()) {
                 break;
             }
+            parts = rest;
         }
         crate::posix::signal::abort()
     }
@@ -2317,7 +2349,7 @@ pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {
     const TIOCGWINSZ: core::ffi::c_ulong = 0x4008_7468;
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one winsize into the aligned, exclusive local.
-    let said = unsafe { cold::ioctl()(fd.raw(), TIOCGWINSZ, core::ptr::addr_of_mut!(size)) };
+    let said = unsafe { cold::ioctl_ptr(fd.raw(), TIOCGWINSZ, core::ptr::addr_of_mut!(size).cast()) };
     if said != 0 {
         return Err(crate::posix::signal::errno());
     }
