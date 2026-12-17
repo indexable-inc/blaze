@@ -58,6 +58,16 @@ pub trait Datum {
     fn same_data(&self, other: &Self) -> bool;
 }
 
+fn validate_pins(pinned_symbols: &[Symbol]) -> Result<(), FoldError> {
+    if !pinned_symbols.is_sorted() {
+        return Err(FoldError::Incomplete("ICF pinned symbol order"));
+    }
+    Ok(())
+}
+
+/// `by_target` must be a permutation with candidates in strictly increasing
+/// symbol order. Layout visits that order and needs each representative first.
+/// `pinned_symbols` must be sorted for binary search.
 pub fn dedup_readonly_data<D: Datum>(
     data: &[D],
     by_target: &[u32],
@@ -71,6 +81,7 @@ pub fn dedup_readonly_data<D: Datum>(
     if by_target.len() != data.len() || is_init.len() != data.len() || is_custom.len() != data.len() {
         return Err(FoldError::Incomplete("ICF datum tables"));
     }
+    validate_pins(pinned_symbols)?;
     let mut rep = LinearGuard::new(
         CapVec::try_with_capacity(data.len())
             .map_err(|cause| FoldError::Allocation { what: "ICF datum representatives", cause })?,
@@ -81,15 +92,30 @@ pub fn dedup_readonly_data<D: Datum>(
             .map_err(|cause| FoldError::Allocation { what: "ICF datum alignments", cause })?,
         move |v| v.drop_with(alloc),
     );
-    for (i, datum) in (0..count).zip(data) {
+    for i in 0..count {
         rep.push(i);
-        effective_align.push(datum.align());
+        effective_align.push(0);
     }
 
     let mut entries = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut previous = None;
     for (rank, &i) in by_target.iter().enumerate() {
         let datum = data.get(idx(i)).ok_or(FoldError::Limit("ICF datum index", u64::from(i)))?;
+        // Zero marks an unvisited index. Equal table lengths then prove coverage.
+        let slot = at_mut(effective_align.as_mut_slice(), idx(i))?;
+        if *slot != 0 {
+            return Err(FoldError::Incomplete("duplicate ICF datum index"));
+        }
+        let align = datum.align();
+        if !align.is_power_of_two() {
+            return Err(FoldError::Limit("ICF datum alignment", u64::from(align)));
+        }
+        *slot = align;
         if let Some(symbol) = datum.candidate() {
+            if previous.is_some_and(|prev| prev >= symbol) {
+                return Err(FoldError::Incomplete("ICF candidate symbol order"));
+            }
+            previous = Some(symbol);
             if !*at(is_init, idx(i))? && !*at(is_custom, idx(i))? && pinned_symbols.binary_search(&symbol).is_err() {
                 entries.try_push((datum.digest(), rank, i))
                     .map_err(|failure| FoldError::Allocation { what: "ICF datum hashes", cause: failure.why })?;
@@ -105,12 +131,14 @@ pub fn dedup_readonly_data<D: Datum>(
         let representative = at(data, idx(canonical))?;
         for &(_, _, current) in rest {
             let datum = at(data, idx(current))?;
-            if representative.same_data(datum) {
+            let len = datum.byte_len();
+            if representative.byte_len() == len && representative.same_data(datum) {
                 *at_mut(rep.as_mut_slice(), idx(current))? = canonical;
+                let current_align = *at(effective_align.as_slice(), idx(current))?;
                 let align = at_mut(effective_align.as_mut_slice(), idx(canonical))?;
-                *align = (*align).max(datum.align());
+                *align = (*align).max(current_align);
                 deduped_items += 1;
-                deduped_bytes = deduped_bytes.checked_add(usize_to_u64(datum.byte_len()))
+                deduped_bytes = deduped_bytes.checked_add(usize_to_u64(len))
                     .ok_or(FoldError::Limit("ICF deduplicated bytes", u64::MAX))?;
             }
         }
@@ -121,6 +149,70 @@ pub fn dedup_readonly_data<D: Datum>(
         deduped_items,
         deduped_bytes,
     })
+}
+
+#[cfg(test)]
+mod datum_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct Item {
+        id: u8,
+        byte: u8,
+        align: u32,
+    }
+
+    impl Datum for Item {
+        fn align(&self) -> u32 { self.align }
+        fn byte_len(&self) -> usize { 1 }
+        fn candidate(&self) -> Option<Symbol> { Some(Symbol([self.id; 32])) }
+        fn digest(&self) -> Digest { Digest::new() }
+        fn same_data(&self, other: &Self) -> bool { self.byte == other.byte }
+    }
+
+    #[test]
+    fn rejects_invalid_alignment_permutations_and_search_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let first = Item { id: 1, byte: 0, align: 1 };
+            let second = Item { id: 2, ..first };
+            let none: &[Symbol] = &[];
+            let reversed = [Symbol([2; 32]), Symbol([1; 32])];
+            for (item, order, pins) in [
+                (Item { align: 0, ..second }, [0, 1], none),
+                (Item { align: 3, ..second }, [0, 1], none),
+                (second, [0, 0], none),
+                (second, [0, u32::MAX], none),
+                (second, [1, 0], none),
+                (first, [0, 1], none),
+                (second, [0, 1], reversed.as_slice()),
+            ] {
+                let result = dedup_readonly_data(&[first, item], &order, &[false; 2], &[false; 2], pins);
+                assert!(result.map(|plan| plan.free()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn digest_collision_respects_exact_bytes_pins_and_target_rank() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let first = Item { id: 1, byte: 0, align: 4 };
+            let items = [
+                Item { id: 4, align: 1 << 31, ..first },
+                Item { id: 3, ..first },
+                Item { id: 2, byte: 1, ..first },
+                first,
+            ];
+            let plan = dedup_readonly_data(
+                &items, &[3, 2, 1, 0], &[false; 4], &[false; 4], &[Symbol([3; 32])],
+            ).unwrap();
+            assert_eq!(plan.rep.as_slice(), &[3, 1, 2, 3]);
+            assert_eq!(plan.effective_align.as_slice(), &[1 << 31, 4, 4, 1 << 31]);
+            assert_eq!((plan.deduped_items, plan.deduped_bytes), (1, 1));
+            plan.free();
+        }
+    }
 }
 
 #[must_use]
@@ -216,6 +308,10 @@ fn structure_hash(record: &RecordView<'_>, reloc_kind_tag: impl Fn(RelocKind) ->
     hash.word(u64::from(record.code_align()));
     hash.word(u64::from(record.relro_align()));
     hash.word(u64::from(record.is_x86_64()));
+    hash.word(u64::from(record.frame()));
+    hash.len(record.pads());
+    hash.len(record.traps());
+    hash.len(record.position_slots());
     hash.bytes(record.code());
     hash.bytes(record.relro());
     hash.len(record.targets());
@@ -254,8 +350,18 @@ fn same_structure(a: &RecordView<'_>, b: &RecordView<'_>) -> bool {
     a.code_align() == b.code_align()
         && a.relro_align() == b.relro_align()
         && a.is_x86_64() == b.is_x86_64()
+        && a.frame() == b.frame()
+        // Raw pads may exist independently of the encoded unwind rows.
+        && a.pads() == b.pads()
+        && (0..a.pads()).all(|k| a.pad(k) == b.pad(k))
         && a.code() == b.code()
         && a.relro() == b.relro()
+        // Equal instruction bytes can describe different traps or contain
+        // identical zero placeholders for different source positions.
+        && a.traps() == b.traps()
+        && (0..a.traps()).all(|k| a.trap(k) == b.trap(k))
+        && a.position_slots() == b.position_slots()
+        && (0..a.position_slots()).all(|k| a.position_slot(k) == b.position_slot(k))
         && a.targets() == b.targets()
         && a.relocs() == b.relocs()
         && (0..a.relocs()).all(|k| {
@@ -274,6 +380,64 @@ fn same_structure(a: &RecordView<'_>, b: &RecordView<'_>) -> bool {
         && a.unwind_frame() == b.unwind_frame()
         && a.unwind_rows() == b.unwind_rows()
         && (0..a.unwind_rows()).all(|k| a.unwind_row(k) == b.unwind_row(k))
+}
+
+#[cfg(test)]
+#[test]
+fn equal_code_requires_matching_frame_pads_traps_and_position_slots() {
+    use blaze_code::record::{Held, Pad, PositionField, PositionPart, PositionRow, TrapKind, TrapRow};
+    use blaze_code::unwind::Action;
+    use blaze_tier::record::{Emitted, encoded, read, seal};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let make = |frame, kind, site, action: Action| {
+            let mut record = Emitted::new_in(alloc);
+            record.frame = frame;
+            record.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+            record.code.extend_from_slice(&0xd420_0000u32.to_le_bytes());
+            record.pads.push(Pad { start: 0, len: 4, landing: 4, action: action.code() });
+            record.relro.extend_from_slice(&[0; 8]);
+            record.traps.push(TrapRow { at: 4, kind, site: None, held: Held::Unknown, subject: None });
+            record.position_slots.push(PositionRow {
+                part: PositionPart::Relro, at: 0, item: 1, site, field: PositionField::Line,
+            });
+            encoded(&seal(record).unwrap(), alloc)
+        };
+        let bytes = make(0, TrapKind::Intrinsic, 1, Action::Cleanup);
+        let original = read(bytes.as_slice()).unwrap();
+        assert!(same_structure(&original, &original));
+        for other in [
+            make(16, TrapKind::Intrinsic, 1, Action::Cleanup),
+            make(0, TrapKind::BodyEnd, 1, Action::Cleanup),
+            make(0, TrapKind::Intrinsic, 2, Action::Cleanup),
+            make(0, TrapKind::Intrinsic, 1, Action::Catch),
+        ] {
+            let candidate = read(other.as_slice()).unwrap();
+            assert!(!same_structure(&original, &candidate));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn record_admission_bounds_branch_fields_before_folding() {
+    use blaze_tier::record::{Emitted, FormError, Reloc, seal};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let kind = RelocKind::Branch26;
+        let admit = |at| {
+            let mut record = Emitted::new_in(alloc);
+            record.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+            record.relocs.push(Reloc { at, in_relro: false, kind, target: OWN_CODE, addend: 0 });
+            seal(record)
+        };
+        assert!(admit(0).is_ok());
+        for at in [4, u32::MAX - 3] {
+            assert_eq!(admit(at).err(), Some(FormError::RelocOutside { at, kind }));
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,6 +554,99 @@ pub struct Records<'a, S> {
     pub data_dedup: Option<&'a DataDedupPlan>,
 }
 
+// A complete, strictly increasing index proves both uniqueness and coverage.
+// The folding order may still select only a subset of those members.
+fn validate_index<K: Ord>(
+    indices: &[u32], len: usize, key: impl Fn(usize) -> Option<K>, what: &'static str,
+) -> Result<(), FoldError> {
+    if indices.len() != len || u32::try_from(len).is_err() {
+        return Err(FoldError::Incomplete(what));
+    }
+    let mut previous = None;
+    for &raw in indices {
+        let i = idx(raw);
+        if i >= len {
+            return Err(FoldError::Incomplete(what));
+        }
+        let current = key(i).ok_or(FoldError::Incomplete(what))?;
+        if previous.is_some_and(|last| last >= current) {
+            return Err(FoldError::Incomplete(what));
+        }
+        previous = Some(current);
+    }
+    Ok(())
+}
+
+fn validate_data_roots(
+    reps: &[u32], align: &[u32], target: impl Fn(usize) -> Option<Target>,
+) -> Result<(), FoldError> {
+    for (i, &raw) in reps.iter().enumerate() {
+        let root = idx(raw);
+        if reps.get(root) != Some(&raw) || !at(align, i)?.is_power_of_two()
+            || at(align, root)? < at(align, i)?
+        {
+            return Err(FoldError::Incomplete("ICF data representative"));
+        }
+        if root != i {
+            let a = target(root).ok_or(FoldError::Incomplete("ICF data root"))?;
+            let b = target(i).ok_or(FoldError::Incomplete("ICF data alias"))?;
+            if a.space != b.space || a >= b {
+                return Err(FoldError::Incomplete("ICF data representative order"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn lookup_indices_require_complete_strict_order() {
+    let key = |i: usize| [2, 1].get(i).copied();
+    assert_eq!(validate_index(&[1, 0], 2, key, "index"), Ok(()));
+    for order in [&[0, 1][..], &[1, 1], &[0], &[1, u32::MAX]] {
+        assert!(validate_index(order, 2, key, "index").is_err());
+    }
+    assert!(validate_index(&[0, 1], 2, |_| Some(0), "index").is_err());
+    assert!(validate_index(&[0], 1, |_| None::<u32>, "index").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn data_aliases_need_an_earlier_aligned_root() {
+    let target = |i: usize| [0, 1, 2].get(i).map(|&byte| Target {
+        space: Space::Vtable, symbol: Symbol([byte; 32]),
+    });
+    assert_eq!(validate_data_roots(&[0, 0], &[8, 4], target), Ok(()));
+    for reps in [[0, u32::MAX], [1, 0], [1, 1]] {
+        assert!(validate_data_roots(&reps, &[8, 8], target).is_err());
+    }
+    assert!(validate_data_roots(&[0, 0, 1], &[8, 8, 8], target).is_err());
+    for align in [[4, 8], [8, 0], [8, 3]] {
+        assert!(validate_data_roots(&[0, 0], &align, target).is_err());
+    }
+}
+
+fn assign_positions(positions: &mut [u32], order: &[u32]) -> Result<(), FoldError> {
+    for (pos, &member) in order.iter().enumerate() {
+        let slot = at_mut(positions, idx(member))?;
+        if *slot != u32::MAX {
+            return Err(FoldError::Incomplete("duplicate ICF member"));
+        }
+        *slot = index(pos);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn member_order_can_omit_but_never_repeat_a_member() {
+    let mut positions = [u32::MAX; 3];
+    assert_eq!(assign_positions(&mut positions, &[2, 0]), Ok(()));
+    assert_eq!(positions, [1, u32::MAX, 0]);
+    assert!(assign_positions(&mut [u32::MAX; 2], &[1, 1]).is_err());
+    assert!(assign_positions(&mut [u32::MAX; 2], &[u32::MAX]).is_err());
+}
+
 impl<S: Source> Records<'_, S> {
     fn member(&self, pos: u32) -> Option<Node<'_>> {
         self.source.member(idx(*self.order.get(idx(pos))?))
@@ -401,17 +658,18 @@ impl<S: Source> Records<'_, S> {
             return Err(FoldError::Limit("ICF positions", usize_to_u64(n)));
         }
         let members = self.source.members();
-        if self.by_symbol.iter().any(|&i| idx(i) >= members) {
-            return Err(FoldError::Incomplete("ICF symbol index"));
-        }
+        validate_index(self.by_symbol, members, |i| self.source.member(i).map(|node| node.symbol), "ICF symbol index")?;
+        let len = self.source.data_len();
+        validate_index(self.by_target, len, |i| self.source.target(i), "ICF data index")?;
         if let Some(plan) = self.data_dedup {
-            let len = self.source.data_len();
-            if plan.rep.len() != len || self.by_target.iter().any(|&i| idx(i) >= len) {
+            if plan.rep.len() != len || plan.effective_align.len() != len {
                 return Err(FoldError::Incomplete("ICF data index"));
             }
+            validate_data_roots(plan.rep.as_slice(), plan.effective_align.as_slice(), |i| self.source.target(i))?;
         }
-        // RecordView proves every relocation/word target. Bound the combined
-        // use index and the largest reverse-edge scratch table separately.
+        // RecordView admission already checks each relocation/word end in
+        // u64 against its own part, target indices and log2 alignments.
+        // Bound the combined use index and reverse-edge scratch separately.
         let mut total = 0usize;
         for &i in self.order {
             if idx(i) >= members {
@@ -1003,6 +1261,12 @@ fn refine_splits(
     let mut wl_head = 0;
     while wl_head < part.worklist.len() {
         let wave_end = part.worklist.len();
+        // Each structural class omits one child. Later splits enqueue exactly
+        // one splitter per additional class. Thus at most n - 1 entries can
+        // ever be drained, and the initial round plus all waves fit in u32.
+        if wave_end >= n {
+            return Err(FoldError::Limit("ICF refinement worklist", usize_to_u64(wave_end)));
+        }
         let wave = at(part.worklist.as_slice(), wl_head..wave_end)?;
         // Freeze the whole wave before splitting any callers. Splitters are
         // disjoint, so each (caller, use index) contributes at most one touch.
@@ -1044,14 +1308,56 @@ fn refine_splits(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn reversed_hash_jobs_choose_the_first_exact_match_even_on_collision() {
+    struct Reverse;
+    impl HashJobs for Reverse {
+        type Error = FoldError;
+
+        fn dispatch(
+            &self, entries: &mut [Entry], job: impl Fn(&mut [Entry]) + Sync,
+        ) -> Result<(), Self::Error> {
+            for entry in entries.iter_mut().rev() {
+                job(core::slice::from_mut(entry));
+            }
+            Ok(())
+        }
+    }
+    let mut entries = [Entry::default(); 4];
+    assert_eq!(hash_positions(&Reverse, &mut entries, |_| Some(Digest::new())), Ok(()));
+    let mut classes = [u32::MAX; 4];
+    assert_eq!(partition(&entries, &mut classes, |a, b| Ok(a % 2 == b % 2)), Ok(3));
+    // The two odd colliders stay separate. Only verified pairs can fold.
+    assert_eq!(classes, [0, 1, 0, 3]);
+}
+
+#[cfg(test)]
+#[test]
+fn equal_sized_splits_queue_one_child_per_new_class() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut classes = LinearGuard::new(CapVec::<ClassSpan>::with_capacity(3), move |v| v.drop_with(alloc));
+        classes.push(ClassSpan { start: 0, len: 3 });
+        let mut worklist = LinearGuard::new(CapVec::<u32>::with_capacity(3), move |v| v.drop_with(alloc));
+        let mut part = Partition {
+            elems: &mut [0, 1, 2], loc: &mut [0, 1, 2], class_of: &mut [0; 3],
+            classes: &mut classes, worklist: &mut worklist,
+        };
+        let touches = [(0, 0, 0, 1), (0, 1, 0, 2), (0, 2, 0, 3)];
+        let signatures = [0, 1, 2].map(|start| Signature { hash: 0, start, len: 1 });
+        assert_eq!(part.split(0, &touches, &signatures), Ok(()));
+        assert_eq!(part.worklist.as_slice(), &[1, 2]);
+        assert_eq!(&*part.class_of, &[0, 1, 2]);
+    }
+}
+
 fn member_positions(records: &Records<'_, impl Source>) -> Result<CapVec<u32>, FoldError> using alloc: Alloc<'_> {
     let mut positions = LinearGuard::new(
         CapVec::try_from_elem(u32::MAX, records.source.members()).map_err(FoldError::allocation)?,
         move |v| v.drop_with(alloc),
     );
-    for (pos, &member) in records.order.iter().enumerate() {
-        *at_mut(positions.as_mut_slice(), idx(member))? = index(pos);
-    }
+    assign_positions(positions.as_mut_slice(), records.order)?;
     Ok(LinearGuard::dismiss(positions))
 }
 
@@ -1063,6 +1369,12 @@ pub fn fold_records<J: HashJobs>(
     refine: bool,
     work: &mut RefinementWork,
 ) -> Result<IcfPlan, J::Error> using alloc: Alloc<'_> {
+    // Only the exporter's planted-bug control may skip target equivalence.
+    #[cfg(not(any(test, feature = "testing")))]
+    if !refine {
+        return Err(J::Error::from(FoldError::Incomplete("ICF target refinement disabled")));
+    }
+    validate_pins(pinned_symbols)?;
     let n = records.order.len();
     records.validate()?;
     let member_to_pos = LinearGuard::new(member_positions(records)?, move |v| v.drop_with(alloc));

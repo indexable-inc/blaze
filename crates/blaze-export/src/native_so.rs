@@ -222,6 +222,8 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let unwind = region(Region::UnwindInfo)?;
     let got = region(Region::Got)?;
     let data = region(Region::Data)?;
+    let words = region(Region::Words)?;
+    let inits = region(Region::Inits)?;
     let thread_vars = region(Region::ThreadVars)?;
     let tdata = region(Region::ThreadData)?;
     let tbss = region(Region::ThreadZero)?;
@@ -235,6 +237,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // The loads' bounds (image.rs: the writable segment starts on a new page; Data on the page
     // after a non-empty Got).
     let init_end = add(image.file_start, usize_to_u64(image.bytes.len()))?;
+    crate::native_merge::check_native_tables(image, data, words, inits, init_end, shape)?;
     // The image lists exactly one placement per region in address order.
     // Check the full sequence before a by-name lookup can hide a duplicate.
     if image.regions.len() != REGION_SECTIONS.len() + 1 {
@@ -294,6 +297,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         last = Some(f.at);
         if f.at % 8 != 0 || f.at < got.at || add(f.at, 8)? > init_end {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
+        }
+        if f.at.checked_sub(words.at).is_some_and(|offset| offset < words.len) {
+            return Err(shape("a fixup overlaps the launcher's word table", f.at));
         }
         match f.to {
             FixTo::Rebase { address, high8 } => {

@@ -14,6 +14,16 @@
       "files": [
         "crates/blaze-icf/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H481",
+      "severity": "P1",
+      "summary": "Reject malformed lookup tables, invalid alignments and data roots, duplicate members and folds that disagree on frame, raw landing pads, trap or position-slot metadata.",
+      "mechanism": "Validate sorted search keys, index coverage and representative order before folding. Compare exact metadata after hashing, require target refinement in production and bound the splitter queue by the number of positions.",
+      "files": [
+        "crates/blaze-icf/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -25,6 +35,7 @@
   "conclusions": [
     "H426 moved folding from blaze-export. The exporter implements Datum, Source and HashJobs and enables the testing feature for verification in tests.",
     "Production dependencies include only blaze-code, blaze-own and blaze-tier. Static review only.",
-    "H454 static audit only. Production callers can release fold plans without testing. The exporter enables testing for the verifier and refinement counters."
+    "H454 static audit only. Production callers can release fold plans without testing. The exporter enables testing for the verifier and refinement counters.",
+    "H481 static audit only. RecordView admission already bounds relocation and word spans. Added unrun tests for malformed indices, alignment, pins, aliases, metadata, hash collisions, dispatch order and equal-sized splits."
   ]
 }

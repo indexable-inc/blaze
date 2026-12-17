@@ -796,6 +796,10 @@ fn plan<'a, R: ExportRunner>(
     let mut placements = LinearGuard::new(Vec::try_with_capacity(changed.len())
             .map_err(|cause| ExportError::Allocation { what: "patch rows", cause })?, move |v| v.drop_with(alloc));
     let mut moves = LinearGuard::new(Vec::<(crate::layout::SlotEntry, u64)>::new(), move |v| v.drop_with(alloc));
+    let text_end = previous.text_at.checked_add(previous.text_len).ok_or(Refusal::ImageMismatch)?;
+    let in_text = |at: u64, cap: u64| {
+        at >= previous.text_at && at.checked_add(cap).is_some_and(|end| end <= text_end)
+    };
     for edit in edits.iter() {
         let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
@@ -817,12 +821,11 @@ fn plan<'a, R: ExportRunner>(
             if len > old.slot_cap {
                 return Err(Refusal::SlotOverflow { symbol, need: len, have: old.slot_cap }.into());
             }
-            let text_end = previous.text_at.checked_add(previous.text_len).ok_or(Refusal::ImageMismatch)?;
-            if old.at < previous.text_at || old.at.checked_add(old.slot_cap)
-                .map_or(true, |end| end > text_end)
-            {
-                return Err(Refusal::ImageMismatch.into());
-            }
+        }
+        if !in_text(old.at, old.slot_cap) || old.code_len > old.slot_cap {
+            return Err(Refusal::ImageMismatch.into());
+        }
+        if fixed {
             validate_relocations(previous.view(), None, symbol, record)?;
         }
         if let Some(meta) = meta {
@@ -888,6 +891,9 @@ fn plan<'a, R: ExportRunner>(
                 .filter(|&n| n <= u64::from(u32::MAX)).ok_or(overflow)?;
             let (at, cap) = free.take(need)?
                 .or_else(|| table.alloc_overflow_or_hole(len, old.home_cap)).ok_or(overflow)?;
+            if !in_text(at, cap) || !in_text(old.home_at, old.home_cap) {
+                return Err(Refusal::ImageMismatch.into());
+            }
             moves.try_push((old, at))
                 .map_err(|err| ExportError::Allocation { what: "patch moves", cause: err.why })?;
             (at, cap)

@@ -687,6 +687,9 @@ impl<'p, 'a> Lay<'p, 'a> {
             let first = end;
             end = first.checked_add(count).ok_or(LayoutError::Overflow)?;
             push(&mut self.first, first)?;
+            // Public plans can bypass the object reader. The section check below
+            // makes the runs disjoint, so their lengths must cover every patch.
+            let mut remaining = obj.relocs.len();
             for (s, sec) in obj.sections.iter().enumerate() {
                 let relocs = obj.relocs.get(slot(sec.relocs.start)?..slot(sec.relocs.end)?).ok_or(LayoutError::Overflow)?;
                 if sec.kind == SectionKind::ThreadVars {
@@ -710,6 +713,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     next = end;
                     absolute |= r.kind == RelocKind::Abs64;
                 }
+                remaining = remaining.checked_sub(relocs.len()).ok_or(LayoutError::Overflow)?;
                 let class = match sec.kind {
                     SectionKind::Code => Class::Lay(Region::Text),
                     // Read-only data with an absolute pointer needs a fixup: a writable region
@@ -742,6 +746,9 @@ impl<'p, 'a> Lay<'p, 'a> {
                     return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
                 }
                 push(&mut self.secs, Sec { class, at: NOT_PLACED })?;
+            }
+            if remaining != 0 {
+                return Err(LayoutError::Overflow);
             }
         }
         for &(o, s) in plan.dropped.iter() {
@@ -2758,6 +2765,9 @@ mod x86_64_tests {
 
     #[test]
     fn relocation_fields_reject_overflow_and_unaligned_instruction_sites() {
+        assert_eq!(align(u64::MAX - 7, 3), Ok(u64::MAX - 7));
+        assert_eq!(align(u64::MAX - 6, 3), Err(LayoutError::Overflow));
+        assert_eq!(align(0, 64), Err(LayoutError::Overflow));
         assert_eq!(pc_rel32(0x1000, 0, -4), Some(u32::from_ne_bytes((-0x1004i32).to_ne_bytes())));
         let def = Def::In { section: 1, offset: 1 };
         assert_eq!(Lay::def_target(0, def, i64::MAX), Err(LayoutError::Overflow));

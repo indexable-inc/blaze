@@ -116,8 +116,23 @@ fn append_leb(
     out.try_extend_from_slice(used).map_err(DwarfError::Allocation)
 }
 
-// Encode directly into the public return buffer without copying the finished section.
+// DWARF32 reserves initial lengths 0xfffffff0 through 0xffffffff. Include
+// the prologue in the same budget, even though it also has its own length.
+fn unit_length(total: usize) -> Result<u32, DwarfError> {
+    let payload = total.checked_sub(4).ok_or(DwarfError::Invalid("truncated DWARF unit"))?;
+    let len = u32::try_from(payload)
+        .map_err(|cause| DwarfError::Integer { what: "DWARF line unit too large", cause })?;
+    if len >= 0xffff_fff0 {
+        return Err(DwarfError::Invalid("DWARF line unit too large"));
+    }
+    Ok(len)
+}
+
 fn name(out: &mut Vec<u8>, text: &str) -> Result<(), DwarfError> using alloc: Alloc<'_> {
+    // Reject an unrepresentable path before scanning or copying its bytes.
+    let end = out.len().checked_add(text.len()).and_then(|n| n.checked_add(1))
+        .ok_or(DwarfError::Invalid("DWARF path length overflow"))?;
+    let _unit_len = unit_length(end)?;
     if text.is_empty() || text.as_bytes().contains(&0) {
         return Err(DwarfError::Invalid("invalid DWARF path component"));
     }
@@ -161,8 +176,8 @@ impl<'a> Encoder<'a> {
             bytes.try_extend_from_slice(&[0, 0]).map_err(DwarfError::Allocation)?; // Modification time and file size.
         }
         bytes.try_push(0).map_err(refused)?;
-        let header_len = u32::try_from(bytes.len() - 10)
-            .map_err(|cause| DwarfError::Integer { what: "DWARF header too large", cause })?;
+        let header_len = unit_length(bytes.len())?.checked_sub(6)
+            .ok_or(DwarfError::Invalid("truncated DWARF header"))?;
         bytes.get_mut(6..10).ok_or(DwarfError::Invalid("truncated DWARF header"))?
             .copy_from_slice(&header_len.to_le_bytes());
         Ok(Self { bytes, min_inst_len, file_count: files.len() })
@@ -179,6 +194,10 @@ impl<'a> Encoder<'a> {
         if rows.is_empty() {
             return Ok(());
         }
+        // Each row needs at least one opcode. Check before allocating the
+        // permutation for an unsorted sequence.
+        let _minimum_len = unit_length(self.bytes.len().checked_add(rows.len())
+            .ok_or(DwarfError::Invalid("DWARF row count overflow"))?)?;
         order.clear();
         let sorted = rows.iter().zip(rows.iter().skip(1)).all(|(a, b)| a.address_offset <= b.address_offset);
         if !sorted {
@@ -214,9 +233,11 @@ impl<'a> Encoder<'a> {
                 return Err(DwarfError::Invalid("DWARF file index out of bounds"));
             }
             self.row(previous, row)?;
+            let _unit_len = unit_length(self.bytes.len())?;
             previous = row;
         }
-        self.advance_pc(end - previous.address_offset)?;
+        self.advance_pc(end.checked_sub(previous.address_offset)
+            .ok_or(DwarfError::Invalid("DWARF sequence end before last row"))?)?;
         self.bytes.try_extend_from_slice(&[0, 1, 1]).map_err(DwarfError::Allocation)?;
         Ok(())
     }
@@ -240,7 +261,8 @@ impl<'a> Encoder<'a> {
         if row.epilogue_begin {
             out.try_push(11).map_err(refused)?;
         }
-        let pc_delta = row.address_offset - previous.address_offset;
+        let pc_delta = row.address_offset.checked_sub(previous.address_offset)
+            .ok_or(DwarfError::Invalid("DWARF row address decreased"))?;
         let line_delta = i64::from(row.line) - i64::from(previous.line);
         let min_inst_len = u64::from(self.min_inst_len);
         let line_range = u64::from(LINE_RANGE);
@@ -288,12 +310,7 @@ impl<'a> Encoder<'a> {
     }
 
     fn finish(self) -> Result<(), DwarfError> {
-        // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
-        let unit_len = u32::try_from(self.bytes.len() - 4)
-            .map_err(|cause| DwarfError::Integer { what: "DWARF line unit too large", cause })?;
-        if unit_len >= 0xffff_fff0 {
-            return Err(DwarfError::Invalid("DWARF line unit too large"));
-        }
+        let unit_len = unit_length(self.bytes.len())?;
         self.bytes.get_mut(..4).ok_or(DwarfError::Invalid("truncated DWARF unit"))?
             .copy_from_slice(&unit_len.to_le_bytes());
         Ok(())
@@ -337,6 +354,11 @@ pub fn encode_placed(
     let mut by_symbol = LinearGuard::new(Vec::<FunctionRange>::new(), move |v| v.drop_with(alloc));
     by_symbol.try_extend_from_iter(placed).map_err(DwarfError::Allocation)?;
     by_symbol.sort_unstable_by_key(|item| item.symbol);
+    for (a, b) in by_symbol.iter().zip(by_symbol.iter().skip(1)) {
+        if a.symbol == b.symbol {
+            return Err(DwarfError::Invalid("ambiguous DWARF function placement"));
+        }
+    }
     let mut resolved = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
         let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
@@ -348,6 +370,21 @@ pub fn encode_placed(
     for ((a, _), (b, _)) in resolved.iter().zip(resolved.iter().skip(1)) {
         if a.symbol == b.symbol {
             return Err(DwarfError::DuplicateFunction(a.symbol));
+        }
+        if a.at == b.at && (!b.folded || a.len != b.len) {
+            return Err(DwarfError::Invalid("inconsistent DWARF folded function range"));
+        }
+    }
+    // The canonical function may have no lines of its own. Its code still
+    // bounds the sequence emitted for an alias at the same address.
+    if resolved.iter().any(|(item, _)| item.folded) {
+        for canonical in by_symbol.iter().filter(|item| !item.folded && item.len != 0) {
+            if let Ok(i) = resolved.binary_search_by_key(&canonical.at, |(item, _)| item.at) {
+                let (item, _) = resolved.get(i).ok_or(DwarfError::Invalid("missing DWARF range"))?;
+                if item.folded && item.len != canonical.len {
+                    return Err(DwarfError::Invalid("inconsistent DWARF folded function range"));
+                }
+            }
         }
     }
     let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
@@ -664,26 +701,40 @@ fn decode_unit<'r>(
     let mut state = State::new(header.default_is_stmt);
     let mut previous = None;
     let mut in_sequence = false;
+    // DWARF 4 has no address-size field in the line prologue. A set_address
+    // operand fixes the width for the whole unit, even across end_sequence.
+    let mut address_size = None;
     while !unit.empty() {
         let opcode = unit.byte()?;
-        in_sequence = true;
         let emit = match opcode {
             0 => {
                 let len = usize::try_from(unit.uleb()?)
                     .map_err(|cause| DwarfError::Integer { what: "DWARF extended opcode too long", cause })?;
+                if len == 0 {
+                    return Err(DwarfError::Invalid("empty DWARF extended opcode"));
+                }
                 let mut operand = Reader::new(unit.take(len)?);
                 match operand.byte()? {
+                    0 => return Err(DwarfError::Invalid("reserved DWARF extended opcode")),
                     1 => {
+                        if !operand.empty() {
+                            return Err(DwarfError::Invalid("extra bytes in DWARF end_sequence"));
+                        }
                         close_row(ranges, previous.take(), state.address)?;
                         state = State::new(header.default_is_stmt);
                         in_sequence = false;
+                        continue;
                     }
                     2 => {
-                        state.address = match len {
-                            5 => u64::from(u32::from_le_bytes(operand.fixed()?)),
-                            9 => u64::from_le_bytes(operand.fixed()?),
+                        let width = len - 1;
+                        state.address = match width {
+                            4 => u64::from(u32::from_le_bytes(operand.fixed()?)),
+                            8 => u64::from_le_bytes(operand.fixed()?),
                             _ => return Err(DwarfError::Invalid("invalid DWARF set_address size")),
                         };
+                        if address_size.replace(width).is_some_and(|old| old != width) {
+                            return Err(DwarfError::Invalid("inconsistent DWARF address size"));
+                        }
                         state.op_index = 0;
                     }
                     3 => {
@@ -733,11 +784,20 @@ fn decode_unit<'r>(
                         for _ in 0..*count {
                             blaze_leb128::skip(unit.bytes, &mut unit.at)?;
                         }
+                        continue;
                     }
                 }
                 false
             }
         };
+        in_sequence = true;
+        if state.address > u64::from(u32::MAX) {
+            if address_size == Some(4) {
+                return Err(DwarfError::Invalid("DWARF address exceeds 32 bits"));
+            }
+            // A later set_address cannot retroactively narrow earlier PCs.
+            address_size = Some(8);
+        }
         if emit {
             let row = state.emit(&directories, &files)?;
             close_row(ranges, previous.replace(row), row.address)?;
@@ -791,3 +851,96 @@ pub fn decode_debug_line<'r: 'a, 'a>(
 #[cfg(test)]
 #[path = "dwarf_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+    use blaze_mem::{Frame, Tag};
+
+    // Independent DWARF32 fixture with no directories and one file.
+    const UNIT: [u8; 35] = [
+        31, 0, 0, 0, 4, 0, 25, 0, 0, 0,
+        1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1,
+        0, b'x', 0, 0, 0, 0, 0,
+    ];
+
+    fn decode(program: &[u8]) -> Result<(), DwarfError> {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let mut bytes = [0; 80];
+        let end = UNIT.len() + program.len();
+        bytes[..UNIT.len()].copy_from_slice(&UNIT);
+        bytes[UNIT.len()..end].copy_from_slice(program);
+        bytes[0] = u8::try_from(end - 4).unwrap();
+        decode_debug_line(&bytes[..end], frame.arena().bump()).map(drop)
+    }
+
+    #[test]
+    fn rejects_bad_unit_and_prologue_boundaries() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        for (at, value) in [
+            (0, 32), (4, 5), (6, 26), (6, 24), (10, 0), (11, 0), (12, 2),
+            (14, 0), (15, 0), (15, 255), (16, 1), (28, b'd'), (34, b'y'),
+        ] {
+            let mut unit = UNIT;
+            unit[at] = value;
+            assert!(decode_debug_line(&unit, bump).is_err());
+        }
+        assert!(decode_debug_line(&0xffff_fff0_u32.to_le_bytes(), bump).is_err());
+        assert!(decode_debug_line(&[0xff; 12], bump).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_instructions_without_reading_past_their_operands() {
+        for program in [
+            &[0, 0][..], &[0, 1, 0], &[0, 2, 1, 0], &[0, 4, 0xff, 1],
+            &[0, 1, 2], &[0, 2, 3, b'x'], &[0, 2, 4, 0x80, 0, 1, 1],
+            &[2, 0x80], &[3, 0x80], &[4], &[5], &[9, 1], &[12],
+        ] {
+            assert!(decode(program).is_err());
+        }
+        // A length-delimited extension must neither execute its payload nor
+        // begin another sequence after the preceding end_sequence.
+        assert_eq!(decode(&[1, 2, 1, 0, 1, 1, 0, 3, 0xff, 2, 0x80]), Ok(()));
+        assert!(decode(&[1, 0, 1, 0xff]).is_err());
+    }
+
+    #[test]
+    fn skips_only_complete_unknown_standard_operands() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let mut bytes = [0; 39];
+        bytes[..28].copy_from_slice(&UNIT[..28]);
+        bytes[29..36].copy_from_slice(&UNIT[28..]);
+        bytes[0] = 35;
+        bytes[6] = 26;
+        bytes[15] = 14;
+        bytes[28] = 1; // Opcode 13 has one LEB operand.
+        bytes[36..].copy_from_slice(&[13, 0x80, 0]);
+        assert!(decode_debug_line(&bytes, bump).is_ok());
+        bytes[0] = 34;
+        assert!(matches!(decode_debug_line(&bytes, bump), Err(DwarfError::Leb(LebError::Truncated))));
+    }
+
+    #[test]
+    fn enforces_address_size_across_operations_and_sequences() {
+        assert_eq!(decode(&[0, 5, 2, 255, 255, 255, 255, 0, 1, 1]), Ok(()));
+        for program in [
+            &[0, 5, 2, 255, 255, 255, 255, 2, 1, 0, 1, 1][..],
+            &[0, 5, 2, 255, 255, 255, 255, 9, 1, 0, 0, 1, 1],
+            &[0, 5, 2, 255, 255, 255, 255, 8, 0, 1, 1],
+            &[0, 5, 2, 255, 255, 255, 255, 32, 0, 1, 1],
+        ] {
+            assert_eq!(decode(program), Err(DwarfError::Invalid("DWARF address exceeds 32 bits")));
+        }
+        assert_eq!(decode(&[
+            0, 5, 2, 0, 0, 0, 0, 0, 1, 1,
+            0, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+        ]), Err(DwarfError::Invalid("inconsistent DWARF address size")));
+        let mut state = State::new(true);
+        state.advance_line(i64::MIN).unwrap();
+        assert!(state.advance_line(-2).is_err());
+        state.address = u64::MAX;
+        assert!(state.advance_bytes(1).is_err());
+    }
+}

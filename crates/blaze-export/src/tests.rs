@@ -948,6 +948,25 @@ fn linux_native_image(
     }
 }
 
+#[test]
+#[cfg(feature = "native")]
+fn native_so_rejects_ambiguous_exports_and_overlapping_launcher_cells() {
+    use crate::native_so::{SoError, write};
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut img = LinearGuard::new(linux_native_image(false, 0, 3), move |v| v.drop_with(alloc));
+        let mut out = guard_bytes(CapVec::new());
+        write(&img, "libtest.so", &mut out).expect("valid native tables");
+        img.exports.as_mut_slice().last_mut().expect("c_init").0 = b"c_entry";
+        assert!(matches!(write(&img, "libtest.so", &mut out),
+            Err(SoError::Shape { what: "native exports not strictly sorted", at: 0x1_0004 })));
+        img.exports.as_mut_slice().last_mut().expect("duplicate").0 = b"c_init";
+        img.fixups.as_mut_slice().last_mut().expect("initializer").at = 0x3_0068;
+        assert!(matches!(write(&img, "libtest.so", &mut out),
+            Err(SoError::Shape { what: "a fixup overlaps the launcher's word table", at: 0x3_0068 })));
+    }
+}
+
 /// Full ELF arm64 native C image merge: Rust->C direct calls (`c_entry` dropped from `.dynsym`
 /// into `R_AARCH64_RELATIVE`), C->Rust `Word` callbacks (`rust_cb` direct `R_AARCH64_RELATIVE` in
 /// both `Words` and `FixTo::Word`), `DT_INIT_ARRAY`, deduplicated `DT_NEEDED`, `GLOB_DAT` /

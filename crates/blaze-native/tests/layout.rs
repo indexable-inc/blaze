@@ -116,6 +116,35 @@ fn bl_dest(insn: u32, place: u64) -> u64 {
     place.wrapping_add((sext(insn & 0x03ff_ffff, 26) << 2) as u64)
 }
 
+#[test]
+fn relocation_must_be_in_its_run_and_fit_its_own_section() {
+    for (run, offset) in [(0..0, 0), (0..1, 1), (0..1, 0)] {
+        let p = plan(
+            object(
+                [
+                    section(b"__DATA", b"__first", SectionKind::Data, 3, &[0; 8], run.clone()),
+                    section(b"__DATA", b"__next", SectionKind::Data, 3, &[0; 8], 1..1),
+                ],
+                [sym(b"value", Def::Absolute(42), Bind::Local)],
+                [reloc(0, offset, RelocKind::Abs64, 0)],
+            ),
+            [], [], [],
+        );
+        let result = lay(&p, &inputs(), Layout::MACOS_ARM64, a());
+        match result {
+            Ok(image) => {
+                image.drop_with(a());
+                assert_eq!((run, offset), (0..1, 0));
+            }
+            Err(error) if run.is_empty() => assert_eq!(error, LayoutError::Overflow),
+            Err(error) => {
+                assert_eq!(offset, 1);
+                assert_eq!(error, LayoutError::Section { from: ORIGIN, segment: b"__DATA", name: b"__first" });
+            }
+        }
+    }
+}
+
 /// ADRP x0 + ADD x0, x0 to a local symbol in data: the Arm ARM's ADRP rule ("the address of
 /// the 4KB page ... PC-relative, page offset in imm") with the ADD's imm12 the low 12 bits,
 /// so together they make the symbol's exact image address.

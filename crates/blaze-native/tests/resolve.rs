@@ -82,6 +82,29 @@ fn cross_archive_pull() {
     assert!(plan.imports.is_empty());
 }
 
+#[test]
+fn lazy_weak_winner_follows_pull_order_and_commons_merge_independent_maxima() {
+    let first = macho(&[Sym::WeakDef("_w"), Sym::Common("_c", 32, 2)]);
+    let second = macho(&[Sym::WeakDef("_w"), Sym::Common("_c", 8, 4), Sym::Def("_other")]);
+    let one = archive(&[("one.o", &first)]);
+    let two = archive(&[("two.o", &second)]);
+    let inputs = [
+        Input { from: origin("one"), bytes: &one, kind: InputKind::Archive { whole: false } },
+        Input { from: origin("two"), bytes: &two, kind: InputKind::Archive { whole: false } },
+    ];
+    let roots: [&[u8]; 2] = [b"_w", b"_other"];
+    let both = run(&inputs, &roots, &[]).expect("pull both members");
+    assert_eq!(both.objects.len(), 2);
+    assert_eq!(both.objects.first().map(|p| p.input), Some(0));
+    assert_eq!(resolution_of(&both, b"_w"), Some(Resolution::Defined { object: 0, symbol: 0 }));
+    assert_eq!(resolution_of(&both, b"_c"), Some(Resolution::Common { object: 0, symbol: 1, size: 32, align_log2: 4 }));
+
+    let reversed: [&[u8]; 2] = [b"_other", b"_w"];
+    let only_second = run(&inputs, &reversed, &[]).expect("weak definition already available");
+    assert_eq!(only_second.objects.len(), 1);
+    assert_eq!(only_second.objects.first().map(|p| p.input), Some(1));
+}
+
 /// Two strong definitions of one name in pulled members are an error (lld and ld64: "duplicate
 /// symbol"). `_f` is pulled from the first archive; `_g` pulls the second archive's member, which
 /// also defines `_f` strongly. Prints `Duplicate { name: [95, 102], .. }`.

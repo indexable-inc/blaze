@@ -186,6 +186,8 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let unwind = region(Region::UnwindInfo)?;
     let got = region(Region::Got)?;
     let data = region(Region::Data)?;
+    let words = region(Region::Words)?;
+    let inits = region(Region::Inits)?;
     let thread_vars = region(Region::ThreadVars)?;
     if text.at < image.file_start {
         return Err(shape("Text starts inside the header room", text.at));
@@ -194,6 +196,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     // The segments' bounds (image.rs: the writable segment starts on a new page).
     let page_end = |at: u64| crate::error::aligned(at, PAGE).ok_or(shape("page rounding overflows", at));
     let init_end = image.file_start.checked_add(usize_to_u64(image.bytes.len())).ok_or(shape("file bytes overflow", image.file_start))?;
+    crate::native_merge::check_native_tables(image, data, words, inits, init_end, shape)?;
     let text_size = page_end(unwind.at.checked_add(unwind.len).ok_or(shape("UnwindInfo end overflows", unwind.at))?)?;
     if got.at != text_size {
         return Err(shape("the Got does not start the page after UnwindInfo", got.at));
@@ -231,8 +234,8 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
     let first = sects.len();
     add(&mut sects, "__data", "__DATA", data, macho::S_REGULAR, true);
-    add(&mut sects, "__blaze_words", "__DATA", region(Region::Words)?, macho::S_REGULAR, false);
-    add(&mut sects, "__blaze_inits", "__DATA", region(Region::Inits)?, macho::S_REGULAR, false);
+    add(&mut sects, "__blaze_words", "__DATA", words, macho::S_REGULAR, false);
+    add(&mut sects, "__blaze_inits", "__DATA", inits, macho::S_REGULAR, false);
     add(&mut sects, "__thread_vars", "__DATA", thread_vars, S_THREAD_LOCAL_VARIABLES, false);
     add(&mut sects, "__thread_data", "__DATA", region(Region::ThreadData)?, S_THREAD_LOCAL_REGULAR, false);
     add(&mut sects, "__thread_bss", "__DATA", region(Region::ThreadZero)?, S_THREAD_LOCAL_ZEROFILL, false);
@@ -259,6 +262,9 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         last = Some(f.at);
         if f.at % 8 != 0 || f.at < got.at || f.at.checked_add(8).map_or(true, |end| end > init_end) {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
+        }
+        if f.at.checked_sub(words.at).is_some_and(|offset| offset < words.len) {
+            return Err(shape("a fixup overlaps the launcher's word table", f.at));
         }
         match f.to {
             FixTo::Rebase { .. } | FixTo::DsoHandle => {}

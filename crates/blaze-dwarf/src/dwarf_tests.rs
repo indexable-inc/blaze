@@ -209,4 +209,68 @@ fn folded_functions_use_the_canonical_lines_for_shared_addresses() {
     let table = decode_debug_line(&bytes, bump).unwrap();
     assert_eq!(table.lookup_address(START + 32).unwrap().line, 200);
     assert!(table.lookup_address(START + 40).is_none());
+
+    let alias_only = DebugLineInfo { functions: &functions[..1], ..info };
+    let bytes = with alloc = bump.alloc() { encode_placed(&alias_only, placed.into_iter(), 4, START).unwrap() };
+    let bytes = LinearGuard::new(bytes, move |v| v.drop_with(bump.alloc()));
+    let table = decode_debug_line(&bytes, bump).unwrap();
+    assert_eq!(table.lookup_address(START + 32).unwrap().line, 100);
+    assert!(table.lookup_address(START + 40).is_none());
+
+    let [alias, canonical] = placed;
+    let mismatched = [FunctionRange { len: 12, ..alias }, canonical];
+    let result = with alloc = bump.alloc() { encode_placed(&alias_only, mismatched.into_iter(), 4, START) };
+    assert_eq!(result.map(|v| v.drop_with(bump.alloc())), Err(DwarfError::Invalid("inconsistent DWARF folded function range")));
+}
+
+#[test]
+fn dwarf32_length_excludes_prefix_and_rejects_reserved_lengths() {
+    assert!(unit_length(3).is_err());
+    assert_eq!(unit_length(4), Ok(0));
+    assert_eq!(unit_length(0xffff_fff3), Ok(0xffff_ffef));
+    assert!(unit_length(0xffff_fff4).is_err());
+    assert!(unit_length(usize::MAX).is_err());
+}
+
+#[test]
+fn last_special_opcode_and_full_line_deltas_round_trip() {
+    let frame = Frame::new(Tag::Other).unwrap();
+    let bump = frame.arena().bump();
+    let rows = [row(17, 0), row(34, 0), row(35, u32::MAX), row(36, 0)];
+    let sequences = [DebugLineSequence { start: 0, end: 37, rows: &rows }];
+    let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
+    let bytes = with alloc = bump.alloc() { encode_debug_line(&program, 1).unwrap() };
+    let bytes = LinearGuard::new(bytes, move |v| v.drop_with(bump.alloc()));
+    // 17 operations with line delta -1 fit exactly. Delta 0 needs const_add_pc and copy.
+    let first = program_offset(&bytes) + 11;
+    assert_eq!(&bytes[first..first + 3], &[255, 8, 1]);
+    let table = decode_debug_line(&bytes, bump).unwrap();
+    for expected in rows {
+        let found = table.lookup_address(expected.address_offset).unwrap();
+        assert_eq!((found.address, found.line), (expected.address_offset, expected.line));
+    }
+}
+
+#[test]
+fn rejects_ambiguous_placements_and_overflowing_ranges() {
+    let frame = Frame::new(Tag::Other).unwrap();
+    let bump = frame.arena().bump();
+    let alloc = bump.alloc();
+    let canonical = FunctionRange { symbol: Symbol([1; 32]), at: 4, len: 8, folded: false };
+    let alias = FunctionRange { symbol: Symbol([2; 32]), folded: true, ..canonical };
+    let functions = [
+        DebugFunctionLines { symbol: canonical.symbol, rows: &[row(0, 10)] },
+        DebugFunctionLines { symbol: alias.symbol, rows: &[row(0, 20)] },
+    ];
+    let info = DebugLineInfo { directories: &DIRS, files: &FILES, functions: &functions };
+    for (placed, base, why) in [
+        ([canonical, FunctionRange { at: 20, ..canonical }], 0, "ambiguous DWARF function placement"),
+        ([canonical, FunctionRange { folded: false, ..alias }], 0, "inconsistent DWARF folded function range"),
+        ([canonical, FunctionRange { len: u64::MAX, ..alias }], 0, "inconsistent DWARF folded function range"),
+        ([canonical, alias], u64::MAX, "DWARF function address overflow"),
+        ([canonical, alias], u64::MAX - 4, "DWARF function end overflow"),
+    ] {
+        let result = with alloc = alloc { encode_placed(&info, placed.into_iter(), 1, base) };
+        assert_eq!(result.map(|v| v.drop_with(alloc)), Err(DwarfError::Invalid(why)));
+    }
 }

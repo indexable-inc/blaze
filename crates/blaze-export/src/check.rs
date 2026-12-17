@@ -81,8 +81,12 @@ fn file_bytes<'a>(file: &'a [u8], at: u64, len: u64, what: &'static str) -> Resu
 
 /// Extracts the non-allocated DWARF line section from an emitted little-endian ELF64 file.
 pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
-    within(file, 0, 64, "Elf64_Ehdr")?;
-    field(file.starts_with(b"\x7fELF\x02\x01"), "e_ident", 0)?;
+    within(file, 0, crate::elf::EHDR, "Elf64_Ehdr")?;
+    field(file.starts_with(b"\x7fELF\x02\x01\x01"), "e_ident", 0)?;
+    let version = r32(file, 20, "Elf64_Ehdr")?;
+    field(version == 1, "e_version", u64::from(version))?;
+    let ehsize = u64::from(r16(file, 52, "Elf64_Ehdr")?);
+    field(ehsize == crate::elf::EHDR, "e_ehsize", ehsize)?;
     let shoff = r64(file, 40, "Elf64_Ehdr")?;
     let shnum = u64::from(r16(file, 60, "Elf64_Ehdr")?);
     let shstrndx = u64::from(r16(file, 62, "Elf64_Ehdr")?);
@@ -91,7 +95,7 @@ pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
     }
     let shentsize = u64::from(r16(file, 58, "Elf64_Ehdr")?);
     field(shentsize == 64, "e_shentsize", shentsize)?;
-    field(shoff != 0 && shoff % 8 == 0, "e_shoff", shoff)?;
+    field(shoff >= ehsize && shoff % 8 == 0, "e_shoff", shoff)?;
     field(shnum < 0xff00, "e_shnum", shnum)?;
     field(shstrndx > 0 && shstrndx < shnum, "e_shstrndx", shstrndx)?;
     let headers = file_bytes(file, shoff, shentsize * shnum, "the section headers")?;
@@ -658,16 +662,17 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     let is_static_pie = mode == ElfLinkMode::StaticPie;
     let entry = r64(file, 24, "Elf64_Ehdr")?;
     let phoff = r64(file, 32, "Elf64_Ehdr")?;
-    let phentsize = r16(file, 54, "Elf64_Ehdr")?;
-    field(phentsize == 56, "e_phentsize", u64::from(phentsize))?;
+    field(phoff >= crate::elf::EHDR && phoff % 8 == 0, "e_phoff", phoff)?;
+    let phentsize = u64::from(r16(file, 54, "Elf64_Ehdr")?);
+    field(phentsize == crate::elf::PHDR, "e_phentsize", phentsize)?;
     let phnum = u64::from(r16(file, 56, "Elf64_Ehdr")?);
-    within(file, phoff, 56 * phnum, "the program headers")?;
+    within(file, phoff, phentsize * phnum, "the program headers")?;
     let mut loads = [Load::default(); MAX_LOADS];
     let mut nloads = 0usize;
     let (mut interp, mut dynamic, mut note, mut relro, mut eh_frame_hdr, mut stack, mut tls) =
         (None, None, None, None, None, false, None);
     for k in 0..phnum {
-        let at = phoff + 56 * k;
+        let at = phoff + phentsize * k;
         let kind = r32(file, at, "Elf64_Phdr")?;
         let load = Load {
             flags: r32(file, at + 4, "Elf64_Phdr")?,
@@ -682,8 +687,15 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                 if nloads == MAX_LOADS {
                     return Err(CheckError::Field { what: "the number of loads", value: file_size("load count", nloads + 1)? });
                 }
-                if !align.is_power_of_two() || load.offset % align != load.vaddr % align {
-                    return Err(CheckError::Align { what: "a load's offset against its address", at });
+                // A load can start partway through a page. Its file and VM
+                // displacements must agree, including for larger p_align.
+                // Both architectures support 4 KiB pages. AArch64's writer
+                // requests its stronger 64 KiB guarantee through p_align.
+                let mapping_align = align.max(4096);
+                if (align > 1 && !align.is_power_of_two())
+                    || load.offset % mapping_align != load.vaddr % mapping_align
+                {
+                    return Err(CheckError::Align { what: "a load's page alignment", at });
                 }
                 field(load.memsz > 0, "a load's memory size", load.memsz)?;
                 field(load.vaddr.checked_add(load.memsz).is_some(), "a load's address range", load.vaddr)?;
@@ -1015,4 +1027,36 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         | (Some(_), Some(_), None) => return Err(CheckError::Missing { what: "matching DT_JMPREL / DT_PLTRELSZ / DT_PLTREL" }),
     }
     Ok(ElfFacts { machine, entry, relative, binds, tls_relocs, needed, has_interp, init_array: init_facts, tls: tls_facts })
+}
+
+#[cfg(test)]
+#[test]
+fn elf_rejects_inconsistent_headers_before_reading_loads() {
+    use crate::bytes::{set32, set64};
+    use crate::elf::{EHDR, EM_X86_64, PAGE_X86_64, PT_LOAD};
+
+    let mut file = [0u8; 120];
+    set32(&mut file, 0, u32::from_le_bytes(*b"\x7fELF"));
+    set32(&mut file, 4, u32::from_le_bytes([2, 1, 1, 0]));
+    set32(&mut file, 16, 3 | (u32::from(EM_X86_64) << 16));
+    set32(&mut file, 20, 1);
+    set32(&mut file, 56, 1);
+    assert_eq!(elf_debug_line(&file), Err(CheckError::Field { what: "e_ehsize", value: 0 }));
+
+    set32(&mut file, 52, 64 | (56 << 16));
+    assert_eq!(elf_debug_line(&file), Ok(None));
+    set64(&mut file, 32, EHDR - 1);
+    assert!(matches!(elf(&file), Err(CheckError::Field { what: "e_phoff", .. })));
+
+    set64(&mut file, 32, EHDR);
+    let (truncated, _) = file.split_at(119);
+    assert!(matches!(elf(truncated), Err(CheckError::Bounds { what: "the program headers", .. })));
+    set32(&mut file, 64, PT_LOAD);
+    set64(&mut file, 72, 1);
+    set64(&mut file, 80, 2);
+    set64(&mut file, 112, PAGE_X86_64);
+    assert!(matches!(elf(&file), Err(CheckError::Align { at: EHDR, .. })));
+    set64(&mut file, 80, 1);
+    set64(&mut file, 112, 2 * PAGE_X86_64);
+    assert!(matches!(elf(&file), Err(CheckError::Field { what: "a load's memory size", .. })));
 }

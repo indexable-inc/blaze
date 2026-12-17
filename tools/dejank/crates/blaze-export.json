@@ -323,6 +323,24 @@
         "crates/blaze-export/src/plant.rs",
         "crates/blaze-export/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H481",
+      "severity": "P1",
+      "summary": "Reject inconsistent ELF headers, native tables, unwind records and patch slots.",
+      "mechanism": "Check ELF file and VM alignment congruence, FDE lengths and CIE references. Bound native tables to initialized data, protect launcher words from fixups and bound patch slots to text. Pass only intersecting spans to each page hash after patch sorting and overlap checks.",
+      "files": [
+        "crates/blaze-export/src/check.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/inplace_patch.rs",
+        "crates/blaze-export/src/inplace_patch_tests.rs",
+        "crates/blaze-export/src/native_dylib.rs",
+        "crates/blaze-export/src/native_merge.rs",
+        "crates/blaze-export/src/native_so.rs",
+        "crates/blaze-export/src/sign_adapter.rs",
+        "crates/blaze-export/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -351,7 +369,8 @@
     "H379 fixed 20 of 39 wildcard map_err sites. The other 19 translate payload-free conversions, layout size failures or search misses. Six of 31 let _ sites discarded formatting results. The warmup export already handled errors and set_slot_abi_hash returns bool. Source review covered default and native paths, without compilation or tests.",
     "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length.",
     "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran.",
-    "H454 static audit only. Library and unit tests use no_std. Public entry points retain their signatures and use NoPlant. The large export fixture compares bytes and metadata across worker counts."
+    "H454 static audit only. Library and unit tests use no_std. Public entry points retain their signatures and use NoPlant. The large export fixture compares bytes and metadata across worker counts.",
+    "H481 static review only. Added tests for ELF load congruence, malformed ELF and unwind records, duplicate exports, inconsistent initializer counts and extents, fixups in launcher words and patch slots crossing the text boundary. No builds or tests ran."
   ],
   "h403_audit": {
     "wildcard_map_err": 19,

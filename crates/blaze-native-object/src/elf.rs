@@ -30,7 +30,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use super::object::{
     Bind, Def, Group, Names, Object, Platform, ReadError, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, offset,
-    place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
+    check_place, place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
 };
 
 /// `ELFMAG`.
@@ -176,6 +176,16 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     if machine != want_machine {
         return Err(ReadError::Unsupported { what: want_msg, value: u32::from(machine), at: 18 });
     }
+    let version = u32_at(bytes, 20)?;
+    if version != u32::from(EV_CURRENT) {
+        return Err(ReadError::Unsupported { what: "elf e_version (EV_CURRENT only)", value: version, at: 20 });
+    }
+    if u16_at(bytes, 52)? != 64 {
+        return Err(ReadError::Malformed { what: "e_ehsize is not sizeof(Elf64_Ehdr)", at: 52 });
+    }
+    if u64_at(bytes, 32)? != 0 || u16_at(bytes, 56)? != 0 {
+        return Err(ReadError::Malformed { what: "program headers in an elf relocatable object", at: 32 });
+    }
     let table_start = u64_at(bytes, 40)?;
     let shoff = index(table_start, 40)?;
     let shentsize = u16_at(bytes, 58)?;
@@ -194,13 +204,29 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     }
     let shnum = if e_shnum == 0 { index(first.size, shoff + 32)? } else { usize::from(e_shnum) };
     let shstrndx = if e_shstrndx == SHN_XINDEX { index(u64::from(first.link), shoff + 40)? } else { usize::from(e_shstrndx) };
+    if shnum == 0 || e_shnum >= SHN_LORESERVE || (e_shnum != 0 && first.size != 0) {
+        return Err(ReadError::Malformed { what: "invalid elf section count", at: 60 });
+    }
+    if shstrndx >= shnum || (e_shstrndx != SHN_XINDEX && (e_shstrndx >= SHN_LORESERVE || first.link != 0)) {
+        return Err(ReadError::Malformed { what: "invalid elf section name table index", at: 62 });
+    }
     let table_len = offset(0, shnum, SHDR_LEN, 60)?;
     let table_end = shoff.checked_add(table_len).filter(|&end| end <= bytes.len())
         .ok_or(ReadError::Truncated { at: at32(shoff) })?;
 
     let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(ReadError::Alloc)?, move |v| v.drop_with(alloc));
-    for n in 0..shnum {
-        push(&mut headers, shdr_at(bytes, shoff + n * SHDR_LEN)?)?;
+    push(&mut headers, first)?;
+    for n in 1..shnum {
+        let at = shoff + n * SHDR_LEN;
+        let h = shdr_at(bytes, at)?;
+        // Only section zero carries extended counts. Other SHT_NULL slots
+        // retain their index, but every field except sh_type is unspecified.
+        let header = if h.kind == SHT_NULL {
+            Shdr { name: 0, kind: SHT_NULL, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, at }
+        } else {
+            h
+        };
+        push(&mut headers, header)?;
     }
     let names_header = *headers.get(shstrndx).ok_or(ReadError::Malformed { what: "e_shstrndx names no section", at: 62 })?;
     if names_header.kind != SHT_STRTAB {
@@ -225,6 +251,13 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     for (n, h) in headers.iter().enumerate() {
         let name = names.at(index(u64::from(h.name), h.at)?, h.at)?;
         let kind = kind_of(name, h)?;
+        let link = index(u64::from(h.link), h.at + 40)?;
+        if link >= shnum {
+            return Err(ReadError::Malformed { what: "sh_link names no section", at: at32(h.at + 40) });
+        }
+        if h.kind == SHT_SYMTAB_SHNDX && !matches!(headers.get(link), Some(s) if s.kind == SHT_SYMTAB) {
+            return Err(ReadError::Malformed { what: "SHT_SYMTAB_SHNDX's sh_link is not SHT_SYMTAB", at: at32(h.at + 40) });
+        }
         let stride = match h.kind {
             SHT_SYMTAB => SYM_LEN,
             SHT_RELA => RELA_LEN,
@@ -277,8 +310,14 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
         }
         let strings = LinearGuard::new(Names::new(contents(bytes, &strings_header)?, 0).map_err(ReadError::Alloc)?, |v| v.drop_with(alloc));
         let entries = contents(bytes, &h)?;
-        if entries.len() % SYM_LEN != 0 {
-            return Err(ReadError::Malformed { what: "SHT_SYMTAB's size is not a multiple of sizeof(Elf64_Sym)", at: at32(h.at + 32) });
+        if entries.is_empty() || entries.len() % SYM_LEN != 0 {
+            return Err(ReadError::Malformed { what: "SHT_SYMTAB must contain a null symbol and whole entries", at: at32(h.at + 32) });
+        }
+        if slice(entries, 0, SYM_LEN)?.iter().any(|&byte| byte != 0) {
+            return Err(ReadError::Malformed { what: "nonzero elf null symbol", at: at32(index(h.offset, h.at + 24)?) });
+        }
+        if index(u64::from(h.info), h.at + 44)? > entries.len() / SYM_LEN {
+            return Err(ReadError::Malformed { what: "SHT_SYMTAB's sh_info exceeds its symbol count", at: at32(h.at + 44) });
         }
         let mut extended = None;
         let table_number = u32::try_from(table)
@@ -307,7 +346,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
                     ReadError::Alloc(refused.why)
                 })?;
             }
-            SHT_RELA => read_relas(platform, bytes, h, symtab, symbols, &section_of, sections, relocs)?,
+            SHT_RELA => read_relas(platform, bytes, h, symtab, symbols, &section_of, sections, &headers, relocs)?,
             _ => {}
         }
     }
@@ -331,7 +370,11 @@ fn shdr_at(bytes: &[u8], at: usize) -> Result<Shdr, ReadError> {
 
 /// A section's bytes in the file, bounds-checked.
 fn contents<'a>(bytes: &'a [u8], h: &Shdr) -> Result<&'a [u8], ReadError> {
-    slice(bytes, index(h.offset, h.at + 24)?, index(h.size, h.at + 32)?)
+    let data = slice(bytes, index(h.offset, h.at + 24)?, index(h.size, h.at + 32)?)?;
+    if h.kind == SHT_STRTAB && !data.is_empty() && (data.first() != Some(&0) || data.last() != Some(&0)) {
+        return Err(ReadError::Malformed { what: "elf string table must start and end with NUL", at: at32(h.at + 24) });
+    }
+    Ok(data)
 }
 
 /// `name` is `prefix` or `prefix` followed by a `.suffix`.
@@ -410,6 +453,11 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, n: usize, strings: &Names<'a>, ex
     let info = u8_at(bytes, at + 4)?;
     let other = u8_at(bytes, at + 5)?;
     let shndx = u16_at(bytes, at + 6)?;
+    if let Some(table) = extended {
+        if shndx != SHN_XINDEX && u32_at(table, n * 4)? != 0 {
+            return Err(ReadError::Malformed { what: "unexpected extended symbol section index", at: at32(at + 6) });
+        }
+    }
     let value = u64_at(bytes, at + 8)?;
     let size = u64_at(bytes, at + 16)?;
     let name = strings.at(index(u64::from(st_name), at)?, at)?;
@@ -550,16 +598,25 @@ fn reloc_kind_for(platform: Platform, code: u32) -> Option<RelocKind> {
     })
 }
 
-/// One `SHT_RELA` section's entries, unless its target section is [`SectionKind::Skip`].
-fn read_relas(platform: Platform, bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], relocs: &mut Vec<Reloc>) -> Result<(), ReadError> using alloc: Alloc<'_> {
+/// Validate every `SHT_RELA` entry, lowering only those whose target is kept.
+fn read_relas(platform: Platform, bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], headers: &[Shdr], relocs: &mut Vec<Reloc>) -> Result<(), ReadError> using alloc: Alloc<'_> {
     let target = index(u64::from(h.info), h.at + 44)?;
     if target == 0 {
         return Err(ReadError::Malformed { what: "SHT_RELA targets the null section", at: at32(h.at + 44) });
     }
     let section = sections.get(target).ok_or(ReadError::Malformed { what: "SHT_RELA's sh_info names no section", at: at32(h.at + 44) })?;
-    if section.kind == SectionKind::Skip {
-        return Ok(());
-    }
+    // Compressed debug relocations address the uncompressed bytes (Elf64_Chdr.ch_size).
+    let target_size = if matches!(headers.get(target), Some(t) if t.flags & SHF_COMPRESSED != 0) {
+        let header = section.bytes.get(..24).ok_or(ReadError::Malformed {
+            what: "short Elf64_Chdr on relocation target", at: at32(h.at + 44),
+        })?;
+        u64_at(header, 8)?
+    } else if section.kind == SectionKind::Skip && section.name.starts_with(b".zdebug_") && section.bytes.starts_with(b"ZLIB") {
+        // Legacy GNU compression uses a big-endian size even in little-endian files.
+        u64_at(section.bytes, 4)?.swap_bytes()
+    } else {
+        section.size
+    };
     if Some(index(u64::from(h.link), h.at + 40)?) != symtab {
         return Err(ReadError::Malformed { what: "SHT_RELA's sh_link is not the symbol table", at: at32(h.at + 40) });
     }
@@ -570,18 +627,31 @@ fn read_relas(platform: Platform, bytes: &[u8], h: &Shdr, symtab: Option<usize>,
     let base = index(h.offset, h.at + 24)?;
     for n in 0..entries.len() / RELA_LEN {
         let at = base + n * RELA_LEN;
-        let r_offset = u64_at(bytes, at)?;
         // ELF64 little-endian r_info stores the relocation type below the symbol index.
-        let code = u32_at(bytes, at + 8)?;
         let symbol = u32_at(bytes, at + 12)?;
-        let addend = i64::from_ne_bytes(u64_at(bytes, at + 16)?.to_ne_bytes());
         let symbol_index = index(u64::from(symbol), at + 12)?;
-        let kind = reloc_kind_for(platform, code).ok_or(ReadError::Unsupported { what: "elf reloc", value: code, at: at32(at + 8) })?;
+        let r_offset = u64_at(bytes, at)?;
+        let code = u32_at(bytes, at + 8)?;
+        let kind = reloc_kind_for(platform, code);
+        // Debug relocation kinds need no lowering, but their references still have to fit.
+        if section.kind == SectionKind::Skip {
+            if symbol_index >= symbols.len() {
+                return Err(ReadError::Malformed { what: "an elf relocation names no symbol", at: at32(at + 12) });
+            }
+            if let Some(kind) = kind {
+                check_place(r_offset, kind, target_size, at, platform)?;
+            } else if r_offset > target_size {
+                return Err(ReadError::Malformed { what: "an elf relocation's offset exceeds its section", at: at32(at) });
+            }
+            continue;
+        }
+        let addend = i64::from_ne_bytes(u64_at(bytes, at + 16)?.to_ne_bytes());
+        let kind = kind.ok_or(ReadError::Unsupported { what: "elf reloc", value: code, at: at32(at + 8) })?;
         let entry = symbols.get(symbol_index).filter(|_| symbol != 0)
             .ok_or(ReadError::Malformed { what: "an elf relocation's symbol index is 0 or names no symbol", at: at32(at + 8) })?;
         let section_symbol = section_of.get(symbol_index).copied()
             .ok_or(ReadError::Malformed { what: "missing relocation symbol section mapping", at: at32(at + 8) })?;
-        let offset = place_fits(r_offset, kind, section.size, at, platform)?;
+        let offset = place_fits(r_offset, kind, target_size, at, platform)?;
         let (to, addend) = match section_symbol {
             Some(s) => {
                 let Def::In { offset: base, .. } = entry.def else {
@@ -595,4 +665,185 @@ fn read_relas(platform: Platform, bytes: &[u8], h: &Shdr, symtab: Option<usize>,
         push(relocs, Reloc { section: h.info, offset, kind, to, addend })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAGIC_BYTES, Platform};
+    use crate::object::tests::accepts;
+
+    const NULL: usize = 160;
+    const STRINGS: usize = NULL + 64;
+    const DATA: usize = STRINGS + 64;
+    const SYMS: usize = DATA + 64;
+    const RELA: usize = SYMS + 64;
+    const INDICES: usize = RELA + 64;
+    const LEN: usize = INDICES + 64;
+    const ARM: Platform = Platform::LinuxArm64;
+
+    // One data word, one defined symbol with an extended index, one ABS64 relocation.
+    fn fixture() -> [u8; LEN] {
+        let mut file = [0; LEN];
+        file[..4].copy_from_slice(&MAGIC_BYTES);
+        file[4..7].copy_from_slice(&[2, 1, 1]);
+        file[16..21].copy_from_slice(&[1, 0, 183, 0, 1]);
+        file[40] = 160;
+        file[52] = 64;
+        file[58..64].copy_from_slice(&[64, 0, 6, 0, 1, 0]);
+        // All populated section fields in this fixture fit the low byte.
+        for (at, kind, start, size, link, info, stride) in [
+            (STRINGS, 3, 64, 4, 0, 0, 0),
+            (DATA, 1, 72, 8, 0, 0, 0),
+            (SYMS, 2, 80, 48, 1, 1, 24),
+            (RELA, 4, 128, 24, 3, 2, 24),
+            (INDICES, 18, 152, 8, 3, 0, 4),
+        ] {
+            file[at + 4] = kind;
+            file[at + 24] = start;
+            file[at + 32] = size;
+            file[at + 40] = link;
+            file[at + 44] = info;
+            file[at + 56] = stride;
+        }
+        file[65] = b'x';
+        file[DATA + 8] = 3;
+        file[104] = 1;
+        file[108] = 0x10;
+        file[110..112].fill(0xff);
+        file[136..140].copy_from_slice(&257u32.to_le_bytes());
+        file[140] = 1;
+        file[156] = 2;
+        file
+    }
+
+    #[test]
+    fn elf_header_and_extended_counts_bound_the_table() {
+        let file = fixture();
+        assert!(accepts(ARM, &file));
+        for end in [0, 3, 6, 20, 63, NULL + 63, LEN - 1] {
+            assert!(!accepts(ARM, &file[..end]));
+        }
+        for (at, value) in [
+            (0, 0), (4, 1), (5, 2), (6, 0), (16, 2), (18, 62), (20, 0),
+            (32, 64), (40, 8), (52, 0), (56, 1), (58, 0), (60, 7), (62, 6),
+            (NULL + 32, 1), (NULL + 40, 1),
+        ] {
+            let mut bad = file;
+            bad[at] = value;
+            assert!(!accepts(ARM, &bad), "field at {at}");
+        }
+        let mut extended = file;
+        extended[60] = 0;
+        extended[NULL + 32] = 6;
+        extended[62..64].fill(0xff);
+        extended[NULL + 40] = 1;
+        assert!(accepts(ARM, &extended));
+        extended[NULL + 32..NULL + 40].fill(0xff);
+        assert!(!accepts(ARM, &extended));
+        let mut inactive = file;
+        inactive[RELA..INDICES].fill(0xff);
+        inactive[RELA + 4..RELA + 8].fill(0);
+        assert!(accepts(ARM, &inactive));
+    }
+
+    #[test]
+    fn elf_section_ranges_alignment_and_string_boundaries() {
+        let file = fixture();
+        for (at, value) in [
+            (64, 1), (67, 1), (DATA, 4), (DATA + 24, 64), (DATA + 24, 160),
+            (DATA + 40, 6), (DATA + 48, 3), (RELA + 24, 80), (104, 4),
+        ] {
+            let mut bad = file;
+            bad[at] = value;
+            assert!(!accepts(ARM, &bad), "field at {at}");
+        }
+        for at in [40, DATA + 24, DATA + 32] {
+            let mut bad = file;
+            bad[at..at + 8].fill(0xff);
+            assert!(!accepts(ARM, &bad));
+        }
+        let mut bss = file;
+        bss[DATA + 4] = 8;
+        bss[DATA + 24..DATA + 32].fill(0xff);
+        assert!(accepts(ARM, &bss));
+        let mut unused = file;
+        unused[DATA + 4] = 3;
+        unused[DATA + 8] = 0;
+        assert!(accepts(ARM, &unused));
+        unused[79] = 1;
+        assert!(!accepts(ARM, &unused));
+    }
+
+    #[test]
+    fn elf_symbol_and_relocation_table_shapes_and_references() {
+        let file = fixture();
+        let mut direct = file;
+        direct[110..112].copy_from_slice(&2u16.to_le_bytes());
+        direct[156] = 0;
+        assert!(accepts(ARM, &direct));
+        direct[110] = 6;
+        assert!(!accepts(ARM, &direct));
+        for (at, value) in [
+            (SYMS + 32, 0), (SYMS + 32, 47), (SYMS + 40, 2), (SYMS + 44, 3),
+            (SYMS + 56, 0), (80, 1), (152, 1), (156, 6), (INDICES + 40, 2),
+            (INDICES + 32, 4), (RELA + 44, 0), (RELA + 44, 6), (RELA + 56, 8),
+            (140, 0),
+        ] {
+            let mut bad = file;
+            bad[at] = value;
+            assert!(!accepts(ARM, &bad), "field at {at}");
+        }
+        for flags in [0, 3] {
+            let mut target = file;
+            target[DATA + 8] = flags;
+            assert!(accepts(ARM, &target));
+            for (at, value) in [(RELA + 32, 23), (RELA + 40, 1), (140, 2), (128, 1)] {
+                let mut bad = target;
+                bad[at] = value;
+                assert!(!accepts(ARM, &bad), "field at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_elf_relocations_bound_unknown_places_without_lowering() {
+        for code in [0u32, u32::MAX] {
+            let mut file = fixture();
+            file[DATA + 8] = 0;
+            file[136..140].copy_from_slice(&code.to_le_bytes());
+            file[140] = 0;
+            assert!(accepts(ARM, &file));
+            file[128] = 9;
+            assert!(!accepts(ARM, &file));
+        }
+        let mut compressed = [0; LEN + 32];
+        compressed[..LEN].copy_from_slice(&fixture());
+        compressed[DATA + 8..DATA + 16].copy_from_slice(&super::SHF_COMPRESSED.to_le_bytes());
+        compressed[DATA + 24..DATA + 32].copy_from_slice(&u64::try_from(LEN).expect("fixture size").to_le_bytes());
+        compressed[DATA + 32] = 32;
+        compressed[LEN] = 1;
+        compressed[LEN + 8] = 64;
+        compressed[LEN + 16] = 1;
+        compressed[128] = 56;
+        assert!(accepts(ARM, &compressed));
+        compressed[128] = 57;
+        assert!(!accepts(ARM, &compressed));
+        compressed[LEN + 12] = 1;
+        compressed[132] = 1;
+        compressed[128] = 56;
+        assert!(accepts(ARM, &compressed));
+        compressed[DATA + 8..DATA + 16].fill(0);
+        compressed[STRINGS + 32] = 16;
+        let names_at = u64::try_from(compressed.len()).expect("fixture size");
+        compressed[STRINGS + 24..STRINGS + 32].copy_from_slice(&names_at.to_le_bytes());
+        compressed[DATA] = 3;
+        compressed[LEN..LEN + 4].copy_from_slice(b"ZLIB");
+        compressed[LEN + 4..LEN + 12].copy_from_slice(&0x1_0000_0040u64.to_be_bytes());
+        let mut legacy = [0; LEN + 48];
+        legacy[..LEN + 32].copy_from_slice(&compressed);
+        legacy[LEN + 32..].copy_from_slice(b"\0x\0.zdebug_info\0");
+        assert!(accepts(ARM, &legacy));
+        legacy[128] = 57;
+        assert!(!accepts(ARM, &legacy));
+    }
 }
