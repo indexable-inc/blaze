@@ -45,17 +45,17 @@ pub fn export<'a>(
     let bytes = rows.checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
         .ok_or(AllocFailure::CapacityOverflow { what: "portable condition", len: rows, additional: HEADER })?;
     out.try_reserve_exact(bytes)?;
-    out.try_extend_from_slice(&bdd.slot_ref(cond).to_le_bytes())?;
+    out.try_extend_from_slice(&bdd.slot_ref(cond)?.to_le_bytes())?;
     out.try_extend_from_slice(&rows.narrow_or_stop::<u32>().to_le_bytes())?;
     for &n in bdd.order.iter() {
-        let (var, low, high) = bdd.node_of(n);
+        let (var, low, high) = bdd.node_of(n)?;
         if usize::from(var) >= space.len() {
             out.clear();
             return Err(CondError::UnknownVar { var, vars: space.len().narrow_or_stop::<u16>() });
         }
         out.try_extend_from_slice(&space.key(Var::new(var)).0.to_le_bytes())?;
-        out.try_extend_from_slice(&bdd.slot_ref(low).to_le_bytes())?;
-        out.try_extend_from_slice(&bdd.slot_ref(high).to_le_bytes())?;
+        out.try_extend_from_slice(&bdd.slot_ref(low)?.to_le_bytes())?;
+        out.try_extend_from_slice(&bdd.slot_ref(high)?.to_le_bytes())?;
     }
     Ok(())
 }
@@ -87,13 +87,13 @@ pub fn import<'a>(
         return Err(ImportError::NotCanonical { row: rows32 });
     }
     // Each row's condition and variable; index 0 is the constant.
-    // Sized for every row: the pushes below never grow it.
+    // Avoid allocating for an entire record before checking its first row.
     let alloc = arena.alloc();
     let mut made = LinearGuard::new(
-        with alloc = alloc { CompactVec::<(Cond, u16)>::try_with_capacity(rows + 1).map_err(CondError::from)? },
+        with alloc = alloc { CompactVec::<(Cond, u16)>::try_with_capacity(rows.min(256) + 1).map_err(CondError::from)? },
         move |v: CompactVec<(Cond, u16)>| v.drop_with(alloc),
     );
-    with alloc = alloc { made.push((Cond::TRUE, u16::MAX)) };
+    with alloc = alloc { made.try_push((Cond::TRUE, u16::MAX)).map_err(|r| CondError::Alloc(r.why))? };
     for (i, record) in (1..=rows32).zip(records) {
         let key = u64::from_le_bytes(record.get(..8).ok_or(bad_len)?.try_into().map_err(|_| bad_len)?);
         let (low, high) = (u32_at(record, 8).ok_or(bad_len)?, u32_at(record, 12).ok_or(bad_len)?);
@@ -116,7 +116,7 @@ pub fn import<'a>(
         }
         let lo = if low & 1 == 1 { lc.not() } else { lc };
         let node = bdd.mk(arena, var.index(), lo, hc)?;
-        with alloc = alloc { made.push((node, var.index())) };
+        with alloc = alloc { made.try_push((node, var.index())).map_err(|r| CondError::Alloc(r.why))? };
     }
     let &(rc, _) = made.last().ok_or(bad_len)?;
     let cond = if root & 1 == 1 { rc.not() } else { rc };

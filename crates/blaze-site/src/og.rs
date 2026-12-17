@@ -445,9 +445,10 @@ using alloc: Alloc<'a> {
     rgba_out.try_reserve(total_bytes)?;
 
     let theme = if dark { SiteTheme::dark() } else { SiteTheme::light() };
-    let bg_r = float_to_u8(theme.bg.0[0]);
-    let bg_g = float_to_u8(theme.bg.0[1]);
-    let bg_b = float_to_u8(theme.bg.0[2]);
+    let [red, green, blue, _] = theme.bg.0;
+    let bg_r = float_to_u8(red);
+    let bg_g = float_to_u8(green);
+    let bg_b = float_to_u8(blue);
     for _ in 0..w.saturating_mul(h) {
         rgba_out.try_push(bg_r).map_err(|r| SiteError::Alloc(r.why))?;
         rgba_out.try_push(bg_g).map_err(|r| SiteError::Alloc(r.why))?;
@@ -455,14 +456,16 @@ using alloc: Alloc<'a> {
         rgba_out.try_push(255).map_err(|r| SiteError::Alloc(r.why))?;
     }
 
-    let mut curves_v4: OwnVec<Vec4, A> = OwnVec::try_with_capacity_in(table.curves.len(), storage)?;
-    for c in table.curves.as_slice() {
-        curves_v4.try_push(vec4(c[0], c[1], c[2], c[3])).map_err(|r| SiteError::Alloc(r.why))?;
+    let mut curves_v4: OwnVec<Vec4, A> =
+        OwnVec::try_with_capacity_in(table.curves.len().min(crate::MAX_INITIAL_CAPACITY), storage)?;
+    for &[x, y, z, w] in table.curves.as_slice() {
+        curves_v4.try_push(vec4(x, y, z, w)).map_err(|r| SiteError::Alloc(r.why))?;
     }
     let tex_px = [Vec4::splat(1.0)];
     let tex = Texture2d::from_rgba32f(1, 1, &tex_px);
     let smp = Sampler::LINEAR_CLAMP;
 
+    let [ink_r, ink_g, ink_b, _] = theme.ink_1.0;
     let uniform = SiteUniform {
         view_origin: vec4(
             f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)),
@@ -471,12 +474,7 @@ using alloc: Alloc<'a> {
             0.0,
         ),
         pulse: vec4(0.0, 0.0, 1.0, 0.0),
-        pulse_ink: vec4(
-            theme.ink_1.0[0],
-            theme.ink_1.0[1],
-            theme.ink_1.0[2],
-            if dark { 1.0 } else { 0.0 },
-        ),
+        pulse_ink: vec4(ink_r, ink_g, ink_b, if dark { 1.0 } else { 0.0 }),
         slug: vec4(0.008, 0.88, 1.12, 0.22),
     };
 

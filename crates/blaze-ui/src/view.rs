@@ -348,7 +348,8 @@ fn slug_cell<A: Allocator + Copy>(
     let advance = if family == 1 {
         0.56
     } else {
-        (meta.bbox[2].max(0.30) + 0.065).clamp(0.24, 0.92)
+        let [_, _, right, _] = meta.bbox;
+        (right.max(0.30) + 0.065).clamp(0.24, 0.92)
     };
     (Some(*meta), advance)
 }
@@ -381,23 +382,30 @@ pub fn measure_ui_slug_text<A: Allocator + Copy>(
     Ok(width)
 }
 
+fn gpu_vec4(values: [f32; 4]) -> Vec4 {
+    let [x, y, z, w] = values;
+    vec4(x, y, z, w)
+}
+
 fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba) -> Result<SiteInst, UiError> {
     let pad = 1.0 / size.max(1.0);
-    let x0 = meta.bbox[0] - pad;
-    let y0 = meta.bbox[1] - pad;
-    let x1 = meta.bbox[2] + pad;
-    let y1 = meta.bbox[3] + pad;
+    let [left, bottom, right, top] = meta.bbox;
+    let x0 = left - pad;
+    let y0 = bottom - pad;
+    let x1 = right + pad;
+    let y1 = top + pad;
     let rect = Rect::new(x + x0 * size, baseline - y1 * size, (x1 - x0) * size, (y1 - y0) * size);
     if !rect.is_valid() || meta.band_tf.iter().any(|v| !v.is_finite()) {
         return Err(UiError::InvalidGlyphTable);
     }
+    let [gx, gy, gz, gw] = meta.gdata;
     Ok(SiteInst {
         rect: vec4(rect.x, rect.y, rect.w, rect.h),
         a: vec4(x0, y1, x1 - x0, y0 - y1),
-        color: vec4(color.0[0], color.0[1], color.0[2], color.0[3]),
+        color: gpu_vec4(color.0),
         fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
-        band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
-        gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+        band_tf: gpu_vec4(meta.band_tf),
+        gdata: uvec4(gx, gy, gz, gw),
     })
 }
 
@@ -436,7 +444,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                     .try_push(SiteInst {
                         rect: vec4(r.x, r.y, r.w, r.h),
                         a: vec4(rad, rad, rad, rad),
-                        color: vec4(paint.bg.0[0], paint.bg.0[1], paint.bg.0[2], paint.bg.0[3]),
+                        color: gpu_vec4(paint.bg.0),
                         fx: vec4(site_kind::PLATE, 0.0, 0.0, 0.0),
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,
@@ -448,12 +456,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                     .try_push(SiteInst {
                         rect: vec4(r.x, r.y, r.w, r.h),
                         a: vec4(rad, rad, rad, rad),
-                        color: vec4(
-                            paint.border.0[0],
-                            paint.border.0[1],
-                            paint.border.0[2],
-                            paint.border.0[3],
-                        ),
+                        color: gpu_vec4(paint.border.0),
                         fx: vec4(site_kind::RING, 0.0, paint.border_width, 0.0),
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,

@@ -9,6 +9,7 @@
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use core::cell::Cell;
 use edition::{Edition, Extensions};
 use parser::{LexedStr, Message, SyntaxKind, TopEntryPoint, TreeSink};
 
@@ -53,6 +54,7 @@ pub(crate) struct Cst<'src> {
     source: &'src str,
     nodes: Vec<CstNode>,
     root: NodeId,
+    read_error: Cell<Option<JsEmitError>>,
 }
 
 impl<'a> DropWith<Alloc<'a>> for Cst<'_> {
@@ -117,6 +119,7 @@ impl<'src> Cst<'src> {
             source,
             nodes: LinearGuard::dismiss(nodes),
             root: NodeId(0),
+            read_error: Cell::new(None),
         })
     }
 
@@ -132,9 +135,33 @@ impl<'src> Cst<'src> {
 
     #[inline]
     pub(crate) fn node(&self, id: NodeId) -> &CstNode {
-        // Only this module can mint an ID. The root requires a nonempty
-        // arena and all other IDs name appended nodes in this frozen tree.
-        &self.nodes[id.index()]
+        // Only this module mints IDs. An out-of-bounds link ends this branch
+        // and invalidates the whole emission, including nested macro fragments.
+        match self.nodes.as_slice().get(id.index()) {
+            Some(node) => node,
+            None => {
+                self.read_error.set(Some(JsEmitError::ParseError {
+                    byte_offset: u32::try_from(self.source.len()).unwrap_or(u32::MAX),
+                }));
+                &CstNode {
+                    kind: SyntaxKind::ERROR,
+                    start: u32::MAX,
+                    end: u32::MAX,
+                    parent: None,
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                    is_token: false,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check_reads(&self) -> Result<(), JsEmitError> {
+        match self.read_error.get() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     #[inline]

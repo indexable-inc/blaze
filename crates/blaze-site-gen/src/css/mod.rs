@@ -27,7 +27,7 @@ pub struct CssSheet<'a> {
 
 impl<'a> CssSheet<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
-        Self { buf: OwnString::with_capacity_in(cap, alloc) }
+        Self { buf: OwnString::with_capacity_in(cap.min(crate::MAX_INITIAL_BYTES), alloc) }
     }
 
     // The surrounding single quotes belong to the declaration, not the value.

@@ -671,7 +671,8 @@ fn hit_test_world<A: Allocator + Copy + 'static>(
         }
         let clip = draw.clips.get(blaze_int::idx(cr.clip_id)).ok_or(UiError::CapacityExceeded)?;
         let [x0, y0, x1, y1] = clip.rect;
-        if !clip.rect.iter().all(|v| v.is_finite()) || !clip.params[0].is_finite() {
+        let [corner_radius, ..] = clip.params;
+        if !clip.rect.iter().all(|v| v.is_finite()) || !corner_radius.is_finite() {
             return Err(UiError::InvalidEntity(e));
         }
         // A shared edge is not a visible area, even though both closed boxes contain it.
@@ -683,8 +684,8 @@ fn hit_test_world<A: Allocator + Copy + 'static>(
         }
         // Same half-coverage contour as sd_round_box in both fragment shaders.
         // Square in f64 so large finite CSS coordinates cannot overflow the comparison.
-        if clip.params[0] > 0.0 {
-            let radius = f64::from(clip.params[0])
+        if corner_radius > 0.0 {
+            let radius = f64::from(corner_radius)
                 .min((f64::from(x1) - f64::from(x0)) * 0.5)
                 .min((f64::from(y1) - f64::from(y0)) * 0.5);
             let dx = (radius - f64::from((px - x0).min(x1 - px))).max(0.0);

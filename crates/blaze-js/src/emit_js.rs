@@ -1503,7 +1503,9 @@ fn emit_expr<'src>(
         });
     }
 
-    match ctx.cst.kind(expr) {
+    use parser::SyntaxKind::*;
+    let kind = ctx.cst.kind(expr);
+    match kind {
         SyntaxKind::LITERAL => {
             emit_literal(ctx.cst, expr, out)?;
         }
@@ -1742,9 +1744,61 @@ fn emit_expr<'src>(
                 out.push_str(tmp.as_str());
             }
         }
-        other => {
+        TOMBSTONE | EOF | DOLLAR | SEMICOLON | COMMA | L_PAREN | R_PAREN | L_CURLY | R_CURLY
+        | L_BRACK | R_BRACK | L_ANGLE | R_ANGLE | AT | POUND | TILDE | QUESTION | AMP | PIPE
+        | PLUS | STAR | SLASH | CARET | PERCENT | UNDERSCORE | DOT | DOT2 | DOT3 | DOT2EQ
+        | COLON | COLON2 | EQ | EQ2 | FAT_ARROW | BANG | NEQ | MINUS | THIN_ARROW | LTEQ
+        | GTEQ | PLUSEQ | MINUSEQ | PIPEEQ | AMPEQ | CARETEQ | SLASHEQ | STAREQ | PERCENTEQ
+        | AMP2 | PIPE2 | SHL | SHR | SHLEQ | SHREQ | SELF_TYPE_KW | ABSTRACT_KW | AS_KW
+        | BECOME_KW | BOX_KW | BREAK_KW | CONST_KW | CONTINUE_KW | CRATE_KW | DO_KW | ELSE_KW
+        | ENUM_KW | EXTERN_KW | FALSE_KW | FINAL_KW | FN_KW | FOR_KW | IF_KW | IMPL_KW | IN_KW
+        | LET_KW | LOOP_KW | MACRO_KW | MATCH_KW | MOD_KW | MOVE_KW | MUT_KW | OVERRIDE_KW
+        | PRIV_KW | PUB_KW | REF_KW | RETURN_KW | SELF_KW | STATIC_KW | STRUCT_KW | SUPER_KW
+        | TRAIT_KW | TRUE_KW | TYPE_KW | TYPEOF_KW | UNSAFE_KW | UNSIZED_KW | USE_KW
+        | VIRTUAL_KW | WHERE_KW | WHILE_KW | YIELD_KW | ASM_KW | ASYNC_KW | ATT_SYNTAX_KW
+        | AUTO_KW | AWAIT_KW | BIKESHED_KW | BUILTIN_KW | CFG_ATTR_KW | CFG_KW | CLOBBER_ABI_KW
+        | DEFAULT_KW | DEREF_KW | DYN_KW | FORMAT_ARGS_KW | GEN_KW | GLOBAL_ASM_KW
+        | INCLUDE_BYTES_KW | INLATEOUT_KW | INOUT_KW | IS_KW | LABEL_KW | LATEOUT_KW
+        | MACRO_RULES_KW | MAY_UNWIND_KW | NAKED_ASM_KW | NOMEM_KW | NORETURN_KW | NOSTACK_KW
+        | NULL_KW | OFFSET_OF_KW | OPTIONS_KW | OUT_KW | PATTERN_TYPE_KW | PIN_KW
+        | PRESERVES_FLAGS_KW | PURE_KW | RAW_KW | READONLY_KW | SAFE_KW | SYM_KW | TRY_KW
+        | UNION_KW | YEET_KW | BYTE | BYTE_STRING | CHAR | C_STRING | FLOAT_NUMBER | INT_NUMBER
+        | STRING | COMMENT | ERROR | FRONTMATTER | IDENT | INNER_DOC_COMMENT | LIFETIME_IDENT
+        | NEWLINE | OUTER_DOC_COMMENT | SHEBANG | WHITESPACE | ABI | ARG_LIST | ARRAY_TYPE
+        | ASM_CLOBBER_ABI | ASM_CONST | ASM_DIR_SPEC | ASM_EXPR | ASM_LABEL | ASM_OPERAND_EXPR
+        | ASM_OPERAND_NAMED | ASM_OPTION | ASM_OPTIONS | ASM_REG_OPERAND | ASM_REG_SPEC | ASM_SYM
+        | ASSOC_ITEM_LIST | ASSOC_TYPE_ARG | ATTR | BECOME_EXPR | BOX_PAT | BREAK_EXPR | CFG_ATOM
+        | CFG_ATTR_META | CFG_COMPOSITE | CFG_META | CFG_PRED_EXPR | CFG_PRED_PAT | CONST
+        | CONST_ARG | CONST_BLOCK_PAT | CONST_PARAM | CONTINUE_EXPR | DEREF_PAT | DOC_COMMENT
+        | DYN_TRAIT_TYPE | ENUM | EXPR_STMT | EXTERN_BLOCK | EXTERN_CRATE | EXTERN_ITEM_LIST
+        | FN | FN_PTR_TYPE | FORMAT_ARGS_ARG | FORMAT_ARGS_EXPR | FOR_BINDER | FOR_EXPR | FOR_TYPE
+        | GENERIC_ARG_LIST | GENERIC_PARAM_LIST | GUARD_PAT | IDENT_PAT | IMPL | IMPL_RESTRICTION
+        | IMPL_TRAIT_TYPE | INCLUDE_BYTES_EXPR | INFER_TYPE | ITEM_LIST | KEY_VALUE_META | LABEL
+        | LET_ELSE | LET_EXPR | LET_STMT | LIFETIME | LIFETIME_ARG | LIFETIME_PARAM | LITERAL_PAT
+        | LOOP_EXPR | MACRO_CALL | MACRO_DEF | MACRO_ITEMS | MACRO_PAT | MACRO_RULES | MACRO_STMTS
+        | MACRO_TYPE | MATCH_ARM | MATCH_ARM_LIST | MATCH_GUARD | MODULE | MUT_RESTRICTION | NAME
+        | NAME_REF | NEVER_TYPE | NOT_NULL | OFFSET_OF_EXPR | OR_PAT | PARAM | PARAM_LIST
+        | PARENTHESIZED_ARG_LIST | PAREN_PAT | PAREN_TYPE | PATH | PATH_META | PATH_PAT
+        | PATH_SEGMENT | PATH_TYPE | PATTERN_TYPE | PTR_TYPE | RANGE_EXPR | RANGE_PAT
+        | RECORD_EXPR_FIELD | RECORD_EXPR_FIELD_LIST | RECORD_FIELD | RECORD_FIELD_LIST
+        | RECORD_PAT | RECORD_PAT_FIELD | RECORD_PAT_FIELD_LIST | REF_PAT | REF_TYPE | RENAME
+        | REST_PAT | RETURN_EXPR | RETURN_TYPE_SYNTAX | RET_TYPE | SELF_PARAM | SLICE_PAT
+        | SLICE_TYPE | SOURCE_FILE | STATIC | STMT_LIST | STRUCT | TOKEN_TREE | TOKEN_TREE_META
+        | TRAIT | TRY_BLOCK_MODIFIER | TUPLE_FIELD | TUPLE_FIELD_LIST | TUPLE_PAT | TUPLE_STRUCT_PAT
+        | TUPLE_TYPE | TYPE_ALIAS | TYPE_ANCHOR | TYPE_ARG | TYPE_BOUND | TYPE_BOUND_LIST
+        | TYPE_PARAM | UNDERSCORE_EXPR | UNION | UNSAFE_META | USE | USE_BOUND_GENERIC_ARGS
+        | USE_TREE | USE_TREE_LIST | VARIANT | VARIANT_LIST | VISIBILITY | VISIBILITY_INNER
+        | WHERE_CLAUSE | WHERE_PRED | WHILE_EXPR | WILDCARD_PAT | YEET_EXPR | YIELD_EXPR
+        | UNWRAP_BINDER_KW | WRAP_BINDER_KW | UNSAFE_BINDER_CAST_EXPR | UNSAFE_BINDER_TYPE
+        | DECREASES_KW | ENSURES_KW | INVARIANT_KW | RECOMMENDS_KW | REQUIRES_KW | SPEC_CLAUSE
+        | UNIQ_KW | UNION_TYPE | RECORD_TYPE | LAZY_BODY | INLINE_KW | DEFER_EXPR | DEFER_KW
+        | USING_CLAUSE | USING_PARAM | WITH_EXPR | WITH_BINDING | REGION_STMT | IN_REGION_TYPE
+        | USING_KW | WITH_KW | REGION_KW | COMPTIME_KW | MACHINE_KW | STATE_KW | ON_KW
+        | EFFECT_ROW | REFINED_TYPE | MACHINE_DEF | MACHINE_STATE | MACHINE_TRANSITION
+        | REGEX_STRING | REGEX_PAT | QUESTION_COLON | PIPE_GT | BY_KW | ERRDEFER_KW | ERRDEFER_EXPR
+        | IMPL_DELEGATE | F_STRING | SPEC_KW | PROOF_KW | GHOST_KW | __LAST => {
             return Err(JsEmitError::UnsupportedSyntax {
-                kind: other,
+                kind,
                 byte_offset: ctx.cst.start_byte(expr),
             });
         }
@@ -2063,21 +2117,16 @@ fn emit_call_expr<'src>(
         return Ok(());
     };
 
-    let mut args = scoped(Vec::new());
+    let mut lowered_args = argument_buffers();
     if let Some(al) = arg_list {
         for c in ctx.cst.children(al) {
             if is_expr_node(ctx.cst.kind(c)) {
-                args.push(c);
+                lowered_args.reserve(1);
+                let mut abuf = scoped(String::new());
+                emit_expr(ctx, c, &mut abuf, prelude, indent, depth + 1)?;
+                lowered_args.push(LinearGuard::dismiss(abuf));
             }
         }
-    }
-
-    let mut lowered_args = argument_buffers();
-    lowered_args.reserve(args.len());
-    for &a in args.as_slice() {
-        let mut abuf = scoped(String::new());
-        emit_expr(ctx, a, &mut abuf, prelude, indent, depth + 1)?;
-        lowered_args.push(LinearGuard::dismiss(abuf));
     }
 
     if ctx.cst.kind(callee_node) == SyntaxKind::PATH_EXPR {
@@ -2819,10 +2868,10 @@ fn emit_format_template_literal<'src>(
 
     // Lower positional arguments as JS expressions by parsing each arg slice with Blaze's parser!
     let mut lowered_args = argument_buffers();
-    lowered_args.reserve(arguments.len());
     for argument in arguments {
         let arg_src = argument.trim();
         if !arg_src.is_empty() {
+            lowered_args.reserve(1);
             let lowered = lower_inline_expr_fragment(ctx, arg_src, prelude, indent, depth + 1)?;
             lowered_args.push(lowered);
         }
@@ -2948,6 +2997,7 @@ fn lower_inline_expr_fragment<'src>(
                     temp_counter: ctx.temp_counter,
                 };
                 emit_expr(&mut sub_ctx, tail, &mut result, prelude, indent, depth + 1)?;
+                sub_cst.check_reads()?;
                 ctx.temp_counter = sub_ctx.temp_counter;
                 return Ok(LinearGuard::dismiss(result));
             }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ui",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4127,
+  "wave": 6,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3894,
@@ -86,6 +86,24 @@
       "files": [
         "crates/blaze-ui/src/slug.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate remaining unchecked dynamic and fixed-array indexing across UI production code",
+      "mechanism": "Replaced unchecked slice/array accesses across draw, extract, input, slug, types, ui, view, virtual_list, and workbench with checked .get/.get_mut accessors while preserving exact validated reservations and public signatures.",
+      "files": [
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/extract.rs",
+        "crates/blaze-ui/src/input.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/types.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/view.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ]
     }
   ],
   "open": [
@@ -113,6 +131,7 @@
     "H221 checks dock ordering and extraction epoch overflow, dock and layout bounds, pointer capture, hit geometry, canvas coordinates, scrolling and slider endpoints. Variable lists reject nonfinite updates and recover Fenwick sums when a large row shrinks. Workbench animation reduces time before scaling.",
     "H221 validates viewport and GPU uploads, text measurement, extraction geometry, Slug coordinates, subdivision limits, bands and coverage. DrawList::begin_incremental_frame and measure_ui_slug_text now return Result and their in-tree UI callers propagate errors.",
     "H221 found no listed Stage-0 constructs or finite-enum wildcard arms in production. Workbench catch-all arms match numeric action IDs. Added regression assertions. No compilation or tests were run.",
-    "H249 (#4127) verified cross-crate signature parity and replaced Stage-0-incompatible div_ceil in slug.rs (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) verified cross-crate signature parity and replaced Stage-0-incompatible div_ceil in slug.rs (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

@@ -95,7 +95,8 @@ pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> 
     check_gpu_values(&[width, height, dpr])?;
     let size = [width.max(1.0), height.max(1.0)];
     let dpr = dpr.max(1.0);
-    check_gpu_values(&[size[0] * dpr, size[1] * dpr])?;
+    let [w, h] = size;
+    check_gpu_values(&[w * dpr, h * dpr])?;
     Ok(ViewportUniform { size, dpr, time })
 }
 
@@ -331,8 +332,14 @@ impl<A: Allocator + Copy> DrawList<A> {
     pub fn clip_rect(&self, clip_id: u32) -> Rect {
         let idx = usize::try_from(clip_id).unwrap_or(0);
         match self.clips.get(idx) {
-            Some(c) => Rect::from_min_max(c.rect[0], c.rect[1], c.rect[2], c.rect[3]),
-            None => Rect::new(0.0, 0.0, self.viewport.size[0], self.viewport.size[1]),
+            Some(c) => {
+                let [x0, y0, x1, y1] = c.rect;
+                Rect::from_min_max(x0, y0, x1, y1)
+            }
+            None => {
+                let [width, height] = self.viewport.size;
+                Rect::new(0.0, 0.0, width, height)
+            }
         }
     }
 
@@ -395,7 +402,8 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     fn check_rect_inst(&self, inst: &RectInst) -> Result<(), UiError> {
-        self.check_clip(inst.clip_info[0])?;
+        let [clip_id, ..] = inst.clip_info;
+        self.check_clip(clip_id)?;
         check_gpu_values(&inst.rect)?;
         check_gpu_values(&inst.color)?;
         check_gpu_values(&inst.border_color)?;
@@ -403,7 +411,8 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     fn check_glyph_inst(&self, inst: &GlyphInst) -> Result<(), UiError> {
-        self.check_clip(inst.clip_info[0])?;
+        let [clip_id, ..] = inst.clip_info;
+        self.check_clip(clip_id)?;
         check_gpu_values(&inst.rect)?;
         check_gpu_values(&inst.uv)?;
         check_gpu_values(&inst.color)
@@ -600,7 +609,8 @@ impl<A: Allocator + Copy> DrawList<A> {
             if usize_to_f32(cols + 2) * adv <= limit {
                 if let Some(&next) = chars.peek() {
                     if let Some((_, idx)) = LIGATURES.iter().find(|(pat, _)| {
-                        char::from(pat[0]) == ch && char::from(pat[1]) == next
+                        let [first, second] = **pat;
+                        char::from(first) == ch && char::from(second) == next
                     }) {
                         self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, *idx * 2, 7, 2, color, clip_id)?;
                         let _ = chars.next();

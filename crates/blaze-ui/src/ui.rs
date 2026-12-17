@@ -298,7 +298,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         let previous = self.world.get_inherited::<PaintStyle>(prefab)?.copied();
         // Dirty marking never changes IsA relations. Copy one handle at a time.
         for i in 0..self.world.isa_dependents_slice(prefab).len() {
-            let dep = self.world.isa_dependents_slice(prefab)[i];
+            let &dep = self.world.isa_dependents_slice(prefab).get(i)
+                .ok_or(UiError::InvalidEntity(prefab))?;
             if self.world.get::<PaintStyle>(dep)?.is_none() {
                 self.invalidate_style(dep, previous, style)?;
             }
@@ -451,14 +452,15 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             false
         });
         for i in 0..self.bindings.len() {
-            let binding = self.bindings[i];
+            let &binding = self.bindings.get(i).ok_or(UiError::CapacityExceeded)?;
             if binding.last_epoch != cur_epoch {
                 // An error must leave this binding eligible for retry, even without a signal change.
                 if let Err(err) = self.apply_binding(binding.entity, binding.memo, &mut scratch) {
                     self.mark_full_dirty();
                     return Err(err);
                 }
-                self.bindings[i].last_epoch = cur_epoch;
+                let applied = self.bindings.get_mut(i).ok_or(UiError::CapacityExceeded)?;
+                applied.last_epoch = cur_epoch;
             }
         }
         Ok(u32::try_from(self.reactive.memo_evals.saturating_sub(before)).unwrap_or(u32::MAX))
@@ -846,7 +848,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             }
         }
 
-        let vp_key = (viewport.size[0], viewport.size[1], viewport.dpr);
+        let [vp_width, vp_height] = viewport.size;
+        let vp_key = (vp_width, vp_height, viewport.dpr);
         if vp_key != self.last_vp || dock_bounds != self.last_dock_bounds {
             self.last_vp = vp_key;
             self.last_dock_bounds = dock_bounds;

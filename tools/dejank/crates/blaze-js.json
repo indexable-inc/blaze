@@ -1,8 +1,8 @@
 {
   "crate": "blaze-js",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4127,
+  "wave": 4,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3894,
@@ -41,6 +41,18 @@
         "crates/blaze-js/src/emit_js.rs",
         "crates/blaze-js/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked CST indexing, cap input-sized reserves, and make SyntaxKind match exhaustive",
+      "mechanism": "Replaced unchecked indexing and uncapped reservations in cst.rs and emit_js.rs, and enumerated all finite SyntaxKind variants explicitly in emit_expr without wildcard catch-alls.",
+      "files": [
+        "crates/blaze-js/src/cst.rs",
+        "crates/blaze-js/src/emit_js.rs",
+        "crates/blaze-js/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -65,6 +77,7 @@
     "Deterministic declaration ordering and indexed symbol lookup verified clean (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",
     "H202 static review only. Syntax tree and emission depth remain capped at 128. Added a regression assertion for a lower limit of 2. The initial reservation cap does not bound total temporary output storage.",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

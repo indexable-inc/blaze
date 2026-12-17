@@ -28,6 +28,9 @@ use core::fmt;
 use blaze_ecs::EcsError;
 use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
 
+// Bound speculative reservations while allowing rendered output to grow as needed.
+const MAX_INITIAL_BYTES: usize = 64 * 1024;
+
 /// Typed site-generation error (lossless, never collapses causes).
 #[derive(Debug)]
 pub enum SiteGenError {

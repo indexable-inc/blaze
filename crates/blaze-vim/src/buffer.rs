@@ -5,6 +5,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 use crate::Span;
 
+// Bound eager reservations only. Large edits grow as their text is appended.
+pub(crate) const MAX_INITIAL_EDIT_BYTES: usize = 64 * 1024;
+
 /// Minimal text container interface operated on by [`crate::VimMachine`].
 ///
 /// Any host text representation (a `String`, another crate's string, rope snapshot, or
@@ -75,7 +78,8 @@ impl TextBuffer for OwnedBuf<'_> {
             let old = self.storage.0.as_str();
             let Some(head) = old.get(..s) else { return };
             let Some(tail) = old.get(e..) else { return };
-            let mut next = String::with_capacity(head.len() + tail.len() + insert.len());
+            let bytes = (head.len() + tail.len()).saturating_add(insert.len());
+            let mut next = String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES));
             next.push_str(head);
             next.push_str(insert);
             next.push_str(tail);

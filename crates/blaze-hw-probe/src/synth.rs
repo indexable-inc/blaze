@@ -247,7 +247,7 @@ pub fn verify_tile_swizzle(
     // A vector wider than a bank cycle occupies a phase alone and spans
     // an integral number of complete cycles. Never iterate over its words.
     if words_per_vec >= u32::from(bank_count) {
-        return (words_per_vec / u32::from(bank_count)).min(u32::from(u16::MAX)) as u16;
+        return u16::try_from(words_per_vec / u32::from(bank_count)).unwrap_or(u16::MAX);
     }
     let phase_lanes = (u32::from(bank_count) / words_per_vec).max(1);
     let cols = (row_bytes / vec_bytes).max(1);
@@ -256,6 +256,11 @@ pub fn verify_tile_swizzle(
     let mut hits = [0u16; 128];
     let Some(bank_hits) = hits.get_mut(..banks) else {
         return u16::MAX;
+    };
+    // At most 128 power-of-two banks, so the low byte holds every bank bit.
+    let bank_index = |word: u64| {
+        let [low, ..] = word.to_le_bytes();
+        usize::from(low) & (banks - 1)
     };
 
     // Pattern 1: column-major / transposed MMA fragment loads across rows at fixed column.
@@ -274,7 +279,7 @@ pub fn verify_tile_swizzle(
                 let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
                 let base_word = phys / u64::from(word_bytes);
                 for w in 0..words_per_vec {
-                    let bank = ((base_word + u64::from(w)) as usize) & (banks - 1);
+                    let bank = bank_index(base_word + u64::from(w));
                     let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
                     *hit = (*hit).saturating_add(1);
                     max_ways = max_ways.max(*hit);
@@ -294,7 +299,7 @@ pub fn verify_tile_swizzle(
             let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
             let base_word = phys / u64::from(word_bytes);
             for w in 0..words_per_vec {
-                let bank = ((base_word + u64::from(w)) as usize) & (banks - 1);
+                let bank = bank_index(base_word + u64::from(w));
                 let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
                 *hit = (*hit).saturating_add(1);
                 max_ways = max_ways.max(*hit);
@@ -464,14 +469,14 @@ fn choose_vector_width(tile_k: u32, tile_n: u32, elem_bytes: u8, sram: &MemLevel
     let row_a = tile_k.saturating_mul(eb);
     let row_b = tile_n.saturating_mul(eb);
 
-    let mut vec_bytes = 16u32;
-    while vec_bytes >= eb {
-        if vec_bytes <= max_vec_bytes
-            && vec_bytes.is_power_of_two()
-            && row_a % vec_bytes == 0
-            && row_b % vec_bytes == 0
+    let mut vec_bytes = 16u8;
+    while vec_bytes >= elem_bytes {
+        let width = u32::from(vec_bytes);
+        if width <= max_vec_bytes
+            && row_a % width == 0
+            && row_b % width == 0
         {
-            return (vec_bytes / eb) as u8;
+            return vec_bytes / elem_bytes;
         }
         vec_bytes /= 2;
     }
@@ -492,7 +497,7 @@ fn synthesize_minimal_swizzle(
     if sram.bank_count == 1 {
         return Some((0, 0));
     }
-    let shift = vec_bytes.trailing_zeros() as u8;
+    let Ok(shift) = u8::try_from(vec_bytes.trailing_zeros()) else { return None };
 
     for bits in 0u8..=7u8 {
         let ways_a = verify_tile_swizzle(
@@ -531,7 +536,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
     let (k_cands, k_len) = build_tile_candidates(ctx.align_k, true, None);
 
     let max_warps =
-        (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32) as u8;
+        (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32);
     let eb = u64::from(ctx.problem.elem_bytes);
 
     for &tm in m_cands.iter().take(m_len) {
@@ -559,7 +564,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                     continue;
                 }
 
-                let max_stages = ceil_div(ctx.problem.k, tk).clamp(1, 4) as u8;
+                let max_stages = u8::try_from(ceil_div(ctx.problem.k, tk)).unwrap_or(4).clamp(1, 4);
 
                 for stages in 1u8..=max_stages {
                     let shared_bytes_used = stage_bytes * u64::from(stages);
@@ -572,7 +577,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
 
                     for &use_async_dma in dma_options {
                         for consumer_warps in [1u8, 2, 4, 8] {
-                            if consumer_warps > max_warps {
+                            if u16::from(consumer_warps) > max_warps {
                                 continue;
                             }
                             let prod_options: &[u8] = if ctx.profile.has_warp_spec
@@ -696,15 +701,15 @@ fn evaluate_candidate(
     let resident_ctas = ctas_by_sram.min(ctas_by_threads).max(1);
     let active_threads = (resident_ctas * u64::from(total_threads))
         .min(u64::from(ctx.profile.max_threads_per_group));
-    let est_occupancy_pct =
-        ((active_threads * 100) / u64::from(ctx.profile.max_threads_per_group)).clamp(1, 100) as u8;
+    let occupancy = (active_threads * 100) / u64::from(ctx.profile.max_threads_per_group);
+    let est_occupancy_pct = u8::try_from(occupancy).unwrap_or(100).clamp(1, 100);
 
     // Wave quantization efficiency across chip compute units.
     let chip_slots = ctx.est_cus.saturating_mul(resident_ctas).max(1);
     let waves = ceil_div(num_tiles, chip_slots).max(1);
     let wave_eff_pct =
         (u128::from(num_tiles).saturating_mul(100) / u128::from(waves.saturating_mul(chip_slots)))
-            .clamp(1, 100) as u64;
+            .clamp(1, 100);
 
     // Compute throughput (GFLOP/s) scaled by wave efficiency, occupancy, and warp utilization.
     let occ_factor = 70u64 + (30u64 * u64::from(est_occupancy_pct)) / 100;
@@ -737,7 +742,7 @@ fn evaluate_candidate(
         Some(_) | None => 100,
     };
     let eff_gflops = ((u128::from(ctx.peak_gflops)
-        * u128::from(wave_eff_pct)
+        * wave_eff_pct
         * u128::from(occ_factor)
         * u128::from(warp_eff)
         * u128::from(na_tile_eff))
@@ -836,11 +841,7 @@ fn evaluate_candidate(
 
     let exec_ns = dma_adj_ns.saturating_add(stall_ns).saturating_add(drain_ns);
     let total_time_ns = u128::from(ctx.profile.launch_overhead_ns).saturating_add(exec_ns);
-    let est_time_ns = if total_time_ns > u128::from(u64::MAX) {
-        u64::MAX
-    } else {
-        total_time_ns as u64
-    };
+    let est_time_ns = u64::try_from(total_time_ns).unwrap_or(u64::MAX);
 
     // Goal-tailored objective score (smaller is better).
     let score = match p.goal {

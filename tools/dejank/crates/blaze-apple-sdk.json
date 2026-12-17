@@ -1,8 +1,8 @@
 {
   "crate": "blaze-apple-sdk",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4127,
+  "wave": 4,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -13,6 +13,16 @@
       "files": [
         "crates/blaze-apple-sdk/src/lib.rs",
         "crates/blaze-apple-sdk/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked indexing in Apple SDK locator",
+      "mechanism": "Replaced 3 unchecked indexing sites in lib.rs with checked slice accessors.",
+      "files": [
+        "crates/blaze-apple-sdk/src/lib.rs"
       ]
     }
   ],
@@ -25,6 +35,7 @@
   "conclusions": [
     "No unsafe operations or direct filesystem I/O occur inside blaze-apple-sdk; symlink resolution and directory pinning remain caller responsibilities (#3914).",
     "H202 static audit replaced split_at_checked in crates/blaze-apple-sdk/src/lib.rs with checked UTF-8 slices for Stage-0. JSON and plist nesting remain capped at 64 containers. Neither parser reserves memory from input lengths.",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

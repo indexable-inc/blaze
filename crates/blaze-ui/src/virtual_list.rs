@@ -311,25 +311,27 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     }
 
     fn fenwick_add(&mut self, mut i: usize, delta: f64) {
-        let n = self.fenwick.len();
         // Both callers supply a one-based height index. The f64 backing
-        // allocation bounds n well below usize::MAX / 2, so i + width fits.
-        while i < n {
+        // allocation bounds i well below usize::MAX / 2, so i + width fits.
+        while i > 0 {
+            let Some(&old) = self.fenwick.get(i) else { break };
             let width = i & i.wrapping_neg();
-            let old = self.fenwick[i];
             let mut next = old + delta;
             // A huge old row can absorb every other height in its block.
             // Re-sum from the already updated child blocks if subtraction
             // would lose more than one f32 unit of relative precision.
             if delta < 0.0 && old * f64::EPSILON > next * f64::from(f32::EPSILON) {
-                next = f64::from(self.heights[i - 1]);
                 let mut child = i - 1;
+                let Some(&height) = self.heights.get(child) else { return };
+                next = f64::from(height);
                 while child > i - width {
-                    next += self.fenwick[child];
+                    let Some(&sum) = self.fenwick.get(child) else { return };
+                    next += sum;
                     child -= child & child.wrapping_neg();
                 }
             }
-            self.fenwick[i] = next;
+            let Some(slot) = self.fenwick.get_mut(i) else { return };
+            *slot = next;
             i += width;
         }
     }

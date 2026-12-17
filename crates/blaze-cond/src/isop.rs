@@ -97,10 +97,10 @@ impl<'a> Cover<'a> {
 
     fn prefix(&mut self, arena: Arena<'a>, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
         for c in cubes {
-            let head = self.cubes[idx(c)];
+            let head = self.cubes.get_mut(idx(c)).ok_or(CondError::MalformedExpr { at: idx(c) })?;
             let at = self.lits.len().narrow_or_stop::<u32>();
-            spush(arena, &mut self.lits, (u32::from(x) << 1 | u32::from(positive), head))?;
-            self.cubes[idx(c)] = at;
+            spush(arena, &mut self.lits, (u32::from(x) << 1 | u32::from(positive), *head))?;
+            *head = at;
         }
         Ok(())
     }
@@ -158,8 +158,8 @@ impl<'a> Cover<'a> {
                         return Err(CondError::CoverCap { most });
                     } else {
                         let x = bdd.level_of(l).min(bdd.level_of(u));
-                        let (l0, l1) = bdd.cofactors(l, x);
-                        let (u0, u1) = bdd.cofactors(u, x);
+                        let (l0, l1) = bdd.cofactors(l, x)?;
+                        let (u0, u1) = bdd.cofactors(u, x)?;
                         let start = self.cubes.len().narrow_or_stop::<u32>();
                         let a = bdd.and(arena,l0, u1.not())?;
                         spush(arena, &mut self.frames, Frame::After0 { x, l0, l1, u0, u1, start })?;

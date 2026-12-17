@@ -452,26 +452,32 @@ impl<'a> DropWith<Alloc<'a>> for EmittedStageShaders {
 /// Builds a structured Stage A RVSDG [`AirGpuModule`] compute kernel modeling `stage`'s device buffer
 /// bindings, the first word of the uniform block, thread invocation ID, and a bounded `NodeKind::For`
 /// accumulation loop (`static_iters`).
-fn build_stage_air(stage: VocoderStage) -> AirGpuModule using alloc: Alloc<'_> {
-    let (num_bufs, static_iters) = match stage {
-        VocoderStage::Conv1D | VocoderStage::LayerNorm => (4, 8),
-        VocoderStage::Gelu => (3, 1),
-        VocoderStage::HarmonicOscillatorBank => (3, 8),
-        VocoderStage::OverlapAddIstft => (4, 16),
-    };
-    let mut m = AirGpuModule::new();
-    let mut param_specs = [(
+fn build_stage_air(
+    m: &mut AirGpuModule,
+    stage: VocoderStage,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
+    let buf = (
         AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
         Uniformity::Uniform,
         EffectMask::PURE,
-    ); 6];
+    );
     // Both shader ABIs can bind a fixed-size uniform. Every stage uses only its first u32.
-    param_specs[num_bufs] = (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE);
-    param_specs[num_bufs + 1] = (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE);
-    let root = m.create_region(RegionKind::FuncRoot, &param_specs[..num_bufs + 2]);
-    let params = m.region_params(root);
-    let p_uniform = params[num_bufs];
-    let s0 = params[num_bufs + 1];
+    let uniform = (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE);
+    let state = (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE);
+    let three = [buf, buf, buf, uniform, state];
+    let four = [buf, buf, buf, buf, uniform, state];
+    let (specs, static_iters) = match stage {
+        VocoderStage::Conv1D | VocoderStage::LayerNorm => (four.as_slice(), 8),
+        VocoderStage::Gelu => (three.as_slice(), 1),
+        VocoderStage::HarmonicOscillatorBank => (three.as_slice(), 8),
+        VocoderStage::OverlapAddIstft => (four.as_slice(), 16),
+    };
+    let invalid = TtsError::KernelVerificationFailed { stage: stage.entry_name() };
+    let root = m.create_region(RegionKind::FuncRoot, specs);
+    let &[.., p_uniform, s0] = m.region_params(root) else { return Err(invalid) };
+    let output = |module: &AirGpuModule, node| {
+        module.node_outputs(node).first().copied().ok_or(invalid)
+    };
 
     let gid = m.push_node(
         NodeKind::GpuThreadId { axis: 0 },
@@ -517,19 +523,19 @@ fn build_stage_air(stage: VocoderStage) -> AirGpuModule using alloc: Alloc<'_> {
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let u0 = m.node_outputs(uniform_as_float)[0];
+    let u0 = output(m, uniform_as_float)?;
 
     // A rounded-up grid includes padding lanes. The first uniform word alone
     // cannot bound either storage buffer (their channel counts may differ).
     // Exercise the invocation ID directly, without dereferencing any binding.
     let lane = m.push_node(
-        NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::F32), arg: m.node_outputs(gid)[0] },
+        NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::F32), arg: output(m, gid)? },
         EffectMask::PURE,
         Uniformity::Divergent,
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    let x0 = m.node_outputs(lane)[0];
+    let x0 = output(m, lane)?;
 
     let init = m.push_node(
         NodeKind::Binary { op: BinaryOp::Add, lhs: x0, rhs: u0 },
@@ -546,22 +552,22 @@ fn build_stage_air(stage: VocoderStage) -> AirGpuModule using alloc: Alloc<'_> {
             (AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE),
         ],
     );
-    let acc_in = m.region_params(loop_body)[1];
+    let &[_, acc_in] = m.region_params(loop_body) else { return Err(invalid) };
     let acc_next = m.push_node(
-        NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: m.node_outputs(step_scale)[0] },
+        NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: output(m, step_scale)? },
         EffectMask::PURE,
         Uniformity::Divergent,
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    m.seal_region(loop_body, &[acc_next], &[m.node_outputs(acc_next)[0]]);
+    m.seal_region(loop_body, &[acc_next], &[output(m, acc_next)?]);
 
-    let for_inits = m.push_val_list(&[m.node_outputs(init)[0]]);
+    let for_inits = m.push_val_list(&[output(m, init)?]);
     let for_node = m.push_node(
         NodeKind::For {
-            start: m.node_outputs(c0)[0],
-            end: m.node_outputs(c_bound)[0],
-            step: m.node_outputs(c1)[0],
+            start: output(m, c0)?,
+            end: output(m, c_bound)?,
+            step: output(m, c1)?,
             init_vals: for_inits,
             body_region: loop_body,
             unroll_hint: 0,
@@ -578,7 +584,7 @@ fn build_stage_air(stage: VocoderStage) -> AirGpuModule using alloc: Alloc<'_> {
         &[s0],
     );
     m.push_func(stage.entry_name(), root, true, stage.workgroup_size());
-    m
+    Ok(())
 }
 
 const fn stage_tag(stage: VocoderStage) -> u8 {
@@ -595,7 +601,8 @@ fn compile_stage_kernel(
     stage: VocoderStage,
     max_gpu_fuel: u32,
 ) -> Result<VerifiedStageKernel, TtsError> using alloc: Alloc<'_> {
-    let module = LinearGuard::new(build_stage_air(stage), |m| m.drop_with(alloc));
+    let mut module = LinearGuard::new(AirGpuModule::new(), |m| m.drop_with(alloc));
+    build_stage_air(&mut module, stage)?;
     let verified = verify_module(&module)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let policy = GpuSafetyPolicy { loop_fuel: max_gpu_fuel, ..GpuSafetyPolicy::default() };
@@ -623,17 +630,18 @@ pub fn emit_verified_stage_shaders(
     stage: VocoderStage,
     max_gpu_fuel: u32,
 ) -> Result<EmittedStageShaders, TtsError> using alloc: Alloc<'_> {
-    let module = LinearGuard::new(build_stage_air(stage), |m| m.drop_with(alloc));
+    let mut module = LinearGuard::new(AirGpuModule::new(), |m| m.drop_with(alloc));
+    build_stage_air(&mut module, stage)?;
     let verified = verify_module(&module)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let policy = GpuSafetyPolicy { loop_fuel: max_gpu_fuel, ..GpuSafetyPolicy::default() };
     let safe = verify_safe_gpu_air(&module, &verified, 0, policy)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let safety_cert = *safe.cert();
-    let wg = stage.workgroup_size();
+    let [x, y, z] = stage.workgroup_size();
     let emit_opts = GpuEmitOpts::new()
         .with_entry_name(stage.entry_name())
-        .with_workgroup_size(wg[0], wg[1], wg[2])
+        .with_workgroup_size(x, y, z)
         .with_loop_fuel(safety_cert.loop_fuel);
 
     let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
@@ -1252,7 +1260,9 @@ pub fn kernel_overlap_add_istft_exec(
                 let c = cosf(angle);
                 let s = sinf(angle);
                 for block in spectrum.chunks_exact_mut(2 * half) {
-                    let (left, right) = block.split_at_mut(half);
+                    let mut halves = block.chunks_exact_mut(half);
+                    let left = halves.next().ok_or(TtsError::InvalidVocoderConfig)?;
+                    let right = halves.next().ok_or(TtsError::InvalidVocoderConfig)?;
                     let a = left.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
                     let b = right.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
                     let [ar, ai] = *a;
@@ -1491,7 +1501,7 @@ impl VocoderComputeBackend {
             });
         }
 
-        let grid_matches = |n: u32| need.grid == [ceil_div_u32(n, need.workgroup_size[0]), 1, 1];
+        let grid_matches = |n: u32| need.grid == dispatch_grid(n, need.workgroup_size);
         let uniform = need.uniform_slice();
         // The kernels validate all dimensions and operands before writing.
         // Only publish scratch output after a successful kernel invocation.
@@ -1834,8 +1844,10 @@ fn project_vocoder_heads(
     Ok((LinearGuard::dismiss(harm_amps), LinearGuard::dismiss(log_mag), phase))
 }
 
-const fn ceil_div_u32(n: u32, d: u32) -> u32 {
-    if d == 0 || n == 0 { 1 } else { ((n - 1) / d) + 1 }
+const fn dispatch_grid(n: u32, workgroup_size: [u32; 3]) -> [u32; 3] {
+    let [width, _, _] = workgroup_size;
+    let groups = if width == 0 || n == 0 { 1 } else { ((n - 1) / width) + 1 };
+    [groups, 1, 1]
 }
 
 /// Runs the full 5-stage neural TTS vocoder (`Conv1D` -> `LayerNorm` -> `GELU` ->
@@ -1928,14 +1940,10 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_rw(3, &mut buf_conv_out).map_err(TtsError::Gpu)?;
         enc.bind_uniform(kernels.conv1d.uniform_schema_hash.as_u128(), &u_conv)
             .map_err(TtsError::Gpu)?;
-        let grid = [
-            ceil_div_u32(
-                seq_u32.saturating_mul(cfg.hidden_channels),
-                kernels.conv1d.kernel_ref.workgroup_size()[0],
-            ),
-            1,
-            1,
-        ];
+        let grid = dispatch_grid(
+            seq_u32.saturating_mul(cfg.hidden_channels),
+            kernels.conv1d.kernel_ref.workgroup_size(),
+        );
         let sub = enc
             .submit(gpu, backend, grid, u64::from(kernels.conv1d.kernel_ref.max_gpu_fuel()))
             .map_err(TtsError::Gpu)?;
@@ -1980,7 +1988,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_rw(3, &mut buf_ln_out).map_err(TtsError::Gpu)?;
         enc.bind_uniform(kernels.layer_norm.uniform_schema_hash.as_u128(), &u_ln)
             .map_err(TtsError::Gpu)?;
-        let grid = [ceil_div_u32(seq_u32, kernels.layer_norm.kernel_ref.workgroup_size()[0]), 1, 1];
+        let grid = dispatch_grid(seq_u32, kernels.layer_norm.kernel_ref.workgroup_size());
         let sub = enc
             .submit(gpu, backend, grid, u64::from(kernels.layer_norm.kernel_ref.max_gpu_fuel()))
             .map_err(TtsError::Gpu)?;
@@ -2016,7 +2024,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_rw(2, &mut buf_gelu_out).map_err(TtsError::Gpu)?;
         enc.bind_uniform(kernels.gelu.uniform_schema_hash.as_u128(), &u_gelu)
             .map_err(TtsError::Gpu)?;
-        let grid = [ceil_div_u32(u_gelu.len, kernels.gelu.kernel_ref.workgroup_size()[0]), 1, 1];
+        let grid = dispatch_grid(u_gelu.len, kernels.gelu.kernel_ref.workgroup_size());
         let sub = enc
             .submit(gpu, backend, grid, u64::from(kernels.gelu.kernel_ref.max_gpu_fuel()))
             .map_err(TtsError::Gpu)?;
@@ -2069,14 +2077,10 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_rw(2, &mut buf_exc).map_err(TtsError::Gpu)?;
         enc.bind_uniform(kernels.harmonic_osc.uniform_schema_hash.as_u128(), &u_harm)
             .map_err(TtsError::Gpu)?;
-        let grid = [
-            ceil_div_u32(
-                seq_u32.saturating_mul(cfg.hop_len),
-                kernels.harmonic_osc.kernel_ref.workgroup_size()[0],
-            ),
-            1,
-            1,
-        ];
+        let grid = dispatch_grid(
+            seq_u32.saturating_mul(cfg.hop_len),
+            kernels.harmonic_osc.kernel_ref.workgroup_size(),
+        );
         let sub = enc
             .submit(gpu, backend, grid, u64::from(kernels.harmonic_osc.kernel_ref.max_gpu_fuel()))
             .map_err(TtsError::Gpu)?;
@@ -2118,7 +2122,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_rw(3, &mut buf_audio).map_err(TtsError::Gpu)?;
         enc.bind_uniform(kernels.istft.uniform_schema_hash.as_u128(), &u_istft)
             .map_err(TtsError::Gpu)?;
-        let grid = [ceil_div_u32(seq_u32, kernels.istft.kernel_ref.workgroup_size()[0]), 1, 1];
+        let grid = dispatch_grid(seq_u32, kernels.istft.kernel_ref.workgroup_size());
         let sub = enc
             .submit(gpu, backend, grid, u64::from(kernels.istft.kernel_ref.max_gpu_fuel()))
             .map_err(TtsError::Gpu)?;

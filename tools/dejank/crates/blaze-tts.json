@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tts",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4127,
+  "wave": 5,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3916,
@@ -37,6 +37,16 @@
       "files": [
         "crates/blaze-tts/src/gpu_vocoder.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked slice indexing and split_at_mut in GPU vocoder",
+      "mechanism": "Replaced 24 unchecked indexing expressions and 1 unchecked mutable slice split in gpu_vocoder.rs with checked accessors and typed error propagation.",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs"
+      ]
     }
   ],
   "open": [
@@ -63,6 +73,7 @@
     "Preserves #![no_std] and top-level vocoder signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H202 replaced split_at_mut_checked in crates/blaze-tts/src/gpu_vocoder.rs with the Stage-0 split_at_mut. Each exact FFT block has twice the split length.",
     "H221 static audit. Direct word conversion now checks input length before scanning. Hardened formant interpolation, PCM conversion, RMS, constant-row normalization, quantization scales and vocoder inputs against extreme and subnormal values. Downloaded samples are sanitized and limited. Reviewed filter and oscillator controls, kernel dimensions, FFT indexing, WAV layout arithmetic and sample clamping.",
-    "H249 (#4127) aligned gpu_vocoder.rs with upstream bstd::gpu signatures and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) aligned gpu_vocoder.rs with upstream bstd::gpu signatures and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

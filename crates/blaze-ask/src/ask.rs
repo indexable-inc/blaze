@@ -31,8 +31,8 @@ use blaze_core::claim_table::{At, Claim, ClaimError, ClaimTable, Claimed, TaskId
 use blaze_ids::ContentId;
 use blaze_own::Vec;
 
-use crate::counts::Counts;
-use crate::need::{Detail, Fact, Need, Subject};
+use crate::counts::{Counts, increment};
+use crate::need::{Detail, Fact, Need, Subject, padded_words};
 
 /// The top bit of a published word: set, the fact failed and the low bits are the failure's
 /// code; clear, the word is the made record's ordinal.
@@ -179,27 +179,16 @@ pub struct Board<A: Allocator> {
     tops: Vec<AtomicU64, A>,
 }
 
-fn name_words(need: &Need) -> [u64; NAME_WORDS] {
-    let mut b = [0u8; NAME_WORDS * 8];
-    b[0] = need.fact.byte();
-    b[1..33].copy_from_slice(&need.subject.0.0);
-    b[33..49].copy_from_slice(&need.detail.0);
-    core::array::from_fn(|i| {
-        let w = &b[i * 8..i * 8 + 8];
-        u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])
-    })
-}
-
 fn need_of(words: &[u64; NAME_WORDS]) -> Option<Need> {
     let mut b = [0u8; NAME_WORDS * 8];
-    for (i, w) in words.iter().enumerate() {
-        b[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    for (dst, w) in b.chunks_exact_mut(8).zip(words.iter()) {
+        dst.copy_from_slice(&w.to_le_bytes());
     }
-    let fact = Fact::from_u8(b[0])?;
+    let fact = Fact::from_u8(*b.first()?)?;
     let mut subject = [0u8; 32];
-    subject.copy_from_slice(&b[1..33]);
+    subject.copy_from_slice(b.get(1..33)?);
     let mut detail = [0u8; 16];
-    detail.copy_from_slice(&b[33..49]);
+    detail.copy_from_slice(b.get(33..49)?);
     Some(Need { fact, subject: Subject(ContentId(subject)), detail: Detail(detail) })
 }
 
@@ -234,7 +223,7 @@ impl<A: Allocator> Board<A> {
     fn name(&self, at: u32, need: &Need, parent: Option<u32>) {
         let Ok(index) = usize::try_from(at) else { return };
         let Some(row) = self.slots.get(index) else { return };
-        for (cell, w) in row.name.iter().zip(name_words(need)) {
+        for (cell, w) in row.name.iter().zip(padded_words::<NAME_WORDS>(&need.bytes())) {
             cell.store(w, SeqCst);
         }
         row.parent.store(parent.map_or(0, |p| u64::from(p) + 1), SeqCst);
@@ -246,7 +235,10 @@ impl<A: Allocator> Board<A> {
         if row.sealed.load(SeqCst) == 0 {
             return None;
         }
-        let words: [u64; NAME_WORDS] = core::array::from_fn(|i| row.name[i].load(SeqCst));
+        let mut words = [0; NAME_WORDS];
+        for (word, cell) in words.iter_mut().zip(row.name.iter()) {
+            *word = cell.load(SeqCst);
+        }
         let parent = match row.parent.load(SeqCst).checked_sub(1) {
             Some(index) => Some(u32::try_from(index).ok()?),
             None => None,
@@ -327,8 +319,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
         if !matches!(self.state, State::Idle) {
             return Err(AskError::Busy { need });
         }
-        let asked = &mut self.counts.asked[need.fact.index()];
-        *asked = asked.saturating_add(1);
+        increment(&mut self.counts.asked, need.fact);
         self.state = State::Busy;
         let met = self.meet(maker, need, wake);
         let out = match met {
@@ -408,8 +399,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                 Step::Made(v) if v < FAILED => Given::Made(v),
                 Step::Failed(code) if code < ASK_REFUSED => Given::Failed(code),
                 Step::Needs(next) => {
-                    let needed = &mut self.counts.needed[next.fact.index()];
-                    *needed = needed.saturating_add(1);
+                    increment(&mut self.counts.needed, next.fact);
                     match self.meet(maker, next, wake)? {
                         Met::Given(g) => {
                             if let Some(top) = self.stack.last_mut() {
@@ -429,8 +419,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
             let Some(frame) = self.stack.pop() else { return Err(AskError::Idle) };
             match word {
                 Given::Made(_) => {
-                    let made = &mut self.counts.made[need.fact.index()];
-                    *made = made.saturating_add(1);
+                    increment(&mut self.counts.made, need.fact);
                 }
                 Given::Failed(_) => self.counts.failed = self.counts.failed.saturating_add(1),
             }

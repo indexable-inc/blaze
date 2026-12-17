@@ -692,7 +692,7 @@ fn entity_to_value<'a>(meta: &EntityMeta) -> Value<Alloc<'a>> using alloc: Alloc
     }
 
     // Both snapshot parsing and registry binding normalize keys before storage.
-    let mut attrs_map = Map::with_capacity_in(meta.attrs.len(), alloc);
+    let mut attrs_map = Map::with_capacity_in(meta.attrs.len().min(crate::ATTR_RESERVE_LIMIT), alloc);
     for (k, v) in meta.attrs.iter() {
         insert_str(&mut attrs_map, k.as_str(), v.as_str());
     }
@@ -790,7 +790,8 @@ fn parse_attrs_map<'a>(
             reason: String::from_str("expected object mapping string keys to string values"),
         });
     };
-    let mut out = LinearGuard::new(Vec::<(String, String)>::with_capacity(attrs_map.len()), |v| {
+    let reserve = attrs_map.len().min(crate::ATTR_RESERVE_LIMIT);
+    let mut out = LinearGuard::new(Vec::<(String, String)>::with_capacity(reserve), |v| {
         v.drop_with_alloc_elems(alloc)
     });
     for (k, v) in attrs_map.sorted() {
@@ -1043,10 +1044,10 @@ fn opt_codepoint<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
 ) -> Result<Option<u32>, ApiError> using alloc: Alloc<'a> {
-    match map.get(field) {
-        None => Ok(None),
-        Some(v) if v.is_null() => Ok(None),
-        Some(Value::Int(n)) => {
+    let Some(value) = map.get(field) else { return Ok(None) };
+    match value {
+        Value::Null => Ok(None),
+        Value::Int(n) => {
             let cp = n
                 .as_u64()
                 .and_then(|u| u32::try_from(u).ok())
@@ -1056,7 +1057,7 @@ fn opt_codepoint<'a>(
                 })?;
             Ok(Some(cp))
         }
-        Some(Value::Text(s)) => {
+        Value::Text(s) => {
             let cp = parse_codepoint_str(s.as_str()).ok_or_else(|| ApiError::InvalidField {
                 field,
                 reason: formatted(format_args!(
@@ -1066,9 +1067,9 @@ fn opt_codepoint<'a>(
             })?;
             Ok(Some(cp))
         }
-        Some(other) => Err(ApiError::InvalidField {
+        Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(ApiError::InvalidField {
             field,
-            reason: formatted(format_args!("expected integer or string codepoint, found {}", other.kind())),
+            reason: formatted(format_args!("expected integer or string codepoint, found {}", value.kind())),
         }),
     }
 }

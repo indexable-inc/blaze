@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kit",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4127,
+  "wave": 5,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -58,6 +58,26 @@
         "crates/blaze-kit/src/tests/codec.rs",
         "crates/blaze-kit/src/tests/search.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked indexing, narrowing casts, and capacity overflows across kit collections",
+      "mechanism": "Replaced 103 unchecked indexes and 16 potentially lossy casts, added MOST capacity guards (accounting for reusable free slots in Wheel::try_reserve), and retained only trait/infallible-contract panics in Table/UnionFind snapshot validation.",
+      "files": [
+        "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-kit/src/dict.rs",
+        "crates/blaze-kit/src/id.rs",
+        "crates/blaze-kit/src/inline_vec.rs",
+        "crates/blaze-kit/src/interval.rs",
+        "crates/blaze-kit/src/newtype.rs",
+        "crates/blaze-kit/src/search.rs",
+        "crates/blaze-kit/src/sparse.rs",
+        "crates/blaze-kit/src/table.rs",
+        "crates/blaze-kit/src/union_find.rs",
+        "crates/blaze-kit/src/wheel.rs"
+      ]
     }
   ],
   "open": [],
@@ -70,6 +90,7 @@
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
     "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",
     "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership.",
-    "H249 (#4127) removed all Stage-0-incompatible std methods across production and test modules and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) removed all Stage-0-incompatible std methods across production and test modules and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-id",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4127,
+  "wave": 3,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -12,6 +12,16 @@
       "mechanism": "Aligned item-hash bit-width documentation with the actual 191-bit layout.",
       "files": [
         "crates/blaze-id/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Remove unordered map iteration from Carried Debug output",
+      "mechanism": "Updated Carried Debug formatting in carried.rs to emit deterministic entry count instead of iterating an unordered map.",
+      "files": [
+        "crates/blaze-id/src/carried.rs"
       ]
     }
   ],
@@ -23,6 +33,7 @@
   },
   "conclusions": [
     "Full audit of lib.rs and carried.rs found zero P0/P1 defects: full-key equality uses all 32 bytes, ItemKey::slice_of has sound transparent layout/alignment, and Display does not truncate stored identity (#3914).",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

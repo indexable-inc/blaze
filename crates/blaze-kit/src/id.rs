@@ -70,7 +70,7 @@ impl NonMax {
     pub fn new_or_stop(raw: u32, what: &'static str) -> NonMax {
         match NonMax::new(raw) {
             Some(it) => it,
-            None => panic!("blaze_kit: u32::MAX is not an id of `{what}`; ids are 0..u32::MAX"),
+            None => crate::table::out_of_range(what, blaze_int::idx(raw), blaze_int::idx(u32::MAX)),
         }
     }
 

@@ -664,8 +664,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             return Err(UiError::InvalidEntity(self.ui.root));
         }
         let viewport = crate::draw::checked_viewport(width.max(320.0), height.max(240.0), dpr, time)?;
-        self.last_w = viewport.size[0];
-        self.last_h = viewport.size[1];
+        let [w, h] = viewport.size;
+        self.last_w = w;
+        self.last_h = h;
 
         if self.dirty_tree {
             self.rebuild_hierarchy()?;

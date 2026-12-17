@@ -254,8 +254,8 @@ pub fn diff_home_specs<'a>(
         packages,
         vars: arena.try_put_slice(next.vars.as_slice()).map_err(|_| EnvError::AllocFailed)?,
     });
-    let prev_dots = prev.map_or(&[][..], |h| h.dotfiles.as_slice());
-    let prev_svcs = prev.map_or(&[][..], |h| h.services.as_slice());
+    let prev_dots = prev.map(|h| h.dotfiles.as_slice()).unwrap_or(&[]);
+    let prev_svcs = prev.map(|h| h.services.as_slice()).unwrap_or(&[]);
     with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.changes.dotfiles) }?;
     with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
 
@@ -312,30 +312,34 @@ pub fn diff_system_specs<'a>(
     });
 
     // 1. System services.
-    let prev_svcs = prev.map_or(&[][..], |s| s.services.as_slice());
+    let prev_svcs = prev.map(|s| s.services.as_slice()).unwrap_or(&[]);
     with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.changes.services) }?;
 
     // 2. Composable embedded `HomeSpec` dotfiles + user services.
     let prev_home_dots = prev
         .and_then(|s| s.embedded_home.as_ref())
-        .map_or(&[][..], |h| h.dotfiles.as_slice());
+        .map(|h| h.dotfiles.as_slice())
+        .unwrap_or(&[]);
     let next_home_dots = next
         .embedded_home
         .as_ref()
-        .map_or(&[][..], |h| h.dotfiles.as_slice());
+        .map(|h| h.dotfiles.as_slice())
+        .unwrap_or(&[]);
     with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.changes.dotfiles) }?;
 
     let prev_home_svcs = prev
         .and_then(|s| s.embedded_home.as_ref())
-        .map_or(&[][..], |h| h.services.as_slice());
+        .map(|h| h.services.as_slice())
+        .unwrap_or(&[]);
     let next_home_svcs = next
         .embedded_home
         .as_ref()
-        .map_or(&[][..], |h| h.services.as_slice());
+        .map(|h| h.services.as_slice())
+        .unwrap_or(&[]);
     with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.changes.services) }?;
 
     // 3. macOS `defaults` (DarwinAarch64).
-    let prev_defaults = prev.map_or(&[][..], |s| s.darwin_defaults.as_slice());
+    let prev_defaults = prev.map(|s| s.darwin_defaults.as_slice()).unwrap_or(&[]);
     let old_defaults = with alloc = arena.alloc() { sorted_rows(prev_defaults) }?;
     let new_defaults = with alloc = arena.alloc() { sorted_rows(next.darwin_defaults.as_slice()) }?;
     for &entry in next.darwin_defaults.as_slice() {
@@ -361,7 +365,7 @@ pub fn diff_system_specs<'a>(
     }
 
     // 4. Linux kernel `sysctl` (LinuxAarch64).
-    let prev_sysctls = prev.map_or(&[][..], |s| s.linux_sysctls.as_slice());
+    let prev_sysctls = prev.map(|s| s.linux_sysctls.as_slice()).unwrap_or(&[]);
     let old_sysctls = with alloc = arena.alloc() { sorted_rows(prev_sysctls) }?;
     let new_sysctls = with alloc = arena.alloc() { sorted_rows(next.linux_sysctls.as_slice()) }?;
     for old in prev_sysctls {
@@ -381,7 +385,7 @@ pub fn diff_system_specs<'a>(
     }
 
     // 5. Firewall / `IXTP01` port rules.
-    let prev_fw = prev.map_or(&[][..], |s| s.firewall_ports.as_slice());
+    let prev_fw = prev.map(|s| s.firewall_ports.as_slice()).unwrap_or(&[]);
     let old_fw = with alloc = arena.alloc() { sorted_rows(prev_fw) }?;
     let new_fw = with alloc = arena.alloc() { sorted_rows(next.firewall_ports.as_slice()) }?;
     for &entry in next.firewall_ports.as_slice() {

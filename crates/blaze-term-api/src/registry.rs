@@ -430,10 +430,12 @@ pub(crate) fn normalize_attrs(attrs: &mut Vec<(String, String)>) using alloc: Al
     if attrs.iter().zip(attrs.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
         return;
     }
-    let mut order = Vec::with_capacity(attrs.len());
-    let len = attrs.len();
-    let mut input = replace_linear(attrs, Vec::with_capacity(len));
-    order.extend_from_iter(input.iter_mut().enumerate());
+    let reserve = attrs.len().min(crate::ATTR_RESERVE_LIMIT);
+    let mut order = Vec::with_capacity(reserve);
+    let mut input = replace_linear(attrs, Vec::with_capacity(reserve));
+    for entry in input.iter_mut().enumerate() {
+        order.push(entry);
+    }
     order.sort_unstable_by(|(i, a), (j, b)| a.0.cmp(&b.0).then_with(|| j.cmp(i)));
     for (_, pair) in order.iter_mut() {
         if attrs.last().map_or(true, |last| last.0 != pair.0) {
@@ -490,12 +492,6 @@ pub(crate) fn validate_standard_base64(
     field: &'static str,
 ) -> Result<(), ApiError> using alloc: Alloc<'_> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Err(ApiError::InvalidBase64 {
-            field,
-            reason: String::from_str("base64 payload must not be empty"),
-        });
-    }
     if bytes.len() % 4 != 0 {
         return Err(ApiError::InvalidBase64 {
             field,
@@ -503,9 +499,13 @@ pub(crate) fn validate_standard_base64(
         });
     }
 
-    // A nonempty multiple of four always has a final quartet.
-    let prefix_len = bytes.len() - 4;
-    let (prefix, tail) = bytes.split_at(prefix_len);
+    let [prefix @ .., a, b, c, d] = bytes else {
+        return Err(ApiError::InvalidBase64 {
+            field,
+            reason: String::from_str("base64 payload must not be empty"),
+        });
+    };
+    let tail = [*a, *b, *c, *d];
     let mut scratch = [0u8; 48];
     let mut offset = 0usize;
     for chunk in prefix.chunks(64) {
@@ -520,10 +520,10 @@ pub(crate) fn validate_standard_base64(
     }
 
     let mut tail_scratch = [0u8; 3];
-    if let Err(err) = blaze_base64::STANDARD.decode_into(tail, &mut tail_scratch) {
+    if let Err(err) = blaze_base64::STANDARD.decode_into(&tail, &mut tail_scratch) {
         return Err(ApiError::InvalidBase64 {
             field,
-            reason: formatted(format_args!("{err} (at tail offset {prefix_len})")),
+            reason: formatted(format_args!("{err} (at tail offset {offset})")),
         });
     }
     Ok(())

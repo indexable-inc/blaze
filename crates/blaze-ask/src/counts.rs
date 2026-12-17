@@ -6,6 +6,25 @@
 use crate::gate::After;
 use crate::need::{FACTS, Fact};
 
+pub(crate) fn increment(counts: &mut [u64; FACTS], fact: Fact) {
+    if let Some(count) = counts.get_mut(fact.index()) {
+        *count = count.saturating_add(1);
+    }
+}
+
+fn add_counts(counts: &mut [u64; FACTS], other: &[u64; FACTS]) {
+    for (count, &n) in counts.iter_mut().zip(other.iter()) {
+        *count = count.saturating_add(n);
+    }
+}
+
+fn increases(mut counts: [u64; FACTS], before: &[u64; FACTS]) -> [u64; FACTS] {
+    for (count, &n) in counts.iter_mut().zip(before.iter()) {
+        *count = count.saturating_sub(n);
+    }
+    counts
+}
+
 /// What one asker did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -28,11 +47,9 @@ pub struct Counts {
 
 impl Counts {
     pub fn add(&mut self, o: &Counts) {
-        for i in 0..FACTS {
-            self.asked[i] = self.asked[i].saturating_add(o.asked[i]);
-            self.needed[i] = self.needed[i].saturating_add(o.needed[i]);
-            self.made[i] = self.made[i].saturating_add(o.made[i]);
-        }
+        add_counts(&mut self.asked, &o.asked);
+        add_counts(&mut self.needed, &o.needed);
+        add_counts(&mut self.made, &o.made);
         self.failed = self.failed.saturating_add(o.failed);
         self.read = self.read.saturating_add(o.read);
         self.parked = self.parked.saturating_add(o.parked);
@@ -67,20 +84,20 @@ pub struct Census {
 impl Census {
     /// A need of `fact` met after entry, classed by the gate ([`GateSet::after_entry`](crate::GateSet::after_entry)).
     pub fn met_after_entry(&mut self, fact: Fact, after: After) {
-        self.after_entry[fact.index()] = self.after_entry[fact.index()].saturating_add(1);
+        increment(&mut self.after_entry, fact);
         match after {
             After::Expected => {}
-            After::Named => self.named[fact.index()] = self.named[fact.index()].saturating_add(1),
-            After::Gap => self.gaps[fact.index()] = self.gaps[fact.index()].saturating_add(1),
+            After::Named => increment(&mut self.named, fact),
+            After::Gap => increment(&mut self.gaps, fact),
         }
     }
 
     /// Increases since `before` (zero for counters that decreased, `deepest` is this one's).
     pub fn since(&self, before: &Census) -> Census {
         Census {
-            after_entry: core::array::from_fn(|i| self.after_entry[i].saturating_sub(before.after_entry[i])),
-            gaps: core::array::from_fn(|i| self.gaps[i].saturating_sub(before.gaps[i])),
-            named: core::array::from_fn(|i| self.named[i].saturating_sub(before.named[i])),
+            after_entry: increases(self.after_entry, &before.after_entry),
+            gaps: increases(self.gaps, &before.gaps),
+            named: increases(self.named, &before.named),
             entered: self.entered.saturating_sub(before.entered),
             entered_again: self.entered_again.saturating_sub(before.entered_again),
             restarted_goals: self.restarted_goals.saturating_sub(before.restarted_goals),
@@ -90,11 +107,9 @@ impl Census {
     }
 
     pub fn add(&mut self, o: &Census) {
-        for i in 0..FACTS {
-            self.after_entry[i] = self.after_entry[i].saturating_add(o.after_entry[i]);
-            self.gaps[i] = self.gaps[i].saturating_add(o.gaps[i]);
-            self.named[i] = self.named[i].saturating_add(o.named[i]);
-        }
+        add_counts(&mut self.after_entry, &o.after_entry);
+        add_counts(&mut self.gaps, &o.gaps);
+        add_counts(&mut self.named, &o.named);
         self.entered = self.entered.saturating_add(o.entered);
         self.entered_again = self.entered_again.saturating_add(o.entered_again);
         self.restarted_goals = self.restarted_goals.saturating_add(o.restarted_goals);

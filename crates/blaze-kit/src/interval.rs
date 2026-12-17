@@ -178,24 +178,22 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         if first >= past {
             return Ok(false);
         }
-        let Some(overlap) = self.runs.get(first..past) else { return Ok(false) };
+        let Some(overlap) = self.runs.get_mut(first..past) else { return Ok(false) };
         let Some(&head) = overlap.first() else { return Ok(false) };
         let Some(&tail) = overlap.last() else { return Ok(false) };
         let left = (head.start < start).then_some(Run { start: head.start, end: start });
         let right = (tail.end > end).then_some(Run { start: end, end: tail.end });
-        match (left, right) {
-            (Some(left), Some(right)) if overlap.len() == 1 => {
-                self.runs.try_insert(first + 1, right).map_err(|refused| refused.why)?;
-                self.runs[first] = left;
+        if let (Some(left), Some(right), 1) = (left, right, overlap.len()) {
+            self.runs.try_insert(first + 1, right).map_err(|refused| refused.why)?;
+            let slot = self.runs.get_mut(first).ok_or_else(|| overflow("blaze_kit::IntervalSet", first, 1))?;
+            *slot = left;
+        } else {
+            let mut at = first;
+            for (slot, piece) in overlap.iter_mut().zip([left, right].into_iter().flatten()) {
+                *slot = piece;
+                at += 1;
             }
-            (left, right) => {
-                let mut at = first;
-                for piece in [left, right].into_iter().flatten() {
-                    self.runs[at] = piece;
-                    at += 1;
-                }
-                self.runs.remove_range(at..past);
-            }
+            self.runs.remove_range(at..past);
         }
         Ok(true)
     }
@@ -220,24 +218,32 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         // output consumes at least one input, so it never overwrites unread runs.
         self.runs.as_mut_slice().rotate_right(left);
         let mut right = 0;
-        let mut written = 0;
-        while left < self.runs.len() || right < other.runs.len() {
-            let run = if right == other.runs.len()
-                || (left < self.runs.len() && self.runs[left].start <= other.runs[right].start)
-            {
-                left += 1;
-                self.runs[left - 1]
-            } else {
-                right += 1;
-                other.runs[right - 1]
+        let mut written = 0usize;
+        loop {
+            let run = match (self.runs.get(left), other.runs.get(right)) {
+                (None, None) => break,
+                (Some(a), Some(b)) if a.start <= b.start => {
+                    left += 1;
+                    *a
+                }
+                (Some(a), None) => {
+                    left += 1;
+                    *a
+                }
+                (Some(_), Some(b)) | (None, Some(b)) => {
+                    right += 1;
+                    *b
+                }
             };
-            if written > 0 && self.runs[written - 1].end >= run.start {
-                let last = &mut self.runs[written - 1];
-                last.end = last.end.max(run.end);
-            } else {
-                self.runs[written] = run;
-                written += 1;
+            if let Some(last) = written.checked_sub(1).and_then(|index| self.runs.get_mut(index)) {
+                if last.end >= run.start {
+                    last.end = last.end.max(run.end);
+                    continue;
+                }
             }
+            let slot = self.runs.get_mut(written).ok_or_else(|| overflow("blaze_kit::IntervalSet", written, 1))?;
+            *slot = run;
+            written += 1;
         }
         self.runs.truncate(written);
         Ok(self.count() != old_count)

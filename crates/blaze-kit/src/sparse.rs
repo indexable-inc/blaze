@@ -104,7 +104,6 @@ impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
     /// Panics on a domain above [`MOST_DOMAIN`] or allocation failure.
     #[track_caller]
     pub fn new_in(domain: u32, alloc: A) -> SparseSet<I, A> {
-        assert!(domain <= MOST_DOMAIN, "blaze_kit: domain {domain} exceeds {MOST_DOMAIN}");
         match SparseSet::try_new_in(domain, alloc) {
             Ok(set) => set,
             Err(failure) => fail(failure),
@@ -133,10 +132,10 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     }
 
     #[inline]
-    fn set_bit(&mut self, at: usize, on: bool) {
-        let word = &mut self.bits[at / 64];
-        let mask = 1u64 << (at % 64);
-        if on { *word |= mask } else { *word &= !mask }
+    fn clear_bit(bits: &mut [u64], at: usize) {
+        if let Some(word) = bits.get_mut(at / 64) {
+            *word &= !(1u64 << (at % 64));
+        }
     }
 
     #[inline]
@@ -159,20 +158,21 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
             self.compact();
         }
         self.dense.try_reserve(1)?;
-        self.set_bit(at, true);
+        let Some(pos) = self.pos.get_mut(at) else { return Ok(false) };
+        let Some(word) = self.bits.get_mut(at / 64) else { return Ok(false) };
+        *word |= 1u64 << (at % 64);
         // One id is absent, so live < 2^31. After compaction tombs <= live
         // or tombs < 32. Either way the insertion position fits in 32 bits.
-        self.pos[at] = self.dense.len().truncate_to::<u32>();
+        *pos = self.dense.len().truncate_to::<u32>();
         self.dense.push(raw);
         self.live += 1;
         Ok(true)
     }
 
-    /// Panics on an id outside the domain or allocation failure.
+    /// Returns false for duplicates and out-of-domain ids. Panics on allocation failure.
     #[inline]
     #[track_caller]
     pub fn insert(&mut self, id: I) -> bool {
-        assert!(blaze_int::idx(id.to_u32()) < self.domain(), "blaze_kit: id outside sparse set domain");
         match self.try_insert(id) {
             Ok(new) => new,
             Err(failure) => fail(failure),
@@ -189,7 +189,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         let Some(&slot) = self.pos.get(at) else { return false };
         let Some(entry) = self.dense.get_mut(blaze_int::idx(slot)) else { return false };
         *entry = TOMB;
-        self.set_bit(at, false);
+        Self::clear_bit(self.bits.as_mut_slice(), at);
         self.taken();
         true
     }
@@ -211,7 +211,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
             let raw = core::mem::replace(entry, TOMB);
             self.head += 1;
             if raw != TOMB {
-                self.set_bit(blaze_int::idx(raw), false);
+                Self::clear_bit(self.bits.as_mut_slice(), blaze_int::idx(raw));
                 self.taken();
                 return Some(I::from_u32(raw));
             }
@@ -227,7 +227,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
                 self.head = self.dense.len();
             }
             if raw != TOMB {
-                self.set_bit(blaze_int::idx(raw), false);
+                Self::clear_bit(self.bits.as_mut_slice(), blaze_int::idx(raw));
                 self.taken();
                 return Some(I::from_u32(raw));
             }
@@ -242,10 +242,9 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         if self.dense.len() - self.head > self.bits.len() {
             self.bits.iter_mut().for_each(|word| *word = 0);
         } else {
-            for k in self.head..self.dense.len() {
-                let raw = self.dense[k];
+            for &raw in self.dense.iter().skip(self.head) {
                 if raw != TOMB {
-                    self.set_bit(blaze_int::idx(raw), false);
+                    Self::clear_bit(self.bits.as_mut_slice(), blaze_int::idx(raw));
                 }
             }
         }
@@ -262,20 +261,21 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// Squeezes the tombstones out, the order kept.
     fn compact(&mut self) {
         let mut write = 0usize;
-        let last = self.dense.len();
-        for read in self.head..last {
-            let raw = self.dense[read];
+        let pos = &mut self.pos;
+        let live = self.live;
+        self.dense.retain(|&raw| {
             if raw == TOMB {
-                continue;
+                return false;
             }
-            self.dense[write] = raw;
-            let stale = plant::on(Plant::CompactKeepsStalePosition) && write + 1 == self.live;
+            let stale = plant::on(Plant::CompactKeepsStalePosition) && write + 1 == live;
             if !stale {
-                self.pos[blaze_int::idx(raw)] = write.truncate_to::<u32>();
+                if let Some(slot) = pos.get_mut(blaze_int::idx(raw)) {
+                    *slot = write.truncate_to::<u32>();
+                }
             }
             write += 1;
-        }
-        self.dense.truncate(write);
+            true
+        });
         self.head = 0;
     }
 }

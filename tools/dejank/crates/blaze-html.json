@@ -2,7 +2,7 @@
   "crate": "blaze-html",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4127,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3894,
@@ -86,6 +86,7 @@
     "H202 static review only. Tokenization and rendering are iterative. The default DOM depth limit remains 128. Markdown preview now reuses the HTML URL policy.",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H288 retains cap::Vec for Token::StartTag.attrs (blaze-shell), Document.nodes and Document.attrs, and the outputs consumed by blaze-preview. These include render_html/render_document blocks, RenderBlock spans (cur_spans/taken), Details.summary, and RenderTable headers, rows, cells, cell spans and alignments (cell_aligns). Discard paths and test guards consume the same public buffers. The scoped brand cannot escape and has no safe zero-copy conversion to cap::Vec.",
-    "H288 Stage-0 source sweep clean across src/**. No compilation or tests ran."
+    "H288 Stage-0 source sweep clean across src/**. No compilation or tests ran.",
+    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

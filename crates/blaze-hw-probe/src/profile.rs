@@ -164,7 +164,8 @@ impl HardwareProfile {
         if usize::from(self.level_count) >= MAX_MEM_LEVELS {
             return Err(ProfileFullError { max_levels: MAX_MEM_LEVELS });
         }
-        self.levels[MAX_MEM_LEVELS - 1] = Some(MemLevel {
+        let slot = self.levels.last_mut().ok_or(ProfileFullError { max_levels: MAX_MEM_LEVELS })?;
+        *slot = Some(MemLevel {
             kind: MemKind::NeuralAccelerator,
             capacity_bytes: (u64::from(na.preferred_tile_m) << 32) | u64::from(na.preferred_tile_n),
             bandwidth_gb_s: na.peak_fp16_tflops,
@@ -186,21 +187,22 @@ impl HardwareProfile {
     /// Returns the attached per-core GPU [`NeuralAccelerator`], if present.
     #[inline]
     pub const fn neural_accelerator(&self) -> Option<NeuralAccelerator> {
-        match self.levels[MAX_MEM_LEVELS - 1] {
-            Some(MemLevel {
-                kind: MemKind::NeuralAccelerator,
-                capacity_bytes,
-                bandwidth_gb_s,
-                latency_ns,
-                ..
-            }) => Some(NeuralAccelerator {
-                peak_fp16_tflops: bandwidth_gb_s,
-                peak_int8_tops: latency_ns,
-                preferred_tile_m: (capacity_bytes >> 32) as u32,
-                preferred_tile_n: capacity_bytes as u32,
-            }),
-            Some(_) | None => None,
-        }
+        let Some(&Some(MemLevel {
+            kind: MemKind::NeuralAccelerator,
+            capacity_bytes,
+            bandwidth_gb_s,
+            latency_ns,
+            ..
+        })) = self.levels.last() else {
+            return None;
+        };
+        let [n0, n1, n2, n3, m0, m1, m2, m3] = capacity_bytes.to_le_bytes();
+        Some(NeuralAccelerator {
+            peak_fp16_tflops: bandwidth_gb_s,
+            peak_int8_tops: latency_ns,
+            preferred_tile_m: u32::from_le_bytes([m0, m1, m2, m3]),
+            preferred_tile_n: u32::from_le_bytes([n0, n1, n2, n3]),
+        })
     }
 
     /// Iterates over populated memory levels in hierarchy order.
@@ -275,6 +277,6 @@ impl HardwareProfile {
             Some(_) | None => return 0,
         };
         let ridge = crate::ceil_div(peak_gflops, bw_gb_s);
-        if ridge > u64::from(u32::MAX) { u32::MAX } else { ridge as u32 }
+        u32::try_from(ridge).unwrap_or(u32::MAX)
     }
 }

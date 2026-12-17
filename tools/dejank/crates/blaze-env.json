@@ -1,8 +1,8 @@
 {
   "crate": "blaze-env",
   "status": "clean",
-  "wave": 7,
-  "last_pr": 4127,
+  "wave": 8,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -56,6 +56,17 @@
       "files": [
         "crates/blaze-env/src/dsl/parse.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Clean up redundant full-slice indexing expressions in direnv and generation",
+      "mechanism": "Removed 11 redundant full-slice indexing expressions across direnv.rs and generation.rs and verified compliance with all 6 safe-by-default rules.",
+      "files": [
+        "crates/blaze-env/src/direnv.rs",
+        "crates/blaze-env/src/generation.rs"
+      ]
     }
   ],
   "open": [],
@@ -69,6 +80,7 @@
     "External blaze-tool-env provenance seam closed in #3924 and #3948 (blaze-tool-env.json is clean); dsl.rs split into models/digest/parse/eval submodules (#3971).",
     "H202 static audit replaced split_at_checked in crates/blaze-env/src/freshness.rs with checked prefix and suffix access for Stage-0. DSL scopes remain iterative and bounded by token and step budgets. No unchecked wire-length preallocation or finite-enum wildcard found.",
     "H221 static audit. Validated PATH entries, CAS mounts, package paths, prior variable keys, shell control names and manifest digests. Switch actions are read-only. Commit and decode share generation ancestry, layer and digest checks. Reviewed bounded eager DSL bindings, literal shell quoting, sorted serialization, freshness arithmetic and artifact verification. Filesystem symlink checks belong to the host driver.",
-    "H249 (#4127) replaced Stage-0-incompatible is_none_or in dsl/parse.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) replaced Stage-0-incompatible is_none_or in dsl/parse.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

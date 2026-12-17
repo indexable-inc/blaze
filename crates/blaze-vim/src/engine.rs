@@ -8,8 +8,8 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, swap_linear};
 
 use crate::buffer::{
-    TextBuffer, char_at, clamp_boundary, clamp_normal_cursor, classify, first_non_blank, line_bounds,
-    line_column, motion_match_bracket, motion_paragraph,
+    MAX_INITIAL_EDIT_BYTES, TextBuffer, char_at, clamp_boundary, clamp_normal_cursor, classify,
+    first_non_blank, line_bounds, line_column, motion_match_bracket, motion_paragraph,
     motion_word_backward, motion_word_end, motion_word_end_backward, motion_word_forward,
     move_vertical, next_char, normal_line_last_char, prev_char,
 };
@@ -657,7 +657,7 @@ impl<'a> VimMachine<'a> {
                         let alloc = self.storage.alloc;
                         with alloc = alloc {
                             let mut rep = LinearGuard::new(
-                                String::with_capacity(bytes),
+                                String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)),
                                 move |s| s.drop_with(alloc),
                             );
                             for _ in 0..chars_replaced {
@@ -1844,7 +1844,7 @@ impl<'a> VimMachine<'a> {
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
                     let mut out = LinearGuard::new(
-                        String::with_capacity(slice.len()),
+                        String::with_capacity(slice.len().min(MAX_INITIAL_EDIT_BYTES)),
                         move |s| s.drop_with(alloc),
                     );
                     for ch in slice.chars() {
@@ -1876,8 +1876,9 @@ impl<'a> VimMachine<'a> {
                 self.push_undo_raw(text);
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
+                    let bytes = slice.len().saturating_add(16);
                     let mut out = LinearGuard::new(
-                        String::with_capacity(slice.len() + 16),
+                        String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES)),
                         move |s| s.drop_with(alloc),
                     );
                     for (i, line) in slice.split('\n').enumerate() {
@@ -1930,7 +1931,7 @@ impl<'a> VimMachine<'a> {
         let alloc = self.storage.alloc;
         with alloc = alloc {
             let mut payload = LinearGuard::new(
-                String::with_capacity(capacity),
+                String::with_capacity(capacity.min(MAX_INITIAL_EDIT_BYTES)),
                 move |s| s.drop_with(alloc),
             );
 

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-vim",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4127,
+  "wave": 4,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3894,
@@ -26,6 +26,17 @@
         "crates/blaze-vim/src/engine.rs",
         "crates/blaze-vim/src/objects.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Cap initial edit buffer reservations in Vim buffer and engine",
+      "mechanism": "Bounded speculative initial String::with_capacity reservations with MAX_INITIAL_EDIT_BYTES across buffer.rs and engine.rs.",
+      "files": [
+        "crates/blaze-vim/src/buffer.rs",
+        "crates/blaze-vim/src/engine.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +50,7 @@
     "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894).",
     "H202 static audit closed a stale P2. crates/blaze-vim/src/objects.rs scans quote pairs iteratively without a 32-pair limit. crates/blaze-vim/src/engine.rs already rejects repeated pastes above 8 MiB before allocation and blocks nested dot replay.",
     "H221 static audit. Reclamped Normal cursors after external edits and replacement. Corrected visual object scope, counted arrows, linewise paste separators, word and sentence counts, and UTF-8 indentation endpoints. Reviewed empty buffers, EOF, delimiter and paragraph traversal, resolver span validation, count saturation and bounded dot replay.",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }
