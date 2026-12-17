@@ -384,7 +384,7 @@ pub struct Guided<'m> {
     /// The slot of the oldest kept tape: the corpus is the ring `oldest..oldest + kept`.
     oldest: u32,
     stage: Stage,
-    /// Whether the case `next` proposes is in the scratch words and `tail`.
+    /// Whether a case proposed by `next` still awaits `ran`, including during shrinking.
     ready: bool,
     /// The proposed prefix's length.
     len: usize,
@@ -505,11 +505,13 @@ impl<'m> Guided<'m> {
     pub fn next(&mut self) -> Next<'_> {
         match self.stage {
             Stage::Shrink => {
-                return self
+                let next = self
                     .shrink
                     .as_mut()
                     .expect("a guided phase that shrinks holds its search")
                     .next();
+                self.ready = matches!(&next, Next::Run(_));
+                return next;
             }
             Stage::Done => {
                 return Next::Done(
@@ -543,10 +545,15 @@ impl<'m> Guided<'m> {
     ) -> Result<(), GuidedError> {
         match self.stage {
             Stage::Shrink => {
-                self.shrink
-                    .as_mut()
-                    .expect("a guided phase that shrinks holds its search")
-                    .ran(record, ended);
+                let search = self.shrink.as_mut().ok_or(GuidedError::NotProposed)?;
+                if search.is_done() {
+                    return Err(GuidedError::RanWhenDone);
+                }
+                if !self.ready {
+                    return Err(GuidedError::NotProposed);
+                }
+                self.ready = false;
+                search.ran(record, ended);
                 return Ok(());
             }
             Stage::Done => return Err(GuidedError::RanWhenDone),

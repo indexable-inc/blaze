@@ -480,6 +480,8 @@ impl<'b> Plan<'b> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn open(shape: &Shape, front: &'b [u8]) -> Result<Plan<'b>, BoardError> {
+        // Shape's fields are public. Bound the offsets even for a hand-built plan.
+        shape.check_counts()?;
         let end = shape.tape_at();
         if front.len() < end {
             return Err(BoardError::Short { len: front.len(), need: end });
@@ -1163,6 +1165,7 @@ impl<P: Page> Writer<P> {
 
     /// Case `case` starts on `tail` after `prefix`, with `tally` the cases before it.
     pub fn start_case(&mut self, case: u32, tally: Tally, tail: TailWord, prefix: &[u64]) -> Result<(), BoardError> {
+        self.shape.check_counts()?;
         let Ok(prefix_len) = capped("a case's prefix", prefix.len(), self.shape.record_cap) else {
             return Err(BoardError::GivenTooLong {
                 tape: case,
@@ -1197,6 +1200,7 @@ impl<P: Page> Writer<P> {
 
     /// The run ended after case `case` (0 when it ran none), with `tally` every case it ran.
     pub fn end(&mut self, case: u32, tally: Tally, ending: Ending<'_>) -> Result<(), BoardError> {
+        self.shape.check_counts()?;
         self.put_state(STATE_CLOSING, 0, 0, case)?;
         let mut cuts = 0;
         let mut text_len = 0;
@@ -1261,6 +1265,7 @@ impl<P: Page> Writer<P> {
 
     /// The current case's coverage bits, `Shape::coverage_bytes` long.
     pub fn coverage(&mut self, bits: &[u8]) -> Result<(), BoardError> {
+        self.shape.check_counts()?;
         if bits.len() != at(self.shape.coverage_bytes) {
             return Err(BoardError::Coverage { given: bits.len(), shape: self.shape.coverage_bytes });
         }

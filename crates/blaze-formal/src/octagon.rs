@@ -85,7 +85,8 @@ impl Bound {
     #[inline]
     pub const fn min(self, other: Bound) -> Bound {
         match (self, other) {
-            (Bound::PosInf, b) | (b, Bound::PosInf) => b,
+            (Bound::PosInf, Bound::PosInf) => Bound::PosInf,
+            (Bound::PosInf, Bound::Finite(b)) | (Bound::Finite(b), Bound::PosInf) => Bound::Finite(b),
             (Bound::Finite(a), Bound::Finite(b)) => {
                 if a <= b {
                     Bound::Finite(a)
@@ -100,7 +101,8 @@ impl Bound {
     #[inline]
     pub const fn max(self, other: Bound) -> Bound {
         match (self, other) {
-            (Bound::PosInf, _) | (_, Bound::PosInf) => Bound::PosInf,
+            (Bound::PosInf, Bound::PosInf | Bound::Finite(_))
+            | (Bound::Finite(_), Bound::PosInf) => Bound::PosInf,
             (Bound::Finite(a), Bound::Finite(b)) => {
                 if a >= b {
                     Bound::Finite(a)
@@ -118,7 +120,8 @@ impl Bound {
     #[inline]
     pub fn add(self, other: Bound) -> Bound {
         match (self, other) {
-            (Bound::PosInf, _) | (_, Bound::PosInf) => Bound::PosInf,
+            (Bound::PosInf, Bound::PosInf | Bound::Finite(_))
+            | (Bound::Finite(_), Bound::PosInf) => Bound::PosInf,
             (Bound::Finite(a), Bound::Finite(b)) => {
                 let sum = i128::from(a) + i128::from(b);
                 if sum > i128::from(i64::MAX) {
@@ -140,7 +143,8 @@ impl Bound {
     #[inline]
     pub fn half_sum_floor(self, other: Bound) -> Bound {
         match (self, other) {
-            (Bound::PosInf, _) | (_, Bound::PosInf) => Bound::PosInf,
+            (Bound::PosInf, Bound::PosInf | Bound::Finite(_))
+            | (Bound::Finite(_), Bound::PosInf) => Bound::PosInf,
             (Bound::Finite(a), Bound::Finite(b)) => {
                 let sum = i128::from(a) + i128::from(b);
                 let half = sum.div_euclid(2);
@@ -286,19 +290,19 @@ impl OctConstraint {
             OctConstraint::Diff { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
                     (Some(&a), Some(&b)) => i128::from(a) - i128::from(b) <= i128::from(bound),
-                    (None, _) | (Some(_), None) => false,
+                    (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
             OctConstraint::SumUpper { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
                     (Some(&a), Some(&b)) => i128::from(a) + i128::from(b) <= i128::from(bound),
-                    (None, _) | (Some(_), None) => false,
+                    (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
             OctConstraint::SumLower { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
                     (Some(&a), Some(&b)) => -i128::from(a) - i128::from(b) <= i128::from(bound),
-                    (None, _) | (Some(_), None) => false,
+                    (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
             OctConstraint::EqConst { var, value } => match vals.get(usize::from(var.0)) {
@@ -308,7 +312,7 @@ impl OctConstraint {
             OctConstraint::EqOffset { lhs, rhs, offset } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
                     (Some(&a), Some(&b)) => i128::from(a) == i128::from(b) + i128::from(offset),
-                    (None, _) | (Some(_), None) => false,
+                    (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
         }

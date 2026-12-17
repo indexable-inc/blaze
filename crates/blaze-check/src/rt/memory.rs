@@ -248,9 +248,9 @@ impl Runtime {
             }
         }
         let len = success + self.candidates.len();
-        if len > usize::from(u16::MAX) {
-            return Err(format!("atomic {obj} has {len} read choices, exceeding the replay format"));
-        }
+        let len = u16::try_from(len).map_err(|_| {
+            format!("atomic {obj} has {len} read choices, exceeding the replay format")
+        })?;
         let choice = self.path.branch_load(len).map_err(|stuck| self.stuck(stuck))?;
         Ok(choice.checked_sub(success).map(|index| self.candidates[index]))
     }
@@ -551,9 +551,7 @@ impl Cell {
                 self.write.thread
             ));
         }
-        if !self.reads.le(clock) {
-            let other =
-                clock.behind(&self.reads).expect("a read not before the clock has a thread");
+        if let Some(other) = clock.behind(&self.reads) {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
                 "data race on {}: a {access} at {at} by thread {thread} races with the read at {} \

@@ -77,8 +77,7 @@ fn edge<const N: usize>(tape: &Tape, allowed: &[bool; N], label: &'static str) -
         return None;
     }
     let pick = tape.index(count, label);
-    let at = allowed.iter().enumerate().filter(|(_, ok)| **ok).nth(pick).map(|(at, _)| at);
-    Some(at.expect("`index` is below the count of allowed entries, so the entry exists"))
+    allowed.iter().enumerate().filter(|(_, ok)| **ok).nth(pick).map(|(at, _)| at)
 }
 
 /// Whether some size in `sizes` is inside `window`.

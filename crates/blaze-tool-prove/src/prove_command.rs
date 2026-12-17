@@ -1277,7 +1277,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     let both = self.b.pred_and(p1, p2);
                     self.b.pred_implies(both, same_branch)
                 }
-                (None, _) | (Some(_), None) => same_branch,
+                (None, None) | (None, Some(_)) | (Some(_), None) => same_branch,
             };
             goal = Some(match goal {
                 Some(prev) => self.b.pred_and(prev, obligation),
@@ -1444,7 +1444,16 @@ fn bv_refutation<'a>(
             }
         }
     }
-    assert_eq!(signed.len(), ce.bv_values.len(), "BV counterexample parameter count");
+    if signed.len() != ce.bv_values.len() {
+        return report_refused(
+            qual, kind,
+            format_scratch(alloc, format_args!(
+                "BV counterexample parameter count mismatch: expected {}, got {}",
+                signed.len(), ce.bv_values.len(),
+            )),
+            alloc,
+        );
+    }
     ObligationReport {
         counterexample: Some(format_bv_counterexample(ce, Some(signed.as_slice()), alloc)),
         reason: Some(copy_text(reason, alloc)),
@@ -1992,23 +2001,142 @@ fn extract_blaze_proof_pred<'s>(
     tree.source.get(start..end).map(str::trim)
 }
 
+// Share disjoint or-patterns across CST visitors. A new parser kind must be
+// classified explicitly before any of these matches can compile.
+macro_rules! proof_syntax {
+    (types) => {
+        (SyntaxKind::PATTERN_TYPE | SyntaxKind::TUPLE_TYPE | SyntaxKind::PATH_TYPE)
+    };
+    (operators) => {
+        (SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT
+        | SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR
+        | SyntaxKind::EQ2 | SyntaxKind::NEQ | SyntaxKind::L_ANGLE | SyntaxKind::LTEQ | SyntaxKind::R_ANGLE
+        | SyntaxKind::GTEQ | SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::BANG)
+    };
+    (expressions) => {
+        (SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL | SyntaxKind::PATH_EXPR | SyntaxKind::PREFIX_EXPR
+        | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR | SyntaxKind::BLOCK_EXPR | SyntaxKind::METHOD_CALL_EXPR
+        | SyntaxKind::CALL_EXPR)
+    };
+    (literals) => {
+        (SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW | SyntaxKind::INT_NUMBER)
+    };
+    (patterns) => {
+        (SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT | SyntaxKind::LITERAL_PAT | SyntaxKind::RANGE_PAT
+        | SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3)
+    };
+    (statements) => {
+        (SyntaxKind::RETURN_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT
+        | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
+        | SyntaxKind::EQ)
+    };
+    (declarations) => {
+        (SyntaxKind::SELF_PARAM | SyntaxKind::PARAM | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW
+        | SyntaxKind::RECOMMENDS_KW | SyntaxKind::DECREASES_KW | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL
+        | SyntaxKind::FN)
+    };
+    (remaining) => {
+        (SyntaxKind::TOMBSTONE | SyntaxKind::EOF | SyntaxKind::DOLLAR | SyntaxKind::COMMA | SyntaxKind::L_PAREN
+        | SyntaxKind::R_PAREN | SyntaxKind::L_BRACK | SyntaxKind::R_BRACK | SyntaxKind::AT | SyntaxKind::POUND
+        | SyntaxKind::TILDE | SyntaxKind::QUESTION | SyntaxKind::UNDERSCORE | SyntaxKind::DOT | SyntaxKind::COLON
+        | SyntaxKind::COLON2 | SyntaxKind::FAT_ARROW | SyntaxKind::THIN_ARROW | SyntaxKind::PLUSEQ
+        | SyntaxKind::MINUSEQ | SyntaxKind::PIPEEQ | SyntaxKind::AMPEQ | SyntaxKind::CARETEQ | SyntaxKind::SLASHEQ
+        | SyntaxKind::STAREQ | SyntaxKind::PERCENTEQ | SyntaxKind::SHLEQ | SyntaxKind::SHREQ
+        | SyntaxKind::SELF_TYPE_KW | SyntaxKind::ABSTRACT_KW | SyntaxKind::AS_KW | SyntaxKind::BECOME_KW
+        | SyntaxKind::BOX_KW | SyntaxKind::BREAK_KW | SyntaxKind::CONST_KW | SyntaxKind::CONTINUE_KW
+        | SyntaxKind::CRATE_KW | SyntaxKind::DO_KW | SyntaxKind::ELSE_KW | SyntaxKind::ENUM_KW
+        | SyntaxKind::EXTERN_KW | SyntaxKind::FINAL_KW | SyntaxKind::FN_KW | SyntaxKind::FOR_KW
+        | SyntaxKind::IF_KW | SyntaxKind::IMPL_KW | SyntaxKind::IN_KW | SyntaxKind::LET_KW | SyntaxKind::LOOP_KW
+        | SyntaxKind::MACRO_KW | SyntaxKind::MATCH_KW | SyntaxKind::MOD_KW | SyntaxKind::MOVE_KW
+        | SyntaxKind::MUT_KW | SyntaxKind::OVERRIDE_KW | SyntaxKind::PRIV_KW | SyntaxKind::PUB_KW
+        | SyntaxKind::REF_KW | SyntaxKind::RETURN_KW | SyntaxKind::SELF_KW | SyntaxKind::STATIC_KW
+        | SyntaxKind::STRUCT_KW | SyntaxKind::SUPER_KW | SyntaxKind::TRAIT_KW | SyntaxKind::TYPE_KW
+        | SyntaxKind::TYPEOF_KW | SyntaxKind::UNSAFE_KW | SyntaxKind::UNSIZED_KW | SyntaxKind::USE_KW
+        | SyntaxKind::VIRTUAL_KW | SyntaxKind::WHERE_KW | SyntaxKind::WHILE_KW | SyntaxKind::YIELD_KW
+        | SyntaxKind::ASM_KW | SyntaxKind::ASYNC_KW | SyntaxKind::ATT_SYNTAX_KW | SyntaxKind::AUTO_KW
+        | SyntaxKind::AWAIT_KW | SyntaxKind::BIKESHED_KW | SyntaxKind::BUILTIN_KW | SyntaxKind::CFG_ATTR_KW
+        | SyntaxKind::CFG_KW | SyntaxKind::CLOBBER_ABI_KW | SyntaxKind::DEFAULT_KW | SyntaxKind::DEREF_KW
+        | SyntaxKind::DYN_KW | SyntaxKind::FORMAT_ARGS_KW | SyntaxKind::GEN_KW | SyntaxKind::GLOBAL_ASM_KW
+        | SyntaxKind::INCLUDE_BYTES_KW | SyntaxKind::INLATEOUT_KW | SyntaxKind::INOUT_KW | SyntaxKind::IS_KW
+        | SyntaxKind::LABEL_KW | SyntaxKind::LATEOUT_KW | SyntaxKind::MACRO_RULES_KW | SyntaxKind::MAY_UNWIND_KW
+        | SyntaxKind::NAKED_ASM_KW | SyntaxKind::NOMEM_KW | SyntaxKind::NORETURN_KW | SyntaxKind::NOSTACK_KW
+        | SyntaxKind::NULL_KW | SyntaxKind::OFFSET_OF_KW | SyntaxKind::OPTIONS_KW | SyntaxKind::OUT_KW
+        | SyntaxKind::PATTERN_TYPE_KW | SyntaxKind::PIN_KW | SyntaxKind::PRESERVES_FLAGS_KW | SyntaxKind::PURE_KW
+        | SyntaxKind::RAW_KW | SyntaxKind::READONLY_KW | SyntaxKind::SAFE_KW | SyntaxKind::SYM_KW
+        | SyntaxKind::TRY_KW | SyntaxKind::UNION_KW | SyntaxKind::YEET_KW | SyntaxKind::BYTE
+        | SyntaxKind::BYTE_STRING | SyntaxKind::CHAR | SyntaxKind::C_STRING | SyntaxKind::FLOAT_NUMBER
+        | SyntaxKind::STRING | SyntaxKind::COMMENT | SyntaxKind::ERROR | SyntaxKind::FRONTMATTER
+        | SyntaxKind::IDENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::LIFETIME_IDENT | SyntaxKind::NEWLINE
+        | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::SHEBANG | SyntaxKind::WHITESPACE | SyntaxKind::ABI
+        | SyntaxKind::ARG_LIST | SyntaxKind::ARRAY_EXPR | SyntaxKind::ARRAY_TYPE | SyntaxKind::ASM_CLOBBER_ABI
+        | SyntaxKind::ASM_CONST | SyntaxKind::ASM_DIR_SPEC | SyntaxKind::ASM_EXPR | SyntaxKind::ASM_LABEL
+        | SyntaxKind::ASM_OPERAND_EXPR | SyntaxKind::ASM_OPERAND_NAMED | SyntaxKind::ASM_OPTION
+        | SyntaxKind::ASM_OPTIONS | SyntaxKind::ASM_REG_OPERAND | SyntaxKind::ASM_REG_SPEC | SyntaxKind::ASM_SYM
+        | SyntaxKind::ASSOC_ITEM_LIST | SyntaxKind::ASSOC_TYPE_ARG | SyntaxKind::ATTR | SyntaxKind::AWAIT_EXPR
+        | SyntaxKind::BECOME_EXPR | SyntaxKind::BOX_PAT | SyntaxKind::CAST_EXPR | SyntaxKind::CFG_ATOM
+        | SyntaxKind::CFG_ATTR_META | SyntaxKind::CFG_COMPOSITE | SyntaxKind::CFG_META | SyntaxKind::CFG_PRED_EXPR
+        | SyntaxKind::CFG_PRED_PAT | SyntaxKind::CLOSURE_EXPR | SyntaxKind::CONST | SyntaxKind::CONST_ARG
+        | SyntaxKind::CONST_BLOCK_PAT | SyntaxKind::CONST_PARAM | SyntaxKind::DEREF_PAT | SyntaxKind::DOC_COMMENT
+        | SyntaxKind::DYN_TRAIT_TYPE | SyntaxKind::ENUM | SyntaxKind::EXTERN_CRATE | SyntaxKind::EXTERN_ITEM_LIST
+        | SyntaxKind::FIELD_EXPR | SyntaxKind::FN_PTR_TYPE | SyntaxKind::FORMAT_ARGS_ARG
+        | SyntaxKind::FORMAT_ARGS_EXPR | SyntaxKind::FOR_BINDER | SyntaxKind::FOR_EXPR | SyntaxKind::FOR_TYPE
+        | SyntaxKind::GENERIC_ARG_LIST | SyntaxKind::GENERIC_PARAM_LIST | SyntaxKind::GUARD_PAT
+        | SyntaxKind::IDENT_PAT | SyntaxKind::IMPL_RESTRICTION | SyntaxKind::IMPL_TRAIT_TYPE
+        | SyntaxKind::INCLUDE_BYTES_EXPR | SyntaxKind::INDEX_EXPR | SyntaxKind::INFER_TYPE | SyntaxKind::ITEM_LIST
+        | SyntaxKind::KEY_VALUE_META | SyntaxKind::LABEL | SyntaxKind::LET_ELSE | SyntaxKind::LET_EXPR
+        | SyntaxKind::LIFETIME | SyntaxKind::LIFETIME_ARG | SyntaxKind::LIFETIME_PARAM | SyntaxKind::LOOP_EXPR
+        | SyntaxKind::MACRO_CALL | SyntaxKind::MACRO_DEF | SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_ITEMS
+        | SyntaxKind::MACRO_PAT | SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_STMTS | SyntaxKind::MACRO_TYPE
+        | SyntaxKind::MATCH_ARM | SyntaxKind::MATCH_ARM_LIST | SyntaxKind::MATCH_EXPR | SyntaxKind::MATCH_GUARD
+        | SyntaxKind::MODULE | SyntaxKind::MUT_RESTRICTION | SyntaxKind::NAME | SyntaxKind::NAME_REF
+        | SyntaxKind::NEVER_TYPE | SyntaxKind::NOT_NULL | SyntaxKind::OFFSET_OF_EXPR | SyntaxKind::PARAM_LIST
+        | SyntaxKind::PARENTHESIZED_ARG_LIST | SyntaxKind::PAREN_TYPE | SyntaxKind::PATH | SyntaxKind::PATH_META
+        | SyntaxKind::PATH_PAT | SyntaxKind::PATH_SEGMENT | SyntaxKind::PTR_TYPE | SyntaxKind::RANGE_EXPR
+        | SyntaxKind::RECORD_EXPR | SyntaxKind::RECORD_EXPR_FIELD | SyntaxKind::RECORD_EXPR_FIELD_LIST
+        | SyntaxKind::RECORD_FIELD | SyntaxKind::RECORD_FIELD_LIST | SyntaxKind::RECORD_PAT
+        | SyntaxKind::RECORD_PAT_FIELD | SyntaxKind::RECORD_PAT_FIELD_LIST | SyntaxKind::REF_EXPR
+        | SyntaxKind::REF_PAT | SyntaxKind::REF_TYPE | SyntaxKind::RENAME | SyntaxKind::REST_PAT
+        | SyntaxKind::RETURN_TYPE_SYNTAX | SyntaxKind::RET_TYPE | SyntaxKind::SLICE_PAT | SyntaxKind::SLICE_TYPE
+        | SyntaxKind::SOURCE_FILE | SyntaxKind::STATIC | SyntaxKind::STMT_LIST | SyntaxKind::STRUCT
+        | SyntaxKind::TOKEN_TREE | SyntaxKind::TOKEN_TREE_META | SyntaxKind::TRAIT
+        | SyntaxKind::TRY_BLOCK_MODIFIER | SyntaxKind::TRY_EXPR | SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_FIELD
+        | SyntaxKind::TUPLE_FIELD_LIST | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_STRUCT_PAT
+        | SyntaxKind::TYPE_ALIAS | SyntaxKind::TYPE_ANCHOR | SyntaxKind::TYPE_ARG | SyntaxKind::TYPE_BOUND
+        | SyntaxKind::TYPE_BOUND_LIST | SyntaxKind::TYPE_PARAM | SyntaxKind::UNDERSCORE_EXPR | SyntaxKind::UNION
+        | SyntaxKind::UNSAFE_META | SyntaxKind::USE | SyntaxKind::USE_BOUND_GENERIC_ARGS | SyntaxKind::USE_TREE
+        | SyntaxKind::USE_TREE_LIST | SyntaxKind::VARIANT | SyntaxKind::VARIANT_LIST | SyntaxKind::VISIBILITY
+        | SyntaxKind::VISIBILITY_INNER | SyntaxKind::WHERE_CLAUSE | SyntaxKind::WHERE_PRED
+        | SyntaxKind::WHILE_EXPR | SyntaxKind::WILDCARD_PAT | SyntaxKind::YEET_EXPR | SyntaxKind::YIELD_EXPR
+        | SyntaxKind::UNWRAP_BINDER_KW | SyntaxKind::WRAP_BINDER_KW | SyntaxKind::UNSAFE_BINDER_CAST_EXPR
+        | SyntaxKind::UNSAFE_BINDER_TYPE | SyntaxKind::INVARIANT_KW | SyntaxKind::SPEC_CLAUSE
+        | SyntaxKind::UNIQ_KW | SyntaxKind::UNION_TYPE | SyntaxKind::RECORD_TYPE | SyntaxKind::LAZY_BODY
+        | SyntaxKind::INLINE_KW | SyntaxKind::DO_EXPR | SyntaxKind::DEFER_EXPR | SyntaxKind::DEFER_KW
+        | SyntaxKind::USING_CLAUSE | SyntaxKind::USING_PARAM | SyntaxKind::WITH_EXPR | SyntaxKind::WITH_BINDING
+        | SyntaxKind::REGION_STMT | SyntaxKind::IN_REGION_TYPE | SyntaxKind::USING_KW | SyntaxKind::WITH_KW
+        | SyntaxKind::REGION_KW | SyntaxKind::COMPTIME_KW | SyntaxKind::MACHINE_KW | SyntaxKind::STATE_KW
+        | SyntaxKind::ON_KW | SyntaxKind::EFFECT_ROW | SyntaxKind::REFINED_TYPE | SyntaxKind::MACHINE_DEF
+        | SyntaxKind::MACHINE_STATE | SyntaxKind::MACHINE_TRANSITION | SyntaxKind::REGEX_STRING
+        | SyntaxKind::REGEX_PAT | SyntaxKind::QUESTION_COLON | SyntaxKind::PIPE_GT | SyntaxKind::BY_KW
+        | SyntaxKind::ERRDEFER_KW | SyntaxKind::ERRDEFER_EXPR | SyntaxKind::IMPL_DELEGATE | SyntaxKind::F_STRING
+        | SyntaxKind::SPEC_KW | SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::__LAST)
+    };
+}
+
 /// Parses a Rust primitive (or pattern/refinement-wrapped primitive) type node into `CicTy`.
 fn lower_type<'a>(
     tree: &CstTree<'_, '_>,
-    ty_node: u32,
+    mut ty_node: u32,
     alloc: Alloc<'a>,
 ) -> Result<CicTy, Guarded<'a, CapString>> {
-    let Some(node) = tree.get(ty_node) else {
-        return Err(copy_text("missing type node", alloc));
-    };
+    // Each pattern wrapper descends to a direct child without growing the stack.
+    let mut node = tree.get(ty_node).ok_or_else(|| copy_text("missing type node", alloc))?;
+    while node.kind == SyntaxKind::PATTERN_TYPE {
+        ty_node = tree.children(ty_node)
+            .find(|&c| tree.get(c).is_some_and(|n| is_type_kind(n.kind)))
+            .ok_or_else(|| copy_text("pattern type missing base type", alloc))?;
+        node = tree.get(ty_node).ok_or_else(|| copy_text("missing type node", alloc))?;
+    }
     match node.kind {
-        SyntaxKind::PATTERN_TYPE => {
-            let base = tree
-                .children(ty_node)
-                .find(|&c| tree.get(c).is_some_and(|n| is_type_kind(n.kind)))
-                .ok_or_else(|| copy_text("pattern type missing base type", alloc))?;
-            lower_type(tree, base, alloc)
-        }
         SyntaxKind::TUPLE_TYPE => {
             let has_inner_ty = tree.children(ty_node).any(|c| {
                 tree.get(c).is_some_and(|n| {
@@ -2048,7 +2176,11 @@ fn lower_type<'a>(
                 }
             }
         }
-        other => {
+        other @ (
+            SyntaxKind::PATTERN_TYPE | proof_syntax!(operators) | proof_syntax!(expressions)
+            | proof_syntax!(literals) | proof_syntax!(patterns)
+            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining)
+        ) => {
             let mut msg = guard(CapString::new(), alloc);
             with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported type syntax `{other:?}`")); }
             Err(msg)
@@ -2170,7 +2302,11 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             SyntaxKind::BLOCK_EXPR => {
                 self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1, false)
             }
-            other => Err(format_scratch(self.alloc, format_args!(
+            other @ (
+                proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::CALL_EXPR
+                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
+                | proof_syntax!(declarations) | proof_syntax!(remaining)
+            ) => Err(format_scratch(self.alloc, format_args!(
                 "unsupported expression `{other:?}` in theorem/contract"
             ))),
         }
@@ -2206,7 +2342,10 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 };
                 (expr, ty)
             }
-            other => return Err(format_scratch(self.alloc, format_args!(
+            other @ (
+                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(patterns)
+                | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining)
+            ) => return Err(format_scratch(self.alloc, format_args!(
                 "unsupported literal `{other:?}` (`{}`)", tok.text
             ))),
         };
@@ -2299,7 +2438,14 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             SyntaxKind::BANG if arg_ty == CicTy::Bool => CicUnOp::Not,
             SyntaxKind::BANG => CicUnOp::BitNot,
             SyntaxKind::MINUS => CicUnOp::Neg,
-            other => return Err(format_scratch(self.alloc, format_args!("unsupported unary operator `{other:?}`"))),
+            other @ (
+                proof_syntax!(types) | SyntaxKind::PLUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT
+                | SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR
+                | SyntaxKind::EQ2 | SyntaxKind::NEQ | SyntaxKind::L_ANGLE | SyntaxKind::LTEQ | SyntaxKind::R_ANGLE
+                | SyntaxKind::GTEQ | SyntaxKind::AMP2 | SyntaxKind::PIPE2 | proof_syntax!(expressions)
+                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
+                | proof_syntax!(declarations) | proof_syntax!(remaining)
+            ) => return Err(format_scratch(self.alloc, format_args!("unsupported unary operator `{other:?}`"))),
         };
         Ok((self.cic_fn.push_expr(CicExpr::UnOp { op, arg }), arg_ty))
     }
@@ -2349,7 +2495,9 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             SyntaxKind::GTEQ => CicBinOp::Ge,
             SyntaxKind::AMP2 => CicBinOp::And,
             SyntaxKind::PIPE2 => CicBinOp::Or,
-            _ => {
+            proof_syntax!(types) | SyntaxKind::BANG | proof_syntax!(expressions) | proof_syntax!(literals)
+            | proof_syntax!(patterns) | proof_syntax!(statements) | proof_syntax!(declarations)
+            | proof_syntax!(remaining) => {
                 return Err(format_scratch(self.alloc, format_args!("unsupported binary operator `{op_text}`")));
             }
         };
@@ -2477,7 +2625,12 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 SyntaxKind::EXPR_STMT => self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR)
                     .ok_or_else(|| copy_text("unsupported statement expression in theorem/contract block", self.alloc))?,
                 kind if is_expr_kind(kind) => c,
-                other => return Err(format_scratch(self.alloc, format_args!(
+                other @ (
+                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                    | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
+                    | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EQ | proof_syntax!(declarations)
+                    | proof_syntax!(remaining)
+                ) => return Err(format_scratch(self.alloc, format_args!(
                     "unsupported item/statement `{other:?}` in block"
                 ))),
             };
@@ -2546,7 +2699,11 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 kind if saw_eq && is_expr_kind(kind) => {
                     init_node = Some(c);
                 }
-                _ => {}
+                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
+                | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT
+                | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON | proof_syntax!(declarations)
+                | proof_syntax!(remaining) => {}
             }
         }
 
@@ -2756,7 +2913,10 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                         }
                         SyntaxKind::LITERAL_PAT if op_kind.is_none() => lo_node = Some(c),
                         SyntaxKind::LITERAL_PAT => hi_node = Some(c),
-                        _ => {}
+                        proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                        | proof_syntax!(literals) | SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT
+                        | SyntaxKind::RANGE_PAT | proof_syntax!(statements) | proof_syntax!(declarations)
+                        | proof_syntax!(remaining) => {}
                     }
                 }
                 let upper = if op_kind == Some(SyntaxKind::DOT2) { CicBinOp::Lt } else { CicBinOp::Le };
@@ -2772,7 +2932,11 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 }
                 acc.ok_or_else(|| copy_text("empty range pattern in pattern type", self.alloc))
             }
-            other => Err(format_scratch(self.alloc, format_args!(
+            other @ (
+                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
+                | SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 | proof_syntax!(statements)
+                | proof_syntax!(declarations) | proof_syntax!(remaining)
+            ) => Err(format_scratch(self.alloc, format_args!(
                 "unsupported pattern `{other:?}` in pattern type"
             ))),
         }
@@ -2963,7 +3127,11 @@ fn lower_fn_node_with_options<'s, 'a>(
                         ty_node,
                     }) };
                 }
-                _ => {}
+                proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
+                | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW | SyntaxKind::RECOMMENDS_KW
+                | SyntaxKind::DECREASES_KW | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL | SyntaxKind::FN
+                | proof_syntax!(remaining) => {}
             }
         }
     }
@@ -3096,7 +3264,9 @@ fn lower_fn_node_with_options<'s, 'a>(
                     Err(copy_text("unsupported spec clause `decreases` in CIC prover", alloc)),
                 );
             }
-            _ => {}
+            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
+            | proof_syntax!(patterns) | proof_syntax!(statements) | SyntaxKind::SELF_PARAM | SyntaxKind::PARAM
+            | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL | SyntaxKind::FN | proof_syntax!(remaining) => {}
         }
     }
 
@@ -3399,7 +3569,9 @@ fn block_unconditionally_diverges(tree: &CstTree<'_, '_>, block_node: u32) -> bo
                 // A locally defined macro can shadow panic!, todo! or unreachable!.
                 // Without expansion the spelling alone never establishes divergence.
             }
-            _ => {}
+            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
+            | proof_syntax!(patterns) | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY
+            | SyntaxKind::SEMICOLON | SyntaxKind::EQ | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
         }
     }
     false
@@ -3672,7 +3844,10 @@ fn extract_unsafe_ops_rec<'s, 'a>(
                 }
             }
         }
-        _ => {}
+        proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL
+        | SyntaxKind::PATH_EXPR | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR | SyntaxKind::BLOCK_EXPR
+        | proof_syntax!(literals) | proof_syntax!(patterns) | proof_syntax!(statements)
+        | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
     }
 
     for c in tree.children(node) {
@@ -3799,7 +3974,11 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                         k if saw_eq && is_expr_kind(k) => {
                             init_src = Some(node_source(tree, lc));
                         }
-                        _ => {}
+                        proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                        | proof_syntax!(literals) | proof_syntax!(patterns) | SyntaxKind::RETURN_EXPR
+                        | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR | SyntaxKind::EXPR_STMT
+                        | SyntaxKind::LET_STMT | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
+                        | proof_syntax!(declarations) | proof_syntax!(remaining) => {}
                     }
                 }
                 if let (Some(name), Some(init_src)) = (bname, init_src.filter(|s| !s.is_empty()))
@@ -4175,7 +4354,9 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     }
                     SyntaxKind::TRUE_KW => self.ir.const_int(1, self.branded).ok(),
                     SyntaxKind::FALSE_KW => self.ir.const_int(0, self.branded).ok(),
-                    _ => None,
+                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                    | proof_syntax!(patterns) | proof_syntax!(statements) | proof_syntax!(declarations)
+                    | proof_syntax!(remaining) => None,
                 }
             }
             SyntaxKind::PATH_EXPR => {
@@ -4219,7 +4400,9 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             }
             // This path has no operand widths or overflow evidence. For example,
             // `i + 1 > i` holds over integers but fails at a wrapping maximum.
-            _ => None,
+            proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::BIN_EXPR | SyntaxKind::IF_EXPR
+            | SyntaxKind::BLOCK_EXPR | SyntaxKind::CALL_EXPR | proof_syntax!(literals) | proof_syntax!(patterns)
+            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
         }
     }
 
@@ -4245,7 +4428,9 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 match tok.kind {
                     SyntaxKind::TRUE_KW => self.ir.pred_true(self.branded).ok(),
                     SyntaxKind::FALSE_KW => self.ir.pred_false(self.branded).ok(),
-                    _ => None,
+                    proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
+                    | SyntaxKind::INT_NUMBER | proof_syntax!(patterns) | proof_syntax!(statements)
+                    | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
                 }
             }
             SyntaxKind::PREFIX_EXPR => {
@@ -4311,13 +4496,19 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     SyntaxKind::NEQ => CmpOp::Ne,
                     SyntaxKind::R_ANGLE => CmpOp::Gt,
                     SyntaxKind::GTEQ => CmpOp::Ge,
-                    _ => return None,
+                    proof_syntax!(types) | SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR
+                    | SyntaxKind::SLASH | SyntaxKind::PERCENT | SyntaxKind::AMP | SyntaxKind::PIPE
+                    | SyntaxKind::CARET | SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::BANG
+                    | proof_syntax!(expressions) | proof_syntax!(literals) | proof_syntax!(patterns)
+                    | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => return None,
                 };
                 let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
                 let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
                 self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
             }
-            _ => None,
+            proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::PATH_EXPR | SyntaxKind::IF_EXPR
+            | SyntaxKind::BLOCK_EXPR | SyntaxKind::CALL_EXPR | proof_syntax!(literals) | proof_syntax!(patterns)
+            | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => None,
         }
     }
 }
@@ -5631,7 +5822,7 @@ fn record_lir_pair<'a>(
     let kind = if control { ObligationKind::LirControl } else { ObligationKind::LirPass };
     let (source, target) = match fixtures {
         (Ok(b), Ok(a)) => (b, a),
-        (Err(e), _) | (_, Err(e)) => {
+        (Err(e), Ok(_)) | (Err(e), Err(_)) | (Ok(_), Err(e)) => {
             with alloc = alloc { reports.push(report_refused(pass_name, kind, e, alloc)) };
             return;
         }
@@ -6465,7 +6656,8 @@ fn compute_root_entries_hex<'f>(
             EntryKind::File if name.ends_with(".rs") => {
                 with alloc = Alloc::of(frame) { items.push((false, name)) };
             }
-            _ => {}
+            EntryKind::File | EntryKind::Link | EntryKind::Other
+            | EntryKind::Gone | EntryKind::Unknown => {}
         }
     }
     items.sort_unstable();
@@ -6537,7 +6729,7 @@ impl<'f> ReceiptCollector<'f> {
                     stamp: meta.stamp,
                 }) };
             }
-            _ => {
+            Ok(Some(_)) | Ok(None) | Err(_) => {
                 self.complete = false;
             }
         }
@@ -7071,7 +7263,10 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
                     );
                 }
             }
-            _ => {}
+            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
+            | proof_syntax!(patterns) | proof_syntax!(statements) | SyntaxKind::SELF_PARAM | SyntaxKind::PARAM
+            | SyntaxKind::REQUIRES_KW | SyntaxKind::ENSURES_KW | SyntaxKind::RECOMMENDS_KW
+            | SyntaxKind::DECREASES_KW | proof_syntax!(remaining) => {}
         }
     }
 }

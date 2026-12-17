@@ -454,6 +454,10 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
 /// Attributes a slice of raw [`TaskInput`] observations into a normalized, cycle-free
 /// [`CausalGraph`] in `O(E)` time and `O(E)` space.
+///
+/// # Panics
+/// Every input position must fit in a `u32` task index. The graph cannot
+/// represent more than 2^32 observations.
 pub fn attribute_causal_forest<A: Allocator + Copy>(
     inputs: &[TaskInput<'_>],
     alloc: A,
@@ -462,6 +466,7 @@ pub fn attribute_causal_forest<A: Allocator + Copy>(
 }
 
 /// [`attribute_causal_forest`] with an explicit [`CausalPlant`] seam for DST controls.
+/// The same `u32` task index limit applies.
 pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
     inputs: &[TaskInput<'_>],
     alloc: A,

@@ -700,6 +700,10 @@ impl SealedPacket {
 
 /// Seal `buf` in place under `aead` (`CascadedAead`), **consuming `nonce: FreshNonce<12>` by
 /// value** so nonce reuse is a compile-time error!
+///
+/// # Panics
+/// The cascaded cipher rejects payloads over 2^36 − 32 bytes or AAD over
+/// 2^36 − 48 bytes before encryption. Check both lengths before minting a nonce.
 pub fn seal_once(
     aead: &CascadedAead,
     nonce: FreshNonce<AES_GCM_NONCE_LEN>,

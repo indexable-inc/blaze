@@ -232,7 +232,8 @@ impl Path {
                     if char != '.' {
                         threads[char as usize - '0' as usize] = Mark::Active;
                     }
-                    let at = branches.len() as u32;
+                    let at = u32::try_from(branches.len())
+                        .map_err(|_| String::from("schedule branch index exceeds u32"))?;
                     let active = threads.iter().position(|&it| it == Mark::Active);
                     let start = run_start(&branches, at, active, prev);
                     let schedule = Schedule {
@@ -427,16 +428,10 @@ impl Path {
     }
 
     /// Which of `len` candidate stores a load reads.
-    #[expect(
-        blaze::narrowed_len,
-        reason = "a load's choice is recorded as a u16: a location with u16::MAX candidate stores \
-                  needs a `Stuck` variant naming the location and its history's length"
-    )]
-    pub(crate) fn branch_load(&mut self, len: usize) -> Result<usize, Stuck> {
+    pub(crate) fn branch_load(&mut self, len: u16) -> Result<usize, Stuck> {
         if len <= 1 {
             return Ok(0);
         }
-        let len = u16::try_from(len).expect("store histories are bounded below u16::MAX");
         if self.traversed() {
             let pos = match &mut self.mode {
                 Mode::Random(pct) => pct.rng.below(u64::from(len)) as u16,

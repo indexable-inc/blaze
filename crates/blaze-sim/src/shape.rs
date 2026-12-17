@@ -385,7 +385,7 @@ fn one_element<T>(
         (Some((from, last)), Repetition::On) => {
             tape.with_shaping(REPLAY, |shaping| shaping.begin_replay(from, last))
         }
-        (Some(_), Repetition::Off) | (None, _) => false,
+        (Some(_), Repetition::Off) | (None, Repetition::On | Repetition::Off) => false,
     };
     let drawn = tape.span(label, |tape| {
         let start = tape.with_shaping(label, Shaping::taken_len);

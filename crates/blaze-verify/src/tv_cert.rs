@@ -19,7 +19,7 @@ use core::fmt::{self, Write};
 use blaze_own::{Alloc, BrandedAlloc};
 
 use crate::ir::{
-    CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
+    CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, StepBudget, VarId, VerifyError, VerifyIr,
 };
 use crate::solver::{AssumeWitness, ProofDigest, Verdict, verify_contract};
 
@@ -1062,7 +1062,7 @@ pub fn lower_pred_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
-    let max_steps = ir.limits().max_steps;
+    let mut budget = StepBudget::new(ir.limits().max_steps);
     let mut stack = [(PredId(0), false); MAX_PRED_STACK];
     let mut sp: usize = 0;
     stack[0] = (pred, false);
@@ -1070,15 +1070,15 @@ pub fn lower_pred_to_assume_hints(
 
     let mut emitted = 0usize;
     let mut skipped_non_atomic = 0usize;
-    let mut steps_used = 0u32;
 
     while sp > 0 {
         sp -= 1;
         let (pid, negated) = stack[sp];
-        steps_used = steps_used.saturating_add(1);
-        if steps_used > max_steps {
-            return Err(TvCertError::StepBudgetExhausted { used: steps_used, limit: max_steps });
-        }
+        // A shared predicate DAG can expand past u32::MAX visits even at shallow depth.
+        budget.charge(1).map_err(|(used, limit)| TvCertError::StepBudgetExhausted {
+            used: used.saturating_add(1),
+            limit,
+        })?;
         match (ir.pred(pid)?, negated) {
             (Pred::True, false) | (Pred::False, true) => {}
             (Pred::False, false) | (Pred::True, true) => {
@@ -1138,7 +1138,7 @@ pub fn lower_pred_to_assume_hints(
         }
     }
 
-    Ok(AssumeLowerReport { emitted, skipped_non_atomic, steps_used })
+    Ok(AssumeLowerReport { emitted, skipped_non_atomic, steps_used: budget.used() })
 }
 
 /// Lowers both `contract.requires` ([`AssumeScope::EntryRequires`]) and `contract.ensures`
@@ -1163,11 +1163,10 @@ pub fn lower_contract_to_assume_hints(
         witness,
         &mut out[req.emitted..],
     )?;
-    Ok(AssumeLowerReport {
-        emitted: req.emitted + ens.emitted,
-        skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
-        steps_used: req.steps_used.saturating_add(ens.steps_used),
-    })
+    let steps_used = req.steps_used.saturating_add(ens.steps_used);
+    let skipped_non_atomic = req.skipped_non_atomic.checked_add(ens.skipped_non_atomic)
+        .ok_or(TvCertError::StepBudgetExhausted { used: steps_used, limit: ir.limits().max_steps })?;
+    Ok(AssumeLowerReport { emitted: req.emitted + ens.emitted, skipped_non_atomic, steps_used })
 }
 
 /// End-to-end live verifier + `Op::Assume` lowering pipeline: verifies `contract` with

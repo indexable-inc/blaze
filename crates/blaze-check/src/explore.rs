@@ -94,7 +94,7 @@ impl Builder {
         let _host = coro::Host::new();
         let mut threads: Vec<Coroutine> = Vec::with_capacity(self.max_threads.min(MAX_THREADS));
         let (mode, mut seeds) = match (&self.replay, self.random) {
-            (Some(_), _) => ("replay", None),
+            (Some(_), Some(_) | None) => ("replay", None),
             (None, Some(_)) => ("random", Some(Rng::new(self.seed))),
             (None, None) => ("exhaustive", None),
         };
