@@ -24,9 +24,11 @@
 //! zero-fill (thread-local with `SHF_TLS`). An allocated section of any other name is
 //! [`SectionKind::Other`].
 
+#![forbid(unsafe_code)]
+
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
-use crate::object::{
+use super::object::{
     Bind, Def, Group, Names, Object, Platform, ReadError, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, offset,
     place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
 };

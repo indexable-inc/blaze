@@ -2040,9 +2040,9 @@ impl core::error::Error for DeltaRefusal {}
 
 /// Outcome of [`export_records_par_macho_delta`] / [`export_records_macho_delta`].
 /// Release the result or its extracted bytes with the allocator used for the patch.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Patched is the hot happy-path return value carrying the patched Mach-O bytes and updated SlotTable by value"
+#[cfg_attr(
+    not(mblaze),
+    expect(clippy::large_enum_variant, reason = "Keep the patched bytes and slot table by value on the hot path")
 )]
 pub enum DeltaResult<'a> {
     /// Delta patch succeeded: `bytes` is a complete, valid, ad-hoc re-signed Mach-O executable;

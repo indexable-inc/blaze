@@ -10,15 +10,15 @@ pub(crate) use adapter::{dedup_readonly_data, fold_records_fixed_point_par};
 #[cfg(test)]
 use adapter::{Inputs, Jobs};
 #[cfg(test)]
-use crate::{input::Data, layout::Member};
+use super::{input::Data, layout::Member};
 
 mod adapter {
     use super::*;
-    use crate::error::ExportError;
-    use crate::input::{Data, DataPlace};
-    use crate::layout::{Member, reloc_kind_tag};
-    use crate::par::ExportRunner;
-    use crate::plant::{self, Plant};
+    use super::super::error::ExportError;
+    use super::super::input::{Data, DataPlace};
+    use super::super::layout::{Member, reloc_kind_tag};
+    use super::super::par::ExportRunner;
+    use super::super::plant::{self, Plant};
 
     // Exporter integration. The folding algorithm below consumes only record views,
     // symbols and data targets, and delegates its two parallel hashing passes.
@@ -163,7 +163,7 @@ mod adapter {
         entries.as_mut_slice().sort_unstable();
         let mut deduped_items = 0;
         let mut deduped_bytes = 0u64;
-        for bucket in entries.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        for bucket in runs(entries.as_slice(), |a, b| a.0 == b.0) {
             // A digest collision may cost a deduplication, never a quadratic search.
             let canonical = bucket[0].2;
             for &(_, _, current) in &bucket[1..] {
@@ -587,13 +587,26 @@ struct Entry {
     pos: u32,
 }
 
+fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &[T]> {
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let len = rest.windows(2).position(|pair| !same(&pair[0], &pair[1]))
+            .map_or(rest.len(), |i| i + 1);
+        let (run, tail) = rest.split_at(len);
+        rest = tail;
+        Some(run)
+    })
+}
+
 fn partition(
     entries: &[Entry],
     classes: &mut [u32],
     same: impl Fn(u32, u32) -> bool,
 ) -> usize {
     let mut count = 0;
-    for bucket in entries.chunk_by(|a, b| a.hash == b.hash) {
+    for bucket in runs(entries, |a, b| a.hash == b.hash) {
         // Compare only with the lowest position. Nonmatching colliders
         // remain singletons, so even adversarial buckets take one pass.
         let candidate = bucket[0].pos;
@@ -628,7 +641,7 @@ fn discover_param_groups(
             && pinned_symbols.binary_search(&member.symbol).is_err()
     };
     let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-    for bucket in structures.chunk_by(|a, b| a.hash == b.hash) {
+    for bucket in runs(structures, |a, b| a.hash == b.hash) {
         let mut add_group = |pos, diff_reloc_idx, member_count: u32| -> Result<(), FoldError> {
             let merged = member_count - 1;
             let code_len = records.member(pos).record.code().len();
@@ -683,7 +696,7 @@ fn discover_param_groups(
             }
         }
         signatures.as_mut_slice().sort_unstable();
-        for run in signatures.as_slice().chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        for run in runs(signatures.as_slice(), |a, b| (a.0, a.1) == (b.0, b.1)) {
             let Some(first) = run.iter().position(|entry| !claimed[idx(entry.2)]) else { continue };
             let (slot, _, pos) = run[first];
             let canonical = records.member(pos);
@@ -808,7 +821,7 @@ fn group_signatures(
 ) -> Result<(), FoldError> using alloc: Alloc<'_> {
     signatures.clear();
     let mut start = 0;
-    for sites in touches.chunk_by(|a, b| a.1 == b.1) {
+    for sites in runs(touches, |a, b| a.1 == b.1) {
         let hash = sites.iter().fold(0u32, |h, site| {
             let h = (h ^ site.2).wrapping_mul(0x9e37_79b9);
             (h ^ site.3).wrapping_mul(0x9e37_79b9)
@@ -872,7 +885,7 @@ impl Partition<'_> {
     fn split(&mut self, cid: usize, touches: &[Touch], signatures: &[Signature])
     using alloc: Alloc<'_> {
         let new = self.classes.len();
-        let mut groups = signatures.chunk_by(|a, b| a.same(*b, touches));
+        let mut groups = runs(signatures, |a, b| a.same(*b, touches));
         // The empty signature stays put. If everyone was touched, retain the
         // first group instead, so no split ever creates an empty class.
         if signatures.len() == idx(self.classes[cid].len) {
@@ -1028,7 +1041,7 @@ fn refine_splits(
         }
         wl_head = wave_end;
         sort_words(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| [c, p, i, s])?;
-        for class in touches.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        for class in runs(touches.as_slice(), |a, b| a.0 == b.0) {
             group_signatures(class, &mut signatures, &mut sig_scratch)?;
             part.split(idx(class[0].0), class, signatures.as_slice());
         }
@@ -1180,7 +1193,7 @@ pub fn verify_icf_soundness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::par::SequentialExportRunner;
+    use super::super::par::SequentialExportRunner;
     use blaze_tier::record::{
         Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read, seal,
     };
@@ -1336,7 +1349,7 @@ mod tests {
             let touches = touches.as_slice();
             assert!(group_signatures(touches, &mut signatures, &mut scratch).is_ok());
             assert_eq!(signatures[0].hash, signatures[32].hash);
-            let mut groups = signatures.as_slice().chunk_by(|a, b| a.same(*b, touches));
+            let mut groups = runs(signatures.as_slice(), |a, b| a.same(*b, touches));
             assert_eq!(groups.next().unwrap().len(), 32);
             assert_eq!(groups.next().unwrap().len(), 32);
             assert!(groups.next().is_none());

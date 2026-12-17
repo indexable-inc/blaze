@@ -429,7 +429,7 @@ fn eh_out_the_room_is_the_measure_and_a_byte_short_is_refused_by_type() {
             let mut laid = lay_out(&members, &[], sym("main"), None, plan, room, blaze_own::testing::heap().alloc()).unwrap();
             assert_eq!(laid.tables_room, room, "the layout keeps what the measure said");
             let eh = eh_sections(&laid, &members, personality, platform).unwrap();
-            let start = laid.text_end().next_multiple_of(TABLES_ALIGN);
+            let start = crate::error::up(laid.text_end(), TABLES_ALIGN).unwrap();
             assert_eq!(eh.eh_frame_at, start, "the first table starts aligned after the code");
             assert_eq!(eh.end() - start, room - ROOM_SLACK, "every function placed: the tables are exactly the measure from their start");
             let need = eh.end() - laid.text_end();

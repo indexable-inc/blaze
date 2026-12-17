@@ -146,6 +146,19 @@
         "crates/blaze-native/src/resolve.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "lane": "H294",
+      "severity": "P1",
+      "summary": "Complete the Stage-0 resolver sweep after H250 and check native dependency and reader boundaries.",
+      "mechanism": "Deduplicate sorted backing names and active nonshared stubs before iteration, retaining the first element of each run. Forbid unsafe code in the archive, ELF and Mach-O readers. The object readers import the sibling object model directly.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
@@ -168,6 +181,7 @@
     "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available.",
     "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane.",
     "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran.",
-    "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran."
+    "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran.",
+    "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests."
   ]
 }

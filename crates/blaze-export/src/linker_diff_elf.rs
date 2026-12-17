@@ -246,14 +246,14 @@ fn notes(mut bytes: &[u8], image: &mut BinaryImage) -> Result<(), DiffError> usi
         range(bytes, 0, 12, "ELF note header")?;
         let name_len = u64::from(get32(bytes, 0));
         let desc_len = u64::from(get32(bytes, 4));
-        let desc_at = 12 + name_len.next_multiple_of(4);
+        let desc_at = 12 + ((name_len + 3) & !3);
         let name = range(bytes, 12, name_len, "ELF note name")?;
         let desc = range(bytes, desc_at, desc_len, "ELF note descriptor")?;
         if get32(bytes, 8) == 3 && name == b"GNU\0" && !image.integrity.build_id_present {
             image.integrity.uuid_or_build_id.extend_from_slice(desc);
             image.integrity.build_id_present = true;
         }
-        bytes = tail(bytes, desc_at + desc_len.next_multiple_of(4), "ELF note padding")?;
+        bytes = tail(bytes, desc_at + ((desc_len + 3) & !3), "ELF note padding")?;
     }
     Ok(())
 }

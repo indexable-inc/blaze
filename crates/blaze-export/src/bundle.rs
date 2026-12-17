@@ -506,7 +506,7 @@ mod tests {
             bytes::set32(&mut launcher, command + 4, commands::SEGMENT as u32);
             launcher[command + 8..command + 8 + name.len()].copy_from_slice(name);
             bytes::set64(&mut launcher, command + 24, offset as u64);
-            bytes::set64(&mut launcher, command + 32, (size as u64).next_multiple_of(macho::PAGE));
+            bytes::set64(&mut launcher, command + 32, crate::error::up(size as u64, macho::PAGE).unwrap());
             bytes::set64(&mut launcher, command + 40, offset as u64);
             bytes::set64(&mut launcher, command + 48, size as u64);
         }
@@ -528,12 +528,12 @@ mod tests {
         let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         let code_limit = bytes::get32(&file, sig_cmd + 8) as usize;
         let sig_len = bytes::get32(&file, sig_cmd + 12) as usize;
-        assert_eq!(code_limit, (old_limit + payload.len() + TRAILER_LEN).next_multiple_of(sign::ALIGNMENT));
+        assert_eq!(code_limit, (old_limit + payload.len() + TRAILER_LEN + sign::ALIGNMENT - 1) & !(sign::ALIGNMENT - 1));
         assert_eq!(code_limit + sig_len, file.len());
         assert_eq!(bytes::get64(&file, link_cmd + 40), linkoff as u64);
         let linksize = (file.len() - linkoff) as u64;
         assert_eq!(bytes::get64(&file, link_cmd + 48), linksize);
-        assert_eq!(bytes::get64(&file, link_cmd + 32), linksize.next_multiple_of(macho::PAGE));
+        assert_eq!(bytes::get64(&file, link_cmd + 32), crate::error::up(linksize, macho::PAGE).unwrap());
 
         let trailer_at = code_limit - TRAILER_LEN;
         let trailer = locate_bytes(&file, true).unwrap().unwrap();

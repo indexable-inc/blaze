@@ -1,5 +1,7 @@
 //! DWARF 4 line tables for linked, little-endian executables.
 
+#![forbid(unsafe_code)]
+
 use blaze_code::record::Symbol;
 use blaze_leb128::{encode_i64, encode_u64, read_i64, read_u64, LebError};
 use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
@@ -309,7 +311,7 @@ pub fn encode_debug_line(
 mod adapter {
     use super::{DebugLineInfo, DwarfError, FunctionRange, encode_placed};
     use blaze_own::{Alloc, cap::Vec};
-    use crate::{input::Platform, layout::Placed};
+    use super::super::{input::Platform, layout::Placed};
 
     /// Resolve functions after final placement. Folded functions share bytes, so their address uses
     /// the canonical function's lines if present, or the lowest-symbol alias with lines otherwise.
@@ -793,7 +795,7 @@ pub fn decode_debug_line<'r: 'a, 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::Platform, layout::Placed};
+    use super::super::{input::Platform, layout::Placed};
     use blaze_mem::{Frame, Tag};
 
     const START: u64 = 0xf000_0000_0000_0000;
@@ -1005,7 +1007,3 @@ mod tests {
         assert!(table.lookup_address(START + 40).is_none());
     }
 }
-
-#[cfg(test)]
-#[path = "dwarf_export_tests.rs"]
-mod export_tests;

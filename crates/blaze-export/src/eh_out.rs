@@ -1323,6 +1323,43 @@ fn write_unwind_info(
     append_unwind_info(&rows, out)
 }
 
+// The header is already serialized. Heap-sort its eight-byte rows in place
+// without casting the byte buffer or allocating another table.
+#[cfg(feature = "native")]
+fn sort_eh_rows(rows: &mut [u8]) {
+    fn key(rows: &[u8], index: usize) -> (i32, i32) {
+        let at = index * 8;
+        let word = |i: usize| i32::from_le_bytes([rows[i], rows[i + 1], rows[i + 2], rows[i + 3]]);
+        (word(at), word(at + 4))
+    }
+    fn swap(rows: &mut [u8], a: usize, b: usize) {
+        // Both callers swap a parent with a later row.
+        let (before, after) = rows.split_at_mut(b * 8);
+        before[a * 8..a * 8 + 8].swap_with_slice(&mut after[..8]);
+    }
+    fn sift(rows: &mut [u8], mut root: usize, len: usize) {
+        while root < len / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < len && key(rows, child) < key(rows, child + 1) {
+                child += 1;
+            }
+            if key(rows, root) >= key(rows, child) {
+                break;
+            }
+            swap(rows, root, child);
+            root = child;
+        }
+    }
+    let count = rows.len() / 8;
+    for root in (0..count / 2).rev() {
+        sift(rows, root, count);
+    }
+    for end in (1..count).rev() {
+        swap(rows, 0, end);
+        sift(rows, 0, end);
+    }
+}
+
 /// ELF's `.eh_frame_hdr` at image offset `hdr_at`, for the `functions` FDEs of `eh_frame` at
 /// `eh_frame_at` (both the program's FDEs and any merged native image's FDEs, sorted by initial
 /// location as LSB 5.0 requires for binary search).
@@ -1374,13 +1411,7 @@ fn write_eh_frame_hdr(
             out.extend_from_slice(&rel32(fde_at, hdr_at, "a native FDE address in eh_frame_hdr")?);
         }
         if let Some(slice) = out.get_mut(table_start..) {
-            let (table, _) = slice.as_chunks_mut::<8>();
-            table.sort_unstable_by_key(|pair| {
-                (
-                    i32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]),
-                    i32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]),
-                )
-            });
+            sort_eh_rows(slice);
         }
     }
     Ok(())
@@ -1818,8 +1849,9 @@ pub fn eh_sections_with_par<R: ExportRunner>(
     for slot in covered_slots.iter().copied() {
         covered.push(slot.ok_or(ExportError::IncompleteWorker { what: "covered function" })??);
     }
-    if !covered.is_sorted_by_key(|c| (c.at, c.symbol)) {
-        covered.sort_unstable_by_key(|c| (c.at, c.symbol));
+    let key = |c: &Covered<'_>| (c.at, c.symbol);
+    if covered.windows(2).any(|w| key(&w[0]) > key(&w[1])) {
+        covered.sort_unstable_by_key(key);
     }
     let at = table_end(laid.text_at, laid.text_len_bytes(), TABLES_ALIGN)?;
     within_room(laid, tables_par(&covered, personality_at, at, platform, outside, runner)?)

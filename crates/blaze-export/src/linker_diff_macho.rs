@@ -326,16 +326,22 @@ fn export_node<'a>(
         let section_index = sections[..end].last().filter(|row| addr < row.1).map_or(0, |row| row.2);
         names.charge(name.len())?;
         let mut decoded = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
-        match core::str::from_utf8(name) {
-            Ok(name) => decoded.push_str(name),
-            Err(_) => {
-                for chunk in name.utf8_chunks() {
-                    decoded.push_str(chunk.valid());
-                    if !chunk.invalid().is_empty() {
-                        // The replacement character may expand a one-byte error to three bytes.
-                        names.charge('\u{fffd}'.len_utf8().saturating_sub(chunk.invalid().len()))?;
-                        decoded.push('\u{fffd}');
-                    }
+        let mut rest = name;
+        loop {
+            match core::str::from_utf8(rest) {
+                Ok(text) => {
+                    decoded.push_str(text);
+                    break;
+                }
+                Err(error) => {
+                    let (valid, tail) = rest.split_at(error.valid_up_to());
+                    decoded.push_str(core::str::from_utf8(valid)
+                        .map_err(|_| DiffError::Malformed("Mach-O export name prefix"))?);
+                    // An incomplete final sequence consumes the entire remaining suffix.
+                    let invalid = error.error_len().unwrap_or(tail.len());
+                    names.charge('\u{fffd}'.len_utf8().saturating_sub(invalid))?;
+                    decoded.push('\u{fffd}');
+                    rest = &tail[invalid..];
                 }
             }
         }
