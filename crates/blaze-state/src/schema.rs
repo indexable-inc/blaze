@@ -498,6 +498,10 @@ impl<A: Allocator> FieldDesc<A> {
         renamed_from: Option<&str>,
         alloc: A,
     ) -> Result<Self, StateError> {
+        validate_identifier(name)?;
+        if let Some(old) = renamed_from {
+            validate_identifier(old)?;
+        }
         let erased = Erased::new(&alloc);
         let storage = erased.handle();
         let name = with alloc = storage { CapString::try_from_str(name) }?;
@@ -597,6 +601,7 @@ impl<A: Allocator> EnumVariantDesc<A> {
         fields: impl IntoIterator<Item = FieldDesc<A>>,
         alloc: A,
     ) -> Result<Self, StateError> {
+        validate_identifier(name)?;
         let mut result = Self {
             name: CapString::new(), discriminant, fields: CapVec::new(), alloc,
         };
@@ -678,6 +683,7 @@ impl<A: Allocator> EnumDesc<A> {
         variants: impl IntoIterator<Item = EnumVariantDesc<A>>,
         alloc: A,
     ) -> Result<Self, StateError> {
+        validate_identifier(name)?;
         let mut result = Self {
             name: CapString::new(), variants: CapVec::new(), alloc,
         };
@@ -962,6 +968,45 @@ pub struct ReflectedSchemaField<A: Allocator> {
     pub renamed_from: Option<&'static str>,
 }
 
+// Apply this to descriptor names and rename hints only. Text values are length-framed.
+fn validate_identifier(name: &str) -> Result<(), StateError> {
+    if name.contains('\0') {
+        return Err(StateError::migration_failed(name, "NUL in schema identifier"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn schema_identifiers_exclude_nul_but_text_defaults_preserve_it() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
+    let invalid = "名\0suffix";
+    assert!(matches!(
+        compute_struct_schema_hash(invalid, 1, &[], alloc),
+        Err(StateError::MigrationFailed { .. })
+    ));
+    assert!(matches!(
+        EnumDesc::new(invalid, [], alloc),
+        Err(StateError::MigrationFailed { .. })
+    ));
+    assert!(matches!(
+        EnumVariantDesc::new(invalid, 0, [], alloc),
+        Err(StateError::MigrationFailed { .. })
+    ));
+    for (name, old) in [(invalid, None), ("name", Some(invalid))] {
+        assert!(matches!(
+            FieldDesc::new(FieldId(1), name, TypeDesc::Prim(PrimTy::Str), None, old, alloc),
+            Err(StateError::MigrationFailed { .. })
+        ));
+    }
+    let field = FieldDesc::new(
+        FieldId(1), "名", TypeDesc::Prim(PrimTy::Str),
+        Some(Value::Text(OwnString::from_str_in(invalid, alloc))), None, alloc,
+    ).expect("length-framed text default");
+    assert!(matches!(&field.default, Some(Value::Text(text)) if text.as_str() == invalid));
+}
+
 // Migration resolves names as dotted paths with list and map selectors. Check both
 // name and identity in scratch storage without changing declaration order in the hash.
 fn validate_scope<'a, A: Allocator, K: Copy + Ord>(
@@ -1015,6 +1060,7 @@ fn hash_struct_with_limit<A: Allocator + Copy>(
     alloc: A,
     limit: usize,
 ) -> Result<SchemaHash, StateError> {
+    validate_identifier(name)?;
     if fields.len() > limit {
         return Err(StateError::WalkLimitExceeded { limit });
     }

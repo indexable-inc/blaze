@@ -326,6 +326,60 @@ fn edits_keep_a_toml_1_1_inline_table() {
 }
 
 #[test]
+fn exhausted_nodes_stop_before_scalar_decoding() {
+    let limits = Limits { most_nodes: 2, ..Limits::CARGO };
+    // The array or dotted parent takes the last slot. Even malformed payloads
+    // must not reach the arena, datetime parser or numeric scanner.
+    for text in ["a=[\"\\q\"]", "a=[2001-02-29]", "a.b=1e999"] {
+        let at = if text.starts_with("a=[") { 3 } else { 4 };
+        assert_eq!(refused_in(text, limits), Error { at, what: What::TooManyNodes { most: 2 } });
+    }
+    assert!(Document::with_parsed("a=[]", limits, heap(), |_| ()).is_ok());
+}
+
+#[test]
+fn dotted_and_container_limits_apply_inside_headers_and_inline_values() {
+    let limits = Limits { most_depth: 2, most_key_parts: 2, ..Limits::CARGO };
+    assert!(Document::with_parsed("[[a.b]]\nx={y.z=[]}", limits, heap(), |_| ()).is_ok());
+    for text in ["[[a.b.c]]", "[a.b.c]", "x=[{a.b.c=1}]"] {
+        assert_eq!(refused_in(text, limits).what, What::KeyTooLong { most: 2 });
+    }
+    assert_eq!(refused_in("x={a.b=[{}]}", limits).what, What::TooDeep { most: 2 });
+}
+
+#[test]
+fn decoded_paths_conflict_only_in_the_current_array_element() {
+    let text = "[[a]]\nb.c=1\n[[a]]\nb.c=2\n\"\\u0062\".'c'=3";
+    assert_eq!(refused(text).what, What::Duplicate { first: 20 });
+    assert_eq!(refused("[[a]]\nb.c=1\n[a.b]").what, What::Redefined { first: 6 });
+    assert_eq!(refused("[[a]]\nb={}\n[[a.b]]").what, What::NotAnArrayOfTables { first: 6 });
+    assert_eq!(refused("[[a]]\nb=[]\n[a.b.c]").what, What::Closed { first: 6 });
+}
+
+#[test]
+fn special_float_limits_count_the_sign() {
+    for text in ["x=inf", "x=-inf", "x=+inf", "x=nan", "x=-nan", "x=+nan"] {
+        let len = text.len() - 2;
+        let mut limits = Limits { most_float_len: len, ..Limits::CARGO };
+        assert!(Document::with_parsed(text, limits, heap(), |_| ()).is_ok());
+        limits.most_float_len -= 1;
+        assert_eq!(refused_in(text, limits), Error { at: 2, what: What::NumberTooLong { most: len - 1 } });
+    }
+}
+
+#[test]
+fn scalar_extremes_and_invalid_unicode_are_refused() {
+    assert_eq!(refused("x=-1e+99999999999999999999").what, What::FloatOutOfRange);
+    let long = format_in!(heap(), "x=1e{}", repeated("9", Limits::CARGO.most_float_len));
+    assert_eq!(refused(&long).what, What::NumberTooLong { most: Limits::CARGO.most_float_len });
+    assert_eq!(refused("x=0x1_0000_0000_0000_0000").what, What::IntegerOutOfRange);
+    assert_eq!(refused("x=\"\\uDFFF\"").what, What::NotAScalar { value: 0xdfff });
+    assert_eq!(refused("\"\\uD800\\uDC00\"=1").what, What::NotAScalar { value: 0xd800 });
+    assert_eq!(refused("x='''a\u{1f}b'''").what, What::Control { ch: '\u{1f}' });
+    assert_eq!(refused("x=2000-02-29T12:00-24:01").what, What::NoSuchDatetime);
+}
+
+#[test]
 fn bounds_are_parameters_and_refused() {
     let limits = Limits { most_depth: 2, ..Limits::CARGO };
     assert!(Document::with_parsed("a = [[1]]", limits, heap(), |_| ()).is_ok());

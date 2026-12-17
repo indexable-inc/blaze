@@ -97,6 +97,7 @@
     "H234 static audit found no Stage-0 or blaze-own/blaze-hex/blaze-sim signature issues. Braced hex escapes reject surrogates via char::from_u32, and scans advance on UTF-8 boundaries.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. Large inputs grow buffers on demand.",
-    "H410 retained parse_pattern<A: Allocator + Copy>(&str, RegexLimits, ParseOptions, A) -> Result<Ast<A>, RegexError> and four public Ast fields used by crates/blaze-regex-dfa/src/lib.rs. check_regex_match_planted calls parse_pattern at 1769. nodes: Vec<Node, A> is read at 379, 967 and 1772, children: Vec<NodeId, A> at 973, ranges: Vec<CharRange, A> at 523 and 1773, and named_captures: Vec<NamedCapture, A> at 1612 and 1821. The DFA uses capture_name at 1822 and does not access the raw capture_names buffer."
+    "H410 retained parse_pattern<A: Allocator + Copy>(&str, RegexLimits, ParseOptions, A) -> Result<Ast<A>, RegexError> and four public Ast fields used by crates/blaze-regex-dfa/src/lib.rs. check_regex_match_planted calls parse_pattern at 1769. nodes: Vec<Node, A> is read at 379, 967 and 1772, children: Vec<NodeId, A> at 973, ranges: Vec<CharRange, A> at 523 and 1773, and named_captures: Vec<NamedCapture, A> at 1612 and 1821. The DFA uses capture_name at 1822 and does not access the raw capture_names buffer.",
+    "H480 Bounded pattern bytes, group depth, expanded states and PikeVM capture storage even with permissive caller limits. Limited repeat counts to the AST representation. Added tests for nested alternatives, expansion limits and ambiguous repetitions under a step budget. No builds or tests run."
   ]
 }

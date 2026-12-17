@@ -82,6 +82,10 @@
     {
       "lane": "H447",
       "summary": "Static review found src ready, including the SIMD unsafe opt-in. #4279 changed no memchr signatures and no caller mismatch was found. The package remains blocked by examples/cost.rs, which uses std::time::Instant and print!/println!."
+    },
+    {
+      "lane": "H480",
+      "summary": "Static review found no numeric casts or unchecked indexing in cost.rs. It still uses std timing and console output. Added tests for callback offset overflow and early errors in vector and scalar newline scans. No builds or tests run."
     }
   ]
 }

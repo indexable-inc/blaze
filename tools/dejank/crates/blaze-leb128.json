@@ -67,6 +67,15 @@
         "crates/blaze-leb128/src/lib.rs",
         "crates/blaze-leb128/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Add shortest-form u32 and i32 readers that enforce the five-byte width before rejecting redundant zero or sign groups. Preserve ordinary padded reads for relocations.",
+      "mechanism": "Commit the cursor only after canonicality succeeds. Use the fixed ten-byte encoder for padded writes, removing variable per-byte shifts. Cover every fifth and tenth byte, padding widths, truncation, oversized slices and cursor rollback.",
+      "files": [
+        "crates/blaze-leb128/src/lib.rs",
+        "crates/blaze-leb128/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,7 +94,8 @@
     "H330 static review. Signed payloads retain their bit patterns. Const casts widen 32-bit inputs or convert byte counts of at most ten to usize.",
     "H376 static review. The append helper and all nine test buffers use the public writers' Vec<u8, A> contract. No blaze-std dependency.",
     "H410 preserved write_u64_in<A: Allocator>(&mut Vec<u8, A>, u64) for crates/blaze-format/src/cursor.rs:647,676 and write_i64_in<A: Allocator>(&mut Vec<u8, A>, i64) for crates/blaze-format/src/cursor.rs:652. The test buffers exercise those exact destinations. blaze-format-core defines separate writers. No production panic!, unwrap(), expect(), unchecked user indexing or macro_rules! definitions. Static review only.",
-    "H447 static review of #4279 found no public signature changes. The append helper was private. Tests and blaze-format/src/cursor.rs pass the required Vec<u8, A> to both writers. No remaining edition blocker found."
+    "H447 static review of #4279 found no public signature changes. The append helper was private. Tests and blaze-format/src/cursor.rs pass the required Vec<u8, A> to both writers. No remaining edition blocker found.",
+    "H480 static review found existing width and final payload checks sound. The new canonical readers are additive. No build or tests run."
   ],
   "edition_2026_11_ready": true
 }

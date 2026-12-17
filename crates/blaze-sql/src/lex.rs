@@ -11,7 +11,7 @@
 use core::ops::Range;
 
 use crate::ast::Span;
-use crate::parse::{SyntaxError, SyntaxErrorKind};
+use crate::parse::{MAX_TOKENS, SyntaxError, SyntaxErrorKind};
 
 /// The bytes of a two-byte operator or comment opener: `||`, `<=`, `<>`, `>=`, `!=`, `--`,
 /// `/*`.
@@ -234,6 +234,8 @@ pub(crate) struct Token<'s> {
 pub(crate) struct Lexer<'s> {
     text: &'s str,
     at: usize,
+    // A copied cursor spends its own budget, so lookahead never double counts.
+    tokens: usize,
     grammar: Grammar,
 }
 
@@ -284,7 +286,7 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn new(text: &'s str) -> Lexer<'s> {
-        Lexer { text, at: 0, grammar: Grammar::Subset }
+        Lexer { text, at: 0, tokens: 0, grammar: Grammar::Subset }
     }
 
     /// A lexer for the query grammar.
@@ -293,7 +295,7 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn for_queries(text: &'s str) -> Lexer<'s> {
-        Lexer { text, at: 0, grammar: Grammar::Query }
+        Lexer { text, at: 0, tokens: 0, grammar: Grammar::Query }
     }
 
     #[blaze::pure]
@@ -449,6 +451,10 @@ impl<'s> Lexer<'s> {
                 Err(error(SyntaxErrorKind::UnexpectedByte(byte), start..end))
             }
         }?;
+        if self.tokens >= MAX_TOKENS {
+            return Err(error(SyntaxErrorKind::TooManyTokens, start..end));
+        }
+        self.tokens += 1;
         self.at = end;
         Ok(Token { tok, span: span(start..end)? })
     }

@@ -91,7 +91,8 @@ pub(crate) fn decompress<A: Allocator + Copy>(
             Ok(false)
         }
         codec::LZ4_RAW => {
-            if size > 64 * 1024 {
+            // Validate before allocating or zero-filling a large reused buffer.
+            if end > out.capacity() || size > 64 * 1024 {
                 lz4::walk(body, size, None)
                     .map_err(|lz4::Corrupt(what)| ParquetError::Corrupt { column: column_name(name), what })?;
             }
@@ -160,4 +161,24 @@ pub(crate) fn decompress<A: Allocator + Copy>(
             code: other.into(),
         }),
     }
+}
+
+#[test]
+fn page_limits_include_the_prefix_and_precede_allocation() {
+    use blaze_own::testing::TestHeap;
+
+    let mut out = Vec::from_slice_in(&[42u8], TestHeap);
+    let capacity = out.capacity();
+    for code in [codec::UNCOMPRESSED, codec::LZ4_RAW, codec::ZSTD] {
+        for size in [MOST_PAGE, usize::MAX] {
+            assert!(matches!(decompress("v", code, &[], size, &mut out), Err(ParquetError::TooLarge { .. })));
+        }
+    }
+    assert!(decompress("v", codec::LZ4_RAW, &[0], 4096, &mut out).is_err());
+    // SNAPPY has no decoder here. Neither its length prefix nor the page size
+    // should cause a reservation on the unsupported-codec path.
+    assert!(matches!(decompress("v", 1, &[0xff; 5], MOST_PAGE - 1, &mut out),
+        Err(ParquetError::Unsupported { code: 1, .. })));
+    assert_eq!(out.capacity(), capacity);
+    assert_eq!(out.as_slice(), &[42]);
 }

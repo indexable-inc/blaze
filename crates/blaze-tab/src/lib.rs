@@ -92,6 +92,10 @@ pub enum Duplicates {
 }
 
 /// Bounds a read holds untrusted text to, and the duplicate-key policy.
+///
+/// Independent of the input byte limit, a document may contain up to 4,194,304
+/// values (including containers). Each table allows 4,096 columns, 16 MiB of
+/// header text between brackets, 1,048,576 rows and 4,194,304 cells including absent fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     /// Raw input byte limit, at least 1. Column keys copied into rows share a separate
@@ -109,6 +113,21 @@ pub struct Limits {
 }
 
 impl Limits {
+    const MOST_VALUES: usize = 1 << 22;
+    const MOST_COLUMNS: usize = 4096;
+    const MOST_HEADER_BYTES: usize = 16 << 20;
+    const MOST_ROWS: usize = 1 << 20;
+    const MOST_CELLS: usize = 1 << 22;
+
+    fn table_cells(rows: usize, columns: usize) -> Result<usize, What> {
+        if rows > Self::MOST_ROWS {
+            return Err(What::TooMany { kind: "table rows", most: Self::MOST_ROWS });
+        }
+        rows.checked_mul(columns)
+            .filter(|&cells| cells <= Self::MOST_CELLS)
+            .ok_or(What::TooMany { kind: "table cells", most: Self::MOST_CELLS })
+    }
+
     fn copied_key_budget(input_bytes: usize) -> usize {
         input_bytes.saturating_mul(16).clamp(64 * 1024, Limits::SHIPPED.most_bytes)
     }
@@ -195,15 +214,17 @@ impl fmt::Display for Expected {
 pub enum What {
     /// Input bytes are not valid UTF-8 from this byte offset.
     Utf8,
-    /// Raw input or expanded column keys exceed their respective byte budget.
+    /// Raw input, header names or expanded column keys exceed their respective byte budget.
     TooLarge { len: usize, most: usize },
+    /// A structural count would exceed its resource limit.
+    TooMany { kind: &'static str, most: usize },
     /// Container nesting exceeds [`Limits::most_depth`].
     TooDeep { most: usize },
     /// Input ended where a token was expected.
     End { expected: Expected },
     /// Unexpected character where something else was expected.
     Unexpected { found: char, expected: Expected },
-    /// Unescaped ASCII control character (< 0x20) inside a single-line string.
+    /// Unescaped ASCII control character in a string.
     Control { byte: u8 },
     /// Unknown escape sequence inside a string.
     BadEscape { found: char },
@@ -239,7 +260,8 @@ impl fmt::Display for What {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             What::Utf8 => f.write_str("the text is not valid UTF-8"),
-            What::TooLarge { len, most } => write!(f, "input or expanded keys reached {len} bytes, past the limit of {most}"),
+            What::TooLarge { len, most } => write!(f, "input or keys reached {len} bytes, past the limit of {most}"),
+            What::TooMany { kind, most } => write!(f, "more than {most} {kind}"),
             What::TooDeep { most } => write!(f, "nesting exceeds limit of {most} containers"),
             What::End { expected } => write!(f, "unexpected end of text where {expected} was wanted"),
             What::Unexpected { found, expected } => write!(f, "{found:?} where {expected} was wanted"),

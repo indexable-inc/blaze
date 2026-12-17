@@ -85,17 +85,14 @@ fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
         Some(b'r') => '\r',
         Some(b't') => '\t',
         Some(b'u') => {
-            let Some(unit) = hex4(bytes, i + 2) else {
-                return Err(unexpected(text, i + 2, Expected::Hex));
-            };
+            let unit = hex4(bytes, i + 2).map_err(|at| unexpected(text, at, Expected::Hex))?;
             let lone = Error { at: i, what: What::LoneSurrogate };
             let (scalar, end) = match unit {
                 0xD800..=0xDBFF => {
-                    let low = match bytes.get(i + 6..i + 8) {
-                        Some(b"\\u") => hex4(bytes, i + 8),
-                        None | Some(_) => None,
-                    };
-                    let Some(low @ 0xDC00..=0xDFFF) = low else { return Err(lone) };
+                    if !matches!(bytes.get(i + 6..i + 8), Some(b"\\u")) {
+                        return Err(lone);
+                    }
+                    let Ok(low @ 0xDC00..=0xDFFF) = hex4(bytes, i + 8) else { return Err(lone) };
                     (0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00), i + 12)
                 }
                 0xDC00..=0xDFFF => return Err(lone),
@@ -122,20 +119,20 @@ fn unexpected(text: &str, at: usize, expected: Expected) -> Error {
     Error { at, what }
 }
 
-/// The value of four hex digits at `at`, if there are four.
-fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
-    let digits = bytes.get(at..at + 4)?;
+/// Four hex digits or the offset of the first missing or invalid digit.
+fn hex4(bytes: &[u8], at: usize) -> Result<u32, usize> {
     let mut value = 0;
-    for &d in digits {
+    for pos in at..at + 4 {
+        let &d = bytes.get(pos).ok_or(pos)?;
         let v = match d {
             b'0'..=b'9' => d - b'0',
             b'a'..=b'f' => d - b'a' + 10,
             b'A'..=b'F' => d - b'A' + 10,
-            _ => return None,
+            _ => return Err(pos),
         };
         value = value * 16 + u32::from(v);
     }
-    Some(value)
+    Ok(value)
 }
 
 /// One step of a JSON text.
@@ -247,7 +244,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
 
     fn advance(&mut self) -> Result<Option<Item<'t>>, Error> {
         loop {
-            self.spaces();
+            if !matches!(self.state, State::Failed(_)) {
+                self.spaces();
+            }
             let at = self.at;
             match self.state {
                 State::Failed(error) => return Err(error),

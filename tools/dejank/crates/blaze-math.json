@@ -114,6 +114,10 @@
     {
       "lane": "H447",
       "summary": "Static review found src ready. #4279 changed no math signatures, so workspace callers need no migration. Both examples implicitly use std via println! without literal std:: paths. examples/ulp.rs:25 also has two numeric as casts, and examples/two_over_pi.rs uses prelude Vec and String and format!. These example targets block the package edition flip."
+    },
+    {
+      "lane": "H480",
+      "summary": "Removed numeric casts while retaining all 53 random bits in ulp.rs. Replaced unchecked indexing and allocated formatting in two_over_pi.rs. Applied the exponent tail before scaling pow and rescaled the Frobenius norm at range extremes. Added rounding and special-value tests. Both examples still use console output. No builds or tests run."
     }
   ]
 }

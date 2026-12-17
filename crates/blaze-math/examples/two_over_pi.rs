@@ -91,8 +91,7 @@ fn atan_inv(k: u32) -> Wide {
     assert!(k >= 2, "the inverse power series must shrink");
     let k = u64::from(k);
     let mut sum = [0u64; WL];
-    let mut power = [0u64; WL];
-    power[N / 64] = 1u64 << (N % 64);
+    let mut power: Wide = core::array::from_fn(|i| u64::from(i == N / 64) << (N % 64));
     div_small(&mut power, k);
     let mut i = 0u64;
     while !is_zero(&power) {
@@ -109,7 +108,7 @@ fn atan_inv(k: u32) -> Wide {
     sum
 }
 
-fn main() {
+fn main() -> Result<(), &'static str> {
     // pi 2^N = 16 atan(1/5) 2^N - 4 atan(1/239) 2^N.
     let mut pi = atan_inv(5);
     mul_small(&mut pi, 16);
@@ -120,26 +119,25 @@ fn main() {
     // floor(2^(1345 + N) / (pi 2^N)) = floor(2/pi 2^1344), one numerator bit at a time.
     let top = 1345 + N;
     let mut rem = [0u64; WL];
-    let mut quot = [0u64; WL];
+    let mut quot = [0u64; 21];
     for i in (0..=top).rev() {
         shl1(&mut rem, u64::from(i == top));
         if at_least(&rem, &pi) {
             sub(&mut rem, &pi);
-            assert!(i < 1344, "2/pi 2^1344 is below 2^1344, so no quotient bit at 2^{i}");
-            quot[i / 64] |= 1u64 << (i % 64);
+            let word = quot.get_mut(i / 64).ok_or("2/pi quotient exceeds 1344 bits")?;
+            *word |= 1u64 << (i % 64);
         }
     }
 
     // Most significant word first, three to a line, `0x` and four-digit groups as in `fns.rs`.
     println!("pub(crate) const TWO_OVER_PI: [u64; 21] = [");
-    for line in 0..7 {
-        let words: Vec<String> = (0..3)
-            .map(|j| {
-                let w = quot[20 - (3 * line + j)];
-                format!("0x{:04x}_{:04x}_{:04x}_{:04x},", w >> 48, (w >> 32) & 0xffff, (w >> 16) & 0xffff, w & 0xffff)
-            })
-            .collect();
-        println!("    {}", words.join(" "));
+    for line in quot.rchunks_exact(3) {
+        print!("   ");
+        for &w in line.iter().rev() {
+            print!(" 0x{:04x}_{:04x}_{:04x}_{:04x},", w >> 48, (w >> 32) & 0xffff, (w >> 16) & 0xffff, w & 0xffff);
+        }
+        println!();
     }
     println!("];");
+    Ok(())
 }

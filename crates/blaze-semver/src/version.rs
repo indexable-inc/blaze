@@ -32,7 +32,7 @@ impl<A: Allocator> Version<A> {
     where
         A: Clone,
     {
-        let mut cursor = Cursor::new(text, limits)?;
+        let mut cursor = Cursor::new(text, limits, Part::Major)?;
         let version = parse(&mut cursor, alloc)?;
         match cursor.peek() {
             None => Ok(version),

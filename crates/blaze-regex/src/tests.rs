@@ -683,6 +683,84 @@ fn named_captures_full_match_and_non_regular_rejections() {
 }
 
 #[test]
+fn nested_alternations_observe_group_depth_before_expansion() {
+    let h = heap();
+    let a = h.alloc();
+    let lim = RegexLimits::USUAL;
+    let mut pat = test_text(a);
+    with alloc = a {
+        for _ in 0..crate::MAX_GROUP_DEPTH {
+            pat.push_str("(?:a|");
+        }
+        pat.push_str("[[(]");
+        for _ in 0..crate::MAX_GROUP_DEPTH {
+            pat.push(')');
+        }
+    };
+    let re = Regex::compile(pat.as_str(), lim, a).expect("depth boundary");
+    assert!(re.is_full_match("(", lim.most_steps, a).expect("literal in class"));
+    let mut outer = test_text(a);
+    with alloc = a {
+        outer.push_str("(?i:");
+        outer.push_str(pat.as_str());
+        outer.push(')');
+    };
+    let err = Regex::compile(outer.as_str(), lim, a).expect_err("one level too deep");
+    assert_eq!(err.offset, 4 + 5 * (crate::MAX_GROUP_DEPTH - 1));
+    assert_eq!(err.kind, RegexErrorKind::NestingTooDeep { limit: crate::MAX_GROUP_DEPTH });
+}
+
+#[test]
+fn permissive_limits_still_bound_compilation_and_capture_storage() {
+    let h = heap();
+    let a = h.alloc();
+    let lim = RegexLimits {
+        most_pattern_bytes: usize::MAX,
+        most_states: usize::MAX,
+        most_repeat: usize::MAX,
+        ..RegexLimits::USUAL
+    };
+    let class = repeat_char('[', crate::MAX_PATTERN_BYTES + 1, a);
+    let err = Regex::compile(class.as_str(), lim, a).expect_err("pattern byte ceiling");
+    assert_eq!(err.kind, RegexErrorKind::PatternTooLarge {
+        bytes: class.len(),
+        limit: crate::MAX_PATTERN_BYTES,
+    });
+    for pat in ["a{1,1000000000}", "(?:){0,1000000000}", "(?:a{1000}){1000}"] {
+        let err = Regex::compile(pat, lim, a).expect_err("reject before expanding repeats");
+        assert_eq!(err.kind, RegexErrorKind::TooManyStates { limit: crate::MAX_STATES });
+    }
+    let err = Regex::compile("a{0,4294967296}", lim, a).expect_err("AST repeat width");
+    assert!(matches!(
+        err.kind,
+        RegexErrorKind::RepeatTooLarge { limit, .. }
+            if limit == usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+    ));
+    // The eight discarded captures still have slots alongside group zero.
+    let err = Regex::compile("(?:()()()()()()()()){0}a{240000}", lim, a)
+        .expect_err("capture slots times states");
+    assert_eq!(err.kind, RegexErrorKind::TooManyStates { limit: crate::MAX_THREAD_SLOTS / 18 });
+    assert!(matches!(
+        Regex::compile("a{1,1000000000}", RegexLimits::USUAL, a),
+        Err(RegexError { kind: RegexErrorKind::RepeatTooLarge { .. }, .. })
+    ));
+}
+
+#[test]
+fn ambiguous_repetitions_share_the_pikevm_step_budget() {
+    let h = heap();
+    let a = h.alloc();
+    let text = repeat_char('a', 1024, a);
+    for pat in ["(a+)+b", "(a|aa)+b"] {
+        let re = Regex::compile(pat, RegexLimits::USUAL, a).expect("regular repetition");
+        let steps = 8 * (text.len() + 1) * re.state_count();
+        assert!(!re.is_match(text.as_str(), steps, a).expect("linear failure"));
+        let err = re.is_match(text.as_str(), 32, a).expect_err("budget exhausted");
+        assert_eq!(err.kind, RegexErrorKind::StepLimitExceeded { steps: 32, limit: 32 });
+    }
+}
+
+#[test]
 fn compile_work_tracks_emitted_states() {
     let h = heap();
     let a = h.alloc();

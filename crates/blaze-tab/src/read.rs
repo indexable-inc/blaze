@@ -56,6 +56,7 @@ struct Parser<'t, 'a> {
     build: Build<Alloc<'a>, Alloc<'a>>,
     done: bool,
     copied_key_bytes: usize,
+    values_left: usize,
 }
 
 impl Drop for Parser<'_, '_> {
@@ -102,6 +103,7 @@ pub fn read<'a>(bytes: &[u8], limits: Limits, alloc: Alloc<'a>) -> Result<Value<
         build: Build::new_in(alloc, alloc),
         done: false,
         copied_key_bytes: 0,
+        values_left: Limits::MOST_VALUES,
     };
 
     parser.parse_document()
@@ -174,12 +176,16 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn skip_ws_and_comments_from(&self, mut pos: usize) -> usize {
         let bytes = self.bytes();
         loop {
-            while let Some(b' ' | b'\t' | b'\n' | b'\r') = bytes.get(pos).copied() {
+            while is_layout(bytes, pos) {
                 pos += 1;
             }
             if bytes.get(pos) == Some(&b'#') {
                 pos += 1;
                 while let Some(&b) = bytes.get(pos) {
+                    if b.is_ascii_control() && !is_layout(bytes, pos) {
+                        // Leave the offending byte for the enclosing grammar to diagnose.
+                        return pos;
+                    }
                     pos += 1;
                     if b == b'\n' {
                         break;
@@ -309,8 +315,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                         }
                     }
                 }
-                Some(Frame::Table { cols, names_start, need_sep, .. }) => {
+                Some(Frame::Table { cols, names_start, row_index, need_sep }) => {
                     let start = cols.start;
+                    let width = cols.len();
+                    let row = *row_index;
                     let names_start = *names_start;
                     let need_sep = *need_sep;
                     match self.container_sep(b']', need_sep, Expected::SeparatorOrEndTable)? {
@@ -329,6 +337,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                             if self.frames.len() >= self.limits.most_depth {
                                 return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
                             }
+                            // The preceding row passed this same bound before it was opened.
+                            let _ = Limits::table_cells(row + 1, width).map_err(|what| self.err(self.at, what))?;
+                            self.charge_value()?;
                             self.at += 1;
                             self.build.start_map(0);
                             with alloc = self.alloc { self.frames.push(Frame::TableRow { col_index: 0, need_sep: false }) };
@@ -441,9 +452,19 @@ impl<'t, 'a> Parser<'t, 'a> {
         true
     }
 
+    // Each ordinary value and each implicit table-row map consumes a slot.
+    // Never reserve rows or fields from a claimed dimension.
+    fn charge_value(&mut self) -> Result<(), ReadError<Alloc<'a>>> {
+        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
+            self.err(self.at, What::TooMany { kind: "values", most: Limits::MOST_VALUES })
+        })?;
+        Ok(())
+    }
+
     /// Parses one value at the cursor: either pushes a scalar to `build` and calls `finish_value`,
     /// or opens a container (`List`, `Map`, or `Table`) onto `frames`.
     fn parse_value(&mut self, expected: Expected) -> Result<(), ReadError<Alloc<'a>>> {
+        self.charge_value()?;
         let at = self.at;
         match self.peek() {
             Some(b'{') => {
@@ -456,13 +477,16 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(())
             }
             Some(b'[') => {
+                if self.frames.len() >= self.limits.most_depth {
+                    return Err(self.err(at, What::TooDeep { most: self.limits.most_depth }));
+                }
                 let inner_pos = self.skip_ws_and_comments_from(at + 1);
-                if self.peek_at(inner_pos) == Some(b'[') && self.is_table_header_at(inner_pos) {
-                    self.open_table(at, inner_pos)
-                } else {
-                    if self.frames.len() >= self.limits.most_depth {
-                        return Err(self.err(at, What::TooDeep { most: self.limits.most_depth }));
+                if let Some(len) = self.table_header_len(inner_pos) {
+                    if len > Limits::MOST_HEADER_BYTES {
+                        return Err(self.err(inner_pos, What::TooLarge { len, most: Limits::MOST_HEADER_BYTES }));
                     }
+                    self.open_table(inner_pos)
+                } else {
                     self.at += 1;
                     self.build.start_list(0);
                     with alloc = self.alloc { self.frames.push(Frame::List { next_index: 0, need_sep: false }) };
@@ -529,43 +553,37 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Bounded lookahead: checks whether the `[` at `inner_lbracket` is a flat list of column
     /// names followed by `];`. Every byte of the document is visited at most once across all
     /// calls because any nested `[` stops immediately on byte 1.
-    fn is_table_header_at(&self, inner_lbracket: usize) -> bool {
+    fn table_header_len(&self, inner_lbracket: usize) -> Option<usize> {
         let bytes = self.bytes();
+        if bytes.get(inner_lbracket) != Some(&b'[') {
+            return None;
+        }
         let mut pos = inner_lbracket + 1;
         let mut need_sep = false;
         loop {
             let before = pos;
             pos = self.skip_ws_and_comments_from(pos);
-            if bytes.get(pos) == Some(&b']') {
-                let after = self.skip_ws_and_comments_from(pos + 1);
-                return bytes.get(after) == Some(&b';');
-            }
-            if need_sep {
+            if need_sep && bytes.get(pos) != Some(&b']') {
                 let had_ws = pos > before;
                 if bytes.get(pos) == Some(&b',') {
                     pos = self.skip_ws_and_comments_from(pos + 1);
-                    if bytes.get(pos) == Some(&b']') {
-                        let after = self.skip_ws_and_comments_from(pos + 1);
-                        return bytes.get(after) == Some(&b';');
-                    }
                 } else if !had_ws {
-                    return false;
+                    return None;
                 }
             }
             match bytes.get(pos).copied() {
-                Some(b'"') => {
-                    let Some(next_pos) = self.skip_quoted_lookahead(pos) else {
-                        return false;
-                    };
-                    pos = next_pos;
+                Some(b']') => {
+                    let after = self.skip_ws_and_comments_from(pos + 1);
+                    return (bytes.get(after) == Some(&b';')).then_some(pos - inner_lbracket - 1);
                 }
+                Some(b'"') => pos = self.skip_quoted_lookahead(pos)?,
                 Some(b) if is_bare_start(b) => {
                     pos += 1;
                     while bytes.get(pos).copied().is_some_and(is_bare_key_cont) {
                         pos += 1;
                     }
                 }
-                Some(_) | None => return false,
+                Some(_) | None => return None,
             }
             need_sep = true;
         }
@@ -603,10 +621,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    fn open_table(&mut self, outer_at: usize, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> {
-        if self.frames.len() >= self.limits.most_depth {
-            return Err(self.err(outer_at, What::TooDeep { most: self.limits.most_depth }));
-        }
+    fn open_table(&mut self, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> {
         self.at = inner_lbracket + 1;
         let alloc = self.alloc;
         let mut seen = LinearGuard::new(cap::BTreeSet::new(), move |set| set.drop_with(alloc));
@@ -622,6 +637,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
                 SepResult::Continue => {
                     let col_at = self.at;
+                    if seen.len() >= Limits::MOST_COLUMNS {
+                        return Err(self.err(col_at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS }));
+                    }
                     let col = self.parse_key(Expected::ColumnName)?;
                     let offset = self.names.len();
                     with alloc = alloc { self.names.push_str(col.as_str()) };
@@ -701,7 +719,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                     self.at += 1;
                     return Ok(out);
                 }
-                Some(b' ' | b'\t' | b'\n' | b'\r' | b'_') => {
+                Some(b'_') => {
+                    self.at += 1;
+                }
+                Some(_) if is_layout(self.bytes(), self.at) => {
                     self.at += 1;
                 }
                 Some(b) => match blaze_hex::nibble(b) {
@@ -746,7 +767,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     i = self.parse_escape(i, &mut out, Expected::Quote)?;
                     run = i;
                 }
-                Some(byte) if byte < 0x20 => return Err(self.err(i, What::Control { byte })),
+                Some(byte) if byte.is_ascii_control() => return Err(self.err(i, What::Control { byte })),
                 Some(_) => i += 1,
             }
         }
@@ -787,7 +808,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     i = self.parse_escape(i, &mut out, Expected::TripleQuote)?;
                     run = i;
                 }
-                Some(byte) if byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t') => {
+                Some(byte) if byte.is_ascii_control() && !is_layout(bytes, i) => {
                     return Err(self.err(i, What::Control { byte }));
                 }
                 Some(_) => i += 1,
@@ -854,7 +875,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     return Err(self.err(i + 1, What::BadEscape { found: char::from(first) }));
                 }
                 next += 1;
-                while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                while is_layout(bytes, next) {
                     next += 1;
                 }
                 Ok(next)
@@ -954,6 +975,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         let mut i = start + 1;
         let mut has_underscore = false;
         while let Some(&b) = bytes.get(i) {
+            if i - self.at >= self.limits.most_number_len && (b.is_ascii_digit() || b == b'_') {
+                return Err(self.err(self.at, What::NumberTooLong { most: self.limits.most_number_len }));
+            }
             if b.is_ascii_digit() {
                 i += 1;
             } else if b == b'_' {
@@ -1055,6 +1079,15 @@ impl<'t, 'a> Parser<'t, 'a> {
                 None => Err(self.err(start, What::IntegerOutOfRange)),
             },
         }
+    }
+}
+
+// A lone CR cannot silently extend a comment or a continuation over another line.
+fn is_layout(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        Some(b' ' | b'\t' | b'\n') => true,
+        Some(b'\r') => bytes.get(at + 1) == Some(&b'\n'),
+        Some(_) | None => false,
     }
 }
 

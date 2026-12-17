@@ -116,6 +116,17 @@
         "crates/blaze-sql/src/tests/stack.rs",
         "crates/blaze-sql/src/tests/syntax.rs"
       ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Added limits of 131,072 tokens per SQL input and 4,096 nonempty statements per script alongside the 1 MiB byte limit. Added boundary tests for both grammars, nested WITH and EXISTS queries, and inference depth at the signed integer minimum.",
+      "files": [
+        "crates/blaze-sql/src/lex.rs",
+        "crates/blaze-sql/src/parse.rs",
+        "crates/blaze-sql/src/parse/script.rs",
+        "crates/blaze-sql/src/tests/infer.rs",
+        "crates/blaze-sql/src/tests/syntax.rs"
+      ]
     }
   ],
   "open": [],
@@ -125,6 +136,7 @@
     "notes": "Canonical typed SQL front-end, checker, and multi-dialect renderer shared across SQLite and PostgreSQL backends; single-crate and cross-crate tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H480 static review only. No external matches on the SQL SyntaxErrorKind enum were found under crates/ before adding TooManyTokens and TooManyStatements. No builds, compiler checks or tests ran.",
     "H447 static review found no remaining edition blocker. #4279 changed private renderer state and crate-local name lookup only. Internal uses and blaze-sqlite's fallible render call match. No public signature mismatch found in blaze-db or blaze-pg. No build or test run.",
     "Identifier quoting, doubled quotes, PostgreSQL backslash escaping, NUL rejection, dollar-token grammar, repeated parameters, slot numbering, NULL-safe comparisons, and aggregate wire casts verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935).",

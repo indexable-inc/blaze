@@ -94,8 +94,13 @@ pub(crate) enum DeltaError {
     Corrupt(&'static str),
 }
 
-fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, DeltaError> {
-    blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
+fn read_varint(bytes: &[u8], at: &mut usize, width: u8) -> Result<u64, DeltaError> {
+    let raw = if width == 32 {
+        blaze_leb128::read_u32(bytes, at).map(u64::from)
+    } else {
+        blaze_leb128::read_u64(bytes, at)
+    };
+    raw.map_err(|error| match error {
         blaze_leb128::LebError::Truncated => DeltaError::Truncated,
         blaze_leb128::LebError::Overflow
         | blaze_leb128::LebError::NotShortest { .. }
@@ -121,25 +126,22 @@ pub(crate) fn decode_i32(bytes: &[u8], most: usize, mut each: impl FnMut(i64)) -
 
 fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
     let mut at = 0;
-    let Ok(block) = usize::try_from(read_varint(bytes, &mut at)?) else {
+    let Ok(block) = usize::try_from(read_varint(bytes, &mut at, 32)?) else {
         return Err(DeltaError::Corrupt("a block past memory"));
     };
-    let Ok(minis) = usize::try_from(read_varint(bytes, &mut at)?) else {
+    let Ok(minis) = usize::try_from(read_varint(bytes, &mut at, 32)?) else {
         return Err(DeltaError::Corrupt("miniblocks past memory"));
     };
-    let Ok(total) = usize::try_from(read_varint(bytes, &mut at)?) else {
+    let Ok(total) = usize::try_from(read_varint(bytes, &mut at, 32)?) else {
         return Err(DeltaError::Corrupt("values past memory"));
     };
-    let mut value = unzigzag(read_varint(bytes, &mut at)?);
-    if bits_per_value == 32 && i32::try_from(value).is_err() {
-        return Err(DeltaError::Corrupt("first value past INT32"));
-    }
+    let mut value = unzigzag(read_varint(bytes, &mut at, bits_per_value)?);
     let mini = block.checked_div(minis)
         .ok_or(DeltaError::Corrupt("a block not of miniblocks of a multiple of 32 values"))?;
     if block == 0 || block % 128 != 0 || block.checked_rem(minis) != Some(0) || mini % 32 != 0 || block > 1 << 16 {
         return Err(DeltaError::Corrupt("a block not of miniblocks of a multiple of 32 values"));
     }
-    if total > most || i32::try_from(total).is_err() {
+    if total > most.min(crate::read::MOST_EXPANDED_VALUES) {
         return Err(DeltaError::Corrupt("more delta values than the page has room for"));
     }
     if total == 0 {
@@ -149,10 +151,7 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
     let mut left = total - 1;
     let mut scratch = [0u64; 512];
     while left > 0 {
-        let least = unzigzag(read_varint(bytes, &mut at)?);
-        if bits_per_value == 32 && i32::try_from(least).is_err() {
-            return Err(DeltaError::Corrupt("minimum delta past INT32"));
-        }
+        let least = unzigzag(read_varint(bytes, &mut at, bits_per_value)?);
         let end = at.checked_add(minis).ok_or(DeltaError::Truncated)?;
         let widths = bytes.get(at..end).ok_or(DeltaError::Truncated)?;
         at = end;
@@ -181,9 +180,26 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
     Ok((total, at))
 }
 
+#[test]
+fn delta_limits_precede_first_value_and_respect_varint_width() {
+    let mut emitted = 0;
+    // A block of 128, four miniblocks, 2^24 + 1 values and a zero first value.
+    let large = [128, 1, 4, 129, 128, 128, 8, 0];
+    assert!(matches!(decode(&large, usize::MAX, |_| emitted += 1), Err(DeltaError::Corrupt(_))));
+    // Six bytes for 128 or zero would fit numerically after decoding into u64.
+    let block = [128, 129, 128, 128, 128, 0, 4, 1, 0];
+    assert!(decode(&block, 1, |_| emitted += 1).is_err());
+    let first = [128, 1, 4, 1, 128, 128, 128, 128, 128, 0];
+    assert!(decode_i32(&first, 1, |_| emitted += 1).is_err());
+    assert_eq!(emitted, 0);
+}
+
 /// `n` texts (text `i` is `text(i)`) as DELTA_LENGTH_BYTE_ARRAY.
 pub(crate) fn encode_lengths<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<(), Refused> {
-    encode(out, n, true, |i| text(i).map(|v| i64::from_ne_bytes(v.len().widen_to::<u64>().to_ne_bytes())))?;
+    encode(out, n, true, |i| {
+        let Ok(len) = i32::try_from(text(i)?.len()) else { return None };
+        Some(i64::from(len))
+    })?;
     for i in 0..n {
         if out.try_extend_from_slice(text(i).ok_or(Refused)?).is_err() {
             return Err(Refused);
@@ -200,7 +216,10 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 /// `n` texts as DELTA_BYTE_ARRAY.
 pub(crate) fn encode_prefixed<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<(), Refused> {
     let prefix = |i: usize| if i == 0 { Some(0) } else { Some(shared(text(i - 1)?, text(i)?)) };
-    encode(out, n, true, |i| prefix(i).map(|n| i64::from_ne_bytes(n.widen_to::<u64>().to_ne_bytes())))?;
+    encode(out, n, true, |i| {
+        let Ok(len) = i32::try_from(prefix(i)?) else { return None };
+        Some(i64::from(len))
+    })?;
     encode_lengths(out, n, |i| text(i)?.get(prefix(i)?..))
 }
 

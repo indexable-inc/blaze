@@ -6,6 +6,20 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Reject impossible PostgreSQL frames early and bound binary values and SCRAM messages",
+      "mechanism": "Validate available headers and counts before buffering complete frames, reject unsupported COPY, and retain structural validation while draining failed rounds. Limit results to 1664 columns, reject embedded NULs in passwords and expected names, and validate SCRAM escaping, nonces and message sizes before deriving proofs.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3909,
       "lane": "H49",
       "severity": "P1",

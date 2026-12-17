@@ -37,6 +37,9 @@ pub const FLOAT8_ARRAY: u32 = 1022;
 /// The bytes of a `bigint` or a `double precision`: a 64-bit word.
 const WIDE: usize = size_of::<u64>();
 
+/// Even a single-column DataRow needs a frame length, column count and field length.
+const VALUE_MOST: usize = MESSAGE_MOST - 2 * INT32_BYTES - size_of::<u16>();
+
 /// Postgres's name of the type a [`Storage::Boolean`] is sent as, written once for the OID's
 /// name and the storage's.
 const BOOLEAN_NAME: &str = "boolean";
@@ -154,7 +157,7 @@ impl fmt::Display for EncodeError {
                 write!(f, "cannot reserve {additional} bytes for a binary value")
             }
             EncodeError::TooLong { len } => {
-                write!(f, "its {len} bytes are more than a message holds ({MESSAGE_MOST})")
+                write!(f, "its {len} bytes exceed the maximum field payload ({VALUE_MOST})")
             }
             EncodeError::TextHasNul { at } => {
                 write!(f, "its text has a NUL at byte {at}, which Postgres text cannot hold")
@@ -229,7 +232,7 @@ impl fmt::Display for ValueError {
                 let want = match storage {
                     Storage::Boolean => "1 byte",
                     Storage::Integer | Storage::Real => "8 bytes",
-                    Storage::Text | Storage::Blob => "any length",
+                    Storage::Text | Storage::Blob => "a payload fitting in one DataRow",
                 };
                 write!(f, "a {} value of {len} bytes (it takes {want})", storage_name(storage))
             }
@@ -268,13 +271,22 @@ impl fmt::Display for ValueError {
     }
 }
 
-/// The bytes of a non-null `value`, without a length. Text is checked for NUL.
+fn check_text(value: ValueRef<'_>) -> Result<(), EncodeError> {
+    if let ValueRef::Text(text) = value {
+        if let Some(at) = text.bytes().position(|b| b == 0) {
+            return Err(EncodeError::TextHasNul { at });
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of a checked non-null `value`, without a length.
 fn body<'v>(
     value: &ValueRef<'v>,
     scratch: &'v mut [u8; WIDE],
-) -> Result<Option<&'v [u8]>, EncodeError> {
-    Ok(Some(match *value {
-        ValueRef::Null => return Ok(None),
+) -> Option<&'v [u8]> {
+    Some(match *value {
+        ValueRef::Null => return None,
         ValueRef::Boolean(false) => &[0],
         ValueRef::Boolean(true) => &[1],
         ValueRef::Integer(it) => {
@@ -285,20 +297,15 @@ fn body<'v>(
             *scratch = it.to_bits().to_be_bytes();
             scratch.as_slice()
         }
-        ValueRef::Text(it) => {
-            if let Some(at) = it.bytes().position(|b| b == 0) {
-                return Err(EncodeError::TextHasNul { at });
-            }
-            it.as_bytes()
-        }
+        ValueRef::Text(it) => it.as_bytes(),
         ValueRef::Blob(it) => it,
-    }))
+    })
 }
 
 /// Reserve the whole field before writing its length (-1 for a null).
 fn put_len<A: Allocator>(out: &mut Vec<u8, A>, size: Option<usize>) -> Result<(), EncodeError> {
     let len = size.unwrap_or(0);
-    if len > MESSAGE_MOST {
+    if len > VALUE_MOST {
         return Err(EncodeError::TooLong { len });
     }
     // At most `MESSAGE_MOST`, below `i32::MAX`, so this refuses nothing more.
@@ -316,8 +323,17 @@ fn put_len<A: Allocator>(out: &mut Vec<u8, A>, size: Option<usize>) -> Result<()
 #[blaze::pure]
 #[blaze::nonblocking]
 pub fn encode<A: Allocator>(value: ValueRef<'_>, out: &mut Vec<u8, A>) -> Result<(), EncodeError> {
+    let len = body_len(value);
+    if len > VALUE_MOST {
+        return Err(EncodeError::TooLong { len });
+    }
+    check_text(value)?;
+    write_value(value, out)
+}
+
+fn write_value<A: Allocator>(value: ValueRef<'_>, out: &mut Vec<u8, A>) -> Result<(), EncodeError> {
     let mut scratch = [0u8; WIDE];
-    match body(&value, &mut scratch)? {
+    match body(&value, &mut scratch) {
         None => put_len(out, None)?,
         Some(bytes) => {
             put_len(out, Some(bytes.len()))?;
@@ -341,10 +357,17 @@ pub(crate) fn body_len(value: ValueRef<'_>) -> usize {
 pub(crate) fn array_len(items: &[ValueRef<'_>]) -> usize {
     let header_words = if items.is_empty() { 3 } else { 5 };
     let minimum = items.len().saturating_add(header_words).saturating_mul(INT32_BYTES);
-    if minimum > MESSAGE_MOST {
+    if minimum > VALUE_MOST {
         return minimum;
     }
-    items.iter().fold(minimum, |len, &item| len.saturating_add(body_len(item)))
+    let mut len = minimum;
+    for &item in items {
+        len = len.saturating_add(body_len(item));
+        if len > VALUE_MOST {
+            break;
+        }
+    }
+    len
 }
 
 /// Writes a one-dimensional array of `storage` holding `items` (nulls allowed), with its
@@ -360,9 +383,22 @@ pub fn encode_array<A: Allocator>(
     let Ok(count) = i32::try_from(items.len()) else {
         return Err(EncodeError::TooLong { len });
     };
+    if len > VALUE_MOST {
+        return Err(EncodeError::TooLong { len });
+    }
+    // A malformed element must not force a reservation for the entire array.
+    let mut has_null = false;
+    for (index, item) in items.iter().enumerate() {
+        match item.storage() {
+            None => has_null = true,
+            Some(got) if got != storage => {
+                return Err(EncodeError::ElementStorage { index, expected: storage, got });
+            }
+            Some(_) => check_text(*item)?,
+        }
+    }
     let mark = out.len();
     put_len(out, Some(len))?;
-    let has_null = items.iter().any(|it| matches!(it, ValueRef::Null));
     put_i32(out, i32::from(!items.is_empty()));
     put_i32(out, i32::from(has_null));
     put_u32(out, scalar_oid(storage));
@@ -370,13 +406,8 @@ pub fn encode_array<A: Allocator>(
         put_i32(out, count);
         put_i32(out, 1);
     }
-    for (index, item) in items.iter().enumerate() {
-        // A null is an element of any array.
-        if let Some(got) = item.storage().filter(|got| *got != storage) {
-            out.truncate(mark);
-            return Err(EncodeError::ElementStorage { index, expected: storage, got });
-        }
-        if let Err(error) = encode(*item, out) {
+    for &item in items {
+        if let Err(error) = write_value(item, out) {
             out.truncate(mark);
             return Err(error);
         }
@@ -392,6 +423,9 @@ pub fn decode(storage: Storage, bytes: Option<&[u8]>) -> Result<ValueRef<'_>, Va
     let Some(bytes) = bytes else {
         return Ok(ValueRef::Null);
     };
+    if bytes.len() > VALUE_MOST {
+        return Err(ValueError::Length { storage, len: bytes.len() });
+    }
     let eight = |bytes: &[u8]| -> Result<[u8; WIDE], ValueError> {
         let Ok(word) = <[u8; WIDE]>::try_from(bytes) else {
             return Err(ValueError::Length { storage, len: bytes.len() });
@@ -434,18 +468,15 @@ pub(crate) fn split_value<'a>(
     let Ok(len) = reader.i32(field) else {
         return Err(ValueError::Truncated { field });
     };
-    *bytes = reader.rest();
     if len == -1 {
+        *bytes = reader.rest();
         return Ok(None);
     }
     let Ok(len) = usize::try_from(len) else {
         return Err(ValueError::NegativeLength { len });
     };
-    if len > bytes.len() {
-        return Err(ValueError::Truncated { field });
-    }
-    let (value, rest) = bytes.split_at(len);
-    *bytes = rest;
+    let value = reader.take(len, field).map_err(|_| ValueError::Truncated { field })?;
+    *bytes = reader.rest();
     Ok(Some(value))
 }
 
@@ -456,6 +487,9 @@ pub(crate) fn split_value<'a>(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, ValueError> {
+    if bytes.len() > VALUE_MOST {
+        return Err(ValueError::Length { storage, len: bytes.len() });
+    }
     let mut reader = Reader::new(bytes);
     let mut int = |field: &'static str| -> Result<i32, ValueError> {
         let Ok(value) = reader.i32(field) else {
@@ -493,7 +527,7 @@ pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, Valu
     if blaze_int::idx(left) > rest.len() / INT32_BYTES {
         return Err(ValueError::Truncated { field: "array's elements" });
     }
-    Ok(Elements { storage, rest, left, index: 0, nulls: flag == 1 })
+    Ok(Elements { storage, rest, left, index: 0, nulls: flag == 1, failure: None })
 }
 
 /// The elements of an array, decoded as they are read: an error ends it.
@@ -504,6 +538,7 @@ pub struct Elements<'a> {
     left: u32,
     index: u32,
     nulls: bool,
+    failure: Option<ValueError>,
 }
 
 impl<'a> Elements<'a> {
@@ -522,6 +557,9 @@ impl<'a> Elements<'a> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn finish(&self) -> Result<(), ValueError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         match (self.left, self.rest.len()) {
             (0, 0) => Ok(()),
             (0, bytes) => Err(ValueError::Trailing { bytes }),
@@ -556,11 +594,54 @@ impl<'a> Iterator for Elements<'a> {
             }
             decode(self.storage, value)
         })();
-        if result.is_err() {
+        if let Err(error) = &result {
             // An error ends the array: nothing after it is read.
+            self.failure = Some(*error);
             self.left = 0;
             self.rest = &[];
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_fields_do_not_consume_input_or_reserve_output() {
+        for len in [-2i32, 1, i32::MAX] {
+            let bytes = len.to_be_bytes();
+            let mut rest = bytes.as_slice();
+            assert!(split_value(&mut rest, "field").is_err());
+            assert_eq!(rest, bytes.as_slice());
+        }
+        let mut out = Vec::new();
+        let len = VALUE_MOST + 1;
+        assert_eq!(put_len(&mut out, Some(len)), Err(EncodeError::TooLong { len }));
+        let items = [ValueRef::Text("ok"), ValueRef::Text("a\0")];
+        assert_eq!(
+            encode_array(Storage::Text, &items, &mut out),
+            Err(EncodeError::TextHasNul { at: 1 })
+        );
+        assert_eq!(out.capacity(), 0);
+    }
+
+    #[test]
+    fn failed_array_iteration_cannot_finish_successfully() -> Result<(), ValueError> {
+        let mut bytes = Vec::new();
+        put_i32(&mut bytes, 1);
+        put_i32(&mut bytes, 0);
+        put_u32(&mut bytes, TEXT);
+        put_i32(&mut bytes, 1);
+        put_i32(&mut bytes, 1);
+        put_i32(&mut bytes, 1);
+        bytes.push(0xff);
+        let mut items = decode_array(Storage::Text, &bytes)?;
+        let error = ValueError::NotUtf8 { valid_up_to: 0 };
+        assert_eq!(items.next(), Some(Err(error)));
+        assert_eq!(items.next(), None);
+        assert_eq!(items.finish(), Err(error));
+        Ok(())
     }
 }

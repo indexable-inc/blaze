@@ -6,6 +6,14 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H480",
+      "summary": "Reject control characters, Windows stream names and trailing dot or space aliases in ConstPath construction and joins. Bound host path scans and reject traversal in split_parent.",
+      "mechanism": "Keep the 96-byte relative path bound and cap host inputs at 4096 bytes. Recognize drive roots only at the start of a path or verbatim drive root. Preserve literal POSIX backslashes and leave explicit dot segments visible to HomeRoot through strip_absolute_prefix. Inline tests exercise maximum depth, malformed roots, controls, traversal and UTF-8 boundaries.",
+      "files": [
+        "crates/blaze-paths/src/lib.rs"
+      ]
+    },
+    {
       "lane": "H447",
       "summary": "Removed ConstPath's implicit dereference to str. All path methods, AsRef<str> and the C layout are unchanged.",
       "files": [

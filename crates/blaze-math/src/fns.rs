@@ -598,7 +598,9 @@ const P3: f64 = 6.613_756_321_437_934_361_17e-05;
 const P4: f64 = -1.653_390_220_546_525_153_90e-06;
 const P5: f64 = 4.138_136_797_057_238_460_39e-08;
 const EXP_OVER: f64 = 7.097_827_128_933_839_730_96e+02;
-const EXP_UNDER: f64 = -7.451_332_191_019_411_084_2e+02;
+// Nearest f64 to -1075 ln 2. At equality the product's low part can
+// still put it on either side of the tie between zero and the first subnormal.
+const EXP_UNDER: f64 = -745.133_219_101_941_2;
 /// ln 2 rounded to f64, and what rounding left off.
 pub(crate) const LN2: f64 = 6.931_471_805_599_453_094_17e-01;
 pub(crate) const LN2_TAIL: f64 = 2.319_046_813_846_299_558_42e-17;
@@ -618,9 +620,16 @@ fn exp_kernel<R: Real>(hi: R, lo: R, k: R) -> R {
 /// exact), then [`exp_kernel`]. Under 1 ulp; `inf` above 709.78, `0` below -745.13.
 #[inline]
 pub fn exp<R: Real>(x: R) -> R {
+    exp_with_tail(x, R::splat(0.0))
+}
+
+/// Apply the low part of a two-sum during reduction, before scaling can
+/// round the result to zero or infinity.
+#[inline]
+fn exp_with_tail<R: Real>(x: R, tail: R) -> R {
     let k = round_even_small(R::select(x.abs().lt(R::splat(1000.0)), x, R::splat(0.0)) * R::splat(INVLN2));
     let hi = x - k * R::splat(LN2_HI);
-    let lo = k * R::splat(LN2_LO);
+    let lo = k * R::splat(LN2_LO) - tail;
     let r = exp_kernel(hi, lo, k);
     let r = R::select(R::splat(EXP_OVER).lt(x), R::splat(f64::INFINITY), r);
     let r = R::select(x.lt(R::splat(EXP_UNDER)), R::splat(0.0), r);
@@ -735,7 +744,7 @@ fn ln_dd<R: Real>(x: R) -> (R, R) {
 
 /// `x^y` as `e^(y ln|x|)`: the logarithm as a double-double ([`ln_dd`]), the product `y ln|x|`
 /// as a double-double (an error-free product by fused multiply-add, plus `y` times the
-/// logarithm's low part), and the low part applied as `e^h (1 + l)`. The error budget: exp's 1
+/// logarithm's low part), and the low part retained during exponential reduction. The error budget: exp's 1
 /// ulp plus `|y ln x|` times the logarithm's 2^-56, so about `1 + |y ln x| / 8` ulp; the stated
 /// bound is `1 + |y ln x|` ulp (a prototype of this method measured 33 ulp at `|y ln x| = 279`;
 /// the one before it, with a plain logarithm, broke `2 + |y ln x|`). fdlibm's own pow (under 1
@@ -757,9 +766,7 @@ pub fn pow<R: Real>(x: R, y: R) -> R {
     let lo0 = R::select(near, y.fma(lh, -h0) + y * ll, zero);
     let h = h0 + lo0;
     let lo = R::select(near, (h0 - h) + lo0, zero);
-    let e = exp(h);
-    let finite = zero.lt(e) & e.lt(inf);
-    let core = R::select(finite, e.fma(lo, e), e);
+    let core = exp_with_tail(h, lo);
     // Avoid the log/exp round trip at the overflow and subnormal boundaries.
     // The sign and exceptional bases are handled below.
     let core = R::select(y.eq(one), ax, R::select(y.eq(R::splat(2.0)), ax * ax, core));

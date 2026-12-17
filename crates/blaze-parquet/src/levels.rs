@@ -160,6 +160,10 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
     if width > 32 {
         return Err(LevelError::Width);
     }
+    // Even a zero-width run can emit the entire page without consuming a value byte.
+    if count > crate::read::MOST_EXPANDED_VALUES {
+        return Err(LevelError::Header);
+    }
     let value_bytes = groups_of_eight(usize::from(width));
     let mut at = 0;
     let mut left = count;
@@ -221,6 +225,9 @@ pub(crate) fn unpack(
     if w > 64 {
         return Err(LevelError::Width);
     }
+    if count > crate::read::MOST_EXPANDED_VALUES {
+        return Err(LevelError::Header);
+    }
     let packed = data.get(..len).ok_or(LevelError::Truncated)?;
     let mut done = 0;
     while done < count {
@@ -253,4 +260,15 @@ fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, LevelError> {
         | blaze_leb128::LebError::NotShortest { .. }
         | blaze_leb128::LebError::PlaceTooSmall { .. } => LevelError::Header,
     })
+}
+
+#[test]
+fn zero_width_runs_cannot_emit_before_the_count_is_bounded() {
+    let count = crate::read::MOST_EXPANDED_VALUES + 1;
+    let mut emitted = 0;
+    for header in [2, 3] {
+        assert_eq!(decode(&[header], 0, count, |_| emitted += 1), Err(LevelError::Header));
+    }
+    assert_eq!(unpack(&[], 0, 0, count, &mut [0; PIECE], |_| emitted += 1), Err(LevelError::Header));
+    assert_eq!(emitted, 0);
 }

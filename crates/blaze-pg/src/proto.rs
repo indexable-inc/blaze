@@ -173,14 +173,16 @@ impl<'b> Reader<'b> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn cstr(&mut self, field: &'static str) -> Result<&'b [u8], What> {
-        let Some(end) = self.bytes.iter().position(|&b| b == 0) else {
+        let bytes = self.bytes;
+        let Some(end) = bytes.iter().position(|&b| b == 0) else {
             return Err(What::Unterminated { field });
         };
-        let text = self.take(end, field)?;
-        self.take(1, field)?;
+        let text = bytes.get(..end).ok_or(What::Truncated { field })?;
         if core::str::from_utf8(text).is_err() {
             return Err(What::NotUtf8 { field });
         }
+        // The terminator was found inside the slice, so end + 1 fits.
+        self.take(end + 1, field)?;
         Ok(text)
     }
 
@@ -227,7 +229,7 @@ pub(crate) fn begin<A: Allocator>(out: &mut Vec<u8, A>, tag: u8) -> usize {
 #[blaze::nonblocking]
 pub(crate) fn finish<A: Allocator>(out: &mut Vec<u8, A>, at: usize) -> Result<(), usize> {
     let len = out.len().saturating_sub(at);
-    if len > MESSAGE_MOST {
+    if !(INT32_BYTES..=MESSAGE_MOST).contains(&len) {
         return Err(len);
     }
     // `len` is at most `MESSAGE_MOST`, below `u32::MAX`, so this refuses nothing more.
@@ -270,4 +272,32 @@ pub(crate) fn put_i32<A: Allocator>(out: &mut Vec<u8, A>, value: i32) {
 pub(crate) fn put_cstr<A: Allocator>(out: &mut Vec<u8, A>, text: &[u8]) {
     out.extend_from_slice(text);
     out.push(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cstr_rejects_invalid_utf8_missing_terminators_and_trailing_bytes() {
+        let mut reader = Reader::new(b"\xff\0next\0");
+        assert_eq!(reader.cstr("name"), Err(What::NotUtf8 { field: "name" }));
+        assert_eq!(reader.at(), 0);
+        let mut reader = Reader::new(b"name");
+        assert_eq!(reader.cstr("name"), Err(What::Unterminated { field: "name" }));
+        let mut reader = Reader::new(b"name\0extra\0");
+        assert_eq!(reader.cstr("name"), Ok(b"name".as_slice()));
+        assert_eq!(reader.end(), Err(What::Trailing { bytes: 6 }));
+    }
+
+    #[test]
+    fn finish_requires_room_for_the_length_word() {
+        let mut out = b"tag".to_vec();
+        assert_eq!(finish(&mut out, 0), Err(3));
+        assert_eq!(finish(&mut out, usize::MAX), Err(0));
+        assert_eq!(out, b"tag");
+        let at = begin(&mut out, b'S');
+        assert_eq!(finish(&mut out, at), Ok(()));
+        assert_eq!(out, b"tagS\0\0\0\x04");
+    }
 }

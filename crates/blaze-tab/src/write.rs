@@ -32,7 +32,7 @@ pub enum KeyOrder {
 }
 
 /// Policy for automatic tabular compression of lists of maps.
-/// Emit ordinary lists of maps when tables could exceed the reader's copied-key budget.
+/// Emit ordinary lists of maps when tables could exceed the reader's dimension or key budgets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableMode {
     /// Emit a table for homogeneous lists of `>= 1` non-empty maps, AND for sparse-schema lists
@@ -46,6 +46,10 @@ pub enum TableMode {
 }
 
 /// Configuration for [`write_with`] and [`write_into`].
+///
+/// Writers fall back to ordinary maps when a table would exceed the reader's
+/// dimension limits. They enforce depth but do not cap the total output bytes
+/// or value count. Keep those within [`Limits`] for a subsequent read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WriteOptions {
     pub style: Style,
@@ -457,12 +461,13 @@ fn detect_table<'v, 'a, A: Allocator>(
         TableMode::HomogeneousOnly => 100u8,
         TableMode::Auto { min_coverage_pct } => min_coverage_pct,
     };
-    if items.is_empty() {
+    if items.is_empty() || items.len() > Limits::MOST_ROWS {
         return None;
     }
 
     let mut positions = LinearGuard::new(cap::BTreeMap::new(), move |map| map.drop_with(alloc));
     let mut total_present: usize = 0;
+    let mut header_bytes = 0usize;
     let mut copied_keys = tables.copied_keys;
     let mut min_bytes = tables.min_bytes;
 
@@ -473,6 +478,14 @@ fn detect_table<'v, 'a, A: Allocator>(
             copied_keys = copied_keys.checked_add(k.len())?;
             let next = positions.len();
             if !positions.contains_key(k) {
+                if next >= Limits::MOST_COLUMNS {
+                    return None;
+                }
+                // Include a separator, quotes and at most six bytes per escaped byte.
+                header_bytes = header_bytes.checked_add(k.len().checked_mul(6)?)?.checked_add(3)?;
+                if header_bytes > Limits::MOST_HEADER_BYTES {
+                    return None;
+                }
                 let _ = with alloc = alloc { positions.insert(k, next) };
                 min_bytes = min_bytes.checked_add(k.len())?;
             }
@@ -484,7 +497,9 @@ fn detect_table<'v, 'a, A: Allocator>(
         return None;
     }
 
-    let total_cells = items.len().checked_mul(col_count)?;
+    let Ok(total_cells) = Limits::table_cells(items.len(), col_count) else {
+        return None;
+    };
     let is_homogeneous = total_present == total_cells;
 
     let qualify = match options.tables {
@@ -639,7 +654,7 @@ fn write_quoted(text: &str, out: &mut impl Output) {
             b'\0' => "\\0",
             0x08 => "\\b",
             0x0C => "\\f",
-            0x00..=0x1F => "",
+            0x00..=0x1F | 0x7F => "",
             _ => continue,
         };
         // Each run starts at zero or just after an escaped ASCII byte.

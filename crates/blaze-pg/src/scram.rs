@@ -15,7 +15,15 @@ use blaze_base64::STANDARD;
 use blaze_sha256::{Sha256, digest};
 
 use crate::error::AuthError;
-use crate::proto::DECIMAL;
+use crate::proto::{DECIMAL, INT32_BYTES, STARTUP_MESSAGE_MOST};
+
+/// A cleartext PasswordMessage counts its length and terminating NUL.
+pub(crate) const PASSWORD_MOST: usize = STARTUP_MESSAGE_MOST - INT32_BYTES - 1;
+
+// SASLInitialResponse includes the mechanism C-string and a response length.
+const FIRST_MOST: usize = STARTUP_MESSAGE_MOST - 2 * INT32_BYTES - b"SCRAM-SHA-256\0".len();
+// AuthenticationSASLContinue and AuthenticationSASLFinal include a method code.
+const SERVER_MOST: usize = STARTUP_MESSAGE_MOST - 2 * INT32_BYTES;
 
 /// The most PBKDF2 iterations a server may ask for. Postgres asks 4096 by default
 /// (`scram_iterations`); each is two SHA-256 compressions, so this bounds the work a server
@@ -128,6 +136,23 @@ pub fn unprintable(password: &[u8]) -> Option<usize> {
     password.iter().position(|b| !(PRINTABLE_FIRST..=PRINTABLE_LAST).contains(b))
 }
 
+fn check_nonce(nonce: &[u8]) -> Result<(), AuthError> {
+    if nonce.is_empty()
+        || nonce.len() > FIRST_MOST - b"n,,n=,r=".len()
+        || nonce.iter().any(|b| *b == b',' || !(NONCE_FIRST..=PRINTABLE_LAST).contains(b))
+    {
+        return Err(AuthError::ClientFirst { what: "has an invalid nonce" });
+    }
+    Ok(())
+}
+
+fn check_user(user: &[u8]) -> Result<(), AuthError> {
+    if user.contains(&0) || core::str::from_utf8(user).is_err() {
+        return Err(AuthError::ClientFirst { what: "requires a NUL-free UTF-8 username" });
+    }
+    Ok(())
+}
+
 /// Writes the client-first-message, `n,,n=<user>,r=<nonce>`, with `=` and `,` in the user
 /// escaped (`=3D`, `=2C`). Its bare part (after `n,,`) is what [`client_final`] takes.
 #[blaze::pure]
@@ -139,11 +164,20 @@ pub fn client_first<A: Allocator>(
 ) -> Result<(), AuthError> {
     let head = b"n,,n=";
     let separator = b",r=";
+    check_nonce(nonce)?;
+    let too_long = AuthError::ClientFirst { what: "exceeds the startup packet limit" };
+    if user.len() > FIRST_MOST {
+        return Err(too_long);
+    }
+    check_user(user)?;
     let escapes = user.iter().filter(|&&b| b == b'=' || b == b',').count();
     let additional = (head.len() + separator.len())
         .saturating_add(user.len())
         .saturating_add(escapes.saturating_mul(2))
         .saturating_add(nonce.len());
+    if additional > FIRST_MOST {
+        return Err(too_long);
+    }
     out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
     out.extend_from_slice(head);
     for &byte in user {
@@ -177,6 +211,10 @@ pub fn server_first<'a>(
     message: &'a [u8],
     client_nonce: &[u8],
 ) -> Result<ServerFirst<'a>, AuthError> {
+    check_nonce(client_nonce)?;
+    if message.len() > SERVER_MOST {
+        return Err(AuthError::ServerFirst { what: "exceeds the startup packet limit" });
+    }
     let mut attributes = message.split(|&b| b == b',');
     let mut attribute = |name: u8, what: &'static str| -> Result<&'a [u8], AuthError> {
         match attributes.next() {
@@ -224,8 +262,8 @@ pub fn server_first<'a>(
     Ok(ServerFirst { nonce, salt, salt_len, iterations })
 }
 
-/// Writes the client-final-message, `c=biws,r=<nonce>,p=<proof>`, for `password` (already
-/// checked printable), the client-first-message-bare, the server-first-message as it came and
+/// Writes the client-final-message, `c=biws,r=<nonce>,p=<proof>`, for a printable ASCII
+/// password, the client-first-message-bare, the server-first-message as it came and
 /// our nonce. Returns the server signature the server-final-message must carry.
 pub fn client_final<A: Allocator>(
     password: &[u8],
@@ -235,6 +273,37 @@ pub fn client_final<A: Allocator>(
     out: &mut Vec<u8, A>,
 ) -> Result<[u8; 32], AuthError> {
     let first = server_first(server_first_message, client_nonce)?;
+    if password.len() > PASSWORD_MOST {
+        return Err(AuthError::ClientFinal { what: "uses an oversized password" });
+    }
+    if let Some(at) = unprintable(password) {
+        return Err(AuthError::PasswordNotPrintable { at });
+    }
+    if client_first_bare.len() > FIRST_MOST - b"n,,".len() {
+        return Err(AuthError::ClientFirst { what: "exceeds the startup packet limit" });
+    }
+    let user = client_first_bare
+        .strip_prefix(b"n=")
+        .and_then(|tail| tail.strip_suffix(client_nonce))
+        .and_then(|tail| tail.strip_suffix(b",r="))
+        .ok_or(AuthError::ClientFirst { what: "does not match the client nonce" })?;
+    check_user(user)?;
+    if user.contains(&b',')
+        || user.split(|&b| b == b'=').skip(1).any(|part| {
+            !part.starts_with(b"2C") && !part.starts_with(b"3D")
+        })
+    {
+        return Err(AuthError::ClientFirst { what: "has an incorrectly escaped username" });
+    }
+    // Check the reply budget before expensive password derivation.
+    let head = b"c=biws,r=";
+    let separator = b",p=";
+    let mut proof_text = [0u8; 44];
+    let additional = head.len() + separator.len() + proof_text.len() + first.nonce.len();
+    if additional > STARTUP_MESSAGE_MOST - INT32_BYTES {
+        return Err(AuthError::ClientFinal { what: "exceeds the startup packet limit" });
+    }
+    out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
     let salt = first.salt.get(..first.salt_len).ok_or(AuthError::ServerFirst {
         what: "has a salt longer than the decoded salt buffer",
     })?;
@@ -245,7 +314,6 @@ pub fn client_final<A: Allocator>(
     let server_key = salted_mac.mac(&[b"Server Key"]);
 
     // `biws` is base64 of the GS2 header `n,,`.
-    let head = b"c=biws,r=";
     let auth_message: [&[u8]; 6] =
         [client_first_bare, b",", server_first_message, b",", head, first.nonce];
     let client_signature = Hmac::new(&stored_key).mac(&auth_message);
@@ -255,14 +323,9 @@ pub fn client_final<A: Allocator>(
         *p ^= s;
     }
     // A padded 32-byte proof occupies exactly 44 base64 symbols.
-    let mut proof_text = [0u8; 44];
     if !matches!(STANDARD.encode_into(&proof, &mut proof_text), Ok(44)) {
-        return Err(AuthError::ServerFirst { what: "could not be answered with a SCRAM proof" });
+        return Err(AuthError::ClientFinal { what: "could not encode its proof" });
     }
-    let separator = b",p=";
-    let additional = (head.len() + separator.len() + proof_text.len())
-        .saturating_add(first.nonce.len());
-    out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
     out.extend_from_slice(head);
     out.extend_from_slice(first.nonce);
     out.extend_from_slice(separator);
@@ -276,8 +339,18 @@ pub fn client_final<A: Allocator>(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError> {
+    if message.len() > SERVER_MOST {
+        return Err(AuthError::ServerFinal { what: "exceeds the startup packet limit" });
+    }
     let signature = match message {
-        [b'e', b'=', ..] => return Err(AuthError::ServerRefused),
+        [b'e', b'=', reason @ ..] => {
+            if reason.is_empty() || reason.contains(&0) || reason.contains(&b',')
+                || core::str::from_utf8(reason).is_err()
+            {
+                return Err(AuthError::ServerFinal { what: "has an invalid error attribute" });
+            }
+            return Err(AuthError::ServerRefused);
+        }
         [b'v', b'=', signature @ ..] => signature,
         _ => return Err(AuthError::ServerFinal { what: "has no verifier (v=)" }),
     };
@@ -300,4 +373,55 @@ pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError
         return Err(AuthError::Signature);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_rejects_bad_names_nonces_and_escape_expansion_before_writing() {
+        let mut out = b"prefix".to_vec();
+        for user in [b"a\0b".as_slice(), b"\xff", &[b','; FIRST_MOST / 2]] {
+            assert!(matches!(client_first(user, b"n", &mut out), Err(AuthError::ClientFirst { .. })));
+        }
+        for nonce in [b"".as_slice(), b"a,b", b" ", b"\0", b"\xff"] {
+            assert!(matches!(client_first(b"", nonce, &mut out), Err(AuthError::ClientFirst { .. })));
+        }
+        assert_eq!(out, b"prefix");
+        let nonce = [b'a'; FIRST_MOST - b"n,,n=,r=".len()];
+        assert_eq!(client_first(b"", &nonce, &mut out), Ok(()));
+        assert_eq!(out.len(), b"prefix".len() + FIRST_MOST);
+    }
+
+    #[test]
+    fn final_checks_the_transcript_and_reply_budget_before_derivation() {
+        let mut out = Vec::new();
+        let server = b"r=ab,s=YQ==,i=1";
+        for bare in [b"n=,r=x".as_slice(), b"n=un,escaped,r=a", b"n==,r=a", b"n=\0,r=a"] {
+            assert!(matches!(
+                client_final(b"p", bare, server, b"a", &mut out),
+                Err(AuthError::ClientFirst { .. })
+            ));
+        }
+        assert_eq!(
+            client_final(b"p\0", b"n=,r=a", server, b"a", &mut out),
+            Err(AuthError::PasswordNotPrintable { at: 1 })
+        );
+        let mut large = b"r=".to_vec();
+        large.resize(SERVER_MOST - 20, b'a');
+        large.extend_from_slice(b",s=YQ==,i=1");
+        assert!(matches!(
+            client_final(b"p", b"n=,r=a", &large, b"a", &mut out),
+            Err(AuthError::ClientFinal { .. })
+        ));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn malformed_server_errors_are_distinct_from_proof_refusal() {
+        for message in [b"e=".as_slice(), b"e=bad\0", b"e=\xff", b"e=bad,v=extra"] {
+            assert!(matches!(server_final(message, &[0; 32]), Err(AuthError::ServerFinal { .. })));
+        }
+    }
 }

@@ -403,10 +403,98 @@ fn fifth_continuation_is_overflow_even_at_eof() {
 }
 
 #[test]
+fn shortest_32_checks_width_before_canonicality() {
+    let mut at = 1;
+    let redundant = LebError::NotShortest { len: 2, shortest: 1 };
+    assert_eq!(read_u32_shortest(&[0, 0x80, 0], &mut at), Err(redundant));
+    assert_eq!(read_i32_shortest(&[0, 0xff, 0x7f], &mut at), Err(redundant));
+    assert_eq!(read_i32_shortest(&[0, 0x80], &mut at), Err(LebError::Truncated));
+    assert_eq!(read_u32_shortest(&[0x80; 6], &mut at), Err(LebError::Overflow));
+    assert_eq!(read_i32_shortest(&[0x80; 6], &mut at), Err(LebError::Overflow));
+    assert_eq!(at, 1);
+    assert_eq!(read_i32_shortest(&[0, 0xbf, 0x7f], &mut at), Ok(-65));
+    assert_eq!(at, 3);
+    assert_eq!(read_u32_shortest(&padded_u32(u32::MAX), &mut 0), Ok(u32::MAX));
+    assert_eq!(read_i32_shortest(&padded_i32(i32::MIN), &mut 0), Ok(i32::MIN));
+    assert_eq!(read_i32_shortest(&padded_i32(i32::MAX), &mut 0), Ok(i32::MAX));
+}
+
+#[test]
+fn every_fifth_byte_on_short_and_word_paths() {
+    for last in 0..=u8::MAX {
+        let short = [0x80, 0x80, 0x80, 0x80, last];
+        let word = [0x80, 0x80, 0x80, 0x80, last, 0, 0, 0];
+        for bytes in [short.as_slice(), word.as_slice()] {
+            let mut at = 0;
+            let unsigned = read_u32(bytes, &mut at);
+            if last <= 0x0f {
+                assert_eq!(unsigned, Ok(u32::from(last) << 28));
+                assert_eq!(at, PADDED);
+            } else {
+                assert_eq!(unsigned, Err(LebError::Overflow));
+                assert_eq!(at, 0);
+            }
+            let mut at = 0;
+            let signed = read_i32(bytes, &mut at);
+            if matches!(last, 0..=7 | 0x78..=0x7f) {
+                assert_eq!(signed, Ok(i32::from(last) << 28));
+                assert_eq!(at, PADDED);
+            } else {
+                assert_eq!(signed, Err(LebError::Overflow));
+                assert_eq!(at, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn padded_widths_and_extreme_cursors() {
+    let mut at = usize::MAX;
+    let mut bytes = [0x80; 4096];
+    assert_eq!(read_i64_shortest(&bytes, &mut at), Err(LebError::Truncated));
+    assert_eq!(read_u32_shortest(&bytes, &mut at), Err(LebError::Truncated));
+    assert_eq!(at, usize::MAX);
+    assert_eq!(read_i64(&bytes, &mut 0), Err(LebError::Overflow));
+    assert_eq!(read_u64(&bytes, &mut 0), Err(LebError::Overflow));
+    assert_eq!(put_padded_i64(&mut bytes, -1), Err(LebError::Overflow));
+    assert_eq!(put_padded_u64(&mut bytes, 0), Err(LebError::Overflow));
+    assert!(bytes.iter().all(|&b| b == 0x80));
+    for len in 2..=MAX_LEN {
+        let mut at = 0;
+        let error = LebError::NotShortest { len, shortest: 1 };
+        assert_eq!(put_padded_i64(&mut bytes[..len], -1), Ok(()));
+        assert_eq!(decode_i64(&bytes), Ok((-1, len)));
+        assert_eq!(read_i64_shortest(&bytes, &mut at), Err(error));
+        assert_eq!(put_padded_u64(&mut bytes[..len], 0), Ok(()));
+        assert_eq!(decode_u64(&bytes), Ok((0, len)));
+        assert_eq!(read_u64_shortest(&bytes, &mut at), Err(error));
+        assert_eq!(at, 0);
+    }
+}
+
+#[test]
 fn skip_accepts_exactly_the_signed_or_unsigned_tenth_bytes() {
     let mut bytes = [0x80; MAX_LEN + 1];
     for last in 0..=u8::MAX {
         bytes[MAX_LEN] = last;
+        let mut unsigned_at = 1;
+        let unsigned = read_u64(&bytes, &mut unsigned_at);
+        if last <= 1 {
+            assert_eq!(unsigned, Ok(u64::from(last) << 63));
+            assert_eq!(unsigned_at, bytes.len());
+        } else {
+            assert_eq!(unsigned, Err(LebError::Overflow));
+            assert_eq!(unsigned_at, 1);
+        }
+        let mut signed_at = 1;
+        let signed = read_i64(&bytes, &mut signed_at);
+        if last == 0 || last == 0x7f {
+            assert_eq!(signed, Ok(if last == 0 { 0 } else { i64::MIN }));
+            assert_eq!(signed_at, bytes.len());
+        } else {
+            assert_eq!(signed, Err(LebError::Overflow));
+            assert_eq!(signed_at, 1);
+        }
         let mut at = 1;
         if last == 0 || last == 1 || last == 0x7f {
             assert_eq!(skip(&bytes, &mut at), Ok(()));

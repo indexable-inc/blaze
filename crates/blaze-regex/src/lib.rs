@@ -56,7 +56,18 @@ pub use parse::{NamedCapture, ParseOptions};
 // Bound speculative reservations only. Fallible pushes grow larger buffers as needed.
 const INITIAL_ITEMS: usize = 4096;
 
+// Even with permissive caller budgets, bound the flat AST, expansion and
+// per-thread capture storage.
+const MAX_PATTERN_BYTES: usize = 256 * 1024;
+const MAX_GROUP_DEPTH: usize = 256;
+const MAX_STATES: usize = 256 * 1024;
+const MAX_THREAD_SLOTS: usize = 4 * 1024 * 1024;
+
 /// Explicit compile-time and default execution limits for [`Regex`].
+///
+/// The parser also caps patterns at 256 KiB and open parentheses at 256.
+/// Compilation permits at most 262,144 states and 4,194,304 capture slots
+/// per PikeVM thread list (two slots per group, including group 0, per state).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegexLimits {
     /// Maximum pattern length in bytes.
@@ -65,7 +76,7 @@ pub struct RegexLimits {
     pub most_states: usize,
     /// Maximum number of explicit capturing groups `(...)` (group 0 is always present).
     pub most_captures: usize,
-    /// Maximum repetition bound in `{m}`, `{m,}`, or `{m,n}`.
+    /// Maximum repetition bound in `{m}`, `{m,}`, or `{m,n}`, capped at `u32::MAX`.
     pub most_repeat: usize,
     /// Default step budget for matching operations.
     pub most_steps: usize,
@@ -98,8 +109,10 @@ pub struct RegexError {
 /// Specific reason a [`Regex`] compile or match call failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegexErrorKind {
-    /// Pattern byte length exceeded `RegexLimits::most_pattern_bytes`.
+    /// Pattern byte length exceeded the effective byte limit.
     PatternTooLarge { bytes: usize, limit: usize },
+    /// Too many simultaneously open parenthesized groups.
+    NestingTooDeep { limit: usize },
     /// Opening `(` had no matching `)`.
     UnclosedGroup,
     /// Encountered `)` without an open group.
@@ -122,11 +135,11 @@ pub enum RegexErrorKind {
     InvalidQuantifier,
     /// Unrecognized or malformed inline flag group `(?...)`.
     InvalidFlag,
-    /// Compiled NFA exceeded `RegexLimits::most_states`.
+    /// Compiled NFA exceeded the effective state limit.
     TooManyStates { limit: usize },
     /// Explicit capturing group count exceeded `RegexLimits::most_captures`.
     TooManyCaptures { limit: usize },
-    /// Counted repetition `{m,n}` exceeded `RegexLimits::most_repeat`.
+    /// Counted repetition `{m,n}` exceeded the effective repeat limit.
     RepeatTooLarge { count: usize, limit: usize },
     /// PikeVM exhausted the effective step budget, including any multi-search ceiling.
     StepLimitExceeded { steps: usize, limit: usize },
@@ -151,6 +164,9 @@ impl fmt::Display for RegexError {
         match self.kind {
             RegexErrorKind::PatternTooLarge { bytes, limit } => {
                 write!(f, "bstd::regex: pattern size {bytes} bytes exceeds limit {limit}")
+            }
+            RegexErrorKind::NestingTooDeep { limit } => {
+                write!(f, "bstd::regex: byte {}: group nesting exceeds limit {limit}", self.offset)
             }
             RegexErrorKind::UnclosedGroup => {
                 write!(f, "bstd::regex: byte {}: unclosed group `(`", self.offset)
