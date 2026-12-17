@@ -164,7 +164,7 @@ unsafe fn match_len_ptr(
                     ptr::read_unaligned(a.cast::<u64>()) ^ ptr::read_unaligned(b.cast::<u64>());
                 if diff != 0 {
                     let tz = (diff.to_le().trailing_zeros() >> 3).widen_to::<usize>();
-                    return b.offset_from_unsigned(b_start) + tz;
+                    return b.offset_from(b_start).unsigned_abs() + tz;
                 }
             }
         }
@@ -172,7 +172,7 @@ unsafe fn match_len_ptr(
             a = a.add(1);
             b = b.add(1);
         }
-        b.offset_from_unsigned(b_start)
+        b.offset_from(b_start).unsigned_abs()
     }
 }
 
@@ -275,7 +275,6 @@ pub fn lz77_preload_default(dict: &[u8], buckets: &mut [u64; LZ77_DEF_BUCKETS]) 
 /// `LZ77_FAST_HASH_SIZE`-entry table, `n + 48` literal bytes and `n / 3 + 32`
 /// sequence slots.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn lz77_scan_fast_leaf(
     base: *const u8,
     start: usize,
@@ -518,8 +517,8 @@ unsafe fn lz77_scan_fast_leaf(
 
         *rep = [r0, r1, r2];
         (
-            lit_dst.offset_from_unsigned(lit_start),
-            seq_dst.offset_from_unsigned(seq_start),
+            lit_dst.offset_from(lit_start).unsigned_abs(),
+            seq_dst.offset_from(seq_start).unsigned_abs(),
             lit_anchor,
         )
     }
@@ -546,7 +545,6 @@ fn reserve_scan<A: Allocator>(
 /// (`ml >= 8`) & `pos - 2` inserts, zero-literal `rep[1]` + 1-literal `rep[0]` + 2-literal
 /// `rep[1]` chain harvesting, zero inner-loop bounds checks).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn lz77_scan_fast<A: Allocator>(
     input: &[u8],
     block_start: usize,
@@ -647,7 +645,6 @@ unsafe fn insert_dfast_both(
 /// `ht_long` must span both contiguous arrays of `DFAST_LONG_U32S` and
 /// `1 << DFAST_SHORT_LOG` aligned `u32` entries in one allocation.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn lz77_scan_default_leaf(
     base: *const u8,
     start: usize,
@@ -1092,8 +1089,8 @@ unsafe fn lz77_scan_default_leaf(
 
         *rep = [r0, r1, r2];
         (
-            lit_dst.offset_from_unsigned(lit_start),
-            seq_dst.offset_from_unsigned(seq_start),
+            lit_dst.offset_from(lit_start).unsigned_abs(),
+            seq_dst.offset_from(seq_start).unsigned_abs(),
             lit_anchor,
         )
     }
@@ -1108,7 +1105,6 @@ unsafe fn lz77_scan_default_leaf(
 /// `pos - 2`), zero-literal `rep[1]` + 1-literal `rep[0]` chain harvesting, zero inner-loop
 /// bounds checks.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn lz77_scan_default<A: Allocator>(
     input: &[u8],
     block_start: usize,
@@ -1248,7 +1244,7 @@ unsafe fn huff_encode_stream_leaf(
         *out_ptr = buf.truncate_to::<u8>();
         out_ptr = out_ptr.add(1);
 
-        out_ptr.offset_from_unsigned(out_start)
+        out_ptr.offset_from(out_start).unsigned_abs()
     }
 }
 
@@ -1379,7 +1375,7 @@ unsafe fn huff_encode_stream_checked_leaf(
         *out_ptr = buf.truncate_to::<u8>();
         out_ptr = out_ptr.add(1);
 
-        Some(out_ptr.offset_from_unsigned(out_start))
+        Some(out_ptr.offset_from(out_start).unsigned_abs())
     }
 }
 
@@ -1458,49 +1454,29 @@ impl FseSeqEncTables {
     }
 }
 
-const _: () = {
-    assert!(core::mem::offset_of!(FseSeqEncTables, ll_tt) == 0);
-    assert!(core::mem::offset_of!(FseSeqEncTables, of_tt) == 64 * 8);
-    assert!(core::mem::offset_of!(FseSeqEncTables, ml_tt) == 128 * 8);
-    assert!(core::mem::offset_of!(FseSeqEncTables, ll_st) == 768 * 2);
-    assert!(core::mem::offset_of!(FseSeqEncTables, of_st) == 1024 * 2);
-    assert!(core::mem::offset_of!(FseSeqEncTables, ml_st) == 1280 * 2);
-};
-
-/// # Safety
-/// Use the transition and state offsets and bit bound for one alphabet.
-/// The valid triples are LL `(0, 768, 9)`, OF `(64, 1024, 8)`, ML `(128, 1280, 9)`.
+/// Borrow the two fields directly so a layout change cannot redirect a table load.
 #[inline(always)]
-unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize, const MAX_NB: u32>(
-    tables: &FseSeqEncTables,
+fn fse_step_indexed<const MAX_NB: u32>(
+    transitions: &[u64; 64],
+    states: &[u16; 256],
     sym: u32,
     state: u32,
 ) -> (u32, u32, u32) {
-    let base = ptr::from_ref(tables);
-    // SAFETY: Compile-time `offset_of!` assertions above verify that `TT_OFF` (`0`, `64`, `128`)
-    // is the exact `u64`-element offset of `ll_tt`/`of_tt`/`ml_tt` (64 entries each, disjoint from
-    // `sym & 63`) and `ST_OFF` (`768`, `1024`, `1280`) is the exact `u16`-element offset of
-    // `ll_st`/`of_st`/`ml_st` (256 entries each, disjoint from `idx & 255`) within
-    // `#[repr(C)] FseSeqEncTables`. Each field has its element alignment. `nb <= 9 < 32`.
-    unsafe {
-        let tt_idx = (sym.widen_to::<usize>() & 63) | TT_OFF;
-        let packed = *base.cast::<u64>().add(tt_idx);
-        let delta_nb_bits = packed.truncate_to::<u32>();
-        let delta_find_state = (packed >> 32).truncate_to::<u32>();
-        // Bound the transition, since RLE legitimately adds u32::MAX to state 1.
-        let nb = (state.wrapping_add(delta_nb_bits) >> 16).min(MAX_NB);
-        let bits = state & !u32::MAX.wrapping_shl(nb);
-        let st_idx =
-            ((state >> nb).wrapping_add(delta_find_state) & 255).widen_to::<usize>() | ST_OFF;
-        let next = u32::from(*base.cast::<u16>().add(st_idx));
-        (next, bits, nb)
-    }
+    let tt_idx = sym.widen_to::<usize>() & 63;
+    let packed = transitions.get(tt_idx).copied().unwrap_or(0);
+    let delta_nb_bits = packed.truncate_to::<u32>();
+    let delta_find_state = (packed >> 32).truncate_to::<u32>();
+    // Bound the transition, since RLE legitimately adds u32::MAX to state 1.
+    let nb = (state.wrapping_add(delta_nb_bits) >> 16).min(MAX_NB);
+    let bits = state & !u32::MAX.wrapping_shl(nb);
+    let st_idx = ((state >> nb).wrapping_add(delta_find_state) & 255).widen_to::<usize>();
+    let next = u32::from(states.get(st_idx).copied().unwrap_or(0));
+    (next, bits, nb)
 }
 
 #[inline(always)]
 fn encode_ll_lut(lit_len: u32, ll_lut: &[u32; 64]) -> (u32, u32, u32) {
-    if lit_len < 64 {
-        let p = ll_lut[lit_len.widen_to::<usize>()];
+    if let Some(&p) = ll_lut.get(lit_len.widen_to::<usize>()) {
         return (p, lit_len.wrapping_sub(p >> 16), (p >> 8) & 0xFF);
     }
     let bits = 31u32 - lit_len.leading_zeros();
@@ -1511,8 +1487,7 @@ fn encode_ll_lut(lit_len: u32, ll_lut: &[u32; 64]) -> (u32, u32, u32) {
 #[inline(always)]
 fn encode_ml_lut(match_len: u32, ml_lut: &[u32; 128]) -> (u32, u32, u32) {
     let adj = match_len.wrapping_sub(3);
-    if adj < 128 {
-        let p = ml_lut[adj.widen_to::<usize>()];
+    if let Some(&p) = ml_lut.get(adj.widen_to::<usize>()) {
         return (p, match_len.wrapping_sub(p >> 16), (p >> 8) & 0xFF);
     }
     let bits = 31u32 - adj.leading_zeros();
@@ -1543,7 +1518,6 @@ fn encode_ml_lut(match_len: u32, ml_lut: &[u32; 128]) -> (u32, u32, u32) {
 /// last LL and ML widths must be at most 16, the last OF width at most 31,
 /// and LL, OF and ML logs at most 9, 8 and 9 respectively.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn fse_pack_sequences_leaf(
     seq_start: *const SeqOp,
     n: usize,
@@ -1621,11 +1595,11 @@ unsafe fn fse_pack_sequences_leaf(
             // block so OoO overlaps all 6 table loads and `next_{of,ml,ll}` stay back-edge-only
             // for in-place co-coloring with zero back-edge state moves.
             let (next_of, of_st_bits, of_st_nb) =
-                fse_step_indexed::<64, 1024, 8>(tables, of_b, of_state);
+                fse_step_indexed::<8>(&tables.of_tt, &tables.of_st, of_b, of_state);
             let (next_ml, ml_st_bits, ml_st_nb) =
-                fse_step_indexed::<128, 1280, 9>(tables, ml_code, ml_state);
+                fse_step_indexed::<9>(&tables.ml_tt, &tables.ml_st, ml_code, ml_state);
             let (next_ll, ll_st_bits, ll_st_nb) =
-                fse_step_indexed::<0, 768, 9>(tables, ll_code, ll_state);
+                fse_step_indexed::<9>(&tables.ll_tt, &tables.ll_st, ll_code, ll_state);
             of_state = next_of;
             ml_state = next_ml;
             ll_state = next_ll;
@@ -1675,14 +1649,13 @@ unsafe fn fse_pack_sequences_leaf(
         *out_ptr = buf.truncate_to::<u8>();
         out_ptr = out_ptr.add(1);
 
-        out_ptr.offset_from_unsigned(out_start)
+        out_ptr.offset_from(out_start).unsigned_abs()
     }
 }
 
 /// Reverse FSE sequence packer directly from `&[SeqOp]`. For nonempty input, panics
 /// if sequence lengths, extra bit widths, or table logs exceed the Zstd limits.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn fse_pack_sequences_fast<A: Allocator>(
     raw_seqs: &[SeqOp],
     ll_lut: &[u32; 64],
@@ -1709,7 +1682,7 @@ pub fn fse_pack_sequences_fast<A: Allocator>(
     assert!(ml_lut.iter().all(|&p| ((p >> 8) & 0xff) <= 16));
     // The caller already encoded the last sequence in the scalar arguments. For
     // all others, LL and ML - 3 must each need at most 16 extra bits.
-    for seq in &raw_seqs[..n - 1] {
+    for seq in raw_seqs.iter().take(n - 1) {
         assert!(seq.lit_len < 131_072 && seq.match_len >= 3 && seq.match_len < 131_075);
     }
     let max_bytes = n

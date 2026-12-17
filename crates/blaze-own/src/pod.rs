@@ -188,7 +188,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &Self::wrap_slice(slice::from_ref(s))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: the transparent wrapper preserves layout and validity for the same borrow.
+        unsafe { &*(s as *const Inner).cast::<Self>() }
     }
 
     #[inline]
@@ -197,7 +199,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &Self::peel_slice(slice::from_ref(self))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: the transparent wrapper preserves layout and validity for the same borrow.
+        unsafe { &*(self as *const Self).cast::<Inner>() }
     }
 
     #[inline]
@@ -206,7 +210,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &mut Self::wrap_slice_mut(slice::from_mut(s))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: identical layout and validity in both directions preserve the exclusive borrow.
+        unsafe { &mut *(s as *mut Inner).cast::<Self>() }
     }
 
     #[inline]
@@ -215,7 +221,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &mut Self::peel_slice_mut(slice::from_mut(self))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: identical layout and validity in both directions preserve the exclusive borrow.
+        unsafe { &mut *(self as *mut Self).cast::<Inner>() }
     }
 
     #[inline]
@@ -393,7 +401,7 @@ fn pod_checked_ref<T: CheckedBitPattern>(bits: &T::Bits) -> Result<&T, CastError
     }
     // SAFETY: `bits` has identical size and alignment to `T` and `T::is_valid_bit_pattern(bits)`
     // returned `true`.
-    Ok(unsafe { &*ptr::from_ref(bits).cast::<T>() })
+    Ok(unsafe { &*(bits as *const T::Bits).cast::<T>() })
 }
 
 // -------------------------------------------------------------------------------------------------

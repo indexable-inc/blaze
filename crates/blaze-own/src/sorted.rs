@@ -51,7 +51,7 @@ pub(crate) fn range_of<K: Borrow<Q>, Q: Ord + ?Sized, V, R: RangeBounds<Q>>(
 /// The first index of `entries` whose key is not greater than the one before it: what makes
 /// them not strictly increasing.
 pub(crate) fn first_unsorted<K: Ord, V>(entries: &[(K, V)]) -> Option<NotSorted> {
-    entries.windows(2).position(|pair| pair[0].0 >= pair[1].0).map(|at| NotSorted { at: at + 1 })
+    entries.iter().zip(entries.iter().skip(1)).position(|(a, b)| a.0 >= b.0).map(|at| NotSorted { at: at + 1 })
 }
 
 /// A sorted map's entries by reference, in key order.

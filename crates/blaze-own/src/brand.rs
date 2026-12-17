@@ -503,10 +503,7 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     /// Clones of `items` in the arena, any `T`: the one path of [`Arena::put_slice_clone`] and
     /// `FrameBox::from_slice_clone_in`.
     pub(crate) fn try_place_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
-        let dst = self.try_block::<T>(items.len())?;
-        // SAFETY: the block is fresh (or zero bytes), sized and aligned for `items.len()` `T`s,
-        // live for `'a` (`Arena`'s point 2), and handed out here only.
-        Ok(unsafe { fill(dst, items.len(), |at| items[at].clone()) })
+        self.try_place_iter(items.iter().cloned())
     }
 
     /// The items of a known-length iterator in the arena, for `'a`, in order. A `T` that needs

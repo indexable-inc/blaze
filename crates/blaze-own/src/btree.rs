@@ -149,7 +149,8 @@ impl<K, V> Leaf<K, V> {
     #[inline]
     fn set_len(&mut self, len: usize) {
         debug_assert!(len <= CAPACITY);
-        self.len = u16::try_from(len).expect("B-tree node length fits in u16");
+        // A node has at most CAPACITY entries.
+        self.len = crate::blaze_int::Cast::<usize, u16>::narrow_or_stop(len);
     }
 
     #[inline]
@@ -166,7 +167,8 @@ impl<K, V> Leaf<K, V> {
     fn set_parent(&mut self, up: Node<K, V>, idx: usize) {
         debug_assert!(idx <= CAPACITY);
         self.parent = Some(up);
-        self.parent_idx = u16::try_from(idx).expect("B-tree edge index fits in u16");
+        // The final edge is numbered CAPACITY.
+        self.parent_idx = crate::blaze_int::Cast::<usize, u16>::narrow_or_stop(idx);
     }
 
     #[inline]
@@ -619,8 +621,12 @@ fn new_node<K, V, A: Allocator>(height: usize, alloc: &A) -> Result<Node<K, V>, 
 /// The caller must own a live node allocated by `alloc` with the layout for `height`,
 /// have moved or dropped its contents, and prevent further access to the node.
 unsafe fn free_node<K, V, A: Allocator>(node: Node<K, V>, height: usize, alloc: &A) {
+    let layout = match node_layout::<K, V>(height) {
+        Ok(layout) => layout,
+        Err(why) => fail(why),
+    };
     // SAFETY: `node` was allocated from `alloc` by `new_node` with `height`'s layout.
-    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height).expect("allocated B-tree node layout")) };
+    unsafe { alloc.deallocate(node.0.cast(), layout) };
     #[cfg(test)]
     plant::after_free();
 }
@@ -777,31 +783,27 @@ impl<'a, K, V> NodeRef<'a, K, V> {
     }
 
     /// The entry right after `gap`, climbing parent pointers as needed.
-    fn next_kv(self, idx: usize) -> At<K, V> {
+    fn next_kv(self, idx: usize) -> Option<At<K, V>> {
         let mut cur = self;
         let mut idx = idx;
         while idx == cur.leaf().len() {
-            let Some((up, at)) = cur.parent() else {
-                panic!("blaze_own::{WHAT}: an iteration passed the last entry: the keys' `Ord` is not a total order")
-            };
+            let (up, at) = cur.parent()?;
             cur = up;
             idx = at;
         }
-        At { node: cur.ptr, height: cur.height, idx }
+        Some(At { node: cur.ptr, height: cur.height, idx })
     }
 
     /// The entry right before `gap`, climbing parent pointers as needed.
-    fn prev_kv(self, idx: usize) -> At<K, V> {
+    fn prev_kv(self, idx: usize) -> Option<At<K, V>> {
         let mut cur = self;
         let mut idx = idx;
         while idx == 0 {
-            let Some((up, at)) = cur.parent() else {
-                panic!("blaze_own::{WHAT}: an iteration passed the first entry: the keys' `Ord` is not a total order")
-            };
+            let (up, at) = cur.parent()?;
             cur = up;
             idx = at;
         }
-        At { node: cur.ptr, height: cur.height, idx: idx - 1 }
+        Some(At { node: cur.ptr, height: cur.height, idx: idx - 1 })
     }
 
     /// The gap right after entry `idx` of `self`.
@@ -867,7 +869,7 @@ impl<'a, K, V> NodeRef<'a, K, V> {
             }
             let mut cur = *node;
             while cur.ptr != self.ptr {
-                let (up, edge) = cur.parent().expect("non-root B-tree node has a parent");
+                let (up, edge) = cur.parent()?;
                 if edge < up.leaf().len() {
                     return Some(up.child(edge + 1));
                 }
@@ -1075,7 +1077,7 @@ impl<'a, K, V> SpanRef<'a, K, V> {
         if self.front == self.back {
             return None;
         }
-        let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx);
+        let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx)?;
         let at_ref = self.at_ref(at);
         self.front = at_ref.gap_after(at.idx);
         Some(at_ref.leaf().key_val(at.idx))
@@ -1085,7 +1087,7 @@ impl<'a, K, V> SpanRef<'a, K, V> {
         if self.front == self.back {
             return None;
         }
-        let at = self.leaf_ref(self.back.leaf).prev_kv(self.back.idx);
+        let at = self.leaf_ref(self.back.leaf).prev_kv(self.back.idx)?;
         let at_ref = self.at_ref(at);
         self.back = at_ref.gap_before(at.idx);
         Some(at_ref.leaf().key_val(at.idx))
@@ -1113,9 +1115,7 @@ impl<'a, K, V> SpanMut<'a, K, V> {
         // SAFETY: `front != back` in a tree mutably borrowed for `'a`; raw field reads never alias `vals`.
         while idx == unsafe { node.raw_len() } {
             // SAFETY: every climbed node is live for `'a`.
-            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
-                panic!("blaze_own::{WHAT}: an iteration passed the last entry: the keys' `Ord` is not a total order")
-            };
+            let (up, at) = unsafe { node.raw_parent() }?;
             (node, idx, height) = (up, at, height + 1);
         }
         let at = At { node, height, idx };
@@ -1132,9 +1132,7 @@ impl<'a, K, V> SpanMut<'a, K, V> {
         let (mut node, mut idx, mut height) = (self.back.leaf, self.back.idx, 0);
         while idx == 0 {
             // SAFETY: `front != back` in a tree mutably borrowed for `'a`; raw field reads never alias `vals`.
-            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
-                panic!("blaze_own::{WHAT}: an iteration passed the first entry: the keys' `Ord` is not a total order")
-            };
+            let (up, at) = unsafe { node.raw_parent() }?;
             (node, idx, height) = (up, at, height + 1);
         }
         let at = At { node, height, idx: idx - 1 };
@@ -1155,7 +1153,9 @@ struct Spares<'a, K, V, A: Allocator> {
 impl<'a, K, V, A: Allocator> Spares<'a, K, V, A> {
     /// A leaf (when `leaf`) and `internals` internal nodes, or none and why.
     fn make(leaf: bool, internals: usize, alloc: &'a A) -> Result<Self, AllocFailure> {
-        assert!(internals <= MOST_NODES, "blaze_own::{WHAT}: a tree taller than {MOST_HEIGHT}");
+        if internals > MOST_NODES {
+            return Err(AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: internals });
+        }
         let mut made = Spares { leaf: None, internals: FixedVec::new(), alloc };
         if leaf {
             made.leaf = Some(OwnedNode::new(0, alloc)?);
@@ -1257,10 +1257,9 @@ fn clone_tree<K, V, K2, V2, B: Allocator>(
     let mut cur_src = root;
     loop {
         while cur_src.height > 0 {
-            assert!(
-                stack.push(Frame { src: cur_src, state: FrameState::First }).is_ok(),
-                "blaze_own::{WHAT}: a tree taller than {MOST_HEIGHT}"
-            );
+            stack
+                .push(Frame { src: cur_src, state: FrameState::First })
+                .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: MOST_NODES, additional: 1 })?;
             cur_src = cur_src.child(0);
         }
         let src_leaf = cur_src.leaf();
@@ -1316,13 +1315,9 @@ fn clone_tree<K, V, K2, V2, B: Allocator>(
             if next_i < src_leaf.len() {
                 let (src_k, src_v) = src_leaf.key_val(next_i);
                 let pending = copy(src_k, src_v)?;
-                assert!(
-                    stack.push(Frame {
-                        src: frame.src,
-                        state: FrameState::Child { dst, next_i, pending },
-                    }).is_ok(),
-                    "blaze_own::{WHAT}: a tree taller than {MOST_HEIGHT}"
-                );
+                stack
+                    .push(Frame { src: frame.src, state: FrameState::Child { dst, next_i, pending } })
+                    .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: MOST_NODES, additional: 1 })?;
                 cur_src = frame.src.child(next_i + 1);
                 break;
             }
@@ -1850,7 +1845,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let mut after = self.len;
         while after > 0 {
             after -= 1;
-            let at = self.node_ref(gap.leaf, 0).next_kv(gap.idx);
+            let Some(at) = self.node_ref(gap.leaf, 0).next_kv(gap.idx) else { break };
             let (k, v) = self.node_mut(at.node, at.height).into_leaf_mut().entry_mut(at.idx);
             if keep(k, v) {
                 gap = self.node_ref(at.node, at.height).gap_after(at.idx);
@@ -1892,8 +1887,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let mut cur = root;
         loop {
             let i = cur.leaf().count_below(key, false);
-            let pushed = cuts.push(i).is_ok();
-            debug_assert!(pushed, "a tree is at most {MOST_HEIGHT} high");
+            cuts.push(i).map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: MOST_NODES, additional: 1 })?;
             if cur.height == 0 {
                 break;
             }
@@ -1937,8 +1931,8 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         // Splitting off successive small prefixes must not rescan the entire suffix.
         // Both trees still have their cut spine, even when one has no entries.
         let moved = {
-            let mut left_nodes = self.root_ref().expect("left cut root").node_lengths();
-            let mut right_nodes = right.root_ref().expect("right cut root").node_lengths();
+            let mut left_nodes = self.root_ref().into_iter().flat_map(NodeRef::node_lengths);
+            let mut right_nodes = right.root_ref().into_iter().flat_map(NodeRef::node_lengths);
             let (mut left_len, mut right_len) = (0, 0);
             loop {
                 let Some(l) = left_nodes.next() else { break self.len - left_len };

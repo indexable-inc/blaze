@@ -217,7 +217,7 @@ impl<'id, T> GhostCell<'id, T> {
         let mut addresses = cells.map(|cell| cell as *const Self as usize);
         addresses.sort_unstable();
         let width = size_of::<T>().max(1);
-        if addresses.windows(2).any(|pair| pair[1] - pair[0] < width) {
+        if addresses.iter().zip(addresses.iter().skip(1)).any(|(&a, &b)| b - a < width) {
             return None;
         }
 

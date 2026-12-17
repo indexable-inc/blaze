@@ -247,12 +247,12 @@ impl<'id, T> Perm<'id, T> {
         }
         if first < second {
             self.split_disjoint(cells, second, |left, lp, right, rp| {
-                f(&left[first], lp, &right[0], rp)
-            })
+                Some(f(left.get(first)?, lp, right.first()?, rp))
+            })?
         } else {
             self.split_disjoint(cells, first, |left, lp, right, rp| {
-                f(&right[0], rp, &left[second], lp)
-            })
+                Some(f(right.first()?, rp, left.get(second)?, lp))
+            })?
         }
     }
 }

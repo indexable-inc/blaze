@@ -290,7 +290,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// bounds once up front, then executes inline. On any non-[`SeqLeafResult::Done`] outcome,
     /// `self.len` is left unchanged.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub fn exec_seq_leaf_checked(
         &mut self,
         literals: &[u8],
@@ -707,7 +706,7 @@ impl<'a> RevBitCursor<'a> {
             })
         } else {
             let mut buf = [0u8; 8];
-            buf[..n].copy_from_slice(bytes);
+            buf.get_mut(..n)?.copy_from_slice(bytes);
             let unused_high = (8 - n).truncate_to::<u32>();
             Some(Self {
                 bytes,
@@ -1163,7 +1162,8 @@ macro_rules! write_varint {
                 break;
             }
         }
-        $buf.try_extend_from_slice(&tmp[..n])
+        let bytes = tmp.get(..n).ok_or_else(|| $buf.full(n))?;
+        $buf.try_extend_from_slice(bytes)
     }};
 }
 
@@ -1233,22 +1233,21 @@ impl<'a> ScratchBuf<'a> {
     #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or(&[])
     }
 
     /// Mutably borrows the written prefix `&mut buf[..len]`.
     #[inline(always)]
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.pos]
+        self.buf.get_mut(..self.pos).unwrap_or(&mut [])
     }
 
     /// Consumes the cursor and returns the written slice `&'a [u8]`.
     #[inline(always)]
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        let Self { buf, pos } = self;
-        &buf[..pos]
+        self.finish_mut()
     }
 
     /// Consumes the cursor and returns the written mutable slice `&'a mut [u8]`.
@@ -1256,7 +1255,7 @@ impl<'a> ScratchBuf<'a> {
     #[must_use]
     pub fn finish_mut(self) -> &'a mut [u8] {
         let Self { buf, pos } = self;
-        &mut buf[..pos]
+        buf.get_mut(..pos).unwrap_or(&mut [])
     }
 
     #[inline(always)]
@@ -1401,8 +1400,11 @@ pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> 
         if diff != 0 {
             return len + (diff.trailing_zeros() >> 3).widen_to::<usize>();
         }
-        pa = &pa[8..];
-        pb = &pb[8..];
+        let (Some(next_a), Some(next_b)) = (pa.get(8..), pb.get(8..)) else {
+            break;
+        };
+        pa = next_a;
+        pb = next_b;
         len += 8;
     }
     for (&ba, &bb) in pa.iter().zip(pb.iter()) {

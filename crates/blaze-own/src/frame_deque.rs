@@ -119,18 +119,17 @@ impl<'a, T> FrameDeque<'a, T> {
     fn try_grow_to(&mut self, arena: &Arena<'a>, wanted: usize) -> Result<(), AllocFailure> {
         let overflow =
             AllocFailure::CapacityOverflow { what: type_name::<T>(), len: self.len(), additional: wanted - self.len() };
-        if wanted > MAX_CAP as usize {
+        let wanted = u32::try_from(wanted).map_err(|_| overflow)?;
+        if wanted > MAX_CAP {
             return Err(overflow);
         }
-        let new_cap = (wanted as u32).max(MIN_CAP).next_power_of_two();
+        let new_cap = wanted.max(MIN_CAP).next_power_of_two();
         let layout = Layout::array::<T>(new_cap as usize).map_err(|_| overflow)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
         // The newest block of the arena grows where it lies (`Arena`'s point 1); then only the
         // wrapped part of the ring moves, to just past the old room.
         if self.cap > 0 && size_of::<T>() > 0 {
-            // SAFETY: `Layout::array::<T>(cap)` succeeded when the block was made (the
-            // invariant), and `cap` has not changed since.
-            let old = unsafe { Layout::array::<T>(self.cap as usize).unwrap_unchecked() };
+            let old = Layout::array::<T>(self.capacity()).map_err(|_| overflow)?;
             // SAFETY: `old` is this ring's block (the invariant), of more than zero bytes, from
             // an arena live for `'a`, owned by `&mut self`; `layout` is an array of the same
             // `T`, so the same alignment, of `new_cap > cap` slots.
@@ -334,21 +333,23 @@ impl<'a, T> FrameDeque<'a, T> {
     /// The `i`-th value from the front.
     #[inline]
     pub fn get(&self, i: usize) -> Option<&T> {
-        if i >= self.len() {
+        let Ok(i) = u32::try_from(i) else { return None };
+        if i >= self.len {
             return None;
         }
         // SAFETY: `i < len`: a live slot, borrowed with `self`.
-        Some(unsafe { &*self.slot(i as u32) })
+        Some(unsafe { &*self.slot(i) })
     }
 
     /// The `i`-th value from the front, to change.
     #[inline]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
-        if i >= self.len() {
+        let Ok(i) = u32::try_from(i) else { return None };
+        if i >= self.len {
             return None;
         }
         // SAFETY: `i < len`: a live slot, borrowed alone with `&mut self`.
-        Some(unsafe { &mut *self.slot(i as u32) })
+        Some(unsafe { &mut *self.slot(i) })
     }
 
     #[inline]

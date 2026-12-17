@@ -516,7 +516,7 @@ impl<A: Allocator> Counting<A> {
 
     /// Calls `each` with every live block's address and layout, in table order.
     pub fn live_blocks(&self, mut each: impl FnMut(usize, Layout)) {
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             let addr = slot.addr.load(Acquire);
             if addr > CLAIMED {
                 let (size, align) = (slot.size.load(Relaxed), slot.align.load(Relaxed));
@@ -535,7 +535,7 @@ impl<A: Allocator> Counting<A> {
             return Ok(());
         }
         let mut first = [None; 4];
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             if slot.addr.load(Acquire) <= CLAIMED {
                 continue;
             }
@@ -620,7 +620,7 @@ impl<A: Allocator> Counting<A> {
         if addr <= CLAIMED {
             return None;
         }
-        for slot in &self.slots[..self.high.load(Acquire)] {
+        for slot in self.slots.iter().take(self.high.load(Acquire)) {
             // Acquire: pairs with `publish`'s release store, so the fields read are the block's.
             if slot.addr.compare_exchange(addr, CLAIMED, Acquire, Relaxed).is_err() {
                 continue;

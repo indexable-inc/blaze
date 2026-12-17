@@ -83,13 +83,14 @@ impl ArchetypeHandle {
         if row > MAX_ROWS_PER_VARIANT {
             return None;
         }
-        Some(Self(((tag as u32) << 24) | row))
+        Some(Self((crate::blaze_int::Cast::<u8, u32>::widen(tag) << 24) | row))
     }
 
     /// Returns the 8-bit variant discriminant.
     #[inline]
     pub const fn tag(self) -> u8 {
-        (self.0 >> 24) as u8
+        let [tag, ..] = self.0.to_be_bytes();
+        tag
     }
 
     /// Returns the 24-bit dense row index within the variant's column.
@@ -213,7 +214,6 @@ macro_rules! archetypal {
         #[doc = concat!("Borrowed reference view of one element in `", stringify!($Store), "`.")]
         #[derive(Clone, Copy)]
         $(#[$ref_meta])*
-        #[allow(dead_code)]
         $vis enum $Ref<'a> {
             $($(
                 $(#[$umeta])*
@@ -244,29 +244,26 @@ macro_rules! archetypal {
         }
 
         $(#[$store_meta])*
-        #[allow(non_snake_case)]
         $vis struct $Store<A: $crate::archetypal::Allocator> {
-            $($( $UVariant: u32, )*)?
-            $($( $TVariant: $crate::Vec<$tty, A>, )*)?
-            $($( $SVariant: $crate::Vec<$SVariant, A>, )*)?
+            $($( $uget: u32, )*)?
+            $($( $tslice: $crate::Vec<$tty, A>, )*)?
+            $($( $sslice: $crate::Vec<$SVariant, A>, )*)?
             _alloc: $crate::archetypal::PhantomData<A>,
         }
 
-        #[allow(dead_code, non_snake_case)]
         impl<A: $crate::archetypal::Allocator + Clone> $Store<A> {
             #[inline]
             $vis fn new_in(alloc: A) -> Self {
                 let _ = &alloc;
                 Self {
-                    $($( $UVariant: 0, )*)?
-                    $($( $TVariant: $crate::Vec::new_in(alloc.clone()), )*)?
-                    $($( $SVariant: $crate::Vec::new_in(alloc.clone()), )*)?
+                    $($( $uget: 0, )*)?
+                    $($( $tslice: $crate::Vec::new_in(alloc.clone()), )*)?
+                    $($( $sslice: $crate::Vec::new_in(alloc.clone()), )*)?
                     _alloc: $crate::archetypal::PhantomData,
                 }
             }
         }
 
-        #[allow(dead_code, non_snake_case)]
         impl<A: $crate::archetypal::Allocator> $Store<A> {
             #[inline]
             fn __blaze_archetypal_handle(
@@ -290,9 +287,9 @@ macro_rules! archetypal {
             #[inline]
             $vis fn len(&self) -> usize {
                 0usize
-                    $($( .checked_add(self.$UVariant as usize).expect("archetypal length overflow") )*)?
-                    $($( .checked_add(self.$TVariant.len()).expect("archetypal length overflow") )*)?
-                    $($( .checked_add(self.$SVariant.len()).expect("archetypal length overflow") )*)?
+                    $($( .saturating_add(self.$uget as usize) )*)?
+                    $($( .saturating_add(self.$tslice.len()) )*)?
+                    $($( .saturating_add(self.$sslice.len()) )*)?
             }
 
             #[inline]
@@ -302,26 +299,26 @@ macro_rules! archetypal {
 
             #[inline]
             $vis fn clear(&mut self) {
-                $($( self.$UVariant = 0; )*)?
-                $($( self.$TVariant.clear(); )*)?
-                $($( self.$SVariant.clear(); )*)?
+                $($( self.$uget = 0; )*)?
+                $($( self.$tslice.clear(); )*)?
+                $($( self.$sslice.clear(); )*)?
             }
 
             #[inline]
             $vis fn get(&self, h: $crate::archetypal::ArchetypeHandle) -> Option<$Ref<'_>> {
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) } {
-                        return (h.row() < self.$UVariant).then_some($Ref::$UVariant);
+                        return (h.row() < self.$uget).then_some($Ref::$UVariant);
                     }
                 )*)?
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) } {
-                        return self.$TVariant.get(h.row() as usize).map($Ref::$TVariant);
+                        return self.$tslice.get(h.row() as usize).map($Ref::$TVariant);
                     }
                 )*)?
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) } {
-                        return self.$SVariant.get(h.row() as usize).map($Ref::$SVariant);
+                        return self.$sslice.get(h.row() as usize).map($Ref::$SVariant);
                     }
                 )*)?
                 None
@@ -330,13 +327,13 @@ macro_rules! archetypal {
             $($(
                 #[inline]
                 $vis fn $upush(&mut self) -> $crate::archetypal::ArchetypeHandle {
-                    let row = self.$UVariant as usize;
+                    let row = self.$uget as usize;
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) },
                         row,
                         stringify!($UVariant),
                     );
-                    self.$UVariant += 1;
+                    self.$uget += 1;
                     handle
                 }
 
@@ -345,13 +342,13 @@ macro_rules! archetypal {
                     if h.tag() != const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) } {
                         return None;
                     }
-                    (h.row() < self.$UVariant).then_some(())
+                    (h.row() < self.$uget).then_some(())
                 }
 
                 $(
                     #[inline]
                     $vis fn $ucount(&self) -> u32 {
-                        self.$UVariant
+                        self.$uget
                     }
                 )?
             )*)?
@@ -359,13 +356,13 @@ macro_rules! archetypal {
             $($(
                 #[inline]
                 $vis fn $tpush(&mut self, value: $tty) -> $crate::archetypal::ArchetypeHandle {
-                    let row = self.$TVariant.len();
+                    let row = self.$tslice.len();
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) },
                         row,
                         stringify!($TVariant),
                     );
-                    self.$TVariant.push(value);
+                    self.$tslice.push(value);
                     handle
                 }
 
@@ -374,30 +371,30 @@ macro_rules! archetypal {
                     if h.tag() != const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) } {
                         return None;
                     }
-                    self.$TVariant.get(h.row() as usize)
+                    self.$tslice.get(h.row() as usize)
                 }
 
                 #[inline]
                 $vis fn $tslice(&self) -> &[$tty] {
-                    self.$TVariant.as_slice()
+                    self.$tslice.as_slice()
                 }
 
                 #[inline]
                 $vis fn $tslice_mut(&mut self) -> &mut [$tty] {
-                    self.$TVariant.as_mut_slice()
+                    self.$tslice.as_mut_slice()
                 }
             )*)?
 
             $($(
                 #[inline]
                 $vis fn $spush(&mut self, $( $sfield: $sfty ),*) -> $crate::archetypal::ArchetypeHandle {
-                    let row = self.$SVariant.len();
+                    let row = self.$sslice.len();
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) },
                         row,
                         stringify!($SVariant),
                     );
-                    self.$SVariant.push($SVariant { $( $sfield ),* });
+                    self.$sslice.push($SVariant { $( $sfield ),* });
                     handle
                 }
 
@@ -406,17 +403,17 @@ macro_rules! archetypal {
                     if h.tag() != const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) } {
                         return None;
                     }
-                    self.$SVariant.get(h.row() as usize)
+                    self.$sslice.get(h.row() as usize)
                 }
 
                 #[inline]
                 $vis fn $sslice(&self) -> &[$SVariant] {
-                    self.$SVariant.as_slice()
+                    self.$sslice.as_slice()
                 }
 
                 #[inline]
                 $vis fn $sslice_mut(&mut self) -> &mut [$SVariant] {
-                    self.$SVariant.as_mut_slice()
+                    self.$sslice.as_mut_slice()
                 }
             )*)?
         }

@@ -94,14 +94,18 @@ impl<'id, T> UnmanagedLists<'id, T> {
     /// All elements concatenated in row order.
     #[inline]
     pub fn items(&self) -> &[T] {
-        &self.items[..self.items_len()]
+        let len = self.items_len();
+        self.items.as_slice().get(..len)
+            .unwrap_or_else(|| out_of_bounds("UnmanagedLists::items", len, self.items.len()))
     }
 
     /// Mutable view of all elements concatenated in row order (row boundaries stay fixed).
     #[inline]
     pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
         let len = self.items_len();
-        &mut self.items[..len]
+        let total = self.items.len();
+        self.items.as_mut_slice().get_mut(..len)
+            .unwrap_or_else(|| out_of_bounds("UnmanagedLists::items_mut", len, total))
     }
 
     /// Exclusive `u32` end offsets of each row inside [`UnmanagedLists::items`].
@@ -112,7 +116,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
 
     #[inline]
     fn start(&self, row: usize) -> usize {
-        if row == 0 { 0 } else { self.ends[row - 1] as usize }
+        self.ends.get(..row).and_then(|ends| ends.last()).map_or(0, |&end| end as usize)
     }
 
     fn discard_unfinished_row(&mut self) {
@@ -124,7 +128,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
         let end = *self.ends.get(row)? as usize;
-        Some(&self.items[self.start(row)..end])
+        self.items.as_slice().get(self.start(row)..end)
     }
 
     /// Mutable view of row `row`'s elements, or `None` if `row >= self.len()`.
@@ -132,7 +136,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
     pub fn get_mut(#[blaze::consumes] &mut self, row: usize) -> Option<&mut [T]> {
         let end = *self.ends.get(row)? as usize;
         let start = self.start(row);
-        Some(&mut self.items[start..end])
+        self.items.as_mut_slice().get_mut(start..end)
     }
 
     /// Row `row`'s elements.
@@ -157,12 +161,11 @@ impl<'id, T> UnmanagedLists<'id, T> {
     #[track_caller]
     #[inline]
     pub fn row_mut(#[blaze::consumes] &mut self, row: usize) -> &mut [T] {
-        if row >= self.len() {
-            out_of_bounds("UnmanagedLists::row_mut", row, self.len());
+        let len = self.len();
+        match self.get_mut(row) {
+            Some(items) => items,
+            None => out_of_bounds("UnmanagedLists::row_mut", row, len),
         }
-        let start = self.start(row);
-        let end = self.ends[row] as usize;
-        &mut self.items[start..end]
     }
 
     /// Appends a row cloned from `slice`, returning its row index; leaves `self` unchanged on
@@ -352,7 +355,9 @@ impl<'a, 'id, T, A: Allocator> UnmanagedOpenRow<'a, 'id, T, A> {
     /// Elements pushed into this open row so far.
     #[inline]
     pub fn items(&self) -> &[T] {
-        &self.lists.items[self.lists.start(self.index())..]
+        let start = self.lists.items_len();
+        self.lists.items.as_slice().get(start..)
+            .unwrap_or_else(|| out_of_bounds("UnmanagedOpenRow::items", start, self.lists.items.len()))
     }
 
     /// Appends one element to the open row, returning the element on allocation/overflow failure.
@@ -387,10 +392,9 @@ impl<'a, 'id, T, A: Allocator> UnmanagedOpenRow<'a, 'id, T, A> {
 
 impl<T, A: Allocator> Drop for UnmanagedOpenRow<'_, '_, T, A> {
     fn drop(&mut self) {
-        let end = u32::try_from(self.lists.items.len()).expect("UnmanagedLists length is stored in u32");
-        if self.lists.ends.try_push(self.alloc, end).is_err() {
-            unreachable!("UnmanagedLists: end room was reserved when opening row");
-        }
+        // The item vector uses a u32 length and opening the row reserved one end.
+        let end = end_of(self.lists.items.len(), 0).unwrap_or_else(|failure| fail_in(failure, self.alloc.alloc()));
+        self.lists.ends.push(self.alloc, end);
     }
 }
 

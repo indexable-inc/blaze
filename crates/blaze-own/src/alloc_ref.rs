@@ -444,17 +444,11 @@ impl<'a> Alloc<'a> {
 // allocator: `Heap` (the process's heap as a capability, D102: stays, `Heap::process()` is the
 // program's entry) and `Alloc::global()`, `SharedAlloc::global()`, `Vec::into_global`,
 // `Erased<Global>::adopt` (D170: they go; about 2,000 calls in 430 files, most of them tests,
-// counted by tools/ratchets/alloc-global.txt). Nothing else of this crate names `std`'s heap.
+// counted by tools/ratchets/alloc-global.txt).
 #[cfg(any(test, feature = "std"))]
-#[allow(blaze::std_use, reason = "the `std` feature's bridge to Rust's heap alone (above)")]
 mod global {
-    // The bridge's own `std` (the root names it for tests alone).
-    extern crate std;
-
-    use self::std::alloc::Global;
-
     use super::{Alloc, Erased, SharedAlloc};
-    use crate::Vec;
+    use crate::{Vec, host::Global};
 
     /// The global allocator, erased once for the whole program.
     static GLOBAL: Erased<Global> = Erased::new(Global);

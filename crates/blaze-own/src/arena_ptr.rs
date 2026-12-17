@@ -231,9 +231,10 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
     /// Zero-capacity buffers and ZSTs use aligned dangling pointers without decoding a slot.
     #[inline(always)]
     unsafe fn ptr_from_slot<T>(&self, off: NonZeroU32, count: usize) -> NonNull<T> {
-        let byte_off = (off.get() as usize).checked_mul(SLOT_ALIGN).expect("arena offset overflow");
-        let available = self.top.get().checked_sub(byte_off).expect("slot outside arena");
-        assert!(count <= available / size_of::<T>().max(1), "slot extends past arena");
+        // An overflowing or out-of-slab offset leaves zero available bytes.
+        let byte_off = (off.get() as usize).saturating_mul(SLOT_ALIGN);
+        let available = self.top.get().saturating_sub(byte_off);
+        assert!(count > 0 && count <= available / size_of::<T>().max(1), "slot extends past arena");
         assert!(align_of::<T>() <= SLAB_ALIGN && byte_off % align_of::<T>() == 0, "misaligned arena slot");
         // SAFETY: `byte_off < self.cap`, so `self.base.add(byte_off)` is in-bounds of the slab
         // allocated by `self` and properly aligned for `T`.

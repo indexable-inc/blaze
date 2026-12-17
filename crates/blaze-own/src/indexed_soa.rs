@@ -488,11 +488,12 @@ impl<'id> BrandedLen<'id> {
         let len = col.bit_col_len();
         let words = col.bit_col_words();
         let needed = crate::raw::groups_for(self.0, 64);
-        if len == self.0 && words.len() >= needed {
-            Ok(BrandedBitCol { words: &words[..needed], len: self.0, _brand: PhantomData })
-        } else {
-            Err(LenMismatch { expected: self.0, actual: len })
+        let mismatch = LenMismatch { expected: self.0, actual: len };
+        if len != self.0 {
+            return Err(mismatch);
         }
+        let words = words.get(..needed).ok_or(mismatch)?;
+        Ok(BrandedBitCol { words, len: self.0, _brand: PhantomData })
     }
 
     /// Verifies `col.len() == self.len()` **once** and returns an allocator-free bounds-check-free
@@ -507,11 +508,12 @@ impl<'id> BrandedLen<'id> {
         let len = col.bit_col_len();
         let words = col.bit_col_words_mut();
         let needed = crate::raw::groups_for(self.0, 64);
-        if len == self.0 && words.len() >= needed {
-            Ok(BrandedBitColMut { words: &mut words[..needed], len: self.0, _brand: PhantomData })
-        } else {
-            Err(LenMismatch { expected: self.0, actual: len })
+        let mismatch = LenMismatch { expected: self.0, actual: len };
+        if len != self.0 {
+            return Err(mismatch);
         }
+        let words = words.get_mut(..needed).ok_or(mismatch)?;
+        Ok(BrandedBitColMut { words, len: self.0, _brand: PhantomData })
     }
 }
 

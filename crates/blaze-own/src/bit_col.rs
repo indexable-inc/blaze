@@ -35,19 +35,20 @@ fn bit_get_in(words: &[u64], len: usize, i: usize) -> Option<bool> {
     if i >= len {
         return None;
     }
-    Some(((words[i >> 6] >> (i & 63)) & 1) != 0)
+    Some(((*words.get(i >> 6)? >> (i & 63)) & 1) != 0)
 }
 
 #[track_caller]
 #[inline]
 fn bit_set_in(words: &mut [u64], len: usize, i: usize, val: bool, who: &'static str) {
     assert!(i < len, "{who}::set: index {i} out of bounds for len {len}");
-    let word = &mut words[i >> 6];
-    let mask = 1u64 << (i & 63);
-    if val {
-        *word |= mask;
-    } else {
-        *word &= !mask;
+    if let Some(word) = words.get_mut(i >> 6) {
+        let mask = 1u64 << (i & 63);
+        if val {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
     }
 }
 
@@ -59,9 +60,9 @@ pub(crate) const fn tail_mask(len: usize) -> u64 {
 
 #[inline]
 pub(crate) fn masked_words(words: &[u64], len: usize) -> impl Iterator<Item = u64> + '_ {
-    let (full, partial) = words.split_at(len / 64);
-    let tail = (len & 63 != 0).then(|| partial[0] & tail_mask(len));
-    full.iter().copied().chain(tail)
+    let full = len / 64;
+    let tail = words.get(full).filter(|_| len & 63 != 0).map(|word| word & tail_mask(len));
+    words.iter().take(full).copied().chain(tail)
 }
 
 #[inline]
@@ -110,10 +111,7 @@ impl Iterator for OnesIter<'_> {
     #[inline]
     fn next(&mut self) -> Option<usize> {
         while self.current == 0 {
-            if self.next_word >= self.words.len() {
-                return None;
-            }
-            self.current = self.words[self.next_word];
+            self.current = *self.words.get(self.next_word)?;
             self.next_word += 1;
             if self.next_word == self.words.len() {
                 self.current &= self.tail_mask;
@@ -268,11 +266,10 @@ macro_rules! impl_bit_col {
                 };
                 let len = self.len as usize;
                 let bit = len & 63;
-                if bit == 0 {
-                    self.words.try_push($arg, u64::from(val)).map_err(|r| r.why)?;
-                } else {
-                    let word = &mut self.words[len >> 6];
+                if let Some(word) = self.words.as_mut_slice().get_mut(len >> 6) {
                     *word = (*word & low_bits_mask(bit)) | (u64::from(val) << bit);
+                } else {
+                    self.words.try_push($arg, u64::from(val)).map_err(|r| r.why)?;
                 }
                 self.len = next_len;
                 Ok(())
@@ -294,20 +291,17 @@ macro_rules! impl_bit_col {
             #[blaze::cost(O(1))]
             #[inline]
             pub fn pop($($receiver)* &mut self) -> Option<bool> {
-                if self.len == 0 {
-                    return None;
-                }
-                self.len -= 1;
-                let idx = self.len as usize;
-                let word_idx = idx >> 6;
-                let bit = idx & 63;
+                let next_len = self.len.checked_sub(1)?;
+                let bit = next_len & 63;
                 let mask = 1u64 << bit;
-                let val = (self.words[word_idx] & mask) != 0;
+                let word = self.words.as_mut_slice().last_mut()?;
+                let val = (*word & mask) != 0;
                 if bit == 0 {
                     self.words.pop();
                 } else {
-                    self.words[word_idx] &= !mask;
+                    *word &= !mask;
                 }
+                self.len = next_len;
                 Some(val)
             }
 
@@ -338,10 +332,10 @@ macro_rules! impl_bit_col {
                 let new_words = crate::raw::groups_for(new_len, 64);
                 self.words.truncate(new_words);
                 let rem = new_len & 63;
-                if rem != 0 {
-                    self.words[new_words - 1] &= low_bits_mask(rem);
+                if let Some(word) = self.words.as_mut_slice().last_mut().filter(|_| rem != 0) {
+                    *word &= low_bits_mask(rem);
                 }
-                self.len = new_len as u32;
+                self.len = u32::try_from(new_len).unwrap_or(self.len);
             }
 
             #[blaze::cost(O(n), space = O(1))]
@@ -573,12 +567,12 @@ macro_rules! impl_small_tag_col {
                 };
                 let len = self.len as usize;
                 let lane = len & Self::INDEX_MASK;
-                if lane == 0 {
-                    self.words.try_push($arg, u64::from(tag)).map_err(|r| r.why)?;
+                let word_idx = len >> Self::SHIFT_PER_WORD;
+                if let Some(word) = self.words.as_mut_slice().get_mut(word_idx) {
+                    let shift = lane * BITS as usize;
+                    *word |= u64::from(tag) << shift;
                 } else {
-                    let word_idx = len >> Self::SHIFT_PER_WORD;
-                    let shift = (lane as u32) * BITS;
-                    self.words[word_idx] |= u64::from(tag) << shift;
+                    self.words.try_push($arg, u64::from(tag)).map_err(|r| r.why)?;
                 }
                 self.len = next_len;
                 Ok(())
@@ -601,20 +595,17 @@ macro_rules! impl_small_tag_col {
             #[inline]
             pub fn pop($($receiver)* &mut self) -> Option<u8> {
                 let () = Self::VALID_BITS;
-                if self.len == 0 {
-                    return None;
-                }
-                self.len -= 1;
-                let idx = self.len as usize;
-                let word_idx = idx >> Self::SHIFT_PER_WORD;
-                let lane = idx & Self::INDEX_MASK;
-                let shift = (lane as u32) * BITS;
-                let val = ((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8;
+                let next_len = self.len.checked_sub(1)?;
+                let lane = next_len as usize & Self::INDEX_MASK;
+                let shift = lane * BITS as usize;
+                let word = self.words.as_mut_slice().last_mut()?;
+                let [val, ..] = ((*word >> shift) & Self::TAG_MASK).to_le_bytes();
                 if lane == 0 {
                     self.words.pop();
                 } else {
-                    self.words[word_idx] &= !(Self::TAG_MASK << shift);
+                    *word &= !(Self::TAG_MASK << shift);
                 }
+                self.len = next_len;
                 Some(val)
             }
 
@@ -626,8 +617,10 @@ macro_rules! impl_small_tag_col {
                     return None;
                 }
                 let word_idx = i >> Self::SHIFT_PER_WORD;
-                let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
-                Some(((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8)
+                let shift = (i & Self::INDEX_MASK) * BITS as usize;
+                let word = *self.words.as_slice().get(word_idx)?;
+                let [val, ..] = ((word >> shift) & Self::TAG_MASK).to_le_bytes();
+                Some(val)
             }
 
             #[blaze::cost(O(1))]
@@ -652,9 +645,10 @@ macro_rules! impl_small_tag_col {
                     Self::MAX_TAG
                 );
                 let word_idx = i >> Self::SHIFT_PER_WORD;
-                let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
-                let word = &mut self.words[word_idx];
-                *word = (*word & !(Self::TAG_MASK << shift)) | (u64::from(tag) << shift);
+                let shift = (i & Self::INDEX_MASK) * BITS as usize;
+                if let Some(word) = self.words.as_mut_slice().get_mut(word_idx) {
+                    *word = (*word & !(Self::TAG_MASK << shift)) | (u64::from(tag) << shift);
+                }
             }
 
             #[inline]
@@ -672,11 +666,11 @@ macro_rules! impl_small_tag_col {
                 let new_words = crate::raw::groups_for(new_len, Self::TAGS_PER_WORD);
                 self.words.truncate(new_words);
                 let rem_lanes = new_len & Self::INDEX_MASK;
-                if rem_lanes != 0 {
+                if let Some(word) = self.words.as_mut_slice().last_mut().filter(|_| rem_lanes != 0) {
                     let rem_bits = rem_lanes * (BITS as usize);
-                    self.words[new_words - 1] &= low_bits_mask(rem_bits);
+                    *word &= low_bits_mask(rem_bits);
                 }
-                self.len = new_len as u32;
+                self.len = u32::try_from(new_len).unwrap_or(self.len);
             }
         }
 

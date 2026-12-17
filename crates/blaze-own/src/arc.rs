@@ -467,11 +467,10 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
     }
 }
 
-/// The offset of a value aligned to `align` in a block: the header's size rounded up to it, as
-/// `repr(C)` places the last field.
-fn value_offset(align: usize) -> usize {
-    let header = Layout::new::<Inner<()>>().size();
-    crate::raw::checked_align_up(header, align).expect("valid Arc header layout")
+/// Offset after a sized header for a value with a valid layout alignment.
+/// Both the header size and the padding are at most isize::MAX, so their sum fits.
+pub(crate) const fn header_offset(header: usize, align: usize) -> usize {
+    header + (header.wrapping_neg() & (align - 1))
 }
 
 /// The block of the value at `value`.
@@ -483,9 +482,10 @@ fn value_offset(align: usize) -> usize {
 unsafe fn value_block<T: ?Sized>(value: *const T) -> NonNull<Inner<T>> {
     // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
     let align = unsafe { Layout::for_value_raw(value) }.align();
-    // SAFETY: the block begins `value_offset(align)` bytes before its value, in one
+    let offset = header_offset(Layout::new::<Inner<()>>().size(), align);
+    // SAFETY: the block begins `offset` bytes before its value, in one
     // allocation; the metadata carries over.
-    let block = unsafe { value.byte_sub(value_offset(align)) } as *mut Inner<T>;
+    let block = unsafe { value.byte_sub(offset) } as *mut Inner<T>;
     // SAFETY: inside a block, so not null.
     unsafe { NonNull::new_unchecked(block) }
 }

@@ -18,7 +18,7 @@ use crate::{
     error::{AllocFailure, fail_in},
     soa::{
         CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Iter, col_start_in, dangling_for,
-        growth_capacity, layout_for, shift, starts_in,
+        growth_capacity, layout_for, scratch_layout, shift, starts_in,
     },
     vec::{Refused, out_of_bounds},
     Alloc, Erased, LinearGuard, cap::CompactVec,
@@ -28,9 +28,9 @@ use crate::{
 struct CompactRaw<'a, C: Columns> {
     len: &'a mut u32,
     cols: Cols,
-    read: usize,
-    write: usize,
-    total: usize,
+    read: u32,
+    write: u32,
+    total: u32,
     _rows: PhantomData<C>,
 }
 
@@ -39,9 +39,9 @@ impl<C: Columns> CompactRaw<'_, C> {
         let unseen = c.total - c.read;
         if unseen > 0 && c.read != c.write {
             // SAFETY: rows `read..total` hold values; `write..` below them are empty.
-            unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
+            unsafe { shift::<C>(c.cols, c.read as usize, c.write as usize, unseen as usize) };
         }
-        *c.len = (c.write + unseen) as u32;
+        *c.len = c.write + unseen;
     }
 }
 
@@ -117,6 +117,12 @@ impl<C: Columns> RawSoa<C> {
             return None;
         }
         layout_for::<C>(self.cap as usize)
+    }
+
+    pub(crate) fn checked_len(len: usize) -> Result<u32, AllocFailure> {
+        u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
+            what: type_name::<C>(), len: 0, additional: len,
+        })
     }
 
     fn plan_grow(&self, additional: usize, exact: bool) -> Result<(u32, Layout), AllocFailure> {
@@ -242,8 +248,10 @@ impl<C: Columns> RawSoa<C> {
             return Ok(());
         }
         // `target < self.capacity()`, so it fits in u32 and in the current slab.
-        let target_u32 = target as u32;
-        let new_layout = layout_for::<C>(target).expect("smaller SoA slab must fit the current layout");
+        let target_u32 = Self::checked_len(target)?;
+        let new_layout = layout_for::<C>(target).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<C>(), len: self.len(), additional: target - self.len(),
+        })?;
         // SAFETY: target is nonzero and at least len. The caller supplies the slab's allocator.
         unsafe { self.replace_slab(alloc, target_u32, new_layout) }
     }
@@ -322,7 +330,7 @@ impl<C: Columns> RawSoa<C> {
             if row != last {
                 C::read(cols, last).write(cols, row);
             }
-            self.len = last as u32;
+            self.len -= 1;
             taken
         }
     }
@@ -338,7 +346,7 @@ impl<C: Columns> RawSoa<C> {
         unsafe {
             let taken = C::read(cols, row);
             shift::<C>(cols, row + 1, row, len - row - 1);
-            self.len = (len - 1) as u32;
+            self.len -= 1;
             taken
         }
     }
@@ -362,12 +370,13 @@ impl<C: Columns> RawSoa<C> {
     }
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
+        let Ok(shorter) = u32::try_from(new_len) else { return };
         let old = self.len as usize;
-        if new_len >= old {
+        if shorter >= self.len {
             return;
         }
         // Update length first so a panicking drop leaves only the kept prefix counted.
-        self.len = new_len as u32;
+        self.len = shorter;
         // SAFETY: rows `new_len..old` held values no longer counted by `self.len`.
         unsafe { C::drop_rows(self.cols(), new_len, old) };
     }
@@ -424,25 +433,25 @@ impl<C: Columns> RawSoa<C> {
             return;
         }
         let cols = self.cols();
+        let total = self.len;
         self.len = 0;
         let compact = CompactRaw::<C> {
             len: &mut self.len,
             cols,
             read: 0,
             write: 0,
-            total: len,
+            total,
             _rows: PhantomData,
         };
         let mut at = DropGuard::new(compact, CompactRaw::finish);
-        while at.read < len {
-            let read = at.read;
+        for (read, &keep_row) in kept.iter().take(len).enumerate() {
             at.read += 1;
-            if !kept[read] {
+            if !keep_row {
                 // SAFETY: row `read` holds initialized values no longer counted, dropped once.
                 drop(unsafe { C::read(cols, read) });
                 continue;
             }
-            let write = at.write;
+            let write = at.write as usize;
             if read != write {
                 // SAFETY: row `read` holds initialized values; row `write < read` was emptied.
                 unsafe { shift::<C>(cols, read, write, 1) };
@@ -534,9 +543,10 @@ impl<C: Columns> crate::cap::Soa<C> {
             return Ok(());
         }
         self.try_reserve(new_len - cur)?;
+        let count = RawSoa::<C>::checked_len(new_len)?;
         // SAFETY: reserve ensured capacity for new_len rows. Copy columns cannot drop or panic.
         unsafe { C::fill(row, self.raw.cols(), cur, new_len) };
-        self.raw.len = new_len as u32;
+        self.raw.len = count;
         Ok(())
     }
 
@@ -591,10 +601,7 @@ impl<C: Columns> crate::cap::Soa<C> {
             order.push(row);
         }
         drop(keyed);
-        let bytes = C::MOST_SIZE * len;
-        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
-            unreachable!("no larger than the slab, whose layout was made")
-        };
+        let layout = scratch_layout::<C>(len);
         let Ok(scratch) = raw_alloc.allocate(layout) else {
             fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, raw_alloc);
         };
@@ -805,11 +812,12 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
     {
         let mut soa = Self::try_with_capacity_in(arena, len)?;
         if len != 0 {
+            let count = RawSoa::<C>::checked_len(len)?;
             let cols = soa.raw.cols();
             // SAFETY: `try_with_capacity_in(len)` ensured `cap >= len`; rows `0..len` are empty
             // and `C: Copy` has no drop glue and cannot panic.
             unsafe { C::fill(row, cols, 0, len) };
-            soa.raw.len = len as u32;
+            soa.raw.len = count;
         }
         Ok(soa)
     }
@@ -951,10 +959,11 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
             return Ok(());
         }
         self.try_reserve(arena, new_len - cur)?;
+        let count = RawSoa::<C>::checked_len(new_len)?;
         let cols = self.raw.cols();
         // SAFETY: `try_reserve` ensured `cap >= new_len`; `C: Copy` has no drop glue.
         unsafe { C::fill(row, cols, cur, new_len) };
-        self.raw.len = new_len as u32;
+        self.raw.len = count;
         Ok(())
     }
 
@@ -1054,10 +1063,7 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
                 order.push(row);
             }
             drop(keyed);
-            let bytes = C::MOST_SIZE * len;
-            let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
-                unreachable!("no larger than the slab, whose layout was made")
-            };
+            let layout = scratch_layout::<C>(len);
             let Ok(scratch) = arena.inner().allocate(layout) else {
                 fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, arena.inner());
             };
