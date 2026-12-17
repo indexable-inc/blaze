@@ -747,10 +747,11 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-typeck", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-typeck");
     CHECK(g1.has_workspace, "workspace root discovered");
-    CHECK(g1.node_count == 29u, "blaze-typeck closure has 29 crates");
+    CHECK(g1.node_count == 30u, "blaze-typeck closure has 30 crates");
     CHECK(verify_topo_invariant(&g1), "blaze-typeck topo order valid");
     CHECK(g1.external_dep_count == 0u, "blaze-typeck has zero external crates.io deps");
     CHECK(graph_contains_crate(&g1, "blaze-typeck"), "contains blaze-typeck");
+    CHECK(graph_contains_crate(&g1, "blaze-air"), "contains blaze-air");
     CHECK(graph_contains_crate(&g1, "blaze-flow"), "contains blaze-flow");
     CHECK(graph_contains_crate(&g1, "blaze-format"), "contains blaze-format");
     CHECK(graph_contains_crate(&g1, "blaze-lir"), "contains blaze-lir");

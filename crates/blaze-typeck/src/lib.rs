@@ -66,7 +66,7 @@ pub mod regions;
 pub mod region_facts;
 /// Compile-time `re"..."` DFA exhaustiveness/shadowing prover and single-pass multi-arm matcher.
 #[cfg(feature = "regex")]
-pub mod regex_dfa;
+pub use blaze_regex_dfa as regex_dfa;
 /// A kept check's read list asked again of today's world (read-addressed.md, "End state").
 mod replay;
 mod rules;
@@ -75,7 +75,7 @@ mod stalled;
 /// The impl chosen for each projection of a callee's signature at each call (impl-per-call).
 mod selected;
 mod ty;
-pub mod typed_body;
+pub use blaze_air as typed_body;
 mod world;
 /// ZIR body conversion and the caller's written-type adapter.
 pub mod zir;

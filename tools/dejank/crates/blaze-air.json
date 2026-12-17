@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-air",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Portable types, checked AIR bodies and Stage B record validation share one crate so consumers can read bodies without depending on the type checker."
+  },
+  "conclusions": [
+    "H235 moved typed_body and its unit tests from blaze-typeck into blaze-air.",
+    "blaze-typeck re-exports the crate as typed_body to preserve existing imports."
+  ]
+}
