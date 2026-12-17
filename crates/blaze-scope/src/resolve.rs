@@ -1314,11 +1314,6 @@ impl<'a> Names<'a> {
         crate::names::traits_exported_for::<&'a str, _>(self, target, caller, alloc)
     }
 
-    /// Temporary target-local view for blaze-bootstrap's module_traits.
-    pub fn traits_exported<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
-        self.traits_exported_for(module, module, alloc)
-    }
-
     /// A trait's or an impl's members on under its crate's cfg, in declaration order; `None`
     /// when `owner` is no trait or impl held.
     pub fn members(&self, owner: ItemKey) -> Option<&[Member<'a>]> {

@@ -1,5 +1,6 @@
-use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, replace_linear, take_option};
+pub use blaze_lib_features::GuardedString;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, take_option};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
@@ -74,6 +75,13 @@ pub(crate) fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, mu
 /// A capability vector that retains its teardown context across ordinary return boundaries.
 /// The fixed teardown policy needs no per-vector function pointer.
 pub struct GuardedVec<'a, T>(Vec<T>, Alloc<'a>);
+
+impl<'t, 'a> From<blaze_lib_features::FeatureNames<'t, 'a>> for GuardedVec<'a, &'t str> {
+    fn from(names: blaze_lib_features::FeatureNames<'t, 'a>) -> Self {
+        let (values, alloc) = names.into_parts();
+        Self(values, alloc)
+    }
+}
 
 const _: () = assert!(core::mem::size_of::<GuardedVec<'static, u8>>() <= 4 * core::mem::size_of::<usize>());
 
@@ -329,101 +337,6 @@ impl<'s, T> IntoIterator for &'s mut GuardedVec<'_, T> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
-    }
-}
-
-/// Owned text crossing ordinary Rust returns and formatting callbacks.
-pub struct GuardedString<'a>(String, Alloc<'a>);
-
-impl Drop for GuardedString<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        replace_linear(&mut self.0, String::new()).drop_with(self.1);
-    }
-}
-
-impl<'a> GuardedString<'a> {
-    #[inline]
-    pub(crate) fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
-        let text = with alloc = alloc { String::with_capacity(capacity) };
-        Self(text, alloc)
-    }
-
-    #[inline]
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
-        Self(String::new(), alloc)
-    }
-
-    #[inline]
-    pub fn from_str_in(s: &str, alloc: Alloc<'a>) -> Self {
-        let text = with alloc = alloc { String::from_str(s) };
-        Self(text, alloc)
-    }
-
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
-    #[inline]
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.truncate(0);
-    }
-
-    #[inline]
-    pub(crate) fn push(&mut self, ch: char) {
-        with alloc = self.1 { self.0.push(ch) }
-    }
-
-    #[inline]
-    pub fn push_str(&mut self, s: &str) {
-        with alloc = self.1 { self.0.push_str(s) }
-    }
-}
-
-impl Deref for GuardedString<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Write for GuardedString<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.push_str(s);
-        Ok(())
-    }
-}
-
-impl fmt::Debug for GuardedString<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
-impl fmt::Display for GuardedString<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.as_str(), f)
-    }
-}
-
-impl PartialEq for GuardedString<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for GuardedString<'_> {}
-
-impl Clone for GuardedString<'_> {
-    fn clone(&self) -> Self {
-        Self::from_str_in(self.as_str(), self.1)
     }
 }
 

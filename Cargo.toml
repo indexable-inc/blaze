@@ -189,6 +189,7 @@ memchr.opt-level = 3
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
 # them. `cargo check` does no codegen, so only a test build of an edited one of these pays for it.
 blaze-scope.opt-level = 3
+blaze-lib-features.opt-level = 3
 blaze-expand.opt-level = 3
 blaze-zir.opt-level = 3
 blaze-surface.opt-level = 3
@@ -436,6 +437,7 @@ blaze-launcher = { path = "crates/blaze-launcher" }
 blaze-lazy-demand = { path = "crates/blaze-lazy-demand" }
 blaze-leb128 = { path = "crates/blaze-leb128" }
 blaze-lex = { path = "crates/blaze-lex" }
+blaze-lib-features = { path = "crates/blaze-lib-features" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
