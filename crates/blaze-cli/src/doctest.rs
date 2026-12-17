@@ -16,6 +16,12 @@
 
 use core::fmt;
 
+use blaze_driver::doctest::{
+    contains_no_main_attr, contains_no_std_attr, is_closing_fence, parse_opening_fence,
+    scan_block_comment, skip_quoted_string, skip_ws_lines, snippet_returns_result,
+    split_crate_attrs, try_skip_char_literal, try_skip_raw_string,
+};
+pub(crate) use blaze_driver::doctest::{contains_fn_main, is_error_code_token, preprocess_hidden_lines};
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass};
 use blaze_ladder::{Covariant, format_covariant};
@@ -108,7 +114,7 @@ pub(crate) struct Doctest<'a> {
     pub(crate) raw_code: Guarded<'a, String>,
     /// Preprocessed Rust code (`# ` hidden lines unhidden, `##` unescaped).
     pub(crate) code: Guarded<'a, String>,
-    /// Whether the preprocessed code already defines `fn main` or `#![no_main]`.
+    /// Whether the preprocessed code defines an explicit `fn main` for the test to call.
     pub(crate) has_main: bool,
 }
 
@@ -345,7 +351,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
         // Skip char/byte literals (`'a'`, `'\''`, `b'x'`), without eating Rust lifetimes (`'a`).
         if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
             let start = if b == b'\'' { i } else { i + 1 };
-            if let Some((next_i, next_line)) = try_skip_char_literal(bytes, start, line) {
+            if let Some((next_i, next_line)) = try_skip_char_literal(source, start, line) {
                 i = next_i;
                 line = next_line;
                 continue;
@@ -357,27 +363,6 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
 
     flush(&mut cur, &mut blocks);
     blocks
-}
-
-fn scan_block_comment(bytes: &[u8], start: usize, mut line: u32) -> (usize, u32) {
-    let mut i = start + 2;
-    let mut depth = 1u32;
-    let len = bytes.len();
-    while i < len && depth > 0 {
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-        } else {
-            if bytes[i] == b'\n' {
-                line = line.saturating_add(1);
-            }
-            i += 1;
-        }
-    }
-    (i, line)
 }
 
 fn push_block_comment_lines<'a>(
@@ -476,15 +461,6 @@ fn try_parse_doc_attr<'a>(
     }
     i += 1;
     Some((inner, decoded, i, line))
-}
-
-fn skip_ws_lines(bytes: &[u8], i: &mut usize, line: &mut u32) {
-    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
-        if bytes[*i] == b'\n' {
-            *line = line.saturating_add(1);
-        }
-        *i += 1;
-    }
 }
 
 fn parse_raw_string_literal<'a>(
@@ -600,100 +576,6 @@ fn parse_quoted_string_literal<'a>(
     None
 }
 
-fn try_skip_raw_string(bytes: &[u8], start: usize, mut line: u32) -> Option<(usize, u32)> {
-    let len = bytes.len();
-    let r_pos = match *bytes.get(start)? {
-        b'r' => start,
-        b'b' | b'c' if start + 1 < len && bytes[start + 1] == b'r' => start + 1,
-        _ => return None,
-    };
-    // Ensure `r` is not in the middle of an identifier (e.g. `bar#`).
-    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-        return None;
-    }
-    let mut i = r_pos + 1;
-    let mut hashes = 0usize;
-    while i < len && bytes[i] == b'#' {
-        hashes += 1;
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    while i < len {
-        if bytes[i] == b'\n' {
-            line = line.saturating_add(1);
-        }
-        if bytes[i] == b'"' {
-            let mut h = 0usize;
-            while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
-                h += 1;
-            }
-            if h == hashes {
-                return Some((i + 1 + hashes, line));
-            }
-        }
-        i += 1;
-    }
-    Some((len, line))
-}
-
-fn skip_quoted_string(bytes: &[u8], start: usize, mut line: u32) -> (usize, u32) {
-    let mut i = start + 1;
-    let len = bytes.len();
-    while i < len {
-        match bytes[i] {
-            b'\\' => {
-                if i + 1 < len && bytes[i + 1] == b'\n' {
-                    line = line.saturating_add(1);
-                }
-                i = (i + 2).min(len);
-            }
-            b'"' => return (i + 1, line),
-            b'\n' => {
-                line = line.saturating_add(1);
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    (len, line)
-}
-
-fn try_skip_char_literal(bytes: &[u8], start: usize, line: u32) -> Option<(usize, u32)> {
-    let len = bytes.len();
-    if start + 2 >= len || bytes[start] != b'\'' {
-        return None;
-    }
-    if bytes[start + 1] == b'\\' {
-        // Escaped char literal like `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`.
-        let mut i = start + 2;
-        while i < len && i < start + 16 {
-            if bytes[i] == b'\n' {
-                return None;
-            }
-            if bytes[i] == b'\'' {
-                return Some((i + 1, line));
-            }
-            i += 1;
-        }
-        return None;
-    }
-    // Single UTF-8 scalar followed immediately by `'`.
-    let rest = core::str::from_utf8(&bytes[start + 1..]).ok()?;
-    let ch = rest.chars().next()?;
-    if ch == '\n' || ch == '\'' {
-        return None;
-    }
-    let close = start + 1 + ch.len_utf8();
-    if close < len && bytes[close] == b'\'' {
-        Some((close + 1, line))
-    } else {
-        None
-    }
-}
-
 /// Parsed attributes from a Markdown code fence info string.
 struct FenceAttrs<'a> {
     is_rust: bool,
@@ -759,11 +641,6 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
     FenceAttrs { is_rust, kind, ignore, edition }
 }
 
-pub(crate) fn is_error_code_token(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    bytes.len() == 5 && bytes[0] == b'E' && bytes[1..].iter().all(u8::is_ascii_digit)
-}
-
 /// Extracts fenced Rust code blocks from a single logical `DocBlock`.
 fn extract_fenced_blocks<'a>(
     file_path: &str,
@@ -820,7 +697,7 @@ fn extract_fenced_blocks<'a>(
                 continue;
             }
             let code = with alloc = alloc { preprocess_hidden_lines(raw_code.0.as_str()) };
-            let has_main = contains_fn_main(code.0.as_str()) || contains_no_main_attr(code.0.as_str());
+            let has_main = contains_fn_main(code.0.as_str());
             with alloc = alloc {
                 out.push(Doctest {
                     file: guard(String::from_str(file_path), alloc),
@@ -840,175 +717,13 @@ fn extract_fenced_blocks<'a>(
     }
 }
 
-fn parse_opening_fence(line: &str) -> Option<(u8, usize, &str)> {
-    let bytes = line.as_bytes();
-    let ch = *bytes.first()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let count = bytes.iter().take_while(|&&b| b == ch).count();
-    if count < 3 {
-        return None;
-    }
-    let info = &line[count..];
-    // Per CommonMark, a backtick fence info string cannot contain backticks.
-    if ch == b'`' && info.as_bytes().contains(&b'`') {
-        return None;
-    }
-    Some((ch, count, info))
-}
-
-fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
-    let stripped = line.trim_start_matches(' ');
-    if line.len() - stripped.len() > 3 {
-        return false;
-    }
-    let bytes = stripped.as_bytes();
-    let count = bytes.iter().take_while(|&&b| b == fence_char).count();
-    count >= min_len && stripped[count..].trim().is_empty()
-}
-
-/// Unhides `# ` (and bare `#`) lines and unescapes `##` -> `#`, while preserving `#![...]` and `#[...]`.
-pub(crate) fn preprocess_hidden_lines<'a>(raw: &str) -> Guarded<'a, String> using alloc: Alloc<'a> {
-    let mut out = guard(String::new(), alloc);
-    for (idx, line) in raw.split('\n').enumerate() {
-        if idx > 0 {
-            out.0.push('\n');
-        }
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if let Some(rest) = trimmed.strip_prefix("##") {
-            let indent = &line[..line.len() - trimmed.len()];
-            out.0.push_str(indent);
-            out.0.push('#');
-            out.0.push_str(rest);
-        } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            out.0.push_str(rest);
-        } else if trimmed == "#" {
-            // Bare `#` becomes an empty line.
-        } else {
-            out.0.push_str(line);
-        }
-    }
-    out
-}
-
-/// Returns `true` if `code` already defines a `fn main` (outside comments and string literals).
-pub(crate) fn contains_fn_main(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i = bytes[i..].iter().position(|&c| c == b'\n').map_or(len, |off| i + off + 1);
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let (next, _) = scan_block_comment(bytes, i, 1);
-            i = next;
-            continue;
-        }
-        if let Some((next, _)) = try_skip_raw_string(bytes, i, 1) {
-            i = next;
-            continue;
-        }
-        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
-            let start = if b == b'"' { i } else { i + 1 };
-            let (next, _) = skip_quoted_string(bytes, start, 1);
-            i = next;
-            continue;
-        }
-        if b == b'f'
-            && i + 2 <= len
-            && &bytes[i..i + 2] == b"fn"
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-            && i + 2 < len
-            && bytes[i + 2].is_ascii_whitespace()
-        {
-            let mut j = i + 2;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j + 4 <= len
-                && &bytes[j..j + 4] == b"main"
-                && (j + 4 == len || !(bytes[j + 4].is_ascii_alphanumeric() || bytes[j + 4] == b'_'))
-            {
-                let mut k = j + 4;
-                while k < len && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < len && (bytes[k] == b'(' || bytes[k] == b'<') {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_no_main_attr(code: &str) -> bool {
-    code.lines().any(|line| {
-        let t = line.trim();
-        t.starts_with("#![") && t.contains("no_main")
-    })
-}
-
-fn contains_no_std_attr(code: &str) -> bool {
-    code.lines().any(|line| {
-        let t = line.trim();
-        t.starts_with("#![") && t.contains("no_std")
-    })
-}
-
-/// Splits leading crate-level inner attributes (`#![...]`) from the remainder of `code`.
-fn split_crate_attrs<'a>(code: &str) -> (Guarded<'a, String>, Guarded<'a, String>) using alloc: Alloc<'a> {
-    let mut attrs = guard(String::new(), alloc);
-    let mut body = guard(String::new(), alloc);
-    let mut in_header = true;
-    for line in code.split('\n') {
-        let trimmed = line.trim();
-        if in_header && (trimmed.is_empty() || trimmed.starts_with("#![")) {
-            if trimmed.starts_with("#![") {
-                attrs.0.push_str(line);
-                attrs.0.push('\n');
-            }
-        } else {
-            in_header = false;
-            if !body.0.is_empty() {
-                body.0.push('\n');
-            }
-            body.0.push_str(line);
-        }
-    }
-    // Wrappers append the body verbatim. Even indentation after a newline
-    // can be part of a literal. Separate the following wrapper syntax once.
-    if !body.0.as_str().ends_with('\n') {
-        body.0.push('\n');
-    }
-    (attrs, body)
-}
-
-/// Heuristic for snippets without `fn main` that return `Ok(())` (so `?` works in doctests).
-fn snippet_returns_result(body: &str) -> bool {
-    let last_non_empty = body
-        .lines()
-        .rev()
-        .map(|line| line.trim())
-        .find(|l| !l.is_empty() && !l.starts_with("//"));
-    matches!(
-        last_non_empty,
-        Some(l) if l == "Ok(())" || l.starts_with("Ok::<") || l.starts_with("Result::Ok(())")
-    )
-}
-
 /// Wraps `doctest` into a complete standalone Rust `src/main.rs` suitable for `blaze check`
-/// (`compile_fail` and `no_run` doctests), automatically adding `fn main()` when absent.
+/// (`compile_fail` and `no_run` doctests), adding `fn main()` unless present or disabled.
 pub(crate) fn wrap_for_check<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> using alloc: Alloc<'a> {
     let (attrs, body) = split_crate_attrs(doctest.code.0.as_str());
     let mut out = guard(String::new(), alloc);
     out.0.push_str(attrs.0.as_str());
-    if doctest.has_main {
+    if doctest.has_main || contains_no_main_attr(attrs.0.as_str()) {
         out.0.push_str(body.0.as_str());
         return out;
     }
@@ -1031,7 +746,7 @@ pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> us
     let should_panic = matches!(doctest.kind, DoctestKind::ShouldPanic);
     let mut out = guard(String::new(), alloc);
     out.0.push_str(attrs.0.as_str());
-    if doctest.has_main {
+    if doctest.has_main && !contains_no_main_attr(attrs.0.as_str()) {
         out.0.push_str("mod __blaze_dt {\n");
         out.0.push_str("    #[allow(unused)]\n");
         out.0.push_str(body.0.as_str());
@@ -1614,15 +1329,31 @@ fn staged_case_id(
     hash.finish()
 }
 
-fn parent_of(outline: &blaze_zir::file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
-    // Outlines list enclosing entries first. Reverse order picks the innermost entry,
-    // including the method or field in an impl or struct, rather than its enclosing item.
-    outline.items().iter().rev()
-        .find(|item| bstd::int::idx(item.range.start) <= dt.source_at && dt.source_at < bstd::int::idx(item.range.end))
-        .map_or_else(
-            || (ContentId::of("blaze doctest crate doc source 1", source.as_bytes()), 0),
-            |item| (item.hash, bstd::int::idx(item.range.start)),
-        )
+/// Query in nondecreasing source order, as produced by `extract_file`. Outline rows
+/// are in source preorder, so the last still-open row is the innermost parent.
+fn doctest_parents(
+    outline: &blaze_zir::file_items::Outline<'_>,
+    source: &str,
+    alloc: Alloc<'_>,
+) -> impl FnMut(usize) -> (ContentId, usize) {
+    let mut items = outline.items().iter().peekable();
+    let mut active: Scratch<'_, &blaze_surface::Item> = with alloc = alloc { Scratch::new() };
+    let mut crate_hash = None;
+    move |at| {
+        while active.last().is_some_and(|item| bstd::int::idx(item.range.end) <= at) {
+            let _ = active.pop();
+        }
+        while let Some(item) = items.next_if(|item| bstd::int::idx(item.range.start) <= at) {
+            if at < bstd::int::idx(item.range.end) {
+                with alloc = alloc { active.push(item); }
+            }
+        }
+        if let Some(item) = active.last() {
+            return (item.hash, bstd::int::idx(item.range.start));
+        }
+        let hash = crate_hash.get_or_insert_with(|| ContentId::of("blaze doctest crate doc source 1", source.as_bytes()));
+        (*hash, 0)
+    }
 }
 
 /// Runs extracted doctests for all selected library packages in the checkout using Blaze's own
@@ -1684,14 +1415,14 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     for lib in libs.iter() {
         let files = collect_crate_sources(cx, root, lib.lib_root.as_str(), frame, alloc)?;
         for &(file_rel, ref source) in files.iter() {
-            let mut extracted = extract_file(file_rel, source.as_str(), lib.edition, alloc);
+            let extracted = extract_file(file_rel, source.as_str(), lib.edition, alloc);
             if extracted.is_empty() {
                 continue;
             }
             let outline = blaze_zir::file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
-            extracted.reverse();
-            while let Some(dt) = extracted.pop() {
-                let (parent, parent_at) = parent_of(&outline, source.as_str(), &dt);
+            let mut parent_of = doctest_parents(&outline, source.as_str(), alloc);
+            for dt in extracted {
+                let (parent, parent_at) = parent_of(dt.source_at);
                 with alloc = alloc {
                     cases.push((lib, dt, parent, parent_at));
                 }
@@ -2167,12 +1898,28 @@ fn json_escape(input: &str) -> std::string::String {
 mod tests {
     use super::{
         Alloc, CaseVerdict, CliError, Content, DoctestEdition, DoctestKind, Durable, Frame, Path,
-        Status, collect_crate_sources, compile_fail_verdict, extract_file, join_rel,
+        Status, collect_crate_sources, compile_fail_verdict, doctest_parents, extract_file, join_rel,
         lib_doctest_enabled, parse_fence_info, scan_external_mods, wrap_for_check, wrap_for_test,
     };
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn doctest_parents_match_reverse_lookup_across_nested_boundaries() {
+        let source = "//! crate docs\nmod m { struct S; impl S { /// method\nfn f() {}  }  }";
+        let alloc = heap();
+        let outline = blaze_zir::file_items::outline(source, crate::units::syntax_of(DoctestEdition::E2024.syntax()), alloc);
+        assert!(outline.items().len() >= 4);
+        let mut parent_of = doctest_parents(&outline, source, alloc);
+        let fallback = blaze_ids::ContentId::of("blaze doctest crate doc source 1", source.as_bytes());
+        for at in 0..=source.len() {
+            let expected = outline.items().iter().rev()
+                .find(|item| bstd::int::idx(item.range.start) <= at && at < bstd::int::idx(item.range.end))
+                .map_or((fallback, 0), |item| (item.hash, bstd::int::idx(item.range.start)));
+            assert_eq!(parent_of(at), expected, "offset {at}");
+        }
     }
 
     #[test]
@@ -2358,6 +2105,45 @@ pub fn wrap_cases() {}
         let wrapped_res = with alloc = alloc { wrap_for_check(&dts[2]) };
         let wrapped_res = wrapped_res.0.as_str();
         assert!(wrapped_res.contains("fn main() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>>"), "{wrapped_res}");
+    }
+
+    #[test]
+    fn unconditional_no_main_suppresses_generated_entry_and_main_call() {
+        let src = r#"
+/// ```
+/// #![cfg_attr(any(), no_main)]
+/// let x = 1;
+/// ```
+///
+/// ```
+/// #![no_main]
+/// fn helper() {}
+/// ```
+///
+/// ```
+/// #![no_main]
+/// mod inner { pub fn main() {} }
+/// ```
+///
+/// ```
+/// #![no_main]
+/// fn main() {}
+/// ```
+"#;
+        let alloc = heap();
+        let dts = extract_file("src/lib.rs", src, DoctestEdition::E2024, alloc);
+        assert_eq!(dts.len(), 4);
+        assert!(!dts[2].has_main);
+        assert!(dts[3].has_main);
+        let conditional = with alloc = alloc { wrap_for_check(&dts[0]) };
+        assert!(conditional.0.as_str().contains("fn main() {"));
+        let unconditional = with alloc = alloc { wrap_for_check(&dts[1]) };
+        assert_eq!(unconditional.0.as_str(), "#![no_main]\nfn helper() {}\n");
+        for dt in dts.iter() {
+            let run = with alloc = alloc { wrap_for_test(dt) };
+            assert!(run.0.as_str().contains("#[test]"));
+            assert!(!run.0.as_str().contains("__BlazeTerm::__check(main())"));
+        }
     }
 
     #[test]

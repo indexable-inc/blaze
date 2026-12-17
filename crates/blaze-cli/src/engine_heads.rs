@@ -86,6 +86,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use blaze_build::compiled_world::shards::SHARD_TARGET_ITEMS;
 use blaze_build::compiled_world::{DagBuilder, PriorityMode, ScheduleMode, SchedulerError};
+use blaze_driver::source_scan::{body_holds_items, covering_entry_view, holding_entry_view, static_head_prefix};
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
@@ -2684,28 +2685,6 @@ pub(crate) fn outline_head_source(outline: &blaze_zir::file_items::Outline<'_>, 
     h.finish()
 }
 
-/// The frozen static head checks the exact prefix through the initializer delimiter.
-/// The outline's signature stops at the preceding token, so scan just the gap for `=`.
-fn static_head_prefix<'t>(item: &blaze_surface::Item, text: &'t str, body_start: u32) -> Option<&'t [u8]> {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-
-    if item.signature.end > body_start {
-        return None;
-    }
-    let gap = item.text(text, blaze_surface::Range::new(item.signature.end, body_start));
-    let mut end = item.signature.end;
-    for token in tokenize(gap, FrontmatterAllowed::No, Cpu::BASELINE) {
-        end = end.checked_add(token.len)?;
-        if token.kind == TokenKind::Eq {
-            return Some(item.text(text, blaze_surface::Range::new(0, end)).as_bytes());
-        }
-        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            break;
-        }
-    }
-    None
-}
-
 /// One `Signature` task an outline entry that has a head (signature.rs `is_signature_entry`), in
 /// `Phase { stage: Heads, wave: 0 }`, named as the outline lists it (signature.rs
 /// `signature_name`: the file and the entry's chain), so its name and key are known from text
@@ -2967,77 +2946,6 @@ impl<'s> Owners<'s> {
         let cell = head_cell_written(want, row.module, name, None, written, WHOLE);
         Some(HeadAt::Cell { cell: CellId { of: entry, cell }, file: subject.slot })
     }
-}
-
-/// Mirrors `signature.rs` `own_head` for direct `FileItemsView` placement.
-const fn own_head_kind(kind: blaze_surface::ItemKind) -> bool {
-    matches!(
-        kind,
-        blaze_surface::ItemKind::Function
-            | blaze_surface::ItemKind::Const
-            | blaze_surface::ItemKind::Static
-            | blaze_surface::ItemKind::Struct
-            | blaze_surface::ItemKind::Enum
-            | blaze_surface::ItemKind::Union
-            | blaze_surface::ItemKind::Trait
-            | blaze_surface::ItemKind::TraitAlias
-            | blaze_surface::ItemKind::Impl
-            | blaze_surface::ItemKind::TypeAlias
-    )
-}
-
-/// Mirrors `signature.rs` `in_modules_only` directly over a serialized `FileItemsView`.
-fn in_modules_only_view(view: blaze_surface::FileItemsView<'_>, item: &blaze_surface::Item) -> bool {
-    let mut parent = item.parent;
-    while let Some(at) = parent {
-        let Some(up) = view.item(at) else { return false };
-        if up.kind() != blaze_surface::ItemKind::Module {
-            return false;
-        }
-        parent = up.parent;
-    }
-    true
-}
-
-/// Mirrors `signature.rs` `is_signature_entry` directly over a serialized `FileItemsView`.
-fn is_signature_entry_view(view: blaze_surface::FileItemsView<'_>, item: &blaze_surface::Item) -> bool {
-    if let Some(parent) = item.parent {
-        if let Some(up) = view.item(parent) {
-            if item.kind() == blaze_surface::ItemKind::Function && up.kind() == blaze_surface::ItemKind::Impl {
-                return in_modules_only_view(view, &up.item);
-            }
-        }
-    }
-    if own_head_kind(item.kind()) || matches!(item.kind(), blaze_surface::ItemKind::MacroCall | blaze_surface::ItemKind::ExternBlock) {
-        return in_modules_only_view(view, item);
-    }
-    false
-}
-
-/// Mirrors `signature.rs` `covering_entry` directly over a serialized `FileItemsView`.
-fn covering_entry_view(view: blaze_surface::FileItemsView<'_>, at: ItemIndex) -> Option<ItemIndex> {
-    let entry = view.item(at)?;
-    if is_signature_entry_view(view, &entry.item) {
-        return Some(at);
-    }
-    let parent = entry.parent?;
-    let up = view.item(parent)?;
-    (matches!(up.kind(), blaze_surface::ItemKind::Trait | blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::ExternBlock)
-        && in_modules_only_view(view, &up.item))
-        .then_some(parent)
-}
-
-/// Mirrors [`holding_entry`] directly over a serialized `FileItemsView`.
-fn holding_entry_view(view: blaze_surface::FileItemsView<'_>, at: ItemIndex) -> Option<ItemIndex> {
-    let mut parent = view.item(at)?.parent;
-    for _ in 0..view.len() {
-        let up = parent?;
-        if let Some(cover) = covering_entry_view(view, up) {
-            return Some(cover);
-        }
-        parent = view.item(up)?.parent;
-    }
-    None
 }
 
 /// How many crate listings one request's table holds (rule 18): one a (crate, unit view) the
@@ -4207,30 +4115,6 @@ fn holding_entry(outline: &blaze_zir::file_items::Outline<'_>, at: ItemIndex) ->
         parent = outline.item(up).parent;
     }
     None
-}
-
-/// Whether an outline item owns local items or block macros whose names can change without
-/// moving its signature source.
-fn item_body_holds_items(item: &blaze_surface::Item) -> bool {
-    matches!(item.detail, blaze_surface::ItemDetail::Fn { body_holds_items: true } | blaze_surface::ItemDetail::Const { body_holds_items: true } | blaze_surface::ItemDetail::Static { body_holds_items: true })
-}
-
-/// Whether the item at `from` is in a body that the covering entry `cover` owns. The same
-/// ancestor walk assigns a block head to its owner in the fresh listing and marks that owner's
-/// unit names read in the edit path.
-fn body_holds_items(outline: &blaze_zir::file_items::Outline<'_>, from: ItemIndex, cover: ItemIndex) -> bool {
-    let mut at = Some(from);
-    for _ in 0..=outline.items().len() {
-        let Some(index) = at else { return false };
-        if item_body_holds_items(outline.item(index)) {
-            return true;
-        }
-        if index == cover {
-            return false;
-        }
-        at = outline.item(index).parent;
-    }
-    false
 }
 
 /// Where item `key` of crate `k` is written, from its items row alone: the text it is in (a file

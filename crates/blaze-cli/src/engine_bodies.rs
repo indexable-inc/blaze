@@ -46,6 +46,7 @@ use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_driver::source_scan::scan_stage2_unsafe_tokens;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
@@ -378,55 +379,6 @@ pub(crate) fn source_with_unsafe_policy(source: ContentId, policy: crate::names:
     } else {
         source
     }
-}
-
-/// Scans `text` via `blaze_lex` for Stage-2 disallowed constructs in non-blessed crates under
-/// [`crate::names::UnsafePolicy::ForbidNonBlessed`]: `unsafe {`, `unsafe fn`, `unsafe impl`,
-/// `unsafe trait`, and `asm!` / `global_asm!` / `naked_asm!`.
-fn scan_stage2_unsafe_tokens(text: &str) -> Option<(usize, usize, &'static str)> {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-
-    let mut offset = 0usize;
-    let mut prev: Option<(TokenKind, usize, usize, &str)> = None;
-
-    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = bstd::int::idx(token.len);
-        let start = offset;
-        let end = offset.saturating_add(len);
-        let slice = text.get(start..end).unwrap_or("");
-        offset = end;
-
-        if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. }
-            | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. }) {
-            continue;
-        }
-        if token.kind == TokenKind::Eof { break; }
-        if let Some((TokenKind::Ident, p_start, _, "unsafe")) = prev {
-            if token.kind == TokenKind::OpenBrace {
-                return Some((p_start, end, "`unsafe` block"));
-            }
-            if token.kind == TokenKind::Ident {
-                if slice == "fn" {
-                    return Some((p_start, end, "`unsafe fn`"));
-                } else if slice == "impl" {
-                    return Some((p_start, end, "`unsafe impl`"));
-                } else if slice == "trait" {
-                    return Some((p_start, end, "`unsafe trait`"));
-                }
-            }
-        }
-
-        if token.kind == TokenKind::Bang {
-            if let Some((TokenKind::Ident, p_start, _, name)) = prev {
-                if matches!(name, "asm" | "global_asm" | "naked_asm") {
-                    return Some((p_start, end, "inline assembly (`asm!`)"));
-                }
-            }
-        }
-
-        prev = Some((token.kind, start, end, slice));
-    }
-    None
 }
 
 // The most bodies a macro wrote that no entry covers named by label in the request's note

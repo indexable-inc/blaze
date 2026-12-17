@@ -2,6 +2,10 @@
 //! tasks, with their concrete views and source keys, enter the final partition.
 use super::{CheckScope, Frame, Kind, Name, Planned, SVec, ScopedUnits, SharedAlloc};
 use blaze_build_script::guarded::GuardedVec;
+use blaze_driver::source_scan::{is_implicit_trait, range_in_sorted_by_key, scan_idents_in_slice};
+pub(super) use blaze_driver::source_scan::ParsedImplHeader;
+#[cfg(test)]
+pub(super) use blaze_driver::source_scan::scan_format_captures;
 use blaze_ids::ContentId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,368 +222,29 @@ pub(super) struct ReachablePlan<'a> {
     pub(super) mapped_bases: GuardedVec<'a, Name>,
 }
 
-/// Traits whose methods can be invoked implicitly by the compiler (drop glue, operators,
-/// indexing, deref, formatting, closures, futures, iterators, `?`, global allocator, coercion)
-/// without their method name appearing in the caller's tokens.
-#[inline]
-fn is_implicit_trait(name: &str) -> bool {
-    matches!(
-        name,
-        "Drop" | "DropWith" | "Deref" | "DerefMut" | "Index" | "IndexMut"
-            | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"
-            | "Future" | "IntoFuture" | "Iterator" | "IntoIterator"
-            | "Try" | "FromResidual" | "Termination"
-            | "Display" | "Debug" | "LowerHex" | "UpperHex" | "Octal" | "Binary"
-            | "Pointer" | "LowerExp" | "UpperExp"
-            | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"
-            | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not"
-            | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
-            | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign"
-            | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" | "ShlAssign" | "ShrAssign"
-            | "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut"
-            | "Borrow" | "BorrowMut" | "Clone" | "Copy" | "Default" | "Error"
-            | "GlobalAlloc" | "Allocator" | "Write" | "Read"
-            | "CoerceUnsized" | "DispatchFromDyn"
-    )
-}
-
 // A custom derive or attribute can register a callback just like a linker attribute.
 // Use the same conservative classification as module demand.
 pub(super) use blaze_lazy_demand::attr_requires_eager_pull as is_soundness_root_attr;
 
-#[inline]
-fn is_ident_start_char(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
-}
-
-#[inline]
-fn is_ident_continue_char(c: char) -> bool {
-    c == '_' || c.is_alphanumeric()
-}
-
-/// Extracts Rust 2021+ implicit format-string identifier captures (`"{IDENT}"`, `"{CAFÉ:?}"`)
-/// AND width/precision `$`-parameter captures (`"{:WIDTH$}"`, `"{:.PREC$}"`) from a string
-/// literal without heap allocation.
-pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a str)) {
-    let bytes = lit.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if bytes.get(i + 1) == Some(&b'{') {
-                i += 2;
-                continue;
-            }
-            let inner_start = i + 1;
-            let mut end = inner_start;
-            while end < bytes.len() && bytes[end] != b'}' {
-                end += 1;
-            }
-            if let Some(inner) = lit.get(inner_start..end).filter(|_| end < bytes.len()) {
-                let (arg_part, spec_part) = match inner.split_once(':') {
-                    Some((arg, spec)) => (arg, Some(spec)),
-                    None => (inner, None),
-                };
-                // Format captures spell raw identifiers without their r# prefix.
-                let mut arg_chars = arg_part.chars();
-                if arg_chars.next().map_or(false, is_ident_start_char) && arg_chars.all(is_ident_continue_char) {
-                    emit(arg_part);
-                }
-                if let Some(spec) = spec_part {
-                    // Scan for `<ident>$` width/precision parameter captures (e.g. `WIDTH$`, `.PREC$`).
-                    let mut chars = spec.char_indices().peekable();
-                    while let Some((start_idx, ch)) = chars.next() {
-                        if is_ident_start_char(ch) {
-                            let mut stop_idx = start_idx + ch.len_utf8();
-                            while let Some(&(next_idx, next_ch)) = chars.peek() {
-                                if is_ident_continue_char(next_ch) {
-                                    stop_idx = next_idx + next_ch.len_utf8();
-                                    chars.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                            if matches!(chars.peek(), Some(&(_, '$'))) {
-                                if let Some(ident) = spec.get(start_idx..stop_idx) {
-                                    emit(ident);
-                                }
-                            }
-                        }
-                    }
-                }
-                i = end + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Zero-allocation streaming identifier extractor over a Rust source slice (`blaze_lex::tokenize`).
-/// Automatically skips comments and whitespace while capturing raw idents and format captures.
-fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
-    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-    let mut pos = 0usize;
-    for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if let Some(word) = slice.get(start..pos) {
-            if tok.kind == TokenKind::Ident {
-                emit(word);
-            } else if tok.kind == TokenKind::RawIdent {
-                let unraw = word.strip_prefix("r#").unwrap_or(word);
-                if !unraw.is_empty() {
-                    emit(unraw);
-                }
-            } else if matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. }) {
-                scan_format_captures(word, emit);
-            }
-        }
-    }
-}
-
-/// Extracts `orig as alias` rename edges from a `use` item's text into `aliases` as `(alias, orig)`.
 fn extract_use_aliases<'a>(
     use_text: &'a str,
     aliases: &mut GuardedVec<'_, (&'a str, &'a str)>,
     frame: &Frame,
-    mut imported: impl FnMut(&'a str),
+    imported: impl FnMut(&'a str),
 ) {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut pos = 0usize;
-    let mut prev_ident: Option<&'a str> = None;
-    let mut prefixes: GuardedVec<'_, Option<&'a str>> = GuardedVec::new_in(frame.arena().alloc());
-    let mut saw_as = false;
-    let mut in_path = false;
-    for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            continue;
-        }
-        if matches!(tok.kind, TokenKind::Ident | TokenKind::RawIdent) {
-            let Some(word) = use_text.get(start..pos) else { continue };
-            if !in_path {
-                in_path = word == "use";
-                continue;
-            }
-            let ident = blaze_scope::task::unraw(word);
-            imported(ident);
-            if saw_as {
-                if let Some(orig) = prev_ident.take().filter(|_| word != "_") {
-                    aliases.push((ident, orig));
-                }
-                saw_as = false;
-            } else if word == "as" {
-                saw_as = true;
-            } else if word == "self" {
-                // Each nested use tree inherits its enclosing path's last segment.
-                prev_ident = prefixes.last().copied().flatten().or(Some(ident));
-            } else {
-                prev_ident = Some(ident);
-            }
-        } else {
-            saw_as = false;
-            if tok.kind == TokenKind::OpenBrace {
-                let prefix = prev_ident.take().or_else(|| prefixes.last().copied().flatten());
-                prefixes.push(prefix);
-            } else if tok.kind == TokenKind::CloseBrace {
-                let _ = prefixes.pop();
-                prev_ident = None;
-            } else if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi) {
-                prev_ident = None;
-            }
-        }
-    }
+    blaze_driver::source_scan::extract_use_aliases(use_text, frame.arena().alloc(), |pair| aliases.push(pair), imported);
 }
 
-pub(super) struct ParsedImplHeader<'a> {
-    pub(super) trait_name: Option<&'a str>,
-    pub(super) explicit_foreign: bool,
-    pub(super) uncertain: bool,
-}
-
-#[inline]
-fn is_arrow_gt(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    matches!(at.checked_sub(1).and_then(|i| tokens.get(i)), Some((blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq, _)))
-}
-
-#[inline]
-fn is_path_prefix(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    matches!(tokens.get(at + 1), Some((blaze_lex::TokenKind::Colon, _)))
-        && matches!(tokens.get(at + 2), Some((blaze_lex::TokenKind::Colon, _)))
-}
-
-/// Parses an `impl` header (`impl<...> [Trait<...> for] SelfTy<...> [where ...]`), returning
-/// `ParsedImplHeader` (with `trait_name` and fail-closed `uncertain` flag) and pushing every
-/// concrete non-keyword, non-generic-param, non-module-prefix type identifier mentioned in the
-/// `Self` type or trait generic arguments into `header_types`.
 pub(super) fn parse_impl_header<'a>(
     sig: &'a str,
     header_types: &mut GuardedVec<'_, &'a str>,
     frame: &Frame,
 ) -> ParsedImplHeader<'a> {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: GuardedVec<'_, (TokenKind, &'a str)> = GuardedVec::new_in(frame.arena().alloc());
-    let mut pos = 0usize;
-    for tok in tokenize(sig, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            continue;
-        }
-        if let Some(word) = sig.get(start..pos) {
-            tokens.push((tok.kind, word));
-        }
-    }
-    let slice = tokens.as_slice();
-    let mut idx = 0usize;
-    let mut bracket_depth = 0u32;
-    let mut found_impl = false;
-    while idx < slice.len() {
-        let (kind, word) = slice[idx];
-        if kind == TokenKind::OpenBracket {
-            bracket_depth += 1;
-        } else if kind == TokenKind::CloseBracket {
-            bracket_depth = bracket_depth.saturating_sub(1);
-        } else if kind == TokenKind::Ident && word == "impl" && bracket_depth == 0 {
-            found_impl = true;
-            idx += 1;
-            break;
-        }
-        idx += 1;
-    }
-    if !found_impl {
-        return ParsedImplHeader { trait_name: None, explicit_foreign: false, uncertain: true };
-    }
-    let mut generic_params: GuardedVec<'_, &'a str> = GuardedVec::new_in(frame.arena().alloc());
-    let mut uncertain = false;
-    if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
-        let mut depth = 0u32;
-        let mut paren_depth = 0u32;
-        let mut expect_param = true;
-        while idx < slice.len() {
-            let (kind, word) = slice[idx];
-            if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
-                paren_depth += 1;
-            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
-                paren_depth = paren_depth.saturating_sub(1);
-            } else if kind == TokenKind::Lt && paren_depth == 0 {
-                depth += 1;
-                if depth == 1 {
-                    expect_param = true;
-                }
-            } else if kind == TokenKind::Gt && paren_depth == 0 && !is_arrow_gt(slice, idx) {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    idx += 1;
-                    break;
-                }
-            } else if kind == TokenKind::Comma && depth == 1 && paren_depth == 0 {
-                expect_param = true;
-            } else if matches!(kind, TokenKind::Colon | TokenKind::Eq) && depth == 1 && paren_depth == 0 {
-                expect_param = false;
-            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && depth == 1 && paren_depth == 0 && expect_param {
-                if word != "const" {
-                    generic_params.push(blaze_scope::task::unraw(word));
-                    expect_param = false;
-                }
-            }
-            idx += 1;
-        }
-        if depth != 0 || paren_depth != 0 {
-            uncertain = true;
-        }
-    }
-    let head_start = idx;
-    let mut head_end = slice.len();
-    let mut for_at: Option<usize> = None;
-    let mut depth = 0u32;
-    for at in head_start..slice.len() {
-        let (kind, word) = slice[at];
-        if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
-            depth += 1;
-        } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
-            depth = depth.saturating_sub(1);
-        } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
-            depth = depth.saturating_sub(1);
-        } else if kind == TokenKind::Ident && word == "where" && depth == 0 {
-            head_end = at;
-            break;
-        } else if kind == TokenKind::Ident && word == "for" && depth == 0 && for_at.is_none() {
-            for_at = Some(at);
-        }
-    }
-    if depth != 0 {
-        uncertain = true;
-    }
-    // Only inspect the outer path. A qualified argument in Local<dep::T>
-    // says nothing about the origin of Local itself.
-    let mut explicit_foreign = false;
-    let trait_name = for_at.and_then(|for_idx| {
-        let mut d = 0u32;
-        let mut last = None;
-        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
-            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
-                d += 1;
-            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
-                d = d.saturating_sub(1);
-            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
-                d = d.saturating_sub(1);
-            } else if kind == TokenKind::Colon && d == 0 {
-                explicit_foreign = !matches!(slice.get(head_start), Some((_, "crate" | "self" | "super")));
-            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d == 0 {
-                last = Some(blaze_scope::task::unraw(word));
-            }
-        }
-        last
-    });
-    let mut push_type_ident = |at: usize, word: &'a str| {
-        if is_path_prefix(slice, at) {
-            return;
-        }
-        let ident = blaze_scope::task::unraw(word);
-        if !generic_params.iter().any(|&p| p == ident)
-            && !header_types.iter().any(|&t| t == ident)
-        {
+    blaze_driver::source_scan::parse_impl_header(sig, frame.arena().alloc(), |ident| {
+        if !header_types.contains(&ident) {
             header_types.push(ident);
         }
-    };
-    if let Some(for_idx) = for_at {
-        // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
-        let mut d = 0u32;
-        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
-            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
-                d += 1;
-            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
-                d = d.saturating_sub(1);
-            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
-                d = d.saturating_sub(1);
-            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d > 0 {
-                push_type_ident(at, word);
-            }
-        }
-    }
-    let self_start = for_at.map_or(head_start, |at| at + 1);
-    for (at, &(kind, word)) in slice.iter().enumerate().take(head_end).skip(self_start) {
-        if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
-            push_type_ident(at, word);
-        }
-    }
-    uncertain |= for_at.is_some() && trait_name.is_none();
-    ParsedImplHeader { trait_name, explicit_foreign, uncertain }
-}
-
-#[inline]
-fn range_in_sorted_by_key<'index, 'src, V>(
-    slice: &'index [(&'src str, V)],
-    key: &str,
-) -> &'index [(&'src str, V)] {
-    let lo = slice.partition_point(|&(k, _)| k < key);
-    let hi = slice.partition_point(|&(k, _)| k <= key);
-    &slice[lo..hi]
+    })
 }
 
 /// Pure sans-IO demand-driven BFS/Kahn reachability core (Rule 14): computes a conservative set of
@@ -1028,63 +693,4 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         reachable_bases,
         mapped_bases,
     })
-}
-
-#[cfg(test)]
-#[test]
-fn impl_paths_distinguish_trait_qualification_from_nested_types() -> Result<(), bstd::mem::MemError> {
-    let frame = Frame::new(bstd::mem::Tag::Query)?;
-    let mut types = GuardedVec::new_in(frame.arena().alloc());
-    for (sig, foreign) in [
-        ("impl ::dep::Callback for &Local", true),
-        ("impl dep::Callback for [Local]", true),
-        ("impl crate::Callback for [Local; N]", false),
-        ("impl self::Callback for (Local, u32)", false),
-        ("impl super::Callback for fn() -> Local", false),
-        ("impl Callback<dep::Arg> for Local", false),
-        ("impl dep::Local for Local", true),
-    ] {
-        types.clear();
-        let parsed = parse_impl_header(sig, &mut types, &frame);
-        assert_eq!(parsed.explicit_foreign, foreign, "{sig}");
-        assert!(!parsed.uncertain && types.contains(&"Local"), "{sig}");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn raw_keywords_survive_alias_lookup_and_impl_indexing() -> Result<(), bstd::mem::MemError> {
-    let frame = Frame::new(bstd::mem::Tag::Query)?;
-    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
-    extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, &frame, |_| {});
-    aliases.sort_unstable();
-    let mut called = GuardedVec::new_in(frame.arena().alloc());
-    scan_idents_in_slice("r#type(); invoke();", &mut |ident| {
-        for &(_, original) in range_in_sorted_by_key(aliases.as_slice(), ident) {
-            called.push(original);
-        }
-    });
-    assert_eq!(called.as_slice(), &["as", "match"]);
-
-    let mut types = GuardedVec::new_in(frame.arena().alloc());
-    let parsed = parse_impl_header("impl<r#const> r#trait for r#struct<r#const>", &mut types, &frame);
-    assert_eq!(parsed.trait_name, Some("trait"));
-    assert!(!parsed.uncertain);
-    assert_eq!(types.as_slice(), &["struct"]);
-
-    let mut captures = GuardedVec::new_in(frame.arena().alloc());
-    scan_format_captures("{type:match$.loop$}", &mut |name| captures.push(name));
-    assert_eq!(captures.as_slice(), &["type", "match", "loop"]);
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn self_aliases_follow_nested_use_prefixes() -> Result<(), bstd::mem::MemError> {
-    let frame = Frame::new(bstd::mem::Tag::Query)?;
-    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
-    extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, &frame, |_| {});
-    assert_eq!(aliases.as_slice(), &[("Baz", "Bar"), ("call", "union"), ("parent", "foo")]);
-    Ok(())
 }

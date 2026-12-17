@@ -3,6 +3,7 @@
 use bstd::int::{Int as _, idx};
 use blaze_build::compiled_world::{DagBuilder, KahnLptScheduler, NodeId, PriorityMode, ScheduleMode};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
+use blaze_driver::source_scan::private_function;
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
@@ -14,22 +15,6 @@ use super::{CliError, EngineCheckError, Kind, Name, Outlined, Planned, ScopeInde
 use crate::engine_body_plan::UnitViews;
 
 type Heap = Alloc<'static>;
-
-/// Only plain non-exportable free functions can go straight to the second
-/// tier. Keep types, aliases, consts, impls, trait members, re-exports and
-/// potential macro outputs together, even inside a private module. The
-/// recursive freezer still follows every dependency under its actual owner.
-fn private_function(view: blaze_surface::FileItemsView<'_>, entry: blaze_surface::FileItem<'_>) -> bool {
-    let item = &entry.item;
-    matches!(item.detail, blaze_surface::ItemDetail::Fn { body_holds_items: false })
-        && !matches!(item.visibility, blaze_surface::WrittenVis::Pub)
-        // A root main can expand implicitly (work::may_expand_view).
-        && !(item.parent.is_none() && entry.name == "main")
-        && view.attrs(item).len() == 0
-        && item.parent.map_or(true, |parent| {
-            view.item(parent).map_or(false, |entry| entry.item.kind() == blaze_surface::ItemKind::Module)
-        })
-}
 
 /// Classify the actual active files after D161 and Ready read-back. A signature
 /// has a physical name even when several logical module slots reach it. Use the
@@ -64,24 +49,6 @@ pub(crate) fn private_heads<'a>(
         }
     }
     Ok(private)
-}
-
-#[test]
-fn only_unattributed_private_free_functions_yield_to_api_heads() -> Result<(), std::string::String> {
-    let text = "fn hidden() {} pub(crate) fn local() {} pub fn api() {} type Alias = u8;
-                pub use api as exported; impl S { fn method() {} } #[expand] fn entry() {}
-                fn nested() { struct Local; } fn main() {}
-                mod inner { pub fn visible() {} pub(super) fn restricted() {} }
-                pub use inner::visible;";
-    let alloc = blaze_own::testing::heap().alloc();
-    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
-    let bytes = outline.to_file_items(text, blaze_ids::ContentId::of("head tiers", text.as_bytes()), alloc)
-        .map_err(|err| std::format!("serialize outline: {err:?}"))?;
-    let view = blaze_surface::FileItemsView::read(&bytes).map_err(|err| std::format!("open outline: {err:?}"))?;
-    let private: std::vec::Vec<_> = view.items().filter(|entry| private_function(view, *entry))
-        .map(|entry| entry.name).collect();
-    assert_eq!(private.as_slice(), &["hidden", "local", "restricted"]);
-    Ok(())
 }
 
 struct Row {
