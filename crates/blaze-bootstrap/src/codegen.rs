@@ -273,7 +273,7 @@ impl BootstrapDeclares<'_, '_> {
             for word in data.words.iter() {
                 let Some(t) = word.target else { continue };
                 if t.space != Space::Func { continue; }
-                let Definition::Function(id) = self.items.get(&t.symbol)? else { return None };
+                let id = self.function(BodyId(t.symbol.0))?;
                 *taken.get_mut(id.0 as usize)? = true;
             }
         }
@@ -328,8 +328,10 @@ impl BootstrapDeclares<'_, '_> {
     }
 
     fn function(&self, body: BodyId) -> Option<WorldFnId> {
-        let &Definition::Function(id) = self.items.get(&Symbol(body.0))? else { return None };
-        Some(id)
+        match *self.items.get(&Symbol(body.0))? {
+            Definition::Function(id) => Some(id),
+            Definition::Data(_, _) => None,
+        }
     }
 }
 
@@ -538,8 +540,9 @@ impl<'s, 'r, 'p, 'a> InlineBodies<'s, 'r, 'p, 'a> {
         if let Some(&(ops, data)) = state.columns.get(&id) {
             return Ok(View { ops, data, ..view });
         }
-        let Some((ops, data)) = state.mapping.bind(view, f.traps, self.scratch)? else {
-            return Ok(view);
+        let (ops, data) = match state.mapping.bind(view, f.traps, self.scratch)? {
+            Some(columns) => columns,
+            None => return Ok(view),
         };
         let _ = state.columns.insert(id, (ops, data));
         Ok(View { ops, data, ..view })
@@ -630,8 +633,10 @@ impl Names for BootstrapNames<'_, '_> {
             }
             RefKind::Tls => {
                 let key = body.thread_locals.get(place as usize)?;
-                let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else { return None };
-                Some(Named::Symbol(symbol))
+                match *program.static_symbols.get(key)? {
+                    Named::Symbol(symbol) => Some(Named::Symbol(symbol)),
+                    Named::C(_) | Named::WeakC(_) => None,
+                }
             }
         }
     }
@@ -2063,6 +2068,9 @@ struct DataSymbol<'a> {
     writable: bool,
 }
 
+// Slice lengths must fit in a signed pointer offset.
+const MAX_IMAGE_LEN: usize = usize::MAX >> 1;
+
 fn aligned_offset(offset: usize, alignment: usize) -> Option<usize> {
     if !alignment.is_power_of_two() {
         return None;
@@ -2107,7 +2115,7 @@ fn elf_section(
     kind: u32,
 ) -> Result<u16, &'static str> using alloc: Alloc<'_> {
     let at = headers.len();
-    if image.len() < names_at || name.len() >= isize::MAX as usize - image.len() {
+    if image.len() < names_at || name.len() >= MAX_IMAGE_LEN - image.len() {
         return Err("invalid ELF section name range");
     }
     headers.resize_with(at + 64, || 0);
@@ -2201,7 +2209,7 @@ fn elf_data_symbols(
     let sym_at = aligned_offset(image.len(), 8).ok_or("ELF symbol alignment overflow")?;
     let sym_size = (rows.len() + 1).checked_mul(24).ok_or("ELF symbol table size overflow")?;
     let str_at = sym_at.checked_add(sym_size).ok_or("ELF string offset overflow")?;
-    if str_at >= isize::MAX as usize { return Err("ELF symbol table too large"); }
+    if str_at >= MAX_IMAGE_LEN { return Err("ELF symbol table too large"); }
     image.resize(str_at + 1, 0);
     for (i, row) in rows.iter().enumerate() {
         let at = sym_at + (i + 1) * 24;
@@ -2212,7 +2220,7 @@ fn elf_data_symbols(
         write_field(image, at + 6, &section.to_le_bytes())?;
         write_field(image, at + 8, &row.home.to_le_bytes())?;
         write_field(image, at + 16, &row.size.to_le_bytes())?;
-        if row.name.len() >= isize::MAX as usize - image.len() {
+        if row.name.len() >= MAX_IMAGE_LEN - image.len() {
             return Err("native symbol name exceeds image capacity");
         }
         image.extend_from_slice(row.name.as_bytes());
@@ -2232,7 +2240,7 @@ fn elf_data_symbols(
         write_field(&mut headers, at + 48, &[align])?;
     }
     let new_shoff = aligned_offset(image.len(), 8).ok_or("ELF section alignment overflow")?;
-    if new_shoff > isize::MAX as usize - headers.len() { return Err("ELF section directory too large"); }
+    if new_shoff > MAX_IMAGE_LEN - headers.len() { return Err("ELF section directory too large"); }
     image.resize(new_shoff, 0);
     write_field(image, 40, &(new_shoff as u64).to_le_bytes())?;
     write_field(image, 60, &(symbols + 1).to_le_bytes())?;
@@ -2345,7 +2353,7 @@ fn macho_data_symbols(
 
     let insert = start + undef * 16;
     let shift = rows.len().checked_mul(16).ok_or("Mach-O symbol table overflow")?;
-    if shift > isize::MAX as usize - strings_end {
+    if shift > MAX_IMAGE_LEN - strings_end {
         return Err("Mach-O symbol table too large");
     }
     let new_strings = strings + shift;
@@ -2380,7 +2388,7 @@ fn macho_data_symbols(
         image_offset(image, at, name_offset)?;
         write_field(image, at + 4, &[0x0f, section, 0, 0])?; // N_SECT | N_EXT
         write_field(image, at + 8, &value.to_le_bytes())?;
-        if row.name.len() >= isize::MAX as usize - image.len() {
+        if row.name.len() >= MAX_IMAGE_LEN - image.len() {
             return Err("native symbol name exceeds image capacity");
         }
         image.extend_from_slice(row.name.as_bytes());
@@ -2390,7 +2398,7 @@ fn macho_data_symbols(
     let limit = aligned_offset(end, 16).ok_or("Mach-O signature alignment overflow")?;
     image_offset(image, sym + 20, end - new_strings)?;
     image_offset(image, sig + 8, limit)?;
-    if limit > isize::MAX as usize { return Err("Mach-O image too large"); }
+    if limit > MAX_IMAGE_LEN { return Err("Mach-O image too large"); }
     image.resize(limit, 0);
     let signature_len = sign::len(identifier, limit as u64);
     let size = usize::try_from(signature_len).map_err(|_| "Mach-O signature too large")?;

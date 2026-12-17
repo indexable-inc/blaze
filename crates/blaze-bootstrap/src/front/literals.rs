@@ -29,7 +29,7 @@ fn text<'a>(src: &str, raw: bool, braces: BraceMode, bump: Bump<'a>) -> Option<&
             let pair = match braces {
                 BraceMode::None => false,
                 BraceMode::Decoded => true,
-                BraceMode::SourceOnly => span.len() == 1,
+                BraceMode::SourceOnly => span.end.saturating_sub(span.start) == 1,
             };
             if let Some(first) = pending.take() {
                 valid &= pair && first == c;

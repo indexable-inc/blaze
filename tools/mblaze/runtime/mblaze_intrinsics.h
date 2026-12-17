@@ -1384,6 +1384,35 @@ static inline size_t mb_reverse_bits_usize(size_t x) {
 /* Arithmetic right shift is expressed entirely in unsigned bits. */
 #define MB_DEF_SIGNED_EXTRA(N, T, U, UN, C, W, MIN, MAX)                      \
     MB_DEF_INT_ORDER(N, T)                                                   \
+    static inline T mb_div_ceil_##N(T a, T b) {                             \
+        MbChecked##C q = mb_checked_div_##N(a, b);                           \
+        T rem;                                                              \
+        if (!q.is_some) {                                                   \
+            mb_intr_trap("div_ceil_" #N " zero divisor or overflow");       \
+        }                                                                   \
+        rem = (T)(a % b);                                                   \
+        return (T)(q.val + (rem != 0 && (rem < 0) == (b < 0)));             \
+    }                                                                       \
+    static inline bool mb_next_multiple_checked_##N(T a, T b, T *out) {     \
+        MbChecked##C sum;                                                   \
+        T rem;                                                              \
+        if (b == 0) { return false; }                                       \
+        /* MIN % -1 is undefined, but every integer is a multiple of -1. */  \
+        if (b == -1) { *out = a; return true; }                             \
+        rem = (T)(a % b);                                                   \
+        if (rem == 0) { *out = a; return true; }                            \
+        if ((rem < 0) != (b < 0)) { *out = (T)(a - rem); return true; }     \
+        sum = mb_checked_add_##N(a, (T)(b - rem));                          \
+        if (sum.is_some) { *out = sum.val; }                                \
+        return sum.is_some;                                                 \
+    }                                                                       \
+    static inline T mb_next_multiple_of_##N(T a, T b) {                     \
+        T out = 0;                                                          \
+        if (!mb_next_multiple_checked_##N(a, b, &out)) {                    \
+            mb_intr_trap("next_multiple_of_" #N " zero divisor or overflow"); \
+        }                                                                   \
+        return out;                                                         \
+    }                                                                       \
     static inline U mb_abs_diff_##N(T a, T b) {                              \
         U ua = mb_bits_##N##_to_##UN(a), ub = mb_bits_##N##_to_##UN(b);       \
         return a >= b ? mb_wrapping_sub_##UN(ua, ub)                         \

@@ -418,7 +418,7 @@ static void test_method_registry(void) {
     static const char *const k_slice_methods[] = {
         "len", "is_empty", "as_ptr", "get", "get_unchecked",
         "first", "last", "split_first", "split_last", "split_at",
-        "first_chunk", "last_chunk", "split_first_chunk",
+        "split_at_checked", "first_chunk", "last_chunk", "split_first_chunk",
         "chunks", "chunks_exact", "rchunks", "rchunks_exact", "windows",
         "iter", "starts_with", "ends_with", "contains",
         "binary_search", "binary_search_by", "binary_search_by_key",
@@ -427,11 +427,13 @@ static void test_method_registry(void) {
     static const char *const k_mut_slice_methods[] = {
         "as_mut_ptr", "get_mut", "get_unchecked_mut",
         "first_mut", "last_mut", "split_at_mut", "chunks_exact_mut",
+        "split_at_mut_checked", "first_chunk_mut", "as_chunks_mut",
         "iter_mut", "copy_from_slice", "copy_within", "fill", "fill_with",
         "sort_unstable", "sort_unstable_by", "sort_unstable_by_key",
         "reverse", "swap",
         /* Inherited from Slice */
-        "len", "is_empty", "as_ptr", "binary_search"
+        "len", "is_empty", "as_ptr", "binary_search",
+        "split_at_checked", "first_chunk", "as_chunks"
     };
     static const char *const k_str_methods[] = {
         "len", "is_empty", "as_bytes", "as_ptr", "chars", "bytes",
@@ -449,6 +451,7 @@ static void test_method_registry(void) {
         "sum", "min", "max", "collect", "nth", "peekable", "fuse"
     };
     static const char *const k_option_methods[] = {
+        "is_some_and", "is_none_or",
         "is_some", "is_none", "unwrap", "expect", "unwrap_or",
         "unwrap_or_else", "unwrap_or_default", "unwrap_unchecked",
         "map", "map_or", "map_or_else", "and_then", "or_else",
@@ -474,6 +477,8 @@ static void test_method_registry(void) {
         "to_le_bytes", "from_le_bytes", "to_be_bytes", "from_be_bytes",
         "to_ne_bytes", "from_ne_bytes", "next_power_of_two", "is_power_of_two",
         "div_ceil", "ilog2", "min", "max", "clamp", "abs", "abs_diff",
+        "is_multiple_of", "next_multiple_of", "checked_next_multiple_of",
+        "cast_signed", "cast_unsigned",
         "signum", "from_str_radix",
         "is_ascii", "is_ascii_digit", "is_ascii_hexdigit",
         "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_whitespace",
@@ -494,6 +499,7 @@ static void test_method_registry(void) {
         "abs", "floor", "ceil", "round", "sqrt", "ln", "exp"
     };
     static const char *const k_ptr_methods[] = {
+        "addr", "with_addr", "is_aligned",
         "is_null", "add", "sub", "offset", "byte_add", "byte_sub",
         "cast", "cast_const", "cast_mut", "read", "write",
         "read_unaligned", "write_unaligned", "copy_to",
@@ -699,6 +705,30 @@ static void test_emit_method_calls(void) {
         n = mb_core_emit_method_call(m, &ctx, buf, sizeof(buf));
         CHECK(n > 0u);
         CHECK_STR_EQ(buf, "mb_wrapping_add_u32((lhs), (rhs))");
+    }
+
+    /* The native and two-limb integer helpers have different naming conventions. */
+    {
+        const char *args[1] = { "rhs" };
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.recv_expr = "lhs";
+        ctx.args = args;
+        ctx.arg_count = 1u;
+        m = mb_core_lookup_method(MB_RECV_INT, "div_ceil");
+        ctx.type_suffix = "i32";
+        CHECK(mb_core_emit_method_call(m, &ctx, buf, sizeof(buf)) > 0u);
+        CHECK_STR_EQ(buf, "mb_div_ceil_i32((lhs), (rhs))");
+        ctx.type_suffix = "i128";
+        CHECK(mb_core_emit_method_call(m, &ctx, buf, sizeof(buf)) > 0u);
+        CHECK_STR_EQ(buf, "mb_i128_div_ceil((lhs), (rhs))");
+        m = mb_core_lookup_method(MB_RECV_INT, "next_multiple_of");
+        CHECK(mb_core_emit_method_call(m, &ctx, buf, sizeof(buf)) > 0u);
+        CHECK_STR_EQ(buf, "mb_i128_next_multiple_of((lhs), (rhs))");
+        m = mb_core_lookup_method(MB_RECV_INT, "is_multiple_of");
+        CHECK(mb_core_emit_method_call(m, &ctx, buf, sizeof(buf)) == 0u);
+        ctx.type_suffix = "u128";
+        CHECK(mb_core_emit_method_call(m, &ctx, buf, sizeof(buf)) > 0u);
+        CHECK_STR_EQ(buf, "mb_u128_is_multiple_of((lhs), (rhs))");
     }
 
     /* Int::leading_zeros -> mblaze_intrinsics.h */

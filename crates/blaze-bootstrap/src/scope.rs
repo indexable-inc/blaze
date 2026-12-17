@@ -520,8 +520,16 @@ pub fn verify_workspace_scopes<'a>(
         if c.implicit.proc_macro {
             continue;
         }
-        for done in c.done.values() {
+        // Apply the reporting limit in module order, independent of hash layout.
+        let mut failing = Buffer::new_in(alloc);
+        for (&key, done) in c.done.iter() {
             let scope = done.scope.as_ref();
+            if !scope.errors.is_empty() {
+                failing.push((key, scope));
+            }
+        }
+        failing.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
+        for &(_, scope) in failing.iter() {
             for error in scope.errors.iter() {
                 err_count = err_count.checked_add(1).ok_or_else(overflow)?;
                 if err_count <= MAX_REPORTED {

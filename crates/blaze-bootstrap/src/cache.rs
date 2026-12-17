@@ -10,7 +10,7 @@ use blaze_lir::func::RefKind;
 use blaze_lir::legalize::SoftFloat;
 use blaze_own::Alloc;
 use blaze_tier::record::{Declares, read};
-use blaze_tier::{Named, Names, Outside, RoutinePlaces};
+use blaze_tier::{Arch, Named, Names, Os, Outside, RoutinePlaces};
 
 use crate::guarded::Buffer;
 use crate::target::TargetSpec;
@@ -119,8 +119,17 @@ where
         };
     }
     h.part(target.triple().as_bytes())
-        .part(&[machine.arch as u8])
-        .part(&[machine.os as u8])
+        .part(&[match machine.arch {
+            Arch::Arm64 => 0,
+            Arch::X86_64 => 1,
+            Arch::Nvptx64 => 2,
+            Arch::Amdgpu => 3,
+        }])
+        .part(&[match machine.os {
+            Os::MacOs => 0,
+            Os::Linux => 1,
+            Os::Device => 2,
+        }])
         .part(&machine.features.to_le_bytes())
         .part(&[match tier {
             Tier::Fast => 0,

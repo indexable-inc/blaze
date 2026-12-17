@@ -775,7 +775,10 @@ fn reserve_return_opaque<'n>(
     let slot = scope.return_bounds.len();
     let mut hash = Hasher::new("blaze-bootstrap opaque return 1");
     hash.update(&owner.0.to_le_bytes());
-    hash.update(&(slot as u64).to_le_bytes());
+    let ordinal = u64::try_from(slot).map_err(|_| Refused::Form {
+        what: "opaque return index overflow", range: Default::default(),
+    })?;
+    hash.update(&ordinal.to_le_bytes());
     let key = item_key_from_content_id(hash.finish());
     let args = identity_args(scope, tys, alloc)?;
     let opaque = tys.intern(PNode::Opaque(key, args))?;
@@ -3603,7 +3606,7 @@ fn scale_decimal(digits: &mut cap::Vec<u8>, point: &mut i64, halve: bool) using 
 fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_> {
     let (fraction, max_exp) = if single { (23u32, 127i32) } else { (52u32, 1023i32) };
     let min_exp = 1 - max_exp;
-    let infinity = ((max_exp * 2 + 1) as u64) << fraction;
+    let infinity = u64::try_from(max_exp * 2 + 1).ok()? << fraction;
     let mut digits = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut point = 0i64;
     let mut dot = false;
@@ -3701,7 +3704,8 @@ fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_>
         significand += 1;
     }
     // Add the implicit bit into the exponent, including any rounding carry.
-    Some((((exp - min_exp) as u64) << fraction) + significand)
+    let biased = u64::try_from(exp - min_exp).ok()?;
+    Some((biased << fraction) + significand)
 }
 
 #[cfg(test)]
