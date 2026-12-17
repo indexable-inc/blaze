@@ -196,16 +196,6 @@ mod dag {
                 _ => None,
             }
         }
-
-        const fn index(self) -> usize {
-            match self {
-                Status::Pending => 0,
-                Status::InProgress => 1,
-                Status::Staged => 2,
-                Status::Done => 3,
-                Status::Blocked => 4,
-            }
-        }
     }
 
     /// Typed refusal naming the exact schema or DAG invariant violated.
@@ -242,11 +232,11 @@ mod dag {
 
     impl Task {
         pub(super) fn clone_in(&self) -> Task using alloc: Alloc<'_> {
-            let mut deps = Vec::with_capacity(self.deps.len());
+            let mut deps = Vec::new();
             for dep in self.deps.iter() {
                 deps.push(String::from_str(dep.as_str()));
             }
-            let mut touches = Vec::with_capacity(self.touches.len());
+            let mut touches = Vec::new();
             for path in self.touches.iter() {
                 touches.push(String::from_str(path.as_str()));
             }
@@ -420,7 +410,7 @@ mod dag {
             return Err(err_text(|out| out.str("'tasks' must be a list")));
         };
 
-        let mut tasks = Vec::with_capacity(raw_tasks.len());
+        let mut tasks = Vec::new();
         let mut seen_ids: FlatSet<String> = FlatSet::new();
 
         for (idx, raw_task) in raw_tasks.iter().enumerate() {
@@ -571,7 +561,14 @@ mod dag {
                     }));
                 }
             },
-            Some(_) => {
+            Some(
+                Value::Bool(_)
+                | Value::Float(_)
+                | Value::Text(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_)
+            ) => {
                 return Err(err_text(|out| {
                     out.str("task '")
                         .str(id.as_str())
@@ -606,7 +603,7 @@ mod dag {
                     .str("': 'deps' must be a list of non-empty strings")
             }));
         };
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         let mut seen: FlatSet<&str> = FlatSet::new();
         for item in items.iter() {
             let Value::Text(s) = item else {
@@ -646,7 +643,7 @@ mod dag {
                     .str("': 'touches' must be a list of non-empty path strings")
             }));
         };
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         for item in items.iter() {
             let Value::Text(s) = item else {
                 return Err(err_text(|out| {
@@ -680,7 +677,14 @@ mod dag {
                 }
                 Ok(Some(String::from_str(s.as_str())))
             }
-            Some(_) => Err(err_text(|out| {
+            Some(
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_)
+            ) => Err(err_text(|out| {
                 out.str("task '")
                     .str(tid)
                     .str("': '")
@@ -747,12 +751,10 @@ mod dag {
             id_to_idx.insert(task.id.as_str(), idx);
         }
 
-        let mut in_degree: Vec<usize> = Vec::with_capacity(n);
-        let mut dependents: Vec<Vec<usize>> = Vec::with_capacity(n);
-        let mut deps_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut in_degree: Vec<usize> = Vec::new();
+        let mut dependents: Vec<Vec<usize>> = Vec::new();
         for _ in 0..n {
             dependents.push(Vec::new());
-            deps_idx.push(Vec::new());
         }
 
         for (idx, task) in file.tasks.iter().enumerate() {
@@ -782,51 +784,58 @@ mod dag {
                             .byte(b'\'')
                     }));
                 };
-                dependents[dep_i].push(idx);
-                deps_idx[idx].push(dep_i);
+                let incoming = dependents.as_mut_slice().get_mut(dep_i).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency bucket for ").str(dep.as_str()))
+                })?;
+                incoming.push(idx);
             }
             in_degree.push(task.deps.len());
         }
 
         // Kahn topological sort with deterministic lexicographical tie-breaking by task id.
-        let mut initial_zero: Vec<usize> = Vec::new();
-        for (idx, &deg) in in_degree.iter().enumerate() {
-            if deg == 0 {
-                initial_zero.push(idx);
+        let mut initial_zero = Vec::new();
+        for (idx, task) in file.tasks.iter().enumerate() {
+            if task.deps.is_empty() {
+                initial_zero.push((task.id.as_str(), idx));
             }
         }
-        initial_zero
-            .as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
+        initial_zero.as_mut_slice().sort_unstable();
 
-        let mut queue: VecDeque<usize> = VecDeque::with_capacity(n);
-        for &idx in initial_zero.iter() {
-            queue.push_back(idx);
+        let mut queue = VecDeque::new();
+        for &node in initial_zero.iter() {
+            queue.push_back(node);
         }
 
-        let mut topo: Vec<String> = Vec::with_capacity(n);
-        while let Some(node) = queue.pop_front() {
-            topo.push(String::from_str(file.tasks[node].id.as_str()));
-            let mut newly_zero: Vec<usize> = Vec::new();
-            for &nxt in dependents[node].iter() {
-                let degree = &mut in_degree[nxt];
+        let mut topo: Vec<String> = Vec::new();
+        while let Some((id, node)) = queue.pop_front() {
+            topo.push(String::from_str(id));
+            let mut newly_zero = Vec::new();
+            let incoming = dependents.as_slice().get(node).ok_or_else(|| {
+                err_text(|out| out.str("missing dependency bucket for ").str(id))
+            })?;
+            for &nxt in incoming.iter() {
+                let task = file.tasks.as_slice().get(nxt).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependent of ").str(id))
+                })?;
+                let name = task.id.as_str();
+                let degree = in_degree.as_mut_slice().get_mut(nxt).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency count for ").str(name))
+                })?;
                 *degree = degree.checked_sub(1).ok_or_else(|| {
-                    err_text(|out| out.str("inconsistent dependency count for ").str(file.tasks[nxt].id.as_str()))
+                    err_text(|out| out.str("inconsistent dependency count for ").str(name))
                 })?;
                 if *degree == 0 {
-                    newly_zero.push(nxt);
+                    newly_zero.push((name, nxt));
                 }
             }
-            newly_zero.as_mut_slice().sort_unstable_by(|&a, &b| {
-                file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str())
-            });
-            for &nxt in newly_zero.iter() {
-                queue.push_back(nxt);
+            newly_zero.as_mut_slice().sort_unstable();
+            for &next in newly_zero.iter() {
+                queue.push_back(next);
             }
         }
 
         if topo.len() != n {
-            let cycle = find_cycle(file, &in_degree, &deps_idx);
+            let cycle = find_cycle(file, in_degree.as_slice(), &id_to_idx)?;
             return Err(err_text(|out| {
                 out.str("cycle detected in task DAG: ");
                 join_strings(out, cycle.as_slice(), " -> ");
@@ -837,103 +846,57 @@ mod dag {
         Ok(topo)
     }
 
-    /// Finds a deterministic directed cycle `[a, b, ..., a]` among nodes with `in_degree > 0`.
+    /// Every remaining node has at least one remaining dependency. Following the
+    /// lexicographically first one must revisit a node, so no backtracking is needed.
     fn find_cycle(
         file: &TaskFile,
         in_degree: &[usize],
-        deps_idx: &[Vec<usize>],
-    ) -> Vec<String> using alloc: Alloc<'_> {
-        let n = file.tasks.len();
-        let mut remaining: Vec<usize> = Vec::new();
-        for (i, &deg) in in_degree.iter().enumerate() {
-            if deg > 0 {
-                remaining.push(i);
+        id_to_idx: &FlatMap<&str, usize>,
+    ) -> Result<Vec<String>, DagError> using alloc: Alloc<'_> {
+        let mut current = file.tasks.iter().zip(in_degree.iter()).enumerate()
+            .filter_map(|(idx, (task, &degree))| (degree > 0).then_some((task.id.as_str(), idx)))
+            .min()
+            .ok_or_else(|| err_text(|out| out.str("incomplete DAG traversal without remaining nodes")))?;
+        let mut positions: Vec<Option<usize>> = Vec::new();
+        for _ in in_degree {
+            positions.push(None);
+        }
+        let mut path: Vec<&str> = Vec::new();
+        loop {
+            let (id, idx) = current;
+            let position = positions.as_mut_slice().get_mut(idx).ok_or_else(|| {
+                err_text(|out| out.str("missing cycle position for ").str(id))
+            })?;
+            if let Some(cut) = *position {
+                let mut cycle = Vec::new();
+                for &name in path.iter().skip(cut) {
+                    cycle.push(String::from_str(name));
+                }
+                cycle.push(String::from_str(id));
+                return Ok(cycle);
             }
-        }
-        remaining
-            .as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
-
-        // 0 = unvisited, 1 = visiting, 2 = done
-        let mut state: Vec<u8> = Vec::with_capacity(n);
-        let mut pos_in_stack: Vec<usize> = Vec::with_capacity(n);
-        for _ in 0..n {
-            state.push(0);
-            pos_in_stack.push(0);
-        }
-
-        struct DfsStep {
-            node: usize,
-            neighbors: Vec<usize>,
-            next_i: usize,
-        }
-
-        for &start in remaining.iter() {
-            if state[start] != 0 {
-                continue;
-            }
-            let mut dfs_stack: Vec<DfsStep> = Vec::new();
-            let mut path: Vec<usize> = Vec::new();
-
-            state[start] = 1;
-            pos_in_stack[start] = 0;
-            path.push(start);
-            dfs_stack.push(DfsStep {
-                node: start,
-                neighbors: sorted_remaining_deps(file, in_degree, &deps_idx[start]),
-                next_i: 0,
-            });
-
-            while let Some(top) = dfs_stack.as_mut_slice().last_mut() {
-                if top.next_i < top.neighbors.len() {
-                    let nxt = top.neighbors[top.next_i];
-                    top.next_i += 1;
-                    if state[nxt] == 1 {
-                        let cut = pos_in_stack[nxt];
-                        let mut cycle = Vec::new();
-                        for &node_i in path.iter().skip(cut) {
-                            cycle.push(String::from_str(file.tasks[node_i].id.as_str()));
-                        }
-                        cycle.push(String::from_str(file.tasks[nxt].id.as_str()));
-                        return cycle;
-                    }
-                    if state[nxt] == 0 {
-                        state[nxt] = 1;
-                        pos_in_stack[nxt] = path.len();
-                        path.push(nxt);
-                        let neighbors = sorted_remaining_deps(file, in_degree, &deps_idx[nxt]);
-                        dfs_stack.push(DfsStep { node: nxt, neighbors, next_i: 0 });
-                    }
-                } else {
-                    let finished = top.node;
-                    let _ = dfs_stack.pop();
-                    let _ = path.pop();
-                    state[finished] = 2;
+            *position = Some(path.len());
+            path.push(id);
+            let task = file.tasks.as_slice().get(idx).ok_or_else(|| {
+                err_text(|out| out.str("missing dependencies for ").str(id))
+            })?;
+            let mut next: Option<(&str, usize)> = None;
+            for dependency in task.deps.iter() {
+                let name = dependency.as_str();
+                let &dep = id_to_idx.get(name).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency index for ").str(name))
+                })?;
+                let degree = in_degree.get(dep).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency count for ").str(name))
+                })?;
+                if *degree > 0 && next.map_or(true, |(best, _)| name < best) {
+                    next = Some((name, dep));
                 }
             }
+            current = next.ok_or_else(|| {
+                err_text(|out| out.str("no remaining dependency for ").str(id))
+            })?;
         }
-
-        let mut fallback = Vec::with_capacity(remaining.len());
-        for &node_i in remaining.iter() {
-            fallback.push(String::from_str(file.tasks[node_i].id.as_str()));
-        }
-        fallback
-    }
-
-    fn sorted_remaining_deps(
-        file: &TaskFile,
-        in_degree: &[usize],
-        deps: &[usize],
-    ) -> Vec<usize> using alloc: Alloc<'_> {
-        let mut out = Vec::new();
-        for &d in deps {
-            if in_degree[d] > 0 {
-                out.push(d);
-            }
-        }
-        out.as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
-        out
     }
 
     /// Sorts tasks by `id`, sorts/dedups `deps` and normalized `touches`, and strips empty optional strings.
@@ -1165,10 +1128,9 @@ mod dag {
     }
 
     fn short_commit(commit: &str) -> &str {
-        match commit.char_indices().nth(10) {
-            Some((end, _)) => &commit[..end],
-            None => commit,
-        }
+        commit.char_indices().nth(10)
+            .and_then(|(end, _)| commit.get(..end))
+            .unwrap_or(commit)
     }
 
     pub(super) fn exec_check(
@@ -1177,16 +1139,13 @@ mod dag {
         format: OutputFormat,
     ) -> Result<CommandOutput, DagError> using alloc: Alloc<'_> {
         let topo = validate_dag(file)?;
-        let mut counts = [0usize; 5];
-        for task in file.tasks.iter() {
-            counts[task.status.index()] += 1;
-        }
+        let count_for = |st: Status| file.tasks.iter().filter(|task| task.status == st).count();
 
         let stdout = match format {
             OutputFormat::Json => {
                 let mut counts_map: Map = json::map();
                 for st in ALL_STATUSES {
-                    counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(counts[st.index()]))));
+                    counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(count_for(st)))));
                 }
                 let mut res = json::map();
                 res.put("ok", Value::Bool(true));
@@ -1205,7 +1164,7 @@ mod dag {
                     .str(" tasks, acyclic DAG (");
                 let mut first = true;
                 for st in STATUS_ORDER {
-                    let count = counts[st.index()];
+                    let count = count_for(st);
                     if count > 0 {
                         if !first {
                             out.str(", ");
@@ -1308,7 +1267,7 @@ mod dag {
         };
         let take_n = limit.min(info.parallel_wave.len());
 
-        let mut popped_ids: Vec<String> = Vec::with_capacity(take_n);
+        let mut popped_ids: Vec<String> = Vec::new();
         for item in info.parallel_wave.as_slice().iter().take(take_n) {
             popped_ids.push(String::from_str(item.id.as_str()));
         }
@@ -1334,7 +1293,7 @@ mod dag {
         let _topo = validate_dag(file)?;
         let updated_file = task_file_to_json(file);
 
-        let mut popped_canon: Vec<Task> = Vec::with_capacity(take_n);
+        let mut popped_canon: Vec<Task> = Vec::new();
         for popped_id in popped_ids.iter() {
             if let Some(task) = file
                 .tasks
@@ -1611,18 +1570,14 @@ mod dag {
             status_by_id.insert(task.id.as_str(), task.status);
         }
 
-        let mut grouped: [Vec<Task>; 5] = [
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ];
-        for task in file.tasks.iter() {
-            grouped[task.status.index()].push(task.clone_in());
-        }
-        for bucket in &mut grouped {
+        let mut grouped = Vec::new();
+        for st in STATUS_ORDER {
+            let mut bucket = Vec::new();
+            for task in file.tasks.iter().filter(|task| task.status == st) {
+                bucket.push(task.clone_in());
+            }
             sort_tasks_by_priority_id(bucket.as_mut_slice());
+            grouped.push((st, bucket));
         }
 
         let ready_strict = compute_ready(file.tasks.as_slice(), false);
@@ -1632,8 +1587,7 @@ mod dag {
             OutputFormat::Json => {
                 let mut counts_map = json::map();
                 let mut by_status_map = json::map();
-                for st in STATUS_ORDER {
-                    let items = &grouped[st.index()];
+                for (st, items) in grouped.iter() {
                     counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(items.len()))));
                     by_status_map.put(
                         st.as_str(),
@@ -1670,18 +1624,17 @@ mod dag {
                 out.str("DAG Task Queue (")
                     .int(file.tasks.len())
                     .str(" total) - ");
-                for (i, st) in STATUS_ORDER.iter().enumerate() {
+                for (i, (st, items)) in grouped.iter().enumerate() {
                     if i > 0 {
                         out.str(" | ");
                     }
                     out.str(st.as_str())
                         .str(": ")
-                        .int(grouped[st.index()].len());
+                        .int(items.len());
                 }
                 out.byte(b'\n');
 
-                for st in STATUS_ORDER {
-                    let items = &grouped[st.index()];
+                for (st, items) in grouped.iter() {
                     if items.is_empty() {
                         continue;
                     }
@@ -1691,7 +1644,7 @@ mod dag {
                         .int(items.len())
                         .str("):\n");
                     for task in items.iter() {
-                        if st == Status::Pending && !task.deps.is_empty() {
+                        if *st == Status::Pending && !task.deps.is_empty() {
                             let mut unmet: Vec<String> = Vec::new();
                             for dep in task.deps.iter() {
                                 if status_by_id.get(dep.as_str()) != Some(&Status::Done) {
@@ -1811,7 +1764,14 @@ fn opt_u64_field(f: &Fields<'_>, name: &str) -> Result<Option<u64>, InputError> 
                 Err(InputError(msg))
             }
         },
-        Some(_) => {
+        Some(
+            Value::Bool(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_)
+        ) => {
             let mut msg = f.at(name);
             msg.push_str(" must be a non-negative integer or null");
             Err(InputError(msg))
@@ -2122,11 +2082,11 @@ fn run_local(
                 None => dag::Status::Pending,
             };
             let priority = args.priority.unwrap_or(1);
-            let mut deps = cap::Vec::with_capacity(args.deps.len());
+            let mut deps = cap::Vec::new();
             for d in &args.deps {
                 deps.push(cap::String::from_str(d.as_str()));
             }
-            let mut touches = cap::Vec::with_capacity(args.touches.len());
+            let mut touches = cap::Vec::new();
             for p in &args.touches {
                 touches.push(cap::String::from_str(p.as_str()));
             }
@@ -2463,9 +2423,11 @@ fn check_touches_conflict_exclusion_between_popped_and_in_progress() {
 
         let mut file = dag::TaskFile { version: 1, tasks };
         let ready = dag::compute_ready(file.tasks.as_slice(), false);
-        check_ok(ready.parallel_wave.len() == 2, "parallel wave picks exactly 2 disjoint tasks");
-        check_ok(ready.parallel_wave[0].id.as_str() == "win-a", "first wave task is win-a");
-        check_ok(ready.parallel_wave[1].id.as_str() == "win-b", "second wave task is win-b");
+        let [first, second] = ready.parallel_wave.as_slice() else {
+            blaze_script::fail(SCRIPT, "parallel wave picks exactly 2 disjoint tasks");
+        };
+        check_ok(first.id.as_str() == "win-a", "first wave task is win-a");
+        check_ok(second.id.as_str() == "win-b", "second wave task is win-b");
         check_ok(ready.deferred_by_conflict.len() == 3, "3 tasks deferred by conflict");
 
         let popped1 = dag::exec_pop(
@@ -2551,7 +2513,7 @@ fn check_kahn_forward_wake_and_round_trip() {
 
         let staged_ready = dag::compute_ready(file.tasks.as_slice(), true);
         check_ok(
-            staged_ready.parallel_wave.len() == 1 && staged_ready.parallel_wave[0].id.as_str() == "step-2",
+            matches!(staged_ready.parallel_wave.as_slice(), [task] if task.id.as_str() == "step-2"),
             "staged ready includes step-2",
         );
 
@@ -2574,7 +2536,7 @@ fn check_kahn_forward_wake_and_round_trip() {
             blaze_script::fail(SCRIPT, "done stdout has newly_unlocked list");
         };
         check_ok(unlocked.len() == 1, "done step-1 unlocks exactly 1 task");
-        if let Value::Map(ref item) = unlocked[0] {
+        if let [Value::Map(item)] = unlocked.as_slice() {
             check_ok(
                 matches!(item.get("id"), Some(Value::Text(s)) if s.as_str() == "step-2"),
                 "done step-1 wakes step-2 (not step-3)",
@@ -2628,7 +2590,7 @@ fn check_add_cycle_rejected_without_mutating_file() {
         let res = run_local(&path, &bad_req);
         check_ok(res.is_err(), "adding self-cycle task fails");
         bad_req.deps.clear();
-        bad_req.touches[0] = String::from("././");
+        bad_req.touches = vec![String::from("././")];
         check_ok(run_local(&path, &bad_req).is_err(), "a path that normalizes to empty is rejected");
         bad_req.touches.clear();
         bad_req.owner = Some(String::from("  "));

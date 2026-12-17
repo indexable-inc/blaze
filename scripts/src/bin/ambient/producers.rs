@@ -141,12 +141,12 @@ fn tokens(text: &str) -> Vec<(usize, Tok<'_>)> {
     // The line of byte `counted`, kept up to date as `at` moves on.
     let (mut line, mut counted, mut at) = (1, 0, 0);
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        line += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
+    while let Some(&byte) = bytes.get(at) {
+        line += source_span(text, counted, at).as_bytes().iter().filter(|b| **b == b'\n').count();
         counted = at;
         let next = bytes.get(at + 1).copied();
-        let (tok, end) = match bytes[at] {
-            b'/' if next == Some(b'/') => (None, text[at..].find('\n').map_or(bytes.len(), |n| at + n)),
+        let (tok, end) = match byte {
+            b'/' if next == Some(b'/') => (None, source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n)),
             b'/' if next == Some(b'*') => (None, comment_end(bytes, at)),
             b'"' => {
                 let end = string_end(bytes, at + 1);
@@ -154,25 +154,25 @@ fn tokens(text: &str) -> Vec<(usize, Tok<'_>)> {
             }
             b'\'' => (None, quote_end(text, at)),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
-                let stop = at + ident_len(&bytes[at..]);
+                let stop = at + ident_len(source_span(text, at, text.len()).as_bytes());
                 let end = word_end(text, at).max(stop);
                 if end == stop {
-                    (Some(Tok::Word(&text[at..end])), end)
+                    (Some(Tok::Word(source_span(text, at, end))), end)
                 } else {
                     // A prefixed literal (`b"`, `r#"`, ...), a byte character (`b'x'`) or a raw
                     // identifier (`r#type`).
-                    let hashes = bytes[stop..end].iter().take_while(|b| **b == b'#').count();
+                    let hashes = source_span(text, stop, end).as_bytes().iter().take_while(|b| **b == b'#').count();
                     let open = stop + hashes;
                     match bytes.get(open) {
                         Some(b'"') => (Some(Tok::Str(inner(text, open + 1, end, hashes))), end),
                         Some(b'\'') => (None, end),
-                        Some(_) | None => (Some(Tok::Word(&text[open..end])), end),
+                        Some(_) | None => (Some(Tok::Word(source_span(text, open, end))), end),
                     }
                 }
             }
             b if b.is_ascii_whitespace() => (None, at + 1),
             b if b.is_ascii() => (Some(Tok::Punct(b)), at + 1),
-            _ => (None, at + text[at..].chars().next().map_or(1, char::len_utf8)),
+            _ => (None, at + source_span(text, at, text.len()).chars().next().map_or(1, char::len_utf8)),
         };
         if let Some(tok) = tok {
             out.push((line, tok));

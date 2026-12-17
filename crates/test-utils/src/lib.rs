@@ -8,7 +8,7 @@
 //!   benchmark's timer ([`bench`]).
 //!
 //! Test tooling reads the process's environment and files by design (`UPDATE_EXPECT`, snapshot
-//! files, the benchmarks' inputs) and prints to standard error; those lines stay on Rust's `std`
+//! files) and prints to standard error; those lines stay on Rust's `std`
 //! until a test is handed bstd's capabilities (std.md, row S5b).
 
 #![forbid(unsafe_code)]
@@ -66,10 +66,19 @@ macro_rules! assert_eq_text {
 #[track_caller]
 pub fn extract_range(text: &str) -> (TextRange, String) {
     // Locate both markers before joining slices, which can itself form a new marker.
-    let (before, rest) = text.split_once(CURSOR_MARKER).expect("fixture lacks opening $0");
-    let (inside, after) = rest.split_once(CURSOR_MARKER).expect("fixture lacks closing $0");
-    let start = u32::try_from(before.len()).expect("fixture start exceeds TextSize");
-    let end = u32::try_from(before.len() + inside.len()).expect("fixture end exceeds TextSize");
+    let Some((before, rest)) = text.split_once(CURSOR_MARKER) else {
+        panic!("fixture lacks opening $0");
+    };
+    let Some((inside, after)) = rest.split_once(CURSOR_MARKER) else {
+        panic!("fixture lacks closing $0");
+    };
+    let Ok(start) = u32::try_from(before.len()) else {
+        panic!("fixture start exceeds TextSize");
+    };
+    // The two disjoint slices together are shorter than the original input.
+    let Ok(end) = u32::try_from(before.len() + inside.len()) else {
+        panic!("fixture end exceeds TextSize");
+    };
     (TextRange::new(TextSize::from(start), TextSize::from(end)), [before, inside, after].concat())
 }
 
@@ -86,14 +95,20 @@ pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
 
 /// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
 /// workspace root marker (`Cargo.toml` + `crates/`).
+/// Fails the calling test if the workspace is missing.
+#[track_caller]
 pub fn repo_root() -> PathBuf {
     let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    repo_root_from(start).unwrap_or_else(|| panic!("no workspace root above {}", start.display()))
+    let Some(root) = repo_root_from(start) else {
+        panic!("no workspace root above {}", start.display());
+    };
+    root
 }
 
 /// Returns the path to the root directory of the workspace.
 pub fn project_root() -> Utf8PathBuf {
-    Utf8PathBuf::from_path_buf(repo_root()).expect("workspace root must be UTF-8")
+    // Every ancestor is a component prefix of the UTF-8 manifest directory.
+    Utf8PathBuf::from(repo_root().to_string_lossy().as_ref())
 }
 
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {

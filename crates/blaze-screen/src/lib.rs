@@ -33,7 +33,10 @@ fn copy_prefix(dst: &mut [u8], src: &str, limit: usize) -> usize {
     while !src.is_char_boundary(end) {
         end -= 1;
     }
-    dst[..end].copy_from_slice(&src.as_bytes()[..end]);
+    let (Some(target), Some(prefix)) = (dst.get_mut(..end), src.get(..end)) else {
+        return 0;
+    };
+    target.copy_from_slice(prefix.as_bytes());
     end
 }
 
@@ -42,7 +45,7 @@ fn utf8_tail(src: &str, limit: usize) -> &str {
     while !src.is_char_boundary(start) {
         start += 1;
     }
-    &src[start..]
+    src.get(start..).unwrap_or("")
 }
 
 fn stored_str(bytes: &[u8], len: usize) -> &str {
@@ -51,9 +54,12 @@ fn stored_str(bytes: &[u8], len: usize) -> &str {
 
 const fn u16_to_usize(value: u16) -> usize {
     let [lo, hi] = value.to_le_bytes();
-    let mut bytes = [0; core::mem::size_of::<usize>()];
-    bytes[0] = lo;
-    bytes[1] = hi;
+    #[cfg(target_pointer_width = "16")]
+    let bytes = [lo, hi];
+    #[cfg(target_pointer_width = "32")]
+    let bytes = [lo, hi, 0, 0];
+    #[cfg(target_pointer_width = "64")]
+    let bytes = [lo, hi, 0, 0, 0, 0, 0, 0];
     usize::from_le_bytes(bytes)
 }
 

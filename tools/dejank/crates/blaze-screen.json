@@ -112,6 +112,22 @@
         "crates/blaze-screen/src/theme.rs",
         "crates/blaze-screen/src/top_view.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Remove direct production indexing and match remote status variants explicitly.",
+      "mechanism": "Use checked access for telemetry, throughput buckets, UTF-8 text, ring buffers, worker slots and test rows. Shift test slots and name keys together, destructure numeric bytes, pair palette coordinates with intensities and enumerate Stage and Answered variants.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs"
+      ]
     }
   ],
   "open": [],
@@ -127,6 +143,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility.",
     "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review.",
-    "H278 source review, 14 files. Report, Unicode and simulation APIs match. No Stage-0 changes needed."
+    "H278 source review, 14 files. Report, Unicode and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all 13 production files, excluding dashboard_tests.rs and cfg(test) code. No remaining violations found for panic paths, indexing and narrowing, untrusted Vec capacity, deterministic hash iteration, float ordering, exhaustive enum matches or Stage-0 compatibility. No builds or tests ran."
   ]
 }

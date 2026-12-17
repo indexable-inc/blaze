@@ -528,6 +528,7 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
     let found = affected_with_whole(packages, &code, args.dependents, "")?;
     let count = found.order.len();
     let total = packages.len();
+    let threshold = u128::try_from(args.threshold_pct).map_err(|_| "negative threshold_pct")?;
     let (mode, reason) = if !args.force_full.is_empty() {
         ("full", args.force_full.clone())
     } else if let Some(reason) = trigger {
@@ -536,7 +537,7 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
         ("none", format!("0/{total} workspace crates affected"))
     } else if total <= 1 || count >= total {
         ("full", format!("{count}/{total} workspace crates affected (all members)"))
-    } else if (count as u128) * 100 > (total as u128) * (args.threshold_pct as u128) {
+    } else if (count as u128) * 100 > (total as u128) * threshold {
         ("full", format!("{count}/{total} workspace crates affected (>{}% threshold)", args.threshold_pct))
     } else {
         ("scoped", format!("{count}/{total} workspace crates affected (<={}% threshold)", args.threshold_pct))
@@ -943,23 +944,29 @@ fn selftest_route() -> Result<(), String> {
     for (name, source, canary) in cases {
         let file = format!("crates/{name}/src/{source}");
         let plan = route(&packages, &[&file], &args)?;
-        let steps = &plan.steps;
+        let [item, ready, unit, extra @ ..] = plan.steps.as_slice() else {
+            return Err(format!("missing route steps for {name}"));
+        };
         let context = if name == "blaze-bootstrap" { name } else { "blaze-cli" };
         expect(plan.rust_files == [file] && plan.found.changed == [name], "only the touched owner is direct");
         expect(
-            steps[0].argv == [
+            item.argv == [
                 "make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=origin/main",
                 &format!("ITEM_CONTEXT={context}"), &format!("PATH_FILTER=crates/{name}"), "STAGE1_EXE=/pin/stage1",
             ],
             &format!("scoped item check for {name}"),
         );
-        expect(steps[1].argv == ["blaze", "check", "--driver=ready", "-p", name], "ready on direct owner");
-        expect(steps[2].id == format!("unit-test:{name}") && steps[2].argv == ["blaze", "test", "-p", name, "--lib"],
+        expect(ready.argv == ["blaze", "check", "--driver=ready", "-p", name], "ready on direct owner");
+        expect(unit.id == format!("unit-test:{name}") && unit.argv == ["blaze", "test", "-p", name, "--lib"],
             "test only the directly touched package");
-        expect(steps.len() == if canary { 4 } else { 3 }, &format!("canary selection for {name}"));
         if canary {
-            expect(steps[3].argv == ["blaze", "test", "-p", "blaze-ladder", "--test", "canary_ladder"],
+            let [ladder] = extra else {
+                return Err(format!("expected one canary for {name}"));
+            };
+            expect(ladder.argv == ["blaze", "test", "-p", "blaze-ladder", "--test", "canary_ladder"],
                 "direct or dependent compiler change runs the ladder");
+        } else {
+            expect(extra.is_empty(), &format!("unexpected canary for {name}"));
         }
         expect(plan.shown(&args.base).contains("\"est_parallel_secs\": 60"), "sum of group maxima");
     }
@@ -969,9 +976,12 @@ fn selftest_route() -> Result<(), String> {
     args.base.clear();
     args.stage1_exe.clear();
     let both = route(&packages, &["crates/blaze-emit/src/arm64.rs", "crates/blaze-lir/src/simplify.rs"], &args)?;
-    expect(both.steps[0].argv == ["make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=HEAD", "ITEM_CONTEXT=blaze-cli"],
+    let [item, _, lir, emit, ..] = both.steps.as_slice() else {
+        return Err("missing multi-crate route steps".to_owned());
+    };
+    expect(item.argv == ["make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=HEAD", "ITEM_CONTEXT=blaze-cli"],
         "multiple crates have no path filter or implicit pin");
-    expect(both.steps[2].id == "unit-test:blaze-lir" && both.steps[3].id == "unit-test:blaze-emit",
+    expect(lir.id == "unit-test:blaze-lir" && emit.id == "unit-test:blaze-emit",
         "unit tests follow dependencies");
     let docs = route(&packages, &["docs/usage.md"], &args)?;
     expect(docs.steps.is_empty() && docs.found.elsewhere == 1, "documentation needs no oracle");
@@ -982,7 +992,7 @@ fn selftest_route() -> Result<(), String> {
     }
     args.force_full = "forced".to_owned();
     let full = route(&packages, &[], &args)?;
-    expect(full.found.all && full.steps[0].argv == ["blaze", "check", "--driver=ready", "--workspace"]
+    expect(full.found.all && full.steps.first().is_some_and(|step| step.argv == ["blaze", "check", "--driver=ready", "--workspace"])
         && full.steps.iter().filter(|s| s.kind == "unit-test").count() == 4, "bounded full-workspace route");
     Ok(())
 }
@@ -1031,14 +1041,16 @@ fn selftest() {
         names == ["cargo-front", "codegen", "hash", "ids", "link", "lint-cli", "lone"],
         &format!("the members, the excluded one left out: {}", repr_strs(&names)),
     );
-    let needs = |name: &str| by_name[name].needs.iter().cloned().collect::<Vec<String>>();
+    let member = |name: &str| by_name.get(name).copied()
+        .unwrap_or_else(|| fail(SCRIPT, &format!("missing workspace member {name}")));
+    let needs = |name: &str| member(name).needs.iter().cloned().collect::<Vec<String>>();
     expect(
         needs("ids") == ["hash"] && needs("link") == ["ids"] && needs("codegen") == ["ids"],
         "a `workspace = true` dependency is the member the root names, and a registry crate is none",
     );
     expect(needs("cargo-front") == ["codegen", "link"], "a renamed dependency and a target's are followed");
     expect(
-        by_name["hash"].dev_needs.iter().eq(["cargo-front"]) && needs("hash").is_empty(),
+        member("hash").dev_needs.iter().eq(["cargo-front"]) && needs("hash").is_empty(),
         "a dev-dependency is kept apart",
     );
     expect(needs("lint-cli") == ["hash"], "a path out of the member's directory is followed");

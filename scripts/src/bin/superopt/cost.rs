@@ -92,8 +92,8 @@ fn op_profile(op: SliceOp, isa: TargetIsa) -> OpProfile {
     }
 }
 
-fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
-    let SliceNode::Op { op, args, .. } = &slice.nodes[idx] else {
+fn fusion_discount_milli(slice: &AirSlice, node: &SliceNode, isa: TargetIsa) -> u32 {
+    let SliceNode::Op { op, args, .. } = node else {
         return 0;
     };
     match isa {
@@ -102,7 +102,7 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             if matches!(op, SliceOp::And | SliceOp::Or | SliceOp::Xor) && args.len() == 2 {
                 let has_not_child = args
                     .iter()
-                    .any(|&a| matches!(slice.nodes[a as usize], SliceNode::Op { op: SliceOp::Not, .. }));
+                    .any(|&a| matches!(slice.nodes.get(usize::from(a)), Some(SliceNode::Op { op: SliceOp::Not, .. })));
                 if has_not_child {
                     return 900;
                 }
@@ -111,7 +111,7 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             if matches!(op, SliceOp::Add | SliceOp::Sub) && args.len() == 2 {
                 let has_mul = args
                     .iter()
-                    .any(|&a| matches!(slice.nodes[a as usize], SliceNode::Op { op: SliceOp::Mul, .. }));
+                    .any(|&a| matches!(slice.nodes.get(usize::from(a)), Some(SliceNode::Op { op: SliceOp::Mul, .. })));
                 if has_mul {
                     return 800;
                 }
@@ -122,9 +122,10 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             {
                 let has_const_shift = args.iter().any(|&a| {
                     matches!(
-                        &slice.nodes[a as usize],
-                        SliceNode::Op { op: SliceOp::Shl | SliceOp::Lshr | SliceOp::Ashr, args: sa, .. }
-                        if sa.len() == 2 && matches!(slice.nodes[sa[1] as usize], SliceNode::Const(_))
+                        slice.nodes.get(usize::from(a)),
+                        Some(SliceNode::Op { op: SliceOp::Shl | SliceOp::Lshr | SliceOp::Ashr, args: sa, .. })
+                        if matches!(sa.as_slice(), [_, shift]
+                            if matches!(slice.nodes.get(usize::from(*shift)), Some(SliceNode::Const(_))))
                     )
                 });
                 if has_const_shift {
@@ -138,7 +139,7 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             if *op == SliceOp::And && args.len() == 2 {
                 let has_not = args
                     .iter()
-                    .any(|&a| matches!(slice.nodes[a as usize], SliceNode::Op { op: SliceOp::Not, .. }));
+                    .any(|&a| matches!(slice.nodes.get(usize::from(a)), Some(SliceNode::Op { op: SliceOp::Not, .. })));
                 if has_not {
                     return 850;
                 }
@@ -147,9 +148,10 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             if *op == SliceOp::Add && args.len() == 2 {
                 let has_lea_shift = args.iter().any(|&a| {
                     matches!(
-                        &slice.nodes[a as usize],
-                        SliceNode::Op { op: SliceOp::Shl, args: sa, .. }
-                        if sa.len() == 2 && matches!(slice.nodes[sa[1] as usize], SliceNode::Const(1..=3))
+                        slice.nodes.get(usize::from(a)),
+                        Some(SliceNode::Op { op: SliceOp::Shl, args: sa, .. })
+                        if matches!(sa.as_slice(), [_, shift]
+                            if matches!(slice.nodes.get(usize::from(*shift)), Some(SliceNode::Const(1..=3))))
                     )
                 });
                 if has_lea_shift {
@@ -171,27 +173,25 @@ impl CostModel for StaticSiliconCost {
         if usize::from(slice.root) >= slice.nodes.len() {
             return u32::MAX;
         }
-        let mut ready_milli = vec![0u32; slice.nodes.len()];
+        let mut ready_milli = Vec::<u32>::new();
         let mut total_pressure = 0u32;
         let mut const_materializations = 0u32;
 
-        for (i, node) in slice.nodes.iter().enumerate() {
-            match node {
-                SliceNode::Var(_) => {
-                    ready_milli[i] = 0;
-                }
+        for node in &slice.nodes {
+            let ready = match node {
+                SliceNode::Var(_) => 0,
                 SliceNode::Const(c) => {
-                    ready_milli[i] = 0;
                     // Large immediates outside 12-bit/16-bit encoding require a `movz/movk` uOp.
                     if *c > 4095 {
                         const_materializations = const_materializations.saturating_add(350);
                     } else if *c > 0 {
                         const_materializations = const_materializations.saturating_add(100);
                     }
+                    0
                 }
                 SliceNode::AllOnes => {
-                    ready_milli[i] = 0;
                     const_materializations = const_materializations.saturating_add(100);
+                    0
                 }
                 SliceNode::Op { op, args, .. } => {
                     if args.len() != op.arity() {
@@ -202,21 +202,24 @@ impl CostModel for StaticSiliconCost {
                     // the child and grandchild lookups in fusion_discount_milli.
                     let mut max_dep = 0u32;
                     for &arg in args {
-                        let Some(&ready) = ready_milli[..i].get(usize::from(arg)) else {
+                        let Some(&ready) = ready_milli.get(usize::from(arg)) else {
                             return u32::MAX;
                         };
                         max_dep = max_dep.max(ready);
                     }
-                    let discount = fusion_discount_milli(slice, i, isa);
+                    let discount = fusion_discount_milli(slice, node, isa);
                     let eff_lat = prof.latency_milli.saturating_sub(discount / 2);
-                    ready_milli[i] = max_dep.saturating_add(eff_lat);
                     total_pressure = total_pressure
                         .saturating_add(prof.uop_pressure_milli.saturating_sub(discount / 3));
+                    max_dep.saturating_add(eff_lat)
                 }
-            }
+            };
+            ready_milli.push(ready);
         }
 
-        let crit_path = ready_milli[usize::from(slice.root)];
+        let Some(&crit_path) = ready_milli.get(usize::from(slice.root)) else {
+            return u32::MAX;
+        };
         // Combined milli-cycle score: critical path latency + port pressure + const mat overhead.
         // A pure variable (`?0`) has score 0; a single constant has score <= 350; 1 ALU op >= 1250.
         crit_path
@@ -256,13 +259,13 @@ impl TinyNnueCost {
         let mut w0 = [[0i16; NNUE_H1]; NNUE_INPUTS];
         for row in &mut w0 {
             for cell in row.iter_mut() {
-                *cell = ((rng.next_u64() % 17) as i16) - 8;
+                *cell = i16::try_from(rng.next_u64() % 17).unwrap_or(0) - 8;
             }
         }
         let mut w1 = [[0i16; NNUE_H2]; NNUE_H1];
         for row in &mut w1 {
             for cell in row.iter_mut() {
-                *cell = ((rng.next_u64() % 17) as i16) - 8;
+                *cell = i16::try_from(rng.next_u64() % 17).unwrap_or(0) - 8;
             }
         }
         Self {
@@ -290,25 +293,28 @@ impl TinyNnueCost {
 
         // 4..31: op-kind presence + multiplicity buckets (first 27 ops)
         let mut op_counts = [0u8; 27];
-        let mut depth = vec![0usize; slice.nodes.len()];
+        let mut depth = Vec::<usize>::new();
         let mut fusions = 0usize;
-        for (i, node) in slice.nodes.iter().enumerate() {
+        for node in &slice.nodes {
+            let mut d = 0;
             if let SliceNode::Op { op, args, .. } = node {
                 let idx = (*op as usize).min(26);
-                op_counts[idx] = op_counts[idx].saturating_add(1);
-                let d = args.iter().map(|&a| depth[a as usize]).max().unwrap_or(0) + 1;
-                depth[i] = d;
-                if fusion_discount_milli(slice, i, isa) > 0 {
+                if let Some(count) = op_counts.get_mut(idx) {
+                    *count = count.saturating_add(1);
+                }
+                d = args.iter().filter_map(|&a| depth.get(usize::from(a))).copied().max().unwrap_or(0) + 1;
+                if fusion_discount_milli(slice, node, isa) > 0 {
                     fusions += 1;
                 }
                 // 64..112: parent-child op-bigram hashes
                 for &a in args {
-                    if let SliceNode::Op { op: child_op, .. } = slice.nodes[a as usize] {
-                        let bigram = (idx.wrapping_mul(31) ^ (child_op as usize)) % 48;
+                    if let Some(SliceNode::Op { op: child_op, .. }) = slice.nodes.get(usize::from(a)) {
+                        let bigram = (idx.wrapping_mul(31) ^ (*child_op as usize)) % 48;
                         feats.push(64 + bigram);
                     }
                 }
             }
+            depth.push(d);
         }
         for (op_i, &cnt) in op_counts.iter().enumerate() {
             if cnt >= 1 {
@@ -320,7 +326,7 @@ impl TinyNnueCost {
         }
 
         // 48..56: DAG critical-path depth bucket
-        let max_d = depth.get(slice.root as usize).copied().unwrap_or(0);
+        let max_d = depth.get(usize::from(slice.root)).copied().unwrap_or(0);
         feats.push(48 + max_d.min(7));
 
         // 56..64: total op count bucket
@@ -341,40 +347,32 @@ impl TinyNnueCost {
     /// Forward pass returning `(predicted_residual_milli, hidden1_act, hidden2_act)`.
     fn forward(&self, feats: &[usize]) -> (i32, [i32; NNUE_H1], [i32; NNUE_H2]) {
         // Sparse accumulator L0: b0 + sum_{f in feats} w0[f]
-        let mut acc = [0i32; NNUE_H1];
-        for j in 0..NNUE_H1 {
-            acc[j] = i32::from(self.b0[j]);
-        }
+        let mut acc = self.b0.map(i32::from);
         for &f in feats {
-            if f < NNUE_INPUTS {
-                let row = &self.w0[f];
-                for j in 0..NNUE_H1 {
-                    acc[j] += i32::from(row[j]);
+            if let Some(row) = self.w0.get(f) {
+                for (sum, &weight) in acc.iter_mut().zip(row) {
+                    *sum += i32::from(weight);
                 }
             }
         }
-        // Clipped ReLU [0, QA]
-        let mut h1 = [0i32; NNUE_H1];
-        for j in 0..NNUE_H1 {
-            h1[j] = acc[j].clamp(0, NNUE_QA);
-        }
+        let h1 = acc.map(|sum| sum.clamp(0, NNUE_QA));
 
         // Hidden layer L1 + Clipped ReLU
-        let mut h2 = [0i32; NNUE_H2];
-        for k in 0..NNUE_H2 {
-            let mut sum = i32::from(self.b1[k]) * NNUE_SCALE;
-            for j in 0..NNUE_H1 {
-                sum += h1[j] * i32::from(self.w1[j][k]);
+        let mut sums = self.b1.map(|bias| i32::from(bias) * NNUE_SCALE);
+        for (&activation, row) in h1.iter().zip(&self.w1) {
+            for (sum, &weight) in sums.iter_mut().zip(row) {
+                *sum += activation * i32::from(weight);
             }
-            h2[k] = (sum / NNUE_SCALE).clamp(0, NNUE_QA);
         }
+        let h2 = sums.map(|sum| (sum / NNUE_SCALE).clamp(0, NNUE_QA));
 
         // Linear output head -> milli-cycle residual
         let mut out = i64::from(self.b2);
-        for k in 0..NNUE_H2 {
-            out += i64::from((h2[k] * i32::from(self.w2[k])) / NNUE_SCALE);
+        for (&activation, &weight) in h2.iter().zip(&self.w2) {
+            out += i64::from((activation * i32::from(weight)) / NNUE_SCALE);
         }
-        (out.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, h1, h2)
+        let residual = i32::try_from(out).unwrap_or(if out < 0 { i32::MIN } else { i32::MAX });
+        (residual, h1, h2)
     }
 
     /// Deterministic binary serialization (`NNUE1` magic + little-endian weights + BLAKE3-256 checksum).
@@ -423,51 +421,45 @@ impl TinyNnueCost {
                 expected_payload + 32
             ));
         }
-        if &bytes[..5] != NNUE_MAGIC {
-            return Err("invalid NNUE magic header".to_owned());
-        }
-        let payload = &bytes[..expected_payload];
+        let payload = bytes.get(..expected_payload).ok_or("truncated NNUE payload")?;
+        let mut weights = payload.strip_prefix(NNUE_MAGIC).ok_or("invalid NNUE magic header")?;
         let expected_hash = blaze_blake3::hash(payload);
-        if &bytes[expected_payload..] != expected_hash.as_slice() {
+        if bytes.get(expected_payload..) != Some(expected_hash.as_slice()) {
             return Err("NNUE BLAKE3 checksum mismatch".to_owned());
         }
 
-        let mut pos = 5;
-        let mut read_i16 = || -> i16 {
-            let v = i16::from_le_bytes([payload[pos], payload[pos + 1]]);
-            pos += 2;
-            v
+        let mut read_i16 = || -> Result<i16, String> {
+            let [lo, hi, rest @ ..] = weights else {
+                return Err("truncated NNUE weight".to_owned());
+            };
+            weights = rest;
+            Ok(i16::from_le_bytes([*lo, *hi]))
         };
         let mut w0 = [[0i16; NNUE_H1]; NNUE_INPUTS];
         for row in &mut w0 {
             for cell in row.iter_mut() {
-                *cell = read_i16();
+                *cell = read_i16()?;
             }
         }
         let mut b0 = [0i16; NNUE_H1];
         for cell in &mut b0 {
-            *cell = read_i16();
+            *cell = read_i16()?;
         }
         let mut w1 = [[0i16; NNUE_H2]; NNUE_H1];
         for row in &mut w1 {
             for cell in row.iter_mut() {
-                *cell = read_i16();
+                *cell = read_i16()?;
             }
         }
         let mut b1 = [0i16; NNUE_H2];
         for cell in &mut b1 {
-            *cell = read_i16();
+            *cell = read_i16()?;
         }
         let mut w2 = [0i16; NNUE_H2];
         for cell in &mut w2 {
-            *cell = read_i16();
+            *cell = read_i16()?;
         }
-        let b2 = i32::from_le_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ]);
+        let b2 = i32::from_le_bytes(weights.try_into().map_err(|_| "invalid NNUE output bias")?);
         Ok(Self { w0, b0, w1, b1, w2, b2 })
     }
 }
@@ -579,12 +571,12 @@ pub(crate) fn train_nnue_deterministic(
             err_sum += u128::from(pred.abs_diff(s.measured_milli_cycles));
         }
         // The average of u32 absolute differences is itself at most u32::MAX.
-        (err_sum / samples.len() as u128) as u32
+        u32::try_from(err_sum / samples.len() as u128).unwrap_or(u32::MAX)
     };
 
     let initial_mae_milli = eval_mae(model);
     let mut rng = SplitMix64::new(seed);
-    let mut order: Vec<usize> = (0..samples.len()).collect();
+    let mut order: Vec<_> = samples.iter().collect();
 
     for _epoch in 0..epochs {
         // Deterministic Fisher-Yates shuffle.
@@ -592,8 +584,7 @@ pub(crate) fn train_nnue_deterministic(
             let j = rng.next_usize(i + 1);
             order.swap(i, j);
         }
-        for &idx in &order {
-            let s = &samples[idx];
+        for &s in &order {
             let base = StaticSiliconCost.score_dag(&s.slice, s.isa);
             // Only scores with a learned residual participate in the update,
             // matching TinyNnueCost::score_dag.
@@ -603,7 +594,8 @@ pub(crate) fn train_nnue_deterministic(
             let target_residual = i64::from(s.measured_milli_cycles) - i64::from(base);
             let feats = TinyNnueCost::extract_sparse_features(&s.slice, s.isa);
             let (pred_res, h1, h2) = model.forward(&feats);
-            let err = (target_residual - i64::from(pred_res)).clamp(-2000, 2000) as i32;
+            let err = i32::try_from((target_residual - i64::from(pred_res)).clamp(-2000, 2000))
+                .unwrap_or(0);
             if err == 0 {
                 continue;
             }
@@ -611,42 +603,43 @@ pub(crate) fn train_nnue_deterministic(
             // Update output bias & L2 weights.
             model.b2 = model.b2.saturating_add(err / 8).clamp(-16_000, 16_000);
             let mut dh2 = [0i32; NNUE_H2];
-            for k in 0..NNUE_H2 {
-                if h2[k] > 0 {
-                    let grad_w2 = (err * h2[k]) / (NNUE_QA * 64);
-                    model.w2[k] = (i32::from(model.w2[k]) + grad_w2).clamp(-4096, 4096) as i16;
-                    if h2[k] < NNUE_QA {
-                        dh2[k] = (err * i32::from(model.w2[k])) / 1024;
+            for ((&act, weight), grad) in h2.iter().zip(&mut model.w2).zip(&mut dh2) {
+                if act > 0 {
+                    let grad_w2 = (err * act) / (NNUE_QA * 64);
+                    *weight = i16::try_from((i32::from(*weight) + grad_w2).clamp(-4096, 4096))
+                        .unwrap_or(*weight);
+                    if act < NNUE_QA {
+                        *grad = (err * i32::from(*weight)) / 1024;
                     }
                 }
             }
 
             // Backprop through L1 -> L0 sparse accumulator.
             let mut dh1 = [0i32; NNUE_H1];
-            for j in 0..NNUE_H1 {
-                if h1[j] == 0 {
+            for ((&act, row), grad) in h1.iter().zip(&mut model.w1).zip(&mut dh1) {
+                if act == 0 {
                     continue;
                 }
                 let mut acc_g = 0i32;
-                for k in 0..NNUE_H2 {
-                    if dh2[k] != 0 {
-                        let gw1 = (dh2[k] * h1[j]) / (NNUE_QA * 32);
-                        model.w1[j][k] =
-                            (i32::from(model.w1[j][k]) + gw1).clamp(-1024, 1024) as i16;
-                        acc_g += (dh2[k] * i32::from(model.w1[j][k])) / 128;
+                for (&g, weight) in dh2.iter().zip(row) {
+                    if g != 0 {
+                        let gw1 = (g * act) / (NNUE_QA * 32);
+                        *weight = i16::try_from((i32::from(*weight) + gw1).clamp(-1024, 1024))
+                            .unwrap_or(*weight);
+                        acc_g += (g * i32::from(*weight)) / 128;
                     }
                 }
-                if h1[j] < NNUE_QA {
-                    dh1[j] = acc_g;
+                if act < NNUE_QA {
+                    *grad = acc_g;
                 }
             }
             for &f in &feats {
-                if f < NNUE_INPUTS {
-                    for j in 0..NNUE_H1 {
-                        if dh1[j] != 0 {
-                            let step = dh1[j].clamp(-4, 4);
-                            model.w0[f][j] =
-                                (i32::from(model.w0[f][j]) + step).clamp(-512, 512) as i16;
+                if let Some(row) = model.w0.get_mut(f) {
+                    for (&g, weight) in dh1.iter().zip(row) {
+                        if g != 0 {
+                            let step = g.clamp(-4, 4);
+                            *weight = i16::try_from((i32::from(*weight) + step).clamp(-512, 512))
+                                .unwrap_or(*weight);
                         }
                     }
                 }

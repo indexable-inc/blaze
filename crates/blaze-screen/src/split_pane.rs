@@ -128,7 +128,8 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     if msb < 10 {
         // 1..1023 B/s -> 2..9% so small non-zero I/O still registers visibly.
         let pct = 2 + (msb * 7) / 10;
-        return pct.to_le_bytes()[0];
+        let [low, ..] = pct.to_le_bytes();
+        return low;
     }
     // Linearly map log2(bps) in [10.0, 30.0] (1 KiB/s .. 1 GiB/s) onto [10, 100] with 3-bit
     // sub-octave interpolation for smooth sparkline transitions.
@@ -136,7 +137,8 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     let frac = u32::from_le_bytes([frac & 0x7, 0, 0, 0]);
     let units = (msb - 10) * 8 + frac; // 0..160
     let pct = 10 + (units * 90 + 80) / 160;
-    if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
+    let [low, ..] = pct.to_le_bytes();
+    if pct > 100 { 100 } else { low }
 }
 
 /// Point-in-time host & child-process execution telemetry passed into [`SplitPane::on_tick`].
@@ -199,8 +201,7 @@ impl RunTelemetry {
 
     /// Valid slice of per-core busy percentages.
     pub fn cores(&self) -> &[u8] {
-        let len = usize::from(self.core_count).min(MAX_HUD_CORES);
-        &self.core_busy_pct[..len]
+        self.core_busy_pct.get(..usize::from(self.core_count)).unwrap_or(&self.core_busy_pct)
     }
 
     /// Rounded mean busy percentage (`0..=100`) across all reported logical cores.
@@ -212,7 +213,8 @@ impl RunTelemetry {
     pub const fn normalized_proc_cpu_pct(&self) -> u8 {
         let denom = if self.core_count > 0 { u32::from_le_bytes([self.core_count, 0, 0, 0]) } else { 1 };
         let pct = crate::u16_to_u32(self.proc_cpu_pct).saturating_add(denom / 2) / denom;
-        if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
+        let [low, ..] = pct.to_le_bytes();
+        if pct > 100 { 100 } else { low }
     }
 
     /// Effective machine-normalized CPU% (`0..=100%`) displayed on the header gauge and pushed
@@ -259,17 +261,14 @@ impl<const N: usize> SparklineRing<N> {
 
     /// Appends `pct` (clamped to `0..=100`), evicting the oldest sample when full.
     pub fn push(&mut self, pct: u8) {
-        if N == 0 {
-            return;
-        }
         let val = pct.min(100);
-        if self.len < N {
+        if let Some(slot) = self.buf.get_mut(self.len) {
             // The head only moves once the ring is full.
-            self.buf[self.len] = val;
+            *slot = val;
             self.len += 1;
-        } else {
-            self.buf[self.head] = val;
-            self.head = (self.head + 1) % N;
+        } else if let Some(slot) = self.buf.get_mut(self.head) {
+            *slot = val;
+            self.head = if self.head + 1 == N { 0 } else { self.head + 1 };
         }
     }
 
@@ -286,12 +285,19 @@ impl<const N: usize> SparklineRing<N> {
     /// Returns the `idx`-th chronological sample (`0` = oldest, `len - 1` = newest), or `0` if
     /// out of range.
     pub const fn get(&self, idx: usize) -> u8 {
-        if N == 0 || idx >= self.len() {
+        if self.head >= N || idx >= self.len() {
             return 0;
         }
         let tail = N - self.head;
         let slot = if idx < tail { self.head + idx } else { idx - tail };
-        self.buf[slot]
+        // Keep this const on Stage-0, where slice::get is not const.
+        if slot >= N {
+            return 0;
+        }
+        match self.buf.split_at(slot).1.first() {
+            Some(&sample) => sample,
+            None => 0,
+        }
     }
 
     /// Whether any sample in the ring is non-zero.
@@ -436,7 +442,7 @@ impl<const N: usize> OutputRing<N> {
     /// Returns the buffered bytes in FIFO order as two contiguous slices (second empty when
     /// unwrapped).
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
-        (&self.buf[..self.len], &[])
+        (self.buf.get(..self.len).unwrap_or(&[]), &[])
     }
 
     /// Clears all buffered bytes.
@@ -556,7 +562,9 @@ impl ActiveWorkerSlots {
                 return;
             }
         }
-        self.slots[MAX_DOCK_WORKERS - 1] = Some(entry);
+        if let Some(last) = self.slots.last_mut() {
+            *last = Some(entry);
+        }
         self.version = self.version.saturating_add(1);
     }
 

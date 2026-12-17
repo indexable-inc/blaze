@@ -662,14 +662,19 @@ impl RunStatus {
                 match step {
                     Step::Started => self.started = true,
                     Step::Says => self.held = true,
-                    Step::Began(Stage::BodyIds | Stage::Linking) if self.held && !self.target.is_empty() => {
-                        self.held = false;
-                        self.changed = true;
+                    Step::Began(Stage::BodyIds | Stage::Linking) => {
+                        if self.held && !self.target.is_empty() {
+                            self.held = false;
+                            self.changed = true;
+                        }
                     }
-                    Step::Began(_)
+                    Step::Began(
+                        Stage::Checking | Stage::Crates | Stage::Names | Stage::Roots
+                        | Stage::Lto | Stage::Assembling | Stage::Testing,
+                    )
                     | Step::Placed { .. }
                     | Step::Resolving { .. }
-                    | Step::Answered(_)
+                    | Step::Answered(Answered::Found | Answered::Made | Answered::Unkeyed)
                     | Step::Waits
                     | Step::Answers
                     | Step::Progress { .. }

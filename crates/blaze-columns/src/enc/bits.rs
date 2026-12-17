@@ -98,30 +98,38 @@ pub fn pack<A: core::alloc::Allocator>(
     let start = out.len();
     // Reserved above: this does not allocate.
     out.resize(start + bytes, 0);
-    pack_into(n, w, &mut out[start..], value);
-    Ok(())
+    let dst = out.get_mut(start..).ok_or(EncError::Corrupt { what: "missing packed output", at: start })?;
+    pack_into(n, w, dst, (0..n).map(value))
 }
 
 /// Packs directly into the reserved region of either kind of output buffer.
-pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -> u64) {
+pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], mut values: impl Iterator<Item = u64>) -> Result<(), EncError> {
     if w == 0 {
-        return;
+        return Ok(());
+    }
+    if w > 64 || dst.len() < packed_len(n, w) {
+        return Err(EncError::Corrupt { what: "invalid packed output size or width", at: dst.len() });
     }
     let keep = if plant::on(Plant::PackDropsTopBit) && w > 1 { mask(w - 1) } else { mask(w) };
     let (mut acc, mut held, mut at) = (0u128, 0u32, 0usize);
-    for j in 0..n {
-        let v = value(j);
+    for _ in 0..n {
+        let v = values.next().ok_or(EncError::Corrupt { what: "missing packed input", at })?;
         acc |= u128::from(v & keep) << held;
         held += u32::from(w);
         if held >= 64 {
-            dst[at..at + 8].copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes());
+            dst.get_mut(at..at + 8).ok_or(EncError::Corrupt { what: "missing packed word", at })?
+                .copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes());
             acc >>= 64;
             held -= 64;
             at += 8;
         }
     }
     let rest = super::groups(blaze_int::idx(held), 8);
-    dst[at..at + rest].copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes()[..rest]);
+    let tail = dst.get_mut(at..at + rest).ok_or(EncError::Corrupt { what: "missing packed tail", at })?;
+    for (byte, value) in tail.iter_mut().zip(acc.truncate_to::<u64>().to_le_bytes()) {
+        *byte = value;
+    }
+    Ok(())
 }
 
 /// Fills `out` with the first `out.len()` values of width `w` at the start of `data`, one
@@ -236,7 +244,7 @@ pub fn unpack(data: &[u8], w: u8, out: &mut [u64]) {
         let keep = Simd::<u32, 4>::splat(mask(w).truncate_to::<u32>());
         let shifts = [0, 1].map(|p| Simd::<u32, 4>::from_array(core::array::from_fn(|l| shift[4 * p + l].truncate_to::<u32>())));
         let shuffles = [Simd::from_array(k.shuffle[0]), Simd::from_array(k.shuffle[1])];
-        for (g, chunk) in out[..groups * GROUP].chunks_exact_mut(GROUP).enumerate() {
+        for (g, chunk) in out.chunks_exact_mut(GROUP).take(groups).enumerate() {
             let base = g * wide;
             for p in 0..2 {
                 let lanes = Simd::<u32, 4>::from_le_bytes(load16(data, base + k.load[p]).swizzle_dyn(shuffles[p]));
@@ -247,7 +255,7 @@ pub fn unpack(data: &[u8], w: u8, out: &mut [u64]) {
         let keep = Simd::<u64, 2>::splat(mask(w));
         let shifts = [0, 1, 2, 3].map(|p| Simd::<u64, 2>::from_array([shift[2 * p], shift[2 * p + 1]]));
         let shuffles = k.shuffle.map(Simd::from_array);
-        for (g, chunk) in out[..groups * GROUP].chunks_exact_mut(GROUP).enumerate() {
+        for (g, chunk) in out.chunks_exact_mut(GROUP).take(groups).enumerate() {
             let base = g * wide;
             for p in 0..4 {
                 let lanes = Simd::<u64, 2>::from_le_bytes(load16(data, base + k.load[p]).swizzle_dyn(shuffles[p]));
@@ -255,7 +263,7 @@ pub fn unpack(data: &[u8], w: u8, out: &mut [u64]) {
             }
         }
     }
-    for j in groups * GROUP..out.len() {
-        out[j] = get(data, j, w);
+    for (j, slot) in out.iter_mut().enumerate().skip(groups * GROUP) {
+        *slot = get(data, j, w);
     }
 }

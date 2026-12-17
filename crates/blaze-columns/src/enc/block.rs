@@ -252,38 +252,36 @@ impl Plan {
 
     /// Writes the body of `values`' block under this plan (made by [`Plan::of`] of the same
     /// values).
-    pub(crate) fn write_body(&self, values: &[u64], out: &mut [u8]) {
+    pub(crate) fn write_body(&self, values: &[u64], out: &mut [u8]) -> Result<(), EncError> {
         let n = values.len();
-        debug_assert_eq!(out.len(), self.body_size(n));
+        if n == 0 || n > BLOCK || out.len() != self.body_size(n) {
+            return Err(EncError::Corrupt { what: "invalid block size", at: out.len() });
+        }
+        let pairs = values.iter().zip(values.iter().skip(1));
         match *self {
-            Plan::For { w, min } => bits::pack_into(n, w, out, |j| values[j] - min),
-            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, |j| {
-                values[j].wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
-            }),
+            Plan::For { w, min } => bits::pack_into(n, w, out, values.iter().map(|&v| v - min)),
+            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, values.iter().enumerate().map(|(j, &v)| {
+                v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
+            })),
             Plan::Rle { ws, wv, runs, vmin } => {
-                // Run `r` starts at `starts[r]`; the runs are where the value changes.
-                let mut starts = [0u16; BLOCK];
-                let mut r = 1;
-                for j in 1..n {
-                    if values[j] != values[j - 1] {
-                        starts[r] = j.truncate_to::<u16>();
-                        r += 1;
-                    }
-                }
+                let starts = values.first().map(|&v| (0usize, v)).into_iter().chain(
+                    pairs.enumerate().filter_map(|(j, (&a, &b))| (a != b).then_some((j + 1, b))),
+                );
                 let (positions, out) = out.split_at_mut(bits::packed_len(runs, ws));
-                bits::pack_into(runs, ws, positions, |r| u64::from(starts[r]));
-                bits::pack_into(runs, wv, out, |r| values[usize::from(starts[r])] - vmin)
+                bits::pack_into(runs, ws, positions, starts.clone().map(|(j, _)| j.widen_to::<u64>()))?;
+                bits::pack_into(runs, wv, out, starts.map(|(_, v)| v - vmin))
             }
             Plan::Delta { w, least, .. } => {
-                bits::pack_into(n.saturating_sub(1), w, out, |k| values[k + 1].wrapping_sub(values[k]).wrapping_sub(least))
+                let deltas = pairs.map(|(&a, &b)| b.wrapping_sub(a).wrapping_sub(least));
+                bits::pack_into(n.saturating_sub(1), w, out, deltas)
             }
             Plan::Delta2 { w, least, .. } => {
                 let (prefix, out) = out.split_at_mut(8);
                 prefix.copy_from_slice(&least.to_le_bytes());
-                bits::pack_into(n.saturating_sub(2), w, out, |k| {
-                    let (a, b, c) = (values[k], values[k + 1], values[k + 2]);
+                let deltas = pairs.zip(values.iter().skip(2)).map(|((&a, &b), &c)| {
                     c.wrapping_sub(b).wrapping_sub(b.wrapping_sub(a)).wrapping_sub(least)
-                })
+                });
+                bits::pack_into(n.saturating_sub(2), w, out, deltas)
             }
         }
     }

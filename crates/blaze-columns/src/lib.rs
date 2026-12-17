@@ -228,9 +228,21 @@ impl fmt::Display for ColumnError {
 
 impl core::error::Error for ColumnError {}
 
-// An impossible reservation hint says nothing about how many rows will actually arrive.
+// Iterator hints need not match the rows that arrive.
+// Reserve at most 1 MiB per buffer until actual values require more.
 fn capacity_hint<T>(count: usize) -> usize {
-    if Layout::array::<T>(count).is_ok() { count } else { 0 }
+    if Layout::array::<T>(count).is_err() {
+        return 0;
+    }
+    count.min((1 << 20) / core::mem::size_of::<T>().max(1))
+}
+
+// Both halves are exact doubles. Scaling by a power of two is exact too,
+// so the addition rounds once, including at the top of the u64 range.
+fn rounded_f64(value: u64) -> f64 {
+    let high = (value >> 32).truncate_to::<u32>();
+    let low = value.truncate_to::<u32>();
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 fn row_range(offsets: &[u32], row: usize) -> Option<Range<usize>> {
@@ -260,8 +272,9 @@ impl<A: Allocator + Clone> Texts<A> {
 
     /// Room for `values` values of `bytes` bytes in all.
     pub fn with_capacity_in(values: usize, bytes: usize, alloc: A) -> Texts<A> {
-        let slots = capacity_hint::<u32>(values.saturating_add(1)).max(1);
-        let bytes = if u32::try_from(bytes).is_ok() { capacity_hint::<u8>(bytes) } else { 0 };
+        let slots = values.saturating_add(1);
+        let slots = if Layout::array::<u32>(slots).is_ok() { slots } else { 1 };
+        let bytes = if u32::try_from(bytes).is_ok() && Layout::array::<u8>(bytes).is_ok() { bytes } else { 0 };
         let mut offsets = Vec::with_capacity_in(slots, alloc.clone());
         offsets.push(0);
         Texts { offsets, text: String::with_capacity_in(bytes, alloc) }
@@ -651,7 +664,7 @@ impl<A: Allocator + Clone> Column<A> {
     pub fn opt_texts<S: AsRef<str>>(texts: &[Option<S>], alloc: A) -> Column<A> {
         let bytes = texts.iter().flatten().map(|it| it.as_ref().len()).fold(0usize, usize::saturating_add);
         let mut out = Texts::with_capacity_in(texts.len(), bytes, alloc.clone());
-        let mut valid = Vec::with_capacity_in(capacity_hint::<bool>(texts.len()), alloc);
+        let mut valid = Vec::with_capacity_in(texts.len(), alloc);
         for text in texts {
             valid.push(text.is_some());
             out.push(text.as_ref().map_or("", |it| it.as_ref()));
@@ -721,7 +734,7 @@ impl<A: Allocator + Clone> Column<A> {
         if offsets.first() != Some(&0) {
             return Err(ColumnError::Offsets { why: "do not start at 0" });
         }
-        if offsets.windows(2).any(|it| it[1] < it[0]) {
+        if offsets.iter().zip(offsets.iter().skip(1)).any(|(a, b)| b < a) {
             return Err(ColumnError::Offsets { why: "go down" });
         }
         if offsets.last().map(|it| it.widen_to::<usize>()) != Some(values.len()) {
@@ -881,19 +894,20 @@ impl<A: Allocator> Column<A> {
 
     /// Row `row` of a number column as a double (an integer the nearest double, as SQL casts
     /// it); `None` where null or not a number column.
-    #[expect(
-        blaze::as_cast,
-        reason = "an integer to its nearest double, the one conversion `as` names for it"
-    )]
     pub fn float(&self, row: usize) -> Option<f64> {
         if self.offsets.is_some() || self.is_null(row) {
             return None;
         }
         match &self.values {
             Values::F64(it) => it.get(row).copied(),
-            Values::I32(_) | Values::I64(_) | Values::U16(_) | Values::U32(_) | Values::U64(_) => {
-                self.int(row).map(|it| it as f64)
-            }
+            Values::I32(it) => it.get(row).copied().map(f64::from),
+            Values::I64(it) => it.get(row).map(|&value| {
+                let magnitude = rounded_f64(value.unsigned_abs());
+                if value < 0 { -magnitude } else { magnitude }
+            }),
+            Values::U16(it) => it.get(row).copied().map(f64::from),
+            Values::U32(it) => it.get(row).copied().map(f64::from),
+            Values::U64(it) => it.get(row).copied().map(rounded_f64),
             Values::Bool(_) | Values::Text(_) | Values::Dict { .. } => None,
         }
     }
@@ -1165,12 +1179,14 @@ impl<A: Allocator> Batch<A> {
     /// Requires `at < self.num_columns()`. Use `fields().get(at)` for untrusted indices.
     #[track_caller]
     pub fn field(&self, at: usize) -> &Field<A> {
+        assert!(at < self.fields.len(), "batch field {at} out of bounds");
         &self.fields[at]
     }
 
     /// Requires `at < self.num_columns()`. Use `columns().get(at)` for untrusted indices.
     #[track_caller]
     pub fn column(&self, at: usize) -> &Column<A> {
+        assert!(at < self.columns.len(), "batch column {at} out of bounds");
         &self.columns[at]
     }
 

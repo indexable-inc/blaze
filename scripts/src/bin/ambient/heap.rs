@@ -69,11 +69,6 @@ pub(super) enum HeapUse {
     MainProcess,
 }
 
-const USES: [HeapUse; 4] = [HeapUse::Global, HeapUse::SharedGlobal, HeapUse::TestHeap, HeapUse::Process];
-
-/// Every column, in order: [`USES`], then the leaked root's.
-const COLUMNS: [HeapUse; 5] = [USES[0], USES[1], USES[2], USES[3], HeapUse::Leak];
-
 /// A crate's counts, by [`HeapUse`]'s column.
 type HeapRow = [usize; 5];
 
@@ -162,18 +157,18 @@ pub(super) fn heap_uses(text: &str) -> Vec<(usize, HeapUse)> {
     // The bytes of a top-level `fn main` (its `fn` at a line's start, or after `pub `).
     let mut main: Option<(usize, usize)> = None;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        at = match bytes[at] {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+        at = match byte {
+            b'/' if next == Some(b'/') => source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                if main.is_none() && &text[at..end] == "main" && trailing_word(&text[..at]) == "fn" {
-                    let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
-                    let lead = &text[line_start..at];
+                if main.is_none() && source_span(text, at, end) == "main" && trailing_word(source_span(text, 0, at)) == "fn" {
+                    let prefix = source_span(text, 0, at);
+                    let lead = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
                     if lead == "fn " || lead == "pub fn " {
                         main = item_end(text, at).map(|stop| (at, stop));
                     }
@@ -182,13 +177,13 @@ pub(super) fn heap_uses(text: &str) -> Vec<(usize, HeapUse)> {
                     if found == HeapUse::Process && main.is_some_and(|(from, to)| from < at && at < to) {
                         found = HeapUse::MainProcess;
                     }
-                    line += text[counted..at].matches('\n').count();
+                    line += source_span(text, counted, at).matches('\n').count();
                     counted = at;
                     out.push((line, found));
                 }
                 end
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(source_span(text, at, text.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -326,11 +321,10 @@ pub(super) fn check_table_problems<T, const N: usize>(
     let (mut over, mut under) = (Vec::new(), Vec::new());
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], |(outside, _)| outside.as_slice());
+        let sites = counts.get(krate).map(|(outside, _)| outside.as_slice()).unwrap_or_default();
         let now_row: [usize; N] = tally_table(sites, &column_of);
         let held_row = rows.get(krate).copied().unwrap_or([0; N]);
-        for (col_idx, col) in policy.columns.iter().enumerate() {
-            let (now, held) = (now_row[col_idx], held_row[col_idx]);
+        for (col_idx, ((col, now), held)) in policy.columns.iter().zip(now_row).zip(held_row).enumerate() {
             let row_ref = if N == 1 { "its row".to_owned() } else { format!("its row's `{}`", col.name) };
             if now > held {
                 let of_kind = sites.iter().filter(|it| column_of(&it.what) == col_idx);
@@ -481,7 +475,7 @@ fn held_rows(counts: &HeapCounts, rows: &BTreeMap<String, HeapRow>) -> BTreeMap<
     let mut out = BTreeMap::new();
     for (krate, held) in rows {
         let now = counts.get(krate).map_or([0; 5], |(outside, _)| tally_heap(outside));
-        let row: HeapRow = core::array::from_fn(|at| now[at].min(held[at]));
+        let row: HeapRow = lower_row(now, held);
         if row != [0; 5] {
             out.insert(krate.clone(), row);
         }
@@ -502,6 +496,10 @@ fn render_heap_rows(rows: &BTreeMap<String, HeapRow>, notes: &BTreeMap<String, s
     out
 }
 
+fn heap_summary([global, shared, test, process, leak]: HeapRow) -> String {
+    format!("{global} `Alloc::global()`, {shared} `SharedAlloc::global()`, {test} `testing::heap()`, {process} `Heap::process()`, {leak} `Root::leak(..)`")
+}
+
 const fn heap_column(u: HeapUse) -> ColumnSpec {
     ColumnSpec { name: u.name(), what: u.what(), instead: u.instead() }
 }
@@ -513,11 +511,11 @@ static HEAP_POLICY: TablePolicy<5> = TablePolicy {
     rule: "D102",
     write_cmd: "heap-write",
     columns: [
-        heap_column(COLUMNS[0]),
-        heap_column(COLUMNS[1]),
-        heap_column(COLUMNS[2]),
-        heap_column(COLUMNS[3]),
-        heap_column(COLUMNS[4]),
+        heap_column(HeapUse::Global),
+        heap_column(HeapUse::SharedGlobal),
+        heap_column(HeapUse::TestHeap),
+        heap_column(HeapUse::Process),
+        heap_column(HeapUse::Leak),
     ],
 };
 
@@ -600,10 +598,6 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         }
         row
     };
-    let summary = |row: HeapRow| {
-        format!("{} `Alloc::global()`, {} `SharedAlloc::global()`, {} `testing::heap()`, {} `Heap::process()`", row[0], row[1], row[2], row[3])
-            + &format!(", {} `Root::leak(..)`", row[4])
-    };
     if command == "heap-sites" {
         for (krate, (outside, _)) in &counts {
             for it in outside {
@@ -616,15 +610,15 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         let mut by_total: Vec<(&String, HeapRow, HeapRow)> =
             counts.iter().map(|(krate, (outside, inside))| (krate, tally_heap(outside), tally_heap(inside))).collect();
         by_total.sort_by_key(|(krate, outside, inside)| {
-            (core::cmp::Reverse(outside[0] + outside[1] + inside[0] + inside[1]), (*krate).clone())
+            (core::cmp::Reverse(outside.iter().take(2).chain(inside.iter().take(2)).sum::<usize>()), (*krate).clone())
         });
         println!(
             "crate\tnon-test global\tnon-test shared_global\ttest global\ttest shared_global\tnon-test test_heap\tnon-test process\tleak"
         );
-        for (krate, outside, inside) in by_total {
-            println!("{krate}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", outside[0], outside[1], inside[0], inside[1], outside[2], outside[3], outside[4]);
+        for (krate, [global, shared, test, process, leak], [test_global, test_shared, ..]) in by_total {
+            println!("{krate}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", global, shared, test_global, test_shared, test, process, leak);
         }
-        println!("{SCRIPT}: outside tests {}; in tests {}", summary(totals(|it| &it.0)), summary(totals(|it| &it.1)));
+        println!("{SCRIPT}: outside tests {}; in tests {}", heap_summary(totals(|it| &it.0)), heap_summary(totals(|it| &it.1)));
         return;
     }
     let (listed, mut rows) = load_table_rows(&HEAP_POLICY, root, command == "heap-write");
@@ -650,13 +644,13 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             None => render_heap(&counts),
         };
         write_table(HEAP_LIST, root, &[], &text);
-        println!("{SCRIPT}: wrote {HEAP_LIST}: outside tests {}", summary(totals(|it| &it.0)));
+        println!("{SCRIPT}: wrote {HEAP_LIST}: outside tests {}", heap_summary(totals(|it| &it.0)));
         return;
     }
     let (mut over, under) = heap_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
     over.extend(grown());
     report_problems(&over, &under);
-    println!("{SCRIPT}: outside tests {}, each crate at or under its row in {HEAP_LIST}", summary(totals(|it| &it.0)));
+    println!("{SCRIPT}: outside tests {}, each crate at or under its row in {HEAP_LIST}", heap_summary(totals(|it| &it.0)));
 }
 
 pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
@@ -667,10 +661,7 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
             *sum += n;
         }
     }
-    let summary = format!(
-        "{} `Alloc::global()`, {} `SharedAlloc::global()`, {} `testing::heap()`, {} `Heap::process()`, {} `Root::leak(..)`",
-        total_out[0], total_out[1], total_out[2], total_out[3], total_out[4]
-    );
+    let summary = heap_summary(total_out);
     let (_, rows) = load_table_rows(&HEAP_POLICY, root, false);
     let at_base = base.map(|base| table_base(&HEAP_POLICY, root, base, &counts, |it: &HeapUse| it.column(), count_heap));
     let (mut over, under) = heap_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
@@ -737,7 +728,7 @@ pub(super) fn selftest() {
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
     let (over, under) = heap_problems(&counts, &held, Some(&added));
     expect(
-        over.len() == 1 && over[0].contains("(new: crates/a/src/lib.rs:9)") && under.is_empty(),
+        one_message(&over, &["(new: crates/a/src/lib.rs:9)"]) && under.is_empty(),
         &format!("one over its row, named: {over:?}"),
     );
     let (over, under) = heap_problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 0, 0, 0, 0])]), None);
@@ -766,7 +757,7 @@ pub(super) fn selftest() {
     let grown: HeapCounts = BTreeMap::from([("y".to_owned(), (vec![at(to, 1), at(to, 2), at(to, 3)], Vec::new()))]);
     let said = Moves::of(moved, &then, &table_files(&grown, |it: &HeapUse| it.column())).grown(HEAP_LIST, &HEAP_POLICY.columns.map(|it| it.name), "D102");
     expect(
-        said.len() == 1 && said[0].contains("crates/y/src/m.rs, moved whole from `x`") && said[0].contains("has 3 `global`") && said[0].contains("1 over"),
+        one_message(&said, &["crates/y/src/m.rs, moved whole from `x`", "has 3 `global`", "1 over"]),
         &format!("a moved file grown is named: {said:?}"),
     );
     expect(
@@ -783,5 +774,5 @@ pub(super) fn selftest() {
     let leak = |line| HeapSite { path: "crates/a/src/lib.rs".to_owned(), line, what: HeapUse::Leak };
     let leaks: HeapCounts = BTreeMap::from([("a".to_owned(), (vec![leak(2), leak(5)], Vec::new()))]);
     let (over, _) = heap_problems(&leaks, &BTreeMap::from([("a".to_owned(), [0, 0, 0, 0, 1])]), None);
-    expect(over.len() == 1 && over[0].contains("`leak` 1"), &format!("a leak over its row is refused: {over:?}"));
+    expect(one_message(&over, &["`leak` 1"]), &format!("a leak over its row is refused: {over:?}"));
 }

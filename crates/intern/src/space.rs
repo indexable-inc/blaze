@@ -215,7 +215,7 @@ impl<T: 'static> Published<T> {
 
     #[inline]
     pub(crate) fn store(&self, value: &'static T) {
-        self.at.store(core::ptr::from_ref(value).cast_mut(), Ordering::Release);
+        self.at.store(NonNull::from(value).as_ptr(), Ordering::Release);
     }
 }
 
@@ -322,7 +322,7 @@ impl<T> Slots<T> {
         let slots = cell.get_or_init(|| {
             (0..count).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect()
         });
-        &slots[at]
+        slots.get(at).unwrap_or_else(|| capacity_exhausted("symbol column offset overflow"))
     }
 }
 
@@ -434,10 +434,10 @@ mod tests {
         }
         let value = place(5u64);
         let far = 1 << 20;
-        slots.ensure(far).store(core::ptr::from_ref(value).cast_mut(), Ordering::Release);
+        slots.ensure(far).store(NonNull::from(value).as_ptr(), Ordering::Release);
         assert_eq!(
             slots.get(far).unwrap().load(Ordering::Acquire),
-            std::ptr::from_ref(value).cast_mut()
+            NonNull::from(value).as_ptr()
         );
         assert!(slots.get(far - 1).unwrap().load(Ordering::Acquire).is_null());
         assert!(slots.get(far * 64).is_none());

@@ -113,12 +113,10 @@ impl CoreUtilization {
     /// discarding existing telemetry of the other kind.
     pub fn merge_from(&mut self, other: &Self) {
         if other.count > 0 && other.source == CoreSampleSource::OsCpu {
-            let n = usize::from(other.count).min(MAX_CORES);
-            self.set_os_pct(&other.pct[..n]);
+            self.set_os_pct(sample_prefix(&other.pct, other.count));
         }
         if other.worker_slot_count > 0 {
-            let n = usize::from(other.worker_slot_count).min(MAX_WORKERS);
-            self.set_worker_busy_pct(&other.worker_busy_pct[..n]);
+            self.set_worker_busy_pct(sample_prefix(&other.worker_busy_pct, other.worker_slot_count));
         }
     }
 
@@ -126,11 +124,9 @@ impl CoreUtilization {
     /// otherwise Blaze's per-worker-slot busy percentages.
     pub fn active_slice(&self) -> (&[u8], CoreSampleSource) {
         if self.source == CoreSampleSource::OsCpu && self.count > 0 {
-            let len = usize::from(self.count).min(MAX_CORES);
-            (&self.pct[..len], CoreSampleSource::OsCpu)
+            (sample_prefix(&self.pct, self.count), CoreSampleSource::OsCpu)
         } else if self.worker_slot_count > 0 {
-            let len = usize::from(self.worker_slot_count).min(MAX_WORKERS);
-            (&self.worker_busy_pct[..len], CoreSampleSource::WorkerSlots)
+            (sample_prefix(&self.worker_busy_pct, self.worker_slot_count), CoreSampleSource::WorkerSlots)
         } else {
             (&[], CoreSampleSource::None)
         }
@@ -148,12 +144,8 @@ impl CoreUtilization {
 
     /// Rounded mean busy percentage across Blaze's own worker slots, if tracked.
     pub fn worker_aggregate_pct(&self) -> Option<u8> {
-        let len = usize::from(self.worker_slot_count).min(MAX_WORKERS);
-        if len == 0 {
-            None
-        } else {
-            Some(mean_pct(&self.worker_busy_pct[..len]))
-        }
+        let samples = sample_prefix(&self.worker_busy_pct, self.worker_slot_count);
+        (!samples.is_empty()).then(|| mean_pct(samples))
     }
 
     /// Number of cores/slots in the active slice at or above [`CORE_ACTIVE_THRESHOLD_PCT`] (`5%`).
@@ -175,6 +167,11 @@ impl Default for CoreUtilization {
     fn default() -> Self {
         Self::EMPTY
     }
+}
+
+// A caller-supplied count above capacity selects all available readings.
+fn sample_prefix(samples: &[u8], count: u8) -> &[u8] {
+    samples.get(..usize::from(count)).unwrap_or(samples)
 }
 
 fn copy_percentages(dst: &mut [u8], samples: &[u8]) -> u8 {
@@ -257,8 +254,8 @@ impl WorkerDutyTracker {
     /// Builds a [`CoreUtilization`] populated from this tracker's worker-slot busy percentages.
     pub fn to_utilization(&self) -> CoreUtilization {
         let mut pcts = [0u8; MAX_WORKERS];
-        let count = usize::from(self.write_pct(&mut pcts)).min(MAX_WORKERS);
-        CoreUtilization::from_worker_busy_pct(&pcts[..count])
+        let count = self.write_pct(&mut pcts);
+        CoreUtilization::from_worker_busy_pct(sample_prefix(&pcts, count))
     }
 }
 

@@ -124,68 +124,41 @@ fn compile_regex(pattern: &str) -> Regex {
 
 /// Blanks Rust comments and string/char literals with ASCII spaces while preserving `\n` bytes,
 /// keeping exact byte offsets and line numbers intact for regex and bracket scans.
-fn blank_comments_and_strings(text: &str) -> String {
+fn blank_comments_and_strings(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        match byte {
+        let (end, blank) = match byte {
             b'/' if next == Some(b'/') => {
-                let end = text[at..].find('\n').map_or(bytes.len(), |n| at + n);
-                for slot in &mut out[at..end] {
-                    *slot = b' ';
-                }
-                at = end;
+                let tail = bytes.get(at..).ok_or_else(|| format!("invalid line comment offset {at}"))?;
+                (at + tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len()), true)
             }
-            b'/' if next == Some(b'*') => {
-                let end = comment_end(bytes, at);
-                for slot in &mut out[at..end] {
-                    if *slot != b'\n' {
-                        *slot = b' ';
-                    }
-                }
-                at = end.max(at + 2);
-            }
-            b'"' => {
-                let end = string_end(bytes, at + 1);
-                for slot in &mut out[at..end] {
-                    if *slot != b'\n' {
-                        *slot = b' ';
-                    }
-                }
-                at = end.max(at + 1);
-            }
+            b'/' if next == Some(b'*') => (comment_end(bytes, at), true),
+            b'"' => (string_end(bytes, at + 1), true),
             b'\'' => {
                 let end = quote_end(text, at);
-                if end > at + 1 {
-                    for slot in &mut out[at..end] {
-                        if *slot != b'\n' {
-                            *slot = b' ';
-                        }
-                    }
-                }
-                at = end.max(at + 1);
+                (end, end > at + 1)
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
-                let ident_end = at + ident_len(&bytes[at..]);
                 let end = word_end(text, at);
-                if end > ident_end
-                    && bytes[ident_end..end].iter().any(|&b| b == b'"' || b == b'\'')
-                {
-                    for slot in &mut out[at..end] {
-                        if *slot != b'\n' {
-                            *slot = b' ';
-                        }
-                    }
-                }
-                at = end.max(at + 1);
+                let word = bytes.get(at..end).ok_or_else(|| format!("invalid word span {at}..{end}"))?;
+                (end, word.iter().any(|&b| b == b'"' || b == b'\''))
             }
-            _ => at += 1,
+            _ => (at + 1, false),
+        };
+        if blank {
+            let span = out.get_mut(at..end).ok_or_else(|| format!("invalid literal or comment span {at}..{end}"))?;
+            for slot in span {
+                if *slot != b'\n' {
+                    *slot = b' ';
+                }
+            }
         }
+        at = end.max(at + 1);
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+    String::from_utf8(out).map_err(|e| format!("blanking comments and literals produced invalid UTF-8: {e}"))
 }
 
 fn is_test_filename(name: &str) -> bool {
@@ -413,7 +386,7 @@ struct TierRow {
 }
 
 fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
-    let code = blank_comments_and_strings(seam_text);
+    let code = blank_comments_and_strings(seam_text).map_err(|e| format!("{TIER_SEAM_PATH}: {e}"))?;
     let enum_re = compile_regex(r"\bpub\s+enum\s+TierName\b");
     let Some(found) = enum_re.find(&code) else {
         return Err(format!("{TIER_SEAM_PATH}: `pub enum TierName` not found"));
@@ -432,7 +405,9 @@ fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
         let mut rest = part.trim();
         while rest.starts_with('#') {
             if let Some(end) = rest.find('[').and_then(|bracket| close_of(rest, bracket)) {
-                rest = rest[end + 1..].trim();
+                rest = rest.get(end + 1..)
+                    .ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName attribute offset"))?
+                    .trim();
             } else {
                 break;
             }
@@ -442,7 +417,8 @@ fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
         }
         let len = ident_len(rest.as_bytes());
         if len > 0 {
-            variants.push(rest[..len].to_owned());
+            let name = rest.get(..len).ok_or_else(|| format!("{TIER_SEAM_PATH}: invalid TierName identifier length"))?;
+            variants.push(name.to_owned());
         }
     }
     if variants.is_empty() {
@@ -467,7 +443,7 @@ fn scan_tier_impls(root: &Path, tests: &Tests) -> Result<BTreeMap<String, Vec<St
         if file_tests.whole {
             continue;
         }
-        let code = blank_comments_and_strings(&text);
+        let code = blank_comments_and_strings(&text).map_err(|e| format!("{rel}: {e}"))?;
         for m in impl_re.find_iter(&code) {
             let line = line_index_at(&code, m.start());
             if file_tests.test.get(line).copied().unwrap_or(false) {
@@ -512,7 +488,7 @@ fn scan_cli_tiers(
         if file_tests.whole {
             continue;
         }
-        let code = blank_comments_and_strings(&text);
+        let code = blank_comments_and_strings(&text).map_err(|e| format!("{rel}: {e}"))?;
         let short = rel.strip_prefix("crates/blaze-cli/src/").unwrap_or(&rel);
         for cap in tier_dispatch_re.captures_iter(&code) {
             let Some(whole) = cap.get(0) else { continue };
@@ -1285,21 +1261,23 @@ fn selftest() {
     build_fixture_repo(tmp.path());
 
     let tiers = collect_tiers(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
-    expect(SCRIPT, tiers.len() == 3, &format!("expected 3 tiers, got {}", tiers.len()));
+    let [reference, fast, optimizer] = tiers.as_slice() else {
+        fail(SCRIPT, &format!("expected 3 tiers, got {}", tiers.len()));
+    };
     expect(
         SCRIPT,
-        tiers[0].name == "Reference" && tiers[0].impl_files == ["crates/blaze-emit/src/tier.rs"] && tiers[0].cli_files == ["run_parent.rs"],
-        &format!("Reference row mismatch: {:?}", tiers[0]),
+        reference.name == "Reference" && reference.impl_files == ["crates/blaze-emit/src/tier.rs"] && reference.cli_files == ["run_parent.rs"],
+        &format!("Reference row mismatch: {:?}", reference),
     );
     expect(
         SCRIPT,
-        tiers[1].name == "Fast" && tiers[1].impl_files == ["crates/blaze-emit/src/compose/fast.rs"] && tiers[1].cli_files.is_empty(),
-        &format!("Fast row mismatch: {:?}", tiers[1]),
+        fast.name == "Fast" && fast.impl_files == ["crates/blaze-emit/src/compose/fast.rs"] && fast.cli_files.is_empty(),
+        &format!("Fast row mismatch: {:?}", fast),
     );
     expect(
         SCRIPT,
-        tiers[2].name == "Optimizer" && tiers[2].impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && tiers[2].cli_files == ["run_parent.rs"],
-        &format!("Optimizer row mismatch: {:?}", tiers[2]),
+        optimizer.name == "Optimizer" && optimizer.impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && optimizer.cli_files == ["run_parent.rs"],
+        &format!("Optimizer row mismatch: {:?}", optimizer),
     );
 
     let written_lines = write_reality(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));

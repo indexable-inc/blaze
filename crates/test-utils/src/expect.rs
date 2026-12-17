@@ -19,6 +19,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     panic,
@@ -249,10 +250,10 @@ static HELP_PRINTED: AtomicBool = AtomicBool::new(false);
 
 /// The source files rewritten in this process, each with the patches made to it so far: a
 /// second update in one file finds its literal by the line it had in the original text.
-static FILES: Lock<Vec<FileRuntime>> = Lock::new("test_utils::expect.files", Vec::new());
+static FILES: Lock<BTreeMap<&'static str, FileRuntime>> =
+    Lock::new("test_utils::expect.files", BTreeMap::new());
 
 struct FileRuntime {
-    file: &'static str,
     path: PathBuf,
     original_text: String,
     patchwork: Patchwork,
@@ -260,20 +261,15 @@ struct FileRuntime {
 
 fn update_inline(expect: &Expect, actual: &str) {
     let mut files = FILES.lock();
-    let at = match files.iter().position(|it| it.file == expect.position.file) {
-        Some(at) => at,
-        None => {
-            let path = to_abs_ws_path(Path::new(expect.position.file));
-            let original_text = match fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) => panic!("can't read {} to update it: {error}", path.display()),
-            };
-            let patchwork = Patchwork::new(original_text.clone());
-            files.push(FileRuntime { file: expect.position.file, path, original_text, patchwork });
-            files.len() - 1
-        }
-    };
-    let file = &mut files[at];
+    let file = files.entry(expect.position.file).or_insert_with(|| {
+        let path = to_abs_ws_path(Path::new(expect.position.file));
+        let original_text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("can't read {} to update it: {error}", path.display()),
+        };
+        let patchwork = Patchwork::new(original_text.clone());
+        FileRuntime { path, original_text, patchwork }
+    });
     let loc = locate(&file.original_text, expect.position);
     if actual.contains('\n') && trim_indent(&format!("\n{actual}")) != actual {
         panic!("inline snapshot at {} would lose common indentation; use expect_file!", expect.position);
@@ -342,7 +338,9 @@ pub fn locate(file: &str, position: Position) -> Location {
             let Some((offset, _)) = start else {
                 panic!("invalid column at {position}")
             };
-            let call = &file[line_start + offset..];
+            let Some(call) = file.get(line_start + offset..) else {
+                panic!("invalid column at {position}")
+            };
             let Some((name, rest)) = call.split_once('!') else {
                 panic!("no `expect!` call at {position}")
             };
@@ -461,8 +459,9 @@ impl Patchwork {
     pub fn patch(&mut self, mut range: Range<usize>, patch: &str) {
         assert!(range.start <= range.end, "reversed snapshot range {range:?}");
         let at = self.indels.partition_point(|(delete, _)| delete.start < range.start);
+        let previous = at.checked_sub(1).and_then(|index| self.indels.get(index));
         assert!(
-            !self.indels[..at].last().is_some_and(|(prev, _)| prev.end > range.start)
+            !previous.is_some_and(|(prev, _)| prev.end > range.start)
                 && !self.indels.get(at).is_some_and(|(next, _)| {
                     next.start == range.start || next.start < range.end
                 }),
@@ -471,9 +470,7 @@ impl Patchwork {
         let original = range.clone();
         // Between edits the gap is unchanged. Avoid rescanning all earlier
         // edits on every append when snapshots are updated in source order.
-        let (old_end, new_end) = self.indels[..at]
-            .last()
-            .map_or((0, 0), |(deleted, end)| (deleted.end, *end));
+        let (old_end, new_end) = previous.map_or((0, 0), |(deleted, end)| (deleted.end, *end));
         let shift = |pos: usize| pos.checked_sub(old_end)?.checked_add(new_end);
         let (Some(start), Some(end)) = (shift(range.start), shift(range.end)) else {
             panic!("invalid snapshot byte range {original:?}")
@@ -490,7 +487,7 @@ impl Patchwork {
         self.text.replace_range(range, patch);
         // Every later end includes the removed bytes and its shifted value
         // fits in the resized string.
-        for (_, end) in &mut self.indels[at..] {
+        for (_, end) in self.indels.iter_mut().skip(at) {
             *end = *end - removed + patch.len();
         }
         self.indels.insert(at, (original, start + patch.len()));
@@ -601,13 +598,14 @@ pub fn trim_indent(mut text: &str) -> String {
         .unwrap_or(0);
     text.split_inclusive('\n')
         .map(|line| {
-            let bytes: usize = line
-                .chars()
-                .take(indent)
-                .take_while(|&c| c != '\n' && c != '\r' && c.is_whitespace())
-                .map(char::len_utf8)
-                .sum();
-            &line[bytes..]
+            let mut chars = line.chars();
+            for _ in 0..indent {
+                if !chars.as_str().starts_with(|c: char| c != '\n' && c != '\r' && c.is_whitespace()) {
+                    break;
+                }
+                let _ = chars.next();
+            }
+            chars.as_str()
         })
         .collect()
 }

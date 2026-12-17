@@ -170,6 +170,18 @@ mod checkout;
 
 const SCRIPT: &str = "ambient";
 
+/// Lexer offsets must describe a UTF-8 span. Refuse to report a partial scan on drift.
+fn source_span(text: &str, start: usize, end: usize) -> &str {
+    text.get(start..end).unwrap_or_else(|| fail(SCRIPT, &format!("invalid source span {start}..{end} in {} bytes", text.len())))
+}
+
+fn lower_row<const N: usize>(mut now: [usize; N], held: &[usize; N]) -> [usize; N] {
+    for (value, &limit) in now.iter_mut().zip(held) {
+        *value = (*value).min(limit);
+    }
+    now
+}
+
 /// Only an absent list can be initialized from today's counts.
 fn read_text(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
@@ -332,7 +344,8 @@ type Site = Hit<Kind>;
 fn tally(sites: &[Site]) -> Row {
     let mut row = [0; 4];
     for it in sites {
-        row[it.what.column()] += 1;
+        let slot = row.get_mut(it.what.column()).unwrap_or_else(|| fail(SCRIPT, "invalid ambient column"));
+        *slot += 1;
     }
     row
 }
@@ -425,7 +438,7 @@ fn cfg_testing_end(line: &str, inner: bool) -> Option<usize> {
     let open = if inner { "#![cfg(" } else { "#[cfg(" };
     let rest = trimmed.strip_prefix(open)?;
     let close = rest.find(']')?;
-    let cond: String = rest[..close].chars().filter(|c| !c.is_whitespace()).collect();
+    let cond: String = rest.get(..close)?.chars().filter(|c| !c.is_whitespace()).collect();
     let testing = matches!(cond.as_str(), "any(test,feature=\"testing\"))" | "any(feature=\"testing\",test))");
     testing.then(|| at + open.len() + close + 1)
 }
@@ -456,7 +469,7 @@ fn module_decl(line: &str) -> Option<&str> {
     let after = after.trim_start();
     let after = after.strip_prefix("r#").unwrap_or(after);
     let len = ident_len(after.as_bytes());
-    (len > 0 && after[len..].trim_start().starts_with(';')).then(|| &after[..len])
+    (len > 0 && after.get(len..)?.trim_start().starts_with(';')).then_some(after.get(..len)?)
 }
 
 /// Whether the crate root `text` says `#![no_std]` (or `#![cfg_attr(not(test), no_std)]`) at
@@ -538,6 +551,9 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     let test = file_tests.test;
     // The lines under `cfg(any(test, feature = "testing"))`: test code for the heap columns.
     let mut testing = vec![false; lines.len()];
+    let marked = |flags: &[bool], at: usize| {
+        flags.get(at).copied().unwrap_or_else(|| fail(SCRIPT, &format!("missing test marker at line index {at}")))
+    };
     let mut out = Scanned { test: file_tests.whole, ..Scanned::default() };
     // A `#[path]` on an attribute line, waiting for the `mod` it is on.
     let mut path: Option<&str> = None;
@@ -549,17 +565,15 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
         }
         if let Some(end) = cfg_testing_end(line, false) {
             let last = match item_end(text, start + end) {
-                Some(end) => at + text[start..end - 1].matches('\n').count(),
+                Some(end) => at + source_span(text, start, end.saturating_sub(1)).matches('\n').count(),
                 None => at,
             };
-            for it in &mut testing[at..=last] {
-                *it = true;
-            }
+            testing.get_mut(at..=last).unwrap_or_else(|| fail(SCRIPT, "invalid testing item line range")).fill(true);
         }
         let named = path_attr(line).or(path);
         if let Some(name) = module_decl(line) {
-            let in_test = test[at];
-            out.mods.push(ModDecl { name: name.to_owned(), path: named.map(str::to_owned), in_test, in_testing: in_test || testing[at] });
+            let in_test = marked(&test, at);
+            out.mods.push(ModDecl { name: name.to_owned(), path: named.map(str::to_owned), in_test, in_testing: in_test || marked(&testing, at) });
             path = None;
         } else if line.trim_start().starts_with("#[") {
             path = named;
@@ -582,13 +596,15 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     }
     // One scan; each site is on test code's side of the line or on the other, by `test`.
     let (sites, effects) = all_sites(text);
-    (out.test_sites, out.sites) = sites.into_iter().partition(|(line, _)| whole || test[line - 1]);
-    (out.test_effects, out.effects) = effects.into_iter().partition(|(line, _)| whole || test[line - 1]);
+    let line_index = |line: usize| line.checked_sub(1).unwrap_or_else(|| fail(SCRIPT, "invalid source line zero"));
+    let is_test = |line: usize| whole || marked(&test, line_index(line));
+    (out.test_sites, out.sites) = sites.into_iter().partition(|(line, _)| is_test(*line));
+    (out.test_effects, out.effects) = effects.into_iter().partition(|(line, _)| is_test(*line));
     (out.test_heap, out.heap) =
-        heap::heap_uses(text).into_iter().partition(|(line, _)| whole_testing || test[line - 1] || testing[line - 1]);
-    (out.test_reach, out.reach) = reach::reach_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
+        heap::heap_uses(text).into_iter().partition(|(line, _)| whole_testing || is_test(*line) || marked(&testing, line_index(*line)));
+    (out.test_reach, out.reach) = reach::reach_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     (out.test_producers, out.producers) =
-        producers::producer_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
+        producers::producer_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     out.no_std = declares_no_std(text);
     out.has_sans_io_attr = text.contains("sans_io");
     out
@@ -632,11 +648,11 @@ fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        let end = match bytes[at] {
+        let end = match byte {
             b'/' if next == Some(b'/') => {
-                at = text[at..].find('\n').map_or(bytes.len(), |n| at + n);
+                at = source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n);
                 continue;
             }
             b'/' if next == Some(b'*') => {
@@ -646,9 +662,9 @@ fn without_comments(text: &str) -> String {
             }
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
-            _ => at + text[at..].chars().next().map_or(1, char::len_utf8),
+            _ => at + source_span(text, at, text.len()).chars().next().map_or(1, char::len_utf8),
         };
-        out.push_str(&text[at..end]);
+        out.push_str(source_span(text, at, end));
         at = end;
     }
     out
@@ -662,7 +678,7 @@ fn use_leaves(tree: &str, out: &mut Vec<(String, String)>) {
     let mut parent = "";
     let mut from = 0;
     for (at, sep) in tree.match_indices(['{', '}', ',']).chain(core::iter::once((tree.len(), ""))) {
-        let item = tree[from..at].trim();
+        let item = source_span(tree, from, at).trim();
         from = at + sep.len();
         let (path, alias) = match item.split_once(" as ") {
             Some((path, alias)) => (path.trim(), Some(alias.trim())),
@@ -698,7 +714,7 @@ fn use_leaves(tree: &str, out: &mut Vec<(String, String)>) {
 fn trailing_word(text: &str) -> &str {
     let text = text.trim_end();
     let len = text.bytes().rev().take_while(|b| is_ident(*b)).count();
-    &text[text.len() - len..]
+    source_span(text, text.len() - len, text.len())
 }
 
 /// The first segment of the path whose last segment is the word at byte `at` of `text`, or
@@ -710,7 +726,7 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     let mut to = at;
     // Bounded: each turn moves `to` back by one segment, to the text's start at most.
     loop {
-        let before = text[..to].trim_end();
+        let before = text.get(..to)?.trim_end();
         if head.is_none() && before.ends_with('.') && !before.ends_with("..") {
             return Some("");
         }
@@ -727,7 +743,7 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
 /// A path's first segment, leading a path or following `use` or `extern crate`.
 /// The caller also excludes nested segments of a grouped import.
 fn names_crate(text: &str, at: usize, after: &str) -> bool {
-    let before = trailing_word(&text[..at]);
+    let before = trailing_word(source_span(text, 0, at));
     let leads = after.starts_with("::") || before == "use" || before == "crate";
     leads && path_head(text, at).is_none()
 }
@@ -762,17 +778,16 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
     let mut counted = 0;
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
             b';' => {
                 if let Some(from) = use_from.take() {
-                    own.take_use(&text[from..at]);
+                    own.take_use(source_span(text, from, at));
                     groups.clear();
                     prefixed = false;
                 }
@@ -792,10 +807,10 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                let word = &text[at..end];
-                let after = text[end..].trim_start();
+                let word = source_span(text, at, end);
+                let after = source_span(text, end, text.len()).trim_start();
                 // The line of this word: `counted` only moves forward, so the text is read once.
-                line += text[counted..at].matches('\n').count();
+                line += source_span(text, counted, at).matches('\n').count();
                 counted = at;
                 if let Some(effect) = in_tests::effect_of(text, at, end) {
                     effects.insert((line, effect));
@@ -830,7 +845,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                 end
             }
             // A number's digits and suffix (`1u8`, `0x1F`): never the start of a word.
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(source_span(text, at, text.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -848,7 +863,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
 /// The file a `#[path = "<named>"]` on a module the file `parts` declares names: relative to
 /// that file's directory, `.` and `..` taken.
 fn path_file(parts: &[String], named: &str) -> String {
-    let mut out: Vec<&str> = parts.split_last().map_or(&[][..], |(_, dirs)| dirs).iter().map(String::as_str).collect();
+    let mut out: Vec<&str> = parts.split_last().map(|(_, dirs)| dirs).unwrap_or_default().iter().map(String::as_str).collect();
     for part in named.split('/') {
         match part {
             "" | "." => {}
@@ -1104,7 +1119,7 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
     })?;
 
     let known: BTreeSet<String> = files.iter().map(|it| it.join("/")).collect();
-    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::with_capacity(n);
+    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::new();
     // The files not counted: test code, and the modules it declares.
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut testing: BTreeSet<String> = BTreeSet::new();
@@ -1195,7 +1210,7 @@ fn written_rows(counts: &BTreeMap<String, Vec<Site>>, rows: &BTreeMap<String, Ro
                 if now.iter().zip(held).any(|(n, h)| n > h) {
                     out.over.push(krate.clone());
                 }
-                core::array::from_fn(|at| now[at].min(held[at]))
+                lower_row(now, held)
             }
             None => {
                 if now != [0; 4] {
@@ -1261,8 +1276,9 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
         let Some((krate, n)) = row else {
             return Err(ListError::NotARow { line: at + 1, text: line.to_owned() });
         };
-        if n[Kind::IsStd.column()] > 1 {
-            return Err(ListError::NotABit { line: at + 1, krate: krate.to_owned(), found: n[Kind::IsStd.column()] });
+        let [_, is_std, _, _] = n;
+        if is_std > 1 {
+            return Err(ListError::NotABit { line: at + 1, krate: krate.to_owned(), found: is_std });
         }
         if rows.insert(krate.to_owned(), n).is_some() {
             return Err(ListError::TwoRows { line: at + 1, krate: krate.to_owned() });
@@ -1297,12 +1313,10 @@ fn problems(
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let row = rows.get(krate).copied();
         let now_row = tally(sites);
-        for kind in KINDS {
-            let now = now_row[kind.column()];
-            let held = row.map_or(0, |it| it[kind.column()]);
+        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or([0; 4])) {
             let what = kind.what();
             let column = kind.name();
             if now > held {
@@ -1351,8 +1365,7 @@ fn problems(
         for krate in &crates {
             let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
-            for kind in KINDS {
-                let (now, then) = (n[kind.column()], was[kind.column()]);
+            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was) {
                 out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
@@ -1505,6 +1518,10 @@ fn check_std_alloc(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
     }
     println!("{SCRIPT}: {}, each crate at its row in {LIST}", summary(&counts));
     true
+}
+
+fn one_message(messages: &[String], fragments: &[&str]) -> bool {
+    matches!(messages, [message] if fragments.iter().all(|part| message.contains(*part)))
 }
 
 fn expect(holds: bool, what: &str) {
@@ -1770,7 +1787,7 @@ fn selftest() {
     // no row, gets one at its count.
     let written = written_rows(&counts, &BTreeMap::from([("a".to_owned(), [0, 9, 9, 9])]));
     expect(
-        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| it[0] == 0 && it[1] == 1),
+        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| matches!(it, [0, 1, ..])),
         &format!("write's rows: {:?}, fresh {:?}, over {:?}", written.rows, written.fresh, written.over),
     );
     // A hand-raised row's comment stays above it through `write`.
@@ -1792,12 +1809,7 @@ fn selftest() {
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([4]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
-        said.len() == 1
-            && said[0].contains("`a` has 7 lines naming a collection of `std` or `alloc`")
-            && said[0].contains("over its row's `vec_box` 6")
-            && said[0].contains("new: crates/a/src/lib.rs:4)")
-            && said[0].contains("blaze_own::cap::{Vec, String, Box}")
-            && said[0].contains("rule 75"),
+        one_message(&said, &["`a` has 7 lines naming a collection of `std` or `alloc`", "over its row's `vec_box` 6", "new: crates/a/src/lib.rs:4)", "blaze_own::cap::{Vec, String, Box}", "rule 75"]),
         &format!("one collection added is caught and named: {said:?}"),
     );
     // Planted: the root's `#![no_std]` taken away, named by the root.
@@ -1805,24 +1817,24 @@ fn selftest() {
     no_std.insert("a".to_owned(), [3, 0, 2, 7]);
     let said = problems(&counts, &no_std, None, None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("`is_std` 0") && said[0].contains("its root crates/a/src/lib.rs has no `#![no_std]`"),
+        one_message(&said, &["`is_std` 0", "its root crates/a/src/lib.rs has no `#![no_std]`"]),
         &format!("a root on `std` is caught: {said:?}"),
     );
     // Planted: one site removed. Its column must come down; a crate with none left goes.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), [0, 0, 2, 0]);
     let said = problems(&counts, &more, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `alloc` to 1"), &format!("one site removed: {said:?}"));
+    expect(one_message(&said, &["`b/c`", "lower its `alloc` to 1"]), &format!("one site removed: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [1, 0, 0, 0]);
     let said = problems(&counts, &gone, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
+    expect(one_message(&said, &["`old`", "remove the row"]), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
     let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 1, 2, 7])]), None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
+    expect(one_message(&said, &["`b/c` has 1", "held"]), &format!("a new crate starts at 0: {said:?}"));
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("the row `a`'s `vec_box` is 7 and was 6 at the base"), &format!("a row raised: {said:?}"));
+    expect(one_message(&said, &["the row `a`'s `vec_box` is 7 and was 6 at the base"]), &format!("a row raised: {said:?}"));
     // Files moved whole between crates: `x` had 5 `std` lines at the base, 3 of them in m.rs,
     // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
     let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::Std }).collect() };

@@ -97,6 +97,16 @@ struct Table {
     hashes: Cells<AtomicU64>,
 }
 
+// An invalid probe or shard is a broken store invariant. Treating it as a miss
+// would allow a duplicate identity to be published.
+#[inline]
+#[track_caller]
+fn cell<T>(cells: &[T], index: usize) -> &T {
+    cells.get(index).unwrap_or_else(|| {
+        space::capacity_exhausted(format_args!("arena index {index} outside {} cells", cells.len()))
+    })
+}
+
 impl Table {
     /// Read from fresh pages in place: a zero control word is every slot empty.
     #[cfg(not(blaze_check))]
@@ -142,11 +152,12 @@ impl Table {
     ) -> Result<NonNull<u8>, swiss::At<GROUP>> {
         let ctrl = |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Acquire))
+            Ctrl::<GROUP>(cell(&self.groups, at).ctrl.load(Ordering::Acquire))
         };
         swiss::find_or_vacant(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
             // Acquire on the tag orders the slot's writes before this load.
-            let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))?;
+            let group = cell(&self.groups, at.group);
+            let value = NonNull::new(cell(&group.values, at.slot).load(Ordering::Relaxed))?;
             matches(value).then_some(value)
         })
     }
@@ -164,18 +175,22 @@ impl Table {
         // Linear probing takes the low bits as the home. Every group before the
         // previous destination on that walk was full and stays full, even across
         // wraparound. Revisit the destination since it may still have space.
-        let home = hash as usize & (self.groups.len() - 1);
+        let mask = (self.groups.len() - 1) as u64;
+        let home = usize::try_from(hash & mask)
+            .unwrap_or_else(|error| space::capacity_exhausted(error));
         let seed = match previous {
             Some((last, destination)) if last == home => destination as u64,
             Some(_) | None => hash,
         };
         let at = swiss::vacant(seed, self.groups.len(), |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Relaxed))
+            Ctrl::<GROUP>(cell(&self.groups, at).ctrl.load(Ordering::Relaxed))
         });
-        let group = &self.groups[at.group];
-        group.values[at.slot].store(value, Ordering::Relaxed);
-        self.hashes[at.index()].store(hash, Ordering::Relaxed);
+        let group = cell(&self.groups, at.group);
+        let slot = cell(&group.values, at.slot);
+        let cached = cell(&self.hashes, at.index());
+        slot.store(value, Ordering::Relaxed);
+        cached.store(hash, Ordering::Relaxed);
         let destination = at.group;
         group.ctrl.store(at.tagged(swiss::tag(hash)).0, publish);
         (home, destination)
@@ -215,7 +230,8 @@ impl Store {
         // The probe starts from the hash's low bits and the tag is its top ones; the shard is
         // picked by all of them, mixed.
         let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (mixed >> (u64::BITS - self.bits)) as usize
+        usize::try_from(mixed >> (u64::BITS - self.bits))
+            .unwrap_or_else(|error| space::capacity_exhausted(error))
     }
 
     /// The value with `hash` that `matches`, without a lock or a write.
@@ -225,7 +241,7 @@ impl Store {
         hash: u64,
         matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Option<NonNull<u8>> {
-        match self.tables[self.shard(hash)].load()?.probe(hash, matches) {
+        match cell(&self.tables, self.shard(hash)).load()?.probe(hash, matches) {
             Ok(value) => Some(value),
             Err(_) => None,
         }
@@ -239,7 +255,7 @@ impl Store {
         mut matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Entry<'_> {
         let shard = self.shard(hash);
-        let slot = &self.tables[shard];
+        let slot = cell(&self.tables, shard);
         loop {
             // Eq can itself intern into this shard. Run it outside the writer lock.
             let miss = match slot.load() {
@@ -249,14 +265,14 @@ impl Store {
                 },
                 None => None,
             };
-            let state = self.writers[shard].lock();
+            let state = cell(&self.writers, shard).lock();
             // Earlier groups were full and never change. Only growth or a change to
             // the first non-full group can invalidate this miss. Tables are never reused.
             let unchanged = match (miss, slot.load()) {
                 (None, None) => true,
                 (Some((old, at)), Some(current)) => {
                     core::ptr::eq(old, current)
-                        && current.groups[at.group].ctrl.load(Ordering::Relaxed) == at.ctrl.0
+                        && cell(&current.groups, at.group).ctrl.load(Ordering::Relaxed) == at.ctrl.0
                 }
                 (None, Some(_)) | (Some(_), None) => false,
             };
@@ -311,8 +327,8 @@ impl Vacant<'_> {
             // Relaxed: every write to the table was made by a holder of the lock we hold.
             for (at, group) in old.groups.iter().enumerate() {
                 for slot in Ctrl::<GROUP>(group.ctrl.load(Ordering::Relaxed)).full() {
-                    let hash = old.hashes[at * GROUP + slot].load(Ordering::Relaxed);
-                    let value = group.values[slot].load(Ordering::Relaxed);
+                    let hash = cell(&old.hashes, at * GROUP + slot).load(Ordering::Relaxed);
+                    let value = cell(&group.values, slot).load(Ordering::Relaxed);
                     previous = Some(grown.put(hash, value, Ordering::Relaxed, previous));
                 }
             }

@@ -371,26 +371,27 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Resul
     let upper_len = len32(upper_bits, "a sorted id list's upper bits")?;
     // Use only offsets from the checked layout, relative to this column.
     let bytes = out.zeros(layout.total)?;
-    bytes[..2].copy_from_slice(&[KIND_SORTED_IDS, w]);
-    patch32(bytes, 2, count);
-    bytes[6..14].copy_from_slice(&universe.to_le_bytes());
-    patch32(bytes, 14, upper_len);
-    let (upper, hints) = bytes[layout.upper_at..layout.low_at].split_at_mut(layout.upper_bytes);
+    bytes.get_mut(..2).ok_or(corrupt(SHORT, 0))?.copy_from_slice(&[KIND_SORTED_IDS, w]);
+    patch32(bytes, 2, count)?;
+    bytes.get_mut(6..14).ok_or(corrupt(SHORT, 6))?.copy_from_slice(&universe.to_le_bytes());
+    patch32(bytes, 14, upper_len)?;
+    let upper = bytes.get_mut(layout.upper_at..layout.low_at).ok_or(corrupt(LENGTH, layout.upper_at))?;
+    let (upper, hints) = upper.split_at_mut(layout.upper_bytes);
     for (index, &id) in ids.iter().enumerate() {
         let at = high(id)? + index;
-        upper[at / 8] |= 1u8 << (at % 8).truncate_to::<u32>();
+        *upper.get_mut(at / 8).ok_or(corrupt(UPPER, layout.upper_at + at / 8))? |= 1u8 << (at % 8).truncate_to::<u32>();
     }
     if layout.one_hints > 0 {
         let upper: &[u8] = upper;
         let word = |w: usize| word_at(upper, w * 8);
         for (bit, first) in [(Bit::One, 0), (Bit::Zero, 4 * layout.one_hints)] {
             samples(word, upper_bits, bit, |rank, at| {
-                patch32(hints, first + 4 * rank, len32(at, "a sorted id list's upper bits")?);
-                Ok::<(), EncError>(())
+                patch32(hints, first + 4 * rank, len32(at, "a sorted id list's upper bits")?)
             })?;
         }
     }
-    bits::pack_into(n, w, &mut bytes[layout.low_at..layout.total - PAD], |j| ids[j] & bits::mask(w));
+    let low = bytes.get_mut(layout.low_at..layout.total - PAD).ok_or(corrupt(LENGTH, layout.low_at))?;
+    bits::pack_into(n, w, low, ids.iter().copied())?;
     Ok(layout.total)
 }
 

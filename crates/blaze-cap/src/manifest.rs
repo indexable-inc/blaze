@@ -430,7 +430,7 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
 }
 
 fn canonical_section<T: Ord>(rules: &[T], count: usize) -> bool {
-    rules.len() == count && rules.windows(2).all(|pair| pair[0] < pair[1])
+    rules.len() == count && rules.iter().zip(rules.iter().skip(1)).all(|(a, b)| a < b)
 }
 
 fn sort_dedup_copy<'a, T: Copy + Ord>(
@@ -441,15 +441,7 @@ fn sort_dedup_copy<'a, T: Copy + Ord>(
     }
     let mut v = LinearGuard::new(CompactVec::try_from_slice(slice)?, move |v: CompactVec<T>| v.drop_with(alloc));
     v.sort_unstable();
-    let mut write = 0;
-    for read in 0..v.len() {
-        let item = v[read];
-        if write == 0 || v[write - 1] != item {
-            v[write] = item;
-            write += 1;
-        }
-    }
-    v.truncate(write);
+    v.dedup();
     Ok(v)
 }
 
@@ -540,7 +532,8 @@ impl<'a> Reader<'a> {
     }
 
     fn read_u8(&mut self) -> Result<u8, ManifestError> {
-        Ok(self.read_exact::<1>()?[0])
+        let [byte] = self.read_exact::<1>()?;
+        Ok(byte)
     }
 
     fn read_u16(&mut self) -> Result<u16, ManifestError> {

@@ -418,7 +418,7 @@ pub(crate) fn run_repro_files(
     env: &[(&str, OsString)],
     logs: &Path,
 ) -> Result<usize, String> {
-    let mut rows = Vec::with_capacity(repro_files.len());
+    let mut rows = Vec::with_capacity(repro_files.len().min(MAX_TOP_CRATES));
     let mut report =
         String::from("# Corpus Repros\n\n| File | Outcome | Milliseconds | Error |\n|---|---|---:|---|\n");
     let mut passed = 0usize;
@@ -778,7 +778,9 @@ pub(crate) fn run_dag_iteration(
                 // forever, so waiting for every peer to finish first can deadlock the driver.
                 // Traverse backwards so each swap moves an already visited handle.
                 for slot in (0..workers.len()).rev() {
-                    if workers[slot].is_finished() && workers.swap_remove(slot).join().is_err() {
+                    if workers.get(slot).is_some_and(|worker| worker.is_finished())
+                        && workers.swap_remove(slot).join().is_err()
+                    {
                         super::fail(SCRIPT, "DAG worker panicked during corpus iteration");
                     }
                 }

@@ -26,6 +26,7 @@ impl Integer {
 /// The sum of the first `lists_before` of `lens`. No binding here may be a symbol's name: each
 /// symbol is a constant of this module, so the binding would be a pattern matching it.
 const fn sum_before(lens: &[usize], lists_before: usize) -> usize {
+    assert!(lists_before <= lens.len(), "missing compiled-in list length");
     let mut sum = 0;
     let mut at = 0;
     while at < lists_before {
@@ -54,7 +55,7 @@ macro_rules! define_symbols {
             impl $list_type_name {
                 /// Where the list's first text is in [`TEXTS`].
                 const BASE: usize = DECLARED + sum_before(LIST_LENS, Lists::$list_type_name as usize);
-                const LEN: usize = LIST_LENS[Lists::$list_type_name as usize];
+                const LEN: usize = [ $($list_idx,)+ ].len();
 
                 #[cold]
                 #[inline(never)]

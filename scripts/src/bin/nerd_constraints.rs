@@ -325,12 +325,8 @@ fn generate(src: &str, commit: &str) -> Result<String, String> {
 }
 
 fn selftest() {
-    let mut s1 = vec!["0"; 4352];
-    s1[0xE0] = "256";
-    let mut s2 = vec!["0"; 512];
-    s2[256] = "1";
-    s2[257] = "1";
-    s2[260] = "1";
+    let s1: Vec<_> = (0..4352).map(|i| if i == 0xE0 { "256" } else { "0" }).collect();
+    let mut s2: Vec<_> = (0..512).map(|i| if matches!(i, 256 | 257 | 260) { "1" } else { "0" }).collect();
     let zig = format!(
         "pub const stage1: [4352]u16 = .{{{}}};\n\
          pub const stage2: [512]u16 = .{{{}}};\n\
@@ -353,7 +349,8 @@ fn selftest() {
         rendered.contains("(0xE000, 0xE001, 1),") && rendered.contains("(0xE004, 0xE004, 1),"),
         "contiguous codepoints merge into ranges",
     );
-    s2[261] = "9";
+    let Some(slot) = s2.get_mut(261) else { fail(SCRIPT, "missing stage2 fixture slot 261") };
+    *slot = "9";
     let bad_zig = format!(
         "pub const stage1: [4352]u16 = .{{{}}};\n\
          pub const stage2: [512]u16 = .{{{}}};\n\

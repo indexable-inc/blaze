@@ -84,8 +84,6 @@ pub(super) enum Column {
     TestRoot,
 }
 
-const COLUMNS: [Column; 6] = [Column::Clock, Column::Env, Column::Random, Column::Exit, Column::World, Column::TestRoot];
-
 /// A crate's counts, by [`Column`].
 type ReachRow = [usize; 6];
 
@@ -292,7 +290,7 @@ fn params_of(text: &str, end: usize) -> Option<(usize, usize)> {
     let open = end + prefix.len();
     let mut depth: usize = 0;
     // Bounded: one turn per byte, to the end of the text at most.
-    for (n, byte) in text.as_bytes()[open..].iter().enumerate() {
+    for (n, byte) in text.as_bytes().get(open..)?.iter().enumerate() {
         match byte {
             b'(' => depth += 1,
             b')' => {
@@ -322,10 +320,12 @@ fn typed_here(text: &str, at: usize, end: usize) -> bool {
         if word.is_empty() {
             break;
         }
-        before = rest[..rest.len() - word.len()].trim_end();
+        let Some(prefix) = rest.strip_suffix(word) else { return false };
+        before = prefix.trim_end();
     }
     if trailing_word(before) == "mut" {
-        before = before[..before.len() - 3].trim_end();
+        let Some(prefix) = before.strip_suffix("mut") else { return false };
+        before = prefix.trim_end();
     }
     let before = before.strip_suffix('&').map_or(before, str::trim_end);
     before.ends_with(':') && !before.ends_with("::")
@@ -354,7 +354,8 @@ fn borrowed_io_here(text: &str, at: usize, end: usize, has_local_io: bool) -> bo
         if word.is_empty() {
             break;
         }
-        before = rest[..rest.len() - word.len()].trim_end();
+        let Some(prefix) = rest.strip_suffix(word) else { return false };
+        before = prefix.trim_end();
     }
     if has_local_io && !qualified_bstd {
         return false;
@@ -363,7 +364,8 @@ fn borrowed_io_here(text: &str, at: usize, end: usize, has_local_io: bool) -> bo
         return false;
     }
     if trailing_word(before) == "mut" {
-        before = before[..before.len() - 3].trim_end();
+        let Some(prefix) = before.strip_suffix("mut") else { return false };
+        before = prefix.trim_end();
     }
     let word = trailing_word(before);
     if !word.is_empty() {
@@ -394,21 +396,21 @@ pub(super) fn reach_uses(text: &str) -> Vec<(usize, ReachUse)> {
     // Local private `struct Io` / `trait Io` / `enum Io` / `type Io` definitions (not `bstd::Io`).
     let has_local_io = text.contains("struct Io") || text.contains("trait Io") || text.contains("enum Io") || text.contains("type Io");
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        at = match bytes[at] {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+        at = match byte {
+            b'/' if next == Some(b'/') => source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                let word = &text[at..end];
-                if word == "main" && trailing_word(&text[..at]) == "fn" {
+                let word = source_span(text, at, end);
+                if word == "main" && trailing_word(source_span(text, 0, at)) == "fn" {
                     params = params_of(text, end);
                     if main.is_none() {
-                        let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
-                        let lead = &text[line_start..at];
+                        let prefix = source_span(text, 0, at);
+                        let lead = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
                         if lead == "fn " || lead == "pub fn " {
                             main = item_end(text, at).map(|stop| (at, stop));
                         }
@@ -425,13 +427,13 @@ pub(super) fn reach_uses(text: &str) -> Vec<(usize, ReachUse)> {
                     })
                 };
                 if let Some(found) = found {
-                    line += text[counted..at].matches('\n').count();
+                    line += source_span(text, counted, at).matches('\n').count();
                     counted = at;
                     out.push((line, found));
                 }
                 end
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(source_span(text, at, text.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -507,12 +509,12 @@ static REACH_POLICY: TablePolicy<6> = TablePolicy {
     rule: "rule 75",
     write_cmd: "reach-write",
     columns: [
-        reach_column(COLUMNS[0]),
-        reach_column(COLUMNS[1]),
-        reach_column(COLUMNS[2]),
-        reach_column(COLUMNS[3]),
-        reach_column(COLUMNS[4]),
-        reach_column(COLUMNS[5]),
+        reach_column(Column::Clock),
+        reach_column(Column::Env),
+        reach_column(Column::Random),
+        reach_column(Column::Exit),
+        reach_column(Column::World),
+        reach_column(Column::TestRoot),
     ],
 };
 
@@ -538,7 +540,7 @@ fn reach_problems(
 }
 
 fn summary(row: ReachRow) -> String {
-    let parts: Vec<String> = COLUMNS.iter().map(|it| format!("{} {}", row[it.at()], it.name())).collect();
+    let parts: Vec<String> = REACH_POLICY.columns.iter().zip(row).map(|(it, count)| format!("{count} {}", it.name)).collect();
     parts.join(", ")
 }
 
@@ -569,7 +571,9 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             (core::cmp::Reverse(total), (*krate).clone())
         });
         let heads: Vec<String> =
-            COLUMNS.iter().map(|it| format!("non-test {}", it.name())).chain(COLUMNS.iter().map(|it| format!("test {}", it.name()))).collect();
+            REACH_POLICY.columns.iter().map(|it| format!("non-test {}", it.name))
+                .chain(REACH_POLICY.columns.iter().map(|it| format!("test {}", it.name)))
+                .collect();
         println!("crate\t{}", heads.join("\t"));
         for (krate, outside, inside) in by_total {
             println!("{krate}\t{}\t{}", row_text(outside), row_text(inside));
@@ -689,7 +693,7 @@ pub(super) fn selftest() {
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
     let (over, under) = reach_problems(&counts, &BTreeMap::from([("a".to_owned(), [1, 0, 0, 0, 0, 0])]), Some(&added));
     expect(
-        over.len() == 1 && over[0].contains("(new: crates/a/src/lib.rs:9 `Instant::now()`)") && under.is_empty(),
+        one_message(&over, &["(new: crates/a/src/lib.rs:9 `Instant::now()`)"]) && under.is_empty(),
         &format!("one over its row, named: {over:?}"),
     );
     let (over, under) = reach_problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 0, 0, 0, 0, 0])]), None);

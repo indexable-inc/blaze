@@ -399,22 +399,24 @@ fn stage1_concrete_128(rule: &RuleEntry, seed: u64) -> Result<(), (String, Count
         ];
         let mut rng = SplitMix64::new(seed ^ u64::from(width).wrapping_mul(0x9E37_79B9));
 
-        for trial in 0..128usize {
+        for trial in 0..128u8 {
             let mut vars = vec![0u128; num_vars];
-            for (v_idx, slot) in vars.iter_mut().enumerate() {
-                *slot = if trial < 32 {
-                    edges[(trial + v_idx * 3) % edges.len()]
-                } else {
-                    (u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)) & m
-                };
+            if trial < 32 {
+                let samples = edges.iter().cycle().skip(usize::from(trial)).step_by(3);
+                for (slot, &sample) in vars.iter_mut().zip(samples) {
+                    *slot = sample;
+                }
+            } else {
+                for slot in &mut vars {
+                    *slot = (u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)) & m;
+                }
             }
             if !side_conds_satisfied_on_inputs(&rule.conds, &vars, width) {
                 continue;
             }
             let mut consts = vec![0u128; num_consts];
             let mut consts_ok = true;
-            for (c_idx, slot) in consts.iter_mut().enumerate() {
-                let pred = const_preds[c_idx];
+            for (slot, &pred) in consts.iter_mut().zip(&const_preds) {
                 let picked = sample_const_for_pred(pred, width, trial, &mut rng);
                 if pred.check(picked, width) {
                     *slot = picked & m;
@@ -440,18 +442,18 @@ fn stage1_concrete_128(rule: &RuleEntry, seed: u64) -> Result<(), (String, Count
     Ok(())
 }
 
-fn sample_const_for_pred(pred: ConstPred, width: u32, trial: usize, rng: &mut SplitMix64) -> u128 {
+fn sample_const_for_pred(pred: ConstPred, width: u32, trial: u8, rng: &mut SplitMix64) -> u128 {
     let m = width_mask(width);
     match pred {
-        ConstPred::Any => (u128::from(rng.next_u64()) ^ (trial as u128)) & m,
-        ConstPred::IsPowerOfTwo => 1u128 << ((trial as u32) % width.max(1)),
+        ConstPred::Any => (u128::from(rng.next_u64()) ^ u128::from(trial)) & m,
+        ConstPred::IsPowerOfTwo => 1u128 << (u32::from(trial) % width.max(1)),
         ConstPred::NonZero => ((u128::from(rng.next_u64()) & m).max(1)) & m,
         ConstPred::Mask => {
-            let bits = 1 + ((trial as u32) % width.max(1));
+            let bits = 1 + (u32::from(trial) % width.max(1));
             width_mask(bits)
         }
         ConstPred::BitWidth => u128::from(width),
-        ConstPred::LessThanWidth => u128::from((trial as u32) % width.max(1)),
+        ConstPred::LessThanWidth => u128::from(u32::from(trial) % width.max(1)),
         ConstPred::AllOnes => m,
         ConstPred::Exact(v) => u128::from(v) & m,
     }
@@ -489,10 +491,10 @@ fn stage2_exhaustive_width(rule: &RuleEntry, width: u32) -> Result<bool, Counter
             rem /= domain;
         }
         let mut consts_ok = true;
-        for (c_idx, slot) in consts.iter_mut().enumerate() {
+        for (slot, &pred) in consts.iter_mut().zip(&const_preds) {
             let v = u128::from(rem % domain);
             rem /= domain;
-            if !const_preds[c_idx].check(v, width) {
+            if !pred.check(v, width) {
                 consts_ok = false;
                 break;
             }
@@ -614,11 +616,11 @@ impl CnfBuilder {
 
     fn mk_add(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
         let mut carry = self.lit_false;
-        let mut out = Vec::with_capacity(a.len());
-        for i in 0..a.len() {
-            let axb = self.mk_xor(a[i], b[i]);
+        let mut out = Vec::with_capacity(a.len().min(128));
+        for (&x, &y) in a.iter().zip(b) {
+            let axb = self.mk_xor(x, y);
             let sum = self.mk_xor(axb, carry);
-            let ab = self.mk_and(a[i], b[i]);
+            let ab = self.mk_and(x, y);
             let c_axb = self.mk_and(carry, axb);
             carry = self.mk_or(ab, c_axb);
             out.push(sum);
@@ -640,9 +642,9 @@ impl CnfBuilder {
     /// Unsigned `<` comparator returning a single literal.
     fn mk_ult(&mut self, a: &[i32], b: &[i32]) -> i32 {
         let mut lt = self.lit_false;
-        for i in 0..a.len() {
-            let bi_gt_ai = self.mk_and(-a[i], b[i]);
-            let eq = -self.mk_xor(a[i], b[i]);
+        for (&x, &y) in a.iter().zip(b) {
+            let bi_gt_ai = self.mk_and(-x, y);
+            let eq = -self.mk_xor(x, y);
             let eq_lt = self.mk_and(eq, lt);
             lt = self.mk_or(bi_gt_ai, eq_lt);
         }
@@ -651,22 +653,24 @@ impl CnfBuilder {
 
     /// Signed `<` comparator returning a single literal.
     fn mk_slt(&mut self, a: &[i32], b: &[i32]) -> i32 {
-        let n = a.len();
         let mut fa = a.to_vec();
         let mut fb = b.to_vec();
-        fa[n - 1] = -fa[n - 1];
-        fb[n - 1] = -fb[n - 1];
+        for bits in [&mut fa, &mut fb] {
+            if let Some(sign) = bits.last_mut() {
+                *sign = -*sign;
+            }
+        }
         self.mk_ult(&fa, &fb)
     }
 
     fn mk_bv_mux(&mut self, cond: i32, t: &[i32], f: &[i32]) -> Vec<i32> {
-        (0..t.len()).map(|i| self.mk_mux(cond, t[i], f[i])).collect()
+        t.iter().zip(f).map(|(&x, &y)| self.mk_mux(cond, x, y)).collect()
     }
 
     fn assert_neq(&mut self, a: &[i32], b: &[i32]) {
-        let mut diffs = Vec::with_capacity(a.len());
-        for i in 0..a.len() {
-            diffs.push(self.mk_xor(a[i], b[i]));
+        let mut diffs = Vec::with_capacity(a.len().min(128));
+        for (&x, &y) in a.iter().zip(b) {
+            diffs.push(self.mk_xor(x, y));
         }
         self.clauses.push(diffs);
     }
@@ -695,7 +699,7 @@ fn bitblast_pat(
         PatExpr::Const { slot, .. } => const_bvs.get(usize::from(*slot)).cloned()
             .ok_or_else(|| format!("unbound constant #{slot}")),
         PatExpr::Lit(v) => Ok(cnf.const_bv(u128::from(*v), width)),
-        PatExpr::LitAllOnes => Ok(cnf.const_bv(width_mask(width as u32), width)),
+        PatExpr::LitAllOnes => Ok(cnf.const_bv(u128::MAX, width)),
         PatExpr::ConstFold { op, lhs_slot, rhs_slot } => {
             let a = const_bvs.get(usize::from(*lhs_slot))
                 .ok_or_else(|| format!("unbound constant #{lhs_slot}"))?;
@@ -708,9 +712,9 @@ fn bitblast_pat(
             match op {
                 ConstFoldOp::Add => Ok(cnf.mk_add(a, b)),
                 ConstFoldOp::Sub => Ok(cnf.mk_sub(a, b)),
-                ConstFoldOp::And => Ok((0..width).map(|i| cnf.mk_and(a[i], b[i])).collect()),
-                ConstFoldOp::Or => Ok((0..width).map(|i| cnf.mk_or(a[i], b[i])).collect()),
-                ConstFoldOp::Xor => Ok((0..width).map(|i| cnf.mk_xor(a[i], b[i])).collect()),
+                ConstFoldOp::And => Ok(a.iter().zip(b).map(|(&x, &y)| cnf.mk_and(x, y)).collect()),
+                ConstFoldOp::Or => Ok(a.iter().zip(b).map(|(&x, &y)| cnf.mk_or(x, y)).collect()),
+                ConstFoldOp::Xor => Ok(a.iter().zip(b).map(|(&x, &y)| cnf.mk_xor(x, y)).collect()),
                 ConstFoldOp::Neg => Ok(cnf.mk_neg(a)),
                 ConstFoldOp::Not => Ok(a.iter().map(|&x| -x).collect()),
                 ConstFoldOp::Dec => {
@@ -724,57 +728,57 @@ fn bitblast_pat(
             if args.len() != op.arity() {
                 return Err(format!("wrong number of operands for {}", op.as_str()));
             }
-            let mut kids = Vec::with_capacity(args.len());
-            for a in args {
-                kids.push(bitblast_pat(a, cnf, var_bvs, const_bvs, width)?);
-            }
+            let kids = args.iter()
+                .map(|a| bitblast_pat(a, cnf, var_bvs, const_bvs, width))
+                .collect::<Result<Vec<_>, _>>()?;
+            let operand = |i: usize| kids.get(i).ok_or_else(|| format!("missing operand {i}"));
+            let a = operand(0)?;
             match op {
-                SliceOp::Add => Ok(cnf.mk_add(&kids[0], &kids[1])),
-                SliceOp::Sub => Ok(cnf.mk_sub(&kids[0], &kids[1])),
-                SliceOp::And => Ok((0..width).map(|i| cnf.mk_and(kids[0][i], kids[1][i])).collect()),
-                SliceOp::Or => Ok((0..width).map(|i| cnf.mk_or(kids[0][i], kids[1][i])).collect()),
-                SliceOp::Xor => Ok((0..width).map(|i| cnf.mk_xor(kids[0][i], kids[1][i])).collect()),
-                SliceOp::Not => Ok(kids[0].iter().map(|&x| -x).collect()),
-                SliceOp::Neg => Ok(cnf.mk_neg(&kids[0])),
+                SliceOp::Add => Ok(cnf.mk_add(a, operand(1)?)),
+                SliceOp::Sub => Ok(cnf.mk_sub(a, operand(1)?)),
+                SliceOp::And => Ok(a.iter().zip(operand(1)?).map(|(&x, &y)| cnf.mk_and(x, y)).collect()),
+                SliceOp::Or => Ok(a.iter().zip(operand(1)?).map(|(&x, &y)| cnf.mk_or(x, y)).collect()),
+                SliceOp::Xor => Ok(a.iter().zip(operand(1)?).map(|(&x, &y)| cnf.mk_xor(x, y)).collect()),
+                SliceOp::Not => Ok(a.iter().map(|&x| -x).collect()),
+                SliceOp::Neg => Ok(cnf.mk_neg(a)),
                 SliceOp::Umin => {
-                    let lt = cnf.mk_ult(&kids[0], &kids[1]);
-                    Ok(cnf.mk_bv_mux(lt, &kids[0], &kids[1]))
+                    let lt = cnf.mk_ult(a, operand(1)?);
+                    Ok(cnf.mk_bv_mux(lt, a, operand(1)?))
                 }
                 SliceOp::Umax => {
-                    let lt = cnf.mk_ult(&kids[0], &kids[1]);
-                    Ok(cnf.mk_bv_mux(lt, &kids[1], &kids[0]))
+                    let lt = cnf.mk_ult(a, operand(1)?);
+                    Ok(cnf.mk_bv_mux(lt, operand(1)?, a))
                 }
                 SliceOp::Smin => {
-                    let lt = cnf.mk_slt(&kids[0], &kids[1]);
-                    Ok(cnf.mk_bv_mux(lt, &kids[0], &kids[1]))
+                    let lt = cnf.mk_slt(a, operand(1)?);
+                    Ok(cnf.mk_bv_mux(lt, a, operand(1)?))
                 }
                 SliceOp::Smax => {
-                    let lt = cnf.mk_slt(&kids[0], &kids[1]);
-                    Ok(cnf.mk_bv_mux(lt, &kids[1], &kids[0]))
+                    let lt = cnf.mk_slt(a, operand(1)?);
+                    Ok(cnf.mk_bv_mux(lt, operand(1)?, a))
                 }
-                SliceOp::Select => Ok(cnf.mk_bv_mux(kids[0][0], &kids[1], &kids[2])),
+                SliceOp::Select => {
+                    let &cond = a.first().ok_or("empty select condition")?;
+                    Ok(cnf.mk_bv_mux(cond, operand(1)?, operand(2)?))
+                }
                 SliceOp::Shl | SliceOp::Lshr | SliceOp::Ashr => {
-                    if let PatExpr::Lit(k) = args[1] {
-                        let sh = usize::try_from(k % width as u64)
-                            .map_err(|_| "shift does not fit usize".to_owned())?;
-                        let mut out = vec![cnf.lit_false; width];
-                        if *op == SliceOp::Shl {
-                            for i in sh..width {
-                                out[i] = kids[0][i - sh];
-                            }
-                        } else if *op == SliceOp::Lshr {
-                            for i in 0..(width - sh) {
-                                out[i] = kids[0][i + sh];
-                            }
-                        } else {
-                            let sign = kids[0][width - 1];
-                            for i in 0..width {
-                                out[i] = if i + sh < width { kids[0][i + sh] } else { sign };
-                            }
-                        }
-                        Ok(out)
+                    let Some(PatExpr::Lit(k)) = args.get(1) else {
+                        return Err("variable-amount shift requires SMT/Lean".to_owned());
+                    };
+                    let modulus = u64::try_from(width).map_err(|_| "invalid shift width")?;
+                    let amount = k.checked_rem(modulus).ok_or("zero shift width")?;
+                    let sh = usize::try_from(amount).map_err(|_| "shift does not fit usize")?;
+                    if *op == SliceOp::Shl {
+                        Ok(std::iter::repeat(cnf.lit_false).take(sh)
+                            .chain(a.iter().copied()).take(width).collect())
                     } else {
-                        Err("variable-amount shift requires SMT/Lean".to_owned())
+                        let fill = if *op == SliceOp::Ashr {
+                            *a.last().ok_or("empty signed shift operand")?
+                        } else {
+                            cnf.lit_false
+                        };
+                        Ok(a.iter().copied().skip(sh).chain(std::iter::repeat(fill))
+                            .take(width).collect())
                     }
                 }
                 SliceOp::Rotl | SliceOp::Rotr | SliceOp::Clz | SliceOp::Ctz
@@ -788,7 +792,6 @@ fn bitblast_pat(
 /// Deterministic MiniSat-style CDCL solver with 1-UIP conflict clause learning and strict
 /// `conflict_limit` + `propagation_fuel` resource caps (ZERO wall-clock!).
 struct CdclSolver {
-    num_vars: usize,
     clauses: Vec<Vec<i32>>,
     assign: Vec<i8>, // 0 = unassigned, 1 = true, -1 = false
     level: Vec<usize>,
@@ -809,29 +812,38 @@ enum SatSolve {
     InvalidTrail,
 }
 
+fn literal_index(lit: i32) -> Option<usize> {
+    match usize::try_from(lit.unsigned_abs()) {
+        Ok(index) => Some(index),
+        Err(_) => None,
+    }
+}
+
 impl CdclSolver {
-    fn new(cnf: CnfBuilder, conflict_limit: u64, propagation_fuel: u64) -> Self {
-        let n = cnf.num_vars as usize;
-        Self {
-            num_vars: n,
+    fn new(cnf: CnfBuilder, conflict_limit: u64, propagation_fuel: u64) -> Option<Self> {
+        let Ok(n) = usize::try_from(cnf.num_vars) else {
+            return None;
+        };
+        let slots = n.checked_add(1)?;
+        Some(Self {
             clauses: cnf.clauses,
-            assign: vec![0; n + 1],
-            level: vec![0; n + 1],
-            reason: vec![None; n + 1],
-            trail: Vec::with_capacity(n),
+            assign: vec![0; slots],
+            level: vec![0; slots],
+            reason: vec![None; slots],
+            trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
             conflicts: 0,
             propagations: 0,
             conflict_limit,
             propagation_fuel,
-        }
+        })
     }
 
     #[inline]
-    fn lit_val(&self, lit: i32) -> i8 {
-        let v = self.assign[lit.unsigned_abs() as usize];
-        if lit > 0 { v } else { -v }
+    fn lit_val(&self, lit: i32) -> Option<i8> {
+        let &v = self.assign.get(literal_index(lit)?)?;
+        Some(if lit > 0 { v } else { -v })
     }
 
     #[inline]
@@ -839,12 +851,14 @@ impl CdclSolver {
         self.trail_lim.len()
     }
 
-    fn enqueue(&mut self, lit: i32, reason: Option<usize>) {
-        let v = lit.unsigned_abs() as usize;
-        self.assign[v] = if lit > 0 { 1 } else { -1 };
-        self.level[v] = self.decision_level();
-        self.reason[v] = reason;
+    fn enqueue(&mut self, lit: i32, reason: Option<usize>) -> Option<()> {
+        let v = literal_index(lit)?;
+        let level = self.decision_level();
+        *self.assign.get_mut(v)? = if lit > 0 { 1 } else { -1 };
+        *self.level.get_mut(v)? = level;
+        *self.reason.get_mut(v)? = reason;
         self.trail.push(lit);
+        Some(())
     }
 
     fn backtrack(&mut self, target: usize) -> Option<()> {
@@ -853,29 +867,29 @@ impl CdclSolver {
             return None;
         }
         for lit in self.trail.drain(cut..) {
-            let v = lit.unsigned_abs() as usize;
-            self.assign[v] = 0;
-            self.level[v] = 0;
-            self.reason[v] = None;
+            let v = literal_index(lit)?;
+            *self.assign.get_mut(v)? = 0;
+            *self.level.get_mut(v)? = 0;
+            *self.reason.get_mut(v)? = None;
         }
         self.trail_lim.truncate(target);
         self.qhead = self.trail.len();
         Some(())
     }
 
-    fn propagate(&mut self) -> Result<Option<usize>, ()> {
+    fn propagate(&mut self) -> Result<Option<usize>, SatSolve> {
         loop {
             let mut progressed = false;
             for c_idx in 0..self.clauses.len() {
                 if self.propagations >= self.propagation_fuel {
-                    return Err(());
+                    return Err(SatSolve::BudgetExceeded);
                 }
                 self.propagations += 1;
                 let mut sat = false;
                 let mut unassigned_lit = 0i32;
                 let mut unassigned_cnt = 0usize;
-                for &lit in &self.clauses[c_idx] {
-                    match self.lit_val(lit) {
+                for &lit in self.clauses.get(c_idx).ok_or(SatSolve::InvalidTrail)? {
+                    match self.lit_val(lit).ok_or(SatSolve::InvalidTrail)? {
                         1 => {
                             sat = true;
                             break;
@@ -897,7 +911,7 @@ impl CdclSolver {
                     return Ok(Some(c_idx));
                 }
                 if unassigned_cnt == 1 {
-                    self.enqueue(unassigned_lit, Some(c_idx));
+                    self.enqueue(unassigned_lit, Some(c_idx)).ok_or(SatSolve::InvalidTrail)?;
                     progressed = true;
                 }
             }
@@ -910,7 +924,7 @@ impl CdclSolver {
     /// 1-UIP conflict analysis returning `(learned_clause, backtrack_level)`.
     fn analyze_conflict(&self, mut confl: usize) -> Option<(Vec<i32>, usize)> {
         let cur_lvl = self.decision_level();
-        let mut seen = vec![false; self.num_vars + 1];
+        let mut seen = vec![false; self.assign.len()];
         let mut learned = vec![0i32]; // slot 0 reserved for asserting 1-UIP lit
         let mut counter = 0usize;
         let mut p = 0i32;
@@ -921,10 +935,11 @@ impl CdclSolver {
                 if lit == p {
                     continue;
                 }
-                let v = lit.unsigned_abs() as usize;
-                let lvl = self.level[v];
-                if !seen[v] && lvl > 0 {
-                    seen[v] = true;
+                let v = literal_index(lit)?;
+                let &lvl = self.level.get(v)?;
+                let marked = seen.get_mut(v)?;
+                if !*marked && lvl > 0 {
+                    *marked = true;
                     if lvl == cur_lvl {
                         counter += 1;
                     } else {
@@ -933,20 +948,24 @@ impl CdclSolver {
                 }
             }
             // Walk trail backwards for next seen literal at current decision level.
-            p = *trail.find(|lit| seen[lit.unsigned_abs() as usize])?;
-            let pv = p.unsigned_abs() as usize;
-            seen[pv] = false;
+            let pv = loop {
+                p = *trail.next()?;
+                let v = literal_index(p)?;
+                if std::mem::take(seen.get_mut(v)?) {
+                    break v;
+                }
+            };
             counter = counter.checked_sub(1)?;
             if counter == 0 {
-                learned[0] = -p;
+                *learned.first_mut()? = -p;
                 break;
             }
-            confl = self.reason[pv]?;
+            confl = (*self.reason.get(pv)?)?;
         }
 
         let mut bt_lvl = 0usize;
         for &lit in learned.iter().skip(1) {
-            bt_lvl = bt_lvl.max(self.level[lit.unsigned_abs() as usize]);
+            bt_lvl = bt_lvl.max(*self.level.get(literal_index(lit)?)?);
         }
         Some((learned, bt_lvl))
     }
@@ -955,7 +974,7 @@ impl CdclSolver {
         loop {
             let confl = match self.propagate() {
                 Ok(c) => c,
-                Err(()) => return SatSolve::BudgetExceeded,
+                Err(outcome) => return outcome,
             };
             if let Some(c_idx) = confl {
                 self.conflicts += 1;
@@ -968,22 +987,31 @@ impl CdclSolver {
                 let Some((learned, bt_lvl)) = self.analyze_conflict(c_idx) else {
                     return SatSolve::InvalidTrail;
                 };
-                let assert_lit = learned[0];
+                let Some(&assert_lit) = learned.first() else {
+                    return SatSolve::InvalidTrail;
+                };
                 if self.backtrack(bt_lvl).is_none() {
                     return SatSolve::InvalidTrail;
                 }
                 let new_idx = self.clauses.len();
                 self.clauses.push(learned);
-                self.enqueue(assert_lit, Some(new_idx));
+                if self.enqueue(assert_lit, Some(new_idx)).is_none() {
+                    return SatSolve::InvalidTrail;
+                }
             } else {
                 // Deterministic variable selection: lowest unassigned variable index.
-                let next_var = (1..=self.num_vars).find(|&v| self.assign[v] == 0);
-                let Some(v) = next_var else {
-                    let model = (0..=self.num_vars).map(|i| self.assign[i] > 0).collect();
+                let next_var = self.assign.iter().enumerate().skip(1).find(|&(_, &v)| v == 0);
+                let Some((v, _)) = next_var else {
+                    let model = self.assign.iter().map(|&v| v > 0).collect();
                     return SatSolve::Sat(model);
                 };
                 self.trail_lim.push(self.trail.len());
-                self.enqueue(v as i32, None);
+                let Ok(lit) = i32::try_from(v) else {
+                    return SatSolve::InvalidTrail;
+                };
+                if self.enqueue(lit, None).is_none() {
+                    return SatSolve::InvalidTrail;
+                }
             }
         }
     }
@@ -998,12 +1026,14 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
     if !(1..=128).contains(&width) {
         return CdclVerdict::UnsupportedOp(format!("invalid bit-blast width {width}"));
     }
-    let w = width as usize;
+    let Ok(w) = usize::try_from(width) else {
+        return CdclVerdict::UnsupportedOp(format!("invalid bit-blast width {width}"));
+    };
     let num_vars = rule.lhs.max_var_slot().map_or(0, |v| usize::from(v) + 1);
     let num_consts = rule.lhs.max_const_slot().map_or(0, |c| usize::from(c) + 1);
     let mut const_preds = [ConstPred::Any; MAX_SLICE_VARS];
     rule.lhs.const_preds(&mut const_preds);
-    for pred in &const_preds[..num_consts] {
+    for pred in const_preds.iter().take(num_consts) {
         if !matches!(pred, ConstPred::Any) {
             return CdclVerdict::UnsupportedOp(
                 "constrained constant predicates require SMT/Lean".to_owned(),
@@ -1015,7 +1045,7 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
     // ripple adders). Include input vectors, output XORs and two fixed literals.
     let nodes = rule.lhs.node_count().saturating_add(rule.rhs.node_count());
     let vectors = nodes.saturating_mul(10).saturating_add(num_vars + num_consts + 1);
-    if vectors.saturating_mul(w).saturating_add(2) > i32::MAX as usize {
+    if i32::try_from(vectors.saturating_mul(w).saturating_add(2)).is_err() {
         return CdclVerdict::BudgetExceeded("CDCL literal index limit exceeded".to_owned());
     }
     let mut cnf = CnfBuilder::new();
@@ -1024,15 +1054,19 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
 
     for c in &rule.conds {
         match *c {
-            SideCond::NonZero(slot) if usize::from(slot) < num_vars => {
-                cnf.assert_nonzero(&var_bvs[usize::from(slot)]);
-            }
-            SideCond::NonNegative(slot) if usize::from(slot) < num_vars => {
-                cnf.assert_nonneg(&var_bvs[usize::from(slot)]);
+            SideCond::NonZero(slot) | SideCond::NonNegative(slot) => {
+                let Some(bits) = var_bvs.get(usize::from(slot)) else {
+                    return CdclVerdict::UnsupportedOp(format!("unbound variable ?{slot}"));
+                };
+                if matches!(c, SideCond::NonZero(_)) {
+                    cnf.assert_nonzero(bits);
+                } else {
+                    cnf.assert_nonneg(bits);
+                }
             }
             SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
             | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
-            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) | SideCond::NonZero(_) | SideCond::NonNegative(_) => {}
+            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) => {}
         }
     }
 
@@ -1046,7 +1080,9 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
     };
     cnf.assert_neq(&lhs_bits, &rhs_bits);
 
-    let solver = CdclSolver::new(cnf, budget.sat_conflict_limit, budget.sat_propagation_fuel);
+    let Some(solver) = CdclSolver::new(cnf, budget.sat_conflict_limit, budget.sat_propagation_fuel) else {
+        return CdclVerdict::UnsupportedOp("invalid CDCL variable count".to_owned());
+    };
     match solver.solve() {
         SatSolve::InvalidTrail => CdclVerdict::UnsupportedOp("inconsistent CDCL conflict trail".to_owned()),
         SatSolve::Unsat => CdclVerdict::Unsat,
@@ -1055,17 +1091,20 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
             budget.sat_conflict_limit, budget.sat_propagation_fuel
         )),
         SatSolve::Sat(model) => {
-            let decode = |bv: &[i32]| -> u128 {
+            let decode = |bv: &[i32]| -> Option<u128> {
                 let mut acc = 0u128;
                 for (i, &lit) in bv.iter().enumerate() {
-                    if model[lit.unsigned_abs() as usize] {
+                    if *model.get(literal_index(lit)?)? {
                         acc |= 1u128 << i;
                     }
                 }
-                acc
+                Some(acc)
             };
-            let vars: Vec<u128> = var_bvs.iter().map(|b| decode(b)).collect();
-            let consts: Vec<u128> = const_bvs.iter().map(|b| decode(b)).collect();
+            let vars = var_bvs.iter().map(|b| decode(b)).collect::<Option<Vec<_>>>();
+            let consts = const_bvs.iter().map(|b| decode(b)).collect::<Option<Vec<_>>>();
+            let (Some(vars), Some(consts)) = (vars, consts) else {
+                return CdclVerdict::UnsupportedOp("incomplete CDCL model".to_owned());
+            };
             let lhs = rule.lhs.eval(&vars, &consts, 0, width);
             let rhs = rule.rhs.eval(&vars, &consts, 0, width);
             CdclVerdict::Sat(Counterexample { width, vars, consts, lhs, rhs })
@@ -1091,9 +1130,9 @@ pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String 
     for v in 0..num_vars {
         let _ = writeln!(out, "(declare-const v{v} (_ BitVec {width}))");
     }
-    for c in 0..num_consts {
+    for (c, &pred) in const_preds.iter().take(num_consts).enumerate() {
         let _ = writeln!(out, "(declare-const c{c} (_ BitVec {width}))");
-        match const_preds[c] {
+        match pred {
             ConstPred::Any => {}
             ConstPred::NonZero => {
                 let _ = writeln!(out, "(assert (distinct c{c} (_ bv0 {width})))");
@@ -1314,7 +1353,7 @@ fn sanitize_lean_ident(name: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
-    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+    if s.is_empty() || s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         s.insert_str(0, "r_");
     }
     s
@@ -1374,6 +1413,6 @@ fn pat_to_lean(pat: &PatExpr, fixed_width: Option<u32>) -> String {
 }
 
 fn hash_u64_blake3(data: &[u8]) -> u64 {
-    let h = blaze_blake3::hash(data);
-    u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+    let [a, b, c, d, e, f, g, h, ..] = blaze_blake3::hash(data);
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }

@@ -155,23 +155,19 @@ impl Patterns {
     /// `BLAZE_` is what makes `check` fast (a Unicode `\b` keeps the regex crate off its DFA).
     fn settings<'t>(&self, text: &'t str, quoted_only: bool) -> Vec<&'t str> {
         let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(at) = text[from..].find("BLAZE_").map(|at| from + at) {
-            // `\b` before `B`: what comes before is no word character.
-            let starts = !text[..at].chars().next_back().is_some_and(is_word);
-            let name = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
-            let end = at + text[at..].bytes().take_while(name).count();
-            from = if starts { end } else { at + 1 };
-            if !starts {
+        for (at, _) in text.match_indices("BLAZE_") {
+            let before = text.get(..at).unwrap_or_else(|| fail(SAYS, "invalid setting start"));
+            if before.chars().next_back().is_some_and(is_word) || (quoted_only && !before.ends_with('"')) {
                 continue;
             }
-            let ends = text[..end].chars().next_back().is_some_and(|c| c != '_');
-            let next = text[end..].chars().next();
-            if quoted_only && !(text[..at].ends_with('"') && next == Some('"')) {
+            let tail = text.get(at..).unwrap_or_else(|| fail(SAYS, "invalid setting start"));
+            let next = tail.trim_start_matches(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            let name = tail.get(..tail.len() - next.len()).unwrap_or_else(|| fail(SAYS, "invalid setting end"));
+            if name.ends_with('_') || (quoted_only && !next.starts_with('"')) {
                 continue;
             }
-            if ends && !next.is_some_and(|c| is_word(c) || c == '*') {
-                out.push(&text[at..end]);
+            if !next.chars().next().is_some_and(|c| is_word(c) || c == '*') {
+                out.push(name);
             }
         }
         out
@@ -182,7 +178,8 @@ impl Patterns {
         self.doc_named
             .find_iter(line)
             .filter(|m| {
-                let before = line[..m.start()].chars().next_back();
+                let prefix = line.get(..m.start()).unwrap_or_else(|| fail(SAYS, "invalid document match start"));
+                let before = prefix.chars().next_back();
                 !before.is_some_and(|c| is_word(c) || matches!(c, '.' | '/' | ':' | '-'))
             })
             .map(|m| m.as_str())
@@ -194,30 +191,23 @@ impl Patterns {
 /// next run of as many, on one line. As the backtracking does: at a backtick, the longest run
 /// first, then shorter ones; the first closing run wins; a match is passed over whole.
 fn spans(body: &str) -> Vec<&str> {
-    let bytes = body.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
-    'starts: while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-        let line_end = bytes[i..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| i + n);
-        for ticks in (1..=run).rev() {
-            // `.+?` is one character or more, none a newline; `\1` is `ticks` backticks.
-            let mut j = i + ticks;
-            while j < line_end {
-                // One character of `.+?`, whole: a backtick is one byte, so a slice is never cut.
-                j += body[j..].chars().next().map_or(1, char::len_utf8);
-                if j + ticks <= line_end && bytes[j..j + ticks].iter().all(|&b| b == b'`') {
-                    out.push(&body[i + ticks..j]);
-                    i = j + ticks;
-                    continue 'starts;
+    for mut line in body.split('\n') {
+        'starts: while let Some((_, rest)) = line.split_once('`') {
+            let run = rest.bytes().take_while(|&b| b == b'`').count() + 1;
+            for ticks in (1..=run).rev() {
+                let content = rest.get(ticks - 1..).unwrap_or_else(|| fail(SAYS, "invalid opening backtick run"));
+                // Require one whole character before looking for a closing run.
+                for (end, c) in content.char_indices().skip(1) {
+                    if c == '`' && content.as_bytes().get(end..end + ticks).is_some_and(|bs| bs.iter().all(|&b| b == b'`')) {
+                        out.push(content.get(..end).unwrap_or_else(|| fail(SAYS, "invalid span end")));
+                        line = content.get(end + ticks..).unwrap_or_else(|| fail(SAYS, "invalid closing backtick run"));
+                        continue 'starts;
+                    }
                 }
             }
+            line = rest;
         }
-        i += 1;
     }
     out
 }
@@ -276,7 +266,7 @@ fn strip_fences(p: &Patterns, text: &str) -> String {
 /// `unicodedata.category(c).startswith("M")` for.
 fn mark(c: char) -> bool {
     matches!(
-        c as u32,
+        u32::from(c),
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
             | 0xE0100..=0xE01EF
     )
@@ -285,7 +275,7 @@ fn mark(c: char) -> bool {
 fn slug(p: &Patterns, heading: &str, seen: &mut BTreeMap<String, usize>) -> String {
     // A link in a heading counts as its text: `m.group(0)[1:m.group(0).index("](")]`.
     let text = p.link.replace_all(heading, |m: &Captures<'_>| {
-        let all = &m[0];
+        let all = m.get(0).unwrap_or_else(|| fail(SAYS, "missing link match")).as_str();
         let end = all.find("](").unwrap_or(all.len());
         all.get(1..end).unwrap_or("").to_owned()
     });
@@ -322,8 +312,13 @@ impl Anchors {
 fn anchors(p: &Patterns, body: &str) -> Anchors {
     let mut seen = BTreeMap::new();
     Anchors {
-        headings: p.heading.captures_iter(body).map(|m| slug(p, &m[1], &mut seen)).collect(),
-        html_ids: p.html_id.captures_iter(body).map(|m| m[1].to_owned()).collect(),
+        headings: p.heading.captures_iter(body).map(|m| {
+            let heading = m.get(1).unwrap_or_else(|| fail(SAYS, "missing heading text"));
+            slug(p, heading.as_str(), &mut seen)
+        }).collect(),
+        html_ids: p.html_id.captures_iter(body).map(|m| {
+            m.get(1).unwrap_or_else(|| fail(SAYS, "missing HTML id")).as_str().to_owned()
+        }).collect(),
     }
 }
 
@@ -341,7 +336,7 @@ fn py_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
             c => out.push(c),
         }
     }
@@ -646,7 +641,7 @@ fn strip_list_marker(trimmed: &str) -> Option<&str> {
     }
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {
-        return trimmed[digits..].strip_prefix(". ");
+        return trimmed.get(digits..)?.strip_prefix(". ");
     }
     None
 }
@@ -814,39 +809,34 @@ fn listed_by(entry: &str, named: &str) -> bool {
 /// not inside a code span, without the empty cell before a leading `|` or after a trailing one.
 fn cells(line: &str) -> Vec<String> {
     let line = line.trim();
-    let chars: Vec<char> = line.chars().collect();
+    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
     let mut out = Vec::new();
     let mut cell = String::new();
     // The length of the run of backticks that opened the code span the scan is inside; 0 outside.
     let mut open = 0;
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        if c == '\\' && chars.get(at + 1) == Some(&'|') {
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next_if_eq(&'|').is_some() {
             cell.push('|');
-            at += 2;
         } else if c == '`' {
-            let run = chars[at..].iter().take_while(|it| **it == '`').count();
+            let mut run = 1usize;
+            cell.push(c);
+            while chars.next_if_eq(&'`').is_some() {
+                cell.push(c);
+                run += 1;
+            }
             if open == 0 {
                 open = run;
             } else if open == run {
                 open = 0;
             }
-            cell.extend(&chars[at..at + run]);
-            at += run;
         } else if c == '|' && open == 0 {
             out.push(cell.trim().to_owned());
             cell.clear();
-            at += 1;
         } else {
             cell.push(c);
-            at += 1;
         }
     }
     out.push(cell.trim().to_owned());
-    if line.starts_with('|') {
-        out.remove(0);
-    }
     if line.ends_with('|') && !line.ends_with("\\|") {
         out.pop();
     }
@@ -875,20 +865,17 @@ const fn key_cells(columns: usize) -> usize {
 /// equal, named by the table's header and the key. A row whose key cells are all empty goes on
 /// from the row above it and is no key.
 fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
-    let lines: Vec<&str> = body.split('\n').collect();
+    let mut lines = body.split('\n').peekable();
     let mut errors = Vec::new();
-    let mut at = 0;
-    while at + 1 < lines.len() {
-        if !(lines[at].contains('|') && delimits(lines[at + 1])) {
-            at += 1;
+    while let Some(header) = lines.next() {
+        if !header.contains('|') || lines.next_if(|line| delimits(line)).is_none() {
             continue;
         }
-        let head = cells(lines[at]);
+        let head = cells(header);
         let key = key_cells(head.len());
         let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut row = at + 2;
-        while row < lines.len() && lines[row].contains('|') && !lines[row].trim().is_empty() {
-            let mut first = cells(lines[row]);
+        while let Some(row) = lines.next_if(|line| line.contains('|')) {
+            let mut first = cells(row);
             first.truncate(key);
             if first.iter().any(|it| !it.is_empty()) && !seen.insert(first.clone()) {
                 errors.push(format!(
@@ -899,9 +886,7 @@ fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
                     first.join("` | `"),
                 ));
             }
-            row += 1;
         }
-        at = row;
     }
     errors
 }
@@ -981,7 +966,7 @@ fn links(p: &Patterns, body: &str) -> Vec<String> {
     p.link.captures_iter(body)
         .chain(p.ref_link.captures_iter(body))
         .map(|m| {
-            let raw = &m[1];
+            let raw = m.get(1).unwrap_or_else(|| fail(SAYS, "missing link target")).as_str();
             raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw).to_owned()
         })
         .collect()
@@ -990,11 +975,11 @@ fn links(p: &Patterns, body: &str) -> Vec<String> {
 /// Python's `urllib.parse.unquote`: `%XX` as bytes, read as UTF-8 with what is not replaced.
 fn unquote(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         let hex = blaze_hex::nibble;
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+        match (byte, bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
             (b'%', Some(high), Some(low)) => {
                 out.push(high << 4 | low);
                 i += 3;
@@ -1280,10 +1265,7 @@ fn own_source(path: &str) -> bool {
 /// file's first `#[cfg(test)]` line, where its test module starts. A name inside a longer
 /// string is a message about a setting, not a read of one.
 fn reads<'t>(p: &Patterns, text: &'t str) -> Vec<&'t str> {
-    let code = match text.find("\n#[cfg(test)]") {
-        Some(at) => &text[..at],
-        None => text,
-    };
+    let code = text.split_once("\n#[cfg(test)]").map_or(text, |(code, _)| code);
     p.settings(code, true)
 }
 
@@ -1465,12 +1447,12 @@ fn selftest(p: &Patterns) {
     expect(python_problems(&[], false).is_empty(), "zero Python and no allowlist hold");
     let added = python_problems(&paths(&["new.py"]), false);
     expect(
-        added.len() == 1 && added[0].starts_with("new.py: Python is banned"),
+        matches!(added.as_slice(), [message] if message.starts_with("new.py: Python is banned")),
         "any Python file is refused, by name",
     );
     let legacy = python_problems(&[], true);
     expect(
-        legacy.len() == 1 && legacy[0].starts_with("tools/python-allowed.txt:"),
+        matches!(legacy.as_slice(), [message] if message.starts_with("tools/python-allowed.txt:")),
         "retired python allowlist is refused",
     );
     expect(
@@ -1668,8 +1650,8 @@ fn selftest(p: &Patterns) {
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: current\nsummary: blaze: fast\n---\n", &mut errors);
     expect(
-        errors.len() == 2
-            && errors[0].starts_with("d.md:3: `summary` holds `: `, ` #` or a leading YAML indicator"),
+        matches!(errors.as_slice(), [first, _]
+            if first.starts_with("d.md:3: `summary` holds `: `, ` #` or a leading YAML indicator")),
         "a plain value YAML would misread is refused, naming the line",
     );
     let mut errors = Vec::new();
@@ -1678,7 +1660,7 @@ fn selftest(p: &Patterns) {
     for blank in ["\"\"", "\"  \""] {
         let mut errors = Vec::new();
         parse_front(p, "d.md", &format!("---\nstatus: current\nsummary: {blank}\n---\n"), &mut errors);
-        expect(errors.len() == 2 && errors[0].ends_with("empty value for summary"), "a quoted summary needs text");
+        expect(matches!(errors.as_slice(), [first, _] if first.ends_with("empty value for summary")), "a quoted summary needs text");
     }
     for plain in ["- a list", "? a key", "-", "ends with:"] {
         let mut errors = Vec::new();
@@ -1694,7 +1676,7 @@ fn selftest(p: &Patterns) {
     let mut errors = Vec::new();
     parse_front(p, "d.md", &format!("{plan}phase: complete\nbuilt: [crates/a]\n---\n"), &mut errors);
     expect(
-        errors.len() == 1 && errors[0].contains("promote to `status: current` or delete under Rule 49"),
+        matches!(errors.as_slice(), [message] if message.contains("promote to `status: current` or delete under Rule 49")),
         "phase: complete is refused with promote-or-delete guidance",
     );
     let mut errors = Vec::new();
@@ -1702,10 +1684,10 @@ fn selftest(p: &Patterns) {
     parse_front(p, "d.md", &format!("{plan}phase: partial\nbuilt: []\n---\n"), &mut errors);
     parse_front(p, "d.md", &format!("{plan}phase: unstarted\nbuilt: [crates/a]\n---\n"), &mut errors);
     expect(
-        errors.len() == 3
-            && errors[0].contains("requires a non-empty `built: [...]` list")
-            && errors[1].contains("requires a non-empty `built: [...]` list")
-            && errors[2].contains("must not list `built` paths"),
+        matches!(errors.as_slice(), [first, second, third]
+            if first.contains("requires a non-empty `built: [...]` list")
+                && second.contains("requires a non-empty `built: [...]` list")
+                && third.contains("must not list `built` paths")),
         "phase: partial with empty/absent built and phase: unstarted with built are refused",
     );
     let mut errors = Vec::new();
@@ -1716,28 +1698,28 @@ fn selftest(p: &Patterns) {
         &mut errors,
     );
     expect(
-        errors.len() == 3
-            && errors[0].contains("`phase` goes with status plan")
-            && errors[1].contains("`built` goes with status plan")
-            && errors[2].contains("`switches` goes with status plan"),
+        matches!(errors.as_slice(), [first, second, third]
+            if first.contains("`phase` goes with status plan")
+                && second.contains("`built` goes with status plan")
+                && third.contains("`switches` goes with status plan")),
         "phase, built and switches are refused on non-plan docs",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/missing, crates/a]\n---\n## Today\n- Built: `crates/a`\n"));
     let built_errs = missing_paths(p, &doc, &front, &exists);
     expect(
-        built_errs.len() == 1 && built_errs[0].contains("`built` lists `crates/missing`, which does not exist"),
+        matches!(built_errs.as_slice(), [message] if message.contains("`built` lists `crates/missing`, which does not exist")),
         "a `built` path missing on disk is refused",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## Today\nno path here\n"));
     let unnamed_built = missing_paths(p, &doc, &front, &exists);
     expect(
-        unnamed_built.len() == 1 && unnamed_built[0].contains("`built` lists `crates/a`, which the doc does not name"),
+        matches!(unnamed_built.as_slice(), [message] if message.contains("`built` lists `crates/a`, which the doc does not name")),
         "a `built` path not named in the doc body is refused",
     );
     let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## One\n## Two\n## Today\n`crates/a`\n"));
     let late_today = missing_paths(p, &doc, &front, &exists);
     expect(
-        late_today.len() == 1 && late_today[0].contains("within the first 2 `## ` headings"),
+        matches!(late_today.as_slice(), [message] if message.contains("within the first 2 `## ` headings")),
         "phase: partial with missing or too-late `## Today` / `## Where it stands` is refused",
     );
     let (doc, front) = doc_of(&format!(
@@ -1763,7 +1745,7 @@ fn selftest(p: &Patterns) {
     ));
     let sw_errs = switches_problems(&doc, &front, &active);
     expect(
-        sw_errs.len() == 1 && sw_errs[0].contains("switch landed; update plan"),
+        matches!(sw_errs.as_slice(), [message] if message.contains("switch landed; update plan")),
         "a landed switch not in tools/switches.txt is refused",
     );
     let legacy_path = format!("{d}/plan/design/legacy.md");
@@ -1827,9 +1809,11 @@ fn selftest(p: &Patterns) {
             && ratchet_errs.iter().any(|e| e.contains("gone.md no longer exists: remove from `tools/ratchets/plan-frontmatter.txt`")),
         "new unphased plan docs and stale ratchet entries are each refused",
     );
+    let [legacy, phased, _] = docs_slice;
+    let rendered = index(&[legacy, phased]);
     expect(
-        index(&docs_slice[..2]).contains("- [plan/design/phased.md](plan/design/phased.md) [partial] (2026-11-27): phased")
-            && index(&docs_slice[..2]).contains("- [plan/design/legacy.md](plan/design/legacy.md) (2026-11-01): legacy"),
+        rendered.contains("- [plan/design/phased.md](plan/design/phased.md) [partial] (2026-11-27): phased")
+            && rendered.contains("- [plan/design/legacy.md](plan/design/legacy.md) (2026-11-01): legacy"),
         "index renders [phase] badges on plan docs that declare phase",
     );
     // A table's key: two rows with one key are refused.
@@ -1838,7 +1822,7 @@ fn selftest(p: &Patterns) {
     let twice = format!("{gate}| `blaze.yaml` (`gate`) | pull request | only the tests reached |\n");
     let found = duplicate_rows("d.md", &twice);
     expect(
-        found.len() == 1 && found[0].starts_with("d.md: the table headed `workflow | event | what` has two rows whose first cells are ``blaze.yaml` (`gate`)` | `pull request`"),
+        matches!(found.as_slice(), [message] if message.starts_with("d.md: the table headed `workflow | event | what` has two rows whose first cells are ``blaze.yaml` (`gate`)` | `pull request`")),
         "two rows of a table with one key are refused, naming the table and the key",
     );
     println!("{SAYS} selftest: ok");

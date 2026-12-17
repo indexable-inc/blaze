@@ -472,18 +472,21 @@ fn json_dispatch(raw: &str) -> Result<bool, String> {
                 synthesized.push(flag);
                 synthesized.push(n.to_string());
             } else if let Some(list) = v.as_list() {
-                let mut joined = Vec::with_capacity(list.len());
-                for item in list.iter() {
+                let mut joined = String::new();
+                for (index, item) in list.iter().enumerate() {
+                    if index != 0 {
+                        joined.push(',');
+                    }
                     if let Some(n) = item.as_u64() {
-                        joined.push(n.to_string());
+                        joined.push_str(&n.to_string());
                     } else if let Some(s) = item.as_str() {
-                        joined.push(s.to_owned());
+                        joined.push_str(s);
                     } else {
                         return Err(format!("unsupported list element in JSON field `{key}`"));
                     }
                 }
                 synthesized.push(flag);
-                synthesized.push(joined.join(","));
+                synthesized.push(joined);
             } else {
                 return Err(format!("unsupported JSON value type for field `{key}`"));
             }
@@ -927,8 +930,8 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
     let runner = Runner::new(ws.path(), opts.timeout_secs)?;
     let spec = generate_stressor(stressor, size);
 
-    let mut measurements: Vec<(u32, ProfileSummary)> = Vec::with_capacity(cores.len());
-    let mut points: Vec<CorePoint> = Vec::with_capacity(cores.len());
+    let mut measurements: Vec<(u32, ProfileSummary)> = Vec::new();
+    let mut points: Vec<CorePoint> = Vec::new();
     for (idx, &p) in cores.iter().enumerate() {
         let tag = format!("amdahl-{}-{size}-p{p}-{idx}", stressor.as_str());
         let prof = runner.measure_stressor(

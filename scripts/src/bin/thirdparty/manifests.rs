@@ -376,14 +376,22 @@ fn check_workspace(
                 by_path.insert(resolved, key);
             }
         }
-        let descents: Vec<usize> = (1..ordered.len()).filter(|at| ordered[*at].0 < ordered[*at - 1].0).collect();
-        if descents.len() > DESCENTS {
-            let at = descents[DESCENTS];
+        let mut descents = 0;
+        let mut first_new = None;
+        for (prev, next) in ordered.iter().zip(ordered.iter().skip(1)) {
+            if next.0 < prev.0 {
+                if descents == DESCENTS {
+                    first_new = Some((prev, next));
+                }
+                descents += 1;
+            }
+        }
+        if let Some((prev, next)) = first_new {
             problems.push(ManifestProblem::Unsorted {
-                descents: descents.len(),
-                first: Place { file: ws_file.to_owned(), line: ordered[at].1 },
-                key: ordered[at].0.clone(),
-                after: ordered[at - 1].0.clone(),
+                descents,
+                first: Place { file: ws_file.to_owned(), line: next.1 },
+                key: next.0.clone(),
+                after: prev.0.clone(),
             });
         }
         // Each member: its workspace entry, its dependency entries, its inherited keys.
@@ -431,7 +439,7 @@ fn check_workspace(
                 Ok(())
             })?;
         }
-        Ok(WorkspaceShape { members, root_entries: ordered.len(), descents: descents.len() })
+        Ok(WorkspaceShape { members, root_entries: ordered.len(), descents })
     })
 }
 

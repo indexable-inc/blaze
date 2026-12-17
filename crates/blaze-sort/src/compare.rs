@@ -75,6 +75,8 @@ impl<T: Ord + PlainKey> CompareOrd for T {
             return a.len().cmp(&b.len());
         }
         let shared = a.len().min(b.len());
+        // shared fits both inputs. A differing byte in that prefix belongs
+        // to an element strictly below shared because the element size is nonzero.
         match mismatch(bytes(&a[..shared]), bytes(&b[..shared])) {
             Some(byte) => {
                 let at = byte / size_of::<T>();
@@ -95,6 +97,7 @@ pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
     let blocks_b = b.chunks_exact(64);
     let (rest_a, rest_b) = (blocks_a.remainder(), blocks_b.remainder());
     for (k, (x, y)) in blocks_a.zip(blocks_b).enumerate() {
+        // Each exact 64-byte block holds four full vectors. first is 0 or 1.
         let differ = [
             V::from_slice(x).simd_ne(V::from_slice(y)),
             V::from_slice(&x[16..]).simd_ne(V::from_slice(&y[16..])),
@@ -150,15 +153,13 @@ pub fn is_sorted<T: RadixKey>(v: &[T]) -> bool {
     } else if const { T::BYTES <= 16 } {
         is_sorted_word::<T, u128>(v)
     } else {
-        v.windows(2).all(|pair| pair[0].cmp_image(&pair[1]).is_le())
+        v.iter().zip(v.iter().skip(1)).all(|(a, b)| a.cmp_image(b).is_le())
     }
 }
 
 fn is_sorted_word<T: RadixKey, W: Word>(v: &[T]) -> bool {
-    if v.len() < 2 {
-        return true;
-    }
-    let (left, right) = (&v[..v.len() - 1], &v[1..]);
+    let Some((_, left)) = v.split_last() else { return true };
+    let Some((_, right)) = v.split_first() else { return true };
     for (a, b) in left.chunks(BLOCK).zip(right.chunks(BLOCK)) {
         let mut out_of_order = false;
         for (x, y) in a.iter().zip(b) {
@@ -189,6 +190,7 @@ pub fn dedup<T: RadixKey>(v: &mut [T]) -> usize {
         dedup_word::<T, u128>(v)
     } else {
         let mut kept = usize::from(!v.is_empty());
+        // Each iteration starts with 1 <= kept <= at < v.len().
         for at in 1..v.len() {
             if v[at].cmp_image(&v[kept - 1]).is_ne() {
                 v[kept] = v[at];
@@ -241,8 +243,9 @@ fn extreme<T: RadixKey>(v: &[T], want: Ordering) -> Option<T> {
     } else if const { T::BYTES <= 16 } {
         extreme_word::<T, u128>(v, want)
     } else {
-        let mut best = *v.first()?;
-        for x in &v[1..] {
+        let (first, rest) = v.split_first()?;
+        let mut best = *first;
+        for x in rest {
             if x.cmp_image(&best) == want {
                 best = *x;
             }
@@ -274,5 +277,5 @@ fn extreme_word<T: RadixKey, W: Word>(v: &[T], want: Ordering) -> Option<T> {
         }
     }
     let start = block * BLOCK;
-    v[start..].iter().find(|x| image::<T, W>(*x) == best).copied()
+    v.get(start..)?.iter().find(|x| image::<T, W>(*x) == best).copied()
 }

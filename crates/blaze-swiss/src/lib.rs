@@ -372,19 +372,22 @@ fn below_full(len: usize, groups: usize) -> bool {
 /// [`Index::find`] in the level `groups`.
 #[inline]
 fn find_in(groups: &[Group], hash: u64, mut is: impl FnMut(u32) -> bool) -> Option<u32> {
+    // probe starts below groups.len() and wraps at that exact bound before each load.
     let ctrl = |at: usize| Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Acquire));
     find(hash, tag(hash), groups.len(), ctrl, |at| {
         // Relaxed: the tag's `Acquire` ordered the slot's store before us.
-        let value = groups[at.group].values[at.slot].load(Ordering::Relaxed);
+        let value = groups.get(at.group)?.values.get(at.slot)?.load(Ordering::Relaxed);
         is(value).then_some(value)
     })
 }
 
 /// Whether `groups` holds `value` under `hash`, for the one thread filling them.
 fn holds(groups: &[Group], hash: u64, value: u32) -> bool {
+    // As in find_in, probe bounds its control loads by this same slice's length.
     let ctrl = |at: usize| Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed));
     find(hash, tag(hash), groups.len(), ctrl, |at| {
-        (groups[at.group].values[at.slot].load(Ordering::Relaxed) == value).then_some(())
+        let entry = groups.get(at.group)?.values.get(at.slot)?;
+        (entry.load(Ordering::Relaxed) == value).then_some(())
     })
     .is_some()
 }
@@ -554,8 +557,9 @@ impl<A: Allocator + Clone> Index<A> {
     /// after finds the line on its way.
     #[inline]
     pub fn prefetch(&self, hash: u64) {
-        if let Some(groups) = self.at_level(self.level.load(Ordering::Acquire)) {
-            prefetch(core::ptr::from_ref(&groups[home(hash, groups.len())]));
+        let groups = self.at_level(self.level.load(Ordering::Acquire));
+        if let Some(group) = groups.and_then(|row| row.get(home(hash, row.len()))) {
+            prefetch::<Group>(group);
         }
     }
 
@@ -580,18 +584,20 @@ impl<A: Allocator + Clone> Index<A> {
         let Some(groups) = self.at_level(self.level.load(Ordering::Acquire)) else {
             return [None; N];
         };
-        for &hash in &hashes {
-            prefetch(core::ptr::from_ref(&groups[home(hash, groups.len())]));
+        let home_group = |hash| groups.get(home(hash, groups.len()));
+        for group in hashes.iter().copied().filter_map(home_group) {
+            prefetch::<Group>(group);
         }
         for &hash in &hashes {
-            let group = &groups[home(hash, groups.len())];
-            // Acquire, as `find`'s word: the slot's store is ordered before its tag's.
-            let word = Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire));
-            if let Some(slot) = word.matching(tag(hash)).next() {
-                ahead(group.values[slot].load(Ordering::Relaxed));
+            if let Some(entry) = home_group(hash).and_then(|group| {
+                // Acquire, as `find`'s word: the slot's store is ordered before its tag's.
+                let word = Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire));
+                group.values.get(word.matching(tag(hash)).first()?)
+            }) {
+                ahead(entry.load(Ordering::Relaxed));
             }
         }
-        core::array::from_fn(|at| find_in(groups, hashes[at], |value| is(at, value)))
+        core::array::from_fn(|at| find_in(groups, *hashes.get(at)?, |value| is(at, value)))
     }
 
     /// Publishes `value` under `hash` and, if that fills the table to three quarters, grows it
@@ -600,6 +606,7 @@ impl<A: Allocator + Clone> Index<A> {
     /// hash a held value was inserted under, which growing asks for. Whatever `find`'s `is`
     /// reads of `value` must be written before this call. A writer that others wait on calls
     /// [`Index::vacancy`] and runs the [`Grow`] after unlocking.
+    /// Panics if another growth prevents insertion. Returning normally promises publication.
     pub fn insert(&self, len: usize, hash: u64, value: u32, hash_of: impl Fn(u32) -> u64) {
         loop {
             match self.vacancy(len) {
@@ -620,6 +627,9 @@ impl<A: Allocator + Clone> Index<A> {
     /// Room for one more value, for the one writer at a time the caller lets in; `len` is how
     /// many values the index holds. O(1): the first table (one group) is made here, and every
     /// later one by the [`Grow`] that fills it.
+    /// Panics on inconsistent writer state or exhausted level or allocation bounds.
+    /// A [`Full`] without a token promises another writer is already growing the index,
+    /// so it cannot signal permanent exhaustion.
     pub fn vacancy(&self, len: usize) -> Result<Vacancy<'_, A>, Full<'_, A>> {
         // Relaxed: only the one writer stores `level`.
         let level = self.level.load(Ordering::Relaxed);
@@ -682,7 +692,7 @@ impl<A: Allocator + Clone> Index<A> {
     /// Frees the tables the index outgrew. With `&mut`, no reader is probing one.
     pub fn release_outgrown(&mut self) {
         let level = self.level.load(Ordering::Relaxed);
-        for table in &mut self.tables[..level.saturating_sub(1)] {
+        for table in self.tables.iter_mut().take(level.saturating_sub(1)) {
             *table = Once::new();
         }
     }
@@ -697,6 +707,7 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
         let table = self.table;
         put(&table.groups, hash, tag(hash), value, Ordering::Release);
         if let Some(entry) = self.log {
+            // vacancy checked entry < table.log.len() on this same immutable table.
             table.log[entry].store(value, Ordering::Relaxed);
             // Release: a grower that loads the count sees the entries below it.
             index.logged.store(entry + 1, Ordering::Release);
@@ -717,13 +728,15 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
         // Every value in `from` when the growth began: its writer handed us the growth, and
         // its lock ordered what came before.
         for group in &*from.groups {
-            // Acquire: a full slot's value was stored before its tag was released.
+            // full masks to INDEX_SLOTS, the exact length of values. Acquire pairs
+            // with the release of the tag after the slot's value was stored.
             for slot in Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire)).full() {
                 let value = group.values[slot].load(Ordering::Relaxed);
                 let hash = hash_of(value);
                 // The unpublished log doubles as a successor forest. Zero means room,
                 // otherwise the one-based link skips only full groups. The next growth
-                // overwrites each log entry before publishing its count.
+                // overwrites each log entry before publishing its count. Both home
+                // and each stored successor are masked to log.len() - 1 before encoding.
                 let start = home(hash, self.next_groups);
                 let mut dest = start;
                 loop {
@@ -786,6 +799,7 @@ impl<A: Allocator + Clone> Built<'_, A> {
     fn swap(self) {
         let Built { growing, level, table, copied: _ } = self;
         let index = growing.index;
+        // Only vacancy can issue a Grow and it checks level < LEVELS first.
         if index.tables[level].set(table).is_err() {
             panic!("index level {level} published twice");
         }
@@ -813,6 +827,7 @@ fn copy_log<'a, A: Allocator>(
 
 /// Fills and returns the first free slot from `start` (the hash or a known successor).
 fn put(groups: &[Group], start: u64, key_tag: u8, value: u32, publish: Ordering) -> usize {
+    // vacant wraps at groups.len() and empty masks to the INDEX_SLOTS values.
     let at = vacant(start, groups.len(), |at: usize| {
         Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed))
     });
@@ -1250,7 +1265,7 @@ mod tests {
         assert!(levels > 5);
         for table in index.tables[..levels].iter().filter_map(Once::get) {
             for group in table.groups.iter() {
-                let at = std::ptr::from_ref(group) as usize;
+                let at = group as *const Group as usize;
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
         }

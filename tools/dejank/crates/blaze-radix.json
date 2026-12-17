@@ -80,6 +80,17 @@
         "crates/blaze-radix/src/lib.rs",
         "crates/blaze-radix/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Validate cached key storage and tighten radix and CSR bounds.",
+      "mechanism": "Reserve key and scatter buffers before use, report reservation failures, mask digits before conversion and check u32 counts. Iterate bucket columns directly, retain CSR cursors at boundary width and check row and placement access.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -94,6 +105,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility.",
     "H241 found no workspace API drift in allocation counting, RNG or simulation calls.",
-    "H278 source review, 4 files. Allocation counters, RNG and simulation APIs match. No Stage-0 changes needed."
+    "H278 source review, 4 files. Allocation counters, RNG and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off covered all six rules in both production files. Infallible APIs retain explicit failure guards for invalid CSR inputs, allocation failure and incomplete work. No unordered output, float comparison, enum wildcard or listed Stage-0 issue found."
   ]
 }

@@ -109,7 +109,7 @@ impl Output for Vec<u8> {
         self.try_reserve(n)?;
         let start = self.len();
         self.resize(start + n, 0);
-        Ok(&mut self[start..])
+        self.get_mut(start..).ok_or(EncError::Corrupt { what: "a missing output reservation", at: start })
     }
 }
 
@@ -119,8 +119,11 @@ pub(crate) fn len32(len: usize, what: &'static str) -> Result<u32, EncError> {
 }
 
 /// Writes `value` over the four bytes at `at`, which a header reserved.
-pub(crate) fn patch32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+pub(crate) fn patch32(out: &mut [u8], at: usize, value: u32) -> Result<(), EncError> {
+    let slot = out.get_mut(at..).and_then(|rest| rest.get_mut(..4))
+        .ok_or(EncError::Corrupt { what: "a missing four-byte output field", at })?;
+    slot.copy_from_slice(&value.to_le_bytes());
+    Ok(())
 }
 
 /// Count complete groups and a possible tail without rounding the input past usize::MAX.

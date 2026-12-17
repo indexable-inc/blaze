@@ -482,18 +482,10 @@ impl ThroughputRing {
     pub fn record(&mut self, now_ms: u64, done: u32) {
         let bucket = now_ms / THROUGHPUT_BUCKET_MS;
         if !self.initialized {
+            // Start the clock at this sample. EMPTY's zero baseline makes the
+            // first count a normal delta in the current bucket.
             self.initialized = true;
             self.last_bucket = bucket;
-            self.head = 0;
-            self.last_done = done;
-            self.buckets = [0; THROUGHPUT_BUCKETS];
-            if done > 0 {
-                self.buckets[0] = done;
-                self.filled = 1;
-            } else {
-                self.filled = 0;
-            }
-            return;
         }
         let delta = done.saturating_sub(self.last_done);
         if bucket > self.last_bucket {

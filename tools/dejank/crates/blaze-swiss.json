@@ -54,6 +54,16 @@
       "files": [
         "crates/blaze-swiss/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Guard index lookups and remove Stage-0 pointer helpers.",
+      "mechanism": "Use checked group and slot access, coerce group references to prefetch pointers and release retired tables through a bounded iterator.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -69,6 +79,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility.",
     "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps.",
-    "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion."
+    "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion.",
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard."
   ]
 }

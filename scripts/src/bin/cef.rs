@@ -156,16 +156,17 @@ impl Sha1 {
         }
     }
 
-    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) -> Result<(), &'static str> {
         let mut w = [0u32; 80];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let base = i * 4;
-            *slot = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+        for (slot, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *slot = u32::from_be_bytes(bytes.try_into().map_err(|_| "invalid SHA-1 word length")?);
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        for i in 16..w.len() {
+            let word = |index: usize| w.get(index).copied().ok_or("invalid SHA-1 schedule offset");
+            let next = (word(i - 3)? ^ word(i - 8)? ^ word(i - 14)? ^ word(i - 16)?).rotate_left(1);
+            *w.get_mut(i).ok_or("invalid SHA-1 schedule index")? = next;
         }
-        let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
@@ -185,11 +186,10 @@ impl Sha1 {
             b = a;
             a = temp;
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(delta);
+        }
+        Ok(())
     }
 
     fn update(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
@@ -198,54 +198,53 @@ impl Sha1 {
             .and_then(|bits| self.bit_len.checked_add(bits))
             .ok_or("SHA-1 input exceeds the 64-bit bit count")?;
         if self.pending_len > 0 {
-            let take = (64 - self.pending_len).min(data.len());
-            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            let free = self.pending.get_mut(self.pending_len..).ok_or("invalid SHA-1 pending length")?;
+            let take = free.len().min(data.len());
+            let (prefix, rest) = data.split_at(take);
+            free.get_mut(..take).ok_or("invalid SHA-1 prefix length")?.copy_from_slice(prefix);
             self.pending_len += take;
-            data = &data[take..];
-            if self.pending_len == 64 {
-                let block = self.pending;
-                Self::compress(&mut self.state, &block);
-                self.pending_len = 0;
+            if self.pending_len < 64 {
+                return Ok(());
             }
+            Self::compress(&mut self.state, &self.pending)?;
+            data = rest;
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
+        let mut blocks = data.chunks_exact(64);
+        for bytes in &mut blocks {
+            let block = bytes.try_into().map_err(|_| "invalid SHA-1 block length")?;
+            Self::compress(&mut self.state, block)?;
         }
-        if !data.is_empty() {
-            self.pending[..data.len()].copy_from_slice(data);
-            self.pending_len = data.len();
-        }
+        let rest = blocks.remainder();
+        self.pending.get_mut(..rest.len()).ok_or("invalid SHA-1 remainder")?.copy_from_slice(rest);
+        self.pending_len = rest.len();
         Ok(())
     }
 
-    fn finish(mut self) -> [u8; 20] {
-        self.pending[self.pending_len] = 0x80;
-        self.pending_len += 1;
-        if self.pending_len > 56 {
-            self.pending[self.pending_len..64].fill(0);
-            let block = self.pending;
-            Self::compress(&mut self.state, &block);
-            self.pending_len = 0;
+    fn finish(mut self) -> Result<[u8; 20], &'static str> {
+        let (marker, padding) = self.pending.get_mut(self.pending_len..)
+            .and_then(|tail| tail.split_first_mut())
+            .ok_or("invalid SHA-1 padding offset")?;
+        *marker = 0x80;
+        padding.fill(0);
+        if padding.len() < 8 {
+            Self::compress(&mut self.state, &self.pending)?;
+            self.pending.fill(0);
         }
-        self.pending[self.pending_len..56].fill(0);
-        self.pending[56..64].copy_from_slice(&self.bit_len.to_be_bytes());
-        let block = self.pending;
-        Self::compress(&mut self.state, &block);
+        self.pending.get_mut(56..).ok_or("invalid SHA-1 length offset")?
+            .copy_from_slice(&self.bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.pending)?;
         let mut digest = [0u8; 20];
-        for (i, word) in self.state.into_iter().enumerate() {
-            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        for (bytes, word) in digest.chunks_exact_mut(4).zip(self.state) {
+            bytes.copy_from_slice(&word.to_be_bytes());
         }
-        digest
+        Ok(digest)
     }
 }
 
 fn sha1_hex(data: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(data).unwrap_or_else(|why| fail(SCRIPT, why));
-    blaze_hex::Hex(&hasher.finish()).to_string()
+    blaze_hex::Hex(&hasher.finish().unwrap_or_else(|why| fail(SCRIPT, why))).to_string()
 }
 
 fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
@@ -265,21 +264,18 @@ fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
         sha256.update(chunk);
     }
     Ok((
-        blaze_hex::Hex(&sha1.finish()).to_string(),
+        blaze_hex::Hex(&sha1.finish().map_err(|why| format!("hashing {}: {why}", path.display()))?).to_string(),
         blaze_hex::Hex(&sha256.finish()).to_string(),
     ))
 }
 
 fn percent_encode_path_segment(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
@@ -346,9 +342,9 @@ fn run_step(step: &str, cmd: &[&str], cwd: &Path, timeout: Duration) -> Result<S
         .ok_or_else(|| format!("{step}: `{}` still running after {} s", cmd.join(" "), timeout.as_secs()))?;
     if ran.status != 0 {
         let stderr = ran.err();
-        let lines: Vec<&str> = stderr.trim().lines().collect();
-        let start = lines.len().saturating_sub(15);
-        let tail = lines[start..].join("\n");
+        let mut lines: Vec<&str> = stderr.trim().lines().rev().take(15).collect();
+        lines.reverse();
+        let tail = lines.join("\n");
         return Err(format!("{step}: `{}` exited {}:\n{tail}", cmd.join(" "), ran.status));
     }
     Ok(ran.out())
@@ -983,7 +979,7 @@ fn selftest() {
     }
     expect(
         SCRIPT,
-        blaze_hex::Hex(&streamed.finish()).to_string() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        blaze_hex::Hex(&streamed.finish().unwrap_or_else(|why| fail(SCRIPT, why))).to_string() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
         "streaming SHA-1 matches RFC 3174 multi-block vector across chunk boundaries",
     );
     expect(

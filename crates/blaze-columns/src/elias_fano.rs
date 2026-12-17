@@ -106,27 +106,29 @@ pub fn encode_to<T: crate::Native + Into<u64>>(
     let layout = Layout::new(n, universe)?;
     let width = layout.width;
     let bytes = out.zeros(layout.end)?;
-    bytes[..6].copy_from_slice(MAGIC);
-    bytes[6] = width;
-    patch32(bytes, 8, count);
-    patch32(bytes, 12, layout.high_bits.truncate_to::<u32>());
-    bytes[16..HEADER].copy_from_slice(&universe.to_le_bytes());
+    bytes.get_mut(..6).ok_or_else(|| corrupt("missing magic", 0))?.copy_from_slice(MAGIC);
+    *bytes.get_mut(6).ok_or_else(|| corrupt("missing low width", 6))? = width;
+    patch32(bytes, 8, count)?;
+    patch32(bytes, 12, layout.high_bits.truncate_to::<u32>())?;
+    bytes.get_mut(16..HEADER).ok_or_else(|| corrupt("missing universe", 16))?
+        .copy_from_slice(&universe.to_le_bytes());
     let mask = bits::mask(width);
-    bits::pack_into(n, width, &mut bytes[HEADER..layout.high], |i| {
-        let value: u64 = values[i].into();
+    let low = bytes.get_mut(HEADER..layout.high).ok_or_else(|| corrupt("missing low bits", HEADER))?;
+    bits::pack_into(n, width, low, values.iter().map(|&item| {
+        let value: u64 = item.into();
         value & mask
-    });
+    }))?;
     let (data, hints) = bytes.split_at_mut(layout.ones);
-    let high = &mut data[layout.high..];
+    let high = data.get_mut(layout.high..).ok_or_else(|| corrupt("missing high bits", layout.high))?;
     for (i, &item) in values.iter().enumerate() {
         let value: u64 = item.into();
         let at = i + (value >> width).truncate_to::<usize>();
-        high[at / 8] |= 1u8 << (at % 8);
+        *high.get_mut(at / 8).ok_or_else(|| corrupt("missing high bit", layout.high + at / 8))?
+            |= 1u8 << (at % 8);
     }
     for (bit, base) in [(Bit::One, 0), (Bit::Zero, layout.zeros - layout.ones)] {
         ef::samples(|w| ef::word_at(high, w * 8), layout.high_bits, bit, |rank, at| {
-            patch32(hints, base + rank * 4, at.truncate_to::<u32>());
-            Ok::<(), EncError>(())
+            patch32(hints, base + rank * 4, at.truncate_to::<u32>())
         })?;
     }
     Ok(layout.end)
@@ -160,7 +162,7 @@ pub struct EliasFanoView<'a> {
 impl<'a> EliasFanoView<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, EliasFanoError> {
         let header = bytes.get(..HEADER).ok_or_else(|| corrupt("short Elias-Fano header", bytes.len()))?;
-        if &header[..6] != MAGIC || header[7] != 0 {
+        if header.get(..6) != Some(MAGIC.as_slice()) || header.get(7) != Some(&0) {
             return Err(corrupt("Elias-Fano magic, version or reserved field", 0));
         }
         let n = idx(read32(header, 8, "offset count")?);
@@ -169,7 +171,7 @@ impl<'a> EliasFanoView<'a> {
             return Err(corrupt("nonzero universe for empty offsets", 16));
         }
         let layout = Layout::new(n, universe)?;
-        if header[6] != layout.width {
+        if header.get(6) != Some(&layout.width) {
             return Err(corrupt("Elias-Fano low width", 6));
         }
         if idx(read32(header, 12, "high length")?) != layout.high_bits {
@@ -180,10 +182,10 @@ impl<'a> EliasFanoView<'a> {
         }
         let view = Self {
             n, width: layout.width, universe,
-            low: &bytes[HEADER..layout.ones],
-            high: &bytes[layout.high..layout.ones],
-            ones: &bytes[layout.ones..layout.zeros],
-            zeros: &bytes[layout.zeros..],
+            low: bytes.get(HEADER..layout.ones).ok_or_else(|| corrupt("low bits", HEADER))?,
+            high: bytes.get(layout.high..layout.ones).ok_or_else(|| corrupt("high bits", layout.high))?,
+            ones: bytes.get(layout.ones..layout.zeros).ok_or_else(|| corrupt("one directory", layout.ones))?,
+            zeros: bytes.get(layout.zeros..).ok_or_else(|| corrupt("zero directory", layout.zeros))?,
         };
         if n == 0 {
             return Ok(view);
@@ -463,7 +465,7 @@ mod tests {
         }
         with alloc = alloc { out.push(0); }
         assert!(EliasFanoView::from_bytes(&out).is_err());
-        patch32(&mut out, 8, u32::MAX);
+        assert!(patch32(&mut out, 8, u32::MAX).is_ok());
         assert!(EliasFanoView::from_bytes(&out).is_err());
         out.clear();
         with alloc = alloc { encode_u64_to(&[], &mut out) }.unwrap();

@@ -241,7 +241,7 @@ type Row = [usize; 4];
 fn tally(sites: &[Hit<Kind>]) -> Row {
     let mut row = [0; 4];
     for it in sites {
-        row[it.what.column()] += 1;
+        *row.get_mut(it.what.column()).unwrap_or_else(|| fail(SCRIPT, "invalid allocation column")) += 1;
     }
     row
 }
@@ -316,6 +316,11 @@ fn scan_file(p: &Patterns, text: &str) -> (FileTests, Vec<(usize, Kind)>) {
     (found, sites)
 }
 
+/// Scanner offsets must delimit complete UTF-8 tokens.
+fn span(text: &str, range: std::ops::Range<usize>) -> &str {
+    text.get(range.clone()).unwrap_or_else(|| fail(SCRIPT, &format!("invalid scanner byte range {range:?}")))
+}
+
 /// The lines (from 1, ascending, each once) whose code has the word `Global`: comments, strings
 /// (raw and byte strings too) and character literals are skipped as [`item_end`] skips them, a
 /// word is a whole identifier (`MyGlobal` and `Global2` are not it), and a `use` item, from the
@@ -329,11 +334,10 @@ fn global_lines(text: &str) -> Vec<usize> {
     let mut in_use = false;
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -343,10 +347,10 @@ fn global_lines(text: &str) -> Vec<usize> {
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                match &text[at..end] {
+                match span(text, at..end) {
                     "use" => in_use = true,
                     GLOBAL if !in_use => {
-                        line += text[counted..at].matches('\n').count();
+                        line += span(text, counted..at).matches('\n').count();
                         counted = at;
                         if out.last() != Some(&line) {
                             out.push(line);
@@ -357,7 +361,7 @@ fn global_lines(text: &str) -> Vec<usize> {
                 end
             }
             // A number's digits and suffix (`1u8`, `0x1F`): never the start of a word.
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + 1 + ident_len(tail),
             _ => at + 1,
         };
     }
@@ -382,11 +386,10 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
     let mut counted = 0;
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -404,20 +407,20 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                match &text[at..end] {
+                match span(text, at..end) {
                     "impl" => header = Some(false),
-                    "for" if header.is_some() && !text[end..].trim_start().starts_with('<') => header = Some(true),
+                    "for" if header.is_some() && !span(text, end..text.len()).trim_start().starts_with('<') => header = Some(true),
                     "fn" if blocks.last() != Some(&true) => {
-                        let rest = text[end..].trim_start();
+                        let rest = span(text, end..text.len()).trim_start();
                         let rest = rest.strip_prefix("r#").unwrap_or(rest);
                         let len = ident_len(rest.as_bytes());
-                        let name = &rest[..len];
+                        let name = span(rest, 0..len);
                         let named = name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
                         if named
                             && name != "main"
-                            && signature_end(text, end).is_some_and(|close| fixes_allocator_with(&text[end..close], &own))
+                            && signature_end(text, end).is_some_and(|close| fixes_allocator_with(span(text, end..close), &own))
                         {
-                            line += text[counted..at].matches('\n').count();
+                            line += span(text, counted..at).matches('\n').count();
                             counted = at;
                             out.push(line);
                         }
@@ -427,7 +430,7 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
                 end
             }
             // A number's digits and suffix (`1u8`, `0x1F`): never the start of a word.
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + 1 + ident_len(tail),
             _ => at + 1,
         };
     }
@@ -440,25 +443,24 @@ fn own_containers(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = text.as_bytes();
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                if &text[at..end] == "use" {
+                if span(text, at..end) == "use" {
                     let semi = find_semi(text, end);
-                    collect_own_use(&text[end..semi], &mut out);
+                    collect_own_use(span(text, end..semi), &mut out);
                     semi.min(bytes.len())
                 } else {
                     end
                 }
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + 1 + ident_len(tail),
             _ => at + 1,
         };
     }
@@ -469,11 +471,10 @@ fn own_containers(text: &str) -> BTreeSet<String> {
 fn find_semi(text: &str, from: usize) -> usize {
     let bytes = text.as_bytes();
     let mut at = from;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -488,22 +489,21 @@ fn find_semi(text: &str, from: usize) -> usize {
 fn collect_own_use(tree: &str, out: &mut BTreeSet<String>) {
     let trimmed = tree.trim().strip_prefix("::").unwrap_or(tree.trim()).trim_start();
     let head_len = ident_len(trimmed.as_bytes());
-    let head = &trimmed[..head_len];
+    let head = span(trimmed, 0..head_len);
     if head.is_empty() || matches!(head, "std" | "alloc" | "core") {
         return;
     }
     let bytes = trimmed.as_bytes();
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => trimmed[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(trimmed, at);
-                let word = &trimmed[at..end];
-                let after = trimmed[end..].trim_start();
+                let word = span(trimmed, at..end);
+                let after = span(trimmed, end..trimmed.len()).trim_start();
                 let is_leaf = after.is_empty() || after.starts_with(',') || after.starts_with('}') || after.starts_with(';');
                 if is_leaf && (word == TEXT || ALLOCATING.iter().any(|(name, _)| *name == word)) {
                     out.insert(word.to_owned());
@@ -522,17 +522,16 @@ fn has_using_alloc(signature: &str) -> bool {
     let bytes = signature.as_bytes();
     let mut at = 0;
     let mut saw_using = false;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => signature[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(signature, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(signature, at);
-                let word = &signature[at..end];
+                let word = span(signature, at..end);
                 if word == "using" {
                     saw_using = true;
                 } else if saw_using && (word == "Alloc" || word == "SharedAlloc" || word == "alloc") {
@@ -540,7 +539,7 @@ fn has_using_alloc(signature: &str) -> bool {
                 }
                 end
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + 1 + ident_len(tail),
             _ => at + 1,
         };
     }
@@ -575,11 +574,10 @@ fn signature_end(text: &str, from: usize) -> Option<usize> {
     let mut depth: usize = 0;
     let mut at = from;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -588,7 +586,7 @@ fn signature_end(text: &str, from: usize) -> Option<usize> {
                 depth += 1;
                 at + 1
             }
-            b'>' if at > 0 && bytes[at - 1] == b'-' => at + 1,
+            b'>' if at > 0 && bytes.get(at - 1) == Some(&b'-') => at + 1,
             b')' | b']' | b'>' | b'}' => {
                 depth = depth.checked_sub(1)?;
                 at + 1
@@ -614,18 +612,17 @@ fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
     let bytes = signature.as_bytes();
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let next = bytes.get(at + 1).copied();
+    while let Some((&byte, tail)) = bytes.get(at..).and_then(|rest| rest.split_first()) {
+        let next = tail.first().copied();
         at = match byte {
-            b'/' if next == Some(b'/') => signature[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => tail.iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| at + 1 + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(signature, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(signature, at);
-                let word = &signature[at..end];
-                let after = signature[end..].trim_start();
+                let word = span(signature, at..end);
+                let after = span(signature, end..signature.len()).trim_start();
                 let qual = path_qualifier(signature, at);
                 let is_own_cap = match qual {
                     Some(is_std_or_alloc) => !is_std_or_alloc,
@@ -645,7 +642,7 @@ fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
                 }
                 end
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + 1 + ident_len(tail),
             _ => at + 1,
         };
     }
@@ -666,7 +663,7 @@ fn type_args(text: &str) -> Option<(usize, &str)> {
     for (at, &byte) in bytes.iter().enumerate() {
         match byte {
             b'<' | b'(' | b'[' => depth += 1,
-            b'>' if at > 0 && bytes[at - 1] == b'-' => {}
+            b'>' if at > 0 && bytes.get(at - 1) == Some(&b'-') => {}
             b'>' | b')' | b']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
@@ -783,12 +780,10 @@ fn problems(
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let row = rows.get(krate).copied();
         let now_row = tally(sites);
-        for kind in KINDS {
-            let now = now_row[kind.column()];
-            let held = row.map_or(0, |it| it[kind.column()]);
+        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or_default()) {
             let what = kind.what();
             let column = kind.name();
             if kind == Kind::Global && now != held {
@@ -832,13 +827,15 @@ fn problems(
     if let Some(base) = base_rows {
         // `global` rises while `// alloc:` lines are converted to it, and only shrinks once the
         // base has none left.
-        let converting = base.values().any(|it| it[Kind::Comment.column()] > 0);
+        let converting = base.values().any(|[comments, ..]| *comments > 0);
         let crates: BTreeSet<String> = rows.keys().cloned().chain(moves.crates()).collect();
         for krate in &crates {
             let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
-            for kind in KINDS.into_iter().filter(|kind| !(*kind == Kind::Global && converting)) {
-                let (now, then) = (n[kind.column()], was[kind.column()]);
+            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was) {
+                if kind == Kind::Global && converting {
+                    continue;
+                }
                 out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
@@ -1035,7 +1032,7 @@ fn selftest(p: &Patterns) {
             == ["crates/a/src/t/deep.rs".to_owned(), "crates/a/src/t/deep/mod.rs".to_owned()],
         "another file's module is in the directory named for it",
     );
-    expect(module_files(&parts("crates/a/src/bin/x.rs"), "m")[0] == "crates/a/src/bin/m.rs", "a bin's module");
+    expect(module_files(&parts("crates/a/src/bin/x.rs"), "m").first().is_some_and(|file| file == "crates/a/src/bin/m.rs"), "a bin's module");
 
     // A tree: crates, test files by path and by declaration (transitively), a nested crate.
     let tmp = TempDir::new("allocs-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
@@ -1090,24 +1087,23 @@ fn selftest(p: &Patterns) {
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([24]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
-        said.len() == 1
-            && said[0].contains("`a` has 4 `// alloc:` lines")
-            && said[0].contains("new: crates/a/src/lib.rs:24)")
-            && said[0].contains("no comment keeps an allocation")
-            && said[0].contains("bump-allocate"),
+        matches!(said.as_slice(), [message] if message.contains("`a` has 4 `// alloc:` lines")
+            && message.contains("new: crates/a/src/lib.rs:24)")
+            && message.contains("no comment keeps an allocation")
+            && message.contains("bump-allocate")),
         &format!("one comment added is caught: {said:?}"),
     );
     // Planted: one `expect` added; the column is named.
     let mut fewer_expects = rows.clone();
     fewer_expects.insert("a".to_owned(), [4, 0, 3, 0]);
     let said = problems(&counts, &fewer_expects, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`a` has 1 `allow`/`expect`s"), &format!("one expect added is caught: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("`a` has 1 `allow`/`expect`s")), &format!("one expect added is caught: {said:?}"));
     // Planted: one site removed. Its column must come down.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), [2, 0, 0, 0]);
     let said = problems(&counts, &more, None, None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `comments` to 1"),
+        matches!(said.as_slice(), [message] if message.contains("`b/c`") && message.contains("lower its `comments` to 1")),
         &format!("one site removed is caught: {said:?}"),
     );
     // Planted: `global` off its row, either way: the list is written again.
@@ -1116,14 +1112,14 @@ fn selftest(p: &Patterns) {
         stale.insert("a".to_owned(), [4, 1, off, 0]);
         let said = problems(&counts, &stale, None, None, &Moves::none());
         expect(
-            said.len() == 1 && said[0].contains("`a` has 3 lines that name `Global`") && said[0].contains("run command `write`"),
+            matches!(said.as_slice(), [message] if message.contains("`a` has 3 lines that name `Global`") && message.contains("run command `write`")),
             &format!("`global` off its row by {off} is caught: {said:?}"),
         );
     }
     // Planted: a crate with no row is held to 0; a row with no site goes; a row raised above
     // the base's is caught even where the tree matches it.
     let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [4, 1, 3, 0])]), None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("`b/c` has 1") && message.contains("held")), &format!("a new crate starts at 0: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [5, 0, 2, 0]);
     let said = problems(&counts, &gone, None, None, &Moves::none());
@@ -1132,7 +1128,7 @@ fn selftest(p: &Patterns) {
         &format!("a crate gone: {said:?}"),
     );
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("the row `a`'s `comments` is 4 and was 3 at the base"), &format!("a row raised: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("the row `a`'s `comments` is 4 and was 3 at the base")), &format!("a row raised: {said:?}"));
     // `global` rises while the base has `// alloc:` lines left to convert, and not after.
     let mut converting = rows.clone();
     converting.insert("a".to_owned(), [5, 1, 2, 0]);
@@ -1315,8 +1311,8 @@ fn signatures_selftest(p: &Patterns) {
     let (_, found_sites) = scan_file(p, SIGNATURES);
     let sites: Vec<Hit<Kind>> =
         found_sites.iter().map(|(line, what)| Hit { path: path.to_owned(), line: *line, what: *what }).collect();
+    let row = tally(&sites);
     let counts = BTreeMap::from([("s".to_owned(), sites)]);
-    let row = tally(&counts["s"]);
     expect(row == [0, 0, 1, 5], &format!("crate `s`'s row: {row:?}"));
     let rows = BTreeMap::from([("s".to_owned(), row)]);
     expect(problems(&counts, &rows, Some(&rows), None, &Moves::none()).is_empty(), "the tree as recorded is right");
@@ -1324,11 +1320,10 @@ fn signatures_selftest(p: &Patterns) {
     let added = BTreeMap::from([(path.to_owned(), BTreeSet::from([9]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
-        said.len() == 1
-            && said[0].contains("`s` has 5 function signatures that fix the caller's allocator")
-            && said[0].contains("over its row's `signatures` 4")
-            && said[0].contains("new: crates/s/src/lib.rs:9)")
-            && said[0].contains("blaze_own::cap::{Vec, String, Box}"),
+        matches!(said.as_slice(), [message] if message.contains("`s` has 5 function signatures that fix the caller's allocator")
+            && message.contains("over its row's `signatures` 4")
+            && message.contains("new: crates/s/src/lib.rs:9)")
+            && message.contains("blaze_own::cap::{Vec, String, Box}")),
         &format!("one signature added is caught and named: {said:?}"),
     );
     // A crate with no row is held to 0; a row above the base's is refused.
@@ -1336,7 +1331,7 @@ fn signatures_selftest(p: &Patterns) {
     expect(said.iter().any(|it| it.contains("`s` has 5 function signatures") && it.contains("held")), &format!("no row: {said:?}"));
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("the row `s`'s `signatures` is 5 and was 4 at the base"),
+        matches!(said.as_slice(), [message] if message.contains("the row `s`'s `signatures` is 5 and was 4 at the base")),
         &format!("a row raised over the base's: {said:?}"),
     );
 }

@@ -58,7 +58,7 @@ pub(crate) struct SynthCandidate {
 /// Generates 64 deterministic test input rows (edge cases + SplitMix64 random vectors).
 pub(crate) fn build_obs_vectors_64(num_vars: usize, width: u32, seed: u64) -> Vec<Vec<u128>> {
     let m = width_mask(width);
-    let sign_bit = if width > 0 { 1u128 << (width - 1) } else { 0 };
+    let sign_bit = m ^ (m >> 1);
     let smax = sign_bit.saturating_sub(1);
     let edges: [u128; 16] = [
         0,
@@ -81,13 +81,14 @@ pub(crate) fn build_obs_vectors_64(num_vars: usize, width: u32, seed: u64) -> Ve
     let mut rng = SplitMix64::new(seed ^ 0x51A7_E0F1_C39A_2B4Du64);
     let n = num_vars.max(1);
     let mut rows = Vec::with_capacity(64);
-    for i in 0..64 {
-        let mut row = Vec::with_capacity(n);
-        for v in 0..n {
+    for i in 0usize..64 {
+        let mut row = Vec::with_capacity(n.min(super::ir::MAX_SLICE_VARS));
+        let (start, stride) = if i < 16 { (i, 5) } else { (i * 3, 7) };
+        for &edge in edges.iter().cycle().skip(start % edges.len()).step_by(stride).take(n) {
             let val = if i < 16 {
-                edges[(i + v * 5) % edges.len()]
+                edge
             } else if i < 32 {
-                edges[((i * 3) + v * 7) % edges.len()] ^ (rng.next_u64() as u128 & 0xF)
+                edge ^ (u128::from(rng.next_u64()) & 0xF)
             } else {
                 (u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)) & m
             };
@@ -100,17 +101,17 @@ pub(crate) fn build_obs_vectors_64(num_vars: usize, width: u32, seed: u64) -> Ve
 
 fn eval_sig_64(slice: &AirSlice, vecs: &[Vec<u128>]) -> [EvalOutcome; 64] {
     let mut out = [EvalOutcome::Ok(0); 64];
-    for (i, row) in vecs.iter().enumerate().take(64) {
-        out[i] = eval_slice(slice, row, u32::from(slice.width));
+    for (slot, row) in out.iter_mut().zip(vecs) {
+        *slot = eval_slice(slice, row, u32::from(slice.width));
     }
     out
 }
 
 fn sig_key(sig: &[EvalOutcome; 64]) -> Option<[u128; 64]> {
     let mut k = [0u128; 64];
-    for i in 0..64 {
-        match sig[i] {
-            EvalOutcome::Ok(v) => k[i] = v,
+    for (slot, &outcome) in k.iter_mut().zip(sig) {
+        match outcome {
+            EvalOutcome::Ok(v) => *slot = v,
             EvalOutcome::Trap | EvalOutcome::Ub => return None,
         }
     }
@@ -118,14 +119,14 @@ fn sig_key(sig: &[EvalOutcome; 64]) -> Option<[u128; 64]> {
 }
 
 fn refines_64(src: &[EvalOutcome; 64], tgt: &[EvalOutcome; 64]) -> bool {
-    (0..64).all(|i| EvalOutcome::refines(src[i], tgt[i]))
+    src.iter().zip(tgt).all(|(&a, &b)| EvalOutcome::refines(a, b))
 }
 
 /// Bitwise Hamming + refinement mismatch distance over 64 vectors (for STOKE/MCTS guidance).
 fn mismatch_penalty_64(src: &[EvalOutcome; 64], tgt: &[EvalOutcome; 64]) -> u32 {
     let mut pen = 0u32;
-    for i in 0..64 {
-        match (src[i], tgt[i]) {
+    for (&a, &b) in src.iter().zip(tgt) {
+        match (a, b) {
             (EvalOutcome::Ub, EvalOutcome::Ok(_) | EvalOutcome::Trap | EvalOutcome::Ub) => {}
             (EvalOutcome::Trap, EvalOutcome::Trap) => {}
             (EvalOutcome::Ok(a), EvalOutcome::Ok(b)) => {
@@ -222,7 +223,7 @@ pub(crate) fn synthesize_for_slice<C: CostModel>(
     }
 
     // --- Phase 4: Ruler Anti-Unification (generalize concrete slice pair into DataRule pattern) ---
-    let (lhs_pat, rhs_pat, conds) = anti_unify_rule(target, &replacement, &vecs);
+    let (lhs_pat, rhs_pat, conds) = anti_unify_rule(target, &replacement, &vecs)?;
     let Ok(cost_delta_milli) = i32::try_from(target_cost - replacement_cost_milli) else {
         return None;
     };
@@ -261,10 +262,8 @@ fn collect_seed_consts(target: &AirSlice) -> Vec<u128> {
             out.push(c - 1);
         }
     }
-    for i in 0..raw.len() {
-        for j in (i + 1)..raw.len() {
-            let a = raw[i];
-            let b = raw[j];
+    for (i, &a) in raw.iter().enumerate() {
+        for &b in raw.iter().skip(i + 1) {
             out.push(a.wrapping_add(b) & m);
             out.push(a.wrapping_sub(b) & m);
             out.push(b.wrapping_sub(a) & m);
@@ -299,7 +298,7 @@ fn run_ruler_enumerative<C: CostModel>(
     let mut classes: BTreeMap<[u128; 64], (AirSlice, u32)> = BTreeMap::new();
     let mut frontier: Vec<AirSlice> = Vec::new();
 
-    let mut consider = |cand: AirSlice,
+    let consider = |cand: AirSlice,
                         steps: &mut u64,
                         best: &mut Option<(AirSlice, u32)>,
                         classes: &mut BTreeMap<[u128; 64], (AirSlice, u32)>,
@@ -448,7 +447,7 @@ fn combine_unary(op: SliceOp, a: &AirSlice, width: u8) -> Option<AirSlice> {
         return None;
     }
     let mut nodes = a.nodes.clone();
-    let root = nodes.len() as u8;
+    let Ok(root) = u8::try_from(nodes.len()) else { return None };
     nodes.push(SliceNode::Op { op, args: vec![a.root], flags: 0 });
     Some(AirSlice::from_nodes_preserving_vars(nodes, root, width, a.num_vars, "enum::unary"))
 }
@@ -458,20 +457,20 @@ fn combine_binary(op: SliceOp, a: &AirSlice, b: &AirSlice, width: u8) -> Option<
         return None;
     }
     let mut nodes = a.nodes.clone();
-    let offset = nodes.len() as u8;
+    let Ok(offset) = u8::try_from(nodes.len()) else { return None };
     for node in &b.nodes {
         let shifted = match node {
             SliceNode::Op { op: cop, args, flags } => SliceNode::Op {
                 op: *cop,
-                args: args.iter().map(|&x| x + offset).collect(),
+                args: args.iter().map(|&x| x.checked_add(offset)).collect::<Option<_>>()?,
                 flags: *flags,
             },
             SliceNode::Var(_) | SliceNode::Const(_) | SliceNode::AllOnes => node.clone(),
         };
         nodes.push(shifted);
     }
-    let root = nodes.len() as u8;
-    nodes.push(SliceNode::Op { op, args: vec![a.root, b.root + offset], flags: 0 });
+    let Ok(root) = u8::try_from(nodes.len()) else { return None };
+    nodes.push(SliceNode::Op { op, args: vec![a.root, b.root.checked_add(offset)?], flags: 0 });
     Some(AirSlice::from_nodes_preserving_vars(
         nodes,
         root,
@@ -495,15 +494,14 @@ fn run_stoke_mcmc<C: CostModel>(
 ) -> Option<(AirSlice, u32, u64)> {
     let mut rng = SplitMix64::new(seed);
     let mut current = target.clone();
-    let mut current_sig = *target_sig;
-    let mut current_energy = cost_model.score_dag(&current, isa) as f64;
+    let mut current_energy = f64::from(cost_model.score_dag(&current, isa));
     let mut best: Option<(AirSlice, u32)> = None;
     let mut best_cost = best_cost_bound;
     let mut steps = 0u64;
 
     while steps < fuel {
         steps += 1;
-        let cand = mutate_slice(&current, seed_consts, &mut rng);
+        let cand = mutate_slice(&current, seed_consts, &mut rng)?;
         let c_cost = cost_model.score_dag(&cand, isa);
         let c_sig = eval_sig_64(&cand, vecs);
         let pen = mismatch_penalty_64(target_sig, &c_sig);
@@ -513,7 +511,7 @@ fn run_stoke_mcmc<C: CostModel>(
             best = Some((cand.clone(), c_cost));
         }
 
-        let cand_energy = (c_cost as f64) + (pen as f64);
+        let cand_energy = f64::from(c_cost) + f64::from(pen);
         let delta = cand_energy - current_energy;
         // Deterministic Metropolis-Hastings acceptance at fixed beta = 0.002.
         let accept = if delta <= 0.0 {
@@ -524,16 +522,14 @@ fn run_stoke_mcmc<C: CostModel>(
         };
         if accept {
             current = cand;
-            current_sig = c_sig;
             current_energy = cand_energy;
-            let _ = current_sig;
         }
     }
 
     best.map(|(s, c)| (s, c, steps))
 }
 
-fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) -> AirSlice {
+fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) -> Option<AirSlice> {
     let mut nodes = slice.nodes.clone();
     let mut root = slice.root;
     let op_indices: Vec<usize> = nodes
@@ -542,23 +538,23 @@ fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) ->
         .filter_map(|(i, n)| matches!(n, SliceNode::Op { .. }).then_some(i))
         .collect();
     if op_indices.is_empty() {
-        return slice.clone();
+        return Some(slice.clone());
     }
     let choice = rng.next_usize(4);
-    let idx = op_indices[rng.next_usize(op_indices.len())];
+    let &idx = op_indices.get(rng.next_usize(op_indices.len()))?;
     match choice {
         0 => {
             // Contract an op node directly into one of its children (peephole elimination).
-            if let SliceNode::Op { args, .. } = &nodes[idx] {
+            if let SliceNode::Op { args, .. } = nodes.get(idx)? {
                 if !args.is_empty() {
-                    let child = args[rng.next_usize(args.len())];
-                    if idx == root as usize {
+                    let &child = args.get(rng.next_usize(args.len()))?;
+                    if idx == usize::from(root) {
                         root = child;
                     } else {
                         for n in &mut nodes {
                             if let SliceNode::Op { args: a, .. } = n {
                                 for x in a.iter_mut() {
-                                    if *x == idx as u8 {
+                                    if usize::from(*x) == idx {
                                         *x = child;
                                     }
                                 }
@@ -580,9 +576,9 @@ fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) ->
                 SliceOp::Lshr,
                 SliceOp::Ashr,
             ];
-            if let SliceNode::Op { op, args, flags } = &mut nodes[idx] {
+            if let SliceNode::Op { op, args, flags } = nodes.get_mut(idx)? {
                 if args.len() == 2 {
-                    *op = family[rng.next_usize(family.len())];
+                    *op = *family.get(rng.next_usize(family.len()))?;
                     *flags = 0;
                 }
             }
@@ -590,33 +586,34 @@ fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) ->
         2 => {
             // Replace an operand with a variable or seed constant.
             let new_leaf = if rng.next_usize(2) == 0 && slice.num_vars > 0 {
-                SliceNode::Var(rng.next_usize(usize::from(slice.num_vars)) as u8)
+                let Ok(v) = u8::try_from(rng.next_usize(usize::from(slice.num_vars))) else { return None };
+                SliceNode::Var(v)
             } else if !seed_consts.is_empty() {
-                SliceNode::Const(seed_consts[rng.next_usize(seed_consts.len())])
+                SliceNode::Const(*seed_consts.get(rng.next_usize(seed_consts.len()))?)
             } else {
                 SliceNode::Const(0)
             };
-            let leaf_id = nodes.len() as u8;
             if nodes.len() < 24 {
+                let Ok(leaf_id) = u8::try_from(nodes.len()) else { return None };
                 nodes.push(new_leaf);
-                if let SliceNode::Op { args, .. } = &mut nodes[idx] {
+                if let SliceNode::Op { args, .. } = nodes.get_mut(idx)? {
                     if !args.is_empty() {
                         let slot = rng.next_usize(args.len());
-                        args[slot] = leaf_id;
+                        *args.get_mut(slot)? = leaf_id;
                     }
                 }
             }
         }
         _ => {
             // Swap operands of a non-commutative binary op.
-            if let SliceNode::Op { args, .. } = &mut nodes[idx] {
+            if let SliceNode::Op { args, .. } = nodes.get_mut(idx)? {
                 if args.len() == 2 {
-                    args.swap(0, 1);
+                    args.reverse();
                 }
             }
         }
     }
-    AirSlice::from_nodes_preserving_vars(nodes, root, slice.width, slice.num_vars, "stoke::mut")
+    Some(AirSlice::from_nodes_preserving_vars(nodes, root, slice.width, slice.num_vars, "stoke::mut"))
 }
 
 /// AlphaDev-style UCT-MCTS search over bounded sub-DAG replacement moves (deterministic fuel).
@@ -633,13 +630,13 @@ fn run_uct_mcts<C: CostModel>(
 ) -> Option<(AirSlice, u32, u64)> {
     struct MctsNode {
         slice: AirSlice,
-        visits: u64,
+        visits: u32,
         total_reward: f64,
         children: Vec<usize>,
         expanded: bool,
     }
 
-    let target_cost = cost_model.score_dag(target, isa).max(1) as f64;
+    let target_cost = f64::from(cost_model.score_dag(target, isa).max(1));
     let mut tree = vec![MctsNode {
         slice: target.clone(),
         visits: 1,
@@ -657,17 +654,21 @@ fn run_uct_mcts<C: CostModel>(
         // Selection via UCB1.
         let mut path = vec![0usize];
         let mut cur = 0usize;
-        while tree[cur].expanded && !tree[cur].children.is_empty() {
-            let parent_visits = (tree[cur].visits as f64).max(1.0);
-            let mut best_child = tree[cur].children[0];
+        loop {
+            let parent = tree.get(cur)?;
+            if !parent.expanded || parent.children.is_empty() {
+                break;
+            }
+            let parent_visits = f64::from(parent.visits).max(1.0);
+            let mut best_child = *parent.children.first()?;
             let mut best_ucb = f64::NEG_INFINITY;
-            for &ch in &tree[cur].children {
-                let n = &tree[ch];
+            for &ch in &parent.children {
+                let n = tree.get(ch)?;
                 let ucb = if n.visits == 0 {
                     f64::INFINITY
                 } else {
-                    (n.total_reward / (n.visits as f64))
-                        + 1.414 * (parent_visits.ln() / (n.visits as f64)).sqrt()
+                    (n.total_reward / f64::from(n.visits))
+                        + 1.414 * (parent_visits.ln() / f64::from(n.visits)).sqrt()
                 };
                 if ucb > best_ucb {
                     best_ucb = ucb;
@@ -679,16 +680,17 @@ fn run_uct_mcts<C: CostModel>(
         }
 
         // Expansion: generate deterministic contractions & pool combinations.
-        if !tree[cur].expanded {
-            tree[cur].expanded = true;
-            let parent_slice = tree[cur].slice.clone();
+        let parent = tree.get_mut(cur)?;
+        if !parent.expanded {
+            parent.expanded = true;
+            let parent_slice = parent.slice.clone();
             let mut proposals = Vec::new();
             for _ in 0..4 {
-                proposals.push(mutate_slice(&parent_slice, &[0, 1], &mut rng));
+                proposals.push(mutate_slice(&parent_slice, &[0, 1], &mut rng)?);
             }
             if !pool.is_empty() {
-                let a = &pool[rng.next_usize(pool.len())];
-                let b = &pool[rng.next_usize(pool.len())];
+                let a = pool.get(rng.next_usize(pool.len()))?;
+                let b = pool.get(rng.next_usize(pool.len()))?;
                 for op in [SliceOp::Add, SliceOp::Sub, SliceOp::And, SliceOp::Or, SliceOp::Xor] {
                     if let Some(c) = combine_binary(op, a, b, target.width) {
                         proposals.push(c);
@@ -707,18 +709,18 @@ fn run_uct_mcts<C: CostModel>(
                     children: Vec::new(),
                     expanded: false,
                 });
-                tree[cur].children.push(child_id);
+                tree.get_mut(cur)?.children.push(child_id);
             }
         }
 
-        let eval_idx = if let Some(&ch) = tree[cur].children.first() {
+        let eval_idx = if let Some(&ch) = tree.get(cur)?.children.first() {
             path.push(ch);
             ch
         } else {
             cur
         };
 
-        let cand = &tree[eval_idx].slice;
+        let cand = &tree.get(eval_idx)?.slice;
         let c_cost = cost_model.score_dag(cand, isa);
         let c_sig = eval_sig_64(cand, vecs);
         let pen = mismatch_penalty_64(target_sig, &c_sig);
@@ -727,14 +729,15 @@ fn run_uct_mcts<C: CostModel>(
                 best_cost = c_cost;
                 best = Some((cand.clone(), c_cost));
             }
-            ((target_cost - c_cost as f64) / target_cost).clamp(0.0, 2.0) + 1.0
+            ((target_cost - f64::from(c_cost)) / target_cost).clamp(0.0, 2.0) + 1.0
         } else {
-            1.0 / (1.0 + (pen as f64) / 1000.0)
+            1.0 / (1.0 + f64::from(pen) / 1000.0)
         };
 
         for node_id in path {
-            tree[node_id].visits += 1;
-            tree[node_id].total_reward += reward;
+            let node = tree.get_mut(node_id)?;
+            node.visits = node.visits.checked_add(1)?;
+            node.total_reward += reward;
         }
     }
 
@@ -751,7 +754,7 @@ pub(crate) fn anti_unify_rule(
     lhs: &AirSlice,
     rhs: &AirSlice,
     vecs: &[Vec<u128>],
-) -> (PatExpr, PatExpr, Vec<SideCond>) {
+) -> Option<(PatExpr, PatExpr, Vec<SideCond>)> {
     let mut conds = Vec::new();
     let rf = lhs.root_flags();
     if (rf & FLAG_NSW) != 0 {
@@ -770,8 +773,8 @@ pub(crate) fn anti_unify_rule(
         conds.push(SideCond::Disjoint);
     }
 
-    let raw_lhs = PatExpr::from_slice(lhs);
-    let raw_rhs = PatExpr::from_slice(rhs);
+    let raw_lhs = PatExpr::from_slice(lhs)?;
+    let raw_rhs = PatExpr::from_slice(rhs)?;
     let width = u32::from(lhs.width);
     let m = width_mask(width);
 
@@ -782,8 +785,8 @@ pub(crate) fn anti_unify_rule(
     let mut rhs_consts = Vec::new();
     collect_lits(&raw_rhs, &mut rhs_consts);
 
-    if lhs_consts.len() == 2 && rhs_consts.len() == 1 {
-        let (c0, c1, cr) = (u128::from(lhs_consts[0]), u128::from(lhs_consts[1]), u128::from(rhs_consts[0]));
+    if let ([a, b], [r]) = (lhs_consts.as_slice(), rhs_consts.as_slice()) {
+        let (c0, c1, cr) = (u128::from(*a), u128::from(*b), u128::from(*r));
         let bin_folds = [
             ConstFoldOp::Add,
             ConstFoldOp::Sub,
@@ -810,16 +813,16 @@ pub(crate) fn anti_unify_rule(
                     })
                 });
                 if ok {
-                    return (gen_lhs, gen_rhs, conds);
+                    return Some((gen_lhs, gen_rhs, conds));
                 }
             }
         }
     }
 
     // Check 1-constant power-of-two strength reductions (e.g. `(mul ?0 8) => (shl ?0 3)` -> `#0:pow2`, `(@ctz #0)`).
-    if lhs_consts.len() == 1 && rhs_consts.len() == 1 {
-        let c0 = u128::from(lhs_consts[0]);
-        let cr = u128::from(rhs_consts[0]);
+    if let ([a], [r]) = (lhs_consts.as_slice(), rhs_consts.as_slice()) {
+        let c0 = u128::from(*a);
+        let cr = u128::from(*r);
         if c0 > 1 && c0.is_power_of_two() {
             for (pred, fop) in [
                 (ConstPred::IsPowerOfTwo, ConstFoldOp::Ctz),
@@ -841,14 +844,14 @@ pub(crate) fn anti_unify_rule(
                         })
                     });
                     if ok {
-                        return (gen_lhs, gen_rhs, conds);
+                        return Some((gen_lhs, gen_rhs, conds));
                     }
                 }
             }
         }
     }
 
-    (raw_lhs, raw_rhs, conds)
+    Some((raw_lhs, raw_rhs, conds))
 }
 
 fn collect_lits(pat: &PatExpr, out: &mut Vec<u64>) {
@@ -901,7 +904,8 @@ fn derive_rule_name(lhs: &PatExpr, rhs: &PatExpr) -> String {
     let mut raw = format!("{}_to_{}", lhs.format_sexpr(), rhs.format_sexpr());
     raw.retain(|c| c.is_ascii_alphanumeric() || c == '_');
     let digest = blaze_blake3::hash(format!("{} => {}", lhs.format_sexpr(), rhs.format_sexpr()).as_bytes());
-    let short = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+    let [a, b, c, ..] = digest;
+    let short = format!("{a:02x}{b:02x}{c:02x}");
     let prefix: String = raw.chars().take(28).collect();
     format!("so_{prefix}_{short}")
 }

@@ -493,16 +493,23 @@ mod selftest {
     const SYMTAB: usize = TEXT + 8;
     const STRTAB: usize = SYMTAB + 16;
 
-    fn put(bytes: &mut [u8], at: usize, field: &[u8]) {
-        bytes[at..at + field.len()].copy_from_slice(field);
+    fn put(bytes: &mut [u8], at: usize, field: &[u8]) -> Result<(), String> {
+        let dest = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..field.len()))
+            .ok_or_else(|| format!("fixture field of {} bytes at {at} exceeds buffer", field.len()))?;
+        dest.copy_from_slice(field);
+        Ok(())
     }
 
-    fn word(bytes: &mut [u8], at: usize, value: u32) {
-        put(bytes, at, &value.to_le_bytes());
+    fn word(bytes: &mut [u8], at: usize, value: u32) -> Result<(), String> {
+        put(bytes, at, &value.to_le_bytes())
     }
 
-    fn wide(bytes: &mut [u8], at: usize, value: u64) {
-        put(bytes, at, &value.to_le_bytes());
+    fn wide(bytes: &mut [u8], at: usize, value: u64) -> Result<(), String> {
+        put(bytes, at, &value.to_le_bytes())
+    }
+
+    fn field32(value: usize) -> Result<u32, String> {
+        u32::try_from(value).map_err(|_| format!("Mach-O fixture field {value} exceeds 32 bits"))
     }
 
     // MH_EXECUTE with one __TEXT section and one N_SECT symbol. Each optional
@@ -510,77 +517,79 @@ mod selftest {
     fn macho(section: &str, symbol: &str, library: Option<&str>, bad_signature: bool, alloc: Alloc<'_>) -> Result<Vec<u8>, String> {
         const IDENTIFIER: &str = "bootstrap-fixture";
         let code_limit = (STRTAB + symbol.len() + 2 + 15) & !15;
-        let signature_size = sign::len(IDENTIFIER, code_limit as u64);
+        let limit = field32(code_limit)?;
+        let signature_size = u32::try_from(sign::len(IDENTIFIER, u64::from(limit)))
+            .map_err(|_| "Mach-O signature exceeds 32 bits")?;
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         with alloc = alloc { bytes.try_resize(code_limit, 0) }.map_err(|e| format!("allocating Mach-O fixture: {e:?}"))?;
-        word(&mut bytes, 0, 0xfeed_facf);
-        word(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
-        word(&mut bytes, 12, 2); // MH_EXECUTE
+        word(&mut bytes, 0, 0xfeed_facf)?;
+        word(&mut bytes, 4, 0x0100_000c)?; // CPU_TYPE_ARM64
+        word(&mut bytes, 12, 2)?; // MH_EXECUTE
 
         let segment = 32;
-        word(&mut bytes, segment, 0x19); // LC_SEGMENT_64
-        word(&mut bytes, segment + 4, 152);
-        put(&mut bytes, segment + 8, b"__TEXT");
-        wide(&mut bytes, segment + 24, TEXT_ADDR - TEXT as u64);
-        wide(&mut bytes, segment + 32, 4096);
+        word(&mut bytes, segment, 0x19)?; // LC_SEGMENT_64
+        word(&mut bytes, segment + 4, 152)?;
+        put(&mut bytes, segment + 8, b"__TEXT")?;
+        wide(&mut bytes, segment + 24, TEXT_ADDR - TEXT as u64)?;
+        wide(&mut bytes, segment + 32, 4096)?;
         let file_size = SYMTAB as u64;
-        wide(&mut bytes, segment + 48, file_size);
-        word(&mut bytes, segment + 56, 5);
-        word(&mut bytes, segment + 60, 5);
-        word(&mut bytes, segment + 64, 1);
+        wide(&mut bytes, segment + 48, file_size)?;
+        word(&mut bytes, segment + 56, 5)?;
+        word(&mut bytes, segment + 60, 5)?;
+        word(&mut bytes, segment + 64, 1)?;
         let row = segment + 72;
-        put(&mut bytes, row, section.as_bytes());
-        put(&mut bytes, row + 16, b"__TEXT");
-        wide(&mut bytes, row + 32, TEXT_ADDR);
-        wide(&mut bytes, row + 40, 4);
-        word(&mut bytes, row + 48, TEXT as u32);
-        word(&mut bytes, row + 52, 2);
-        word(&mut bytes, row + 64, 0x8000_0400);
-        word(&mut bytes, TEXT, 0xd65f_03c0); // ret
+        put(&mut bytes, row, section.as_bytes())?;
+        put(&mut bytes, row + 16, b"__TEXT")?;
+        wide(&mut bytes, row + 32, TEXT_ADDR)?;
+        wide(&mut bytes, row + 40, 4)?;
+        word(&mut bytes, row + 48, field32(TEXT)?)?;
+        word(&mut bytes, row + 52, 2)?;
+        word(&mut bytes, row + 64, 0x8000_0400)?;
+        word(&mut bytes, TEXT, 0xd65f_03c0)?; // ret
 
         let sym = segment + 152;
-        word(&mut bytes, sym, 2); // LC_SYMTAB
-        word(&mut bytes, sym + 4, 24);
-        word(&mut bytes, sym + 8, SYMTAB as u32);
-        word(&mut bytes, sym + 12, 1);
-        word(&mut bytes, sym + 16, STRTAB as u32);
-        word(&mut bytes, sym + 20, (symbol.len() + 2) as u32);
-        word(&mut bytes, SYMTAB, 1);
-        put(&mut bytes, SYMTAB + 4, &[0x0f, 1]); // N_SECT | N_EXT, section 1
-        wide(&mut bytes, SYMTAB + 8, TEXT_ADDR);
-        put(&mut bytes, STRTAB + 1, symbol.as_bytes());
+        word(&mut bytes, sym, 2)?; // LC_SYMTAB
+        word(&mut bytes, sym + 4, 24)?;
+        word(&mut bytes, sym + 8, field32(SYMTAB)?)?;
+        word(&mut bytes, sym + 12, 1)?;
+        word(&mut bytes, sym + 16, field32(STRTAB)?)?;
+        word(&mut bytes, sym + 20, field32(symbol.len() + 2)?)?;
+        word(&mut bytes, SYMTAB, 1)?;
+        put(&mut bytes, SYMTAB + 4, &[0x0f, 1])?; // N_SECT | N_EXT, section 1
+        wide(&mut bytes, SYMTAB + 8, TEXT_ADDR)?;
+        put(&mut bytes, STRTAB + 1, symbol.as_bytes())?;
 
         let mut command = sym + 24;
         let mut count = 2;
         if let Some(library) = library {
             let size = (24 + library.len() + 1 + 7) & !7;
-            word(&mut bytes, command, 0xc); // LC_LOAD_DYLIB
-            word(&mut bytes, command + 4, size as u32);
-            word(&mut bytes, command + 8, 24);
-            put(&mut bytes, command + 24, library.as_bytes());
+            word(&mut bytes, command, 0xc)?; // LC_LOAD_DYLIB
+            word(&mut bytes, command + 4, field32(size)?)?;
+            word(&mut bytes, command + 8, 24)?;
+            put(&mut bytes, command + 24, library.as_bytes())?;
             command += size;
             count += 1;
         }
         // __LINKEDIT contains the symbol table, strings and aligned signature.
-        let linkedit_size = code_limit as u64 + signature_size - file_size;
-        word(&mut bytes, command, 0x19); // LC_SEGMENT_64
-        word(&mut bytes, command + 4, 72);
-        put(&mut bytes, command + 8, b"__LINKEDIT");
-        wide(&mut bytes, command + 24, TEXT_ADDR - TEXT as u64 + 4096);
-        wide(&mut bytes, command + 32, 4096);
-        wide(&mut bytes, command + 40, file_size);
-        wide(&mut bytes, command + 48, linkedit_size);
-        word(&mut bytes, command + 56, 1);
-        word(&mut bytes, command + 60, 1);
+        let linkedit_size = u64::from(limit) + u64::from(signature_size) - file_size;
+        word(&mut bytes, command, 0x19)?; // LC_SEGMENT_64
+        word(&mut bytes, command + 4, 72)?;
+        put(&mut bytes, command + 8, b"__LINKEDIT")?;
+        wide(&mut bytes, command + 24, TEXT_ADDR - TEXT as u64 + 4096)?;
+        wide(&mut bytes, command + 32, 4096)?;
+        wide(&mut bytes, command + 40, file_size)?;
+        wide(&mut bytes, command + 48, linkedit_size)?;
+        word(&mut bytes, command + 56, 1)?;
+        word(&mut bytes, command + 60, 1)?;
         command += 72;
 
-        word(&mut bytes, command, 0x1d); // LC_CODE_SIGNATURE
-        word(&mut bytes, command + 4, 16);
-        word(&mut bytes, command + 8, code_limit as u32);
-        word(&mut bytes, command + 12, signature_size as u32);
+        word(&mut bytes, command, 0x1d)?; // LC_CODE_SIGNATURE
+        word(&mut bytes, command + 4, 16)?;
+        word(&mut bytes, command + 8, limit)?;
+        word(&mut bytes, command + 12, signature_size)?;
         command += 16;
-        word(&mut bytes, 16, count + 2);
-        word(&mut bytes, 20, (command - 32) as u32);
+        word(&mut bytes, 16, count + 2)?;
+        word(&mut bytes, 20, field32(command - 32)?)?;
         // The exporter emits the SuperBlob and hashes the signed pages with SHA-256.
         let signed = with alloc = alloc {
             sign::sign_par(&mut bytes, IDENTIFIER, file_size, true, &SequentialExportRunner)
@@ -590,35 +599,35 @@ mod selftest {
         }
         if bad_signature {
             let first_hash = code_limit + sign::BLOB_HEADER + sign::DIRECTORY_HEADER + IDENTIFIER.len() + 1;
-            bytes[first_hash] ^= 1;
+            *bytes.as_mut_slice().get_mut(first_hash).ok_or("Mach-O signature has no first hash")? ^= 1;
         }
         Ok(bytes.as_slice().to_vec())
     }
 
     // Sectionless ELF64 with a PT_NOTE containing a four-byte GNU build ID.
-    fn elf(build_id: bool) -> [u8; 140] {
+    fn elf(build_id: bool) -> Result<[u8; 140], String> {
         let mut bytes = [0; 140];
-        put(&mut bytes, 0, b"\x7fELF\x02\x01\x01");
-        put(&mut bytes, 16, &2u16.to_le_bytes()); // ET_EXEC
-        put(&mut bytes, 18, &183u16.to_le_bytes()); // EM_AARCH64
-        word(&mut bytes, 20, 1);
-        wide(&mut bytes, 32, 64);
-        put(&mut bytes, 52, &64u16.to_le_bytes());
-        put(&mut bytes, 54, &56u16.to_le_bytes());
+        put(&mut bytes, 0, b"\x7fELF\x02\x01\x01")?;
+        put(&mut bytes, 16, &2u16.to_le_bytes())?; // ET_EXEC
+        put(&mut bytes, 18, &183u16.to_le_bytes())?; // EM_AARCH64
+        word(&mut bytes, 20, 1)?;
+        wide(&mut bytes, 32, 64)?;
+        put(&mut bytes, 52, &64u16.to_le_bytes())?;
+        put(&mut bytes, 54, &56u16.to_le_bytes())?;
         if build_id {
-            put(&mut bytes, 56, &1u16.to_le_bytes());
-            word(&mut bytes, 64, 4); // PT_NOTE
-            wide(&mut bytes, 72, 120);
-            wide(&mut bytes, 96, 20);
-            wide(&mut bytes, 104, 20);
-            wide(&mut bytes, 112, 4);
-            word(&mut bytes, 120, 4);
-            word(&mut bytes, 124, 4);
-            word(&mut bytes, 128, 3); // NT_GNU_BUILD_ID
-            put(&mut bytes, 132, b"GNU\0");
-            put(&mut bytes, 136, b"test");
+            put(&mut bytes, 56, &1u16.to_le_bytes())?;
+            word(&mut bytes, 64, 4)?; // PT_NOTE
+            wide(&mut bytes, 72, 120)?;
+            wide(&mut bytes, 96, 20)?;
+            wide(&mut bytes, 104, 20)?;
+            wide(&mut bytes, 112, 4)?;
+            word(&mut bytes, 120, 4)?;
+            word(&mut bytes, 124, 4)?;
+            word(&mut bytes, 128, 3)?; // NT_GNU_BUILD_ID
+            put(&mut bytes, 132, b"GNU\0")?;
+            put(&mut bytes, 136, b"test")?;
         }
-        bytes
+        Ok(bytes)
     }
 
     fn require_rejection<T>(result: Result<T, String>, expected: &str) -> Result<(), String> {
@@ -645,7 +654,7 @@ mod selftest {
             return Err("streaming BLAKE3 disagrees with one-shot hashing".to_owned());
         }
         let mut changed = clean.clone();
-        changed[TEXT + 1] ^= 1;
+        *changed.get_mut(TEXT + 1).ok_or("Mach-O fixture lacks second text byte")? ^= 1;
         path_result(&right, fs::write(&right, &changed))?;
         require_rejection(
             compare_binaries(&left, &a, &right, &read_artifact(&right)?, alloc),
@@ -668,8 +677,8 @@ mod selftest {
             let bytes = macho("__text", symbol, library, bad_signature, alloc)?;
             require_rejection(check_release_gates(&bytes, false, alloc), expected)?;
         }
-        check_release_gates(&elf(true), false, alloc)?;
-        require_rejection(check_release_gates(&elf(false), false, alloc), "missing ELF build ID")
+        check_release_gates(&elf(true)?, false, alloc)?;
+        require_rejection(check_release_gates(&elf(false)?, false, alloc), "missing ELF build ID")
     }
 
     #[cfg(unix)]

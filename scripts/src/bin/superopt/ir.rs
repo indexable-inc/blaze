@@ -220,51 +220,9 @@ impl AirSlice {
         num_vars: u8,
         origin: impl Into<String>,
     ) -> Self {
-        let mut new_nodes: Vec<SliceNode> = Vec::with_capacity(nodes.len());
-        let mut old_to_new = vec![u8::MAX; nodes.len()];
-
-        fn visit_keep(
-            idx: usize,
-            nodes: &[SliceNode],
-            new_nodes: &mut Vec<SliceNode>,
-            old_to_new: &mut [u8],
-        ) -> u8 {
-            if old_to_new[idx] != u8::MAX {
-                return old_to_new[idx];
-            }
-            let mapped = match &nodes[idx] {
-                SliceNode::Var(v) => SliceNode::Var(*v),
-                SliceNode::Const(c) => SliceNode::Const(*c),
-                SliceNode::AllOnes => SliceNode::AllOnes,
-                SliceNode::Op { op, args, flags } => {
-                    let mut mapped_args = Vec::with_capacity(args.len());
-                    for &a in args {
-                        mapped_args.push(visit_keep(a as usize, nodes, new_nodes, old_to_new));
-                    }
-                    if op.is_commutative() && mapped_args.len() == 2 && mapped_args[0] > mapped_args[1] {
-                        mapped_args.swap(0, 1);
-                    }
-                    SliceNode::Op { op: *op, args: mapped_args, flags: *flags }
-                }
-            };
-            if let Some(pos) = new_nodes.iter().position(|n| n == &mapped) {
-                old_to_new[idx] = pos as u8;
-                return pos as u8;
-            }
-            let id = new_nodes.len() as u8;
-            new_nodes.push(mapped);
-            old_to_new[idx] = id;
-            id
-        }
-
-        let new_root = if (root as usize) < nodes.len() {
-            visit_keep(root as usize, &nodes, &mut new_nodes, &mut old_to_new)
-        } else {
-            0
-        };
         let mut slice = Self {
-            nodes: new_nodes,
-            root: new_root,
+            nodes,
+            root,
             width,
             num_vars,
             hash: [0u8; 32],
@@ -272,7 +230,7 @@ impl AirSlice {
             pgo_weight: 1,
             origin: origin.into(),
         };
-        slice.hash = slice.compute_blake3_hash();
+        slice.remap_and_hash(Some(num_vars));
         slice
     }
 
@@ -286,77 +244,110 @@ impl AirSlice {
     /// Alpha-renames input variables in deterministic DFS first-use order and computes structural
     /// BLAKE3 digest via `blaze_blake3::hash`.
     pub(crate) fn canonicalize_and_hash(&mut self) {
-        let mut var_map = [u8::MAX; 32];
-        let mut next_var = 0u8;
-        let mut new_nodes: Vec<SliceNode> = Vec::with_capacity(self.nodes.len());
-        let mut old_to_new = vec![u8::MAX; self.nodes.len()];
+        self.remap_and_hash(None);
+    }
+
+    fn remap_and_hash(&mut self, preserve_vars: Option<u8>) {
+        // A pending entry detects cycles even when a mutation appended a forward reference.
+        #[derive(Clone, Copy)]
+        enum Visit {
+            Unseen,
+            Pending,
+            Done(u8),
+        }
 
         fn visit(
             idx: usize,
             nodes: &[SliceNode],
-            var_map: &mut [u8; 32],
-            next_var: &mut u8,
+            rename: &mut impl FnMut(u8) -> Option<u8>,
             new_nodes: &mut Vec<SliceNode>,
-            old_to_new: &mut [u8],
-        ) -> u8 {
-            if old_to_new[idx] != u8::MAX {
-                return old_to_new[idx];
+            old_to_new: &mut [Visit],
+        ) -> Option<u8> {
+            match *old_to_new.get(idx)? {
+                Visit::Done(id) => return Some(id),
+                Visit::Pending => return None,
+                Visit::Unseen => *old_to_new.get_mut(idx)? = Visit::Pending,
             }
-            let mapped = match &nodes[idx] {
-                SliceNode::Var(v) => {
-                    let slot = (*v as usize).min(31);
-                    if var_map[slot] == u8::MAX {
-                        var_map[slot] = *next_var;
-                        *next_var = next_var.saturating_add(1);
-                    }
-                    SliceNode::Var(var_map[slot])
-                }
+            let mapped = match nodes.get(idx)? {
+                SliceNode::Var(v) => SliceNode::Var(rename(*v)?),
                 SliceNode::Const(c) => SliceNode::Const(*c),
                 SliceNode::AllOnes => SliceNode::AllOnes,
                 SliceNode::Op { op, args, flags } => {
-                    let mut mapped_args = Vec::with_capacity(args.len());
-                    for &a in args {
-                        mapped_args.push(visit(a as usize, nodes, var_map, next_var, new_nodes, old_to_new));
+                    if args.len() != op.arity() {
+                        return None;
                     }
-                    if op.is_commutative() && mapped_args.len() == 2 && mapped_args[0] > mapped_args[1] {
-                        mapped_args.swap(0, 1);
+                    let mut mapped_args = Vec::with_capacity(op.arity());
+                    for &a in args {
+                        mapped_args.push(visit(usize::from(a), nodes, rename, new_nodes, old_to_new)?);
+                    }
+                    if op.is_commutative() {
+                        mapped_args.sort_unstable();
                     }
                     SliceNode::Op { op: *op, args: mapped_args, flags: *flags }
                 }
             };
-            // Structural CSE within the slice DAG.
-            if let Some(pos) = new_nodes.iter().position(|n| n == &mapped) {
-                old_to_new[idx] = pos as u8;
-                return pos as u8;
-            }
-            let id = new_nodes.len() as u8;
-            new_nodes.push(mapped);
-            old_to_new[idx] = id;
-            id
+            // Visit::Done distinguishes node 255 from an unseen node. put_count encodes 256.
+            let id = if let Some(pos) = new_nodes.iter().position(|n| n == &mapped) {
+                let Ok(id) = u8::try_from(pos) else { return None };
+                id
+            } else {
+                let Ok(id) = u8::try_from(new_nodes.len()) else { return None };
+                new_nodes.push(mapped);
+                id
+            };
+            *old_to_new.get_mut(idx)? = Visit::Done(id);
+            Some(id)
         }
 
-        if (self.root as usize) < self.nodes.len() {
-            let new_root = visit(
-                self.root as usize,
-                &self.nodes,
-                &mut var_map,
-                &mut next_var,
-                &mut new_nodes,
-                &mut old_to_new,
-            );
-            self.nodes = new_nodes;
-            self.root = new_root;
-            self.num_vars = next_var;
+        let mut var_map = [None; 256];
+        let mut next_var = 0u8;
+        let mut rename = |v: u8| {
+            if preserve_vars.is_some() {
+                return Some(v);
+            }
+            let slot = var_map.get_mut(usize::from(v))?;
+            if slot.is_none() {
+                *slot = Some(next_var);
+                next_var = next_var.checked_add(1)?;
+            }
+            *slot
+        };
+        let len = self.nodes.len().min(256);
+        let mut new_nodes = Vec::with_capacity(len);
+        let mut visits = vec![Visit::Unseen; len];
+        match visit(usize::from(self.root), &self.nodes, &mut rename, &mut new_nodes, &mut visits) {
+            Some(root) => {
+                self.nodes = new_nodes;
+                self.root = root;
+                self.num_vars = preserve_vars.unwrap_or(next_var);
+            }
+            None => {
+                // An empty slice traps in eval_slice. Never publish a partially remapped graph.
+                self.nodes.clear();
+                self.root = 0;
+                self.num_vars = 0;
+            }
         }
         self.hash = self.compute_blake3_hash();
     }
 
     pub(crate) fn compute_blake3_hash(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(self.nodes.len() * 8 + 16);
+        // Preserve v1 bytes for canonical graphs. Zero is not a valid operation arity,
+        // and a zero-node graph has no payload, so it can prefix an extended count.
+        fn put_count(buf: &mut Vec<u8>, len: usize) {
+            match u8::try_from(len) {
+                Ok(count) => buf.push(count),
+                Err(_) => {
+                    buf.push(0);
+                    buf.extend_from_slice(&(len as u128).to_le_bytes());
+                }
+            }
+        }
+        let mut buf = Vec::with_capacity(self.nodes.len().min(256) * 8 + 16);
         buf.extend_from_slice(b"blaze.superopt.slice.v1");
         buf.push(self.width);
         buf.push(self.root);
-        buf.push(self.nodes.len() as u8);
+        put_count(&mut buf, self.nodes.len());
         for node in &self.nodes {
             match node {
                 SliceNode::Var(v) => {
@@ -374,7 +365,7 @@ impl AirSlice {
                     buf.push(3);
                     buf.push(*op as u8);
                     buf.push(*flags);
-                    buf.push(args.len() as u8);
+                    put_count(&mut buf, args.len());
                     buf.extend_from_slice(args);
                 }
             }
@@ -384,7 +375,11 @@ impl AirSlice {
 
     pub(crate) fn format_sexpr(&self) -> String {
         fn go(nodes: &[SliceNode], idx: usize, out: &mut String) {
-            match &nodes[idx] {
+            let Some(node) = nodes.get(idx) else {
+                out.push_str("<invalid>");
+                return;
+            };
+            match node {
                 SliceNode::Var(v) => {
                     let _ = write!(out, "?{v}");
                 }
@@ -396,15 +391,19 @@ impl AirSlice {
                     let _ = write!(out, "({}", op.as_str());
                     for &a in args {
                         out.push(' ');
-                        go(nodes, a as usize, out);
+                        if usize::from(a) < idx {
+                            go(nodes, usize::from(a), out);
+                        } else {
+                            out.push_str("<invalid>");
+                        }
                     }
                     out.push(')');
                 }
             }
         }
         let mut out = String::new();
-        if (self.root as usize) < self.nodes.len() {
-            go(&self.nodes, self.root as usize, &mut out);
+        if usize::from(self.root) < self.nodes.len() {
+            go(&self.nodes, usize::from(self.root), &mut out);
         }
         out
     }
@@ -414,7 +413,7 @@ impl AirSlice {
     }
 
     pub(crate) fn root_flags(&self) -> u8 {
-        match self.nodes.get(self.root as usize) {
+        match self.nodes.get(usize::from(self.root)) {
             Some(SliceNode::Op { flags, .. }) => *flags,
             None | Some(SliceNode::Var(_) | SliceNode::Const(_) | SliceNode::AllOnes) => 0,
         }
@@ -581,7 +580,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub % u128::from(width.max(1))) as u32;
+            let sh = ub % u128::from(width);
             let res = if sh >= 128 { 0 } else { (ua << sh) & m };
             if (flags & FLAG_NUW) != 0 && (res >> sh) != ua {
                 return EvalOutcome::Ub;
@@ -592,7 +591,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub % u128::from(width.max(1))) as u32;
+            let sh = ub % u128::from(width);
             let res = if sh >= 128 { 0 } else { ua >> sh };
             if (flags & FLAG_EXACT) != 0 && ((res << sh) & m) != ua {
                 return EvalOutcome::Ub;
@@ -603,7 +602,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub % u128::from(width.max(1))) as u32;
+            let sh = ub % u128::from(width);
             let res = (sa >> sh) as u128 & m;
             if (flags & FLAG_EXACT) != 0 && ((res << sh) & m) != ua {
                 return EvalOutcome::Ub;
@@ -611,19 +610,19 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             EvalOutcome::Ok(res)
         }
         SliceOp::Rotl => {
-            let sh = (ub % u128::from(width.max(1))) as u32;
+            let sh = ub % u128::from(width);
             if sh == 0 {
                 EvalOutcome::Ok(ua)
             } else {
-                EvalOutcome::Ok(((ua << sh) | (ua >> (width - sh))) & m)
+                EvalOutcome::Ok(((ua << sh) | (ua >> (u128::from(width) - sh))) & m)
             }
         }
         SliceOp::Rotr => {
-            let sh = (ub % u128::from(width.max(1))) as u32;
+            let sh = ub % u128::from(width);
             if sh == 0 {
                 EvalOutcome::Ok(ua)
             } else {
-                EvalOutcome::Ok(((ua >> sh) | (ua << (width - sh))) & m)
+                EvalOutcome::Ok(((ua >> sh) | (ua << (u128::from(width) - sh))) & m)
             }
         }
         SliceOp::Umin => EvalOutcome::Ok(ua.min(ub)),
@@ -684,29 +683,33 @@ pub(crate) fn eval_slice(slice: &AirSlice, inputs: &[u128], width: u32) -> EvalO
         return EvalOutcome::Trap;
     }
     let m = width_mask(width);
-    let mut vals = vec![0u128; slice.nodes.len()];
-    for (i, node) in slice.nodes.iter().enumerate() {
-        vals[i] = match node {
-            SliceNode::Var(v) => inputs.get(*v as usize).copied().unwrap_or(0) & m,
+    let mut vals = Vec::with_capacity(slice.nodes.len().min(256));
+    for node in &slice.nodes {
+        let value = match node {
+            SliceNode::Var(v) => inputs.get(usize::from(*v)).copied().unwrap_or(0) & m,
             SliceNode::Const(c) => *c & m,
             SliceNode::AllOnes => m,
             SliceNode::Op { op, args, flags } => {
                 if args.len() != op.arity() {
                     return EvalOutcome::Trap;
                 }
-                let mut evaluated = [0u128; 3];
+                let mut storage = [0u128; 3];
+                let Some(evaluated) = storage.get_mut(..args.len()) else {
+                    return EvalOutcome::Trap;
+                };
                 for (slot, &a) in evaluated.iter_mut().zip(args) {
-                    let Some(&value) = vals[..i].get(usize::from(a)) else {
+                    let Some(&value) = vals.get(usize::from(a)) else {
                         return EvalOutcome::Trap;
                     };
                     *slot = value;
                 }
-                match eval_op(*op, &evaluated[..args.len()], *flags, width) {
+                match eval_op(*op, evaluated, *flags, width) {
                     EvalOutcome::Ok(v) => v,
                     err @ (EvalOutcome::Trap | EvalOutcome::Ub) => return err,
                 }
             }
         };
+        vals.push(value);
     }
     match vals.get(usize::from(slice.root)) {
         Some(&value) => EvalOutcome::Ok(value),
@@ -828,19 +831,27 @@ pub(crate) enum PatExpr {
 }
 
 impl PatExpr {
-    pub(crate) fn from_slice(slice: &AirSlice) -> Self {
-        fn build(nodes: &[SliceNode], idx: usize) -> PatExpr {
-            match &nodes[idx] {
+    /// Only canonical DAGs with literals representable in the rule format can become patterns.
+    pub(crate) fn from_slice(slice: &AirSlice) -> Option<Self> {
+        fn build(nodes: &[SliceNode], idx: usize) -> Option<PatExpr> {
+            Some(match nodes.get(idx)? {
                 SliceNode::Var(v) => PatExpr::Var(*v),
-                SliceNode::Const(c) => PatExpr::Lit(*c as u64),
+                SliceNode::Const(c) => {
+                    let Ok(literal) = u64::try_from(*c) else { return None };
+                    PatExpr::Lit(literal)
+                }
                 SliceNode::AllOnes => PatExpr::LitAllOnes,
-                SliceNode::Op { op, args, .. } => PatExpr::Op {
-                    op: *op,
-                    args: args.iter().map(|&a| build(nodes, a as usize)).collect(),
-                },
-            }
+                SliceNode::Op { op, args, .. } => {
+                    if args.len() != op.arity() {
+                        return None;
+                    }
+                    let earlier = nodes.get(..idx)?;
+                    let args = args.iter().map(|&a| build(earlier, usize::from(a))).collect::<Option<_>>()?;
+                    PatExpr::Op { op: *op, args }
+                }
+            })
         }
-        build(&slice.nodes, slice.root as usize)
+        build(&slice.nodes, usize::from(slice.root))
     }
 
     pub(crate) fn format_sexpr(&self) -> String {
@@ -916,15 +927,17 @@ impl PatExpr {
 
     pub(crate) fn const_preds(&self, out: &mut [ConstPred; MAX_SLICE_VARS]) {
         match self {
-            Self::Const { slot, pred } if (*slot as usize) < MAX_SLICE_VARS => {
-                out[*slot as usize] = *pred;
+            Self::Const { slot, pred } => {
+                if let Some(entry) = out.get_mut(usize::from(*slot)) {
+                    *entry = *pred;
+                }
             }
             Self::Op { args, .. } => {
                 for a in args {
                     a.const_preds(out);
                 }
             }
-            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) | Self::Const { .. } | Self::ConstFold { .. } => {}
+            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) | Self::ConstFold { .. } => {}
         }
     }
 
@@ -978,20 +991,23 @@ impl PatExpr {
     ) -> EvalOutcome {
         let m = width_mask(width);
         match self {
-            Self::Var(v) => EvalOutcome::Ok(vars.get(*v as usize).copied().unwrap_or(0) & m),
-            Self::Const { slot, .. } => EvalOutcome::Ok(consts.get(*slot as usize).copied().unwrap_or(0) & m),
+            Self::Var(v) => EvalOutcome::Ok(vars.get(usize::from(*v)).copied().unwrap_or(0) & m),
+            Self::Const { slot, .. } => EvalOutcome::Ok(consts.get(usize::from(*slot)).copied().unwrap_or(0) & m),
             Self::Lit(v) => EvalOutcome::Ok(u128::from(*v) & m),
             Self::LitAllOnes => EvalOutcome::Ok(m),
             Self::ConstFold { op, lhs_slot, rhs_slot } => {
-                let a = consts.get(*lhs_slot as usize).copied().unwrap_or(0);
-                let b = consts.get(*rhs_slot as usize).copied().unwrap_or(0);
+                let a = consts.get(usize::from(*lhs_slot)).copied().unwrap_or(0);
+                let b = consts.get(usize::from(*rhs_slot)).copied().unwrap_or(0);
                 EvalOutcome::Ok(op.eval(a, b, width))
             }
             Self::Op { op, args } => {
                 if args.len() != op.arity() {
                     return EvalOutcome::Trap;
                 }
-                let mut evaluated = [0u128; 3];
+                let mut storage = [0u128; 3];
+                let Some(evaluated) = storage.get_mut(..args.len()) else {
+                    return EvalOutcome::Trap;
+                };
                 for (slot, a) in evaluated.iter_mut().zip(args) {
                     match a.eval_inner(vars, consts, 0, false, width) {
                         EvalOutcome::Ok(v) => *slot = v,
@@ -999,7 +1015,7 @@ impl PatExpr {
                     }
                 }
                 let flags = if is_root { root_flags } else { 0 };
-                eval_op(*op, &evaluated[..args.len()], flags, width)
+                eval_op(*op, evaluated, flags, width)
             }
         }
     }
@@ -1182,19 +1198,20 @@ pub(crate) fn parse_pat_expr(src: &str) -> Result<PatExpr, String> {
 }
 
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
         pos += 1;
     }
     pos
 }
 
-fn read_atom(bytes: &[u8], start: usize) -> (&str, usize) {
+fn read_atom(bytes: &[u8], start: usize) -> Result<(&str, usize), String> {
     let mut end = start;
-    while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b'(' | b')') {
+    while bytes.get(end).is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'(' | b')')) {
         end += 1;
     }
-    let s = std::str::from_utf8(&bytes[start..end]).unwrap_or("");
-    (s, end)
+    let atom = bytes.get(start..end).ok_or_else(|| format!("invalid atom offset {start}"))?;
+    let s = std::str::from_utf8(atom).map_err(|e| format!("invalid atom at {start}: {e}"))?;
+    Ok((s, end))
 }
 
 fn parse_const_atom(atom: &str) -> Result<(u8, ConstPred), String> {
@@ -1238,25 +1255,25 @@ fn parse_pat_node(bytes: &[u8], pos: usize, depth: usize) -> Result<(PatExpr, us
     if pos >= bytes.len() {
         return Err("unexpected end of pattern".to_owned());
     }
-    if bytes[pos] == b'(' {
+    if bytes.get(pos) == Some(&b'(') {
         let p = skip_ws(bytes, pos + 1);
-        let (tok, mut cur) = read_atom(bytes, p);
+        let (tok, mut cur) = read_atom(bytes, p)?;
         if let Some(fold_name) = tok.strip_prefix('@') {
             let fold_op = ConstFoldOp::parse(fold_name)
                 .ok_or_else(|| format!("unknown const fold op `@{fold_name}`"))?;
-            let (a_tok, c1) = read_atom(bytes, skip_ws(bytes, cur));
+            let (a_tok, c1) = read_atom(bytes, skip_ws(bytes, cur))?;
             let (lhs_slot, _) = parse_const_atom(a_tok)?;
             cur = c1;
             let rhs_slot = if fold_op.is_unary() {
                 0
             } else {
-                let (b_tok, c2) = read_atom(bytes, skip_ws(bytes, cur));
+                let (b_tok, c2) = read_atom(bytes, skip_ws(bytes, cur))?;
                 let (rs, _) = parse_const_atom(b_tok)?;
                 cur = c2;
                 rs
             };
             cur = skip_ws(bytes, cur);
-            if cur >= bytes.len() || bytes[cur] != b')' {
+            if bytes.get(cur) != Some(&b')') {
                 return Err("missing closing `)` in const fold".to_owned());
             }
             return Ok((PatExpr::ConstFold { op: fold_op, lhs_slot, rhs_slot }, cur + 1));
@@ -1269,13 +1286,13 @@ fn parse_pat_node(bytes: &[u8], pos: usize, depth: usize) -> Result<(PatExpr, us
             cur = next_cur;
         }
         cur = skip_ws(bytes, cur);
-        if cur >= bytes.len() || bytes[cur] != b')' {
+        if bytes.get(cur) != Some(&b')') {
             return Err(format!("missing closing `)` for op `{tok}`"));
         }
         return Ok((PatExpr::Op { op, args }, cur + 1));
     }
 
-    let (atom, next) = read_atom(bytes, pos);
+    let (atom, next) = read_atom(bytes, pos)?;
     if let Some(vs) = atom.strip_prefix('?') {
         let slot = vs.parse::<u8>().map_err(|_| format!("bad var `{atom}`"))?;
         if usize::from(slot) >= MAX_SLICE_VARS {
@@ -1311,18 +1328,18 @@ pub(crate) fn parse_blzrules(src: &str) -> Result<Vec<RuleEntry>, String> {
             continue;
         }
         let parts: Vec<&str> = line.split('|').map(str::trim).collect();
-        if parts.len() != 6 {
+        let [header, rewrite, conditions, delta, hits, proof_field] = parts.as_slice() else {
             return Err(format!("line {line_no}: expected 6 `|` fields, got {}", parts.len()));
-        }
-        let name = parts[0]
+        };
+        let name = header
             .strip_prefix("rule ")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("line {line_no}: invalid rule name `{}`", parts[0]))?
+            .ok_or_else(|| format!("line {line_no}: invalid rule name `{}`", header))?
             .to_owned();
-        let (lhs_s, rhs_s) = parts[1]
+        let (lhs_s, rhs_s) = rewrite
             .split_once("=>")
-            .ok_or_else(|| format!("line {line_no}: missing `=>` in `{}`", parts[1]))?;
+            .ok_or_else(|| format!("line {line_no}: missing `=>` in `{}`", rewrite))?;
         let lhs = parse_pat_expr(lhs_s.trim()).map_err(|e| format!("line {line_no} lhs: {e}"))?;
         if !matches!(&lhs, PatExpr::Op { .. }) {
             return Err(format!("line {line_no}: LHS must be rooted at an operation"));
@@ -1336,7 +1353,7 @@ pub(crate) fn parse_blzrules(src: &str) -> Result<Vec<RuleEntry>, String> {
         if (rc & !lc) != 0 {
             return Err(format!("line {line_no}: RHS references unbound constant"));
         }
-        let cond_raw = parts[2]
+        let cond_raw = conditions
             .strip_prefix("cond=")
             .ok_or_else(|| format!("line {line_no}: missing `cond=`"))?;
         let mut conds = Vec::new();
@@ -1345,17 +1362,17 @@ pub(crate) fn parse_blzrules(src: &str) -> Result<Vec<RuleEntry>, String> {
                 conds.push(SideCond::parse(c).map_err(|e| format!("line {line_no}: {e}"))?);
             }
         }
-        let cost_delta_milli = parts[3]
+        let cost_delta_milli = delta
             .strip_prefix("delta=")
             .ok_or_else(|| format!("line {line_no}: missing `delta=`"))?
             .parse::<i32>()
             .map_err(|_| format!("line {line_no}: invalid delta"))?;
-        let corpus_hits = parts[4]
+        let corpus_hits = hits
             .strip_prefix("hits=")
             .ok_or_else(|| format!("line {line_no}: missing `hits=`"))?
             .parse::<u32>()
             .map_err(|_| format!("line {line_no}: invalid hits"))?;
-        let proof_raw = parts[5]
+        let proof_raw = proof_field
             .strip_prefix("proof=")
             .ok_or_else(|| format!("line {line_no}: missing `proof=`"))?;
         let proof = ProofTag::parse(proof_raw).map_err(|e| format!("line {line_no}: {e}"))?;
@@ -1407,7 +1424,9 @@ impl SplitMix64 {
         if bound <= 1 {
             0
         } else {
-            (self.next_u64() as usize) % bound
+            // Reduce in the wider domain before converting on 32-bit hosts.
+            let sample = u128::from(self.next_u64()) % (bound as u128);
+            usize::try_from(sample).unwrap_or(0)
         }
     }
 

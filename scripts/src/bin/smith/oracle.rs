@@ -337,7 +337,7 @@ pub(crate) fn evaluate_source(
     }
 
     let env_refs = env_as_refs(env);
-    let mut outcomes = Vec::with_capacity(cfg.modes.len());
+    let mut outcomes = Vec::new();
     for &mode in &cfg.modes {
         let out = run_single_mode(tmp.path(), pkg_name, mode, cfg, &env_refs);
         outcomes.push(out);
@@ -698,7 +698,7 @@ pub(crate) fn run_slice_batch(
 ) -> SliceBatchReport {
     let env = inherited_blaze_env();
     let indexed: Vec<(usize, &ExtractedSlice)> = slices.iter().enumerate().collect();
-    let mut outcomes = Vec::with_capacity(slices.len());
+    let mut outcomes = Vec::new();
 
     fan_out(
         jobs.max(1),

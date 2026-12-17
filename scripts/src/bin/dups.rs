@@ -120,7 +120,7 @@ fn source_index(value: u32) -> usize {
 
 #[inline]
 fn byte_to_line(text: &str, byte: usize) -> usize {
-    1 + text.as_bytes()[..byte.min(text.len())].iter().filter(|b| **b == b'\n').count()
+    1 + text.bytes().take(byte).filter(|&b| b == b'\n').count()
 }
 
 fn is_test_path(parts: &[String]) -> bool {
@@ -169,7 +169,7 @@ fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
     let mut manifests = BTreeMap::new();
     let mut test_files: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut loaded = Vec::with_capacity(all_paths.len());
+    let mut loaded = Vec::new();
 
     for parts in all_paths {
         let rel = parts.join("/");
@@ -225,7 +225,7 @@ fn vocab_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, BTreeMap<
         for &hit in scanned.hits.iter() {
             let at = hit.byte.min(sf.text.len());
             if at >= counted {
-                line += sf.text.as_bytes()[counted..at].iter().filter(|b| **b == b'\n').count();
+                line += sf.text.bytes().skip(counted).take(at - counted).filter(|&b| b == b'\n').count();
                 counted = at;
             } else {
                 line = byte_to_line(&sf.text, at);
@@ -459,15 +459,15 @@ fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: 
     let mut modules = Vec::new();
     let mut depth = 0usize;
     let mut attr = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let line = lines[i];
+    let mut i = 0usize;
+    while let Some(remaining) = tokens.get(i..).filter(|rest| !rest.is_empty()) {
+        let &line = lines.get(i).unwrap_or_else(|| fail(SCRIPT, "missing source line for token"));
         let test = file.test_lines.get(line - 1).copied().unwrap_or(false);
         let path_dir = if modules.is_empty() { parent } else { dir.as_path() };
-        match &tokens[i..] {
+        match remaining {
             ["#", "[", ..] => {
                 let end = group_end(&tokens, i + 1);
-                if let ["path", "=", lit] = &tokens[i + 2..end] {
+                if let Some(["path", "=", lit]) = tokens.get(i + 2..end) {
                     attr = string_literal(lit).map(|name| normalized(&path_dir.join(name)));
                 }
                 i = end + 1;
@@ -493,7 +493,8 @@ fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: 
             }
             ["include", "!", "(", ..] => {
                 let end = group_end(&tokens, i + 2);
-                if let Some(path) = include_path(&tokens[i + 3..end], parent, krate) {
+                let args = tokens.get(i + 3..end).unwrap_or_else(|| fail(SCRIPT, "invalid include token range"));
+                if let Some(path) = include_path(args, parent, krate) {
                     explicit.insert(path.clone());
                     items.edges.push((path, test));
                 }
@@ -504,16 +505,16 @@ fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: 
                 i = group_end(&tokens, i + 3) + 1;
                 continue;
             }
-            ["macro", _, "(" | "{", ..] => {
+            ["macro", _, opening @ ("(" | "{"), ..] => {
                 let end = group_end(&tokens, i + 2);
-                i = if tokens[i + 2] == "(" && tokens.get(end + 1) == Some(&"{") {
+                i = if *opening == "(" && tokens.get(end + 1) == Some(&"{") {
                     group_end(&tokens, end + 1) + 1
                 } else {
                     end + 1
                 };
                 continue;
             }
-            [_, "!", "(" | "{" | "[", ..] if tokens[i].starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+            [name, "!", "(" | "{" | "[", ..] if name.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
                 i = group_end(&tokens, i + 2) + 1;
                 continue;
             }
@@ -554,21 +555,23 @@ fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) -
         for f in findings.iter().filter(|f| f.kind == kind) {
             let first = (f.first_file, f.first_range.start);
             let second = (f.second_file, f.second_range.start);
-            for site in [first, second] {
-                ids.entry(site).or_insert_with(|| {
+            let [mut a, mut b] = [first, second].map(|site| {
+                *ids.entry(site).or_insert_with(|| {
                     let id = groups.len();
                     groups.push(Cluster { members: vec![site], wasted: 0 });
                     id
-                });
-            }
-            let (mut a, mut b) = (ids[&first], ids[&second]);
+                })
+            });
             if a == b {
                 continue;
             }
-            if groups[a].members.len() < groups[b].members.len() {
+            let invalid_id = "invalid duplicate cluster ID";
+            if groups.get(a).unwrap_or_else(|| fail(SCRIPT, invalid_id)).members.len()
+                < groups.get(b).unwrap_or_else(|| fail(SCRIPT, invalid_id)).members.len()
+            {
                 std::mem::swap(&mut a, &mut b);
             }
-            let smaller = std::mem::take(&mut groups[b]);
+            let smaller = std::mem::take(groups.get_mut(b).unwrap_or_else(|| fail(SCRIPT, invalid_id)));
             // Charge the absorbed group's representative once, even when several
             // near pairs share the same second endpoint.
             let representative = smaller.members.first().and_then(|&(idx, _)| files.get(source_index(idx)))
@@ -577,9 +580,10 @@ fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) -
             for &site in &smaller.members {
                 ids.insert(site, a);
             }
-            groups[a].members.extend(smaller.members);
+            let larger = groups.get_mut(a).unwrap_or_else(|| fail(SCRIPT, invalid_id));
+            larger.members.extend(smaller.members);
             let cost = u64::from(f.wasted_tokens);
-            groups[a].wasted = groups[a].wasted.checked_add(smaller.wasted)
+            larger.wasted = larger.wasted.checked_add(smaller.wasted)
                 .and_then(|total| total.checked_add(cost))
                 .unwrap_or_else(|| fail(SCRIPT, "duplicate cluster token total overflow"));
             let total = by_crate.entry(krate).or_default();
@@ -703,7 +707,8 @@ fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> Result<St
         if candidates.contains(path) && !live.contains(path) {
             orphans.push(&file.rel_path);
         }
-        for (name, line) in &graph[path].types {
+        let items = graph.get(path).unwrap_or_else(|| fail(SCRIPT, &format!("missing graph entry for {path:?}")));
+        for (name, line) in &items.types {
             names.entry(name).or_default().entry(&file.krate).or_default().push((&file.rel_path, *line));
         }
     }

@@ -827,7 +827,7 @@ fn read_lock(tree: &dyn Tree) -> Result<Vec<Locked>, DepsError> {
 
 /// The entry of `lock` that the dependency `text` of the package `of` names: `name`, `name
 /// version` or `name version (source)`, which Cargo.lock writes when the shorter form is two.
-fn lock_index(lock: &[Locked], text: &str, of: &str) -> Result<usize, DepsError> {
+fn lock_entry<'a>(lock: &'a [Locked], text: &str, of: &str) -> Result<(usize, &'a Locked), DepsError> {
     let (name, rest) = text.split_once(' ').unwrap_or((text, ""));
     let (version, source) = match rest.split_once(' ') {
         Some((version, source)) => (Some(version), Some(source.strip_prefix('(').and_then(|it| it.strip_suffix(')')).unwrap_or(source))),
@@ -835,15 +835,15 @@ fn lock_index(lock: &[Locked], text: &str, of: &str) -> Result<usize, DepsError>
         None => (Some(rest), None),
     };
     let start = lock.partition_point(|it| it.name.as_str() < name);
-    let found: Vec<usize> = lock[start..]
+    let found: Vec<_> = lock
         .iter()
-        .take_while(|it| it.name == name)
         .enumerate()
+        .skip(start)
+        .take_while(|(_, it)| it.name == name)
         .filter(|(_, it)| {
             !matches!(version, Some(v) if it.version != v)
                 && !matches!(source, Some(s) if it.source.as_deref() != Some(s))
         })
-        .map(|(at, _)| start + at)
         .collect();
     match found.as_slice() {
         [one] => Ok(*one),
@@ -866,12 +866,12 @@ fn may_be(req: &str, version: &str) -> Option<bool> {
     if want.is_empty() || want.len() > 3 || have.len() != 3 {
         return None;
     }
-    let equal = |n: usize| want[..n].iter().zip(&have).all(|(a, b)| a == b);
+    let have = have.get(..want.len())?;
     if exact {
-        return Some(equal(want.len()));
+        return Some(have == want.as_slice());
     }
     let fixed = want.iter().position(|it| *it != 0).map_or(want.len(), |at| at + 1);
-    Some(equal(fixed) && have[..want.len()] >= want[..])
+    Some(have.starts_with(want.get(..fixed)?) && have >= want.as_slice())
 }
 
 /// A third-party package: a name and a version.
@@ -927,13 +927,13 @@ impl<'w> Graph<'w> {
         Self { manifests, lock, by_dir, reached: BTreeMap::new() }
     }
 
-    fn pkg(&self, at: usize) -> Pkg {
-        Pkg { name: self.lock[at].name.clone(), version: self.lock[at].version.clone() }
+    fn pkg(&self, at: usize) -> Result<Pkg, DepsError> {
+        let entry = self.lock.get(at).ok_or(DepsError::IncompleteWalk { node: Node::Third(at) })?;
+        Ok(Pkg { name: entry.name.clone(), version: entry.version.clone() })
     }
 
     /// What the entry `at` of the lock is.
-    fn node_of_lock(&self, at: usize) -> Result<Node, DepsError> {
-        let it = &self.lock[at];
+    fn node_of_lock(&self, (at, it): (usize, &Locked)) -> Result<Node, DepsError> {
         if it.source.is_some() {
             return Ok(Node::Third(at));
         }
@@ -945,9 +945,9 @@ impl<'w> Graph<'w> {
     }
 
     /// The lock's entry of a package with a manifest in the repository.
-    fn path_entry(&self, name: &str) -> Option<usize> {
+    fn path_entry(&self, name: &str) -> Option<(usize, &Locked)> {
         let start = self.lock.partition_point(|it| it.name.as_str() < name);
-        self.lock[start..].iter().take_while(|it| it.name == name).position(|it| it.source.is_none()).map(|at| start + at)
+        self.lock.iter().enumerate().skip(start).take_while(|(_, it)| it.name == name).find(|(_, it)| it.source.is_none())
     }
 
     /// What the dependency `dep` of the crate `m` is; `None` for an optional one the lock does
@@ -962,24 +962,24 @@ impl<'w> Graph<'w> {
                 return Ok(Some(Node::Ours(target.name.clone())));
             }
             return match self.path_entry(&target.name) {
-                Some(at) => Ok(Some(Node::Third(at))),
+                Some((at, _)) => Ok(Some(Node::Third(at))),
                 None if dep.optional => Ok(None),
                 None => Err(not_locked()),
             };
         }
-        let Some(own) = self.path_entry(&m.name) else {
+        let Some((_, own)) = self.path_entry(&m.name) else {
             return Err(DepsError::CrateNotLocked { krate: m.name.clone(), manifest: m.file.clone() });
         };
         let mut found = Vec::new();
-        for text in &self.lock[own].deps {
-            let at = lock_index(self.lock, text, &m.name)?;
-            if self.lock[at].name == dep.package {
-                found.push(at);
+        for text in &own.deps {
+            let (at, entry) = lock_entry(self.lock, text, &m.name)?;
+            if entry.name == dep.package {
+                found.push((at, entry));
             }
         }
         if found.len() > 1 {
             if let Some(req) = &dep.version {
-                found.retain(|at| may_be(req, &self.lock[*at].version) != Some(false));
+                found.retain(|(_, entry)| may_be(req, &entry.version) != Some(false));
             }
         }
         match found.as_slice() {
@@ -990,7 +990,7 @@ impl<'w> Graph<'w> {
                 krate: m.name.clone(),
                 package: dep.package.clone(),
                 at: dep.at.clone(),
-                versions: found.iter().map(|at| self.lock[*at].version.clone()).collect(),
+                versions: found.iter().map(|(_, entry)| entry.version.clone()).collect(),
             }),
         }
     }
@@ -1002,7 +1002,7 @@ impl<'w> Graph<'w> {
             if let Some(children) = children {
                 let mut out = BTreeSet::new();
                 if let Node::Third(at) = &current {
-                    out.insert(self.pkg(*at));
+                    out.insert(self.pkg(*at)?);
                 }
                 for child in children {
                     let done = self.reached.get(&child).ok_or(DepsError::IncompleteWalk { node: child })?;
@@ -1032,9 +1032,9 @@ impl<'w> Graph<'w> {
                 }
             }
             Node::Third(at) => {
-                let entry = &self.lock[*at];
+                let entry = self.lock.get(*at).ok_or_else(|| DepsError::IncompleteWalk { node: node.clone() })?;
                 for text in &entry.deps {
-                    out.push(self.node_of_lock(lock_index(self.lock, text, &entry.name)?)?);
+                    out.push(self.node_of_lock(lock_entry(self.lock, text, &entry.name)?)?);
                 }
             }
         }
@@ -1060,12 +1060,12 @@ fn census(graph: &mut Graph<'_>) -> Result<Census, DepsError> {
             let Some(node) = graph.node_of_dep(m, dep)? else { continue };
             if dep.kind == DepKind::Dev {
                 if let Node::Third(at) = node {
-                    dev.push((graph.pkg(at), dep.at.clone()));
+                    dev.push((graph.pkg(at)?, dep.at.clone()));
                 }
                 continue;
             }
             if let Node::Third(at) = &node {
-                counted.direct.entry(graph.pkg(*at)).or_insert_with(|| dep.at.clone());
+                counted.direct.entry(graph.pkg(*at)?).or_insert_with(|| dep.at.clone());
             }
             for pkg in graph.reach(&node)? {
                 counted.closure.entry(pkg).or_insert_with(|| Via { key: dep.key.clone(), at: dep.at.clone() });
@@ -1129,7 +1129,7 @@ fn reached_from(graph: &Graph<'_>, roots: &[&str]) -> Result<BTreeMap<String, Re
                     todo.push(next);
                 }
                 Some(Node::Third(at)) => {
-                    row.direct.insert(graph.pkg(at));
+                    row.direct.insert(graph.pkg(at)?);
                 }
                 None => {}
             }
@@ -1164,14 +1164,6 @@ enum Column {
 impl Column {
     const ALL: [Column; 3] = [Column::Direct, Column::Dev, Column::Closure];
 
-    const fn index(self) -> usize {
-        match self {
-            Column::Direct => 0,
-            Column::Dev => 1,
-            Column::Closure => 2,
-        }
-    }
-
     const fn name(self) -> &'static str {
         match self {
             Column::Direct => "direct",
@@ -1190,7 +1182,7 @@ impl Column {
     }
 }
 
-/// A row's counts, by [`Column::index`].
+/// A row's counts, in [`Column::ALL`] order.
 type Row = [usize; 3];
 
 /// The packages of `column` of the crate `krate` (or of [`TOTAL`]), each with where it came in,
@@ -1303,11 +1295,10 @@ fn problems(now: &Census, rows: &BTreeMap<String, Row>, base_rows: Option<&BTree
     for name in names(now, rows) {
         let row = rows.get(name).copied();
         let entries = Column::ALL.map(|col| column(now, name, col));
-        let now_row: Row = [entries[0].len(), entries[1].len(), entries[2].len()];
+        let empty = entries.iter().all(BTreeMap::is_empty);
         let subject = if name == TOTAL { "the workspace (`(all)`)".to_owned() } else { format!("`{name}`") };
-        for col in Column::ALL {
-            let n = now_row[col.index()];
-            let held = row.map_or(0, |it| it[col.index()]);
+        for ((col, packages), held) in Column::ALL.into_iter().zip(entries).zip(row.unwrap_or([0; 3])) {
+            let n = packages.len();
             let (what, column_name) = (col.what(), col.name());
             if n > held {
                 let shown = match row {
@@ -1319,7 +1310,7 @@ fn problems(now: &Census, rows: &BTreeMap<String, Row>, base_rows: Option<&BTree
                     Some(then) => {
                         let before = column(then, name, col);
                         let new: Vec<String> =
-                            entries[col.index()].iter().filter(|(pkg, _)| !before.contains_key(*pkg)).map(|(pkg, how)| format!("`{pkg}` {how}")).collect();
+                            packages.iter().filter(|(pkg, _)| !before.contains_key(*pkg)).map(|(pkg, how)| format!("`{pkg}` {how}")).collect();
                         if new.is_empty() {
                             "none is new since the base: the base's count was over its row too".to_owned()
                         } else {
@@ -1327,14 +1318,14 @@ fn problems(now: &Census, rows: &BTreeMap<String, Row>, base_rows: Option<&BTree
                         }
                     }
                     None if col != Column::Closure && name != TOTAL => {
-                        let all: Vec<String> = entries[col.index()].iter().map(|(pkg, how)| format!("`{pkg}` {how}")).collect();
+                        let all: Vec<String> = packages.iter().map(|(pkg, how)| format!("`{pkg}` {how}")).collect();
                         format!("its packages: {}; give `base` to have the new ones named", listed(all))
                     }
                     None => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
                 };
                 out.push(format!("{subject} has {n} {what}, over {shown} in {LIST} ({named}): {INSTEAD} ({RULE})"));
             } else if n < held {
-                let lower = if now_row == [0; 3] && name != TOTAL { "remove the row".to_owned() } else { format!("lower its `{column_name}` to {n}") };
+                let lower = if empty && name != TOTAL { "remove the row".to_owned() } else { format!("lower its `{column_name}` to {n}") };
                 out.push(format!("{subject} has {n} {what}, under its row's `{column_name}` {held} in {LIST}: {lower} (command `write`); the list only shrinks"));
             }
         }
@@ -1342,12 +1333,13 @@ fn problems(now: &Census, rows: &BTreeMap<String, Row>, base_rows: Option<&BTree
     if let Some(base) = base_rows {
         for (name, n) in rows {
             let was = base.get(name).copied().unwrap_or([0; 3]);
-            for col in Column::ALL {
-                let (now, then) = (n[col.index()], was[col.index()]);
+            let [old_direct, ..] = was;
+            let [direct, ..] = *n;
+            for ((col, now), then) in Column::ALL.into_iter().zip(*n).zip(was) {
                 // `dev` counts the packages only tests name. A package a deleted crate named in its
                 // normal dependencies and a test still names moves from `direct` to `dev`: nothing
                 // was added, so `dev` may rise by what `direct` fell.
-                let moved = col == Column::Dev && now.saturating_sub(then) <= was[Column::Direct.index()].saturating_sub(n[Column::Direct.index()]);
+                let moved = col == Column::Dev && now.saturating_sub(then) <= old_direct.saturating_sub(direct);
                 if now > then && !moved {
                     out.push(format!("{LIST}: the row `{name}`'s `{}` is {now} and was {then} at the base: the list only shrinks ({RULE})", col.name()));
                 }
@@ -1710,7 +1702,7 @@ fn selftest() {
     expect(join("crates/x", "../y/./z") == Some("crates/y/z".to_owned()) && join("tools/t", "../../../up").is_none(), "paths join lexically");
     expect(["/", "C:/outside", "..\\outside"].iter().all(|path| join("crates", path).is_none()), "absolute and native separator paths cannot escape the checkout");
     let lock = read_lock(&fixture(&[])).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
-    let version_of = |text: &str| lock_index(&lock, text, "x").map(|at| lock[at].version.clone());
+    let version_of = |text: &str| lock_entry(&lock, text, "x").map(|(_, entry)| entry.version.clone());
     expect(version_of("unicode-width 0.2.1") == Ok("0.2.1".to_owned()), "`name version` picks that version");
     expect(
         version_of("serde 1.0.200 (registry+https://github.com/rust-lang/crates.io-index)") == Ok("1.0.200".to_owned()),
@@ -1857,27 +1849,26 @@ fn selftest() {
     no_b.remove("b");
     let said = problems(&now, &no_b, None, None);
     expect(
-        said.len() == 2
-            && said[0].contains("`b` has 2")
-            && said[0].contains("0, as a crate with no row is held")
-            && said[0].contains("`libc 0.2.100` at crates/b/Cargo.toml:9")
-            && said[1].contains("give `base`"),
+        matches!(said.as_slice(), [first, second] if first.contains("`b` has 2")
+            && first.contains("0, as a crate with no row is held")
+            && first.contains("`libc 0.2.100` at crates/b/Cargo.toml:9")
+            && second.contains("give `base`")),
         &format!("a crate with no row starts at 0: {said:?}"),
     );
     // Planted: a crate gone, its row must go; a count down, its row must come down.
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [1, 0, 0]);
     let said = problems(&now, &gone, None, None);
-    expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
+    expect(matches!(said.as_slice(), [one] if one.contains("`old`") && one.contains("remove the row")), &format!("a crate gone: {said:?}"));
     let mut more = rows.clone();
     more.insert("b".to_owned(), [2, 0, 3]);
     let said = problems(&now, &more, None, None);
-    expect(said.len() == 1 && said[0].contains("lower its `closure` to 2"), &format!("a count down: {said:?}"));
+    expect(matches!(said.as_slice(), [one] if one.contains("lower its `closure` to 2")), &format!("a count down: {said:?}"));
     // Planted: a row raised above the base's, and a new crate's row where the base had none.
     let mut lower = rows.clone();
     lower.insert("a".to_owned(), [3, 1, 7]);
     let said = problems(&now, &rows, Some(&lower), None);
-    expect(said.len() == 1 && said[0].contains("the row `a`'s `direct` is 4 and was 3 at the base"), &format!("a row raised: {said:?}"));
+    expect(matches!(said.as_slice(), [one] if one.contains("the row `a`'s `direct` is 4 and was 3 at the base")), &format!("a row raised: {said:?}"));
     // A package that moved from `direct` to `dev` (its last normal user deleted) raises nothing;
     // planted: the same rise in `dev` with `direct` where it was is refused.
     let mut moved = rows.clone();
@@ -1892,7 +1883,7 @@ fn selftest() {
     grew.insert("a".to_owned(), [direct, dev.saturating_sub(1), closure]);
     if dev > 0 {
         let said = problems(&now, &rows, Some(&grew), None);
-        expect(said.len() == 1 && said[0].contains("the row `a`'s `dev`"), &format!("dev raised with direct unchanged: {said:?}"));
+        expect(matches!(said.as_slice(), [one] if one.contains("the row `a`'s `dev`")), &format!("dev raised with direct unchanged: {said:?}"));
     }
     let mut no_t = rows.clone();
     no_t.remove("t");
