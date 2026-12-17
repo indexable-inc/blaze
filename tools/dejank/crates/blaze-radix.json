@@ -93,6 +93,7 @@
     "The 256- and 2048-bucket plans preserve stable chunk order. Serial counters widen beyond u32 capacity. Scratch uses typed Vec storage with standard allocation failure behavior.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility.",
-    "H241 found no workspace API drift in allocation counting, RNG or simulation calls."
+    "H241 found no workspace API drift in allocation counting, RNG or simulation calls.",
+    "H278 source review, 4 files. Allocation counters, RNG and simulation APIs match. No Stage-0 changes needed."
   ]
 }

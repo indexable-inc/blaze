@@ -7,7 +7,7 @@
 //!     blaze run -q -p scripts --bin untyped -- '{"command": "write"}'
 //!     blaze run -q -p scripts --bin untyped -- selftest
 //!
-//! Why (2026-11-15): `blaze::untyped_error` (crates/blaze-lints/src/blaze/untyped_error.rs) is
+//! Why (2026-11-15): `blaze::untyped_error` (crates/blaze-lint/src/engine.rs, `untyped_errors`) is
 //! the rule, but blaze cannot yet check its own crates, so its baseline says `unmeasured` and
 //! nothing held the count: `Result<_, String>` kept spreading, and an error `String` also
 //! cannot take an allocator, which blocks the allocator work. This holds the count from the

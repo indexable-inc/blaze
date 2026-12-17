@@ -157,8 +157,8 @@ impl<H, S> SlicePtr<H, S> {
     }
 
     #[inline]
-    pub(crate) fn addr(self) -> usize {
-        self.at.as_ptr().addr()
+    pub(crate) fn as_ptr(self) -> *const u8 {
+        self.at.as_ptr()
     }
 }
 

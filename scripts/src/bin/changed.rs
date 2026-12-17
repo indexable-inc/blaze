@@ -568,6 +568,7 @@ struct RoutePlan {
 }
 
 const CANARY_CRATES: &[&str] = &[
+    "blaze-air", "blaze-regex-dfa",
     "blaze-ladder", "blaze-typeck", "blaze-borrow", "blaze-lir", "blaze-emit", "blaze-build",
     "blaze-zir", "blaze-scope", "blaze-ty", "blaze-solve", "blaze-consteval", "blaze-own",
 ];
@@ -679,7 +680,14 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
 
 impl RoutePlan {
     fn groups(&self) -> impl Iterator<Item = &[OracleStep]> {
-        self.steps.chunk_by(|a, b| a.parallel_group == b.parallel_group)
+        let mut remaining = self.steps.as_slice();
+        std::iter::from_fn(move || {
+            let group = remaining.first()?.parallel_group;
+            let len = remaining.iter().take_while(|step| step.parallel_group == group).count();
+            let (batch, rest) = remaining.split_at(len);
+            remaining = rest;
+            Some(batch)
+        })
     }
 
     fn shown(&self, base: &str) -> String {
@@ -909,6 +917,8 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
 fn selftest_route() -> Result<(), String> {
     let cases = [
         ("blaze-own", "lib.rs", true),
+        ("blaze-air", "record.rs", true),
+        ("blaze-regex-dfa", "lib.rs", true),
         ("blaze-lir", "simplify.rs", true),
         ("blaze-emit", "arm64.rs", true),
         ("blaze-borrow", "lib.rs", true),

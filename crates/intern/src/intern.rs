@@ -83,7 +83,7 @@ impl<T: Internable> Eq for Interned<T> {}
 impl<T: Internable> Hash for Interned<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_usize(ptr::from_ref(self.ptr).addr())
+        ptr::from_ref(self.ptr).hash(state)
     }
 }
 
@@ -159,7 +159,7 @@ impl<T> Copy for InternedRef<'_, T> {}
 impl<T: Hash> Hash for InternedRef<'_, T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_usize(self.ptr.as_ptr().addr());
+        self.ptr.as_ptr().hash(state);
     }
 }
 
@@ -400,7 +400,7 @@ mod tests {
             let first = *model.entry(bytes).or_insert(ptr::from_ref(&*handle));
             assert!(ptr::eq(first, &*handle), "one handle a value");
         }
-        let mut addresses: Vec<_> = model.values().map(|&at| at.addr()).collect();
+        let mut addresses: Vec<_> = model.values().map(|&at| at as usize).collect();
         addresses.sort_unstable();
         addresses.dedup();
         assert_eq!(addresses.len(), model.len(), "a handle of its own for each value");

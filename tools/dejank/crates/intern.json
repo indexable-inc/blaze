@@ -96,6 +96,20 @@
         "crates/intern/src/lib.rs",
         "crates/intern/src/space.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H278",
+      "severity": "P2",
+      "summary": "Remove raw pointer addr calls from interning and its fixtures.",
+      "mechanism": "Hash thin pointers directly, compare pointer identities in the model and use integer addresses for alignment and offset arithmetic.",
+      "files": [
+        "crates/intern/src/arena.rs",
+        "crates/intern/src/intern.rs",
+        "crates/intern/src/intern_slice.rs",
+        "crates/intern/src/space.rs",
+        "crates/intern/src/typed.rs"
+      ]
     }
   ],
   "open": [],
@@ -110,6 +124,7 @@
     "Static review found no remaining P0 or P1 issue in this pair.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility.",
-    "H241 reviewed workspace signatures and found no API drift."
+    "H241 reviewed workspace signatures and found no API drift.",
+    "H278 source review, 13 files. No workspace API mismatch. Removed 18 raw pointer addr calls and two calls to the local address helper."
   ]
 }

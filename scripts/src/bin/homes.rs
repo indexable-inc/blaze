@@ -1081,13 +1081,15 @@ fn visit_sources(root: &Path, tops: &[&str], mut visit: impl FnMut(&str, &str)) 
 /// (AGENTS.md rule 30, Wave 3 Lane D1).
 const CODE_POOL_WORKER_HOME: &str = "crates/blaze-cli/src/code_pool/worker.rs";
 const BLAZE_CLI_SRC: &str = "crates/blaze-cli/src";
-const MAKER_CONSTRUCTORS: [&str; 2] = ["Maker::of_start", "Maker::of_roots"];
+const MAKER_CONSTRUCTORS: [&str; 4] = [
+    "Maker::of_start", "Maker::of_roots", "Maker::of_start_with_world", "Maker::of_roots_with_world",
+];
 
 /// A violation of the 1-site `Maker::of_start` / `Maker::of_roots` invariant in `blaze-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MakerSiteProblem {
     MissingHomeSite,
-    /// A `Maker::of_start` or `Maker::of_roots` call outside [`CODE_POOL_WORKER_HOME`].
+    /// A Maker constructor, with or without a world, outside [`CODE_POOL_WORKER_HOME`].
     OutsideHome { file: String, line: usize, ctor: &'static str },
     /// More than one `Maker::of_start` / `Maker::of_roots` call inside [`CODE_POOL_WORKER_HOME`].
     MultipleInHome { file: String, line: usize, first_line: usize, ctor: &'static str },
@@ -1286,6 +1288,11 @@ fn maker_site_problems_in_source(rel_path: &str, text: &str) -> Vec<MakerSitePro
     let mut hits: Vec<(usize, &'static str)> = Vec::new();
     visit_rust_code_segments(text, |start_line, seg| {
         for ctor in MAKER_CONSTRUCTORS {
+            // Framed and live worlds have separate arms in the worker. Count only the
+            // no-world constructor there, but enforce the single home for every arm.
+            if rel_path == CODE_POOL_WORKER_HOME && ctor.ends_with("_with_world") {
+                continue;
+            }
             let mut from = 0usize;
             while let Some(rel_idx) = seg[from..].find(ctor) {
                 let at = from + rel_idx;
@@ -1629,6 +1636,12 @@ fn selftest() {
         "comments, strings, and unrelated identifiers have zero false positives for maker-sites gate",
     );
     let one_in_home = "fn build() { let _ = Maker::of_start(a, b); }\n";
+    let with_world = "Maker::of_start_with_world(a); Maker::of_roots_with_world(b);";
+    expect(
+        maker_site_problems_in_source("crates/blaze-cli/src/rogue.rs", with_world).len() == 2
+            && maker_site_problems_in_source(CODE_POOL_WORKER_HOME, &format!("{one_in_home}{with_world}")).is_empty(),
+        "world constructors must stay in the worker alongside its plain constructor",
+    );
     expect(
         maker_site_problems_in_source(CODE_POOL_WORKER_HOME, one_in_home).is_empty(),
         "single Maker::of_start inside code_pool/worker.rs is allowed",

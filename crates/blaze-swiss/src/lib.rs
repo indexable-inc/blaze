@@ -1250,7 +1250,7 @@ mod tests {
         assert!(levels > 5);
         for table in index.tables[..levels].iter().filter_map(Once::get) {
             for group in table.groups.iter() {
-                let at = std::ptr::from_ref(group).addr();
+                let at = std::ptr::from_ref(group) as usize;
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
         }

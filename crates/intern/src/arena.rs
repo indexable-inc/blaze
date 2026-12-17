@@ -469,13 +469,13 @@ mod model {
             }
         };
         assert_eq!(read(at), value, "an interned value is read whole");
-        (at.as_ptr().addr(), new)
+        (at.as_ptr() as usize, new)
     }
 
     fn find(store: &Store, value: u64) -> Option<usize> {
         let at = store.find(HASH, |at| read(at) == value)?;
         assert_eq!(read(at), value, "a found value is read whole");
-        Some(at.as_ptr().addr())
+        Some(at.as_ptr() as usize)
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -771,7 +771,7 @@ mod tests {
                                 let value = rng.below(5_000);
                                 let at = intern(store, value % 211, value);
                                 assert_eq!(read(at), value);
-                                (value, at.as_ptr().addr())
+                                (value, at.as_ptr() as usize)
                             })
                             .collect::<Vec<_>>()
                     })
@@ -803,14 +803,14 @@ mod tests {
             let align = 1 << (i % 8);
             let size = (i * 7) % 300;
             let at = bump.alloc(Layout::from_size_align(size, align).unwrap());
-            assert_eq!(at.as_ptr().addr() % align, 0);
-            taken.push((at.as_ptr().addr(), size.max(1)));
+            assert_eq!(at.as_ptr() as usize % align, 0);
+            taken.push((at.as_ptr() as usize, size.max(1)));
         }
         let large = bump.alloc(Layout::from_size_align(1 << 20, 8).unwrap());
-        taken.push((large.as_ptr().addr(), 1 << 20));
+        taken.push((large.as_ptr() as usize, 1 << 20));
         let over_aligned = bump.alloc(Layout::from_size_align(8, 4096).unwrap());
-        assert_eq!(over_aligned.as_ptr().addr() % 4096, 0);
-        taken.push((over_aligned.as_ptr().addr(), 8));
+        assert_eq!(over_aligned.as_ptr() as usize % 4096, 0);
+        taken.push((over_aligned.as_ptr() as usize, 8));
         taken.sort_unstable();
         for pair in taken.windows(2) {
             assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?}");

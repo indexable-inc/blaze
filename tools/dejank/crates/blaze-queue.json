@@ -86,6 +86,7 @@
     "SpinWait bounds individual publication and admission waits. CAS contention has no per-thread fairness guarantee. No further P0 or P1 defect was confirmed.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean.",
-    "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads."
+    "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads.",
+    "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed."
   ]
 }

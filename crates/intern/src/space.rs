@@ -103,7 +103,7 @@ fn space() -> &'static Space {
 #[track_caller]
 pub(crate) fn claim_offset(layout: Layout) -> usize {
     let space = space();
-    let base = space.region.base().as_ptr().addr();
+    let base = space.region.base().as_ptr() as usize;
     let Some((at, end)) = space.cursor.try_claim(base, layout) else {
         capacity_exhausted(format_args!("{layout:?} exceeds remaining space in {RESERVED} bytes"));
     };
@@ -371,7 +371,7 @@ mod tests {
                                 let size = (n * 37 + worker) % 5_000;
                                 let align = 1 << ((n + worker) % 13);
                                 let at = claim(Layout::from_size_align(size, align).unwrap());
-                                assert_eq!(at.as_ptr().addr() % align.max(LINE), 0);
+                                assert_eq!(at.as_ptr() as usize % align.max(LINE), 0);
                                 // SAFETY: This claim owns size.max(1) initialized zero bytes
                                 // exclusively, even for a zero-sized layout.
                                 let bytes = unsafe {
@@ -379,7 +379,7 @@ mod tests {
                                 };
                                 assert!(bytes.iter().all(|&byte| byte == 0), "fresh space is zero");
                                 bytes.fill(0xa5);
-                                (at.as_ptr().addr(), size.max(1))
+                                (at.as_ptr() as usize, size.max(1))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -398,8 +398,8 @@ mod tests {
     #[test]
     fn offsets_are_addresses() {
         let offset = claim_offset(Layout::from_size_align(300, 8).unwrap());
-        let base = at(offset).as_ptr().addr();
-        assert_eq!(at(offset + 17).as_ptr().addr(), base + 17);
+        let base = at(offset).as_ptr() as usize;
+        assert_eq!(at(offset + 17).as_ptr() as usize, base + 17);
         assert_eq!(base % LINE, 0);
     }
 

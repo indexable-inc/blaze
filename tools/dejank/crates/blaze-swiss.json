@@ -44,6 +44,16 @@
       "files": [
         "crates/blaze-swiss/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H278",
+      "severity": "P2",
+      "summary": "Remove the raw pointer addr call in the group layout fixture.",
+      "mechanism": "Use the group pointer as a byte address for both cache-line calculations.",
+      "files": [
+        "crates/blaze-swiss/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +68,7 @@
     "Static review found no remaining P0 or P1 issue in this pair.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility.",
-    "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps."
+    "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps.",
+    "H278 source review, 2 files. Integer, allocator and simulation APIs match. Replaced one raw pointer addr call in the cache-line assertion."
   ]
 }
