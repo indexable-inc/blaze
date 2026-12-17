@@ -162,9 +162,9 @@ impl ZirFile {
     pub fn item_lca(&self, left: u32, right: u32) -> Option<u32> { self.item_bp_tree().lca(left, right) }
 
     pub fn view(&self) -> ZirView<'_> {
-        let tree = self.item_bp_bytes.get(4..8).map(|count| {
-            let nodes = u32::from_le_bytes(count.try_into().expect("BPT1 node count"));
-            BpTreeView::from_built(&self.item_bp_bytes, nodes)
+        let tree = self.item_bp_bytes.get(4..8).and_then(|count| {
+            let nodes = u32::from_le_bytes(count.try_into().ok()?);
+            Some(BpTreeView::from_built(&self.item_bp_bytes, nodes))
         });
         ZirView {
             tags: &self.tags, flags: &self.flags, data: &self.data, extra: &self.extra,
@@ -229,7 +229,7 @@ impl<'a> ZirView<'a> {
     /// BPT1 preorder IDs index the item directory directly. Roots have no parent
     /// and the LCA of nodes in different roots is absent.
     pub fn item_bp_tree(&self) -> BpTreeView<'a> {
-        self.item_topology.expect("ZIR topology checked at publication")
+        self.item_topology.unwrap_or_else(BpTreeView::empty)
     }
 
     /// Admission proves the parent column agrees with BPT1, so direct queries
@@ -269,7 +269,8 @@ impl<'a> ZirView<'a> {
         if root.magic != MAGIC { return Err(ZirRecordError::Invalid("BZZIR01 magic")); }
         if root.settings & !(0xff03 | RENDERED_EXPANSION | VERIFICATION) != 0 { return Err(ZirRecordError::Invalid("unknown settings")); }
         let edition = Edition::from_u32(root.settings & 3);
-        let extensions = Extensions::from_bits((root.settings >> 8) as u8)
+        let [_, extension_bits, _, _] = root.settings.to_le_bytes();
+        let extensions = Extensions::from_bits(extension_bits)
             .ok_or(ZirRecordError::Invalid("unknown syntax extension"))?;
         let mut cursor = blaze_format::HEADER_LEN;
         let view = Self {
@@ -327,13 +328,15 @@ impl<'a> ZirView<'a> {
     /// `index` is a ZirInst, not an index into raw_tokens. Structural rows return "".
     /// Composite punctuation (such as `->`) returns its complete original lexeme.
     pub fn token_text(self, index: usize) -> &'a str {
-        if self.flags[index] & inst_flags::TOKEN == 0 { return ""; }
-        let tokens = self.inst_tokens[index];
-        let lo = self.token_ranges[tokens.start as usize].start;
-        let hi = self.token_ranges[(tokens.end - 1) as usize].end;
-        self.text(RangeU32 { start: lo, end: hi })
+        if self.flags.get(index).is_none_or(|&flags| flags & inst_flags::TOKEN == 0) { return ""; }
+        let Some(tokens) = self.inst_tokens.get(index) else { return "" };
+        let Some(ranges) = self.token_ranges.get(tokens.as_range()) else { return "" };
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return "" };
+        self.text(RangeU32 { start: first.start, end: last.end })
     }
-    pub fn raw_token_text(self, index: usize) -> &'a str { self.text(self.token_ranges[index]) }
+    pub fn raw_token_text(self, index: usize) -> &'a str {
+        self.token_ranges.get(index).map_or("", |&range| self.text(range))
+    }
     /// Full file-relative byte range, starting at the item's first significant token.
     pub fn item_source_range(self, item: usize) -> Option<RangeU32> {
         let start = *self.item_file_starts.get(item)?;
@@ -341,7 +344,7 @@ impl<'a> ZirView<'a> {
         let end = if tokens.is_empty() {
             start
         } else {
-            self.token_ranges.get((tokens.end - 1) as usize)?.end
+            self.token_ranges.get(tokens.as_range())?.last()?.end
         };
         Some(RangeU32 { start, end })
     }
@@ -353,15 +356,19 @@ impl<'a> ZirView<'a> {
     }
 
     pub fn item_name_text(self, index: usize) -> &'a str {
-        let p = self.item_name[index] as usize;
-        self.text(RangeU32 { start: self.extra[p], end: self.extra[p] + self.extra[p + 1] })
+        let Some(&p) = self.item_name.get(index) else { return "" };
+        let Some(&[start, len, ..]) = self.extra.get(p as usize..) else { return "" };
+        let Some(end) = start.checked_add(len) else { return "" };
+        self.text(RangeU32 { start, end })
     }
-    pub fn item_metadata(self, item: usize) -> ItemMetadata { self.item_metadata[item] }
+    pub fn item_metadata(self, item: usize) -> ItemMetadata {
+        self.item_metadata.get(item).copied().unwrap_or_default()
+    }
     pub fn item_sig_hash_typed(self, item: usize) -> ItemSigHash {
-        ItemSigHash(self.item_sig_hash[item])
+        self.item_sig_hash.get(item).copied().map(ItemSigHash).unwrap_or_default()
     }
     pub fn item_body_hash_typed(self, item: usize) -> ItemBodyHash {
-        ItemBodyHash(self.item_body_hash[item])
+        self.item_body_hash.get(item).copied().map(ItemBodyHash).unwrap_or_default()
     }
     pub fn item_exports_body(self, item: usize) -> bool {
         crate::fingerprint::item_exports_body(self, item)
@@ -374,41 +381,43 @@ impl<'a> ZirView<'a> {
     }
     pub fn span_map(self) -> SpanMapView<'a> { SpanMapView::from_view(self) }
     fn text(self, range: RangeU32) -> &'a str {
-        core::str::from_utf8(&self.strings[range.as_range()]).expect("ZIR UTF-8 checked at publication")
+        self.strings.get(range.as_range()).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
     pub fn item_span(self, inst: ZirInst) -> ItemSpan {
-        let i = inst.0 as usize;
-        let lo = self.inst_span_delta[2 * i];
-        let len = self.inst_span_delta[2 * i + 1];
+        let pair = (inst.0 as usize).checked_mul(2).and_then(|i| self.inst_span_delta.get(i..));
+        let Some(&[lo, len, ..]) = pair else { return ItemSpan::default() };
         if lo != u16::MAX {
-            ItemSpan { lo: lo as u32, hi: lo as u32 + len as u32 }
+            ItemSpan { lo: u32::from(lo), hi: u32::from(lo) + u32::from(len) }
         } else {
-            let overflow = self.span_overflow_inst.binary_search(&inst.0).expect("ZIR overflow checked");
-            self.span_overflow[overflow]
+            self.span_overflow_inst.binary_search(&inst.0).ok()
+                .and_then(|i| self.span_overflow.get(i)).copied().unwrap_or_default()
         }
     }
     pub fn file_span(self, inst: ZirInst) -> ItemSpan {
         let relative = self.item_span(inst);
-        let item = self.inst_item[inst.0 as usize];
-        let base = if item == NONE { 0 } else { self.item_file_starts[item as usize] };
-        ItemSpan { lo: base + relative.lo, hi: base + relative.hi }
+        let Some(&item) = self.inst_item.get(inst.0 as usize) else { return ItemSpan::default() };
+        let base = if item == NONE { 0 } else {
+            let Some(&start) = self.item_file_starts.get(item as usize) else { return ItemSpan::default() };
+            start
+        };
+        let Some(hi) = base.checked_add(relative.hi) else { return ItemSpan::default() };
+        ItemSpan { lo: base.saturating_add(relative.lo), hi }
     }
     /// 1-based source line and byte column, materialized only for presentation.
     pub fn line_column(self, byte: u32) -> (u32, u32) {
-        assert!(byte <= self.source_len);
-        let line = self.line_starts.partition_point(|&start| start <= byte).saturating_sub(1);
-        (line as u32 + 1, byte - self.line_starts[line] + 1)
+        self.span_map().line_column(byte)
     }
     pub fn macro_call(self, inst: ZirInst) -> Option<MacroCallExtra> {
         let i = inst.0 as usize;
         if self.tags.get(i).copied()? != ZirTag::MacroCall as u8 { return None; }
-        MacroCallExtra::decode(self.extra.get(self.data[i] as u32 as usize..)?)
+        let start = usize::try_from(*self.data.get(i)? & 0xffff_ffff).ok()?;
+        MacroCallExtra::decode(self.extra.get(start..)?)
     }
 
     pub(crate) fn macro_events(self, inst: usize) -> Option<&'a [u32]> {
         let data = *self.data.get(inst)?;
-        let start = (data as u32 as usize).checked_add(MacroCallExtra::WORDS)?;
-        let end = start.checked_add((data >> 32) as usize)?;
+        let start = usize::try_from(data & 0xffff_ffff).ok()?.checked_add(MacroCallExtra::WORDS)?;
+        let end = start.checked_add(usize::try_from(data >> 32).ok()?)?;
         self.extra.get(start..end)
     }
 
@@ -418,7 +427,7 @@ impl<'a> ZirView<'a> {
             return None;
         }
         if self.token_inputs.is_empty() {
-            return Some(RangeU32 { start: token, end: token + 1 });
+            return Some(RangeU32 { start: token, end: token.checked_add(1)? });
         }
         self.token_inputs.get(token as usize).copied()
     }
@@ -429,17 +438,17 @@ impl<'a> ZirView<'a> {
 
     /// The parser token's effective context. On a lifetime it comes from the name.
     pub fn token_context(self, token: u32) -> Option<Ctx> {
-        self.input_token_context(self.token_input(token)?.end - 1)
+        self.input_token_context(self.token_input(token)?.end.checked_sub(1)?)
     }
 
     /// Expansion origins covered by the instruction, including invisible delimiters
     /// between its original tokens.
     pub fn inst_origins(self, inst: ZirInst) -> &'a [Origin] {
         let Some(tokens) = self.inst_tokens.get(inst.0 as usize) else { return &[] };
-        if tokens.is_empty() { return &[]; }
+        if tokens.start >= tokens.end { return &[]; }
         match (self.token_input(tokens.start), self.token_input(tokens.end - 1)) {
-            (Some(first), Some(last)) => &self.origin_map[first.start as usize..last.end as usize],
-            (None, _) | (Some(_), None) => &[],
+            (Some(first), Some(last)) => self.origin_map.get(first.start as usize..last.end as usize).unwrap_or_default(),
+            (None, Some(_)) | (None, None) | (Some(_), None) => &[],
         }
     }
 
@@ -447,11 +456,17 @@ impl<'a> ZirView<'a> {
     /// Once this succeeds traversal uses slices directly without repeating checks.
     pub fn validate(self) -> Result<(), ZirRecordError> {
         let bad = |what| ZirRecordError::Invalid(what);
+        macro_rules! at {
+            ($column:ident, $index:expr) => {
+                *self.$column.get($index).ok_or(bad(stringify!($column)))?
+            };
+        }
         let n = self.tags.len();
         if [self.flags.len(), self.data.len(), self.inst_item.len(), self.inst_tokens.len()].iter().any(|&v| v != n)
             || self.inst_span_delta.len() != n.checked_mul(2).ok_or(bad("instruction count overflow"))? {
             return Err(bad("unequal instruction columns"));
         }
+        u32::try_from(n).map_err(|_| bad("instruction count"))?;
         let m = self.item_kind.len();
         let topology = self.item_topology.ok_or(bad("missing BPT1 topology"))?;
         if self.file_items().map_or(0, |file| file.len()) != self.surface_names.len() {
@@ -464,8 +479,7 @@ impl<'a> ZirView<'a> {
             return Err(bad("unequal item columns"));
         }
         let text = core::str::from_utf8(self.strings).map_err(|_| bad("string pool UTF-8"))?;
-        if !text.is_char_boundary(self.source_len as usize) { return Err(bad("source length")); }
-        let source = &text[..self.source_len as usize];
+        let source = text.get(..self.source_len as usize).ok_or(bad("source length"))?;
         if let Some(file) = self.file_items() {
             if file.file() != blaze_ids::ContentId::of(crate::FILE_ITEMS_DOMAIN, source.as_bytes()) {
                 return Err(bad("surface source digest"));
@@ -498,13 +512,10 @@ impl<'a> ZirView<'a> {
         let mut previous_end = 0;
         for (&word, &range) in self.raw_tokens.iter().zip(self.token_ranges) {
             // word_kind asserts its input is a valid SyntaxKind. Refuse before calling it.
-            // Tokens::new owns validation of packed parser words, including contextual kinds;
-            // use token_word's public checked decoder for untrusted record words below.
             if !valid_text(range) || range.start < previous_end || range.is_empty() || range.end > self.source_len {
                 return Err(bad("raw token source range"));
             }
-            if parser::token_word(word).is_err()
-                || matches!(parser::word_kind(word), K::EOF | K::__LAST)
+            if !crate::body::valid_word(word)
                 || parser::word_kind(word).is_trivia()
             {
                 return Err(bad("packed parser token word"));
@@ -514,12 +525,12 @@ impl<'a> ZirView<'a> {
         let mut lines = self.line_starts.iter().copied();
         if lines.next() != Some(0) { return Err(bad("line table")); }
         blaze_memchr::simd::try_for_each_newline(source.as_bytes(), |newline| {
-            if lines.next() != Some((newline + 1) as u32) { return Err(bad("line table")); }
+            if lines.next() != Some(u32::try_from(newline + 1).map_err(|_| bad("line offset"))?) { return Err(bad("line table")); }
             Ok(())
         })?;
         if lines.next().is_some() { return Err(bad("line table")); }
         if self.span_overflow_inst.len() != self.span_overflow.len() ||
-            self.span_overflow_inst.windows(2).any(|p| p[0] >= p[1]) {
+            self.span_overflow_inst.windows(2).any(|p| matches!(p, [a, b] if a >= b)) {
             return Err(bad("span overflow ordering"));
         }
         // The checked prefix of item_parent is a linked stack. Each open pushes
@@ -528,8 +539,8 @@ impl<'a> ZirView<'a> {
         let mut top = NONE;
         for (i, &kind) in self.item_kind.iter().enumerate() {
             let kind = ItemKind::from_byte(kind).ok_or(bad("item kind"))?;
-            if self.item_flags[i] & !item_flags::ALL != 0 { return Err(bad("unknown item flags")); }
-            let metadata = self.item_metadata[i];
+            if at!(item_flags, i) & !item_flags::ALL != 0 { return Err(bad("unknown item flags")); }
+            let metadata = at!(item_metadata, i);
             if metadata.repr.flags & !repr_flags::ALL != 0 { return Err(bad("unknown item repr flags")); }
             if metadata.blaze & !blaze_flags::ALL != 0 { return Err(bad("unknown item blaze flags")); }
             if metadata.repr.align != 0 && !metadata.repr.align.is_power_of_two() {
@@ -540,62 +551,64 @@ impl<'a> ZirView<'a> {
             }
             while !topology.is_open_at(bit) {
                 if top == NONE { return Err(bad("BPT1 parent disagrees with item directory")); }
-                top = self.item_parent[top as usize];
+                top = at!(item_parent, top as usize);
                 bit += 1;
             }
-            if top != self.item_parent[i] {
+            if top != at!(item_parent, i) {
                 return Err(bad("BPT1 parent disagrees with item directory"));
             }
-            top = i as u32;
+            top = u32::try_from(i).map_err(|_| bad("item index"))?;
             bit += 1;
-            let signature = self.item_sig_range[i];
-            let body = self.item_body_range[i];
+            let signature = at!(item_sig_range, i);
+            let body = at!(item_body_range, i);
             if !valid_range(signature, n) || signature.is_empty() || !valid_range(body, n) || signature.end != body.start {
                 return Err(bad("item instruction ranges"));
             }
-            if self.item_flags[i] & item_flags::LAZY_BODY != 0
-                && (kind != ItemKind::Fn || body.is_empty() || self.tags[body.start as usize] != ZirTag::LazyBody as u8)
+            if at!(item_flags, i) & item_flags::LAZY_BODY != 0
+                && (kind != ItemKind::Fn || body.is_empty() || at!(tags, body.start as usize) != ZirTag::LazyBody as u8)
             {
                 return Err(bad("deferred function body"));
             }
             let root = signature.start as usize;
-            let sig_tokens = self.item_sig_tokens[i];
-            let tokens = self.item_tokens[i];
+            let sig_tokens = at!(item_sig_tokens, i);
+            let tokens = at!(item_tokens, i);
             if !valid_range(sig_tokens, self.raw_tokens.len()) || !valid_range(tokens, self.raw_tokens.len())
                 || sig_tokens.start != tokens.start || sig_tokens.end > tokens.end
             {
                 return Err(bad("item token ranges"));
             }
             let file_start = self.token_ranges.get(tokens.start as usize).map_or(self.source_len, |r| r.start);
-            if self.item_file_starts[i] != file_start {
+            if at!(item_file_starts, i) != file_start {
                 return Err(bad("item file start"));
             }
-            if self.inst_item[root] != i as u32 || self.inst_tokens[root] != tokens {
+            if at!(inst_item, root) != top || at!(inst_tokens, root) != tokens {
                 return Err(bad("item root references"));
             }
-            let body_start = if body.is_empty() { tokens.end } else { self.inst_tokens[body.start as usize].start };
+            let body_start = if body.is_empty() { tokens.end } else { at!(inst_tokens, body.start as usize).start };
             if sig_tokens.end != body_start {
                 return Err(bad("item signature token boundary"));
             }
-            let (root_kind, size) = if self.tags[root] == ZirTag::MacroCall as u8 {
-                if self.macro_call(ZirInst(root as u32)).is_none_or(|call| call.place != MacroPlace::Item) {
+            let (root_kind, size) = if at!(tags, root) == ZirTag::MacroCall as u8 {
+                if self.macro_call(ZirInst(signature.start)).is_none_or(|call| call.place != MacroPlace::Item) {
                     return Err(bad("item macro root"));
                 }
                 (Some(ItemKind::MacroCall), 1)
             } else {
-                let syntax = self.data[root] as u16;
+                let data = at!(data, root);
+                let syntax = u16::try_from(data & 0xffff).map_err(|_| bad("item syntax kind"))?;
                 let root_kind = (syntax < K::__LAST as u16).then(|| K::from(syntax))
                     .and_then(|syntax| lower::item_kind(syntax, None));
-                (root_kind, (self.data[root] >> 32) as usize)
+                (root_kind, usize::try_from(data >> 32).map_err(|_| bad("item root size"))?)
             };
             let expected = if kind == ItemKind::TraitAlias { ItemKind::Trait } else { kind };
             if root_kind != Some(expected) || size == 0 || size > n - root || root + size < body.end as usize {
                 return Err(bad("item root extent"));
             }
-            let p = self.item_name[i] as usize;
+            let p = at!(item_name, i) as usize;
             let pair = self.extra.get(p..p.checked_add(2).ok_or(bad("item name pointer"))?).ok_or(bad("item name pointer"))?;
-            let end = pair[0].checked_add(pair[1]).ok_or(bad("item name length"))?;
-            if !valid_text(RangeU32 { start: pair[0], end }) { return Err(bad("item name UTF-8 range")); }
+            let &[start, len] = pair else { return Err(bad("item name pointer")) };
+            let end = start.checked_add(len).ok_or(bad("item name length"))?;
+            if !valid_text(RangeU32 { start, end }) { return Err(bad("item name UTF-8 range")); }
         }
         let mut overflow = 0;
         // Opaque macros and deferred bodies are emitted in source order. Each
@@ -603,22 +616,23 @@ impl<'a> ZirView<'a> {
         let mut macro_end = 0;
         let mut opaque_token_end = 0;
         for i in 0..n {
-            let tag = ZirTag::from_byte(self.tags[i]).ok_or(bad("instruction tag"))?;
-            if !valid_range(self.inst_tokens[i], self.raw_tokens.len()) { return Err(bad("instruction token range")); }
-            if (tag == ZirTag::Token && (self.flags[i] != inst_flags::TOKEN || self.inst_tokens[i].is_empty()))
-                || (tag != ZirTag::Token && self.flags[i] & inst_flags::TOKEN != 0)
+            let inst = u32::try_from(i).map_err(|_| bad("instruction index"))?;
+            let tag = ZirTag::from_byte(at!(tags, i)).ok_or(bad("instruction tag"))?;
+            if !valid_range(at!(inst_tokens, i), self.raw_tokens.len()) { return Err(bad("instruction token range")); }
+            if (tag == ZirTag::Token && (at!(flags, i) != inst_flags::TOKEN || at!(inst_tokens, i).is_empty()))
+                || (tag != ZirTag::Token && at!(flags, i) & inst_flags::TOKEN != 0)
             {
                 return Err(bad("token instruction"));
             }
-            let item = self.inst_item[i];
+            let item = at!(inst_item, i);
             if item != NONE && item as usize >= m { return Err(bad("instruction item")); }
-            let base = if item == NONE { 0 } else { self.item_file_starts[item as usize] };
-            let lo = self.inst_span_delta[i * 2]; let len = self.inst_span_delta[i * 2 + 1];
+            let base = if item == NONE { 0 } else { at!(item_file_starts, item as usize) };
+            let lo = at!(inst_span_delta, i * 2); let len = at!(inst_span_delta, i * 2 + 1);
             let span = if lo == u16::MAX {
-                if len != u16::MAX || self.span_overflow_inst.get(overflow) != Some(&(i as u32)) {
+                if len != u16::MAX || self.span_overflow_inst.get(overflow) != Some(&inst) {
                     return Err(bad("missing span overflow"));
                 }
-                let span = self.span_overflow[overflow]; overflow += 1; span
+                let span = at!(span_overflow, overflow); overflow += 1; span
             } else {
                 if len == u16::MAX { return Err(bad("invalid compact span")); }
                 ItemSpan { lo: lo as u32, hi: lo as u32 + len as u32 }
@@ -627,40 +641,40 @@ impl<'a> ZirView<'a> {
                 return Err(bad("item relative span"));
             }
             if tag == ZirTag::MacroCall {
-                let call = self.macro_call(ZirInst(i as u32)).ok_or(bad("macro payload"))?;
-                let tokens = self.inst_tokens[i];
+                let call = self.macro_call(ZirInst(inst)).ok_or(bad("macro payload"))?;
+                let tokens = at!(inst_tokens, i);
                 if tokens.start < opaque_token_end || call.path_inst.0 as usize != i
                     || call.delim > 3 || call.tok_start < tokens.start
                     || call.tok_start.checked_add(call.tok_len).is_none_or(|end| end > tokens.end)
                     || (call.hygiene_ctx != NONE && call.hygiene_ctx as usize >= self.hygiene.len()) {
                     return Err(bad("macro payload references"));
                 }
-                let start = self.data[i] as u32 as usize;
+                let start = usize::try_from(at!(data, i) & 0xffff_ffff).map_err(|_| bad("macro offset"))?;
                 let events = self.macro_events(i).ok_or(bad("macro parser events"))?;
-                if start < macro_end || !opaque::valid(events, &self.raw_tokens[tokens.as_range()]) {
+                if start < macro_end || !opaque::valid(events, self.raw_tokens.get(tokens.as_range()).ok_or(bad("instruction tokens"))?) {
                     return Err(bad("macro parser events"));
                 }
                 // macro_events checked both additions against the extra column.
                 macro_end = start + MacroCallExtra::WORDS + events.len();
                 opaque_token_end = tokens.end;
             } else if tag != ZirTag::Token {
-                let size = (self.data[i] >> 32) as usize;
+                let size = usize::try_from(at!(data, i) >> 32).map_err(|_| bad("structural subtree size"))?;
                 if size == 0 || size > n - i { return Err(bad("structural subtree size")); }
                 if tag == ZirTag::LazyBody {
-                    let tokens = self.inst_tokens[i];
+                    let tokens = at!(inst_tokens, i);
                     if tokens.start < opaque_token_end || tokens.len() < 2 || size - 1 != tokens.len() as usize
-                        || self.data[i] as u32 != K::BLOCK_EXPR as u32
-                        || !is_block(&self.raw_tokens[tokens.as_range()])
-                        || item == NONE || self.item_kind[item as usize] != ItemKind::Fn as u8
-                        || self.item_flags[item as usize] & item_flags::LAZY_BODY == 0
-                        || self.item_body_range[item as usize] != (RangeU32 { start: i as u32, end: (i + size) as u32 })
+                        || (at!(data, i) & 0xffff_ffff) != K::BLOCK_EXPR as u64
+                        || !is_block(self.raw_tokens.get(tokens.as_range()).ok_or(bad("instruction tokens"))?)
+                        || item == NONE || at!(item_kind, item as usize) != ItemKind::Fn as u8
+                        || at!(item_flags, item as usize) & item_flags::LAZY_BODY == 0
+                        || at!(item_body_range, item as usize) != (RangeU32 { start: inst, end: u32::try_from(i + size).map_err(|_| bad("body end"))? })
                     {
                         return Err(bad("deferred function body"));
                     }
                     for (row, token) in (i + 1..i + size).zip(tokens.start..tokens.end) {
-                        if self.tags[row] != ZirTag::Token as u8 || self.inst_item[row] != item
-                            || self.inst_tokens[row] != (RangeU32 { start: token, end: token + 1 })
-                            || self.data[row] != parser::word_kind(self.raw_tokens[token as usize]) as u64
+                        if at!(tags, row) != ZirTag::Token as u8 || at!(inst_item, row) != item
+                            || at!(inst_tokens, row) != (RangeU32 { start: token, end: token + 1 })
+                            || at!(data, row) != parser::word_kind(at!(raw_tokens, token as usize)) as u64
                         {
                             return Err(bad("deferred token row"));
                         }
@@ -669,23 +683,23 @@ impl<'a> ZirView<'a> {
                 }
             }
             if tag != ZirTag::MacroCall {
-                let data = self.data[i];
-                if data as u16 >= K::__LAST as u16 { return Err(bad("instruction syntax kind")); }
+                let data = at!(data, i);
+                if (data & 0xffff) >= K::__LAST as u64 { return Err(bad("instruction syntax kind")); }
                 let flags = data & 0xffff_0000;
                 if tag == ZirTag::Token {
-                    let tokens = self.inst_tokens[i];
+                    let tokens = at!(inst_tokens, i);
                     if data >> 32 != 0
                         || data & opaque::FLOAT_SPLIT == 0 && flags != 0
                         || data & opaque::FLOAT_SPLIT != 0 && (flags & !(opaque::FLOAT_SPLIT | opaque::ENDS_IN_DOT) != 0
-                            || tokens.len() != 1 || data as u16 != K::FLOAT_NUMBER as u16
-                            || parser::word_kind(self.raw_tokens[tokens.start as usize]) != K::FLOAT_NUMBER
+                            || tokens.len() != 1 || (data & 0xffff) != K::FLOAT_NUMBER as u64
+                            || parser::word_kind(at!(raw_tokens, tokens.start as usize)) != K::FLOAT_NUMBER
                             || (data & opaque::ENDS_IN_DOT != 0)
-                                != (self.raw_tokens[tokens.start as usize] & parser::JOINT == 0))
+                                != (at!(raw_tokens, tokens.start as usize) & parser::JOINT == 0))
                     {
                         return Err(bad("token parser event"));
                     }
                 } else if flags != 0 && (tag != ZirTag::Syntax || flags != opaque::PARSE_ERROR
-                    || data as u16 != K::ERROR as u16 || data >> 32 != 1 || !self.inst_tokens[i].is_empty())
+                    || (data & 0xffff) != K::ERROR as u64 || data >> 32 != 1 || !at!(inst_tokens, i).is_empty())
                 {
                     return Err(bad("parse error event"));
                 }
@@ -716,7 +730,7 @@ impl<'a> ZirView<'a> {
                     || (kind == K::IDENT && self.raw_token_text(index) == "$crate"));
                 let signed_literal = index > 0 && *range == previous && range.len() == 1
                     && matches!(kind, K::INT_NUMBER | K::FLOAT_NUMBER)
-                    && parser::word_kind(self.raw_tokens[index - 1]) == K::MINUS
+                    && parser::word_kind(at!(raw_tokens, index - 1)) == K::MINUS
                     && self.raw_token_text(index - 1) == "-";
                 signed_literal || (range.start >= previous.end && (range.len() == 1 || pair))
             };
@@ -739,8 +753,8 @@ impl<'a> ZirView<'a> {
             if !self.token_input(hole.token).is_some_and(|input| input.len() == 1)
                 || !crate::expand::is_location_placeholder(
                     kind,
-                    self.raw_tokens[hole.token as usize],
-                    &self.strings[self.token_ranges[hole.token as usize].as_range()],
+                    at!(raw_tokens, hole.token as usize),
+                    self.strings.get(at!(token_ranges, hole.token as usize).as_range()).ok_or(bad("hole text"))?,
                 )
             {
                 return Err(bad("location hole"));
@@ -771,51 +785,59 @@ fn is_block(words: &[u32]) -> bool {
 
 // Plan all references before extending the writer. Persist::write is infallible,
 // so an unrepresentable record must fail before copying any of its columns.
-fn plan_column<T>(end: &mut u64, values: &[T], alignment: usize) -> u64 {
+fn plan_column<T>(end: &mut u64, values: &[T], alignment: usize) -> Option<u64> {
     let alignment = alignment.max(core::mem::align_of::<T>());
-    let start = (*end).checked_next_multiple_of(alignment as u64)
-        .expect("ZIR column alignment overflow");
-    *end = start.checked_add(core::mem::size_of_val(values) as u64)
-        .expect("ZIR column extent overflow");
-    start
+    let start = (*end).checked_next_multiple_of(alignment as u64)?;
+    *end = start.checked_add(core::mem::size_of_val(values) as u64)?;
+    Some(start)
 }
 
 fn column_ref<T>(
     root: u64, field_offset: usize, start: u64, len: usize,
 ) -> Result<Slice<T>, blaze_format::Unfit> {
-    let field_at = root.checked_add(field_offset as u64).expect("ZIR root field offset overflow");
+    let field_at = root.checked_add(field_offset as u64).ok_or(blaze_format::Unfit::Far {
+        field_at: u64::MAX, target_at: start, offset: "i32",
+    })?;
     Slice::between_as(field_at, start, len)
 }
 
 impl ZirFile {
     /// Write the flat columns to a fresh writer and return the root offset for `Writer::finish`.
     /// Use `blaze_format::to_bytes` to supply the schema and finish in one call.
-    /// Panics before writing if a column exceeds the i32 displacement or u32 count limit.
+    /// Persist cannot return errors. Emit a short, invalid root on wire overflow
+    /// so finish succeeds and admission always refuses the result.
     pub fn encode_flat_aligned<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
         // One column order for layout and emission. Embedded buffers have stricter
         // alignment than ordinary ZIR columns, including when they are empty.
         macro_rules! columns {
             ($($name:ident),+ $(,)?) => {{
-                let mut end = out.next::<u8>();
-                $(let $name = plan_column(&mut end, &self.$name, 8);)+
-                let surface_bytes = self.surface_bytes();
-                let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN);
-                let surface_names = plan_column(&mut end, &self.surface_names, 8);
-                let at = end.checked_next_multiple_of(8).expect("ZIR root alignment overflow");
-                let root = ZirRecord {
-                    magic: MAGIC,
-                    settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
-                        | if self.verification.is_enabled() { VERIFICATION } else { 0 }
-                        | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
-                    source_len: self.source_len,
-                    $($name: column_ref(at, offset_of!(ZirRecord, $name), $name, self.$name.len())
-                        .unwrap_or_else(|error| panic!("ZIR column {}: {}", stringify!($name), error)),)+
-                    surface_record: column_ref(at, offset_of!(ZirRecord, surface_record),
-                        surface_record, surface_bytes.len()).expect("ZIR surface_record exceeds wire limits"),
-                    surface_digest: self.surface_digest,
-                    surface_names: column_ref(at, offset_of!(ZirRecord, surface_names),
-                        surface_names, self.surface_names.len()).expect("ZIR surface_names exceeds wire limits"),
+                let plan = || -> Option<ZirRecord> {
+                    let mut end = out.next::<u8>();
+                    $(let $name = plan_column(&mut end, &self.$name, 8)?;)+
+                    let surface_bytes = self.surface_bytes();
+                    let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN)?;
+                    let surface_names = plan_column(&mut end, &self.surface_names, 8)?;
+                    let at = end.checked_next_multiple_of(8)?;
+                    let padded = at.checked_add(core::mem::size_of::<ZirRecord>() as u64)?
+                        .checked_next_multiple_of(blaze_format::ALIGN as u64)?;
+                    isize::try_from(padded).ok()?;
+                    Some(ZirRecord {
+                        magic: MAGIC,
+                        settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
+                            | if self.verification.is_enabled() { VERIFICATION } else { 0 }
+                            | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
+                        source_len: self.source_len,
+                        $($name: column_ref(at, offset_of!(ZirRecord, $name), $name, self.$name.len())
+                            .ok()?,)+
+                        surface_record: column_ref(at, offset_of!(ZirRecord, surface_record),
+                            surface_record, surface_bytes.len()).ok()?,
+                        surface_digest: self.surface_digest,
+                        surface_names: column_ref(at, offset_of!(ZirRecord, surface_names),
+                            surface_names, self.surface_names.len()).ok()?,
+                    })
                 };
+                let Some(root) = plan() else { return out.push(b"UNFITZIR") };
+                let surface_bytes = self.surface_bytes();
                 $(
                     out.pad(8);
                     out.push_slice(&self.$name);

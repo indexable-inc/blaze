@@ -56,7 +56,7 @@ pub fn synthesize_struct_slab(
         ZirFile::empty(edition, extensions),
         move |f: ZirFile| f.drop_with(alloc),
     );
-    file.line_starts.push(0);
+    file.line_starts.try_push(0).map_err(|_| ParseError::TooLarge)?;
 
     let fields = arena.synthesized_fields(entry);
     let field_count = u32::try_from(fields.len()).map_err(|_| ParseError::TooLarge)?;
@@ -72,7 +72,7 @@ pub fn synthesize_struct_slab(
         blaze: blaze_flags::REFLECT,
     };
     let struct_data = (K::STRUCT as u64) | ((total_insts as u64) << 32);
-    push_synth_inst(&mut file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0);
+    push_synth_inst(&mut file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0)?;
     push_synth_item(
         &mut file,
         ItemKind::Struct,
@@ -81,7 +81,7 @@ pub fn synthesize_struct_slab(
         struct_name_ptr,
         RangeU32 { start: 0, end: total_insts },
         entry.key.0,
-    );
+    )?;
 
     // Child fields (items 1..=field_count, instructions 1..=field_count).
     let mut ty_buf = LinearGuard::new(
@@ -97,12 +97,12 @@ pub fn synthesize_struct_slab(
         arena
             .format_type_name(field.ty, &mut ty_buf)
             .map_err(|_| ParseError::TooLarge)?;
-        let ty_spelling = core::str::from_utf8(ty_buf.as_slice()).unwrap_or("");
+        let ty_spelling = core::str::from_utf8(ty_buf.as_slice()).map_err(ParseError::Utf8)?;
         let fname = arena.str_at(field.name);
         let fname_ptr = push_zir_name_with_detail(&mut file, fname, ty_spelling)?;
         let fflags = if field.vis.is_pub() { inst_flags::PUBLIC } else { 0 };
         let fdata = (K::RECORD_FIELD as u64) | (1u64 << 32);
-        push_synth_inst(&mut file, ZirTag::Item, fflags, fdata, field_item);
+        push_synth_inst(&mut file, ZirTag::Item, fflags, fdata, field_item)?;
 
         let fhash = derive_child_hash(
             SYNTH_FIELD_HASH_DOMAIN,
@@ -117,14 +117,14 @@ pub fn synthesize_struct_slab(
             ItemMetadata::default(),
             0,
             fname_ptr,
-            RangeU32 { start: field_item, end: field_item + 1 },
+            RangeU32 { start: field_item, end: field_item.checked_add(1).ok_or(ParseError::TooLarge)? },
             fhash,
-        );
+        )?;
     }
 
     topology.close().map_err(|_| ParseError::BadExpansion("synthesized struct topology close"))?;
     let tree = topology.finish().map_err(|_| ParseError::BadExpansion("synthesized struct topology finish"))?;
-    file.item_bp_bytes.extend_from_slice(tree.as_bytes());
+    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(|_| ParseError::TooLarge)?;
 
     file.view()
         .validate()
@@ -146,7 +146,7 @@ pub fn expand_impl_for_to_slab(
         ZirFile::empty(edition, extensions),
         move |f: ZirFile| f.drop_with(alloc),
     );
-    file.line_starts.push(0);
+    file.line_starts.try_push(0).map_err(|_| ParseError::TooLarge)?;
 
     let items = expanded.items();
     let count = u32::try_from(items.len()).map_err(|_| ParseError::TooLarge)?;
@@ -157,7 +157,7 @@ pub fn expand_impl_for_to_slab(
 
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
     let impl_data = (K::IMPL as u64) | ((total_insts as u64) << 32);
-    push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0);
+    push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0)?;
     // The field expansion alone is shared by impls on different receivers.
     // Commit to the full receiver spelling, including its generic arguments.
     let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
@@ -174,7 +174,7 @@ pub fn expand_impl_for_to_slab(
         impl_name_ptr,
         RangeU32 { start: 0, end: total_insts },
         digest,
-    );
+    )?;
 
     for (idx, item) in items.iter().enumerate() {
         let child_idx = u32::try_from(idx + 1).map_err(|_| ParseError::TooLarge)?;
@@ -193,7 +193,7 @@ pub fn expand_impl_for_to_slab(
             flags |= inst_flags::PUBLIC;
         }
         let data = (syntax as u64) | (1u64 << 32);
-        push_synth_inst(&mut file, tag, flags, data, child_idx);
+        push_synth_inst(&mut file, tag, flags, data, child_idx)?;
 
         let hash = derive_child_hash(
             SYNTH_ASSOC_HASH_DOMAIN,
@@ -208,14 +208,14 @@ pub fn expand_impl_for_to_slab(
             ItemMetadata::default(),
             0,
             name_ptr,
-            RangeU32 { start: child_idx, end: child_idx + 1 },
+            RangeU32 { start: child_idx, end: child_idx.checked_add(1).ok_or(ParseError::TooLarge)? },
             hash,
-        );
+        )?;
     }
 
     topology.close().map_err(|_| ParseError::BadExpansion("expanded impl topology close"))?;
     let tree = topology.finish().map_err(|_| ParseError::BadExpansion("expanded impl topology finish"))?;
-    file.item_bp_bytes.extend_from_slice(tree.as_bytes());
+    file.item_bp_bytes.try_extend_from_slice(tree.as_bytes()).map_err(|_| ParseError::TooLarge)?;
 
     file.view()
         .validate()
@@ -245,7 +245,7 @@ pub(crate) fn group_close(
     for i in inside {
         let k = kind(i);
         if k == open {
-            depth += 1;
+            depth = depth.checked_add(1)?;
         } else if k == close {
             depth -= 1;
             if depth == 0 {
@@ -275,9 +275,11 @@ pub fn extract_comptime_type_alias<'a>(
     let toks = *view.item_tokens.get(idx)?;
     let start = toks.start as usize;
     let end = toks.end as usize;
-    if end <= start || end > view.raw_tokens.len() {
+    let words = view.raw_tokens.get(start..end)?;
+    if words.is_empty() || words.iter().any(|&w| parser::token_word(w).is_err()) {
         return None;
     }
+    let kind_at = |i: usize| view.raw_tokens.get(i).copied().map_or(K::EOF, parser::word_kind);
 
     // Locate top-level `type` keyword first (skipping leading outer attributes like `#[doc = "..."]`),
     // then find the top-level `=` outside `<...>`, `(...)`, `[...]`, `{...}` (never matching a
@@ -287,16 +289,16 @@ pub fn extract_comptime_type_alias<'a>(
     let mut delim_depth = 0u32;
     let mut angle_depth = 0u32;
     for t in start..end {
-        let kind = parser::word_kind(view.raw_tokens[t]);
+        let kind = kind_at(t);
         if kind.is_l_delimiter() {
-            delim_depth += 1;
+            delim_depth = delim_depth.checked_add(1)?;
         } else if kind.is_r_delimiter() {
             delim_depth = delim_depth.saturating_sub(1);
         } else if delim_depth == 0 {
             if !saw_type {
                 saw_type = kind == K::TYPE_KW;
             } else if kind == K::L_ANGLE {
-                angle_depth += 1;
+                angle_depth = angle_depth.checked_add(1)?;
             } else if kind == K::R_ANGLE {
                 angle_depth = angle_depth.saturating_sub(1);
             } else if kind == K::EQ && angle_depth == 0 {
@@ -313,7 +315,7 @@ pub fn extract_comptime_type_alias<'a>(
     let mut lparen = None;
     let mut scan = rhs;
     while scan < end {
-        let kind = parser::word_kind(view.raw_tokens[scan]);
+        let kind = kind_at(scan);
         if kind == K::L_PAREN {
             lparen = Some(scan);
             break;
@@ -328,24 +330,22 @@ pub fn extract_comptime_type_alias<'a>(
         return None;
     }
     // Find matching `)` at depth 0.
-    let rp = group_close(lp + 1..end, K::L_PAREN, K::R_PAREN, |t| {
-        parser::word_kind(view.raw_tokens[t])
-    })?;
+    let rp = group_close(lp + 1..end, K::L_PAREN, K::R_PAREN, kind_at)?;
     // Ensure nothing follows `)` except `;` (or `where` clause).
     if rp + 1 < end {
-        let after = parser::word_kind(view.raw_tokens[rp + 1]);
+        let after = kind_at(rp + 1);
         if !matches!(after, K::SEMICOLON | K::WHERE_KW) {
             return None;
         }
     }
 
-    let fn_lo = view.token_ranges[rhs].start as usize;
-    let fn_hi = view.token_ranges[lp - 1].end as usize;
+    let fn_lo = view.token_ranges.get(rhs)?.start as usize;
+    let fn_hi = view.token_ranges.get(lp - 1)?.end as usize;
     let fn_name = core::str::from_utf8(view.strings.get(fn_lo..fn_hi)?).ok()?.trim();
 
     let arg_text = if lp + 1 < rp {
-        let arg_lo = view.token_ranges[lp + 1].start as usize;
-        let arg_hi = view.token_ranges[rp - 1].end as usize;
+        let arg_lo = view.token_ranges.get(lp + 1)?.start as usize;
+        let arg_hi = view.token_ranges.get(rp - 1)?.end as usize;
         core::str::from_utf8(view.strings.get(arg_lo..arg_hi)?).ok()?.trim()
     } else {
         ""
@@ -356,7 +356,7 @@ pub fn extract_comptime_type_alias<'a>(
         alias_name: view.item_name_text(idx),
         fn_name,
         arg_text,
-        parent_item: view.item_parent[idx],
+        parent_item: *view.item_parent.get(idx)?,
     })
 }
 
@@ -397,57 +397,66 @@ pub fn extract_comptime_for_blocks<'a>(
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
         return LinearGuard::dismiss(out);
     }
-    let body = view.item_body_range[idx];
+    let Some(body) = view.item_body_range.get(idx) else { return LinearGuard::dismiss(out) };
     for inst in body.start..body.end {
         let i = inst as usize;
-        if view.tags[i] != ZirTag::Loop as u8 {
+        let Some(&tag) = view.tags.get(i) else { break };
+        if tag != ZirTag::Loop as u8 {
             continue;
         }
-        let syntax = view.data[i] as u16;
-        if syntax != K::FOR_EXPR as u16 {
+        let Some(&data) = view.data.get(i) else { break };
+        if data & 0xffff != K::FOR_EXPR as u64 {
             continue;
         }
-        let toks = view.inst_tokens[i];
+        let Some(&toks) = view.inst_tokens.get(i) else { break };
         let start = toks.start as usize;
         let end = toks.end as usize;
-        if start + 4 >= end || end > view.raw_tokens.len() {
+        let Some(words) = view.raw_tokens.get(start..end) else { continue };
+        let [_, for_word, _, in_word, rest @ ..] = words else { continue };
+        if parser::token_word(*for_word).is_err() || parser::token_word(*in_word).is_err() {
             continue;
         }
         // Must start with `comptime` + `for` + `<var>` + `in`.
         let t0 = view.raw_token_text(start);
-        let k1 = parser::word_kind(view.raw_tokens[start + 1]);
+        let k1 = parser::word_kind(*for_word);
         if t0 != "comptime" || k1 != K::FOR_KW {
             continue;
         }
         let loop_var = view.raw_token_text(start + 2);
-        if parser::word_kind(view.raw_tokens[start + 3]) != K::IN_KW {
+        if parser::word_kind(*in_word) != K::IN_KW {
             continue;
         }
-        let mut lcurly = None;
-        for t in (start + 4)..end {
-            if parser::word_kind(view.raw_tokens[t]) == K::L_CURLY {
-                lcurly = Some(t);
+        let mut len = 0usize;
+        for &w in rest {
+            if parser::token_word(w).is_err() {
+                return CapVec::new();
+            }
+            if parser::word_kind(w) == K::L_CURLY {
                 break;
             }
+            len += 1;
         }
-        let Some(lc) = lcurly else { continue };
-        if lc <= start + 4 {
+        if len == rest.len() {
             continue;
         }
-        let iter_lo = view.token_ranges[start + 4].start as usize;
-        let iter_hi = view.token_ranges[lc - 1].end as usize;
+        let Some(iter) = view.token_ranges.get(start + 4..start + 4 + len) else { continue };
+        let (Some(first), Some(last)) = (iter.first(), iter.last()) else { continue };
+        let iter_lo = first.start as usize;
+        let iter_hi = last.end as usize;
         let Some(iter_target) =
             view.strings.get(iter_lo..iter_hi).and_then(|b| core::str::from_utf8(b).ok())
         else {
             continue;
         };
-        out.push(ZirComptimeForBlock {
+        if out.try_push(ZirComptimeForBlock {
             impl_item,
             for_inst: ZirInst(inst),
             loop_var,
             iter_target: iter_target.trim(),
             token_range: toks,
-        });
+        }).is_err() {
+            return CapVec::new();
+        }
     }
     LinearGuard::dismiss(out)
 }
@@ -461,10 +470,17 @@ fn template_fn_modifiers(text: &str) -> u8 {
     let mut flags = 0;
     let mut depth = 0usize;
     let mut after_pub = false;
-    let mut start = 0;
+    if u32::try_from(text.len()).is_err() {
+        return 0;
+    }
+    let mut start = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let end = start + token.len as usize;
-        let spelling = &text[start..end];
+        let Ok(len) = usize::try_from(token.len) else { return 0 };
+        let Some(end) = start.checked_add(len) else { return 0 };
+        let Some(spelling) = text.get(start..end) else { return 0 };
+        if spelling.is_empty() {
+            return 0;
+        }
         start = end;
         if matches!(token.kind, T::Whitespace | T::LineComment { .. } | T::BlockComment { .. }) {
             continue;
@@ -522,49 +538,59 @@ pub fn extract_comptime_for_template_items<'a>(
     if view.tags.get(root).copied() != Some(ZirTag::Loop as u8) {
         return LinearGuard::dismiss(out);
     }
-    let end = root + (view.data[root] >> 32) as usize;
+    let Some(&data) = view.data.get(root) else { return LinearGuard::dismiss(out) };
+    let Ok(width) = usize::try_from(data >> 32) else { return LinearGuard::dismiss(out) };
+    let Some(end) = root.checked_add(width).filter(|&n| n <= view.tags.len()) else {
+        return LinearGuard::dismiss(out);
+    };
     let mut cursor = root + 1;
     let outline = view.outline();
     while cursor < end {
         let inst = cursor;
         cursor += 1;
-        let item = ItemIdx(view.inst_item[inst]);
+        let Some(&owner) = view.inst_item.get(inst) else { return CapVec::new() };
+        let item = ItemIdx(owner);
         let i = item.0 as usize;
         if view.item_parent.get(i) != Some(&block.impl_item.0)
-            || view.item_sig_range[i].start as usize != inst
+            || view.item_sig_range.get(i).map(|sig| sig.start as usize) != Some(inst)
         {
             continue;
         }
-        cursor = cursor.max(view.item_body_range[i].end as usize);
-        let toks = view.item_tokens[i];
+        let Some(body) = view.item_body_range.get(i) else { return CapVec::new() };
+        cursor = cursor.max(body.end as usize);
+        let Some(toks) = view.item_tokens.get(i) else { return CapVec::new() };
         if toks.start < block.token_range.start || toks.end > block.token_range.end {
             continue;
         }
-        let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
+        let Some(kind) = view.item_kind.get(i).copied().and_then(assoc_kind) else { continue };
         // PUBLIC on parsed instructions means a `pub` token was present.
         // Only an unrestricted declaration may export a synthetic PUBLIC bit.
-        let vis = match outline.item(item).expect("loop child in item directory").visibility() {
+        let Some(child) = outline.item(item) else { return CapVec::new() };
+        let vis = match child.visibility() {
             WrittenVis::Pub => FieldVis::Pub,
             WrittenVis::Crate => FieldVis::PubCrate,
             WrittenVis::Super => FieldVis::PubSuper,
-            WrittenVis::In(path) => match &view.strings[path.start as usize..path.end as usize] {
-                b"crate" => FieldVis::PubCrate,
-                b"super" => FieldVis::PubSuper,
+            WrittenVis::In(path) => match view.strings.get(path.start as usize..path.end as usize) {
+                Some(b"crate") => FieldVis::PubCrate,
+                Some(b"super") => FieldVis::PubSuper,
                 // FieldVis cannot encode arbitrary paths. Keep the original
                 // spelling in the snippet and never widen its visibility.
-                _ => FieldVis::Private,
+                Some(_) => FieldVis::Private,
+                None => return CapVec::new(),
             },
             WrittenVis::Private | WrittenVis::SelfOnly | WrittenVis::WithoutIn(_) => FieldVis::Private,
         };
         let name_template = view.item_name_text(i);
-        let body_snippet = view.item_source_text(i).expect("template source in validated loop");
-        out.push(ZirComptimeForTemplateItem {
+        let Some(body_snippet) = view.item_source_text(i) else { return CapVec::new() };
+        if out.try_push(ZirComptimeForTemplateItem {
             item,
             kind,
             vis,
             name_template,
             body_snippet,
-        });
+        }).is_err() {
+            return CapVec::new();
+        }
     }
     LinearGuard::dismiss(out)
 }
@@ -573,9 +599,9 @@ pub fn extract_comptime_for_template_items<'a>(
 /// or struct repr) or [`expand_impl_for_to_slab`] (associated item signature/body snippet).
 pub fn synthesized_item_detail_text<'a>(view: ZirView<'a>, index: usize) -> Option<&'a str> {
     let p = *view.item_name.get(index)? as usize;
-    let pair = view.extra.get(p + 2..p + 4)?;
-    let start = pair[0] as usize;
-    let end = start.checked_add(pair[1] as usize)?;
+    let &[_, _, offset, len, ..] = view.extra.get(p..)? else { return None };
+    let start = offset as usize;
+    let end = start.checked_add(len as usize)?;
     core::str::from_utf8(view.strings.get(start..end)?).ok()
 }
 
@@ -590,13 +616,13 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
     // receiver. Walk only direct children of IMPL. Neither split nor joined
     // arrows inside a type can terminate a generic list or introduce a `for`.
     let sig = *view.item_sig_range.get(idx)?;
-    let mut cursor = sig.start as usize + 1;
+    let mut cursor = (sig.start as usize).checked_add(1)?;
     let mut after_impl = false;
     let mut receiver = None;
     while cursor < sig.end as usize {
-        let tag = view.tags[cursor];
-        let data = view.data[cursor];
-        let syntax = data as u16;
+        let tag = *view.tags.get(cursor)?;
+        let data = *view.data.get(cursor)?;
+        let syntax = u16::try_from(data & 0xffff).ok()?;
         if tag == ZirTag::Token as u8 {
             if syntax == K::IMPL_KW as u16 {
                 after_impl = true;
@@ -611,13 +637,17 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
                 break;
             }
             if after_impl && syntax != K::GENERIC_PARAM_LIST as u16 {
-                receiver = Some(view.inst_tokens[cursor]);
+                receiver = Some(*view.inst_tokens.get(cursor)?);
             }
-            cursor += (data >> 32) as usize;
+            let width = usize::try_from(data >> 32).ok()?;
+            if width == 0 {
+                return None;
+            }
+            cursor = cursor.checked_add(width)?;
         }
     }
     let tokens = receiver?;
-    if tokens.is_empty() {
+    if tokens.start >= tokens.end {
         return None;
     }
     let lo = view.token_ranges.get(tokens.start as usize)?.start as usize;
@@ -641,11 +671,16 @@ pub fn extract_explicit_impl_items<'a>(
     }
     // An item belongs to a loop iff a loop starting no later than the item
     // reaches its end. Prefix maxima cover nested and unordered loop ranges.
-    let mut ranges = crate::scratch::guard(CapVec::<RangeU32>::with_capacity(for_blocks.len()), alloc);
+    let Ok(storage) = CapVec::<RangeU32>::try_with_capacity(for_blocks.len()) else {
+        return LinearGuard::dismiss(out);
+    };
+    let mut ranges = crate::scratch::guard(storage, alloc);
     for block in for_blocks {
-        ranges.push(block.token_range);
+        if ranges.try_push(block.token_range).is_err() {
+            return LinearGuard::dismiss(out);
+        }
     }
-    if !ranges.as_slice().windows(2).all(|pair| pair[0].start <= pair[1].start) {
+    if !ranges.as_slice().is_sorted_by_key(|range| range.start) {
         ranges.sort_unstable_by_key(|range| range.start);
     }
     let mut past = 0;
@@ -653,23 +688,29 @@ pub fn extract_explicit_impl_items<'a>(
     // Items and extracted loops are both in preorder. Merge once within
     // this impl, retaining the furthest enclosing end for nested loops.
     let first = impl_item.0 as usize + 1;
-    let end = impl_item.0 as usize + view.item_subtree_size(impl_item.0) as usize;
+    let Some(end) = (impl_item.0 as usize).checked_add(view.item_subtree_size(impl_item.0) as usize)
+        .filter(|&n| n <= view.item_kind.len()) else {
+        return LinearGuard::dismiss(out);
+    };
     for i in first..end {
-        if view.item_parent[i] != impl_item.0 {
+        if view.item_parent.get(i) != Some(&impl_item.0) {
             continue;
         }
-        let toks = view.item_tokens[i];
-        while past < ranges.len() && ranges[past].start <= toks.start {
-            furthest = furthest.max(ranges[past].end);
+        let Some(toks) = view.item_tokens.get(i) else { return CapVec::new() };
+        while let Some(range) = ranges.get(past) {
+            if range.start > toks.start {
+                break;
+            }
+            furthest = furthest.max(range.end);
             past += 1;
         }
         if past != 0 && toks.end <= furthest {
             continue;
         }
-        let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
+        let Some(kind) = view.item_kind.get(i).copied().and_then(assoc_kind) else { continue };
         let name = view.item_name_text(i);
-        if !name.is_empty() {
-            out.push(ExistingAssocItem { kind, name });
+        if !name.is_empty() && out.try_push(ExistingAssocItem { kind, name }).is_err() {
+            return CapVec::new();
         }
     }
     LinearGuard::dismiss(out)
@@ -682,30 +723,29 @@ fn push_zir_name_with_detail(
 ) -> Result<u32, ParseError> using alloc: Alloc<'_> {
     let name_start = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
     let name_len = u32::try_from(name.len()).map_err(|_| ParseError::TooLarge)?;
-    file.strings.extend_from_slice(name.as_bytes());
-
-    let detail_start = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
+    let detail_start = name_start.checked_add(name_len).ok_or(ParseError::TooLarge)?;
     let detail_len = u32::try_from(detail.len()).map_err(|_| ParseError::TooLarge)?;
-    file.strings.extend_from_slice(detail.as_bytes());
-
+    detail_start.checked_add(detail_len).ok_or(ParseError::TooLarge)?;
     let ptr = u32::try_from(file.extra.len()).map_err(|_| ParseError::TooLarge)?;
-    file.extra.push(name_start);
-    file.extra.push(name_len);
-    file.extra.push(detail_start);
-    file.extra.push(detail_len);
+    ptr.checked_add(4).ok_or(ParseError::TooLarge)?;
+    file.strings.try_extend_from_slice(name.as_bytes()).map_err(|_| ParseError::TooLarge)?;
+    file.strings.try_extend_from_slice(detail.as_bytes()).map_err(|_| ParseError::TooLarge)?;
+    file.extra.try_extend_from_slice(&[name_start, name_len, detail_start, detail_len])
+        .map_err(|_| ParseError::TooLarge)?;
     Ok(ptr)
 }
 
-fn push_synth_inst(file: &mut ZirFile, tag: ZirTag, flag: u8, data: u64, item: u32)
+fn push_synth_inst(file: &mut ZirFile, tag: ZirTag, flag: u8, data: u64, item: u32) -> Result<(), ParseError>
 using alloc: Alloc<'_>
 {
-    file.tags.push(tag as u8);
-    file.flags.push(flag);
-    file.data.push(data);
-    file.inst_tokens.push(RangeU32 { start: 0, end: 0 });
-    file.inst_item.push(item);
-    file.inst_span_delta.push(0);
-    file.inst_span_delta.push(0);
+    file.tags.try_push(tag as u8).map_err(|_| ParseError::TooLarge)?;
+    file.flags.try_push(flag).map_err(|_| ParseError::TooLarge)?;
+    file.data.try_push(data).map_err(|_| ParseError::TooLarge)?;
+    file.inst_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
+    file.inst_item.try_push(item).map_err(|_| ParseError::TooLarge)?;
+    file.inst_span_delta.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.inst_span_delta.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    Ok(())
 }
 
 // Synthesized items have one signature instruction followed by their children.
@@ -718,21 +758,22 @@ fn push_synth_item(
     name_ptr: u32,
     insts: RangeU32,
     hash: [u8; 32],
-) using alloc: Alloc<'_> {
-    file.item_kind.push(kind as u8);
-    file.item_flags.push(0);
-    file.item_metadata.push(metadata);
-    file.item_parent.push(parent);
-    file.item_name.push(name_ptr);
-    file.item_disambig.push(0);
-    let body = insts.start + 1;
-    file.item_sig_range.push(RangeU32 { start: insts.start, end: body });
-    file.item_body_range.push(RangeU32 { start: body, end: insts.end });
-    file.item_sig_hash.push(hash);
-    file.item_body_hash.push(hash);
-    file.item_file_starts.push(file.source_len);
-    file.item_tokens.push(RangeU32 { start: 0, end: 0 });
-    file.item_sig_tokens.push(RangeU32 { start: 0, end: 0 });
+) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    file.item_kind.try_push(kind as u8).map_err(|_| ParseError::TooLarge)?;
+    file.item_flags.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    file.item_metadata.try_push(metadata).map_err(|_| ParseError::TooLarge)?;
+    file.item_parent.try_push(parent).map_err(|_| ParseError::TooLarge)?;
+    file.item_name.try_push(name_ptr).map_err(|_| ParseError::TooLarge)?;
+    file.item_disambig.try_push(0).map_err(|_| ParseError::TooLarge)?;
+    let body = insts.start.checked_add(1).ok_or(ParseError::TooLarge)?;
+    file.item_sig_range.try_push(RangeU32 { start: insts.start, end: body }).map_err(|_| ParseError::TooLarge)?;
+    file.item_body_range.try_push(RangeU32 { start: body, end: insts.end }).map_err(|_| ParseError::TooLarge)?;
+    file.item_sig_hash.try_push(hash).map_err(|_| ParseError::TooLarge)?;
+    file.item_body_hash.try_push(hash).map_err(|_| ParseError::TooLarge)?;
+    file.item_file_starts.try_push(file.source_len).map_err(|_| ParseError::TooLarge)?;
+    file.item_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
+    file.item_sig_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
+    Ok(())
 }
 
 fn derive_child_hash(

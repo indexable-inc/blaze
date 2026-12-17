@@ -244,23 +244,33 @@ impl DropWith<Alloc<'_>> for ExpandedFileItemFors {
 pub fn extract_item_comptime_for_blocks<'a>(
     view: ZirView<'a>,
 ) -> CapVec<ZirItemComptimeForBlock<'a>> using alloc: Alloc<'_> {
+    // The public collector cannot return an error. Never return a partial list.
+    try_extract_item_for_blocks(view).unwrap_or_else(|_| CapVec::new())
+}
+
+fn try_extract_item_for_blocks<'a>(
+    view: ZirView<'a>,
+) -> Result<CapVec<ZirItemComptimeForBlock<'a>>, ItemComptimeForError> using alloc: Alloc<'_> {
     if view.extensions.is_none() {
-        return CapVec::new();
+        return Ok(CapVec::new());
     }
     let mut out = LinearGuard::new(
         CapVec::<ZirItemComptimeForBlock<'a>>::new(),
         move |v: CapVec<ZirItemComptimeForBlock<'a>>| v.drop_with(alloc),
     );
 
-    for inst_idx in 0..view.tags.len() {
-        if view.tags[inst_idx] != ZirTag::Loop as u8 {
+    let invalid = ItemComptimeForError::ExpandedLoweringFailed {
+        detail: TextHead::of("invalid instruction or token columns in comptime for"),
+    };
+    for (inst_idx, &tag) in view.tags.iter().enumerate() {
+        if ZirTag::from_byte(tag) != Some(ZirTag::Loop) {
             continue;
         }
-        let syntax_u16 = u16::try_from(view.data[inst_idx] & 0xffff).unwrap_or(u16::MAX);
-        if syntax_u16 != K::FOR_EXPR as u16 {
+        let data = *view.data.get(inst_idx).ok_or(invalid)?;
+        if data & 0xffff != K::FOR_EXPR as u64 {
             continue;
         }
-        let parent_item = view.inst_item[inst_idx];
+        let parent_item = *view.inst_item.get(inst_idx).ok_or(invalid)?;
         let valid_parent = if parent_item == NONE {
             true
         } else {
@@ -276,7 +286,7 @@ pub fn extract_item_comptime_for_blocks<'a>(
             continue;
         }
 
-        let toks = view.inst_tokens[inst_idx];
+        let toks = *view.inst_tokens.get(inst_idx).ok_or(invalid)?;
         // Lowering emits parents before children in source order. Only the last
         // outer block can still contain this instruction.
         if out.last().is_some_and(|b| {
@@ -288,13 +298,17 @@ pub fn extract_item_comptime_for_blocks<'a>(
         let (Ok(start), Ok(end)) = (usize::try_from(toks.start), usize::try_from(toks.end)) else {
             continue;
         };
-        if end <= start || end > view.raw_tokens.len() {
-            continue;
-        }
+        let words = view.raw_tokens.get(start..end).ok_or(invalid)?;
+        let Some(last) = end.checked_sub(1).filter(|&i| i >= start) else { continue };
+        let first_range = view.token_ranges.get(start).ok_or(invalid)?;
+        let last_range = view.token_ranges.get(last).ok_or(invalid)?;
 
         // Skip any leading outer attributes (`#[...]`) or outer/inner doc comments attached to `FOR_EXPR`.
         let mut scan = start;
-        let raw_kind = |i: usize| word_kind(view.raw_tokens[i]);
+        let raw_kind = |i: usize| {
+            view.raw_tokens.get(i).and_then(|&word| parser::token_word(word).ok())
+                .map_or(K::EOF, word_kind)
+        };
         while scan < end {
             let k = raw_kind(scan);
             if k == K::POUND {
@@ -311,16 +325,20 @@ pub fn extract_item_comptime_for_blocks<'a>(
             }
         }
 
-        if scan + 4 >= end {
+        if end.saturating_sub(scan) <= 4 {
             continue;
         }
-        if view.raw_token_text(scan) != "comptime" || word_kind(view.raw_tokens[scan + 1]) != K::FOR_KW
+        if slice_token_span(view, scan, scan) != Some("comptime") || raw_kind(scan + 1) != K::FOR_KW
         {
             continue;
         }
 
+        // Only walk the entire range for an actual item loop.
+        if words.iter().any(|&word| parser::token_word(word).is_err()) {
+            return Err(invalid);
+        }
         let bind_start = scan + 2;
-        let after_bind = if word_kind(view.raw_tokens[bind_start]) == K::L_PAREN {
+        let after_bind = if raw_kind(bind_start) == K::L_PAREN {
             let Some(close) = crate::comptime::group_close(
                 bind_start + 1..end, K::L_PAREN, K::R_PAREN, raw_kind,
             ) else { continue };
@@ -329,7 +347,7 @@ pub fn extract_item_comptime_for_blocks<'a>(
             bind_start + 1
         };
 
-        if after_bind >= end || word_kind(view.raw_tokens[after_bind]) != K::IN_KW {
+        if after_bind >= end || raw_kind(after_bind) != K::IN_KW {
             continue;
         }
         let iter_start = after_bind + 1;
@@ -348,49 +366,41 @@ pub fn extract_item_comptime_for_blocks<'a>(
             update_pair(&mut brack_depth, k, K::L_BRACK, K::R_BRACK);
         }
         let Some(lc) = lcurly else { continue };
-        if lc <= iter_start || end <= lc + 1 || word_kind(view.raw_tokens[end - 1]) != K::R_CURLY {
+        if lc <= iter_start || last <= lc || raw_kind(last) != K::R_CURLY {
             continue;
         }
 
         let Some(binding_text) = slice_token_span(view, bind_start, after_bind - 1) else {
-            continue;
+            return Err(invalid);
         };
         let Some(iter_target) = slice_token_span(view, iter_start, lc - 1) else {
-            continue;
+            return Err(invalid);
         };
-        let body_lo = usize::try_from(view.token_ranges[lc].end).unwrap_or(usize::MAX);
-        let body_hi = usize::try_from(view.token_ranges[end - 1].start).unwrap_or(0);
-        if body_lo > body_hi {
-            continue;
-        }
-        let Some(body_text) = view
-            .strings
-            .get(body_lo..body_hi)
-            .and_then(|b| core::str::from_utf8(b).ok())
-        else {
-            continue;
-        };
+        let body_lo = usize::try_from(view.token_ranges.get(lc).ok_or(invalid)?.end)
+            .map_err(|_| invalid)?;
+        let body_hi = usize::try_from(last_range.start).map_err(|_| invalid)?;
+        let body_text = core::str::from_utf8(view.strings.get(body_lo..body_hi).ok_or(invalid)?)
+            .map_err(|_| invalid)?;
 
         let outer_attrs = if scan > start {
-            let attr_lo = usize::try_from(view.token_ranges[start].start).unwrap_or(0);
-            let attr_hi = usize::try_from(view.token_ranges[scan].start).unwrap_or(attr_lo);
-            view.strings
-                .get(attr_lo..attr_hi)
-                .and_then(|b| core::str::from_utf8(b).ok())
-                .map_or("", str::trim)
+            let attr_lo = usize::try_from(first_range.start).map_err(|_| invalid)?;
+            let attr_hi = usize::try_from(view.token_ranges.get(scan).ok_or(invalid)?.start)
+                .map_err(|_| invalid)?;
+            core::str::from_utf8(view.strings.get(attr_lo..attr_hi).ok_or(invalid)?)
+                .map_err(|_| invalid)?.trim()
         } else {
             ""
         };
 
         let Ok(for_inst_u32) = u32::try_from(inst_idx) else {
-            continue;
+            return Err(invalid);
         };
         let full_byte_range = RangeU32 {
-            start: view.token_ranges[start].start,
-            end: view.token_ranges[end - 1].end,
+            start: first_range.start,
+            end: last_range.end,
         };
 
-        out.push(ZirItemComptimeForBlock {
+        out.try_push(ZirItemComptimeForBlock {
             verification: view.verification,
             parent_item,
             for_inst: ZirInst(for_inst_u32),
@@ -400,14 +410,17 @@ pub fn extract_item_comptime_for_blocks<'a>(
             outer_attrs,
             full_byte_range,
             token_range: toks,
-        });
+        }).map_err(|_| ItemComptimeForError::AllocFailed)?;
     }
-    LinearGuard::dismiss(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Parses and validates an item-level `comptime for` binding (`T`, `_`, or `(U, S)`).
 pub fn parse_item_for_binding(binding_text: &str) -> Result<ItemForBinding<'_>, ItemComptimeForError> {
     let invalid = ItemComptimeForError::InvalidBinding { binding: TextHead::of(binding_text) };
+    if u32::try_from(binding_text.len()).is_err() {
+        return Err(parse_error_to_item_for_error(ParseError::TooLarge));
+    }
     let lexed = LexedStr::new(Edition::Edition2024, binding_text);
     if lexed.errors().next().is_some() {
         return Err(invalid);
@@ -432,17 +445,17 @@ pub fn parse_item_for_binding(binding_text: &str) -> Result<ItemForBinding<'_>, 
             return Err(invalid);
         }
         // Borrow from the original input, independent of the temporary lexer.
-        let part = &binding_text[lexed.text_range(i)];
+        let part = binding_text.get(lexed.text_range(i)).ok_or(invalid)?;
         if part != "_" {
             if validate_ident(part).is_err() {
                 return Err(ItemComptimeForError::InvalidBinding { binding: TextHead::of(part) });
             }
             let norm = strip_raw_ident(part);
-            if names[..len].iter().any(|&prev| strip_raw_ident(prev) == norm) {
+            if names.iter().take(len).any(|&prev| strip_raw_ident(prev) == norm) {
                 return Err(ItemComptimeForError::DuplicateBinding { name: TextHead::of(part) });
             }
         }
-        names[len] = part;
+        *names.get_mut(len).ok_or(invalid)? = part;
         len += 1;
         let Some(separator) = tokens.next() else { break };
         if !parenthesized || lexed.kind(separator) != K::COMMA {
@@ -454,13 +467,14 @@ pub fn parse_item_for_binding(binding_text: &str) -> Result<ItemForBinding<'_>, 
     if len == 0 {
         return Err(invalid);
     }
+    let single = *names.first().ok_or(invalid)?;
     // A comma distinguishes a one-tuple from a parenthesized single binding.
     if saw_comma {
         Ok(ItemForBinding::Tuple { names, len })
-    } else if names[0] == "_" {
+    } else if single == "_" {
         Ok(ItemForBinding::Wildcard)
     } else {
-        Ok(ItemForBinding::Single(names[0]))
+        Ok(ItemForBinding::Single(single))
     }
 }
 
@@ -517,12 +531,15 @@ pub fn expand_file_item_comptime_fors(
         return Ok(ExpandedFileItemFors::Unchanged);
     }
 
+    if u32::try_from(source.len()).is_err() {
+        return Err(parse_error_to_item_for_error(ParseError::TooLarge));
+    }
     let initial = LinearGuard::new(
         lower_file(source.as_bytes(), edition, extensions).map_err(parse_error_to_item_for_error)?,
         move |f: crate::ZirFile| f.drop_with(alloc),
     );
     let blocks = LinearGuard::new(
-        extract_item_comptime_for_blocks(initial.view()),
+        try_extract_item_for_blocks(initial.view())?,
         move |v: CapVec<ZirItemComptimeForBlock<'_>>| with alloc = alloc { v.free() },
     );
     if blocks.is_empty() {
@@ -534,26 +551,12 @@ pub fn expand_file_item_comptime_fors(
         move |s: CapString| s.drop_with(alloc),
     );
     let mut cursor = 0usize;
-    let mut expanded_block_count = 0usize;
+    let expanded_block_count = blocks.len();
     let mut expanded_item_count = 0usize;
 
     for &block in blocks.as_slice() {
-        let lo = usize::try_from(block.full_byte_range.start).map_err(|_| {
-            ItemComptimeForError::ExpandedLoweringFailed {
-                detail: TextHead::of("block start offset overflow"),
-            }
-        })?;
-        let hi = usize::try_from(block.full_byte_range.end).map_err(|_| {
-            ItemComptimeForError::ExpandedLoweringFailed {
-                detail: TextHead::of("block end offset overflow"),
-            }
-        })?;
-        if lo < cursor || hi > source.len() || lo > hi {
-            return Err(ItemComptimeForError::ExpandedLoweringFailed {
-                detail: TextHead::of("overlapping or out-of-bounds `comptime for` byte range"),
-            });
-        }
-        out.try_push_str(&source[cursor..lo])?;
+        let (before, hi) = before_block(source, cursor, block.full_byte_range)?;
+        out.try_push_str(before)?;
 
         // Expand and validate each block directly through `expand_item_comptime_for_to_slab` so
         // `expanded_item_count` counts strictly the emitted items and respects `MAX_ITEM_FOR_EXPANDED`.
@@ -570,9 +573,8 @@ pub fn expand_file_item_comptime_fors(
         }
         out.try_push_str(block_expanded.source.as_str())?;
         cursor = hi;
-        expanded_block_count += 1;
     }
-    out.try_push_str(&source[cursor..])?;
+    out.try_push_str(source.get(cursor..).ok_or_else(invalid_block_range)?)?;
 
     let slab = lower_and_validate_expanded_slab(out.as_str(), edition, extensions, initial.verification)?;
     let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
@@ -594,6 +596,21 @@ pub fn expand_file_item_comptime_fors(
     };
 
     Ok(ExpandedFileItemFors::Expanded(boxed))
+}
+
+fn invalid_block_range() -> ItemComptimeForError {
+    ItemComptimeForError::ExpandedLoweringFailed {
+        detail: TextHead::of("invalid or overlapping comptime for byte range"),
+    }
+}
+
+fn before_block(source: &str, cursor: usize, range: RangeU32)
+    -> Result<(&str, usize), ItemComptimeForError>
+{
+    let lo = usize::try_from(range.start).map_err(|_| invalid_block_range())?;
+    let hi = usize::try_from(range.end).map_err(|_| invalid_block_range())?;
+    source.get(lo..hi).ok_or_else(invalid_block_range)?;
+    Ok((source.get(cursor..lo).ok_or_else(invalid_block_range)?, hi))
 }
 
 /// Lowers `text` to a [`ZirSlab`], runs [`ZirView::validate`], and refuses any lexer/parser
@@ -659,19 +676,19 @@ fn expand_block_into(
     let Some(first) = rows.as_slice().first() else {
         return Err(ItemComptimeForError::EmptyTypeList);
     };
-    let count = fill_bindings(binding, *first, &mut bindings_buf);
+    let bindings = fill_bindings(binding, *first, &mut bindings_buf)?;
     let sites = LinearGuard::new(
         substitution_sites(
-            block.body_text, &bindings_buf[..count], edition, extensions, block.verification,
+            block.body_text, bindings, edition, extensions, block.verification,
             TopEntryPoint::SourceFile,
         )?,
         move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
     );
     for row in rows.as_slice() {
-        let bind_len = fill_bindings(binding, *row, &mut bindings_buf);
+        let bindings = fill_bindings(binding, *row, &mut bindings_buf)?;
         substituted.clear();
         render_substitutions(
-            block.body_text, &bindings_buf[..bind_len], sites.as_slice(), &mut substituted,
+            block.body_text, bindings, sites.as_slice(), &mut substituted,
         )?;
 
         // Recursively expand any nested item-level `comptime for` inside the substituted body.
@@ -682,7 +699,7 @@ fn expand_block_into(
                 move |f: crate::ZirFile| f.drop_with(alloc),
             );
             let nested_blocks = LinearGuard::new(
-                extract_item_comptime_for_blocks(nested_file.view()),
+                try_extract_item_for_blocks(nested_file.view())?,
                 move |v: CapVec<ZirItemComptimeForBlock<'_>>| with alloc = alloc { v.free() },
             );
             if !nested_blocks.is_empty() {
@@ -693,14 +710,8 @@ fn expand_block_into(
                 let src = substituted.as_str();
                 let mut cursor = 0usize;
                 for &inner in nested_blocks.as_slice() {
-                    let lo = usize::try_from(inner.full_byte_range.start).unwrap_or(0);
-                    let hi = usize::try_from(inner.full_byte_range.end).unwrap_or(src.len());
-                    if lo < cursor || hi > src.len() || lo > hi {
-                        return Err(ItemComptimeForError::ExpandedLoweringFailed {
-                            detail: TextHead::of("nested `comptime for` byte range mismatch"),
-                        });
-                    }
-                    nested_out.try_push_str(&src[cursor..lo])?;
+                    let (before, hi) = before_block(src, cursor, inner.full_byte_range)?;
+                    nested_out.try_push_str(before)?;
                     expand_block_into(
                         inner,
                         edition,
@@ -711,7 +722,7 @@ fn expand_block_into(
                     )?;
                     cursor = hi;
                 }
-                nested_out.try_push_str(&src[cursor..])?;
+                nested_out.try_push_str(src.get(cursor..).ok_or_else(invalid_block_range)?)?;
                 emit_with_outer_attrs(
                     nested_out.as_str(),
                     block.outer_attrs,
@@ -756,8 +767,8 @@ fn emit_with_outer_attrs(
     );
     let view = lowered.view();
     let mut emitted = false;
-    for i in 0..view.item_kind.len() {
-        if view.item_parent[i] != NONE {
+    for (i, &parent) in view.item_parent.iter().enumerate() {
+        if parent != NONE {
             continue;
         }
         let Some(item_src) = view.item_source_text(i) else {
@@ -806,6 +817,9 @@ fn substitution_sites(
 ) -> Result<CapVec<Substitution>, ItemComptimeForError> using alloc: Alloc<'_> {
     if bindings.is_empty() {
         return Ok(CapVec::new());
+    }
+    if u32::try_from(body.len()).is_err() {
+        return Err(parse_error_to_item_for_error(ParseError::TooLarge));
     }
     let lexed = LexedStr::new(edition, body);
     // The public helper also accepts statement fragments. Only the item grammar
@@ -914,13 +928,11 @@ fn substitution_sites(
                     if lexed.kind(i) != K::IDENT {
                         continue;
                     }
-                    let Some(slot) = find_binding_slot(bindings, lexed.text(i)) else { continue };
-                    let bit = 1u8 << slot;
+                    let Some((slot, bit)) = find_binding_slot(bindings, lexed.text(i)) else { continue };
                     let frames = stack.as_mut_slice();
-                    let scope = *frames.last().ok_or(invalid)?;
+                    let (scope, ancestors) = frames.split_last_mut().ok_or(invalid)?;
+                    let scope = *scope;
                     if scope.kind == K::NAME {
-                        let parents = frames.len() - 1;
-                        let ancestors = &mut frames[..parents];
                         if ancestors.last().is_some_and(|f| f.kind == K::IDENT_PAT) {
                             if let Some(owner) = ancestors.iter_mut().rev().find(|f| {
                                 matches!(f.kind, K::PARAM_LIST | K::LET_STMT | K::LET_EXPR
@@ -947,7 +959,7 @@ fn substitution_sites(
                     }
                     // Only the label is a direct NAME_REF. Bounds and equality RHSs
                     // have their own paths, even when they repeat the label's spelling.
-                    if scope.kind == K::NAME_REF && frames.iter().rev().nth(1)
+                    if scope.kind == K::NAME_REF && ancestors.last()
                         .is_some_and(|parent| parent.kind == K::ASSOC_TYPE_ARG)
                     {
                         continue;
@@ -1022,10 +1034,14 @@ fn render_substitutions(
     let prefix = out.len();
     let mut rollback = LinearGuard::new(out, move |buf: &mut CapString| buf.truncate(prefix));
     let out = &mut **rollback;
+    let invalid = ItemComptimeForError::ExpandedLoweringFailed {
+        detail: TextHead::of("invalid comptime for substitution span or binding slot"),
+    };
     let mut copied = 0;
     for site in sites {
-        out.try_push_str(&body[copied..site.start])?;
-        let replacement = bindings[site.slot].1;
+        out.try_push_str(body.get(copied..site.start).ok_or(invalid)?)?;
+        body.get(site.start..site.end).ok_or(invalid)?;
+        let replacement = bindings.get(site.slot).ok_or(invalid)?.1;
         if site.qualifier && needs_angle_brackets_before_colon2(replacement) {
             out.try_push('<')?;
             out.try_push_str(replacement)?;
@@ -1035,7 +1051,7 @@ fn render_substitutions(
         }
         copied = site.end;
     }
-    out.try_push_str(&body[copied..])?;
+    out.try_push_str(body.get(copied..).ok_or(invalid)?)?;
     LinearGuard::dismiss(rollback);
     Ok(())
 }
@@ -1047,28 +1063,46 @@ struct TypeRow<'a> {
     len: usize,
 }
 
-fn fill_bindings<'a>(
+impl<'a> TypeRow<'a> {
+    fn single(ty: &'a str) -> Self {
+        let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
+        let [first, ..] = &mut elems;
+        *first = ty;
+        Self { elems, len: 1 }
+    }
+}
+
+fn fill_bindings<'a, 'buf>(
     binding: ItemForBinding<'a>,
     row: TypeRow<'a>,
-    out: &mut [(&'a str, &'a str); MAX_ITEM_FOR_TUPLE_ARITY],
-) -> usize {
+    out: &'buf mut [(&'a str, &'a str); MAX_ITEM_FOR_TUPLE_ARITY],
+) -> Result<&'buf [(&'a str, &'a str)], ItemComptimeForError> {
+    let invalid = ItemComptimeForError::TupleArityMismatch {
+        expected: binding.arity(),
+        found: row.len,
+        element: TextHead::of("comptime for row"),
+    };
+    if binding.arity() != row.len {
+        return Err(invalid);
+    }
+    let elems = row.elems.get(..row.len).ok_or(invalid)?;
+    let mut count = 0;
     match binding {
-        ItemForBinding::Wildcard => 0,
+        ItemForBinding::Wildcard => {}
         ItemForBinding::Single(name) => {
-            out[0] = (name, row.elems[0]);
-            1
+            *out.first_mut().ok_or(invalid)? = (name, *elems.first().ok_or(invalid)?);
+            count = 1;
         }
-        ItemForBinding::Tuple { names, len } => {
-            let mut count = 0usize;
-            for idx in 0..len {
-                if names[idx] != "_" && idx < row.len {
-                    out[count] = (names[idx], row.elems[idx]);
+        ItemForBinding::Tuple { names, .. } => {
+            for (&name, &elem) in names.iter().zip(elems) {
+                if name != "_" {
+                    *out.get_mut(count).ok_or(invalid)? = (name, elem);
                     count += 1;
                 }
             }
-            count
         }
     }
+    out.get(..count).ok_or(invalid)
 }
 
 /// Resolves an inline `[Ty1, Ty2, ...]` type list or standard named primitive list constant into
@@ -1081,6 +1115,9 @@ fn resolve_type_rows<'a>(
     verification: parser::VerificationEnabled,
 ) -> Result<CapVec<TypeRow<'a>>, ItemComptimeForError> using alloc: Alloc<'_> {
     let target = iter_target.trim();
+    if u32::try_from(target.len()).is_err() {
+        return Err(parse_error_to_item_for_error(ParseError::TooLarge));
+    }
     if target.is_empty() {
         return Err(ItemComptimeForError::EmptyTypeList);
     }
@@ -1091,13 +1128,11 @@ fn resolve_type_rows<'a>(
         move |v: CapVec<TypeRow<'a>>| with alloc = alloc { v.free() },
     );
 
-    if target.starts_with('[') {
-        if !target.ends_with(']') || !outer_delims_match(target, K::L_BRACK, K::R_BRACK, edition) {
-            return Err(ItemComptimeForError::NotATypeList {
-                expr: TextHead::of(target),
-            });
-        }
-        let inner = target[1..target.len() - 1].trim();
+    if let Some(rest) = target.strip_prefix('[') {
+        let inner = rest.strip_suffix(']')
+            .filter(|_| outer_delims_match(target, K::L_BRACK, K::R_BRACK, edition))
+            .ok_or_else(|| ItemComptimeForError::NotATypeList { expr: TextHead::of(target) })?
+            .trim();
         if inner.is_empty() {
             return Err(ItemComptimeForError::EmptyTypeList);
         }
@@ -1119,23 +1154,17 @@ fn resolve_type_rows<'a>(
             match binding {
                 ItemForBinding::Single(_) | ItemForBinding::Wildcard => {
                     validate_type_element(elem, edition, extensions, verification)?;
-                    let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
-                    elems[0] = elem;
-                    rows.try_push(TypeRow { elems, len: 1 })
+                    rows.try_push(TypeRow::single(elem))
                         .map_err(|_| ItemComptimeForError::AllocFailed)?;
                 }
                 ItemForBinding::Tuple { .. } => {
-                    if !elem.starts_with('(')
-                        || !elem.ends_with(')')
-                        || !outer_delims_match(elem, K::L_PAREN, K::R_PAREN, edition)
-                    {
-                        return Err(ItemComptimeForError::TupleArityMismatch {
+                    let tup_inner = elem.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                        .filter(|_| outer_delims_match(elem, K::L_PAREN, K::R_PAREN, edition))
+                        .ok_or_else(|| ItemComptimeForError::TupleArityMismatch {
                             expected: expected_arity,
                             found: 1,
                             element: TextHead::of(elem),
-                        });
-                    }
-                    let tup_inner = elem[1..elem.len() - 1].trim();
+                        })?.trim();
                     if tup_inner.is_empty() {
                         return Err(ItemComptimeForError::TupleArityMismatch {
                             expected: expected_arity,
@@ -1147,7 +1176,7 @@ fn resolve_type_rows<'a>(
                         split_top_level_commas(tup_inner, edition)?,
                         move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
                     );
-                    if parts.len() != expected_arity {
+                    if parts.len() != expected_arity || parts.len() > MAX_ITEM_FOR_TUPLE_ARITY {
                         return Err(ItemComptimeForError::TupleArityMismatch {
                             expected: expected_arity,
                             found: parts.len(),
@@ -1155,9 +1184,9 @@ fn resolve_type_rows<'a>(
                         });
                     }
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
-                    for (idx, &part) in parts.as_slice().iter().enumerate() {
+                    for (slot, &part) in elems.iter_mut().zip(parts.as_slice()) {
                         validate_type_element(part, edition, extensions, verification)?;
-                        elems[idx] = part;
+                        *slot = part;
                     }
                     rows.try_push(TypeRow { elems, len: expected_arity })
                         .map_err(|_| ItemComptimeForError::AllocFailed)?;
@@ -1176,9 +1205,7 @@ fn resolve_type_rows<'a>(
             });
         }
         for &ty_name in kind.type_names() {
-            let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
-            elems[0] = ty_name;
-            rows.try_push(TypeRow { elems, len: 1 })
+            rows.try_push(TypeRow::single(ty_name))
                 .map_err(|_| ItemComptimeForError::AllocFailed)?;
         }
         return Ok(LinearGuard::dismiss(rows));
@@ -1209,7 +1236,7 @@ fn outer_delims_match(text: &str, open: K, close: K, edition: Edition) -> bool {
 
 fn update_pair(depth: &mut u32, k: K, open: K, close: K) {
     if k == open {
-        *depth += 1;
+        *depth = depth.saturating_add(1);
     } else if k == close {
         *depth = depth.saturating_sub(1);
     }
@@ -1265,6 +1292,9 @@ fn split_top_level_commas<'a>(
         CapVec::<&'a str>::new(),
         move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
     );
+    let element = |start: usize, end: usize| inner.get(start..end).ok_or_else(|| {
+        ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) }
+    });
     let mut depth = TypeDepth::default();
     // Keep internal trivia but never splice a trailing line comment into generated syntax.
     let mut elem_start = None;
@@ -1279,7 +1309,7 @@ fn split_top_level_commas<'a>(
             let start = elem_start.take().ok_or(ItemComptimeForError::NonTypeElement {
                 element: TextHead::of(""),
             })?;
-            out.try_push(&inner[start..elem_end])
+            out.try_push(element(start, elem_end)?)
                 .map_err(|_| ItemComptimeForError::AllocFailed)?;
             continue;
         }
@@ -1289,7 +1319,7 @@ fn split_top_level_commas<'a>(
     }
 
     if let Some(start) = elem_start {
-        out.try_push(&inner[start..elem_end])
+        out.try_push(element(start, elem_end)?)
             .map_err(|_| ItemComptimeForError::AllocFailed)?;
     }
 
@@ -1391,11 +1421,11 @@ fn is_const_path_like(target: &str, edition: Edition) -> bool {
     saw_ident && colon_run == 0
 }
 
-fn find_binding_slot(bindings: &[(&str, &str)], ident: &str) -> Option<usize> {
+fn find_binding_slot(bindings: &[(&str, &str)], ident: &str) -> Option<(usize, u8)> {
     let norm_ident = strip_raw_ident(ident);
     for (idx, &(var, _)) in bindings.iter().enumerate() {
         if strip_raw_ident(var) == norm_ident {
-            return Some(idx);
+            return Some((idx, 1u8.checked_shl(u32::try_from(idx).ok()?)?));
         }
     }
     None
@@ -1482,8 +1512,8 @@ fn scan_generic_param_shadow_mask(
         }
         if !depth.delimiter(lexed, i, k) && depth.at(1) && k != K::CONST_KW {
             if k == K::IDENT && expect_param_name {
-                if let Some(slot) = find_binding_slot(bindings, lexed.text(i)) {
-                    mask |= 1u8 << slot;
+                if let Some((_, bit)) = find_binding_slot(bindings, lexed.text(i)) {
+                    mask |= bit;
                 }
             }
             expect_param_name = k == K::COMMA;
@@ -1497,8 +1527,8 @@ fn slice_token_span<'a>(view: ZirView<'a>, first: usize, last: usize) -> Option<
     if first > last || last >= view.token_ranges.len() {
         return None;
     }
-    let lo = usize::try_from(view.token_ranges[first].start).ok()?;
-    let hi = usize::try_from(view.token_ranges[last].end).ok()?;
+    let lo = usize::try_from(view.token_ranges.get(first)?.start).ok()?;
+    let hi = usize::try_from(view.token_ranges.get(last)?.end).ok()?;
     core::str::from_utf8(view.strings.get(lo..hi)?).ok()
 }
 
@@ -1516,10 +1546,11 @@ fn compute_slab_expansion_digest(view: ZirView<'_>) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(ITEM_COMPTIME_FOR_DOMAIN);
     let len_u64 = u64::try_from(view.item_kind.len()).unwrap_or(u64::MAX);
     h.update(&len_u64.to_le_bytes());
-    for i in 0..view.item_kind.len() {
-        h.update(&[view.item_kind[i]]);
-        h.update(&view.item_sig_hash[i]);
-        h.update(&view.item_body_hash[i]);
+    // validate() has established equal item column lengths.
+    for ((&kind, sig), body) in view.item_kind.iter().zip(view.item_sig_hash).zip(view.item_body_hash) {
+        h.update(&[kind]);
+        h.update(sig);
+        h.update(body);
     }
     h.finalize()
 }

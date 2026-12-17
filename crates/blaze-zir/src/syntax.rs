@@ -22,6 +22,7 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
 
     let mut verification = VerificationEnabled::Disabled;
     let mut ext = Extensions::NONE;
+    if u32::try_from(text.len()).is_err() { return (ext, verification); }
     let mut source = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     // The usual item slice starts directly with a declaration.
     if !matches!(source.trim_start().as_bytes().first(), Some(b'#' | b'/' | b'-')) {
@@ -45,7 +46,7 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
     let mut offset = 0usize;
     let mut words = tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE).filter_map(|token| {
         let start = offset;
-        offset += token.len as usize;
+        offset = offset.checked_add(token.len as usize)?;
         if matches!(
             token.kind,
             K::Whitespace
@@ -55,7 +56,7 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
         ) {
             None
         } else {
-            Some((token.kind, &source[start..offset]))
+            Some((token.kind, source.get(start..offset)?))
         }
     });
     while matches!(words.next(), Some((K::Pound, _)))
@@ -65,9 +66,9 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
         let mut depth = 1usize;
         let mut attr = words.by_ref().take_while(|(kind, _)| {
             if *kind == K::OpenBracket {
-                depth += 1;
+                depth = depth.saturating_add(1);
             } else if *kind == K::CloseBracket {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
             }
             depth != 0
         }).fuse();
@@ -172,9 +173,9 @@ pub fn parser_edition(edition: Edition) -> parser::Edition {
 }
 
 /// The parser's `SyntaxKind` of an [`ItemDetail::Unhandled`](blaze_surface::ItemDetail::Unhandled)
-/// entry, whose number is this crate's parser's. Panics past the parser's last kind, which no
-/// outline of this crate holds.
+/// entry, whose number is this crate's parser's. Unknown discriminants denote a syntax error.
 pub fn syntax_kind(syntax: u16) -> SyntaxKind {
+    if syntax >= SyntaxKind::__LAST as u16 { return SyntaxKind::ERROR; }
     SyntaxKind::from(syntax)
 }
 

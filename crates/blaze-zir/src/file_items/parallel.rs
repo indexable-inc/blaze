@@ -112,32 +112,35 @@ fn batches<'r, 'a>(
     mut rows: &'r mut [Option<SharedRows<'a>>],
     len: usize,
     count: usize,
-) -> Guarded<'a, Vec<Job<'r, 'a>>> using alloc: Alloc<'a> {
+) -> Option<Guarded<'a, Vec<Job<'r, 'a>>>> using alloc: Alloc<'a> {
+    if count == 0 || count > ranges.len() || ranges.len() != rows.len() {
+        return None;
+    }
     let cap = len.div_ceil(count).max(1);
     let weight = |range: Range| range.to_usize().len().clamp(1, cap);
-    let mut remaining = ranges.iter().copied().map(weight).sum::<usize>();
+    let mut remaining = ranges.iter().copied().map(weight).try_fold(0usize, usize::checked_add)?;
     let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count), alloc);
     for jobs_left in (1..=count).rev() {
         let target = remaining.div_ceil(jobs_left);
         let mut end = 1;
-        let mut bytes = weight(ranges[0]);
-        while end <= ranges.len() - jobs_left && bytes < target {
-            let next = weight(ranges[end]);
+        let mut bytes = weight(*ranges.first()?);
+        while end <= ranges.len().checked_sub(jobs_left)? && bytes < target {
+            let next = weight(*ranges.get(end)?);
             let short = target - bytes;
             if jobs_left > 1 && next.saturating_sub(short) > short {
                 break;
             }
-            bytes += next;
+            bytes = bytes.checked_add(next)?;
             end += 1;
         }
-        let (batch, rest) = ranges.split_at(end);
-        let (slots, tail) = rows.split_at_mut(end);
+        let (batch, rest) = ranges.split_at_checked(end)?;
+        let (slots, tail) = rows.split_at_mut_checked(end)?;
         jobs.push(Job { ranges: batch, rows: slots });
         rows = tail;
         ranges = rest;
-        remaining -= bytes;
+        remaining = remaining.checked_sub(bytes)?;
     }
-    jobs
+    Some(jobs)
 }
 
 fn outline_parts<'a>(
@@ -173,7 +176,7 @@ fn try_outline_parts<'a>(
     let mut rows = vector::<Option<SharedRows<'_>>>(shared.local());
     let mut jobs = with alloc = shared.local() {
         rows.extend_from_iter(ranges.iter().map(|_| None));
-        batches(ranges, rows.as_mut_slice(), text.len(), count)
+        batches(ranges, rows.as_mut_slice(), text.len(), count)?
     };
     let edition = parser_edition(edition);
     let verification = crate::detect_verification_enabled(text);
@@ -183,7 +186,7 @@ fn try_outline_parts<'a>(
             let bytes = range.to_usize();
             let first = bytes.start == 0;
             let last = bytes.end == text.len();
-            let part = &text[bytes];
+            let Some(part) = text.get(bytes) else { return };
             let Some(token_end) = walk::rows::outline_source_part::<SideBySide, ByTokens>(
                 part,
                 edition,
@@ -205,7 +208,8 @@ fn try_outline_parts<'a>(
                     && !out
                         .keys
                         .last()
-                        .is_some_and(|(at, _)| out.items[at.at()].range.end == token_end))
+                        .and_then(|(at, _)| out.items.get(at.at()))
+                        .is_some_and(|item| item.range.end == token_end))
             {
                 return;
             }
@@ -213,14 +217,11 @@ fn try_outline_parts<'a>(
         }
     });
     drop(jobs);
-    if rows.iter().any(Option::is_none) {
-        return None;
-    }
     let mut outlines = vector::<Outline<'_>>(shared.local());
     with alloc = shared.local() {
         outlines.reserve_exact(rows.len());
         for slot in rows.iter_mut() {
-            let part = blaze_own::take_option(slot).expect("all parts completed");
+            let part = blaze_own::take_option(slot)?;
             outlines.push(part.into_outline());
         }
     }

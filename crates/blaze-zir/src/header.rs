@@ -120,7 +120,7 @@ fn delegation_target<'t>(
     let Some(first) = suffix.next() else { return Ok(None) };
     if matches!(first.kind, COMMA | PLUS | SEMICOLON | WHERE_KW | R_ANGLE | R_PAREN | R_BRACK)
         || (after_comma && first.kind == COLON2)
-        || (first.kind == COLON && (after_comma || !text[first.start..].starts_with("::")))
+        || (first.kind == COLON && (after_comma || !text.get(first.start..).ok_or(HeaderError::Lex)?.starts_with("::")))
     {
         return Ok(None);
     }
@@ -139,7 +139,7 @@ fn delegation_target<'t>(
         // expression such as `<T as Tr>::get(self)` has a double colon.
         if depth.is_top() && after_comma && matches!(first.kind, L_ANGLE | L_PAREN)
             && tok.kind == COLON && !(last.kind == COLON && last.end == tok.start)
-            && !text[tok.start..].starts_with("::")
+            && !text.get(tok.start..).ok_or(HeaderError::Lex)?.starts_with("::")
         {
             return Ok(None);
         }
@@ -179,7 +179,11 @@ fn delegation_target<'t>(
     let complete = lexed.intersperse_trivia_outline(&output, &mut |step| match step {
         OutlineStrStep::Step(StrStep::Enter { kind }) => {
             if nesting > 0 || (kind == SyntaxKind::IMPL_DELEGATE && offset < first.start) {
-                nesting += 1;
+                if let Some(next) = nesting.checked_add(1) {
+                    nesting = next;
+                } else {
+                    recovered = true;
+                }
             }
         }
         OutlineStrStep::Step(StrStep::Exit) => {
@@ -191,7 +195,11 @@ fn delegation_target<'t>(
             }
         }
         OutlineStrStep::Step(StrStep::Token { text, .. }) | OutlineStrStep::Lazy { text, .. } => {
-            offset += text.len();
+            if let Some(next) = offset.checked_add(text.len()) {
+                offset = next;
+            } else {
+                recovered = true;
+            }
         }
         OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
             // A signature alone can end with the delegate's closing brace. Only
@@ -211,15 +219,16 @@ pub fn impl_header<'t, 'a>(
     text: &'t str,
     edition: Edition,
 ) -> Result<ImplHeader<'t, 'a>, HeaderError> using alloc: Alloc<'a> {
+    u32::try_from(text.len()).map_err(|_| HeaderError::Lex)?;
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(HeaderError::Lex);
     }
     let mut toks = guard(Vec::<Tok>::with_capacity(lexed.len()), alloc);
-    let mut offset = 0;
+    let mut offset = 0usize;
     for i in 0..lexed.len() {
         let start = offset;
-        offset += lexed.text_len(i);
+        offset = offset.checked_add(lexed.text_len(i)).ok_or(HeaderError::Lex)?;
         let kind = lexed.kind(i);
         if !kind.is_trivia() {
             toks.push(Tok { kind, start, end: offset });
@@ -253,7 +262,7 @@ pub fn impl_header<'t, 'a>(
             let i = at;
             let tok = *toks.get(i).ok_or(HeaderError::Unclosed)?;
             at += 1;
-            match walk.next(tok.kind, tok_delim(&toks, i)) {
+            match walk.next(tok.kind, tok_delim(&toks, i, &tok)) {
                 ParamTok::Start => {
                     let name = if tok.kind == CONST_KW {
                         toks.get(i + 1).filter(|it| it.kind == IDENT).map(word)
@@ -282,19 +291,20 @@ pub fn impl_header<'t, 'a>(
     let mut delegate_expr = None;
     let mut in_where = false;
     let mut top_state = TopClauseState::new();
-    for i in at..toks.len() {
-        let kind = toks[i].kind;
+    for (i, tok) in toks.iter().enumerate().skip(at) {
+        let kind = tok.kind;
         let was_top = depth.is_top();
         if was_top {
             if kind == FOR_KW && split.is_none() && i > at {
                 split = Some(i);
             } else if split.is_some()
                 && kind == IDENT
-                && word(&toks[i]) == "by"
+                && word(tok) == "by"
                 && top_state.is_delegation_boundary(in_where)
             {
                 delegate_expr = delegation_target(
-                    text, &lexed, edition, top_state.prev_top_kind == COMMA, toks[i + 1..].iter().copied(),
+                    text, &lexed, edition, top_state.prev_top_kind == COMMA,
+                    toks.get(i + 1..).ok_or(HeaderError::Lex)?.iter().copied(),
                 )?;
                 if delegate_expr.is_some() {
                     end = end.min(i);
@@ -308,7 +318,7 @@ pub fn impl_header<'t, 'a>(
                 break;
             }
         }
-        let d = tok_delim(&toks, i);
+        let d = tok_delim(&toks, i, tok);
         depth.step(d).map_err(|()| HeaderError::Unclosed)?;
         top_state.on_step(was_top, depth.is_top(), kind, d);
     }
@@ -316,15 +326,16 @@ pub fn impl_header<'t, 'a>(
         return Err(HeaderError::Unclosed);
     }
     let span = |from: usize, to: usize| -> Option<&'t str> {
-        (from < to).then(|| text.get(toks[from].start..toks[to - 1].end).map(str::trim)).flatten()
+        let span = toks.get(from..to)?;
+        text.get(span.first()?.start..span.last()?.end).map(str::trim)
     };
     let (trait_, self_ty) = match split {
         Some(split) => {
             // Only a trait before `for` can be negated. In `impl !`, the bang
             // itself is the self type, even when the outline ends there.
-            let post_unsafe = toks[at].kind == UNSAFE_KW;
+            let post_unsafe = toks.get(at).is_some_and(|tok| tok.kind == UNSAFE_KW);
             let bang = at + usize::from(post_unsafe);
-            if bang + 1 < split && toks[bang].kind == SyntaxKind::BANG {
+            if bang + 1 < split && toks.get(bang).is_some_and(|tok| tok.kind == SyntaxKind::BANG) {
                 if post_unsafe {
                     flags = flags.union(ImplFlags::UNSAFE);
                 }
@@ -344,7 +355,7 @@ pub fn impl_header<'t, 'a>(
 ///
 /// Returns `None` immediately without lexing when `"by"` does not appear in `text`.
 pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str> {
-    if !text.contains("by") {
+    if u32::try_from(text.len()).is_err() || !text.contains("by") {
         return None;
     }
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
@@ -362,7 +373,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
     for i in 0..lexed.len() {
         let start = offset;
         let len = lexed.text_len(i);
-        offset += len;
+        offset = offset.checked_add(len)?;
         let kind = lexed.kind(i);
         if kind.is_trivia() {
             continue;
@@ -390,7 +401,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
                 let mut end = offset;
                 let suffix = (i + 1..lexed.len()).filter_map(|j| {
                     let start = end;
-                    end += lexed.text_len(j);
+                    end = end.checked_add(lexed.text_len(j))?;
                     let kind = lexed.kind(j);
                     (!kind.is_trivia()).then_some(Tok { kind, start, end })
                 });
@@ -471,6 +482,7 @@ pub fn declared_lifetimes(text: &str, edition: Edition) -> Result<u16, GenericsE
         /// In the generics: the list's own walk is `params` ([`Params`]).
         In,
     }
+    u32::try_from(text.len()).map_err(|_| GenericsError::Lex)?;
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(GenericsError::Lex);
@@ -480,10 +492,10 @@ pub fn declared_lifetimes(text: &str, edition: Edition) -> Result<u16, GenericsE
     let mut count = 0u16;
     // The token before, for a `->`'s `>` (no bracket: [`delim`]'s rule).
     let mut prev: Option<(SyntaxKind, usize)> = None;
-    let mut offset = 0;
+    let mut offset = 0usize;
     for i in 0..lexed.len() {
         let (start, kind) = (offset, lexed.kind(i));
-        offset += lexed.text_len(i);
+        offset = offset.checked_add(lexed.text_len(i)).ok_or(GenericsError::Lex)?;
         if kind.is_trivia() {
             continue;
         }
@@ -547,6 +559,7 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
         Open,
         In,
     }
+    u32::try_from(text.len()).map_err(|_| GenericsError::Lex)?;
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(GenericsError::Lex);
@@ -558,10 +571,10 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
     let mut unsafe_impl = false;
     let mut has_may_dangle = false;
     let mut prev: Option<(SyntaxKind, usize)> = None;
-    let mut offset = 0;
+    let mut offset = 0usize;
     for i in 0..lexed.len() {
         let (start, kind) = (offset, lexed.kind(i));
-        offset += lexed.text_len(i);
+        offset = offset.checked_add(lexed.text_len(i)).ok_or(GenericsError::Lex)?;
         if kind.is_trivia() {
             continue;
         }
@@ -649,7 +662,7 @@ impl Brackets {
     /// Updates only token-tree group depth (`( ) [ ] { }`), ignoring `<`, `>`, and `->`.
     fn step_group(&mut self, d: Delim) -> Result<(), ()> {
         match d {
-            Delim::OpenGroup => self.group += 1,
+            Delim::OpenGroup => self.group = self.group.checked_add(1).ok_or(())?,
             Delim::CloseGroup => self.group = self.group.checked_sub(1).ok_or(())?,
             Delim::OpenAngle | Delim::CloseAngle | Delim::Arrow | Delim::Other => {}
         }
@@ -659,9 +672,9 @@ impl Brackets {
     /// Updates group depth everywhere and angle depth strictly when `group == 0`.
     fn step(&mut self, d: Delim) -> Result<(), ()> {
         match d {
-            Delim::OpenGroup => self.group += 1,
+            Delim::OpenGroup => self.group = self.group.checked_add(1).ok_or(())?,
             Delim::CloseGroup => self.group = self.group.checked_sub(1).ok_or(())?,
-            Delim::OpenAngle if self.group == 0 => self.angle += 1,
+            Delim::OpenAngle if self.group == 0 => self.angle = self.angle.checked_add(1).ok_or(())?,
             Delim::CloseAngle if self.group == 0 => {
                 self.angle = self.angle.checked_sub(1).ok_or(())?
             }
@@ -700,10 +713,10 @@ fn delim(kind: SyntaxKind, arrow_prefix: bool) -> Delim {
 
 /// What token `i` does to the delimiter depth: `(` `[` `{` open groups, `<` opens an angle at
 /// `group == 0`, their pairs close, and a `>` right after a `-` is an arrow.
-fn tok_delim(toks: &[Tok], i: usize) -> Delim {
-    let prev_minus_adjacent =
-        i > 0 && toks[i - 1].kind == MINUS && toks[i - 1].end == toks[i].start;
-    delim(toks[i].kind, prev_minus_adjacent)
+fn tok_delim(toks: &[Tok], i: usize, tok: &Tok) -> Delim {
+    let prev_minus_adjacent = i.checked_sub(1).and_then(|j| toks.get(j))
+        .is_some_and(|prev| prev.kind == MINUS && prev.end == tok.start);
+    delim(tok.kind, prev_minus_adjacent)
 }
 
 /// What one token of a generics list is to its parameters ([`Params::next`]).

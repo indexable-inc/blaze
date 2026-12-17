@@ -1,7 +1,7 @@
 //! Lower an expander's parser words directly. Spellings go into ZIR's byte pool
 //! for presentation and lexeme access. The parser never lexes that pool.
 
-use blaze_expand::{Delim, Expansion, Fragment, HoleOf, LitKind, TokenKind, parser_words, spell_token};
+use blaze_expand::{Delim, Expansion, Fragment, HoleOf, TokenKind, parser_words, spell_token};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use parser::SyntaxKind as K;
 
@@ -59,6 +59,7 @@ fn append_metadata(
     file: &mut ZirFile, expansion: &Expansion<'_>,
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let stream = &expansion.tokens;
+    u32::try_from(stream.len()).map_err(|_| ParseError::TooLarge)?;
     if stream.len() != expansion.origins.len() {
         return Err(ParseError::BadExpansion("expansion needs an origin for every stream token"));
     }
@@ -86,26 +87,33 @@ fn append_expansion_tokens(
     let tokens = stream.tokens();
     let parser = parser_words(stream, alloc);
     let mut ranges = parser.source_tokens(stream);
+    let word_before = |end: usize| {
+        parser.word_at.get(end).and_then(|at| at.checked_sub(1))
+            .and_then(|index| parser.words.get(index as usize)).copied()
+            .ok_or(ParseError::BadExpansion("missing expansion parser word"))
+    };
+    let invalid_range = || ParseError::BadExpansion("invalid expansion token range");
     let mut previous = None;
     let mut end = 0;
     while let Some(mut range) = ranges.next() {
-        let first = &tokens[range.start];
+        let source = tokens.get(range.clone()).ok_or_else(invalid_range)?;
+        let first = source.first().ok_or_else(invalid_range)?;
         if previous.is_some_and(|kind| !blaze_expand::glued_in_text(kind, first.kind)) {
             file.strings.push(b' ');
         }
         let lo = u32::try_from(file.strings.len()).map_err(|_| ParseError::TooLarge)?;
-        let mut word = parser.words[parser.word_at[range.end] as usize - 1];
+        let mut word = word_before(range.end)?;
         let paired_root = range.len() == 1 && stream.dollar_crate_len(range.start) == Some(2);
         if paired_root {
             let keyword = ranges.next().filter(|next| next.start == range.end && next.len() == 1)
                 .ok_or(ParseError::BadExpansion("missing crate keyword in expansion parser words"))?;
             range.end = keyword.end;
-            let edition = crate::parser_edition(stream.edition_of(tokens[keyword.start].ctx));
-            let fragment = (word | parser.words[parser.word_at[keyword.end] as usize - 1]) & parser::FRAGMENT;
+            let edition = crate::parser_edition(stream.edition_of(tokens.get(keyword.start).ok_or_else(invalid_range)?.ctx));
+            let fragment = (word | word_before(keyword.end)?) & parser::FRAGMENT;
             word = parser::word(K::IDENT, K::IDENT, edition) | fragment;
             file.strings.extend_from_slice(b"$crate");
         } else {
-            for token in &tokens[range.clone()] {
+            for token in source {
                 spell_token(stream, token, &mut |piece| file.strings.extend_from_slice(piece.as_bytes()));
             }
         }
@@ -113,19 +121,22 @@ fn append_expansion_tokens(
         if lo == hi {
             return Err(ParseError::BadExpansion("empty expansion token spelling"));
         }
-        let input = RangeU32 { start: range.start as u32, end: range.end as u32 };
+        let input = RangeU32 {
+            start: u32::try_from(range.start).map_err(|_| ParseError::TooLarge)?,
+            end: u32::try_from(range.end).map_err(|_| ParseError::TooLarge)?,
+        };
         let mut start = lo;
         if matches!(parser::word_kind(word), K::INT_NUMBER | K::FLOAT_NUMBER)
-            && file.strings[lo as usize] == b'-'
+            && file.strings.get(lo as usize) == Some(&b'-')
         {
-            if hi == lo + 1 {
+            start = lo.checked_add(1).ok_or(ParseError::TooLarge)?;
+            if hi <= start {
                 return Err(ParseError::BadExpansion("signed expansion literal needs a number"));
             }
             // Proc macros can supply a signed literal as one stream token. The grammar
             // reads the unary minus separately, with the same origin as the number.
             let edition = crate::parser_edition(stream.edition_of(first.ctx));
             let minus = parser::word(K::MINUS, K::EOF, edition) | (word & parser::FRAGMENT);
-            start += 1;
             file.raw_tokens.push(minus);
             file.token_ranges.push(RangeU32 { start: lo, end: start });
             file.token_inputs.push(input);
@@ -134,10 +145,10 @@ fn append_expansion_tokens(
         file.raw_tokens.push(word);
         file.token_ranges.push(RangeU32 { start, end: hi });
         file.token_inputs.push(input);
-        previous = Some(tokens[range.end - 1].kind);
+        previous = Some(tokens.get(range.clone()).and_then(|slice| slice.last()).ok_or_else(invalid_range)?.kind);
         end = range.end;
     }
-    if tokens[end..].iter().any(|token|
+    if tokens.get(end..).ok_or_else(invalid_range)?.iter().any(|token|
         !matches!(token.kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)))
     {
         return Err(ParseError::BadExpansion("incomplete expansion parser word"));
@@ -183,6 +194,7 @@ fn map_rendered_inputs(
     let mut previous_token = None;
     for &(start, end, token) in places {
         if start < previous_end || end <= start || end > file.source_len
+            || text.get(start as usize..end as usize).is_none()
             || token as usize >= tokens.len() || previous_token.is_some_and(|at| token <= at)
         {
             return Err(ParseError::BadExpansion("invalid rendered expansion token placement"));
@@ -205,28 +217,37 @@ fn map_rendered_inputs(
         while places.get(last + 1).is_some_and(|&(start, _, _)| start < range.end) {
             last += 1;
         }
-        let last_token = places[last].2;
+        let last_token = places.get(last).ok_or(ParseError::BadExpansion("missing token placement"))?.2;
+        let next_token = last_token.checked_add(1).ok_or(ParseError::TooLarge)?;
         // A collapsed dollar/keyword pair has just one place. A caller may also supply
         // separate spans, in which case each parser word keeps its own stream token.
         let folded_root = stream.dollar_crate_len(last_token as usize) == Some(2)
-            && places.get(last + 1).is_none_or(|&(_, _, token)| token != last_token + 1);
-        let end = last_token + 1 + u32::from(folded_root);
+            && places.get(last + 1).is_none_or(|&(_, _, token)| token != next_token);
+        let end = next_token.checked_add(u32::from(folded_root)).ok_or(ParseError::TooLarge)?;
         file.token_inputs.push(RangeU32 { start, end });
 
         // Match ZirView::token_context even for a lifetime or folded `$crate`.
         // Both the renderer and the source lexer can have used the call's edition.
-        let edition = crate::parser_edition(stream.edition_of(tokens[(end - 1) as usize].ctx));
-        let spelling = &text[range.as_range()];
-        let word = rendered_word(file.raw_tokens[at], spelling, edition);
+        let token = tokens.get(start as usize..end as usize).and_then(|slice| slice.last())
+            .ok_or(ParseError::BadExpansion("invalid rendered expansion origin"))?;
+        let edition = crate::parser_edition(stream.edition_of(token.ctx));
+        let spelling = text.get(range.as_range())
+            .ok_or(ParseError::BadExpansion("invalid rendered spelling range"))?;
+        let missing_word = || ParseError::BadExpansion("missing rendered expansion word");
+        let raw = *file.raw_tokens.get(at).ok_or_else(missing_word)?;
+        if !crate::body::valid_word(raw) || parser::word_kind(raw).is_trivia() {
+            return Err(ParseError::BadExpansion("invalid rendered expansion word"));
+        }
+        let word = rendered_word(raw, spelling, edition);
         // IDENT and a strict keyword affect the join to their neighbours differently.
         if previous_end != range.start {
             joiner.gap();
         }
         let joins = joiner.token(parser::word_kind(word), || spelling.ends_with('.'));
         if joins.before {
-            file.raw_tokens[at - 1] |= parser::JOINT;
+            *file.raw_tokens.get_mut(..at).and_then(|words| words.last_mut()).ok_or_else(missing_word)? |= parser::JOINT;
         }
-        file.raw_tokens[at] = joins.marked(word);
+        *file.raw_tokens.get_mut(at).ok_or_else(missing_word)? = joins.marked(word);
         previous_end = range.end;
     }
     finish_input_map(file, expansion)
@@ -247,7 +268,7 @@ fn rendered_word(word: u32, spelling: &str, edition: Edition) -> u32 {
     }
     // Decode through the parser so contextual literal kinds survive an edition change.
     let mut padded = [parser::Tokens::EOF_WORD; parser::Tokens::PAD + 1];
-    padded[0] = word;
+    if let Some(first) = padded.first_mut() { *first = word; }
     parser::word(kind, parser::Tokens::new(&padded, false).contextual_kind(0), edition)
 }
 
@@ -255,16 +276,16 @@ fn finish_input_map(file: &mut ZirFile, expansion: &Expansion<'_>) -> Result<(),
 using alloc: Alloc<'_> {
     for hole in expansion.holes.iter() {
         let word = file.token_inputs.partition_point(|range| range.end <= hole.token);
+        let invalid = || ParseError::BadExpansion("location hole does not name its placeholder literal");
+        let raw = *file.raw_tokens.get(word).ok_or_else(invalid)?;
+        let spelling = file.token_ranges.get(word).and_then(|range| file.strings.get(range.as_range()))
+            .ok_or_else(invalid)?;
         if !file.token_inputs.get(word).is_some_and(|range| range.start == hole.token && range.len() == 1)
-            || !is_location_placeholder(
-                hole.of,
-                file.raw_tokens[word],
-                &file.strings[file.token_ranges[word].as_range()],
-            )
+            || !is_location_placeholder(hole.of, raw, spelling)
         {
-            return Err(ParseError::BadExpansion("location hole does not name its placeholder literal"));
+            return Err(invalid());
         }
-        file.holes.push(Hole::new(word as u32, hole.of));
+        file.holes.push(Hole::new(u32::try_from(word).map_err(|_| ParseError::TooLarge)?, hole.of));
     }
     if file.token_inputs.len() == file.origin_map.len()
         && file.token_inputs.iter().enumerate().all(|(word, range)| range.start as usize == word && range.len() == 1)
@@ -275,6 +296,7 @@ using alloc: Alloc<'_> {
 }
 
 pub(crate) fn is_location_placeholder(kind: HoleOf, word: u32, text: &[u8]) -> bool {
+    if !crate::body::valid_word(word) { return false; }
     match kind {
         HoleOf::Line | HoleOf::Column => parser::word_kind(word) == K::INT_NUMBER && text == b"0u32",
         HoleOf::File | HoleOf::ModulePath => parser::word_kind(word) == K::STRING && text == b"\"\"",
@@ -312,7 +334,7 @@ pub(crate) fn test_expansion<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_expand::{Ctx, CtxNode, DefSite, Mark, MarkOf, Raw, Spacing, TokenOrigin,
+    use blaze_expand::{Ctx, CtxNode, DefSite, LitKind, Mark, MarkOf, Raw, Spacing, TokenOrigin,
         TokenStream, Transparency};
     use blaze_surface::{ContentId, CrateItemKey, ItemKey};
 

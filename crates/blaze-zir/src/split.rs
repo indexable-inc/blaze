@@ -54,7 +54,7 @@ const FEWEST_SIDE_BY_SIDE: usize = 4;
 
 impl Compress for SideBySide {
     fn derive_many(key: &[u8; 32], inputs: &[&[u8]], out: &mut [[u8; 32]]) {
-        if inputs.len() < FEWEST_SIDE_BY_SIDE {
+        if inputs.len() < FEWEST_SIDE_BY_SIDE || inputs.len() != out.len() {
             return OneByOne::derive_many(key, inputs, out);
         }
         blaze_blake3::derive_key_many(key, inputs, out);
@@ -63,7 +63,7 @@ impl Compress for SideBySide {
 
 impl Compress for OneByOne {
     fn derive_many(key: &[u8; 32], inputs: &[&[u8]], out: &mut [[u8; 32]]) {
-        assert_eq!(inputs.len(), out.len(), "one digest for each input");
+        if inputs.len() != out.len() { out.fill([0; 32]); return; }
         for (input, out) in inputs.iter().zip(out) {
             *out = blaze_blake3::derive_key_with(key, input);
         }
@@ -72,9 +72,10 @@ impl Compress for OneByOne {
 
 /// The digest of each of `ranges` of `text` in [`PART_DOMAIN`](crate::PART_DOMAIN), into the
 /// same place of `out`, hashed `BATCH` side by side: [`part_digest`](crate::part_digest) of
-/// each.
+/// each. Unequal column lengths invalidate all outputs. An out-of-bounds
+/// range invalidates its batch. Invalid outputs use the zero digest.
 pub fn part_digests<C: Compress>(text: &[u8], ranges: &[Range], out: &mut [ContentId]) {
-    assert_eq!(ranges.len(), out.len(), "one digest for each part");
+    if ranges.len() != out.len() { out.fill(ContentId([0; 32])); return; }
     for (ranges, out) in ranges.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
         let digests = digest_batch::<C>(text, ranges.iter().copied());
         for (out, digest) in out.iter_mut().zip(digests) {
@@ -88,12 +89,15 @@ fn digest_batch<C: Compress>(
     ranges: impl ExactSizeIterator<Item = Range>,
 ) -> [ContentId; BATCH] {
     let len = ranges.len();
-    let mut inputs = [&[][..]; BATCH];
+    let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
     for (input, range) in inputs.iter_mut().zip(ranges) {
-        *input = &text[range.to_usize()];
+        let Some(bytes) = text.get(range.to_usize()) else { return [ContentId([0; 32]); BATCH] };
+        *input = bytes;
     }
     let mut out = [[0; 32]; BATCH];
-    C::derive_many(PART.context_key(), &inputs[..len], &mut out[..len]);
+    if let Some((inputs, slots)) = inputs.get(..len).zip(out.get_mut(..len)) {
+        C::derive_many(PART.context_key(), inputs, slots);
+    }
     out.map(ContentId)
 }
 
@@ -121,6 +125,7 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// Nowhere else: no expression or type at the top level
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
+/// Files too large for u32 offsets yield no parts.
 pub fn split_top_level<'a>(text: &str) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
     split_top_level_with(text, SkipOptions::CURRENT)
 }
@@ -136,6 +141,7 @@ pub fn split_top_level_with<'a>(
 }
 
 fn serial_ranges(text: &str, options: SkipOptions, mut emit: impl FnMut(Range)) {
+    if u32::try_from(text.len()).is_err() { return; }
     let mut start = 0;
     scan(text, 0, options, |cut| {
         emit(Range::new(start, cut));
@@ -182,7 +188,7 @@ fn parallel_cuts<'a>(
         scan: Option<(SharedVec<'a, u32>, End)>,
     }
 
-    let end = offset(text.len());
+    let end = u32::try_from(text.len()).ok()?;
     let shared = par.shared_alloc();
     let starts = with alloc = shared.local() { chunk_starts(text, chunks) };
     if starts.len() == 1 {
@@ -205,7 +211,7 @@ fn parallel_cuts<'a>(
         let mut scans = vector::<Speculated<'a>>(shared.local());
         scans.reserve(jobs.len());
         for job in jobs.iter_mut() {
-            let (cuts, end) = blaze_own::take_option(&mut job.scan).expect("scan job completed");
+            let (cuts, end) = blaze_own::take_option(&mut job.scan)?;
             scans.push(Speculated { start: job.start, cuts: cuts.into_local(), end, options });
         }
         Some(join_cuts(text, &scans, options).0)
@@ -224,17 +230,18 @@ fn ranges(cuts: &[u32], len: usize) -> impl Iterator<Item = Range> + '_ {
 
 fn collect_ranges<'a>(cuts: &[u32], len: usize) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
     let mut parts = vector::<Range>(alloc);
-    parts.reserve_exact(cuts.len() + 1);
+    if u32::try_from(len).is_err() { return parts.freeze(); }
+    parts.reserve_exact(cuts.len().saturating_add(1));
     parts.extend_from_iter(ranges(cuts, len));
     parts.freeze()
 }
 
 fn offset(at: usize) -> u32 {
-    u32::try_from(at).expect("a file under 4 GiB")
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 fn wide(at: u32) -> usize {
-    usize::try_from(at).expect("a file offset fits usize")
+    usize::try_from(at).unwrap_or(usize::MAX)
 }
 
 /// How a scan ended: at the text's end, at a brace group with no end (no cut after it, ever),
@@ -249,6 +256,7 @@ pub(super) enum End {
 /// The scan from `from`, 0 or a cut (module docs), giving each cut to `cut` in order until it
 /// returns false.
 pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl FnMut(u32) -> bool) -> End {
+    if u32::try_from(text.len()).is_err() || !text.is_char_boundary(from) { return End::Unclosed; }
     let cpu = Cpu::BASELINE;
     let bytes = text.as_bytes();
     let (mut pos, mut frontmatter) = match from {
@@ -268,10 +276,11 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
     let mut nested_bang = false;
     'restart: while pos < bytes.len() {
         let mut at = pos;
-        let mut tokens = tokenize(&text[pos..], frontmatter, cpu);
+        let Some(tail) = text.get(pos..) else { return End::Unclosed };
+        let mut tokens = tokenize(tail, frontmatter, cpu);
         while at < bytes.len() {
             let start = at;
-            let rest = &text[start..];
+            let Some(rest) = text.get(start..) else { return End::Unclosed };
             // Decide before advancing the lexer. An unterminated legacy cr#
             // would otherwise search to EOF at each such prefix.
             let (kind, len, restart) = if let Some(len) = crate::opaque::legacy_c_prefix(rest, options) {
@@ -280,14 +289,15 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
                 // Opaque literals have no structural role, even on errors.
                 (TokenKind::Unknown, literal.len, true)
             } else {
-                let token = tokens.next().expect("a token where text is left");
+                let Some(token) = tokens.next() else { return End::Unclosed };
                 if let Some(prefix) = crate::opaque::token_prefix(token.kind, options) {
                     (prefix.kind, wide(prefix.len), true)
                 } else {
                     (token.kind, wide(token.len), false)
                 }
             };
-            at += len;
+            let Some(word) = rest.get(..len).filter(|word| !word.is_empty()) else { return End::Unclosed };
+            at = start.saturating_add(len);
             if is_trivia(kind) {
                 continue;
             }
@@ -302,7 +312,6 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
                     ((!is_doc(kind, DocStyle::Inner)).then_some(cut), Pending::None)
                 }
                 Pending::Brace(cut) => {
-                    let word = &text[start..at];
                     let item = ident && !matches!(word, "as" | "else" | "where");
                     ((item || is_doc(kind, DocStyle::Outer)).then_some(cut), Pending::None)
                 }
@@ -326,7 +335,7 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
             // Only the bang after '#' belongs to an inner attribute. Bracket
             // depth shields the contents of both #[...] and #![...].
             if depth == 0 {
-                path_only &= (ident && !prev_ident && &text[start..at] != "impl")
+                path_only &= (ident && !prev_ident && word != "impl")
                     || matches!(kind, TokenKind::Colon | TokenKind::Pound | TokenKind::OpenBracket)
                     || (prev_pound && kind == TokenKind::Bang)
                     || is_doc(kind, DocStyle::Outer)
@@ -341,7 +350,8 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
             }
             if kind == TokenKind::OpenBrace && depth == 0 {
                 let Ok(inside) = skip_body_with(cpu, rest, options) else { return End::Unclosed };
-                pos = start + inside + 1;
+                if inside >= rest.len() { return End::Unclosed; }
+                pos = start.saturating_add(inside).saturating_add(1);
                 if !macro_input {
                     pending = Pending::Brace(offset(pos));
                 }
@@ -350,7 +360,7 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
             } else if kind == TokenKind::Semi && depth == 0 {
                 pending = Pending::Semi(offset(at));
             } else if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
-                depth += 1;
+                depth = depth.saturating_add(1);
             } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 // An unbalanced closer is an error the parser reports; the scan stays at the top.
                 depth = depth.saturating_sub(1);
@@ -419,9 +429,8 @@ enum Plant {
 /// after it. When it makes none, it runs to the end, which is the bound: never more than one
 /// scan of the text after `b`, and [`Resplit::synced`] says so.
 ///
-/// # Panics
-///
-/// When `prev` is not the parts of `prev_text` (they do not cover it in order).
+/// Invalid previous ranges cause a full rescan. A file too large for u32
+/// offsets yields no parts.
 pub fn resplit<'a>(prev_text: &str, prev: &[Part], text: &str) -> Resplit<'a> using alloc: Alloc<'a> {
     resplit_with(prev_text, prev, text, SkipOptions::CURRENT)
 }
@@ -444,33 +453,40 @@ fn resplit_in<'a>(
     options: SkipOptions,
     plant: Plant,
 ) -> Resplit<'a> using alloc: Alloc<'a> {
-    assert!(
-        prev.first().is_some_and(|part| part.range.start == 0)
-            && prev.last().is_some_and(|part| wide(part.range.end) == prev_text.len())
-            && prev.windows(2).all(|pair| pair[0].range.end == pair[1].range.start),
-        "the previous parts do not cover the previous text in order"
-    );
+    let mut parts = vector::<Part>(alloc);
+    let mut cursor = 0;
+    let valid = !prev.is_empty() && prev.iter().all(|part| {
+        let range = part.range;
+        if range.start != cursor || (range.start == range.end && !prev_text.is_empty())
+            || prev_text.get(range.to_usize()).is_none() { return false; }
+        cursor = range.end;
+        true
+    }) && wide(cursor) == prev_text.len();
+    if !valid || u32::try_from(text.len()).is_err() {
+        serial_ranges(text, options, |range| {
+            if let Some(bytes) = text.as_bytes().get(range.to_usize()) {
+                with alloc = alloc { parts.push(Part { range, digest: part_digest(bytes) }); }
+            }
+        });
+        return Resplit { parts: parts.freeze(), rescanned: Range::new(0, u32::try_from(text.len()).unwrap_or(0)), synced: false };
+    }
     let (old, new) = (prev_text.as_bytes(), text.as_bytes());
     let prefix = common_prefix(old, new);
-    let suffix = common_suffix(&old[prefix..], &new[prefix..]);
-    let (old_end, new_end) = (offset(old.len() - suffix), offset(new.len() - suffix));
+    let suffix = common_suffix(old.get(prefix..).unwrap_or_default(), new.get(prefix..).unwrap_or_default());
+    let (old_end, new_end) = (offset(old.len().saturating_sub(suffix)), offset(new.len().saturating_sub(suffix)));
     let prefix = offset(prefix);
-    let mut parts = vector::<Part>(alloc);
-    parts.reserve(prev.len() + 4);
+    parts.reserve(prev.len().saturating_add(4));
     // An edit can extend a part's only token and invalidate the cut before it.
     // Rescan its predecessor too, even when the edit is an append.
     let before = prev.partition_point(|part| part.range.end < prefix);
-    let from = match before {
-        0 => 0,
-        before => prev[before - 1].range.start,
-    };
-    parts.extend_from_slice(&prev[..before.saturating_sub(1)]);
+    let from = prev.get(before.saturating_sub(1)).map_or(0, |part| part.range.start);
+    parts.extend_from_slice(prev.get(..before.saturating_sub(1)).unwrap_or_default());
     let retained = parts.len();
     let mut start = from;
     let mut synced = None;
     scan(text, wide(from), options, |cut| {
         if cut >= new_end {
-            let old_cut = old_end + (cut - new_end);
+            let old_cut = old_end.saturating_add(cut.saturating_sub(new_end));
             if let Ok(at) = prev.binary_search_by_key(&old_cut, |part| part.range.start) {
                 synced = Some(at);
                 return false;
@@ -486,23 +502,23 @@ fn resplit_in<'a>(
         .then(|| prev.partition_point(|part| part.range.start < old_end.max(1)))
         .filter(|&at| at < prev.len());
     let kept = synced.or(planted);
-    let shift = |at: u32| new_end + (at - old_end);
-    let rescanned_end = kept.map_or(offset(new.len()), |at| shift(prev[at].range.start));
+    let shift = |at: u32| new_end.saturating_add(at.saturating_sub(old_end));
+    let rescanned_end = kept.and_then(|at| prev.get(at)).map_or(offset(new.len()), |part| shift(part.range.start));
     if planted.is_some() {
         let end =
-            retained + parts[retained..].partition_point(|part| part.range.end < rescanned_end);
+            retained.saturating_add(parts.get(retained..).unwrap_or_default().partition_point(|part| part.range.end < rescanned_end));
         parts.truncate(end);
         start = parts.last().map_or(from, |part| part.range.end);
     }
     parts.push(Part { range: Range::new(start, rescanned_end), digest: ContentId([0; 32]) });
-    for batch in parts[retained..].chunks_mut(BATCH) {
+    for batch in parts.get_mut(retained..).unwrap_or_default().chunks_mut(BATCH) {
         let digests = digest_batch::<SideBySide>(new, batch.iter().map(|part| part.range));
         for (part, digest) in batch.iter_mut().zip(digests) {
             part.digest = digest;
         }
     }
     if let Some(at) = kept {
-        for part in &prev[at..] {
+        for part in prev.get(at..).unwrap_or_default() {
             let range = Range::new(shift(part.range.start), shift(part.range.end));
             parts.push(Part { range, digest: part.digest });
         }
@@ -518,15 +534,17 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize) -> crate::Guarded<'a, Vec<u32
     let bytes = text.as_bytes();
     let chunks = chunks.clamp(1, bytes.len().max(1));
     let mut starts = vector::<u32>(alloc);
+    if u32::try_from(text.len()).is_err() { return starts.freeze(); }
     starts.push(0);
     for share in 1..chunks {
         let from = bytes.len() / chunks * share;
-        if from < wide(*starts.last().expect("0 is first")) {
+        if starts.last().is_some_and(|&last| from < wide(last)) {
             continue;
         }
         // Return the chosen line start through the visitor's early-exit value.
-        let next = try_for_each_newline(&bytes[from..], |newline| {
-            let at = from + newline + 1;
+        let Some(tail) = bytes.get(from..) else { break };
+        let next = try_for_each_newline(tail, |newline| {
+            let at = from.saturating_add(newline).saturating_add(1);
             match bytes.get(at) {
                 Some(byte)
                     if !byte.is_ascii_whitespace() && !matches!(byte, b'}' | b')' | b']') =>
@@ -596,7 +614,7 @@ pub fn join<'a>(
     join_with(text, chunks, SkipOptions::CURRENT)
 }
 
-/// Reconcile scans from [`speculate_with`]. Panics if their literal rules differ from `options`.
+/// Reconcile scans from [`speculate_with`]. Invalid seams or incompatible options trigger a serial scan.
 pub fn join_with<'a>(
     text: &str,
     chunks: &[Speculated<'_>],
@@ -611,13 +629,25 @@ fn join_cuts<'a>(
     chunks: &[Speculated<'_>],
     options: SkipOptions,
 ) -> (Guarded<'a, Vec<u32>>, usize) using alloc: Alloc<'a> {
-    assert!(chunks.iter().all(|chunk| chunk.options == options), "inconsistent literal rules");
     let mut cuts = vector::<u32>(alloc);
     let mut again = 0usize;
-    let Some(first) = chunks.first() else {
-        return (cuts, 0);
+    if u32::try_from(text.len()).is_err() { return (cuts, 0); }
+    let valid = chunks.iter().all(|chunk| {
+        let mut prev = chunk.start;
+        chunk.options == options && text.is_char_boundary(wide(prev))
+            && chunk.cuts.iter().all(|&cut| {
+                let good = cut > prev && text.is_char_boundary(wide(cut));
+                prev = cut;
+                good
+            })
+    });
+    let Some(first) = chunks.first().filter(|chunk| valid && chunk.start == 0) else {
+        scan(text, 0, options, |cut| {
+            with alloc = alloc { cuts.push(cut) }
+            true
+        });
+        return (cuts, text.len());
     };
-    assert_eq!(first.start, 0, "the first chunk starts the text");
     cuts.extend_from_slice(&first.cuts);
     let mut end = first.end;
     let mut next = 1;
@@ -627,21 +657,21 @@ fn join_cuts<'a>(
         let covers = |chunk: &Speculated<'_>| {
             chunk.end != End::Stopped || chunk.cuts.last().is_some_and(|cut| *cut > last)
         };
-        if !covers(&chunks[next]) {
+        let Some(candidate) = chunks.get(next) else { break };
+        if !covers(candidate) {
             next += 1;
             continue;
         }
-        let mut synced = chunks[next].cuts.binary_search(&last).ok().map(|at| (next, at));
+        let mut synced = candidate.cuts.binary_search(&last).ok().map(|at| (next, at));
         if synced.is_none() {
             let mut look = next;
             let resumed = wide(last);
             let before = again;
             end = scan(text, resumed, options, |cut| {
                 with alloc = alloc { cuts.push(cut) }
-                again = before + (wide(cut) - resumed);
-                while look < chunks.len()
-                    && chunks[look].end == End::Stopped
-                    && chunks[look].cuts.last().is_some_and(|last| *last < cut)
+                again = before.saturating_add(wide(cut).saturating_sub(resumed));
+                while chunks.get(look).is_some_and(|chunk| chunk.end == End::Stopped
+                    && chunk.cuts.last().is_some_and(|last| *last < cut))
                 {
                     look += 1;
                 }
@@ -654,14 +684,16 @@ fn join_cuts<'a>(
                 }
             });
             if synced.is_none() {
-                again = before + (text.len() - resumed);
+                again = before.saturating_add(text.len().saturating_sub(resumed));
                 break;
             }
         }
-        let (chunk, at) = synced.expect("synced above");
-        cuts.extend_from_slice(&chunks[chunk].cuts[at + 1..]);
-        end = chunks[chunk].end;
-        next = chunk + 1;
+        let Some((chunk, at)) = synced else { break };
+        let Some(scan) = chunks.get(chunk) else { break };
+        let Some(tail) = scan.cuts.get(at.saturating_add(1)..) else { break };
+        cuts.extend_from_slice(tail);
+        end = scan.end;
+        next = chunk.saturating_add(1);
     }
     // The last chunk's scan stopped at its first cut past `until`, the text's end: it ran out.
     if end == End::Stopped && next >= chunks.len() {
@@ -670,7 +702,7 @@ fn join_cuts<'a>(
             with alloc = alloc { cuts.push(cut) }
             true
         });
-        again += text.len() - resumed;
+        again = again.saturating_add(text.len().saturating_sub(resumed));
     }
     (cuts, again)
 }

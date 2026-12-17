@@ -65,9 +65,47 @@ fn slice_token_span<'a>(view: ZirView<'a>, first: usize, last: usize) -> Option<
     if first > last || last >= view.token_ranges.len() {
         return None;
     }
-    let lo = view.token_ranges[first].start as usize;
-    let hi = view.token_ranges[last].end as usize;
-    view.strings.get(lo..hi).and_then(|b| core::str::from_utf8(b).ok())
+    let lo = view.token_ranges.get(first)?.as_range().start;
+    let hi = view.token_ranges.get(last)?.as_range().end;
+    let Ok(text) = core::str::from_utf8(view.strings.get(lo..hi)?) else { return None };
+    Some(text)
+}
+
+/// Reject truncated instruction columns and invalid parser words before reading a clause.
+/// The checked word slice bounds all subsequent cursor and depth increments.
+fn clauses<'a>(
+    view: ZirView<'a>, item: ItemIdx, expected: ItemKind,
+) -> impl Iterator<Item = (ZirInst, RangeU32, usize, &'a [u32])> {
+    let body = (|| {
+        let Ok(idx) = usize::try_from(item.0) else { return None };
+        if ItemKind::from_byte(*view.item_kind.get(idx)?) != Some(expected) {
+            return None;
+        }
+        let body = *view.item_body_range.get(idx)?;
+        let range = body.as_range();
+        view.tags.get(range.clone())?;
+        view.data.get(range.clone())?;
+        view.inst_item.get(range.clone())?;
+        view.inst_tokens.get(range)?;
+        Some(body.start..body.end)
+    })();
+    body.into_iter().flatten().filter_map(move |inst| {
+        let Ok(i) = usize::try_from(inst) else { return None };
+        if *view.inst_item.get(i)? != item.0
+            || ZirTag::from_byte(*view.tags.get(i)?) != Some(ZirTag::Syntax)
+            || *view.data.get(i)? & 0xffff != u64::from(u16::from(K::SPEC_CLAUSE))
+        {
+            return None;
+        }
+        let toks = *view.inst_tokens.get(i)?;
+        let range = toks.as_range();
+        let words = view.raw_tokens.get(range.clone())?;
+        view.token_ranges.get(range.clone())?;
+        if !words.iter().copied().all(crate::body::valid_word) {
+            return None;
+        }
+        Some((ZirInst(inst), toks, range.start, words))
+    })
 }
 
 /// Validates a qualified dotted Lean 4 theorem path (e.g. `BlazeLir.LawfulTraits.nat_ord_refl`),
@@ -109,47 +147,32 @@ pub fn extract_trait_laws<'a>(
     if view.extensions.is_none() {
         return LinearGuard::dismiss(out);
     }
-    let idx = trait_item.0 as usize;
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Trait as u8) {
-        return LinearGuard::dismiss(out);
-    }
-    let body = view.item_body_range[idx];
-    for inst in body.start..body.end {
-        let i = inst as usize;
-        if view.inst_item[i] != trait_item.0 {
+    for (inst, toks, start, words) in clauses(view, trait_item, ItemKind::Trait) {
+        let end = toks.as_range().end;
+        if words.len() < 6 {
             continue;
         }
-        if view.tags[i] != ZirTag::Syntax as u8 {
-            continue;
-        }
-        let syntax = (view.data[i] & 0xFFFF) as u16;
-        if syntax != K::SPEC_CLAUSE as u16 {
-            continue;
-        }
-        let toks = view.inst_tokens[i];
-        let start = toks.start as usize;
-        let end = toks.end as usize;
-        if start + 5 >= end || end > view.raw_tokens.len() {
-            continue;
-        }
+        let kind_at = |index: usize| {
+            words.get(index.checked_sub(start)?).copied().map(parser::word_kind)
+        };
         // Lead keyword MUST be exact `"law"`.
         if view.raw_token_text(start) != "law" {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 1]) != K::IDENT {
+        if kind_at(start + 1) != Some(K::IDENT) {
             continue;
         }
         let name = view.raw_token_text(start + 1);
+        if name.is_empty() { continue; }
 
         // Locate parameter list `(...)` (skipping optional `<generics>`, respecting `{ ... }` const
         // generic blocks so comparisons like `{ 1 < 2 }` never corrupt angle nesting).
         let mut cursor = start + 2;
-        if cursor < end && parser::word_kind(view.raw_tokens[cursor]) == K::L_ANGLE {
-            let mut angle_depth = 0u32;
-            let mut brace_depth = 0u32;
+        if cursor < end && kind_at(cursor) == Some(K::L_ANGLE) {
+            let mut angle_depth = 0usize;
+            let mut brace_depth = 0usize;
             while cursor < end {
-                let word = view.raw_tokens[cursor];
-                let kind = parser::word_kind(word);
+                let Some(kind) = kind_at(cursor) else { break };
                 if kind == K::L_CURLY {
                     brace_depth += 1;
                 } else if kind == K::R_CURLY {
@@ -159,7 +182,7 @@ pub fn extract_trait_laws<'a>(
                 } else if brace_depth == 0 && kind == K::R_ANGLE {
                     // Raw parser words split both arrows into joint punctuation.
                     // A composite THIN_ARROW or FAT_ARROW never enters this branch.
-                    let prev = view.raw_tokens[cursor - 1];
+                    let Some(&prev) = view.raw_tokens.get(cursor - 1) else { break };
                     let arrow = prev & parser::JOINT != 0
                         && matches!(parser::word_kind(prev), K::MINUS | K::EQ);
                     if !arrow {
@@ -173,14 +196,14 @@ pub fn extract_trait_laws<'a>(
                 cursor += 1;
             }
         }
-        if cursor >= end || parser::word_kind(view.raw_tokens[cursor]) != K::L_PAREN {
+        if cursor >= end || kind_at(cursor) != Some(K::L_PAREN) {
             continue;
         }
         let lparen = cursor;
-        let mut paren_depth = 0u32;
+        let mut paren_depth = 0usize;
         let mut rparen = None;
         for t in lparen..end {
-            let kind = parser::word_kind(view.raw_tokens[t]);
+            let Some(kind) = kind_at(t) else { break };
             if kind == K::L_PAREN {
                 paren_depth += 1;
             } else if kind == K::R_PAREN {
@@ -193,18 +216,19 @@ pub fn extract_trait_laws<'a>(
         }
         let Some(rp) = rparen else { continue };
         let colon = rp + 1;
-        if colon >= end || parser::word_kind(view.raw_tokens[colon]) != K::COLON {
+        if colon >= end || kind_at(colon) != Some(K::COLON) {
             continue;
         }
         let semi = end - 1;
-        if parser::word_kind(view.raw_tokens[semi]) != K::SEMICOLON {
+        if kind_at(semi) != Some(K::SEMICOLON) {
             continue;
         }
         if colon + 1 >= semi {
             continue;
         }
         let params_text = if lparen + 1 < rp {
-            slice_token_span(view, lparen + 1, rp - 1).unwrap_or("").trim()
+            let Some(params) = slice_token_span(view, lparen + 1, rp - 1) else { continue };
+            params.trim()
         } else {
             ""
         };
@@ -213,7 +237,7 @@ pub fn extract_trait_laws<'a>(
         };
         out.push(ZirTraitLaw {
             trait_item,
-            inst: ZirInst(inst),
+            inst,
             name,
             params_text,
             expr_text: expr_raw.trim(),
@@ -235,44 +259,30 @@ pub fn extract_impl_proofs<'a>(
     if view.extensions.is_none() {
         return LinearGuard::dismiss(out);
     }
-    let idx = impl_item.0 as usize;
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
-        return LinearGuard::dismiss(out);
-    }
-    let body = view.item_body_range[idx];
-    for inst in body.start..body.end {
-        let i = inst as usize;
-        if view.inst_item[i] != impl_item.0 {
+    for (inst, toks, start, words) in clauses(view, impl_item, ItemKind::Impl) {
+        let end = toks.as_range().end;
+        if words.len() < 5 {
             continue;
         }
-        if view.tags[i] != ZirTag::Syntax as u8 {
-            continue;
-        }
-        let syntax = (view.data[i] & 0xFFFF) as u16;
-        if syntax != K::SPEC_CLAUSE as u16 {
-            continue;
-        }
-        let toks = view.inst_tokens[i];
-        let start = toks.start as usize;
-        let end = toks.end as usize;
-        if start + 4 >= end || end > view.raw_tokens.len() {
-            continue;
-        }
+        let kind_at = |index: usize| {
+            words.get(index.checked_sub(start)?).copied().map(parser::word_kind)
+        };
         // Lead keyword MUST be exact `"proof"`.
         if view.raw_token_text(start) != "proof" {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 1]) != K::IDENT {
+        if kind_at(start + 1) != Some(K::IDENT) {
             continue;
         }
-        if parser::word_kind(view.raw_tokens[start + 2]) != K::EQ {
+        if kind_at(start + 2) != Some(K::EQ) {
             continue;
         }
         let semi = end - 1;
-        if parser::word_kind(view.raw_tokens[semi]) != K::SEMICOLON {
+        if kind_at(semi) != Some(K::SEMICOLON) {
             continue;
         }
         let law_name = view.raw_token_text(start + 1);
+        if law_name.is_empty() { continue; }
         let rhs_start = start + 3;
         let rhs_end = semi - 1;
         if rhs_start > rhs_end {
@@ -285,12 +295,12 @@ pub fn extract_impl_proofs<'a>(
         // Token-based classification for `<scheme> : <dotted.path>` (handles optional whitespace
         // around `:`, e.g. `lean:BlazeLir.LawfulTraits.nat_ord_refl` or `lean : M.t`).
         // Mirror the parser's single-colon test. A joint `::` starts a path.
-        let colon = view.raw_tokens[rhs_start + 1];
+        let Some(&colon) = view.raw_tokens.get(rhs_start + 1) else { continue };
         let is_scheme_ref = rhs_start + 2 <= rhs_end
-            && parser::word_kind(view.raw_tokens[rhs_start]) == K::IDENT
+            && kind_at(rhs_start) == Some(K::IDENT)
             && parser::word_kind(colon) == K::COLON
             && !(colon & parser::JOINT != 0
-                && parser::word_kind(view.raw_tokens[rhs_start + 2]) == K::COLON);
+                && kind_at(rhs_start + 2) == Some(K::COLON));
         let kind = if is_scheme_ref {
             if view.raw_token_text(rhs_start) != "lean" {
                 continue;
@@ -311,7 +321,7 @@ pub fn extract_impl_proofs<'a>(
         };
         out.push(ZirImplProof {
             impl_item,
-            inst: ZirInst(inst),
+            inst,
             law_name,
             kind,
             token_range: toks,

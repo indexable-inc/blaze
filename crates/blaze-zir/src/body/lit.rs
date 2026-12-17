@@ -55,7 +55,7 @@ fn arbitrary_int_suffix(s: &str) -> Option<IntSuffix> {
         b'u' => false,
         _ => return None,
     };
-    if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' {
+    if digits.is_empty() || digits.len() > 3 || digits.first() == Some(&b'0') {
         return None;
     }
     let mut bits: u16 = 0;
@@ -87,9 +87,9 @@ fn float_ty(s: &str) -> Option<FloatTy> {
 /// float, as rustc reads it.
 fn int(text: &str) -> Option<Lit> {
     let (digits, radix) = match text.get(..2) {
-        Some("0x" | "0X") => (&text[2..], 16),
-        Some("0o" | "0O") => (&text[2..], 8),
-        Some("0b" | "0B") => (&text[2..], 2),
+        Some("0x" | "0X") => (text.get(2..)?, 16),
+        Some("0o" | "0O") => (text.get(2..)?, 8),
+        Some("0b" | "0B") => (text.get(2..)?, 2),
         Some(_) | None => (text, 10),
     };
     let digits = digits.trim_start_matches('_');
@@ -111,6 +111,7 @@ fn int(text: &str) -> Option<Lit> {
 
 fn float_suffix(text: &str) -> Option<Option<FloatTy>> {
     // Let the lexer consume the fraction and signed exponent before validating the whole suffix.
+    let expected_len = u32::try_from(text.len()).ok()?;
     let token = tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE).next()?;
     let TokenKind::Literal {
         kind: LiteralKind::Float { base: Base::Decimal, empty_exponent: false },
@@ -118,10 +119,10 @@ fn float_suffix(text: &str) -> Option<Option<FloatTy>> {
     } = token.kind else {
         return None;
     };
-    if token.len as usize != text.len() {
+    if token.len != expected_len {
         return None;
     }
-    match text.get(suffix_start as usize..)? {
+    match text.get(usize::try_from(suffix_start).ok()?..)? {
         "" => Some(None),
         suffix => float_ty(suffix).map(Some),
     }
@@ -132,36 +133,19 @@ fn float_suffix(text: &str) -> Option<Option<FloatTy>> {
 fn byte_string_len(text: &str) -> Option<u64> {
     let body = text.strip_prefix('b')?;
     let (start, end, raw) = str_contents(body)?;
-    let inner = &body[start..end];
+    let inner = body.get(start..end)?;
+    let mut len = Some(0u64);
+    let mut each = |_: core::ops::Range<usize>, byte: Result<u8, parser::unescape::EscapeError>| match byte {
+        Ok(_) => len = len.and_then(|n| n.checked_add(1)),
+        Err(e) if e.is_fatal() => len = None,
+        Err(_) => {}
+    };
     if raw {
-        return Some(crlf_len(inner));
+        parser::unescape::check_raw_byte_str(inner, &mut each);
+    } else {
+        parser::unescape::unescape_byte_str(inner, &mut each);
     }
-    let bytes = inner.as_bytes();
-    let mut len = 0u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => match bytes.get(i + 1)? {
-                b'x' => i += 4,
-                b'\n' | b'\r' => {
-                    i += 1;
-                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => i += 2,
-            },
-            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
-            _ => i += 1,
-        }
-        len += 1;
-    }
-    Some(len)
-}
-
-fn crlf_len(s: &str) -> u64 {
-    (s.len() - s.matches("\r\n").count()) as u64
+    len
 }
 
 /// Byte range `(start, end)` of a quoted string literal's contents inside `text`, plus whether
@@ -173,7 +157,7 @@ fn crlf_len(s: &str) -> u64 {
 pub(crate) fn str_contents(text: &str) -> Option<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     if bytes.first() == Some(&b'r') {
-        let hashes = bytes[1..].iter().take_while(|&&b| b == b'#').count();
+        let hashes = bytes.get(1..)?.iter().take_while(|&&b| b == b'#').count();
         let open_quote = 1 + hashes;
         if bytes.get(open_quote) != Some(&b'"') {
             return None;
@@ -183,13 +167,13 @@ pub(crate) fn str_contents(text: &str) -> Option<(usize, usize, bool)> {
         if start > close_quote || bytes.get(close_quote) != Some(&b'"') {
             return None;
         }
-        if !bytes[close_quote + 1..].iter().all(|&b| b == b'#') {
+        if !bytes.get(close_quote + 1..)?.iter().all(|&b| b == b'#') {
             return None;
         }
         return Some((start, close_quote, true));
     }
     let end = bytes.len().checked_sub(1)?;
-    if bytes.first() == Some(&b'"') && end >= 1 && bytes[end] == b'"' {
+    if bytes.first() == Some(&b'"') && end >= 1 && bytes.last() == Some(&b'"') {
         return Some((1, end, false));
     }
     None
@@ -202,7 +186,7 @@ pub(crate) fn decode_str_lit(text: &str, out: &mut cap::String, alloc: Alloc<'_>
     let Some((start, end, raw)) = str_contents(text) else {
         return false;
     };
-    let contents = &text[start..end];
+    let Some(contents) = text.get(start..end) else { return false };
     let mut ok = true;
     let mut each = |_r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
         Ok(c) => {

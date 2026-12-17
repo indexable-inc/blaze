@@ -51,9 +51,7 @@ impl fmt::Display for TypeTextRefused<'_, '_> {
 /// type of the same text. A macro call in it is kept as the unexpanded type-macro row a
 /// signature's is (nothing is expanded here).
 ///
-/// # Panics
-///
-/// When `text` is longer than `u32::MAX` bytes.
+/// Oversized inputs are refused as syntax errors at the offset limit.
 ///
 /// [`TypeRef`]: crate::body::TypeRef
 pub fn lower_type_text<'a, 't>(
@@ -110,7 +108,10 @@ fn lower_type<'a, 't>(
     marks: Option<crate::body::mark_site::ItemMarks<'t>>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
-    assert!(u32::try_from(text.len()).is_ok(), "a type text of over 4 GiB: ranges are u32 pairs");
+    if u32::try_from(text.len()).is_err() {
+        return Err(TypeTextRefused::Syntax { offset: u32::MAX, token: "" });
+    }
+    let malformed = || TypeTextRefused::Syntax { offset: offset(text.len()), token: "" };
     let pe = parser_edition(edition);
     let lexed = LexedStr::new(pe, text);
     if let Some((i, _)) = lexed.errors().next() {
@@ -132,27 +133,30 @@ fn lower_type<'a, 't>(
                 if n == 0 && kind == SyntaxKind::ERROR {
                     wrapped = true;
                 }
-                depth += 1;
+                depth = depth.checked_add(1).ok_or_else(malformed)?;
             }
-            Step::Exit => depth -= 1,
+            Step::Exit => depth = depth.checked_sub(1).ok_or_else(malformed)?,
             Step::Token { n_input_tokens, .. } => {
                 if wrapped && depth == 1 {
                     let (offset, token) = input_token_at(text, &lexed, consumed);
                     return Err(TypeTextRefused::Trailing { offset, token });
                 }
-                consumed += usize::from(n_input_tokens);
+                consumed = consumed.checked_add(usize::from(n_input_tokens)).ok_or_else(malformed)?;
             }
             Step::FloatSplit { ends_in_dot } => {
                 // As in feed::float_split, one token closes one field for
                 // `0.` or both fields for `0.0`.
-                consumed += 1;
-                depth -= 1 + usize::from(!ends_in_dot);
+                consumed = consumed.checked_add(1).ok_or_else(malformed)?;
+                depth = depth.checked_sub(if ends_in_dot { 1 } else { 2 }).ok_or_else(malformed)?;
             }
             Step::Error { .. } => {
                 let (offset, token) = input_token_at(text, &lexed, consumed);
                 return Err(TypeTextRefused::Syntax { offset, token });
             }
         }
+    }
+    if depth != 0 || consumed > lexed.len() {
+        return Err(malformed());
     }
     let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
     if let Some(marks) = marks {
@@ -175,7 +179,7 @@ fn input_token_at<'t>(text: &'t str, lexed: &LexedStr<'_>, n: usize) -> (u32, &'
         }
         if seen == n {
             let r = lexed.text_range(i);
-            return (offset(r.start), &text[r]);
+            return (offset(r.start), text.get(r).unwrap_or(""));
         }
         seen += 1;
     }
@@ -187,12 +191,15 @@ fn syntax_at_lexed<'a, 't>(
     lexed: &LexedStr<'_>,
     i: usize,
 ) -> TypeTextRefused<'a, 't> {
+    if i >= lexed.len() {
+        return TypeTextRefused::Syntax { offset: offset(text.len()), token: "" };
+    }
     let r = lexed.text_range(i);
-    TypeTextRefused::Syntax { offset: offset(r.start), token: &text[r] }
+    TypeTextRefused::Syntax { offset: offset(r.start), token: text.get(r).unwrap_or("") }
 }
 
 fn offset(at: usize) -> u32 {
-    u32::try_from(at).expect("checked: the text is under 4 GiB")
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

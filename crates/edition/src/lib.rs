@@ -55,13 +55,15 @@ impl Edition {
     pub const LATEST: Edition = Edition::Edition2024;
     pub const CURRENT: Edition = Edition::Edition2024;
 
+    /// Decode a syntax-context discriminant. Unknown values use the default
+    /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
         match u32 {
             0 => Edition::Edition2015,
             1 => Edition::Edition2018,
             2 => Edition::Edition2021,
             3 => Edition::Edition2024,
-            _ => panic!("invalid edition"),
+            _ => Self::DEFAULT,
         }
     }
 
@@ -507,12 +509,9 @@ impl Extensions {
         Extensions::ENUM_LITERALS,
     ];
     /// How many low bits the set takes: one per extension.
-    pub const BITS: u32 = {
-        let bytes = Self::ALL.len().to_le_bytes();
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    };
+    pub const BITS: u32 = Self::KNOWN.count_ones();
     /// Every bit some extension has.
-    const KNOWN: u8 = (1 << Self::BITS) - 1;
+    const KNOWN: u8 = Self::ALL_BLAZE.bits;
 
     /// The set as one byte, for a key or an encoding, as [`Extensions::from_bits`] reads it
     /// back.
@@ -646,6 +645,15 @@ mod blaze_edition_tests {
         BlazeEdition, Edition, Extensions, FileEdition, KnownBlazeEditions, NoEdition, PackageEdition,
         ParseEditionError, VerificationEnabled,
     };
+
+    #[test]
+    fn edition_discriminants() {
+        for (raw, edition) in (0u32..).zip(Edition::iter()) {
+            assert_eq!(Edition::from_u32(raw), edition);
+        }
+        assert_eq!(Edition::from_u32(4), Edition::DEFAULT);
+        assert_eq!(Edition::from_u32(u32::MAX), Edition::DEFAULT);
+    }
 
     #[test]
     fn verification_is_separate_from_token_extensions() {

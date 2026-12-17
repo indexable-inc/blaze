@@ -22,16 +22,21 @@ impl Name {
     /// A positional field's name, written as a decimal index.
     pub const fn of_index(mut index: u32) -> Name {
         let mut bytes = [0; 10];
-        let mut at = bytes.len();
-        loop {
-            at -= 1;
-            bytes[at] = b'0' + (index % 10) as u8;
+        let mut slots: &mut [u8] = &mut bytes;
+        while let Some((slot, rest)) = slots.split_last_mut() {
+            let [digit, ..] = (index % 10).to_le_bytes();
+            *slot = b'0' + digit;
             index /= 10;
             if index == 0 {
                 break;
             }
+            slots = rest;
         }
-        let (_, digits) = bytes.split_at(at);
+        // Padding is NUL, distinct from the ASCII digit zero.
+        let mut digits: &[u8] = &bytes;
+        while let Some((&0, rest)) = digits.split_first() {
+            digits = rest;
+        }
         Self::of_bytes(digits)
     }
 
@@ -98,7 +103,8 @@ impl List {
 
     /// The range as `usize`s.
     pub const fn range(self) -> core::ops::Range<usize> {
-        self.start as usize..(self.start + self.len) as usize
+        let start = self.start as usize;
+        start..start.saturating_add(self.len as usize)
     }
 }
 
@@ -204,7 +210,10 @@ impl IntTy {
             Self::I32 => 3,
             Self::I64 => 4,
             Self::I128 => 5,
-            Self::Bits(w) => 128 + w.get(),
+            // Use the reserved invalid code for noncanonical public Bits values.
+            Self::Bits(w) => {
+                if Self::is_arbitrary_width(w.get()) { 128 | w.get() } else { 128 }
+            }
         }
     }
 
@@ -224,7 +233,10 @@ impl IntTy {
             3 => Some(Self::I32),
             4 => Some(Self::I64),
             5 => Some(Self::I128),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [byte, ..] = code.to_le_bytes();
+                Self::bits(byte & 0x7f)
+            }
             _ => None,
         }
     }
@@ -233,7 +245,9 @@ impl IntTy {
     #[inline]
     pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
         let w = self.bit_width(ptr_bits);
-        if w >= 128 {
+        if w == 0 {
+            0
+        } else if w >= 128 {
             i128::MAX as u128
         } else {
             (1u128 << (w - 1)) - 1
@@ -336,7 +350,7 @@ impl UintTy {
             Self::U32 => 3,
             Self::U64 => 4,
             Self::U128 => 5,
-            Self::Bits(w) => 128 + w.get(),
+            Self::Bits(w) => IntTy::Bits(w).code_u8(),
         }
     }
 
@@ -356,7 +370,10 @@ impl UintTy {
             3 => Some(Self::U32),
             4 => Some(Self::U64),
             5 => Some(Self::U128),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [byte, ..] = code.to_le_bytes();
+                Self::bits(byte & 0x7f)
+            }
             _ => None,
         }
     }
@@ -560,28 +577,25 @@ pub enum Lit {
     Float(Option<FloatTy>),
 }
 
-const INTS: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
-const UINTS: [UintTy; 6] =
-    [UintTy::Usize, UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128];
-const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
-
 fn int_code(s: Option<IntSuffix>) -> u32 {
     match s {
         None => 0,
-        Some(IntSuffix::Int(IntTy::Bits(w))) => 128 + u32::from(w.get()),
-        Some(IntSuffix::Uint(UintTy::Bits(w))) => 256 + u32::from(w.get()),
-        Some(IntSuffix::Int(t)) => 1 + INTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
-        Some(IntSuffix::Uint(t)) => 7 + UINTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
+        Some(IntSuffix::Int(t)) => {
+            if t.is_arbitrary() { t.code() } else { 1 + t.code() }
+        }
+        Some(IntSuffix::Uint(t)) => {
+            if t.is_arbitrary() { 128 + t.code() } else { 7 + t.code() }
+        }
     }
 }
 
 fn int_of(code: u32) -> Option<Option<IntSuffix>> {
     match code {
         0 => Some(None),
-        1..=6 => Some(Some(IntSuffix::Int(INTS[(code - 1) as usize]))),
-        7..=12 => Some(Some(IntSuffix::Uint(UINTS[(code - 7) as usize]))),
-        129..=255 => IntTy::bits((code - 128) as u8).map(|t| Some(IntSuffix::Int(t))),
-        257..=383 => UintTy::bits((code - 256) as u8).map(|t| Some(IntSuffix::Uint(t))),
+        1..=6 => Some(Some(IntSuffix::Int(IntTy::of_code(code - 1)?))),
+        7..=12 => Some(Some(IntSuffix::Uint(UintTy::of_code(code - 7)?))),
+        129..=255 => Some(Some(IntSuffix::Int(IntTy::of_code(code)?))),
+        257..=383 => Some(Some(IntSuffix::Uint(UintTy::of_code(code - 128)?))),
         _ => None,
     }
 }
@@ -589,16 +603,28 @@ fn int_of(code: u32) -> Option<Option<IntSuffix>> {
 fn float_code(s: Option<FloatTy>) -> u32 {
     match s {
         None => 0,
-        Some(t) => 1 + FLOATS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
+        Some(FloatTy::F16) => 1,
+        Some(FloatTy::F32) => 2,
+        Some(FloatTy::F64) => 3,
+        Some(FloatTy::F128) => 4,
     }
 }
 
 fn float_of(code: u32) -> Option<Option<FloatTy>> {
     match code {
         0 => Some(None),
-        1..=4 => Some(Some(FLOATS[(code - 1) as usize])),
+        1 => Some(Some(FloatTy::F16)),
+        2 => Some(Some(FloatTy::F32)),
+        3 => Some(Some(FloatTy::F64)),
+        4 => Some(Some(FloatTy::F128)),
         _ => None,
     }
+}
+
+/// Store both halves of a wide value in adjacent node fields.
+fn words(value: u64) -> (u32, u32) {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
 }
 
 impl Lit {
@@ -609,7 +635,10 @@ impl Lit {
             Lit::Char => (1, 0, 0),
             Lit::Byte => (2, 0, 0),
             Lit::Str => (3, 0, 0),
-            Lit::ByteStr(len) => (4, len as u32, (len >> 32) as u32),
+            Lit::ByteStr(len) => {
+                let (lo, hi) = words(len);
+                (4, lo, hi)
+            }
             Lit::CStr => (5, 0, 0),
             Lit::Int(s) => (6, int_code(s), 0),
             Lit::Float(s) => (7, float_code(s), 0),
@@ -771,9 +800,18 @@ pub struct Segment {
     pub trait_: Option<TypeId>,
 }
 
+// Table order defines the wire tags independently of enum declaration order.
+// Reserve u16::MAX for missing entries so decode rejects an incomplete table.
+fn wire_tag<T: PartialEq>(table: &[T], value: T) -> u16 {
+    match table.iter().position(|entry| *entry == value) {
+        Some(index) => u16::try_from(index).unwrap_or(u16::MAX),
+        None => u16::MAX,
+    }
+}
+
 impl Segment {
     pub(crate) fn encode(self) -> Node {
-        let kind = SEG_KINDS.iter().position(|k| *k == self.kind).map_or(0, |i| i as u16);
+        let kind = wire_tag(&SEG_KINDS, self.kind);
         let flags = kind
             | (self.has_args as u16) << 4
             | (self.parenthesized as u16) << 5
@@ -1616,7 +1654,7 @@ const BIN_OPS: [BinOp; 18] = [
 const UN_OPS: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::Deref];
 
 fn bin_code(op: BinOp) -> u16 {
-    BIN_OPS.iter().position(|o| *o == op).map_or(0, |i| i as u16)
+    wire_tag(&BIN_OPS, op)
 }
 
 fn bin_of(code: u16) -> Option<BinOp> {
@@ -1698,7 +1736,7 @@ impl Expr {
             E::Field { base, name } => Node { a: base.0, b: name.0, ..n(17) },
             E::TupleField { base, index } => Node { a: base.0, b: index, ..n(18) },
             E::Unary { op, operand } => {
-                let code = UN_OPS.iter().position(|o| *o == op).map_or(0, |i| i as u16);
+                let code = wire_tag(&UN_OPS, op);
                 Node { a: operand.0, ..n(19).with(code) }
             }
             E::Binary { op, lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(20).with(bin_code(op)) },
@@ -2465,10 +2503,6 @@ pub struct Param {
 
 impl Param {
     pub(crate) fn encode(self) -> Node {
-        debug_assert!(
-            !(self.is_using && self.view.is_some()),
-            "a param cannot be both `using` and a `&self.{{...}}` view"
-        );
         let kind = match self.self_kind {
             SelfKind::No => 0,
             SelfKind::Value => 1,
@@ -2476,6 +2510,8 @@ impl Param {
             SelfKind::Ref(Mutbl::Mut) => 3,
             SelfKind::Typed => 4,
         };
+        // In recovered syntax both may be present. The using flag determines
+        // how decode interprets field f, so it also determines what we write.
         let extra = if self.is_using {
             opt(self.using_name.map(|n| n.0))
         } else {
@@ -2841,7 +2877,8 @@ impl FmtPiece {
         let r = BodyRange::new(Range::new(n.a, n.b), lens);
         Ok(match n.flags {
             0 => FmtPiece::Text(r),
-            _ => FmtPiece::Arg { arg: n.c, spec: r },
+            1 => FmtPiece::Arg { arg: n.c, spec: r },
+            _ => return Err(bad("format pieces", n.tag)),
         })
     }
 }
@@ -3287,12 +3324,10 @@ pub enum DiagKind {
     /// patterns"; rustc: "match bindings cannot shadow statics").
     PatternShadows,
     /// An `asm!` breaking a rule of the Reference's inline-assembly chapter, named by
-    /// [`AsmRule`] (`asm.rs`). Encoded with the tag `DIAG_KINDS.len()` and the rule's code in
-    /// `c`.
+    /// [`AsmRule`] (`asm.rs`). Encoded with tag 10 and the rule's code in `c`.
     Asm(AsmRule),
     /// `#[cfg(version("..."))]` used without `#![feature(cfg_version)]` (E0658, RFC 2523).
-    /// Encoded at tag `DIAG_KINDS.len() + 1` so existing tags `0..=DIAG_KINDS.len()` keep their
-    /// persisted meaning.
+    /// Encoded at tag 11 so existing tags keep their persisted meaning.
     UnstableCfgVersion,
 }
 
@@ -3303,51 +3338,40 @@ pub struct Diag {
     pub range: BodyRange,
 }
 
-const DIAG_KINDS: [DiagKind; 10] = [
-    DiagKind::Syntax,
-    DiagKind::BreakOutsideLoop,
-    DiagKind::UndeclaredLabel,
-    DiagKind::ContinueToBlock,
-    DiagKind::AwaitOutsideAsync,
-    DiagKind::YieldOutsideCoroutine,
-    DiagKind::InclusiveRangeNoEnd,
-    DiagKind::FormatArgMissing,
-    DiagKind::FruInDestructuringAssignment,
-    DiagKind::PatternShadows,
-];
-
 impl Diag {
     pub(crate) fn encode(self) -> Node {
         let (code, rule) = match self.kind {
-            DiagKind::Asm(rule) => (DIAG_KINDS.len() as u16, rule.code()),
-            DiagKind::UnstableCfgVersion => {
-                (u16::try_from(DIAG_KINDS.len().saturating_add(1)).unwrap_or(u16::MAX), NONE)
-            }
-            DiagKind::Syntax
-            | DiagKind::BreakOutsideLoop
-            | DiagKind::UndeclaredLabel
-            | DiagKind::ContinueToBlock
-            | DiagKind::AwaitOutsideAsync
-            | DiagKind::YieldOutsideCoroutine
-            | DiagKind::InclusiveRangeNoEnd
-            | DiagKind::FormatArgMissing
-            | DiagKind::FruInDestructuringAssignment
-            | DiagKind::PatternShadows => {
-                let tag = DIAG_KINDS.iter().position(|k| *k == self.kind)
-                    .expect("simple diagnostic has a wire tag");
-                (tag as u16, NONE)
-            }
+            DiagKind::Syntax => (0, NONE),
+            DiagKind::BreakOutsideLoop => (1, NONE),
+            DiagKind::UndeclaredLabel => (2, NONE),
+            DiagKind::ContinueToBlock => (3, NONE),
+            DiagKind::AwaitOutsideAsync => (4, NONE),
+            DiagKind::YieldOutsideCoroutine => (5, NONE),
+            DiagKind::InclusiveRangeNoEnd => (6, NONE),
+            DiagKind::FormatArgMissing => (7, NONE),
+            DiagKind::FruInDestructuringAssignment => (8, NONE),
+            DiagKind::PatternShadows => (9, NONE),
+            DiagKind::Asm(rule) => (10, rule.code()),
+            DiagKind::UnstableCfgVersion => (11, NONE),
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Diag, BadRow> {
-        let kind = if n.tag as usize == DIAG_KINDS.len() {
-            DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?)
-        } else if usize::from(n.tag) == DIAG_KINDS.len() + 1 {
-            DiagKind::UnstableCfgVersion
-        } else {
-            *DIAG_KINDS.get(n.tag as usize).ok_or(bad("diags", n.tag))?
+        let kind = match n.tag {
+            0 => DiagKind::Syntax,
+            1 => DiagKind::BreakOutsideLoop,
+            2 => DiagKind::UndeclaredLabel,
+            3 => DiagKind::ContinueToBlock,
+            4 => DiagKind::AwaitOutsideAsync,
+            5 => DiagKind::YieldOutsideCoroutine,
+            6 => DiagKind::InclusiveRangeNoEnd,
+            7 => DiagKind::FormatArgMissing,
+            8 => DiagKind::FruInDestructuringAssignment,
+            9 => DiagKind::PatternShadows,
+            10 => DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?),
+            11 => DiagKind::UnstableCfgVersion,
+            _ => return Err(bad("diags", n.tag)),
         };
         Ok(Diag { kind, range: BodyRange::new(Range::new(n.a, n.b), lens) })
     }
@@ -3364,13 +3388,9 @@ pub struct CfgRead {
 
 impl CfgRead {
     pub(crate) fn encode(self) -> Node {
-        Node {
-            a: self.name as u32,
-            b: (self.name >> 32) as u32,
-            c: self.value as u32,
-            d: (self.value >> 32) as u32,
-            ..Node::of(0).with(self.answer as u16)
-        }
+        let (a, b) = words(self.name);
+        let (c, d) = words(self.value);
+        Node { a, b, c, d, ..Node::of(0).with(self.answer as u16) }
     }
 
     pub(crate) fn decode(n: Node) -> CfgRead {

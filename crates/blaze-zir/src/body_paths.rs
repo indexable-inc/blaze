@@ -32,7 +32,7 @@ impl<'t> WrittenPath<'t> {
     }
 
     pub fn segments(&self) -> &[&'t str] {
-        &self.segments[..self.len]
+        self.segments.get(..self.len).unwrap_or(&[])
     }
 
     fn push_super(&mut self) -> Option<()> {
@@ -79,22 +79,32 @@ struct Tok<'t> {
     at: u32,
 }
 
-fn tokens<'t, 'a>(text: &'t str) -> Guarded<'a, Vec<Tok<'t>>> using alloc: Alloc<'a> {
+fn tokens<'t, 'a>(text: &'t str) -> Option<Guarded<'a, Vec<Tok<'t>>>> using alloc: Alloc<'a> {
+    if u32::try_from(text.len()).is_err() {
+        return None;
+    }
     let mut out = vector::<Tok<'t>>(alloc);
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
-        at += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { return None };
+        if len == 0 {
+            return None;
+        }
+        at = at.checked_add(len)?;
+        let t = text.get(start..at)?;
         if matches!(
             token.kind,
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
         ) {
             continue;
         }
-        let Some(t) = text.get(start..at) else { break };
-        out.push(Tok { kind: token.kind, text: t, at: u32::try_from(start).unwrap_or(u32::MAX) });
+        let Ok(offset) = u32::try_from(start) else { return None };
+        if out.try_push(Tok { kind: token.kind, text: t, at: offset }).is_err() {
+            return None;
+        }
     }
-    out
+    (at == text.len()).then_some(out)
 }
 
 fn is_word(t: Option<&Tok<'_>>) -> bool {
@@ -158,7 +168,7 @@ fn group_end(t: &[Tok<'_>], at: usize) -> Option<usize> {
     let mut depth = 0u32;
     for (i, tok) in t.iter().enumerate().skip(at) {
         match path_token(tok.kind) {
-            PathToken::Open | PathToken::OpenBrace => depth += 1,
+            PathToken::Open | PathToken::OpenBrace => depth = depth.checked_add(1)?,
             PathToken::Close => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
@@ -185,7 +195,7 @@ fn skip_attrs(t: &[Tok<'_>], mut at: usize) -> Option<(usize, bool)> {
         let mut segments = 1u32;
         let mut i = at + 3;
         while sep_at(t, i) && is_word(t.get(i + 2)) {
-            segments += 1;
+            segments = segments.checked_add(1)?;
             i += 3;
         }
         inert &= inert_attr(first.text, segments);
@@ -242,7 +252,7 @@ pub fn call_path<'t>(
     alloc: Alloc<'_>,
 ) -> Option<(WrittenPath<'t>, bool)> {
     let own = text.get(call.range.start as usize..call.path.end as usize)?;
-    let t = with alloc = alloc { tokens(own) };
+    let t = with alloc = alloc { tokens(own)? };
     let (at, inert) = skip_attrs(&t, 0)?;
     let (path, end) = path_at(&t, at)?;
     (end == t.len()).then_some((path, inert))
@@ -266,22 +276,23 @@ pub enum InputMark<'t> {
 /// Record group ends once, on the first nested call. Only words and colons can
 /// start paths, so openers' offsets are free to hold their closing byte ends.
 /// As in group_end, count all delimiters alike. Unclosed groups reach EOF.
-fn index_group_ends(t: &mut [Tok<'_>], eof: u32) using alloc: Alloc<'_> {
+fn index_group_ends(t: &mut [Tok<'_>], eof: u32) -> bool using alloc: Alloc<'_> {
     let mut ends = vector::<u32>(alloc);
-    let mut i = t.len();
-    while i > 0 {
-        i -= 1;
-        match path_token(t[i].kind) {
+    for token in t.iter_mut().rev() {
+        match path_token(token.kind) {
             PathToken::Close => {
-                ends.push(t[i].at.saturating_add(1));
+                if ends.try_push(token.at.saturating_add(1)).is_err() {
+                    return false;
+                }
             }
             PathToken::Open | PathToken::OpenBrace => {
-                t[i].at = ends.pop().unwrap_or(eof);
+                token.at = ends.pop().unwrap_or(eof);
             }
             PathToken::Word | PathToken::Colon | PathToken::Pound | PathToken::Dollar
             | PathToken::Star | PathToken::Other => {}
         }
     }
+    true
 }
 
 /// The first [`InputMark`] of `call`'s input (the text after its path through its range's
@@ -299,7 +310,8 @@ pub fn input_mark<'t>(
         return Some(InputMark::Unread);
     };
     let base = call.path.end;
-    let mut t = with alloc = alloc { tokens(own) };
+    let scanned = with alloc = alloc { tokens(own) };
+    let Some(mut t) = scanned else { return Some(InputMark::Unread) };
     // `t[0]` is the call's `!`; its input starts after it.
     if !kind_is(t.first(), TokenKind::Bang) {
         return Some(InputMark::Unread);
@@ -325,7 +337,7 @@ pub fn input_mark<'t>(
                 let after_sep = i >= 2 && sep_at(&t, i - 2);
                 !after_dot && !after_sep && !not_a_macro(w)
             }
-            PathToken::Colon => sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))),
+            PathToken::Colon => sep_at(&t, i) && !is_word(i.checked_sub(1).and_then(|p| t.get(p))),
             PathToken::Open | PathToken::OpenBrace | PathToken::Close | PathToken::Star
             | PathToken::Other => false,
         };
@@ -337,13 +349,15 @@ pub fn input_mark<'t>(
                 })
         }) {
             if !indexed {
-                let eof = u32::try_from(own.len()).unwrap_or(u32::MAX);
-                with alloc = alloc {
-                    index_group_ends(&mut t[end + 1..], eof);
+                let Ok(eof) = u32::try_from(own.len()) else { return Some(InputMark::Unread) };
+                let Some(group) = t.get_mut(end + 1..) else { return Some(InputMark::Unread) };
+                indexed = with alloc = alloc { index_group_ends(group, eof) };
+                if !indexed {
+                    return Some(InputMark::Unread);
                 }
-                indexed = true;
             }
-            let range = Range::new(base.saturating_add(tok.at), base.saturating_add(t[end + 1].at));
+            let Some(open) = t.get(end + 1) else { return Some(InputMark::Unread) };
+            let range = Range::new(base.saturating_add(tok.at), base.saturating_add(open.at));
             if !nested(path, range) {
                 return Some(InputMark::Call(range));
             }
@@ -376,7 +390,8 @@ pub fn use_bindings<'t>(
     alloc: Alloc<'_>,
     each: &mut dyn FnMut(UseBinding<'t>),
 ) -> bool {
-    let t = with alloc = alloc { tokens(item) };
+    let scanned = with alloc = alloc { tokens(item) };
+    let Some(t) = scanned else { return false };
     let Some((at, _)) = skip_attrs(&t, 0) else { return false };
     let Some(at) = skip_vis(&t, at) else { return false };
     match kind {
@@ -544,7 +559,7 @@ pub fn item_name<'t>(item: &'t str, kind: NestedKind, alloc: Alloc<'_>) -> Optio
             return None;
         }
     };
-    let t = with alloc = alloc { tokens(item) };
+    let t = with alloc = alloc { tokens(item)? };
     let (at, _) = skip_attrs(&t, 0)?;
     let at = skip_vis(&t, at)?;
     // The keyword is the first word that is the kind's own (`const fn f`: `fn`'s, then `f`).
@@ -572,7 +587,7 @@ pub fn item_name<'t>(item: &'t str, kind: NestedKind, alloc: Alloc<'_>) -> Optio
 /// A `macro_rules!` item statement's name and its rules (the text from the bracket after the
 /// name to the item's end), after its attributes; `None` for a text not of that form.
 pub fn macro_rules_parts<'t>(item: &'t str, alloc: Alloc<'_>) -> Option<(&'t str, &'t str)> {
-    let t = with alloc = alloc { tokens(item) };
+    let t = with alloc = alloc { tokens(item)? };
     let (at, _) = skip_attrs(&t, 0)?;
     if !word_is(t.get(at), "macro_rules") || !kind_is(t.get(at + 1), TokenKind::Bang) {
         return None;

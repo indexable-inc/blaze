@@ -102,7 +102,7 @@ pub fn in_scope<'a, 'b>(
         let mut declares = false;
         for &row in v.rows(block.items)? {
             let item = v.local_item(row)?;
-            if item.syntax == USE as u16 {
+            if item.syntax == u16::from(USE) {
                 found.uses.value_mut().push(BlockUse {
                     depth,
                     text: v.text_at(item.range)?,
@@ -123,7 +123,7 @@ pub fn in_scope<'a, 'b>(
             return Ok(found);
         }
         at = block.parent;
-        depth += 1;
+        depth = depth.checked_add(1).ok_or(TextAt::Row(BadRow { column: "scopes", tag: u16::MAX }))?;
     }
     Err(TextAt::Row(BadRow { column: "scopes", tag: u16::MAX }))
 }
@@ -182,7 +182,7 @@ impl<'a, 'b> Lookup<'a, 'b> {
             let found = in_scope(v, scope, hash, owner.is_some())?;
             self.lists.insert(key, found);
         }
-        let found = self.lists.get(&key).expect("just indexed this scope");
+        let found = self.lists.get(&key).ok_or(TextAt::Row(BadRow { column: "scopes", tag: u16::MAX }))?;
         Ok((local, ask_found(v, name, found, names)?))
     }
 }

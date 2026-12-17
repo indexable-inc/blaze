@@ -15,18 +15,19 @@ pub(super) fn value(
     v: &ZirBodyView<'_>, item: LocalItem, name: NameIdx,
 ) -> Result<Option<ValueName>, TextAt> {
     let kind = item.syntax;
-    Ok(if kind == CONST as u16 {
+    Ok(if kind == u16::from(CONST) {
         Some(ValueName::Const)
-    } else if kind == STATIC as u16 {
+    } else if kind == u16::from(STATIC) {
         Some(ValueName::Static)
-    } else if kind == FN as u16 {
+    } else if kind == u16::from(FN) {
         Some(ValueName::Nothing)
-    } else if kind == STRUCT as u16 {
+    } else if kind == u16::from(STRUCT) {
         // Start after the parsed name, so attributes, comments and raw names cannot
         // masquerade as the keyword or the beginning of the constructor.
         let end = v.name_range(name)?.raw().end;
         let offset = end.checked_sub(item.range.raw().start).ok_or(TextAt::Malformed(item.range))?;
-        let tail = v.text_at(item.range)?.get(offset as usize..).ok_or(TextAt::Malformed(item.range))?;
+        let offset = usize::try_from(offset).map_err(|_| TextAt::Malformed(item.range))?;
+        let tail = v.text_at(item.range)?.get(offset..).ok_or(TextAt::Malformed(item.range))?;
         struct_shape(tail)
     } else {
         None
@@ -56,11 +57,11 @@ fn struct_shape(tail: &str) -> Option<ValueName> {
             in_where = k != T::Lt;
         }
         if groups == 0 && k == T::Lt {
-            angles += 1;
+            angles = angles.checked_add(1)?;
         } else if groups == 0 && k == T::Gt && !minus {
             angles = angles.saturating_sub(1);
         } else if matches!(k, T::OpenParen | T::OpenBrace | T::OpenBracket) {
-            groups += 1;
+            groups = groups.checked_add(1)?;
         } else if matches!(k, T::CloseParen | T::CloseBrace | T::CloseBracket) {
             groups = groups.saturating_sub(1);
         }
@@ -96,7 +97,7 @@ impl<'a> Items<'a> {
                 let mut found = false;
                 for &row in v.rows(block.items)? {
                     let item = v.local_item(row)?;
-                    if item.syntax == USE as u16 {
+                    if item.syntax == u16::from(USE) {
                         found = true;
                     } else if let Some(n) = item.name {
                         if let Some(answer) = value(v, item, n)? {

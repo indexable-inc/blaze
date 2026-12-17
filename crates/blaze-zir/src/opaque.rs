@@ -48,8 +48,9 @@ pub(crate) fn token_prefix(kind: TokenKind, options: SkipOptions) -> Option<Toke
 /// One ordinary expression token.
 pub(crate) fn token(text: &str, options: SkipOptions) -> Option<Token> {
     if let Some(len) = legacy_c_prefix(text, options) {
-        return Some(Token { kind: TokenKind::Ident, len: u32::try_from(len).expect("c or cr") });
+        return Some(Token { kind: TokenKind::Ident, len: u32::try_from(len).ok()? });
     }
+    u32::try_from(text.len()).ok()?;
     let next = tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE).next()?;
     Some(token_prefix(next.kind, options).unwrap_or(next))
 }
@@ -57,7 +58,7 @@ pub(crate) fn token(text: &str, options: SkipOptions) -> Option<Token> {
 /// Starting after the opening brace of a Unicode escape, leave any
 /// terminating quote to the enclosing string, even on malformed input.
 pub(crate) fn unicode_end(bytes: &[u8], mut at: usize) -> Result<usize, usize> {
-    while at < bytes.len() && !matches!(bytes[at], b'}' | b'"') {
+    while bytes.get(at).is_some_and(|&byte| !matches!(byte, b'}' | b'"')) {
         at += 1;
     }
     if bytes.get(at) == Some(&b'}') { Ok(at + 1) } else { Err(at) }
@@ -74,12 +75,12 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     if bytes.get(quote) != Some(&b'"') {
         return None;
     }
-    let hashes = &bytes[2..quote];
+    let hashes = bytes.get(2..quote)?;
     let error = (hashes.len() > 255).then_some(Error::TooManyHashes);
     let mut at = quote + 1;
-    while let Some(offset) = blaze_memchr::memchr(b'"', &bytes[at..]) {
+    while let Some(offset) = blaze_memchr::memchr(b'"', bytes.get(at..)?) {
         at += offset + 1;
-        if bytes[at..].starts_with(hashes) {
+        if bytes.get(at..)?.starts_with(hashes) {
             return Some(Literal { len: at + hashes.len(), error });
         }
     }
@@ -120,11 +121,11 @@ fn interpolated(text: &str, options: SkipOptions, limit: usize) -> Literal {
     let mut top = 0;
     let mut at = 2;
     let mut error = None;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        match frames[top] {
+    while let Some(&byte) = bytes.get(at) {
+        let Some(frame) = frames.get_mut(top) else { return incomplete(Error::DepthLimit) };
+        match *frame {
             Frame::Text => match byte {
-                b'\\' if bytes[at + 1..].starts_with(b"u{") => {
+                b'\\' if bytes.get(at + 1..).is_some_and(|tail| tail.starts_with(b"u{")) => {
                     at = match unicode_end(bytes, at + 3) {
                         Ok(end) => end,
                         Err(end) => {
@@ -143,7 +144,7 @@ fn interpolated(text: &str, options: SkipOptions, limit: usize) -> Literal {
                 }
                 b'{' | b'}' if bytes.get(at + 1) == Some(&byte) => at += 2,
                 b'{' => {
-                    frames[top] = Frame::Expression(1);
+                    *frame = Frame::Expression(1);
                     at += 1;
                 }
                 b'}' => {
@@ -156,11 +157,11 @@ fn interpolated(text: &str, options: SkipOptions, limit: usize) -> Literal {
             },
             Frame::Expression(depth) => match byte {
                 b'{' => {
-                    frames[top] = Frame::Expression(depth + 1);
+                    *frame = Frame::Expression(depth + 1);
                     at += 1;
                 }
                 b'}' => {
-                    frames[top] = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
+                    *frame = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
                     at += 1;
                 }
                 // Match outer token recovery even for a diagnosed forced keyword.
@@ -171,22 +172,26 @@ fn interpolated(text: &str, options: SkipOptions, limit: usize) -> Literal {
                         return incomplete(Error::DepthLimit);
                     }
                     top += 1;
-                    frames[top] = Frame::Text;
+                    let Some(next) = frames.get_mut(top) else { return incomplete(Error::DepthLimit) };
+                    *next = Frame::Text;
                     at += 2;
                 }
                 _ => {
                     if options.regex_literals && byte == b'r' {
-                        if let Some(literal) = regex_literal(&bytes[at..]) {
+                        if let Some(literal) = bytes.get(at..).and_then(regex_literal) {
                             error = error.or(literal.error);
                             at += literal.len;
                             continue;
                         }
                     }
-                    let rest = &text[at..];
+                    let Some(rest) = text.get(at..) else { return incomplete(Error::NoProgress) };
+                    if u32::try_from(rest.len()).is_err() { return incomplete(Error::NoProgress); }
                     let Some(next) = tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE).next() else {
                         return incomplete(Error::NoProgress);
                     };
-                    let len = next.len as usize;
+                    let Ok(len) = usize::try_from(next.len) else {
+                        return incomplete(Error::NoProgress);
+                    };
                     if len == 0 || !rest.is_char_boundary(len) {
                         return incomplete(Error::NoProgress);
                     }

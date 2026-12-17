@@ -56,9 +56,9 @@ pub fn ghost_lets(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> 
 
 fn marked_lets(view: &ZirBodyView<'_>, flag: u16) -> Vec<StmtId> using alloc: Alloc<'_> {
     let mut out: Vec<StmtId> = Vec::new();
-    for (i, n) in view.stmts.iter().enumerate() {
+    for (i, n) in (0..u32::MAX).zip(view.stmts.iter()) {
         if n.tag == LET_TAG && n.flags & flag != 0 {
-            out.push(StmtId(i as u32));
+            out.push(StmtId(i));
         }
     }
     out
@@ -72,9 +72,9 @@ pub fn with_stmts(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> 
 /// Every `Expr::Block` synthesized for a `with name = expr { ... }` expression, in ascending order.
 pub fn with_blocks(view: &ZirBodyView<'_>) -> Vec<ExprId> using alloc: Alloc<'_> {
     let mut out = Vec::new();
-    for (i, n) in view.exprs.iter().enumerate() {
+    for (i, n) in (0..u32::MAX).zip(view.exprs.iter()) {
         if n.tag == BLOCK_TAG && n.flags & BLOCK_WITH != 0 {
-            out.push(ExprId(i as u32));
+            out.push(ExprId(i));
         }
     }
     out

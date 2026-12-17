@@ -203,7 +203,8 @@ fn scan_mega_file<'a>(
 ) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
-    let est_chunks = bytes.len().div_ceil(target_chunk_bytes).max(1);
+    // A tiny target on one large item must not reserve one range per byte.
+    let est_chunks = bytes.len().div_ceil(target_chunk_bytes).clamp(1, 4096);
     let mut chunks = guard(
         Vec::<Range>::try_with_capacity(est_chunks).map_err(|_| ChunkSplitError::AllocFailed)?,
         alloc,
@@ -213,8 +214,8 @@ using alloc: Alloc<'a> {
     // The caller already proved that every offset fits u32. Only allocation
     // failure stops the visitor; an unclosed group belongs to the final chunk.
     let outcome = scan(text, 0, options, |cut| {
-        let size = usize::try_from(cut - chunk_start).expect("chunk fits the source slice");
-        if size >= target_chunk_bytes {
+        let size = cut.saturating_sub(chunk_start);
+        if cut <= end && usize::try_from(size).is_ok_and(|n| n >= target_chunk_bytes) {
             let pushed = with alloc = alloc { chunks.try_push(Range::new(chunk_start, cut)) };
             if pushed.is_err() {
                 return false;

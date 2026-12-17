@@ -32,6 +32,16 @@ use crate::ItemKind;
 use crate::body::form::*;
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
+// A second loan cannot borrow the live cfg. A zero-length array can be
+// borrowed for any lifetime and answers every query with an unresolved need.
+struct MissingCfg;
+
+impl Cfg for [MissingCfg; 0] {
+    fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+        CfgAnswer::Need
+    }
+}
+
 /// Where a body-local `macro_rules!` template's locals and labels resolve: at its definition.
 mod def_site;
 /// `asm!`'s `target_arch`, read as `cfg` atoms at the `asm!` (INTRINSICS.md P9b).
@@ -64,13 +74,13 @@ fn parse_loop_cost(args: &str) -> LoopCost {
 /// Whether `s` is a single Rust double-quoted string literal with non-whitespace content.
 fn is_nonempty_quoted_str(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'"' {
+    if bytes.len() < 2 || bytes.first() != Some(&b'"') {
         return false;
     }
     let mut i = 1usize;
     let mut has_non_ws = false;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b'\\' => {
                 i += 1;
                 if i >= bytes.len() {
@@ -147,7 +157,8 @@ pub mod sig {
             0 => FnMode::Exec,
             1 => FnMode::Proof,
             2 => FnMode::Spec,
-            _ => panic!("invalid function mode in ZIR signature"),
+            // Reserved wire code: do not treat it as verification-only code.
+            _ => FnMode::Exec,
         }
     }
 }
@@ -413,6 +424,7 @@ fn release_values(#[blaze::consumes] (vals, alloc): (cap::Vec<Val>, Alloc<'_>)) 
 
 #[blaze::linear]
 struct MachineBuffers {
+    format_depth: u32,
     frames: cap::Vec<Frame>,
     /// Every identifier pattern, settled by [`Machine::settle_patterns`] at the end.
     idents: cap::Vec<Ident>,
@@ -444,7 +456,7 @@ struct MachineBuffers {
 
 impl MachineBuffers {
     fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
-        let Self { frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = buffers;
+        let Self { format_depth: _, frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = buffers;
         frames.drop_with(alloc);
         idents.drop_with(alloc);
         locals.drop_with(alloc);
@@ -507,7 +519,7 @@ pub(crate) struct Request {
 }
 
 pub(crate) fn idx(len: usize) -> u32 {
-    u32::try_from(len).expect("a column of over u32::MAX rows: an item of under 4 GiB never makes one")
+    u32::try_from(len).unwrap_or(NONE)
 }
 
 // Scope hooks share the same distinction between binding and control-flow nodes.
@@ -545,7 +557,7 @@ static SCOPE_NODE: [ScopeNode; SyntaxKind::__LAST as usize + 1] = {
 };
 
 fn scope_node(kind: SyntaxKind) -> ScopeNode {
-    SCOPE_NODE[kind as usize]
+    SCOPE_NODE.get(kind as usize).copied().unwrap_or(ScopeNode::Other)
 }
 
 // The parser also emits transparent nodes. Only the forms dispatched by lower_in
@@ -967,7 +979,7 @@ static BIN_OP: [Option<(BinOp, bool)>; SyntaxKind::__LAST as usize + 1] = {
 };
 
 fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
-    BIN_OP[kind as usize]
+    BIN_OP.get(kind as usize).copied().flatten()
 }
 
 static SIG_FLAGS: [u32; SyntaxKind::__LAST as usize + 1] = {
@@ -1025,6 +1037,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             out.head[word + 1] = 0;
         }
         let buffers = MachineBuffers {
+            format_depth: 0,
             frames: cap::Vec::new(),
             idents: cap::Vec::new(),
             locals: cap::Vec::new(),
@@ -1098,10 +1111,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         if open < item {
             return ScopeOrigin::Item { open };
         }
-        let at = self.buffers.0.words.binary_search_by_key(&open, |w| w.text.start).expect("a block's `{` past the item's text is a word of an expansion");
-        let expansion = self.buffers.0.words[at].expansion;
-        let start = self.out.buffers.0.expansion_starts[expansion as usize];
-        ScopeOrigin::Expansion { expansion, open: open - item - start }
+        let Ok(at) = self.buffers.0.words.binary_search_by_key(&open, |w| w.text.start) else {
+            return ScopeOrigin::Unwritten;
+        };
+        let Some(word) = self.buffers.0.words.get(at) else { return ScopeOrigin::Unwritten };
+        let expansion = word.expansion;
+        let Some(&start) = self.out.buffers.0.expansion_starts.get(expansion as usize) else {
+            return ScopeOrigin::Unwritten;
+        };
+        let Some(open) = (open - item).checked_sub(start) else { return ScopeOrigin::Unwritten };
+        ScopeOrigin::Expansion { expansion, open }
     }
 
     /// The local hygiene of the word containing this byte. An implicit format capture
@@ -1118,16 +1137,23 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// and its local hygiene when an expansion's own tokens wrote it (blaze-expand's `body`
     /// module states the rule).
     pub(crate) fn local_key(&self, name: NameIdx) -> u64 {
-        let hash = self.out.buffers.0.names[name.0 as usize];
-        def_site::keyed(hash, self.hygiene_at(self.out.buffers.0.name_ranges[name.0 as usize].start))
+        let Some(&hash) = self.out.buffers.0.names.get(name.0 as usize) else { return 0 };
+        let Some(range) = self.out.buffers.0.name_ranges.get(name.0 as usize) else { return 0 };
+        def_site::keyed(hash, self.hygiene_at(range.start))
     }
 
     /// The cfg set, lent to the expander for one call: a `cfg!` in the body is answered by the
     /// set its `#[cfg]`s are, never by a host's own answer. Given back by [`Machine::return_cfg`]
     /// before the next step.
     pub(crate) fn lend_cfg(&mut self) -> &'c mut dyn Cfg {
-        let Some(cfg) = self.cfg.take() else { unreachable!("the cfg set is lent once at a time") };
-        cfg
+        match self.cfg.take() {
+            Some(cfg) => cfg,
+            None => {
+                self.parse_error();
+                let missing: &mut [MissingCfg; 0] = &mut [];
+                missing
+            }
+        }
     }
 
     pub(crate) fn return_cfg(&mut self, cfg: &'c mut dyn Cfg) {
@@ -1149,7 +1175,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let starts = &self.out.buffers.0.mark_starts;
         let first = starts.partition_point(|&s| s < r.start);
         let past = starts.partition_point(|&s| s < r.end);
-        crate::body::expand::InputMarks::new(r.start, &starts[first..past], &self.out.buffers.0.mark_bytes[first * MARK..past * MARK])
+        let Some(starts) = starts.get(first..past) else { return crate::body::InputMarks::NONE };
+        let Some(bytes) = self.out.buffers.0.mark_bytes.get(first.saturating_mul(MARK)..past.saturating_mul(MARK)) else {
+            return crate::body::InputMarks::NONE;
+        };
+        crate::body::expand::InputMarks::new(r.start, starts, bytes)
     }
 
     /// The marks of `request`'s input's words, as [`Machine::mark_at`] reads them: the rows
@@ -1163,17 +1193,21 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     pub(crate) fn call_input(&self, request: &Request) -> crate::body::expand::CallInput<'_> {
         let r = request.input;
         if (r.end as usize) <= self.text.len() {
-            return crate::body::expand::CallInput::Text(r.of(self.text));
+            return crate::body::expand::CallInput::Text(r.get(self.text).unwrap_or(""));
         }
         let first = self.buffers.0.words.partition_point(|w| w.text.start < r.start);
-        let last = self.buffers.0.words.partition_point(|w| w.text.start < r.end).saturating_sub(1);
+        let past = self.buffers.0.words.partition_point(|w| w.text.start < r.end);
+        if first >= past {
+            return crate::body::expand::CallInput::Text(r.get(self.text()).unwrap_or(""));
+        }
+        let last = past - 1;
         match (self.buffers.0.words.get(first), self.buffers.0.words.get(last)) {
             (Some(a), Some(b)) if a.expansion == b.expansion => crate::body::expand::CallInput::Expanded {
                 expansion: a.expansion,
                 start: a.token,
                 end: b.end,
             },
-            (Some(_), Some(_)) | (None, _) | (Some(_), None) => crate::body::expand::CallInput::Text(r.of(self.text())),
+            (Some(_), Some(_)) | (None, _) | (Some(_), None) => crate::body::expand::CallInput::Text(r.get(self.text()).unwrap_or("")),
         }
     }
 
@@ -1185,12 +1219,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     ///
     /// [`ItemMarks::of`]: crate::body::mark_site::ItemMarks::of
     pub(crate) fn mark_item(&mut self, marks: crate::body::mark_site::ItemMarks<'_>) {
-        debug_assert!(core::ptr::eq(marks.text(), self.text), "the item's marks are of its own text");
+        if !core::ptr::eq(marks.text(), self.text) {
+            self.parse_error();
+            return;
+        }
         self.mark_item_words(marks.marked());
     }
 
     pub(crate) fn mark_item_words(&mut self, marks: impl Iterator<Item = (u32, crate::body::mark_site::TextMark)>) {
-        debug_assert!(self.out.buffers.0.mark_starts.is_empty(), "the item's marks come before any expansion's");
+        if !self.out.buffers.0.mark_starts.is_empty() {
+            self.parse_error();
+            return;
+        }
         for (start, mark) in marks {
             with alloc = self.alloc {
                 let columns = &mut self.out.buffers.0;
@@ -1215,10 +1255,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             let offset = at.start - base;
             let after = self.out.buffers.0.expansion_starts.partition_point(|s| *s <= offset);
             let Some(e) = after.checked_sub(1) else { break };
-            let call = self.out.buffers.0.expansion_calls[e];
+            let Some(&call) = self.out.buffers.0.expansion_calls.get(e) else { break };
             // An expansion's call is written before its expansion is appended: each step goes
             // to an earlier start.
-            assert!(call.start < at.start, "a call comes before its expansion");
+            if call.start >= at.start { break }
             at = call;
         }
         at
@@ -1235,9 +1275,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     pub(crate) fn mark_at(&self, start: u32) -> Option<crate::body::mark_site::TextMark> {
         use blaze_expand::origin_column::MARK;
         let i = self.out.buffers.0.mark_starts.binary_search(&start).ok()?;
-        let bytes = &self.out.buffers.0.mark_bytes[i * MARK..(i + 1) * MARK];
+        let begin = i.checked_mul(MARK)?;
+        let bytes = self.out.buffers.0.mark_bytes.get(begin..begin.checked_add(MARK)?)?;
         // The machine wrote these bytes with `TextMark::to_bytes`, and only it.
-        Some(crate::body::mark_site::TextMark::from_bytes(bytes).expect("a mark the machine wrote reads back"))
+        crate::body::mark_site::TextMark::from_bytes(bytes)
     }
 
     /// Appends an expansion's words to the text: each word's text, its first token and its
@@ -1253,12 +1294,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }).0;
         // Reserve the related columns before publishing any part of this expansion.
         let expansion = idx(self.out.buffers.0.expansion_calls.len());
-        let offset = idx(grown.len() - self.text.len());
+        let offset = idx(grown.len().saturating_sub(self.text.len()));
         let word_count = out.words.words.len();
         let mut marks = 0usize;
+        let mut bytes = Some(grown.len());
         let mut sites = 0usize;
         let mut last = 0u64;
         for w in out.words.words.iter() {
+            bytes = bytes.and_then(|len| {
+                let word = out.words.text.get(w.text.0 as usize..w.text.1 as usize)?;
+                len.checked_add(word.len())?.checked_add(usize::from(w.space_before))
+            });
             if w.mark.is_some() {
                 marks += 1;
             }
@@ -1267,8 +1313,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 last = w.hygiene;
             }
         }
+        let Some(total) = bytes.filter(|&len| idx(len) != NONE) else {
+            self.diag(DiagKind::Syntax, request.range);
+            return guard(cap::Vec::<Range>::new(), self.scratch);
+        };
+        let additional = total.saturating_sub(grown.len());
         with alloc = alloc {
-            grown.reserve(out.words.text.len().saturating_add(word_count));
+            grown.reserve(additional);
             let columns = &mut self.out.buffers.0;
             columns.expansion_calls.reserve(1);
             columns.expansion_keys.reserve(1);
@@ -1293,7 +1344,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 with alloc = alloc { grown.push(' ') };
             }
             let start = idx(grown.len());
-            with alloc = alloc { grown.push_str(&out.words.text[w.text.0 as usize..w.text.1 as usize]) };
+            with alloc = alloc { grown.push_str(out.words.text.get(w.text.0 as usize..w.text.1 as usize).unwrap_or("")) };
             let end = idx(grown.len());
             let text = Range::new(start, end);
             with alloc = self.scratch { ranges.push(text) };
@@ -1335,7 +1386,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     pub(crate) fn finish(mut self) -> Result<ZirBody<'a, 't>, Need<'a>> {
         if let Some(grown) = &self.grown {
-            with alloc = self.alloc { self.out.buffers.0.expanded.extend_from_slice(&grown.0.as_bytes()[self.text.len()..]) };
+            with alloc = self.alloc { self.out.buffers.0.expanded.extend_from_slice(grown.0.as_bytes().get(self.text.len()..).unwrap_or_default()) };
         }
         self.settle_patterns();
         if !self.needs.atoms.is_empty() {
@@ -1374,18 +1425,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         // Each pattern's settling: (pattern, name, block, answer).
         let mut settled = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u32, u32, u32, ValueName)>| with alloc = alloc { v.free() });
         let mut reads = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Node>| with alloc = alloc { v.free() });
+        let mut malformed = false;
         {
             let v = self.out.view(self.text);
             let mut blocks = crate::body::block_uses::Lookup::new(alloc);
             for id in self.buffers.0.idents.iter() {
                 let Ok(Pat::Bind { name, .. }) = v.pat(PatId(id.pat)) else {
-                    unreachable!("an identifier pattern is the binding the lowering wrote");
+                    malformed = true;
+                    break;
                 };
                 let scoped = if self.has_local_items {
                     // Inner imports precede an outer item. See the order in block_uses.
                     let scope = ScopeId(id.scope);
-                    let (local, asked) = blocks.resolve(&v, scope, name, &mut *values)
-                        .expect("the lowering's own scopes");
+                    let Ok((local, asked)) = blocks.resolve(&v, scope, name, &mut *values) else {
+                        malformed = true;
+                        break;
+                    };
                     if let Some(row) = crate::body::block_uses::read_row(name, scope, local.is_some(), asked) {
                         reads.push(row);
                     }
@@ -1400,7 +1455,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let answer = match scoped {
                     Some(a) => a,
                     None => {
-                        let text = v.name_text(name).expect("a name the lowering wrote has its text");
+                        let Ok(text) = v.name_text(name) else {
+                            malformed = true;
+                            break;
+                        };
                         let a = values.value_name(text);
                         reads.push(Node { a: name.0, ..Node::of(a as u16) });
                         a
@@ -1411,11 +1469,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
         }
+        if malformed {
+            self.parse_error();
+            return;
+        }
         with alloc = self.alloc { self.out.buffers.0.value_reads.extend_from_slice(&reads) };
         // (pattern made a path, the binding it hid), in pattern order.
         let mut moved = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u32, Option<PatId>)>| with alloc = alloc { v.free() });
         for &(pat, name, scope, answer) in settled.iter() {
-            let at = self.out.buffers.0.name_ranges[name as usize];
+            let Some(&at) = self.out.buffers.0.name_ranges.get(name as usize) else { self.parse_error(); return };
             if answer == ValueName::Need {
                 with alloc = self.alloc { self.needs.atoms.value_mut().push(at) };
                 continue;
@@ -1438,16 +1500,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             node.f = 0;
             let segments = self.put_rows_of(&[(node, at)]);
             let path = self.put_path(PathRef { segments, absolute: false, scope: Some(ScopeId(scope)), lang: None }, at);
-            let Ok(Pat::Bind { shadows, .. }) = Pat::decode(self.out.buffers.0.pats[pat as usize]) else {
-                unreachable!("an identifier pattern is the binding the lowering wrote");
+            let Some(row) = self.out.buffers.0.pats.get_mut(pat as usize) else { self.parse_error(); return };
+            let Ok(Pat::Bind { shadows, .. }) = Pat::decode(*row) else {
+                self.diag(DiagKind::Syntax, at);
+                return;
             };
-            self.out.buffers.0.pats[pat as usize] = Pat::Path(path).encode();
+            *row = Pat::Path(path).encode();
             moved.push((pat, shadows));
         }
         if moved.is_empty() {
             return;
         }
-        let find = |p: PatId| moved.binary_search_by_key(&p.0, |m| m.0).ok().map(|i| moved[i].1);
+        let find = |p: PatId| moved.binary_search_by_key(&p.0, |m| m.0).ok().and_then(|i| moved.get(i)).map(|m| m.1);
         for e in self.out.buffers.0.exprs.iter_mut() {
             if let Ok(Expr::Local { pat, path }) = Expr::decode(*e) {
                 if find(pat).is_some() {
@@ -1472,7 +1536,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.attrs_read();
         }
         if self.skip > 0 {
-            self.skip += 1;
+            self.skip = self.skip.saturating_add(1);
             if self.skip == 2 && kind == NAME && self.skip_name.start == NONE {
                 self.skip_arm = true;
             }
@@ -1520,6 +1584,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     pub(crate) fn token(&mut self, kind: SyntaxKind, range: Range) {
+        if range.get(self.text()).is_none() {
+            self.parse_error();
+            return;
+        }
         for f in self.buffers.0.frames.iter_mut().rev() {
             if f.start != NONE {
                 break;
@@ -1553,7 +1621,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             if self.skip > 0 {
                 return;
             }
-            let top = *self.buffers.0.frames.last().expect("a skipped node's exit has its frame");
+            let Some(&top) = self.buffers.0.frames.last() else { self.parse_error(); return };
             if top.flags & F_DEAD == 0 {
                 self.buffers.0.frames.pop();
                 let range = self.range_of(&top);
@@ -1581,7 +1649,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return;
             }
         }
-        let f = self.buffers.0.frames.pop().expect("an exit has its enter");
+        let Some(f) = self.buffers.0.frames.pop() else { self.parse_error(); return };
         let range = self.range_of(&f);
         if f.flags & F_DEAD == 0 {
             self.lower(&f, range);
@@ -1662,8 +1730,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
-    fn top_mut(&mut self) -> &mut Frame {
-        self.buffers.0.frames.last_mut().expect("a node's value has its parent open")
+    fn set_frame_flags(&mut self, flags: u32) {
+        if let Some(top) = self.buffers.0.frames.last_mut() {
+            top.flags |= flags;
+        } else {
+            self.parse_error();
+        }
     }
 
     fn after_child(&mut self) {
@@ -1674,19 +1746,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             && p.flags & F_SKIP == 0
         {
             self.vals.0.truncate(p.base as usize);
-            self.top_mut().flags |= F_DEAD;
+            self.set_frame_flags(F_DEAD);
             self.skip = 1;
             return;
         }
         match scope_node(p.kind) {
             ScopeNode::Arm if p.flags & F_ACTIVE == 0 && last.v == V::Pat => {
                 self.activate(p.pending);
-                self.top_mut().flags |= F_ACTIVE;
+                self.set_frame_flags(F_ACTIVE);
             }
             ScopeNode::If if p.flags & F_POPPED == 0 && self.count(&p, |v| v == V::Expr) == 2 => {
                 // The condition's `let` bindings are out of scope in the `else`.
                 self.pop_locals(p.locals);
-                self.top_mut().flags |= F_POPPED;
+                self.set_frame_flags(F_POPPED);
             }
             ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Array
             | ScopeNode::Block | ScopeNode::With | ScopeNode::Statements | ScopeNode::Spec
@@ -1702,14 +1774,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // The body: the pattern's bindings come into scope, and the loop opens.
                 self.activate(p.pending);
                 if p.flags & F_INLINE != 0 {
-                    self.top_mut().flags |= F_FOR;
+                    self.set_frame_flags(F_FOR);
                 } else {
                     let label = match p.aux {
                         NONE => 0,
                         name => self.local_key(NameIdx(name)),
                     };
                     self.push_entry(Jk::Loop, label);
-                    self.top_mut().flags |= F_FOR | F_LOOP;
+                    self.set_frame_flags(F_FOR | F_LOOP);
                 }
             }
             ScopeNode::Array if p.flags & F_SEMI != 0 => {
@@ -1718,7 +1790,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let saved = self.barrier;
                 self.barrier = barrier;
                 self.push_entry(Jk::Barrier, 0);
-                let top = self.top_mut();
+                let Some(top) = self.buffers.0.frames.last_mut() else { return };
                 top.saved_barrier = saved;
                 top.flags = (top.flags & !F_SEMI) | F_BARRIER | F_LOOP;
             }
@@ -1726,26 +1798,26 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 if p.flags & (F_ASYNC | F_GEN) != 0 {
                     with alloc = self.scratch { self.buffers.0.coros.push(p.flags & (F_ASYNC | F_GEN)) };
                     self.push_entry(Jk::Barrier, 0);
-                    self.top_mut().flags |= F_CORO | F_LOOP;
+                    self.set_frame_flags(F_CORO | F_LOOP);
                 } else if p.flags & F_CONST != 0 {
                     let saved = self.barrier;
                     self.barrier = idx(self.buffers.0.locals.len());
                     self.push_entry(Jk::Barrier, 0);
-                    let top = self.top_mut();
+                    let Some(top) = self.buffers.0.frames.last_mut() else { return };
                     top.saved_barrier = saved;
                     top.flags |= F_BARRIER | F_LOOP;
                 } else if p.flags & F_TRY != 0 && p.flags & F_LOOP == 0 {
                     self.push_entry(Jk::Try, 0);
-                    self.top_mut().flags |= F_LOOP;
+                    self.set_frame_flags(F_LOOP);
                 }
             }
-            ScopeNode::Function if depth == self.root_depth.wrapping_add(1)
+            ScopeNode::Function if depth == self.root_depth.saturating_add(1)
                 && self.mode == Mode::Body
                 && kind == BLOCK_EXPR
                 && p.flags & F_ASYNC != 0 =>
             {
                 with alloc = self.scratch { self.buffers.0.coros.push(F_ASYNC) };
-                self.top_mut().flags |= F_CORO;
+                self.set_frame_flags(F_CORO);
             }
             ScopeNode::With if kind == BLOCK_EXPR => {
                 self.activate(p.pending);
@@ -1757,25 +1829,25 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn on_enter(&mut self, kind: SyntaxKind) {
-        let depth = self.buffers.0.frames.len() - 1;
+        let Some(depth) = self.buffers.0.frames.len().checked_sub(1) else { return };
         match scope_node(kind) {
             ScopeNode::Statements | ScopeNode::With => {
                 let parent = self.buffers.0.scopes.last().copied();
                 let id = idx(self.out.buffers.0.scopes.len());
                 with alloc = self.alloc { self.out.buffers.0.scopes.push(Scope { parent: parent.map(ScopeId), items: List { start: 0, len: 0 } }.encode()) };
                 with alloc = self.scratch { self.buffers.0.scopes.push(id) };
-                self.top_mut().flags |= F_SCOPE | F_LOCALS;
+                self.set_frame_flags(F_SCOPE | F_LOCALS);
             }
-            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Spec => self.top_mut().flags |= F_LOCALS,
+            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Spec => self.set_frame_flags(F_LOCALS),
             ScopeNode::Loop => {
                 self.push_entry(Jk::Loop, 0);
-                self.top_mut().flags |= F_LOOP | F_LOCALS;
+                self.set_frame_flags(F_LOOP | F_LOCALS);
             }
             ScopeNode::Closure => {
                 self.push_entry(Jk::Barrier, 0);
-                self.top_mut().flags |= F_LOOP | F_LOCALS;
+                self.set_frame_flags(F_LOOP | F_LOCALS);
             }
-            ScopeNode::Function if depth == self.root_depth && self.mode == Mode::Body => self.top_mut().flags |= F_LOCALS,
+            ScopeNode::Function if depth == self.root_depth && self.mode == Mode::Body => self.set_frame_flags(F_LOCALS),
             ScopeNode::Array | ScopeNode::Block | ScopeNode::Function | ScopeNode::Other => {}
         }
     }
@@ -1787,32 +1859,46 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn on_token(&mut self, kind: SyntaxKind, range: Range) {
         let depth = self.buffers.0.frames.len();
         let mode = self.mode;
-        let root = self.root_depth.wrapping_add(1);
+        let root = self.root_depth.saturating_add(1);
         let Some(top) = self.buffers.0.frames.last_mut() else { return };
-        match (top.kind, kind) {
-            (VARIANT | RECORD_FIELD | KEY_VALUE_META, EQ) => top.flags |= F_EQ,
-            (CONST | STATIC, EQ) if depth == root && mode == Mode::Signature => {
-                top.flags |= F_EQ;
-                if top.kind == STATIC {
-                    self.out.head[head::FN_TEXT_PREFIX] = range.start;
-                }
+        let parent = top.kind;
+        if kind == EQ && matches!(parent, VARIANT | RECORD_FIELD | KEY_VALUE_META) {
+            top.flags |= F_EQ;
+        } else if kind == EQ && matches!(parent, CONST | STATIC) && depth == root && mode == Mode::Signature {
+            top.flags |= F_EQ;
+            if parent == STATIC {
+                self.out.head[head::FN_TEXT_PREFIX] = range.start;
             }
-            (BLOCK_EXPR | CLOSURE_EXPR, ASYNC_KW) => top.flags |= F_ASYNC,
-            (BLOCK_EXPR | CLOSURE_EXPR, GEN_KW) => top.flags |= F_GEN,
-            (BLOCK_EXPR | CLOSURE_EXPR, CONST_KW) => top.flags |= F_CONST,
-            (BLOCK_EXPR, UNSAFE_KW) => top.flags |= F_UNSAFE,
-            (BLOCK_EXPR | CLOSURE_EXPR, MOVE_KW) => top.flags |= F_MOVE,
-            (CLOSURE_EXPR, STATIC_KW) => top.flags |= F_STATIC,
-            (FN, ASYNC_KW) if depth == root => top.flags |= F_ASYNC,
-            (FN, GEN_KW) if depth == root => top.flags |= F_GEN,
-            (FN, PURE_KW) if depth == root => top.flags |= F_PURE,
-            (FN, COMPTIME_KW) if depth == root => top.flags |= F_COMPTIME,
-            (REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE, WHERE_KW) => top.flags |= F_WHERE,
-            (MACHINE_TRANSITION, IF_KW) => top.flags |= F_WHERE,
-            (MACHINE_TRANSITION, FAT_ARROW | THIN_ARROW) => top.flags &= !F_WHERE,
-            (ARRAY_EXPR, SEMICOLON) => top.flags |= F_SEMI,
-            (FOR_EXPR, INLINE_KW | CONST_KW) => top.flags |= F_INLINE,
-            _ => {}
+        } else if matches!(parent, BLOCK_EXPR | CLOSURE_EXPR) || (parent == FN && depth == root) {
+            if kind == ASYNC_KW {
+                top.flags |= F_ASYNC;
+            } else if kind == GEN_KW {
+                top.flags |= F_GEN;
+            } else if kind == CONST_KW && parent != FN {
+                top.flags |= F_CONST;
+            } else if kind == UNSAFE_KW && parent == BLOCK_EXPR {
+                top.flags |= F_UNSAFE;
+            } else if kind == MOVE_KW && parent != FN {
+                top.flags |= F_MOVE;
+            } else if kind == STATIC_KW && parent == CLOSURE_EXPR {
+                top.flags |= F_STATIC;
+            } else if kind == PURE_KW && parent == FN {
+                top.flags |= F_PURE;
+            } else if kind == COMPTIME_KW && parent == FN {
+                top.flags |= F_COMPTIME;
+            }
+        } else if kind == WHERE_KW && matches!(parent, REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE) {
+            top.flags |= F_WHERE;
+        } else if parent == MACHINE_TRANSITION {
+            if kind == IF_KW {
+                top.flags |= F_WHERE;
+            } else if matches!(kind, FAT_ARROW | THIN_ARROW) {
+                top.flags &= !F_WHERE;
+            }
+        } else if parent == ARRAY_EXPR && kind == SEMICOLON {
+            top.flags |= F_SEMI;
+        } else if parent == FOR_EXPR && matches!(kind, INLINE_KW | CONST_KW) {
+            top.flags |= F_INLINE;
         }
     }
 
@@ -1853,7 +1939,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             return true;
         }
         let depth = self.buffers.0.frames.len();
-        let parent_is_root = depth == self.root_depth.wrapping_add(1);
+        let parent_is_root = depth == self.root_depth.saturating_add(1);
         match self.mode {
             Mode::Signature => {
                 parent_is_root
@@ -1874,12 +1960,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 if p.kind == RET_TYPE
                     && is_type(kind)
-                    && depth == self.root_depth.wrapping_add(2)
+                    && depth == self.root_depth.saturating_add(2)
                     && self.buffers.0.frames.get(self.root_depth).is_some_and(|r| r.kind == FN && r.flags & F_ASYNC == 0)
                 {
                     return true;
                 }
-                depth == self.root_depth.wrapping_add(3)
+                depth == self.root_depth.saturating_add(3)
                     && matches!(p.kind, PARAM | SELF_PARAM | USING_PARAM)
                     && is_type(kind)
                     && self.buffers.0.frames.get(self.root_depth).is_some_and(|r| r.kind == FN)
@@ -1896,7 +1982,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let batch = self.buffers.0.locals.len();
         let mut i = start;
         while i < self.buffers.0.pending.len() {
-            let (name, pat) = self.buffers.0.pending[i];
+            let Some(&(name, pat)) = self.buffers.0.pending.get(i) else { break };
             // No pops in this batch: a top at or above the mark is the first
             // alternative's binding. Older bindings still need to be shadowed.
             let prev = self.buffers.0.top.get(&name).copied().unwrap_or(NONE);
@@ -1910,8 +1996,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn push_local(&mut self, name: u64, pat: u32, prev: u32) {
         if prev != NONE {
-            let hidden = self.buffers.0.locals[prev as usize].pat;
-            self.out.buffers.0.pats[pat as usize].c = hidden;
+            let Some(local) = self.buffers.0.locals.get(prev as usize) else { self.parse_error(); return };
+            let Some(row) = self.out.buffers.0.pats.get_mut(pat as usize) else { self.parse_error(); return };
+            row.c = local.pat;
         }
         let at = idx(self.buffers.0.locals.len());
         with alloc = self.scratch { self.buffers.0.locals.push(Local { name, pat, prev }) };
@@ -1920,7 +2007,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn pop_locals(&mut self, to: u32) {
         while self.buffers.0.locals.len() > to as usize {
-            let l = self.buffers.0.locals.pop().expect("a local above the mark");
+            let Some(l) = self.buffers.0.locals.pop() else { break };
             if l.prev == NONE {
                 self.buffers.0.top.remove(&l.name);
             } else {
@@ -1954,13 +2041,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let me = idx(self.buffers.0.entries.len());
         let mut keep = e.jumps as usize;
         for i in e.jumps as usize..self.buffers.0.jumps.len() {
-            let (entry, expr) = self.buffers.0.jumps[i];
+            let Some(&(entry, expr)) = self.buffers.0.jumps.get(i) else { break };
             if entry == me {
                 if target != NONE {
-                    self.out.buffers.0.exprs[expr as usize].b = target;
+                    if let Some(row) = self.out.buffers.0.exprs.get_mut(expr as usize) {
+                        row.b = target;
+                    }
                 }
             } else {
-                self.buffers.0.jumps[keep] = (entry, expr);
+                let Some(slot) = self.buffers.0.jumps.get_mut(keep) else { break };
+                *slot = (entry, expr);
                 keep += 1;
             }
         }
@@ -1971,8 +2061,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// The entry a `break`/`continue` of label key `label` (0: none) leaves; a label is
     /// matched only among the first `below` entries (def_site.rs `find_label`).
     fn find_entry(&self, label: u64, want_loop: bool, below: usize) -> Result<usize, DiagKind> {
-        for i in (0..self.buffers.0.entries.len()).rev() {
-            let e = self.buffers.0.entries[i];
+        for (i, e) in self.buffers.0.entries.iter().enumerate().rev() {
             match e.kind {
                 Jk::Barrier => break,
                 Jk::Block | Jk::Loop | Jk::Try if label != 0 => {
@@ -1993,8 +2082,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// The innermost `try` block a `?` breaks to, inside the closest barrier.
     pub(crate) fn try_entry(&self) -> Option<usize> {
-        for i in (0..self.buffers.0.entries.len()).rev() {
-            match self.buffers.0.entries[i].kind {
+        for (i, e) in self.buffers.0.entries.iter().enumerate().rev() {
+            match e.kind {
                 Jk::Barrier => return None,
                 Jk::Try => return Some(i),
                 Jk::Block | Jk::Loop => {}
@@ -2112,24 +2201,24 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// The ids of the children of `f` of kind `v`, as a list of `ids`.
     fn put_ids(&mut self, f: &Frame, v: V) -> List {
         let start = idx(self.out.buffers.0.ids.len());
-        for i in f.base as usize..self.vals.0.len() {
-            if self.vals.0[i].v == v {
-                with alloc = self.alloc { self.out.buffers.0.ids.push(self.vals.0[i].id) };
+        for value in self.vals.0.iter().skip(f.base as usize) {
+            if value.v == v {
+                with alloc = self.alloc { self.out.buffers.0.ids.push(value.id) };
             }
         }
-        List { start, len: idx(self.out.buffers.0.ids.len()) - start }
+        List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) }
     }
 
     /// The unplaced rows of `tag` among the children of `f`, placed.
     fn put_rows(&mut self, f: &Frame, tag: u16) -> List {
         let start = idx(self.out.buffers.0.rows.len());
-        let count = self.vals.0[f.base as usize..].iter().filter(|v| v.v == V::Row(tag)).count();
+        let count = self.vals.0.get(f.base as usize..).unwrap_or_default().iter().filter(|v| v.v == V::Row(tag)).count();
         with alloc = self.alloc {
             self.out.buffers.0.rows.reserve(count);
             self.out.buffers.0.row_ranges.reserve(count);
         }
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             if v.v == V::Row(tag) {
                 with alloc = self.alloc {
                     self.out.buffers.0.rows.push(v.node);
@@ -2137,11 +2226,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
         }
-        List { start, len: idx(self.out.buffers.0.rows.len()) - start }
+        List { start, len: idx(self.out.buffers.0.rows.len()).saturating_sub(start) }
     }
 
     pub(crate) fn name(&mut self, r: Range) -> NameIdx {
-        let text = r.of(self.text());
+        let text = r.get(self.text()).unwrap_or("");
         let text = text.strip_prefix("r#").unwrap_or(text);
         let name = Name::of(text).0;
         let id = idx(self.out.buffers.0.names.len());
@@ -2162,7 +2251,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     pub(crate) fn unhandled(&mut self, kind: SyntaxKind, r: Range, why: Why) {
-        with alloc = self.alloc { self.out.buffers.0.unhandled.push(Unhandled { syntax: kind as u16, range: BodyRange::building(r), why }.encode()) };
+        with alloc = self.alloc { self.out.buffers.0.unhandled.push(Unhandled { syntax: u16::from(kind), range: BodyRange::building(r), why }.encode()) };
     }
 
     pub(crate) fn diag(&mut self, kind: DiagKind, r: Range) {
@@ -2185,7 +2274,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     // Reading a node's children
 
     fn kid(&self, f: &Frame, n: usize, pred: impl Fn(V) -> bool) -> Option<Val> {
-        self.vals.0[f.base as usize..].iter().filter(|v| pred(v.v)).nth(n).copied()
+        self.vals.0.get(f.base as usize..).unwrap_or_default().iter().filter(|v| pred(v.v)).nth(n).copied()
     }
 
     fn first(&self, f: &Frame, v: V) -> Option<Val> {
@@ -2193,11 +2282,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn has_tok(&self, f: &Frame, k: SyntaxKind) -> bool {
-        self.vals.0[f.base as usize..].iter().any(|v| v.v == V::Tok(k))
+        self.vals.0.get(f.base as usize..).unwrap_or_default().iter().any(|v| v.v == V::Tok(k))
     }
 
     fn count(&self, f: &Frame, pred: impl Fn(V) -> bool) -> usize {
-        self.vals.0[f.base as usize..].iter().filter(|v| pred(v.v)).count()
+        self.vals.0.get(f.base as usize..).unwrap_or_default().iter().filter(|v| pred(v.v)).count()
     }
 
     fn list_of(&self, f: &Frame, l: L) -> Option<(List, Val)> {
@@ -2228,7 +2317,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
             }
         }
-        match NODE_DISPATCH[f.kind as usize] {
+        match NODE_DISPATCH.get(f.kind as usize).copied().unwrap_or(NodeDispatch::Transparent) {
             NodeDispatch::Name => {
                 let t = self.kid(f, 0, |v| matches!(v, V::Tok(_))).map_or(Range::new(r.start, r.start), |v| v.range);
                 self.done(f);
@@ -2275,7 +2364,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::ParenthesizedArgList => {
                 let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     match v.v {
                         V::Type => nodes.push((GenericArg::Type(TypeId(v.id)).encode(), v.range)),
                         V::Row(ROW_ARG) => nodes.push((v.node, v.range)),
@@ -2536,7 +2625,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let mut entries = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 let mut after_tail = !braced;
                 for i in usize::try_from(f.base).unwrap_or(0)..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     match v.v {
                         V::Tok(PIPE) | V::Tok(DOT2) => after_tail = true,
                         V::NameRef(_) => {
@@ -2601,12 +2690,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::UseBoundGenericArgs => {
                 let start = idx(self.out.buffers.0.ids.len());
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     if matches!(v.v, V::Lifetime | V::NameRef(_)) {
                         with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) };
                     }
                 }
-                let l = List { start, len: idx(self.out.buffers.0.ids.len()) - start };
+                let l = List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) };
                 self.done(f);
                 self.push_list(L::Names, l, r);
             }
@@ -2617,7 +2706,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     let param = self.first(f, V::Name);
                     let kind = self.first(f, V::Tok(IDENT));
                     let container = self.first(f, V::Type);
-                    let is_fields = kind.is_some_and(|k| k.range.of(self.text()) == "fields");
+                    let is_fields = kind.is_some_and(|k| k.range.get(self.text()).unwrap_or("") == "fields");
                     self.done(f);
                     if let (true, Some(param), Some(container)) = (is_fields, param, container) {
                         let mut node = Node::of(0);
@@ -2637,7 +2726,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let name = self.first(f, V::Lifetime);
                 let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     if v.v == V::Lifetime && Some(v.id) != name.map(|n| n.id) {
                         nodes.push((Bound::Lifetime(NameIdx(v.id)).encode(), v.range));
                     }
@@ -2759,7 +2848,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let parent = self.buffers.0.frames.last().copied();
                 if matches!(parent.map(|p| p.kind), Some(FN))
                     && self.mode == Mode::Body
-                    && self.buffers.0.frames.len() == self.root_depth + 1
+                    && self.buffers.0.frames.len() == self.root_depth.saturating_add(1)
                 {
                     self.activate(f.pending);
                 } else {
@@ -2813,9 +2902,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::KeyValueMeta => self.attr_meta(f, r, AttrMeta::KeyValue),
             NodeDispatch::TokenTreeMeta => self.attr_meta(f, r, AttrMeta::Tokens),
             NodeDispatch::UnsafeMeta => {
-                for i in f.base as usize..self.vals.0.len() {
-                    if self.vals.0[i].v == V::Row(ROW_ATTR) {
-                        self.vals.0[i].node.flags = (self.vals.0[i].node.flags & !3) | 3;
+                for value in self.vals.0.iter_mut().skip(f.base as usize) {
+                    if value.v == V::Row(ROW_ATTR) {
+                        value.node.flags = (value.node.flags & !3) | 3;
                     }
                 }
                 self.keep(f.base, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
@@ -2887,7 +2976,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::Variant => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
-                let (fields, shape) = self.vals.0[f.base as usize..].iter().find_map(|v| {
+                let (fields, shape) = self.vals.0.get(f.base as usize..).unwrap_or_default().iter().find_map(|v| {
                     let V::List(L::Fields(shape)) = v.v else { return None };
                     Some((List { start: v.id, len: v.node.a }, shape))
                 }).unwrap_or((List { start: 0, len: 0 }, Shape::Unit));
@@ -2907,13 +2996,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.out.buffers.0.row_ranges.reserve(count);
                 }
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     let V::Skipped(kind) = v.v else { continue };
                     let n = v.node;
                     let name = (n.a != NONE).then(|| self.name(Range::new(n.a, n.b)));
                     // Its range only in the side column: an edit of its body leaves the
                     // trait's or impl's rows equal.
-                    let item = LocalItem { syntax: kind as u16, name, range: BodyRange::building(Range::new(0, 0)), scope: None };
+                    let item = LocalItem { syntax: u16::from(kind), name, range: BodyRange::building(Range::new(0, 0)), scope: None };
                     self.put_row(item.encode(ROW_ASSOC), v.range);
                 }
                 self.done(f);
@@ -2953,7 +3042,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::BlockExpr => self.block(f, r),
             NodeDispatch::TryBlockModifier => {
                 self.done(f);
-                self.top_mut().flags |= F_TRY;
+                self.set_frame_flags(F_TRY);
             }
             NodeDispatch::Label => {
                 let l = self.first(f, V::Lifetime);
@@ -2966,10 +3055,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                                 e.label = hash;
                             }
                         }
-                        ScopeNode::For => self.top_mut().aux = l.id,
+                        ScopeNode::For => {
+                            if let Some(top) = self.buffers.0.frames.last_mut() {
+                                top.aux = l.id;
+                            }
+                        }
                         ScopeNode::Block => {
                             self.push_entry(Jk::Block, hash);
-                            self.top_mut().flags |= F_LOOP;
+                            self.set_frame_flags(F_LOOP);
                         }
                         ScopeNode::Arm | ScopeNode::If | ScopeNode::Array | ScopeNode::With
                         | ScopeNode::Statements | ScopeNode::Spec | ScopeNode::Closure | ScopeNode::Function
@@ -2989,11 +3082,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 let pat = pat.unwrap_or_else(|| self.put_pat(Pat::Missing, r));
                 let s = self.put_stmt(Stmt::Let { pat, ty, init, else_ });
+                let Some(row) = self.out.buffers.0.stmts.get_mut(s.0 as usize) else { self.parse_error(); return };
                 if is_super {
-                    self.out.buffers.0.stmts[s.0 as usize].flags |= crate::body::super_let::LET_SUPER;
+                    row.flags |= crate::body::super_let::LET_SUPER;
                 }
                 if is_ghost {
-                    self.out.buffers.0.stmts[s.0 as usize].flags |= crate::body::super_let::LET_GHOST;
+                    row.flags |= crate::body::super_let::LET_GHOST;
                 }
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
@@ -3038,7 +3132,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // The child STMT_LIST records the source block's own brace and items.
                 let mut ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
                 let mut tail = None;
-                for v in &self.vals.0[f.base as usize..] {
+                for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
                     match v.v {
                         V::Stmt => ids.push(v.id),
                         V::Expr => tail = Some(ExprId(v.id)),
@@ -3065,7 +3159,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             NodeDispatch::ExprStmt
-                if self.vals.0[f.base as usize..]
+                if self.vals.0.get(f.base as usize..).unwrap_or_default()
                     .iter()
                     .any(|v| v.v == V::Stmt || matches!(v.v, V::Skipped(k) if is_item(k)))
                     || self.count(f, |v| v == V::Expr) > 1 =>
@@ -3075,12 +3169,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // (More than one expression: an expansion of block-like statements, each left
                 // a `V::Expr` by the arm below; `stmt_list` decides which one is the tail.)
                 let semi = self.has_tok(f, SEMICOLON);
-                let last = self.vals.0[f.base as usize..].iter().rposition(|v| v.v == V::Expr);
+                let last = self.vals.0.get(f.base as usize..).unwrap_or_default().iter().rposition(|v| v.v == V::Expr);
                 if let (true, Some(at)) = (semi, last) {
-                    let at = f.base as usize + at;
-                    let v = self.vals.0[at];
+                    let Some(at) = (f.base as usize).checked_add(at) else { return };
+                    let Some(&v) = self.vals.0.get(at) else { return };
                     let s = self.put_stmt(Stmt::Expr { expr: ExprId(v.id), semi: true });
-                    self.vals.0[at] = Val { v: V::Stmt, id: s.0, ..v };
+                    let Some(slot) = self.vals.0.get_mut(at) else { return };
+                    *slot = Val { v: V::Stmt, id: s.0, ..v };
                 }
             }
             NodeDispatch::ExprStmt => {
@@ -3207,8 +3302,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 match (base, name) {
                     (Some(b), Some(n)) if n.v == V::NameRef(INT_NUMBER) => {
-                        let at = self.out.buffers.0.name_ranges[n.id as usize];
-                        match at.of(self.text()).parse::<u32>() {
+                        let Some(&at) = self.out.buffers.0.name_ranges.get(n.id as usize) else { self.parse_error(); return };
+                        match at.get(self.text()).unwrap_or("").parse::<u32>() {
                             Ok(index) => Expr::TupleField { base: ExprId(b.id), index },
                             // A tuple index that is no plain decimal `u32` (a suffix as in
                             // `t.0u8`, a radix prefix, past `u32::MAX`): no field of any tuple.
@@ -3273,11 +3368,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             ExprNode::RangeExpr => {
                 let base = f.base as usize;
-                let op = self.vals.0[base..].iter().position(|v| matches!(v.v, V::Tok(DOT2 | DOT2EQ | DOT3)));
+                let op = self.vals.0.get(base..).unwrap_or_default().iter().position(|v| matches!(v.v, V::Tok(DOT2 | DOT2EQ | DOT3)));
                 let inclusive = self.has_tok(f, DOT2EQ) || self.has_tok(f, DOT3);
                 let mut lo = None;
                 let mut hi = None;
-                for (i, v) in self.vals.0[base..].iter().enumerate() {
+                for (i, v) in self.vals.0.get(base..).unwrap_or_default().iter().enumerate() {
                     if v.v == V::Expr {
                         if op.is_some_and(|op| i < op) {
                             lo = Some(ExprId(v.id));
@@ -3333,13 +3428,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let mut first_spread: Option<u32> = None;
                 let mut spread_count: u32 = 0;
                 while i < vals_len {
-                    if self.vals.0[i].v == V::Tok(DOT2) {
+                    if self.vals.0.get(i).is_some_and(|v| v.v == V::Tok(DOT2)) {
                         let mut found = None;
                         let mut j = i + 1;
-                        while j < vals_len {
-                            match self.vals.0[j].v {
+                        while let Some(value) = self.vals.0.get(j) {
+                            match value.v {
                                 V::Expr => {
-                                    found = Some(self.vals.0[j].id);
+                                    found = Some(value.id);
                                     i = j;
                                     break;
                                 }
@@ -3362,7 +3457,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                                     }
                                     with alloc = self.alloc { self.out.buffers.0.ids.push(id) };
                                 }
-                                spread_count += 1;
+                                spread_count = spread_count.saturating_add(1);
                             }
                             None => had_bare_dots = true,
                         }
@@ -3499,7 +3594,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
                 let (outer, jump) = match found {
                     Ok(entry) => {
-                        let target_depth = self.buffers.0.entries[entry].scope_depth;
+                        let Some(target) = self.buffers.0.entries.get(entry) else { self.parse_error(); return };
+                        let target_depth = target.scope_depth;
                         let mut exited = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
                         for &(d, pat) in self.buffers.0.errdefers.iter().rev() {
                             if pat.0 == NONE || d <= target_depth {
@@ -3605,7 +3701,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     return;
                 }
                 let body = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
-                let is_block = matches!(Expr::decode(self.out.buffers.0.exprs[body.ix()]), Ok(Expr::Block { .. }));
+                let is_block = self.out.buffers.0.exprs.get(body.ix()).is_some_and(|&row| matches!(Expr::decode(row), Ok(Expr::Block { .. })));
                 let (armed, init_stmt, defer_stmt) = self.errdefer_arm(body, is_block, r);
                 let scope_depth = idx(self.buffers.0.scopes.len());
                 with alloc = self.scratch { self.buffers.0.errdefers.push((scope_depth, armed)) };
@@ -3620,7 +3716,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ExprNode::FormatArgsExpr => {
                 let template = self.first(f, V::Expr).map(|v| (ExprId(v.id), v.range));
                 let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-                for v in &self.vals.0[f.base as usize..] {
+                for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
                     if v.v == V::Row(ROW_FMT_ARG) {
                         args.push((v.node, v.range));
                     }
@@ -3637,7 +3733,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // literal is held by no node, so its slot becomes a hole the checker and the
                 // writeback skip, never an expression left untyped.
                 if let Some((t, _)) = template {
-                    self.out.buffers.0.exprs[t.0 as usize] = Expr::Missing.encode();
+                    if let Some(row) = self.out.buffers.0.exprs.get_mut(t.0 as usize) {
+                        *row = Expr::Missing.encode();
+                    } else {
+                        self.diag(DiagKind::Syntax, r);
+                    }
                 }
                 self.push(V::Expr, e.0, r);
                 return;
@@ -3657,16 +3757,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let start = idx(self.out.buffers.0.ids.len());
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     match v.v {
                         V::NameRef(FLOAT_NUMBER) => {
-                            let nr = self.out.buffers.0.name_ranges[v.id as usize];
-                            let dot = nr.of(self.text()).find('.');
+                            let Some(&nr) = self.out.buffers.0.name_ranges.get(v.id as usize) else { self.parse_error(); return };
+                            let dot = nr.get(self.text()).unwrap_or("").find('.');
                             match dot {
                                 Some(dot) => {
                                     let dot = idx(dot);
-                                    let a = self.name(Range::new(nr.start, nr.start + dot));
-                                    let b = self.name(Range::new(nr.start + dot + 1, nr.end));
+                                    let a = self.name(Range::new(nr.start, nr.start.saturating_add(dot)));
+                                    let b = self.name(Range::new(nr.start.saturating_add(dot).saturating_add(1), nr.end));
                                     with alloc = self.alloc { self.out.buffers.0.ids.extend_from_slice(&[a.0, b.0]) };
                                 }
                                 None => with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) },
@@ -3681,7 +3781,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
                 self.done(f);
-                let fields = List { start, len: idx(self.out.buffers.0.ids.len()) - start };
+                let fields = List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) };
                 match ty {
                     Some(ty) if fields.len > 0 => Expr::OffsetOf { ty, fields },
                     Some(_) | None => Expr::Missing,
@@ -3840,9 +3940,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             PatNode::RecordPatFieldList => {
                 let l = self.put_rows(f, ROW_FIELD_PAT);
-                let rest = self.vals.0[f.base as usize..]
+                let rest = self.vals.0.get(f.base as usize..).unwrap_or_default()
                     .iter()
-                    .any(|v| v.v == V::Pat && Pat::decode(self.out.buffers.0.pats[v.id as usize]) == Ok(Pat::Rest));
+                    .any(|v| v.v == V::Pat && self.out.buffers.0.pats.get(v.id as usize).is_some_and(|&row| Pat::decode(row) == Ok(Pat::Rest)));
                 self.done(f);
                 let mut node = Node::of(0);
                 node.a = l.len;
@@ -3855,7 +3955,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let p = self.first(f, V::Pat);
                 self.done(f);
                 let Some(p) = p else { return };
-                if name.is_none() && Pat::decode(self.out.buffers.0.pats[p.id as usize]) == Ok(Pat::Rest) {
+                if name.is_none() && self.out.buffers.0.pats.get(p.id as usize).is_some_and(|&row| Pat::decode(row) == Ok(Pat::Rest)) {
                     // `S { a, .. }`: the rest, for the field list.
                     self.push(V::Pat, p.id, r);
                     return;
@@ -3880,34 +3980,34 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let start = idx(self.out.buffers.0.ids.len());
                 let mut rest = None;
                 for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
+                    let Some(&v) = self.vals.0.get(i) else { break };
                     if v.v != V::Pat {
                         continue;
                     }
-                    let node = self.out.buffers.0.pats[v.id as usize];
+                    let Some(&node) = self.out.buffers.0.pats.get(v.id as usize) else { self.parse_error(); return };
                     let pat = Pat::decode(node);
                     let is_rest = if let Ok(Pat::Bind { sub: Some(s), .. }) = pat {
-                        Pat::decode(self.out.buffers.0.pats[s.0 as usize]) == Ok(Pat::Rest)
+                        self.out.buffers.0.pats.get(s.0 as usize).is_some_and(|&row| Pat::decode(row) == Ok(Pat::Rest))
                     } else {
                         pat == Ok(Pat::Rest)
                     };
                     if is_rest {
-                        rest = Some(idx(self.out.buffers.0.ids.len()) - start);
+                        rest = Some(idx(self.out.buffers.0.ids.len()).saturating_sub(start));
                     }
                     with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) };
                 }
-                let elems = List { start, len: idx(self.out.buffers.0.ids.len()) - start };
+                let elems = List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) };
                 self.done(f);
                 Pat::Slice { elems, rest }
             }
             PatNode::RangePat => {
-                let op = self.vals.0[f.base as usize..]
+                let op = self.vals.0.get(f.base as usize..).unwrap_or_default()
                     .iter()
                     .position(|v| matches!(v.v, V::Tok(DOT2 | DOT2EQ | DOT3)));
                 let inclusive = self.has_tok(f, DOT2EQ) || self.has_tok(f, DOT3);
                 let mut lo = None;
                 let mut hi = None;
-                for (i, v) in self.vals.0[f.base as usize..].iter().enumerate() {
+                for (i, v) in self.vals.0.get(f.base as usize..).unwrap_or_default().iter().enumerate() {
                     if v.v == V::Pat {
                         if op.is_some_and(|op| i < op) {
                             lo = Some(PatId(v.id));
@@ -3960,9 +4060,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let base = base as usize;
         let mut to = base;
         for i in base..self.vals.0.len() {
-            if pred(self.vals.0[i].v) {
+            let Some(&value) = self.vals.0.get(i) else { break };
+            if pred(value.v) {
                 if to != i {
-                    self.vals.0[to] = self.vals.0[i];
+                    let Some(slot) = self.vals.0.get_mut(to) else { break };
+                    *slot = value;
                 }
                 to += 1;
             }
@@ -3991,7 +4093,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn variadic(&self, params: List) -> bool {
         let start = params.start as usize;
-        self.out.buffers.0.rows[start..start + params.len as usize]
+        self.out.buffers.0.rows.get(start..start.saturating_add(params.len as usize)).unwrap_or_default()
             .iter()
             .any(|n| Param::decode(*n).is_ok_and(|p| p.variadic))
     }
@@ -4003,6 +4105,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return Some(name);
             }
             let Pat::Box(inner) = pat else { return None };
+            if inner.0 >= p.0 { return None }
             p = inner;
         }
     }
@@ -4011,17 +4114,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let start = idx(self.out.buffers.0.ids.len());
         let mut rest = None;
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             if v.v != V::Pat {
                 continue;
             }
-            if Pat::decode(self.out.buffers.0.pats[v.id as usize]) == Ok(Pat::Rest) {
-                rest = Some(idx(self.out.buffers.0.ids.len()) - start);
+            if self.out.buffers.0.pats.get(v.id as usize).is_some_and(|&row| Pat::decode(row) == Ok(Pat::Rest)) {
+                rest = Some(idx(self.out.buffers.0.ids.len()).saturating_sub(start));
             } else {
                 with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) };
             }
         }
-        (List { start, len: idx(self.out.buffers.0.ids.len()) - start }, rest)
+        (List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) }, rest)
     }
 
     fn literal(&mut self, f: &Frame, r: Range) {
@@ -4038,7 +4141,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.push(V::Expr, e.0, t.range);
             return;
         }
-        let lit = t.and_then(|t| lit::lit_of(t.token()?, t.range.of(self.text())).map(|l| (l, t.range)));
+        let lit = t.and_then(|t| lit::lit_of(t.token()?, t.range.get(self.text()).unwrap_or("")).map(|l| (l, t.range)));
         let in_pat = self.parent_kind() == Some(LITERAL_PAT);
         match (lit, in_pat) {
             (Some((l, tr)), true) => {
@@ -4106,21 +4209,21 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // If recovery left earlier siblings, they still need the parent's filter.
             self.keep(if f.aux == NONE { f.base } else { f.aux }, |v| v == V::Seg);
             let end = idx(self.vals.0.len());
-            let parent = self.top_mut();
+            let Some(parent) = self.buffers.0.frames.last_mut() else { return };
             if parent.base == f.base {
                 parent.aux = end;
             }
             return;
         }
         let absolute = self.first(f, V::Seg).is_some_and(|s| s.node.f == 1);
-        let segments = self.vals.0[f.base as usize..].iter().filter(|v| v.v == V::Seg).count();
+        let segments = self.vals.0.get(f.base as usize..).unwrap_or_default().iter().filter(|v| v.v == V::Seg).count();
         with alloc = self.alloc {
             self.out.buffers.0.rows.reserve(segments);
             self.out.buffers.0.row_ranges.reserve(segments);
         }
         let start = idx(self.out.buffers.0.rows.len());
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             if v.v == V::Seg {
                 let mut node = v.node;
                 node.f = NONE;
@@ -4130,7 +4233,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
         }
-        let segments = List { start, len: idx(self.out.buffers.0.rows.len()) - start };
+        let segments = List { start, len: idx(self.out.buffers.0.rows.len()).saturating_sub(start) };
         self.done(f);
         // A signature's paths and a lone type's have no body scope.
         let scope = matches!(self.mode, Mode::Body | Mode::AnonConst).then(|| self.scope());
@@ -4138,9 +4241,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push(V::Path, p.0, r);
     }
 
+    pub(super) fn format_depth(&self) -> u32 {
+        self.buffers.0.format_depth
+    }
+
     /// Opens a frame no parser node made, to hold the values of what is fed inside it (a
     /// format argument's expression): its parent sees none of them. Returns its values' base.
     pub(crate) fn open_container(&mut self) -> usize {
+        self.buffers.0.format_depth = self.buffers.0.format_depth.saturating_add(1);
         let base = self.vals.0.len();
         let frame = Frame {
             kind: TOKEN_TREE,
@@ -4159,8 +4267,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// Closes the frame [`Machine::open_container`] opened, dropping its values.
     pub(crate) fn close_container(&mut self, base: usize) {
-        let f = self.buffers.0.frames.pop().expect("a container closes what it opened");
-        debug_assert_eq!(f.base as usize, base, "a container closes its own frame");
+        if !self.buffers.0.frames.last().is_some_and(|f| f.kind == TOKEN_TREE && f.base as usize == base) {
+            self.parse_error();
+            return;
+        }
+        let Some(f) = self.buffers.0.frames.pop() else { return };
+        self.buffers.0.format_depth = self.buffers.0.format_depth.saturating_sub(1);
         self.vals.0.truncate(base);
         self.buffers.0.pending.truncate(f.pending as usize);
         self.last_end = f.aux;
@@ -4180,11 +4292,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// The segment of a relative path of one segment.
     fn single_segment(&self, p: PathIdx) -> Option<Segment> {
-        let path = PathRef::decode(self.out.buffers.0.paths[p.0 as usize]).ok()?;
+        let path = PathRef::decode(*self.out.buffers.0.paths.get(p.0 as usize)?).ok()?;
         if path.segments.len != 1 || path.absolute {
             return None;
         }
-        Segment::decode(self.out.buffers.0.rows[path.segments.start as usize]).ok()
+        Segment::decode(*self.out.buffers.0.rows.get(path.segments.start as usize)?).ok()
     }
 
     fn generic_args(&mut self, f: &Frame, r: Range) {
@@ -4194,7 +4306,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn generic_args_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
         let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             match v.v {
                 V::Row(ROW_ARG) => nodes.push((v.node, v.range)),
                 V::Skipped(CONST_ARG) => {
@@ -4265,10 +4377,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // rustc does, though it sits in one.
                 let kind = parent.map_or(0, |p| p.flags & (F_ASYNC | F_GEN));
                 with alloc = self.scratch { self.buffers.0.coros.push(if kind != 0 { kind } else { NOT_CORO }) };
-                self.top_mut().flags |= F_CORO;
+                self.set_frame_flags(F_CORO);
             }
             // The root fn's own parameters (the root's frame is still open above this list).
-            ScopeNode::Function if self.mode == Mode::Body && self.buffers.0.frames.len() == self.root_depth + 1 => {
+            ScopeNode::Function if self.mode == Mode::Body && self.buffers.0.frames.len() == self.root_depth.saturating_add(1) => {
                 self.activate(f.pending)
             }
             // A fn pointer's names, a signature's patterns: bound nowhere.
@@ -4283,7 +4395,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// `mut` inside `&self.{a, mut b}`, `&{a, mut b} self`, or `&T.{a, mut b}` never makes the outer
     /// reference `Mut`).
     fn has_tok_before_view(&self, f: &Frame, k: SyntaxKind) -> bool {
-        let vals = &self.vals.0[usize::try_from(f.base).unwrap_or(0)..];
+        let vals = self.vals.0.get(f.base as usize..).unwrap_or_default();
         for v in vals {
             if v.v == V::Tok(L_CURLY) {
                 break;
@@ -4303,28 +4415,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn extract_view_in(&mut self, f: &Frame) -> Option<RowIdx> using alloc: Alloc<'_> {
-        let base = usize::try_from(f.base).unwrap_or(0);
-        let len = self.vals.0.len();
-        let mut curly_pos = None;
-        for i in base..len {
-            if self.vals.0[i].v == V::Tok(L_CURLY) {
-                curly_pos = Some(i);
-                break;
-            }
-        }
-        let curly = curly_pos?;
-        let clause_start = if curly > base && self.vals.0[curly - 1].v == V::Tok(DOT) {
-            self.vals.0[curly - 1].range.start
-        } else {
-            self.vals.0[curly].range.start
-        };
-        let mut clause_end = self.vals.0[curly].range.end;
+        let values = self.vals.0.get(f.base as usize..)?;
+        let curly = values.iter().position(|v| v.v == V::Tok(L_CURLY))?;
+        let brace = values.get(curly)?.range;
+        let clause_start = curly.checked_sub(1).and_then(|i| values.get(i))
+            .filter(|v| v.v == V::Tok(DOT)).map_or(brace.start, |v| v.range.start);
+        let mut clause_end = brace.end;
         let mut exclude = false;
         let mut pending_minus = false;
         let mut pending_mut = false;
         let mut entries = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        for i in (curly + 1)..len {
-            let v = self.vals.0[i];
+        for v in values.iter().skip(curly.checked_add(1)?) {
             match v.v {
                 V::Tok(R_CURLY) => {
                     clause_end = v.range.end;
@@ -4414,7 +4515,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// attributes' values dropped (its own lowering reads them). Its exit leaves
     /// `V::Skipped(kind)` over its whole range, attributes included, as before.
     fn attrs_read(&mut self) {
-        let top = self.top_mut();
+        let Some(top) = self.buffers.0.frames.last_mut() else { return };
         top.flags = (top.flags & !F_ATTRS) | F_SKIP;
         let base = top.base as usize;
         self.vals.0.truncate(base);
@@ -4430,9 +4531,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             return;
         }
         let inner = self.has_tok(f, BANG);
-        for i in f.base as usize..self.vals.0.len() {
-            if inner && self.vals.0[i].v == V::Row(ROW_ATTR) {
-                self.vals.0[i].node.flags |= 4;
+        for value in self.vals.0.iter_mut().skip(f.base as usize) {
+            if inner && value.v == V::Row(ROW_ATTR) {
+                value.node.flags |= 4;
             }
         }
         self.keep(f.base, |v| v == V::Row(ROW_ATTR));
@@ -4444,7 +4545,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn loop_cost_attr(&self, f: &Frame) -> Option<LoopCost> {
         let mut found: Option<LoopCost> = None;
         let text = self.text();
-        for v in &self.vals.0[f.base as usize..] {
+        for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
             if v.v != V::Row(ROW_ATTR) {
                 continue;
             }
@@ -4452,12 +4553,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             if a.inner {
                 continue;
             }
-            let path = a.path.raw().of(text).trim();
+            let path = a.path.raw().get(text).unwrap_or("").trim();
             if !path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "cost") {
                 continue;
             }
             let parsed = if a.meta == AttrMeta::Tokens {
-                parse_loop_cost(a.args.raw().of(text))
+                parse_loop_cost(a.args.raw().get(text).unwrap_or(""))
             } else {
                 LoopCost::Invalid
             };
@@ -4481,11 +4582,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         };
         let Ok(Expr::Loop { body, source, cost: existing }) = expr else { return };
         let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
-        self.out.buffers.0.exprs[target.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
+        if let Some(row) = self.out.buffers.0.exprs.get_mut(target.0 as usize) {
+            *row = Expr::Loop { body, source, cost: merged }.encode();
+        }
     }
 
     fn first_pred(&self, f: &Frame) -> CfgAnswer {
-        self.vals.0[f.base as usize..].iter().find_map(|v| {
+        self.vals.0.get(f.base as usize..).unwrap_or_default().iter().find_map(|v| {
             if let V::Pred(answer) = v.v { Some(answer) } else { None }
         }).unwrap_or(CfgAnswer::Yes)
     }
@@ -4501,7 +4604,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             p.kind == CFG_COMPOSITE
                 && self
                     .kid(&p, 0, |v| matches!(v, V::Tok(IDENT)))
-                    .is_some_and(|t| t.range.of(self.text()) == "version")
+                    .is_some_and(|t| t.range.get(self.text()).unwrap_or("") == "version")
         });
         match first.and_then(|t| Some((t.token()?, t.range))) {
             Some((STRING, sr)) => {
@@ -4526,7 +4629,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // Copied out of the text, which an expansion lowered here may have grown.
                 let alloc = self.alloc;
                 let name = LinearGuard::new(
-                    with alloc = alloc { cap::String::from_str(name_range.of(self.text())) },
+                    with alloc = alloc { cap::String::from_str(name_range.get(self.text()).unwrap_or("")) },
                     move |s: cap::String| with alloc = alloc { s.free() },
                 );
                 let mut value_buf = LinearGuard::new(
@@ -4535,7 +4638,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 );
                 let mut has_value = false;
                 if let Some(v) = value {
-                    let t = v.range.of(self.text());
+                    let t = v.range.get(self.text()).unwrap_or("");
                     if !lit::decode_str_lit(t, &mut *value_buf, alloc) {
                         self.diag(DiagKind::Syntax, v.range);
                         self.push(V::Pred(CfgAnswer::No), NONE, r);
@@ -4546,10 +4649,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let name = name.as_str();
                 let name = name.strip_prefix("r#").unwrap_or(name);
                 let value_text = has_value.then(|| value_buf.as_str());
-                let Some(cfg) = self.cfg.as_deref_mut() else {
-                    unreachable!("the cfg set is lent only while a call expands, and no step runs then")
-                };
-                let answer = cfg.atom(name, value_text);
+                let answer = self.cfg.as_deref_mut().map_or(CfgAnswer::Need, |cfg| cfg.atom(name, value_text));
                 let read = CfgRead {
                     name: Name::of(name).0,
                     value: value_text.map_or(0, |v| Name::of(v).0),
@@ -4577,7 +4677,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn cfg_composite(&mut self, f: &Frame, r: Range) {
         let op: Option<&'static str> = self.kid(f, 0, |v| matches!(v, V::Tok(IDENT))).map(|t| {
-            ["all", "any", "not", "version"].into_iter().find(|it| *it == t.range.of(self.text())).unwrap_or("")
+            ["all", "any", "not", "version"].into_iter().find(|it| *it == t.range.get(self.text()).unwrap_or("")).unwrap_or("")
         });
         let mut all = CfgAnswer::Yes;
         let mut any = CfgAnswer::No;
@@ -4586,11 +4686,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let mut bad = false;
         let mut version_str: Option<Range> = None;
         let mut only = CfgAnswer::Yes;
-        for v in &self.vals.0[f.base as usize..] {
+        for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
             match v.v {
                 V::Pred(a) => {
-                    total_args += 1;
-                    count += 1;
+                    total_args = total_args.saturating_add(1);
+                    count = count.saturating_add(1);
                     only = a;
                     all = match (all, a) {
                         (CfgAnswer::No, _) | (_, CfgAnswer::No) => CfgAnswer::No,
@@ -4604,11 +4704,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     };
                 }
                 V::CfgStr => {
-                    total_args += 1;
+                    total_args = total_args.saturating_add(1);
                     version_str = Some(v.range);
                 }
                 V::CfgBad => {
-                    total_args += 1;
+                    total_args = total_args.saturating_add(1);
                     bad = true;
                 }
                 V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit
@@ -4628,7 +4728,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 CfgAnswer::Need => CfgAnswer::Need,
             },
             Some("version") if !bad && total_args == 1 => {
-                match version_str.and_then(|sr| blaze_expand::eval_cfg_version_literal(sr.of(self.text()))) {
+                match version_str.and_then(|sr| blaze_expand::eval_cfg_version_literal(sr.get(self.text()).unwrap_or(""))) {
                     Some(holds) => {
                         if !self.cfg.as_deref().is_some_and(Cfg::cfg_version_enabled) {
                             self.diag(DiagKind::UnstableCfgVersion, r);
@@ -4657,7 +4757,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn binary(&mut self, f: &Frame, r: Range) -> Expr {
         let lhs = self.kid(f, 0, |v| v == V::Expr);
         let rhs = self.kid(f, 1, |v| v == V::Expr);
-        let op = self.vals.0[f.base as usize..].iter().find_map(|v| {
+        let op = self.vals.0.get(f.base as usize..).unwrap_or_default().iter().find_map(|v| {
             let k = v.token()?;
             (matches!(k, EQ | QUESTION_COLON | PIPE_GT) || bin_op(k).is_some()).then_some(k)
         });
@@ -4675,13 +4775,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // or not) destructures; `..` alone and `_` alone stay one assignment.
             let mut place = lhs;
             for _ in 0..=self.out.buffers.0.exprs.len() {
-                let expr = Expr::decode(self.out.buffers.0.exprs[place.0 as usize]);
+                let Some(&row) = self.out.buffers.0.exprs.get(place.0 as usize) else { return Expr::Missing };
+                let expr = Expr::decode(row);
                 if let Ok(Expr::Paren(inner)) = expr {
                     place = inner;
                     continue;
                 }
                 if let Ok(Expr::Struct { path, fields, .. }) = expr {
-                    let range_full = PathRef::decode(self.out.buffers.0.paths[path.0 as usize])
+                    let Some(&path_row) = self.out.buffers.0.paths.get(path.0 as usize) else { return Expr::Missing };
+                    let range_full = PathRef::decode(path_row)
                         .is_ok_and(|p| p.lang == Some(LangItem::RangeFull));
                     if range_full && fields.len == 0 {
                         break;
@@ -4737,13 +4839,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let mut items = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
         let scope = self.scope();
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             if let V::Skipped(kind) = v.v {
                 if !is_item(kind) {
                     continue;
                 }
                 let mut n = v.node;
-                n.tag = kind as u16;
+                n.tag = u16::from(kind);
                 items.push((n, v.range));
             }
         }
@@ -4757,18 +4859,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.has_local_items |= item_rows.len != 0;
         // Which text wrote the block (crate::body::scope_origin): `r` starts at its `{`.
         let origin = self.origin_of_block(r.start);
-        let s = &mut self.out.buffers.0.scopes[scope.0 as usize];
+        let Some(s) = self.out.buffers.0.scopes.get_mut(scope.0 as usize) else { self.parse_error(); return };
         s.b = item_rows.start;
         s.c = item_rows.len;
         origin.write(s);
         // The statements, and the tail: the last expression with nothing after it.
-        let last_stmt = self.vals.0[f.base as usize..]
+        let last_stmt = self.vals.0.get(f.base as usize..).unwrap_or_default()
             .iter()
             .rposition(|v| matches!(v.v, V::Stmt | V::Expr) || matches!(v.v, V::Skipped(k) if is_item(k)));
         let mut tail = None;
         let mut ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
         let mut item_at = 0u32;
-        for (i, v) in self.vals.0[f.base as usize..].iter().enumerate() {
+        for (i, v) in self.vals.0.get(f.base as usize..).unwrap_or_default().iter().enumerate() {
             match v.v {
                 V::Stmt => ids.push(v.id),
                 V::Expr if Some(i) == last_stmt => tail = Some(ExprId(v.id)),
@@ -4779,8 +4881,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 V::Skipped(k) if is_item(k) => {
                     let id = idx(self.out.buffers.0.stmts.len());
-                    with alloc = self.alloc { self.out.buffers.0.stmts.push(Stmt::Item { row: RowIdx(item_rows.start + item_at) }.encode()) };
-                    item_at += 1;
+                    with alloc = self.alloc { self.out.buffers.0.stmts.push(Stmt::Item { row: RowIdx(item_rows.start.saturating_add(item_at)) }.encode()) };
+                    item_at = item_at.saturating_add(1);
                     ids.push(id);
                 }
                 V::Tok(_) | V::Pat | V::Type | V::Name | V::NameRef(_) | V::Lifetime | V::Lit | V::Seg | V::Path
@@ -4936,10 +5038,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         // block, while ANY direct call inside `MACRO_STMTS` (already inside a statement-position
         // macro expansion, e.g. `cmov`'s `cseleq64!();` expanding to unbraced `cseleq!(...)` with
         // no trailing `;`) remains in statement position.
-        let grand = (self.buffers.0.frames.len() >= 2).then(|| self.buffers.0.frames[self.buffers.0.frames.len() - 2].kind);
+        let grand = self.buffers.0.frames.iter().rev().nth(1).map(|f| f.kind);
         let braced_tail = place == MacroPlace::Expr
             && grand == Some(STMT_LIST)
-            && input.of(self.text()).starts_with('{');
+            && input.get(self.text()).unwrap_or("").starts_with('{');
         let in_stmt = place == MacroPlace::Stmt
             || braced_tail
             || place == MacroPlace::Expr && matches!(grand, Some(EXPR_STMT | MACRO_STMTS));
@@ -4964,22 +5066,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn path_range(&self, p: PathIdx, call: Range) -> Range {
         let end = self
             .segment_name(p, usize::MAX)
-            .map_or(call.start, |name| self.out.buffers.0.name_ranges[name.0 as usize].end);
+            .and_then(|name| self.out.buffers.0.name_ranges.get(name.0 as usize))
+            .map_or(call.start, |range| range.end);
         Range::new(call.start, end.max(call.start))
     }
 
     /// The name of segment `i` of a path (`usize::MAX` for the last).
-    /// `None` for a path with no such segment, or a segment with no name (an anchor). The path
-    /// and its segments are rows this lowering wrote: one that does not read back is a bug of
-    /// the lowering (a panic that fails this one item's job), never "no name".
+    /// Invalid rows and unnamed segments cannot resolve to a library macro.
     fn segment_name(&self, p: PathIdx, i: usize) -> Option<NameIdx> {
-        let path = PathRef::decode(self.out.buffers.0.paths[p.0 as usize]).expect("a path row this lowering wrote");
+        let path = PathRef::decode(*self.out.buffers.0.paths.get(p.0 as usize)?).ok()?;
         let len = path.segments.len as usize;
         let i = if i == usize::MAX { len.checked_sub(1)? } else { i };
         if i >= len {
             return None;
         }
-        Segment::decode(self.out.buffers.0.rows[path.segments.start as usize + i]).expect("a segment row this lowering wrote").name
+        let row = (path.segments.start as usize).checked_add(i)?;
+        Segment::decode(*self.out.buffers.0.rows.get(row)?).ok()?.name
     }
 
     /// `format_args`, `format_args_nl` or `const_format_args` when the path names one of
@@ -5000,8 +5102,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// is read as the builtin here. The answer belongs to blaze-scope's
     /// `Names::macro_definition` (resolve.rs), reached through [`crate::body::by_name::MacroNames`].
     fn library_macro(&self, p: PathIdx, names: &[&'static str]) -> Option<&'static str> {
-        let path = PathRef::decode(self.out.buffers.0.paths[p.0 as usize]).expect("a path row this lowering wrote");
-        let text = |name: NameIdx| self.out.buffers.0.name_ranges[name.0 as usize].of(self.text());
+        let path = PathRef::decode(*self.out.buffers.0.paths.get(p.0 as usize)?).ok()?;
+        let text = |name: NameIdx| self.out.buffers.0.name_ranges.get(name.0 as usize)?.get(self.text());
         match path.segments.len {
             1 => {}
             // An expansion's body word keeps `$crate` as written, its crate in its mark
@@ -5010,10 +5112,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // `root_mark`, read by the one rule `root_by_mark`).
             2 | 3 => {
                 let first = self.segment_name(p, 0)?;
-                let word = text(first);
+                let word = text(first)?;
                 let root_of_a_crate = word == "crate"
                     && matches!(
-                        crate::body::mark_site::root_by_mark(word, self.mark_at(self.out.buffers.0.name_ranges[first.0 as usize].start)),
+                        crate::body::mark_site::root_by_mark(word, self.mark_at(self.out.buffers.0.name_ranges.get(first.0 as usize)?.start)),
                         crate::body::mark_site::Root::Crate(_)
                     );
                 if !(matches!(word, "$crate" | "core" | "std") || root_of_a_crate) {
@@ -5022,7 +5124,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             _ => return None,
         }
-        let name = text(self.segment_name(p, usize::MAX)?);
+        let name = text(self.segment_name(p, usize::MAX)?)?;
         names.iter().copied().find(|it| *it == name)
     }
 
@@ -5048,7 +5150,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let mut states = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<usize>| with alloc = alloc { v.free() });
         let mut helpers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(usize, SyntaxKind)>| with alloc = alloc { v.free() });
         for i in f.base as usize..self.vals.0.len() {
-            let v = self.vals.0[i];
+            let Some(&v) = self.vals.0.get(i) else { break };
             match v.v {
                 V::Row(ROW_ATTR) => {
                     self.put_row(v.node, v.range);
@@ -5086,7 +5188,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     root.flags |= if k == EQ && item == ItemKind::Trait {
                         sig::TRAIT_ALIAS
                     } else {
-                        SIG_FLAGS[k as usize]
+                        SIG_FLAGS.get(k as usize).copied().unwrap_or(0)
                     };
                 }
                 V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit | V::Seg
@@ -5095,21 +5197,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EffectRow | V::RefinementPred => {}
             }
         }
-        let attrs = List { start: attr_start, len: idx(self.out.buffers.0.rows.len()) - attr_start };
+        let attrs = List { start: attr_start, len: idx(self.out.buffers.0.rows.len()).saturating_sub(attr_start) };
         let name = root.name.unwrap_or(NONE);
         let params = match (root.params, root.using_params) {
             (Some(p), Some(u)) if u.len > 0 => {
                 // Both source lists stay serialized, even when already adjacent.
                 let start = idx(self.out.buffers.0.rows.len());
-                let len = p.len + u.len;
+                let Some(len) = p.len.checked_add(u.len) else { self.parse_error(); return };
                 with alloc = self.alloc {
                     self.out.buffers.0.rows.reserve(len as usize);
                     self.out.buffers.0.row_ranges.reserve(len as usize);
                 }
                 for list in [p, u] {
-                    for i in list.start as usize..(list.start + list.len) as usize {
-                        let node = self.out.buffers.0.rows[i];
-                        let range = self.out.buffers.0.row_ranges[i];
+                    let Some(end) = list.start.checked_add(list.len) else { self.parse_error(); return };
+                    for i in list.start as usize..end as usize {
+                        let Some(&node) = self.out.buffers.0.rows.get(i) else { self.parse_error(); return };
+                        let Some(&range) = self.out.buffers.0.row_ranges.get(i) else { self.parse_error(); return };
                         self.put_row(node, range);
                     }
                 }
@@ -5131,15 +5234,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         let delegate = if item == ItemKind::Impl {
             root.delegate.and_then(|range| {
-                let raw = range.of(self.text());
+                let raw = range.get(self.text())?;
                 let after_by = raw.strip_prefix("by")?;
                 let trimmed = after_by.trim();
                 if trimmed.is_empty() {
                     return None;
                 }
-                let lead = after_by.len() - after_by.trim_start().len();
-                let start = range.start + 2 + idx(lead);
-                let end = start + idx(trimmed.len());
+                let lead = after_by.len().checked_sub(after_by.trim_start().len())?;
+                let start = range.start.checked_add(2)?.checked_add(idx(lead))?;
+                let end = start.checked_add(idx(trimmed.len()))?;
                 Some((start, end))
             })
         } else {
@@ -5154,13 +5257,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let machine_row = if item == ItemKind::Machine {
             let start = idx(self.out.buffers.0.rows.len());
             for &i in states.iter() {
-                let v = self.vals.0[i];
+                let Some(&v) = self.vals.0.get(i) else { break };
                 self.put_row(v.node, v.range);
             }
             let states = List { start, len: idx(states.len()) };
             let start = idx(self.out.buffers.0.rows.len());
             for &(i, kind) in helpers.iter() {
-                let v = self.vals.0[i];
+                let Some(&v) = self.vals.0.get(i) else { break };
                 let name_range = Range::new(v.node.a, v.node.b);
                 let item_name = (name_range.start != NONE).then(|| self.name(name_range));
                 let item = LocalItem {
@@ -5230,9 +5333,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         // `#[repr(..)]`: the row of the attribute, read by layout. `attrs` are the rows
         // the root scan just wrote: one that does not read back is a bug of this
         // lowering, never an attribute skipped (a lost `repr` is the default layout).
-        for i in attrs.start..attrs.start + attrs.len {
-            let a = Attr::decode(self.out.buffers.0.rows[i as usize], Lens::BUILDING).expect("an attribute row this lowering just wrote");
-            if a.path.raw().of(self.text()) == "repr" {
+        for i in attrs.start..attrs.start.saturating_add(attrs.len) {
+            let Some(&row) = self.out.buffers.0.rows.get(i as usize) else { self.parse_error(); return };
+            let Ok(a) = Attr::decode(row, Lens::BUILDING) else { self.parse_error(); return };
+            if a.path.raw().get(self.text()).unwrap_or("") == "repr" {
                 self.out.head[head::REPR] = i;
             }
         }
@@ -5242,21 +5346,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// `ensures` [`SPEC_CLAUSE`]'s temporary local scope.
     fn bind_ensures_ret(&mut self, range: Range) {
         let Some(fn_idx) = self.buffers.0.frames.len().checked_sub(2) else { return };
-        if fn_idx != self.root_depth || self.buffers.0.frames[fn_idx].kind != FN {
+        let Some(&frame) = self.buffers.0.frames.get(fn_idx) else { return };
+        if fn_idx != self.root_depth || frame.kind != FN {
             return;
         }
-        let fn_base = self.buffers.0.frames[fn_idx].base as usize;
-        let existing_ret_pat = self.vals.0[fn_base..].iter().find_map(|v| (v.v == V::RetPat).then_some(v.id));
+        let fn_base = frame.base as usize;
+        let existing_ret_pat = self.vals.0.get(fn_base..).unwrap_or_default().iter().find_map(|v| (v.v == V::RetPat).then_some(v.id));
         let (pat_id, name_hash) = if let Some(pid) = existing_ret_pat {
-            self.buffers.0.frames[fn_idx].aux = pid;
-            let key = if let Ok(Pat::Bind { name, .. }) = Pat::decode(self.out.buffers.0.pats[pid as usize]) {
+            let Some(&row) = self.out.buffers.0.pats.get(pid as usize) else { self.parse_error(); return };
+            let key = if let Ok(Pat::Bind { name, .. }) = Pat::decode(row) {
                 self.local_key(name)
             } else {
                 Name::of("result").0
             };
             (pid, key)
-        } else if self.buffers.0.frames[fn_idx].aux != NONE {
-            (self.buffers.0.frames[fn_idx].aux, Name::of("result").0)
+        } else if frame.aux != NONE {
+            (frame.aux, Name::of("result").0)
         } else {
             let name = self.synth_name("result", range);
             let pat = self.put_pat(
@@ -5269,9 +5374,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 },
                 Range::new(range.start, range.start),
             );
-            self.buffers.0.frames[fn_idx].aux = pat.0;
             (pat.0, Name::of("result").0)
         };
+        let Some(owner) = self.buffers.0.frames.get_mut(fn_idx) else { return };
+        owner.aux = pat_id;
         let prev = self.buffers.0.top.get(&name_hash).copied().unwrap_or(NONE);
         self.push_local(name_hash, pat_id, prev);
     }
@@ -5281,7 +5387,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn body_root_in(&mut self, f: &Frame, r: Range, item: ItemKind) using alloc: Alloc<'_> {
-        self.out.head[head::SYNTAX] = f.kind as u32;
+        self.out.head[head::SYNTAX] = u32::from(u16::from(f.kind));
         match item {
             ItemKind::Fn => {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
@@ -5322,13 +5428,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // The rows `param_list` wrote (`put_rows(f, ROW_PARAM)`): one that does not read
                 // back is a bug of this lowering, never a parameter skipped (the later ones
                 // would shift onto the wrong patterns).
-                for i in params.start..params.start + params.len {
-                    let p = Param::decode(self.out.buffers.0.rows[i as usize]).expect("a parameter row this lowering wrote");
-                    pats.push(opt(p.pat.map(|p| p.0)));
-                }
-                if let Some(using_params) = using_params {
-                    for i in using_params.start..using_params.start + using_params.len {
-                        let p = Param::decode(self.out.buffers.0.rows[i as usize]).expect("a using parameter row this lowering wrote");
+                for list in core::iter::once(params).chain(using_params) {
+                    let Some(end) = list.start.checked_add(list.len) else { self.parse_error(); return };
+                    for i in list.start..end {
+                        let Some(&row) = self.out.buffers.0.rows.get(i as usize) else { self.parse_error(); return };
+                        let Ok(p) = Param::decode(row) else { self.parse_error(); return };
                         pats.push(opt(p.pat.map(|p| p.0)));
                     }
                 }
@@ -5359,7 +5463,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 /// Extracts the inner raw regex pattern byte range and `#` delimiter count from a `REGEX_STRING`
 /// token (`re"..."` or `re#"..."#`).
 fn parse_regex_lit_range(text: &str, tok_range: Range) -> Option<(Range, u8)> {
-    let raw = tok_range.of(text).as_bytes();
+    let raw = tok_range.get(text)?.as_bytes();
     if !raw.starts_with(b"re") {
         return None;
     }
