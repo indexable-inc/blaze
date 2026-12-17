@@ -349,10 +349,10 @@ fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effor
         return Ok(());
     }
     let mut missing = Vec::new();
-    if name.is_none_or(str::is_empty) {
+    if name.map_or(true, str::is_empty) {
         missing.push("name");
     }
-    if model.is_none_or(str::is_empty) {
+    if model.map_or(true, str::is_empty) {
         missing.push("model");
     }
     // The effort is required exactly when the model's listed entry takes efforts: a kind that has listed none yet
@@ -360,7 +360,7 @@ fn explicit_sub_agent(kind: &str, name: Option<&str>, model: Option<&str>, effor
     let takes_effort = model.is_some_and(|m| {
         crate::chat::models::snapshot().get(kind).and_then(|l| l.iter().find(|c| c.is(m))).is_some_and(|c| !c.efforts.is_empty())
     });
-    if takes_effort && effort.is_none_or(str::is_empty) {
+    if takes_effort && effort.map_or(true, str::is_empty) {
         missing.push("effort");
     }
     if !missing.is_empty() {

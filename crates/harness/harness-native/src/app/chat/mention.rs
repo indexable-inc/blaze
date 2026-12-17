@@ -74,7 +74,7 @@ fn indexes() -> &'static Mutex<Indexes> {
 /// none or it is older than [`FRESH`]; `wake` is called once it lands.
 fn index_of(dir: &str, wake: &crate::app::Wake) -> Option<(Arc<Vec<Place>>, Option<String>, u64)> {
     let mut ix = indexes().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let stale = ix.by_dir.get(dir).is_none_or(|l| l.at.elapsed() > FRESH);
+    let stale = ix.by_dir.get(dir).map_or(true, |l| l.at.elapsed() > FRESH);
     if stale && ix.building.insert(dir.to_owned()) {
         let (dir_owned, wake) = (dir.to_owned(), wake.clone());
         let spawned = std::thread::Builder::new().name("mention-index".into()).spawn(move || {
@@ -164,7 +164,7 @@ pub(super) fn token(d: &Draft) -> Option<(usize, &str)> {
     if d.caret != d.anchor || d.marked.is_some() {
         return None;
     }
-    if !d.text[d.caret..].chars().next().is_none_or(char::is_whitespace) {
+    if !d.text[d.caret..].chars().next().map_or(true, char::is_whitespace) {
         return None;
     }
     let before = &d.text[..d.caret];
@@ -395,7 +395,7 @@ impl Mention {
                 }
             }
         };
-        if !same_query || self.nav.hot.is_none_or(|h| h >= self.rows.len()) {
+        if !same_query || self.nav.hot.map_or(true, |h| h >= self.rows.len()) {
             self.nav = Nav::default();
             if !self.rows.is_empty() {
                 self.nav.hot = Some(0);
@@ -537,7 +537,7 @@ impl App {
                 let file = p.map_or("", |p| p.path.as_str());
                 let e = v.entity();
                 if harness_native_render::highlight::knows(file) {
-                    if e.try_cloned::<&Highlight>().is_none_or(|h| h.file.as_str() != file) {
+                    if e.try_cloned::<&Highlight>().map_or(true, |h| h.file.as_str() != file) {
                         e.set(Highlight { file: file.into() });
                     }
                 } else if e.has(Highlight::id()) {

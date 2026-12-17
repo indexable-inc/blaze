@@ -144,7 +144,7 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     let axes = [ScrollAxis::Y, ScrollAxis::X];
     let geom = |a: ScrollAxis| scroller_axis(&c, laid, ext, at, st.wide(a), a);
     // What is on top is this scroll or inside it (or nothing), and the pointer is inside every clip around it.
-    let ours = top.is_none_or(|t| core::iter::successors(Some(w.entity_from_id(t)), |n| n.parent()).any(|n| n.id() == e.id()));
+    let ours = top.map_or(true, |t| core::iter::successors(Some(w.entity_from_id(t)), |n| n.parent()).any(|n| n.id() == e.id()));
     g.near = 0;
     if ours && hits_point(l.within(reach(e).1), p.x, p.y) {
         for a in axes {

@@ -1144,7 +1144,7 @@ fn empty_value(v: &wire::Value) -> bool {
         wire::Value::List(a) => a.iter().all(empty_value),
         wire::Value::Map(o) if o.contains_key("type") => false, // a genui element
         wire::Value::Map(_) | wire::Value::Bool(_) | wire::Value::Int(_) | wire::Value::Float(_) | wire::Value::Text(_) | wire::Value::Bytes(_) => match field(v, "t") {
-            "table" | "record" | "list" => v.get("rows").and_then(wire::Value::as_list).is_none_or(<[wire::Value]>::is_empty),
+            "table" | "record" | "list" => v.get("rows").and_then(wire::Value::as_list).map_or(true, <[wire::Value]>::is_empty),
             "text" => blank("v"),
             "error" => blank("stack") && blank("message"),
             "scalar" => false,
@@ -1296,7 +1296,7 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         let shown = |n: usize| {
             Some(n) == answer || draws(n) || matches!(t.items[n], Item::Error { .. } | Item::Note { .. } | Item::TurnEnd { .. })
         };
-        let folds = rest.iter().any(|p| item(p).is_none_or(|n| !shown(n)));
+        let folds = rest.iter().any(|p| item(p).map_or(true, |n| !shown(n)));
         let message = out.len();
         item_rows(t, *u, shows, &mut out);
         if shows.all || !folds {
@@ -1337,7 +1337,7 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
             if open || item(piece).is_some_and(shown) {
                 let from = out.len();
                 piece_rows(t, piece, shows, lone_run, &mut out, &mut nested);
-                if open && item(piece).is_none_or(|n| !shown(n)) {
+                if open && item(piece).map_or(true, |n| !shown(n)) {
                     nested.extend(out[from..].iter().map(|(k, _)| k.clone()));
                 }
             }
@@ -2214,7 +2214,7 @@ impl App {
             let state = match status {
                 "running" if c.has(model::Busy::id()) => "running",
                 "running" => "waiting",
-                _ if !working || end.is_none_or(|m| m < turn_from) => return,
+                _ if !working || end.map_or(true, |m| m < turn_from) => return,
                 "killed" | "lost" => "failed",
                 _ if code.is_some() => "failed",
                 _ => "done",
@@ -2511,7 +2511,7 @@ impl App {
                 // The reader's scroll has it: a follow begins where they leave it.
                 st.follow = Follow::at(y);
             }
-            if list.entity().try_cloned::<&ScrollState>().is_none_or(|s| (s.y - y).abs() > 0.001) {
+            if list.entity().try_cloned::<&ScrollState>().map_or(true, |s| (s.y - y).abs() > 0.001) {
                 // Following the agent at the bottom moves it quietly; a scroll of the reader's shows the scroller.
                 if st.stick && !st.engine.needs_frame() {
                     scroll_quietly(list.entity(), ScrollState { x: 0.0, y });
@@ -3641,7 +3641,8 @@ fn turn_start(t: &Transcript) -> usize {
 
 /// About how many tokens `text` is (four characters each), in a few figures: `240`, `1.2k`, `18k`.
 fn tokens_of(text: &str) -> String {
-    let n = text.chars().count().div_ceil(4);
+    let chars = text.chars().count();
+    let n = chars / 4 + usize::from(chars % 4 != 0);
     match n {
         0..1000 => n.to_string(),
         1000..10_000 => format!("{:.1}k", n as f64 / 1000.0),
@@ -4017,7 +4018,7 @@ fn fill_row(row: View<'_>, r: &Row, ctx: &RowCtx<'_>, measure: &mut Measure<'_>)
             if let Some(i) = row.part("indent") {
                 let want = *depth as f32 * crate::look::width(row.entity().world(), "chat_list_nest");
                 let e = i.entity();
-                if e.try_cloned::<&Size>().is_none_or(|z| (z.w.value - want).abs() > 0.01) {
+                if e.try_cloned::<&Size>().map_or(true, |z| (z.w.value - want).abs() > 0.01) {
                     e.set(Size {
                         w: Sizing { kind: SizeKind::Fixed, value: want, min: 0.0, max: 0.0 },
                         h: Sizing { kind: SizeKind::Fixed, value: 1.0, min: 0.0, max: 0.0 },
@@ -4031,7 +4032,7 @@ fn fill_row(row: View<'_>, r: &Row, ctx: &RowCtx<'_>, measure: &mut Measure<'_>)
                 let file = format!("code.{lang}");
                 let e = t.entity();
                 if !lang.is_empty() && harness_native_render::highlight::knows(&file) {
-                    if e.try_cloned::<&Highlight>().is_none_or(|h| h.file.as_str() != file) {
+                    if e.try_cloned::<&Highlight>().map_or(true, |h| h.file.as_str() != file) {
                         e.set(Highlight { file: file.as_str().into() });
                     }
                 } else if e.has(Highlight::id()) {
@@ -4372,7 +4373,7 @@ fn tooltip(v: View<'_>, s: &str) {
         if had.is_some() {
             v.entity().remove(Tooltip::id());
         }
-    } else if had.is_none_or(|t| t.text.as_str() != s) {
+    } else if had.map_or(true, |t| t.text.as_str() != s) {
         v.set(Tooltip { text: s.into() });
     }
 }

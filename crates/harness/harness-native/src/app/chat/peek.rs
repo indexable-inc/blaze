@@ -368,7 +368,7 @@ impl App {
         }
         let fresh = focused && !p.focused;
         p.focused = focused;
-        let due = p.asked.is_none_or(|at| self.time - at >= REASK);
+        let due = p.asked.map_or(true, |at| self.time - at >= REASK);
         if !p.refs.is_empty() && (fresh || new || due) {
             p.asked = Some(self.time);
             self.link.github(&p.refs, fresh);
@@ -632,7 +632,7 @@ impl App {
                     c.text(text);
                     let e = c.entity();
                     if harness_native_render::highlight::knows(file) {
-                        if e.try_cloned::<&Highlight>().is_none_or(|h| h.file.as_str() != file.as_str()) {
+                        if e.try_cloned::<&Highlight>().map_or(true, |h| h.file.as_str() != file.as_str()) {
                             e.set(Highlight { file: file.as_str().into() });
                         }
                     } else if e.has(Highlight::id()) {
@@ -729,7 +729,7 @@ impl App {
         if !matches!(it.ci, Some(GhCi::Pending | GhCi::Failure)) {
             return;
         }
-        let stale = it.ci == Some(GhCi::Pending) || known.is_none_or(|c| c.unfinished() || !c.error.is_empty());
+        let stale = it.ci == Some(GhCi::Pending) || known.map_or(true, |c| c.unfinished() || !c.error.is_empty());
         let due = match &st.peek.checks_asked {
             Some((asked, at)) if asked == r => stale && self.time - at >= REASK,
             Some(_) | None => stale || known.is_none(),

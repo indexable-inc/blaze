@@ -149,7 +149,7 @@ pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &
         let tone = fill_of(w, tone_of(s));
         let text = tip(windows, agent, now, Clock::local);
         let text = if worded { text } else { format!("{}\n{text}", words(s)) };
-        if v.entity().try_cloned::<&Tooltip>().is_none_or(|t| t.text.as_str() != text) {
+        if v.entity().try_cloned::<&Tooltip>().map_or(true, |t| t.text.as_str() != text) {
             v.set(Tooltip { text: text.as_str().into() });
         }
         if let Some(p) = v.part("words") {

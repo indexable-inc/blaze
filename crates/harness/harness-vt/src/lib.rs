@@ -299,15 +299,23 @@ const DEVICE: DeviceAttributes<'static> = DeviceAttributes {
     tertiary: Some(0),
 };
 
+/// Clamp a viewport to the daemon's per-axis and total cell limits before allocating pages.
+#[must_use]
+pub fn bounded_grid(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, 2048);
+    let max_rows = (1_048_576 / u32::from(cols)).min(4096) as u16;
+    (cols, rows.clamp(1, max_rows))
+}
+
 impl Term {
     /// A `cols` x `rows` terminal keeping about `scrollback` rows of history. blaze-vt caps history in bytes, so the
     /// rows become `scrollback` rows of `cols` cells and their headers: after a resize the same bytes hold more or
-    /// fewer rows.
+    /// fewer rows. Dimensions follow [`bounded_grid`], with at most 10,000 history rows at creation.
     pub fn new(opts: TermOpts<'_>, alloc: SharedAlloc<'static>) -> Result<Term, TermError> {
-        let (cols, rows) = (opts.cols.max(1), opts.rows.max(1));
+        let (cols, rows) = bounded_grid(opts.cols, opts.rows);
         let row_bytes = usize::from(cols) * core::mem::size_of::<blaze_vt::page::Cell>()
             + core::mem::size_of::<blaze_vt::page::Row>();
-        let mut vt = Opts::new(cols, rows, opts.scrollback.saturating_mul(row_bytes));
+        let mut vt = Opts::new(cols, rows, opts.scrollback.min(10_000).saturating_mul(row_bytes));
         vt.cell_px = Some(blaze_vt::terminal::Pixels { width: CELL_PX.0, height: CELL_PX.1 });
         vt.device = DEVICE;
         vt.xtversion = XTVERSION.as_bytes();
@@ -366,9 +374,10 @@ impl Term {
         self.term.set_color_scheme(Some(scheme(dark)));
     }
 
-    /// Resize to `cols` x `rows`, reflowing the primary screen.
+    /// Resize to [`bounded_grid`] dimensions, reflowing the primary screen.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(cols.max(1), rows.max(1));
+        let (cols, rows) = bounded_grid(cols, rows);
+        self.term.resize(cols, rows);
         drop(self.term.take_replies());
         self.note_effects();
     }

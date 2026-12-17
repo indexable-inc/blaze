@@ -330,7 +330,7 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
                 items.push(Item::Over(line));
             }
             // A tip for each point (or a run of them), over the whole height.
-            let per = n.div_ceil(MAX_HITS).max(1);
+            let per = n.saturating_sub(1) / MAX_HITS + 1;
             for i in (0..n).step_by(per) {
                 items.push(Item::Hit(tip_of(i)));
             }

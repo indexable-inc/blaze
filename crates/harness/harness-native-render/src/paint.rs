@@ -539,7 +539,7 @@ impl Painter {
         world.new_query::<&Kip>().each_entity(|e, k| {
             let Some([w, h]) = crate::kips::measure(e, k) else { return };
             let now = e.try_cloned::<&Intrinsic>();
-            if now.is_none_or(|i| (i.w - w).abs() > 0.01 || (i.h - h).abs() > 0.01) {
+            if now.map_or(true, |i| (i.w - w).abs() > 0.01 || (i.h - h).abs() > 0.01) {
                 changed.push((*e.id(), Intrinsic { w, h, at: w, base: 0.0, last: 0.0 }));
             }
         });
@@ -1457,6 +1457,14 @@ impl Painter {
         let px = ((rest[2] / cw as f32) * sc).floor().max(1.0);
         let cell = px / sc;
         let lead = (rest[1] / cell).ceil().max(0.0) as u32;
+        // Blaze allocates two full RGBA planes, including the rows above the mark.
+        let w = (cw as f32 * px).round() as usize;
+        let h = ((ch as f32 + lead as f32) * px).round() as usize;
+        if !crate::gpu::TEXTURE_EDGE.contains(&w) || !crate::gpu::TEXTURE_EDGE.contains(&h)
+            || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
+        {
+            return Err(format!("BlazeMark {id}: invalid texture size {w}x{h}"));
+        }
         let t = time - m.start;
         let img = mark.render(t, px, lead);
         let (kx, ky) = knock(t);

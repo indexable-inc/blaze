@@ -504,12 +504,35 @@ pub struct Mailbox(Arc<Mutex<Waiting>>);
 #[derive(Default)]
 struct Waiting {
     msgs: VecDeque<Msg>,
+    stream_bytes: usize,
     /// Where in `msgs` the waiting `List` and `Runs` are.
     list: Option<usize>,
     runs: Option<usize>,
 }
 
 impl Mailbox {
+    /// Reader threads keep the unsent frame and pause socket reads until the UI drains the queue.
+    /// A single wire-bounded frame may exceed the byte budget, so admit it when no bytes wait.
+    pub fn try_send_stream(&self, msg: Msg) -> Result<(), Msg> {
+        const MAX_MESSAGES: usize = 4096;
+        const MAX_BYTES: usize = 16 << 20;
+        let size = match &msg {
+            Msg::Data { bytes, .. } | Msg::RunData { bytes, .. } => bytes.capacity(),
+            Msg::Exit { .. } => 0,
+            Msg::Rows { .. } | Msg::Link(_) | Msg::Refused(_) | Msg::Detached { .. } | Msg::RunsPageFailed { .. } => {
+                self.send(msg);
+                return Ok(());
+            }
+        };
+        let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.msgs.len() >= MAX_MESSAGES || (w.stream_bytes != 0 && w.stream_bytes.saturating_add(size) > MAX_BYTES) {
+            return Err(msg);
+        }
+        w.stream_bytes += size;
+        w.msgs.push_back(msg);
+        Ok(())
+    }
+
     pub fn send(&self, msg: Msg) {
         let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = msg.slot();
@@ -535,6 +558,7 @@ impl Mailbox {
     pub fn take(&self) -> VecDeque<Msg> {
         let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (w.list, w.runs) = (None, None);
+        w.stream_bytes = 0;
         core::mem::take(&mut w.msgs)
     }
 
@@ -1041,13 +1065,13 @@ fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> blaze_own::Vec
 
 /// Set the exclusive `(rel, tag)` when it is not already the target.
 fn set_pair(e: EntityView<'_>, rel: u64, tag: u64) {
-    if e.target(rel, 0).is_none_or(|t| *t.id() != tag) {
+    if e.target(rel, 0).map_or(true, |t| *t.id() != tag) {
         e.add((rel, tag));
     }
 }
 
 fn set_name(e: EntityView<'_>, name: &str) {
-    if e.try_cloned::<&Name>().is_none_or(|n| n.s.as_str() != name) {
+    if e.try_cloned::<&Name>().map_or(true, |n| n.s.as_str() != name) {
         e.set(Name { s: name.into() });
     }
 }
@@ -1124,7 +1148,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
         set_code(e, int(r, "exit_code"));
         set_name(e, text(r, "cmd").unwrap_or("").trim());
         let cwd = text(r, "cwd").unwrap_or("");
-        if e.try_cloned::<&Cwd>().is_none_or(|c| c.s.as_str() != cwd) {
+        if e.try_cloned::<&Cwd>().map_or(true, |c| c.s.as_str() != cwd) {
             e.set(Cwd { s: cwd.into() });
         }
         set_times(e, uint(r, "start_ms"), uint(r, "end_ms"));
@@ -1139,7 +1163,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
                 e.remove(Orphan::id());
             }
         }
-        if e.parent().is_none_or(|p| *p.id() != parent) {
+        if e.parent().map_or(true, |p| *p.id() != parent) {
             e.child_of(parent);
         }
         let stages = field(r, "stages").and_then(Value::as_list).unwrap_or(&[]);
@@ -1214,7 +1238,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             }
         };
         let kind = kind_id(w, text(s, "kind").unwrap_or(""));
-        if e.target(Kind::id(), 0).is_none_or(|t| *t.id() != kind) {
+        if e.target(Kind::id(), 0).map_or(true, |t| *t.id() != kind) {
             e.add((Kind::id(), kind));
         }
         let status = match (text(s, "status"), int(s, "exit")) {
@@ -1224,7 +1248,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             (Some("exited"), _) => *w.component_id::<Exited>(),
             (Some(_) | None, None) => *w.component_id::<Running>(),
         };
-        if e.target(Status::id(), 0).is_none_or(|t| *t.id() != status) {
+        if e.target(Status::id(), 0).map_or(true, |t| *t.id() != status) {
             e.add((Status::id(), status));
         }
         if let Some(code) = int(s, "exit") {
@@ -1234,15 +1258,15 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             }
         }
         let name = session_name(s, alloc);
-        if e.try_cloned::<&Name>().is_none_or(|n| n.s.as_str() != name.as_str()) {
+        if e.try_cloned::<&Name>().map_or(true, |n| n.s.as_str() != name.as_str()) {
             e.set(Name { s: name.as_str().into() });
         }
         let title = text(s, "title").unwrap_or("");
-        if e.try_cloned::<&Title>().is_none_or(|n| n.s.as_str() != title) {
+        if e.try_cloned::<&Title>().map_or(true, |n| n.s.as_str() != title) {
             e.set(Title { s: title.into() });
         }
         let cwd = text(s, "cwd").unwrap_or("");
-        if e.try_cloned::<&Cwd>().is_none_or(|n| n.s.as_str() != cwd) {
+        if e.try_cloned::<&Cwd>().map_or(true, |n| n.s.as_str() != cwd) {
             e.set(Cwd { s: cwd.into() });
         }
         let chat = text(s, "mode") == Some("chat");
@@ -1255,7 +1279,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
         }
         let model = text(s, "model").unwrap_or("");
         let effort = text(s, "effort").unwrap_or("");
-        if e.try_cloned::<&AgentModel>().is_none_or(|m| m.s.as_str() != model || m.effort.as_str() != effort) {
+        if e.try_cloned::<&AgentModel>().map_or(true, |m| m.s.as_str() != model || m.effort.as_str() != effort) {
             e.set(AgentModel { s: model.into(), effort: effort.into() });
         }
         let context = field(s, "context").and_then(|c| Some(AgentContext {
@@ -1289,7 +1313,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
     for s in sessions {
         let Some(e) = uint(s, "id").and_then(|id| by_id.get(&id)).map(|&e| w.entity_from_id(e)) else { continue };
         let parent = uint(s, "parent").and_then(|p| by_id.get(&p).copied()).filter(|&p| p != *e.id()).unwrap_or(dev);
-        if e.parent().is_none_or(|p| *p.id() != parent) {
+        if e.parent().map_or(true, |p| *p.id() != parent) {
             e.child_of(parent);
         }
     }
@@ -1631,7 +1655,7 @@ pub fn shows(world: WorldRef<'_>, pane: u64) -> Option<EntityView<'_>> {
 pub fn show(world: WorldRef<'_>, pane: u64, obj: Option<u64>) {
     let p = world.entity_from_id(pane);
     match obj {
-        Some(o) if p.target(Shows::id(), 0).is_none_or(|t| *t.id() != o) => {
+        Some(o) if p.target(Shows::id(), 0).map_or(true, |t| *t.id() != o) => {
             p.add((Shows::id(), o));
         }
         None if p.target(Shows::id(), 0).is_some() => {

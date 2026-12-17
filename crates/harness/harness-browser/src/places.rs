@@ -74,6 +74,8 @@ pub const MAX_PLACES: usize = 50;
 /// Why a search was refused or failed.
 enum Refusal<'q> {
     EmptyQuery,
+    QueryTooLong,
+    AtCapacity,
     NoPlace { latitude: f64, longitude: f64, radius_m: f64 },
     NoMapKit,
     InitFailed,
@@ -95,6 +97,8 @@ impl Show for Refusal<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::EmptyQuery => out.str("the query is empty"),
+            Self::QueryTooLong => out.str("the query exceeds 4096 bytes"),
+            Self::AtCapacity => out.str("64 places searches are already running"),
             Self::NoPlace { latitude, longitude, radius_m } => {
                 out.str("near ").float(*latitude).str(", ").float(*longitude).str(" within ").float(*radius_m).str(" m is no place on Earth")
             }
@@ -162,6 +166,10 @@ unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel, alloc: Al) -> Text {
 /// The kernel's request `req` on connection `conn`: the places Apple Maps finds for `query` within `radius_m` of the
 /// point, at most `limit` (and [`MAX_PLACES`]), as Maps ranks them.
 pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, radius_m: f64, limit: u32) {
+    // Both the native request and its completion block retain the query.
+    if query.len() > 4096 {
+        return refuse_now(conn, req, &Refusal::QueryTooLong);
+    }
     if query.trim().is_empty() {
         return refuse_now(conn, req, &Refusal::EmptyQuery);
     }
@@ -254,6 +262,10 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     let kept = host::with("keeping a places search", |h| {
         if h.searches.contains_key(&(conn, req)) {
             h.to_conn(conn, &refusal(alloc, req, &Refusal::DuplicateRequest));
+            return None;
+        }
+        if h.searches.len() >= 64 {
+            h.to_conn(conn, &refusal(alloc, req, &Refusal::AtCapacity));
             return None;
         }
         let _ = h.searches.insert((conn, req), search.clone());

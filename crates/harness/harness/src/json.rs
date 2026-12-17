@@ -204,7 +204,7 @@ impl<'v> J<'v> {
     /// Nothing, or a JSON null (serde_json's `v["k"].is_null()` of a missing key is true).
     #[must_use]
     pub fn is_null(self) -> bool {
-        self.0.is_none_or(Value::is_null)
+        self.0.map_or(true, Value::is_null)
     }
 
     /// Whether this is the text `s` (serde_json's `v["k"] == "s"`).

@@ -208,14 +208,20 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         if (priority > self.title_priority || (priority == self.title_priority && priority >= 3)) && !title.trim().is_empty() {
             let t = &mut self.session.title;
             t.clear();
+            // Bound the copy even when a single word spans the entire record.
+            let mut left = 200;
             for (i, word) in title.split_whitespace().take(24).enumerate() {
                 if i > 0 {
                     t.push(' ');
+                    left -= 1;
                 }
-                t.push_str(word);
-            }
-            if let Some((end, _)) = t.char_indices().nth(200) {
-                t.truncate(end);
+                for ch in word.chars().take(left) {
+                    t.push(ch);
+                    left -= 1;
+                }
+                if left == 0 {
+                    break;
+                }
             }
             self.title_priority = priority;
         }

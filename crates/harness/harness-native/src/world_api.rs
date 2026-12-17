@@ -22,7 +22,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use core::time::Duration;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
@@ -193,7 +193,8 @@ pub fn serve(wake: crate::app::Wake, a: H) -> Result<Receiver<Pending>, String> 
     let listener = UnixListener::bind(&path).map_err(|e| format!("binding {}: {e}", path.display()))?;
     // The person's own: no other user may ask.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (tx, rx) = std::sync::mpsc::channel::<Pending>();
+    // A timed-out caller can retry before the main thread takes its previous call.
+    let (tx, rx) = sync_channel::<Pending>(CONNS);
     // Only the acceptor takes new slots. Its own reference plus one per worker
     // bounds concurrency even if spawning fails or a worker unwinds.
     let live = Arc::new(());
@@ -245,7 +246,7 @@ fn answer(s: &mut UnixStream, r: &Result<Value, String>, a: H) -> std::io::Resul
 }
 
 /// One connection: each request answered in turn, until it closes, idles past [`IDLE`] or sends what is not a request.
-fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) {
+fn connection(mut s: UnixStream, tx: &SyncSender<Pending>, wake: &crate::app::Wake, a: H) {
     if s.set_read_timeout(Some(IDLE)).is_err() {
         return;
     }
@@ -259,7 +260,7 @@ fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake, 
 
 /// One request's answer: read, checked, handed to the main thread and waited for. A request is the map
 /// `{schema, call}`.
-fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) -> Result<Value, String> {
+fn ask(body: &[u8], tx: &SyncSender<Pending>, wake: &crate::app::Wake, a: H) -> Result<Value, String> {
     let env: Value = proto::decode(body, a).map_err(|e| format!("a request is {{schema, call}} in CBOR: {e}"))?;
     let schema = env.get("schema").and_then(Value::as_u64);
     if schema != Some(u64::from(SCHEMA)) {
@@ -269,7 +270,7 @@ fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) -> Resu
     let call = env.get("call").ok_or_else(|| "not a world call: the request has no `call`".to_owned())?;
     let call: Call = Cursor::root(call, a).get().map_err(|e| format!("not a world call: {e}"))?;
     let (answer, got) = sync_channel(1);
-    tx.send(Pending { call, answer }).map_err(|_| "the app is quitting".to_owned())?;
+    tx.try_send(Pending { call, answer }).map_err(|e| format!("the app cannot accept a world call: {e}"))?;
     wake();
     got.recv_timeout(ANSWER_WAIT).map_err(|_| format!("the app did not answer within {}s (its main thread is busy)", ANSWER_WAIT.as_secs()))?
 }

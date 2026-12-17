@@ -80,7 +80,7 @@ wrap_app! {
     impl App {
         fn on_before_command_line_processing(&self, process_type: Option<&CefString>, command_line: Option<&mut CommandLine>) {
             if !crate::callback(false, || {
-                let is_browser = process_type.is_none_or(|t| t.to_string().is_empty());
+                let is_browser = process_type.map_or(true, |t| t.to_string().is_empty());
                 let Some(cl) = command_line else { return true };
                 // Never the login Keychain, in any process (the network service encrypts cookies too): Chromium's cookie
                 // key would be a "Harness Browser Safe Storage" item, and every rebuilt (re-signed) host makes macOS ask the
@@ -517,7 +517,7 @@ wrap_request_handler! {
             crate::callback(1, || {
                 // A UI view's top-level navigation outside its origin is cancelled and goes to the app as a link
                 // (host::navigation_refused); its frames (iframes) and every other view navigate freely.
-                if frame.is_none_or(|f| f.is_main() == 0) {
+                if frame.map_or(true, |f| f.is_main() == 0) {
                     return 0;
                 }
                 let Some(r) = request else { return 0 };

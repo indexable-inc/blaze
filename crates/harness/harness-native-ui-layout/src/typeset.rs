@@ -39,7 +39,7 @@ impl Measure for Estimate {
 
     fn height(&mut self, _: u64, text: &str, style: &TextStyle, width: f32) -> f32 {
         let per = (width / (Self::em(style) * 0.55)).floor().max(1.0) as usize;
-        let rows: usize = text.split('\n').map(|l| l.chars().count().div_ceil(per).max(1)).sum();
+        let rows: usize = text.split('\n').map(|l| l.chars().count().saturating_sub(1) / per + 1).sum();
         rows as f32 * Self::line(style)
     }
 
@@ -144,14 +144,14 @@ pub fn elide(text: &str, mode: TruncateMode, room: f32, mut width: impl FnMut(&s
             TruncateMode::Tail => format!("{}\u{2026}", s(&chars[..keep]).trim_end()),
             TruncateMode::Head => format!("\u{2026}{}", s(&chars[chars.len() - keep..]).trim_start()),
             TruncateMode::Middle => {
-                let front = keep.div_ceil(2);
+                let front = keep - keep / 2;
                 format!("{}\u{2026}{}", s(&chars[..front]).trim_end(), s(&chars[chars.len() - (keep - front)..]).trim_start())
             }
         }
     };
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
+        let mid = hi - (hi - lo) / 2;
         if width(&cut(mid)) <= room {
             lo = mid;
         } else {

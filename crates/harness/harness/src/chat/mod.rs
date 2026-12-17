@@ -150,6 +150,10 @@ pub trait Adapter: Send {
     fn replies(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Adapters that queue turns can refuse a message before it enters the transcript.
+    fn check_turn(&self, _text: &str, _images: &[String]) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// The lines that send the user's `text` and the pictures at `images` (absolute paths of PNG or JPEG files) with it
     /// (none while the adapter holds it until the agent can take it).
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String>;
@@ -181,16 +185,34 @@ pub fn picture_type(head: &[u8]) -> Option<&'static str> {
     }
 }
 
+// Leave room for base64 expansion and JSON when the adapter sends a turn.
+const PICTURE_BYTES: u64 = 32 << 20;
+
+fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // A path can be replaced between validation and sending. Never wait for a FIFO writer.
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)
+        .with_context(|| format!("opening picture {path}"))?;
+    let meta = file.metadata().with_context(|| format!("inspecting picture {path}"))?;
+    ensure!(meta.is_file(), "picture {path} is not a regular file");
+    ensure!(meta.len() <= *remaining, "picture {path} exceeds the {PICTURE_BYTES}-byte limit per message");
+    *remaining -= meta.len();
+    Ok((file, meta.len()))
+}
+
 /// Check that each of `images` is a picture an agent takes (an absolute path to a PNG, JPEG, GIF or WebP file), so a
 /// message with one that is not is refused before it is recorded. The error names the path and what is wrong with it.
 pub fn check_pictures(images: &[String]) -> err::Result<()> {
     use std::io::Read;
+    ensure!(images.len() <= 64, "a message takes at most 64 pictures");
+    let mut remaining = PICTURE_BYTES;
     for p in images {
         if !p.starts_with('/') {
             bail!("picture {p:?} is not an absolute path");
         }
         let mut head = [0u8; 12];
-        let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).with_context(|| format!("reading picture {p}"))?;
+        let (mut file, _) = open_picture(p, &mut remaining)?;
+        let n = file.read(&mut head).with_context(|| format!("reading picture {p}"))?;
         if picture_type(&head[..n]).is_none() {
             bail!("{p} is not a PNG, JPEG, GIF or WebP picture");
         }
@@ -552,10 +574,14 @@ impl Chat {
 
     /// The lines that send `text` and the pictures at `images` to the agent, after recording its `user` event (and the turn
     /// starting).
-    pub fn user_lines(&self, text: &str, images: &[String], tx: &broadcast::Sender<Ev>) -> Vec<String> {
-        self.record(Body::User { text: proto::text(text, self.a), images: proto::texts(images, self.a) }, tx);
-        self.record(Body::Busy { busy: true }, tx);
-        self.store.lock().adapter.user(text, images)
+    pub fn user_lines(&self, text: &str, images: &[String], tx: &broadcast::Sender<Ev>) -> err::Result<Vec<String>> {
+        // Admission, recording and enqueueing must agree even with concurrent senders.
+        let mut st = self.store.lock();
+        st.adapter.check_turn(text, images).map_err(|why| err!("chat {}: {why}, message not sent", self.oid))?;
+        let user = Body::User { text: proto::text(text, self.a), images: proto::texts(images, self.a) };
+        self.record_locked(&mut st, user, tx);
+        self.record_locked(&mut st, Body::Busy { busy: true }, tx);
+        Ok(st.adapter.user(text, images))
     }
 
     /// The lines that stop the turn in flight.
@@ -575,8 +601,11 @@ impl Chat {
     /// Record one event: stamped, its frame appended to the log, folded into the chat's state, and the same frame sent
     /// to the attached clients. Whether the busy state, title or context summary changed (what `list` says of it).
     pub fn record(&self, body: Body, tx: &broadcast::Sender<Ev>) -> bool {
+        self.record_locked(&mut self.store.lock(), body, tx)
+    }
+
+    fn record_locked(&self, st: &mut Store, body: Body, tx: &broadcast::Sender<Ev>) -> bool {
         let mut ev = Event { ts: now_ms(), body };
-        let mut st = self.store.lock();
         let title = st.transcript.title.is_empty();
         let frame = st.append(&self.oid, &mut ev);
         let context_changed = matches!(&ev.body, Body::Context(_));
@@ -584,7 +613,6 @@ impl Chat {
         let busy = st.transcript.busy;
         // Sent under the lock, so a reattach's history and its live events neither miss nor double one.
         let _ = tx.send(Ev::Event(frame));
-        drop(st);
         let flipped = self.busy.swap(busy, Ordering::Relaxed) != busy;
         flipped || retitled || context_changed
     }

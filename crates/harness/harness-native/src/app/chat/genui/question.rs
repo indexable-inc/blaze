@@ -62,7 +62,7 @@ pub(super) fn check(node: &Value) -> Option<String> {
             }
         }
     }
-    if options.is_empty() && prop(node, "allowText") == &Value::Bool(false) && prop(node, "answer").as_str().is_none_or(str::is_empty) {
+    if options.is_empty() && prop(node, "allowText") == &Value::Bool(false) && prop(node, "answer").as_str().map_or(true, str::is_empty) {
         return Some("<Question> needs options or allowText to accept an answer".to_owned());
     }
     None

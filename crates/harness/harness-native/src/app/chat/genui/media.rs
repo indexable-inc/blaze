@@ -348,7 +348,7 @@ fn image(v: View<'_>, node: &Value) {
     if pic.entity().try_cloned::<&Aspect>() != Some(shape) {
         pic.set(shape);
     }
-    if pic.entity().try_cloned::<&Picture>().is_none_or(|p| p.handle.as_str() != src) {
+    if pic.entity().try_cloned::<&Picture>().map_or(true, |p| p.handle.as_str() != src) {
         pic.set(Picture { handle: src.as_str().into() });
     }
     let alt = words(node, "alt");
@@ -356,7 +356,7 @@ fn image(v: View<'_>, node: &Value) {
         (true, Some(_)) => {
             v.entity().remove(Tooltip::id());
         }
-        (false, t) if t.as_ref().is_none_or(|t| t.text.as_str() != alt) => {
+        (false, t) if t.as_ref().map_or(true, |t| t.text.as_str() != alt) => {
             v.set(Tooltip { text: alt.as_str().into() });
         }
         (true, None) | (false, Some(_) | None) => {}

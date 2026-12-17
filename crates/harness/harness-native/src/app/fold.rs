@@ -348,7 +348,7 @@ mod tests {
             r.part("pill").expect("the row's pill")
         }
         let plate = |r: View<'_>| laid(pill(r).part("plate").expect("the pill's plate"));
-        let seen = |r: View<'_>| pill(r).entity().try_cloned::<&Pose>().is_none_or(|p| p.fade < 1.0);
+        let seen = |r: View<'_>| pill(r).entity().try_cloned::<&Pose>().map_or(true, |p| p.fade < 1.0);
         // One frame as App::frame runs it (the fold, then layout and motion); a pill that shows holds its row's words.
         // Whether anything still moves.
         let frame = |sel: View<'_>| {

@@ -105,7 +105,7 @@ const SCROLLBACK_ROWS: usize = 10_000;
 
 /// Bound each axis as well as the screen. Scrollback storage scales with width alone.
 fn validate_grid(cols: u16, rows: u16) -> Result<()> {
-    ensure!(cols <= 2048 && rows <= 4096 && u32::from(cols) * u32::from(rows) <= 1_048_576,
+    ensure!(harness_vt::bounded_grid(cols, rows) == (cols.max(1), rows.max(1)),
         "terminal grid {cols}x{rows} exceeds the session limit");
     Ok(())
 }
@@ -389,7 +389,7 @@ impl Session {
         let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session", self.id))?;
         chat::check_pictures(images).with_context(|| format!("sending to chat s{}", self.id))?;
         let untitled = c.title().is_empty();
-        let lines = c.user_lines(text, images, &self.tx);
+        let lines = c.user_lines(text, images, &self.tx)?;
         if untitled && !c.title().is_empty() {
             // The index keeps the title, so `list` names a past chat without reading its log.
             let a = self.heap.shared();
@@ -507,9 +507,10 @@ impl Daemon {
 
     /// The live sessions' rows, in `a`.
     pub fn list(&self, a: H) -> List<SessionInfo> {
-        let sessions = self.sessions.lock();
+        // Reading a session's title may wait on its chat log or terminal.
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
         let mut out = List::with_capacity_in(sessions.len(), a);
-        for s in sessions.values() {
+        for s in sessions {
             out.push(s.info(a));
         }
         out
@@ -1358,14 +1359,24 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     }
     std::fs::write(paths::info(), json::line(&value!(in a; { "pid": std::process::id(), "sock": sock }), a))?;
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
+    let connections = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
-        let d = d.clone();
-        tokio::spawn(guarded(d, stream));
+        // Reject overload before spawning tasks or duplicating socket handles.
+        match connections.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    guarded(d, stream).await;
+                    drop(permit);
+                });
+            }
+            Err(e) => eprintln!("harnessd: refusing connection at capacity: {e}"),
+        }
     }
 }
 

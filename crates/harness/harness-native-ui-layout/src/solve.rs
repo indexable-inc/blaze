@@ -293,7 +293,8 @@ fn contribution(it: &Item, a: usize) -> f32 {
 
 /// How many rows a `Lazy` container's `count` makes in `cols` columns, and how long they run with `gap` between.
 fn lazy_extent(l: LazySpec, cols: usize, gap: f32) -> f32 {
-    let rows = l.count.div_ceil(cols.max(1) as u32);
+    let cols = cols.clamp(1, u32::MAX as usize) as u32;
+    let rows = l.count / cols + u32::from(l.count % cols != 0);
     rows as f32 * l.row + gap * rows.saturating_sub(1) as f32
 }
 
@@ -303,7 +304,7 @@ fn lazy_extent(l: LazySpec, cols: usize, gap: f32) -> f32 {
 #[must_use]
 pub fn lazy_range(lo: f32, hi: f32, row: f32, gap: f32, count: u32, cols: u32, overscan: u32) -> (u32, u32) {
     let cols = cols.max(1);
-    let rows = count.div_ceil(cols);
+    let rows = count / cols + u32::from(count % cols != 0);
     let stride = (row + gap).max(1.0);
     if hi <= lo || rows == 0 {
         return (0, 0);

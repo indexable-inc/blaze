@@ -421,7 +421,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
                 Some(p) => p.get(r).cloned().unwrap_or_default(),
                 None => String::new(),
             };
-            if v.entity().try_cloned::<&Action>().is_none_or(|x| x.name.as_str() != act) {
+            if v.entity().try_cloned::<&Action>().map_or(true, |x| x.name.as_str() != act) {
                 v.set(Action { name: act.as_str().into() });
             }
             if let Some(x) = v.part("title") {
@@ -490,7 +490,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             Some(p) => p.get(r).cloned().unwrap_or_default(),
             None => opts.action.map(|a| format!("{a}:{r}")).unwrap_or_default(),
         };
-        if row.entity().try_cloned::<&Action>().is_none_or(|x| x.name.as_str() != act) {
+        if row.entity().try_cloned::<&Action>().map_or(true, |x| x.name.as_str() != act) {
             row.set(Action { name: act.as_str().into() });
         }
         let cells = (0..n).map(|c| (format!("c{c}"), prefab_of(look, data.cell(r, c)), c));
@@ -533,7 +533,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             let tip = (cell.kind == Kind::Url || cut || shown != cell.text.as_str()).then(|| cell.text.clone());
             let had = v.entity().try_cloned::<&Tooltip>();
             match tip {
-                Some(s) if had.as_ref().is_none_or(|h| h.text.as_str() != s) => {
+                Some(s) if had.as_ref().map_or(true, |h| h.text.as_str() != s) => {
                     v.set(Tooltip { text: s.as_str().into() });
                 }
                 None if had.is_some() => {
@@ -671,7 +671,7 @@ pub fn results(list: View<'_>, items: &[Result], item: &str) {
             t.text(if r.title.is_empty() { &r.url } else { &r.title });
             let open = if r.url.starts_with("https://") || r.url.starts_with("http://") { format!("open:{}", r.url) } else { String::new() };
             t.action(&open);
-            if t.entity().try_cloned::<&Tooltip>().is_none_or(|x| x.text.as_str() != r.url) {
+            if t.entity().try_cloned::<&Tooltip>().map_or(true, |x| x.text.as_str() != r.url) {
                 t.set(Tooltip { text: r.url.as_str().into() });
             }
         }

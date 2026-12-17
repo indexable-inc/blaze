@@ -77,7 +77,7 @@ impl<'a> View<'a> {
 
     /// Its words (a `ui.Words` or anything with `Text`); written only when they change.
     pub fn text(self, s: &str) -> Self {
-        if self.0.try_cloned::<&Text>().is_none_or(|t| t.s.as_str() != s) {
+        if self.0.try_cloned::<&Text>().map_or(true, |t| t.s.as_str() != s) {
             self.0.set(Text { s: s.into() });
         }
         self
@@ -88,7 +88,7 @@ impl<'a> View<'a> {
         if self.0.has(Drawing::id()) {
             self.0.remove(Drawing::id());
         }
-        if self.0.try_cloned::<&Icon>().is_none_or(|i| i.glyph.as_str() != glyph) {
+        if self.0.try_cloned::<&Icon>().map_or(true, |i| i.glyph.as_str() != glyph) {
             self.0.set(Icon { glyph: glyph.into() });
         }
         self
@@ -100,7 +100,7 @@ impl<'a> View<'a> {
         if self.0.has(Icon::id()) {
             self.0.remove(Icon::id());
         }
-        if self.0.try_cloned::<&Drawing>().is_none_or(|d| d.name.as_str() != name) {
+        if self.0.try_cloned::<&Drawing>().map_or(true, |d| d.name.as_str() != name) {
             self.0.set(Drawing { name: name.into() });
         }
         self
@@ -108,7 +108,7 @@ impl<'a> View<'a> {
 
     /// What activating it does: the name feature systems match on beside `Activated`.
     pub fn action(self, name: &str) -> Self {
-        if self.0.try_cloned::<&Action>().is_none_or(|a| a.name.as_str() != name) {
+        if self.0.try_cloned::<&Action>().map_or(true, |a| a.name.as_str() != name) {
             self.0.set(Action { name: name.into() });
         }
         self
@@ -116,7 +116,7 @@ impl<'a> View<'a> {
 
     /// Open against `node` (an overlay: a menu, a tip, a card), on the side its `Side` says.
     pub fn anchored(self, node: u64) -> Self {
-        if self.0.target(AnchoredTo::id(), 0).is_none_or(|t| *t.id() != node) {
+        if self.0.target(AnchoredTo::id(), 0).map_or(true, |t| *t.id() != node) {
             self.0.add((AnchoredTo::id(), node));
         }
         self
@@ -194,7 +194,7 @@ pub fn is_template(e: EntityView<'_>) -> bool {
 
 /// Whether `row` was made from `base` (a prefab it inherits from directly, or a template it is an instance of).
 fn made_from(row: EntityView<'_>, base: Option<EntityView<'_>>) -> bool {
-    base.is_none_or(|b| if is_template(b) { row.has(*b.id()) } else { row.owns((flecs::IsA::ID, *b.id())) })
+    base.map_or(true, |b| if is_template(b) { row.has(*b.id()) } else { row.owns((flecs::IsA::ID, *b.id())) })
 }
 
 /// The hash of the props a [`View::props`] last wrote, so a frame that changes none writes nothing.
@@ -365,7 +365,7 @@ pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
                 None => (parent.child(pf).named(k), true),
             },
         };
-        if row.0.try_cloned::<&LazyIndex>().is_none_or(|l| l.i != *i) {
+        if row.0.try_cloned::<&LazyIndex>().map_or(true, |l| l.i != *i) {
             row.0.set(LazyIndex { i: *i });
         }
         update(row, *i, fresh);
@@ -494,7 +494,7 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
         .chain(parked.map(|i| (keys[i].clone(), prefab(i), Slot::Parked(i))));
     for_each_of(parent, rows, |row, slot, new| match slot {
         Slot::Gap(h) => {
-            if row.0.try_cloned::<&Size>().is_none_or(|s| (s.h.value - h).abs() > 0.01) {
+            if row.0.try_cloned::<&Size>().map_or(true, |s| (s.h.value - h).abs() > 0.01) {
                 row.0.set(gap(h));
             }
         }

@@ -164,7 +164,7 @@ impl Browsers {
         }
         for (&view, v) in &mut self.views {
             let Some(slot) = v.pending else { continue };
-            let free = v.shown.is_none_or(|s| v.slots[usize::from(s)].sampled.get() <= done);
+            let free = v.shown.map_or(true, |s| v.slots[usize::from(s)].sampled.get() <= done);
             if !free {
                 continue;
             }

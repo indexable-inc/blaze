@@ -407,30 +407,43 @@ impl<A: Allocator + Copy> Transcript<A> {
     /// Bytes of a chat attach stream: its whole event frames are applied, a part frame waits for the rest. A frame that
     /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and a header this
     /// schema refuses drops the rest of the bytes it came with; both come back in the [`Fed`] for the driver to say.
-    pub fn feed(&mut self, bytes: &[u8]) -> Fed<A> {
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Fed<A> {
         let mut fed = Fed { skipped: Vec::new_in(self.alloc), dropped: None };
-        self.buf.extend_from_slice(bytes);
-        let mut start = 0;
-        loop {
-            match frame::split(&self.buf[start..]) {
-                Ok(Some((t, payload, took))) => {
-                    if t == frame::T_EVENT {
-                        match cbor::decode::<Event<A>, A>(payload, self.alloc) {
-                            Ok(e) => self.apply(&e),
-                            Err(e) => fed.skipped.push(e),
-                        }
-                    }
-                    start += took;
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    fed.dropped = Some(e);
-                    start = self.buf.len();
+        while !bytes.is_empty() {
+            // Validate the header before copying payload bytes. An attach may replay many frames in one slice.
+            if self.buf.len() < frame::HEAD {
+                let take = (frame::HEAD - self.buf.len()).min(bytes.len());
+                self.buf.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.buf.len() < frame::HEAD {
                     break;
                 }
             }
+            let mut header = [0; frame::HEAD];
+            header.copy_from_slice(&self.buf[..frame::HEAD]);
+            let (t, len) = match frame::check(&header) {
+                Ok(head) => head,
+                Err(e) => {
+                    fed.dropped = Some(e);
+                    self.buf.clear();
+                    break;
+                }
+            };
+            let needed = frame::HEAD + len - self.buf.len();
+            let take = needed.min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if take < needed {
+                break;
+            }
+            if t == frame::T_EVENT {
+                match cbor::decode::<Event<A>, A>(&self.buf[frame::HEAD..], self.alloc) {
+                    Ok(e) => self.apply(&e),
+                    Err(e) => fed.skipped.push(e),
+                }
+            }
+            self.buf.clear();
         }
-        drop(self.buf.drain(..start));
         fed
     }
 
@@ -703,6 +716,19 @@ mod tests {
         assert!(!t.busy);
         assert_eq!(t.details["t1"].effects[0].done, "Read a");
         assert_eq!(main_arg(&blaze_data::value!(in TestHeap; {"code": "1 +\n 1"}), TestHeap), "1 + 1");
+    }
+
+    #[test]
+    fn attach_handles_split_headers_and_empty_frames() {
+        let mut bytes = frame::frame(frame::T_DATA, &[], TestHeap);
+        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
+        for cut in 0..=bytes.len() {
+            let mut t = Transcript::new_in(TestHeap);
+            assert!(t.feed(&bytes[..cut]).is_clean());
+            assert!(t.feed(&bytes[cut..]).is_clean());
+            assert_eq!(t.items.len(), 1);
+            assert!(t.buf.is_empty());
+        }
     }
 
     /// A frame that is not an event is skipped and said, and the frames after it still apply; a header of the JSON

@@ -604,7 +604,7 @@ pub(super) fn tip(v: View<'_>, s: &str) {
         }
         return;
     }
-    if e.try_cloned::<&Tooltip>().is_none_or(|t| t.text.as_str() != s) {
+    if e.try_cloned::<&Tooltip>().map_or(true, |t| t.text.as_str() != s) {
         v.set(Tooltip { text: s.into() });
     }
     if !e.has(Hoverable::id()) {

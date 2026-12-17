@@ -220,7 +220,7 @@ enum AttachEnd {
 
 struct Ui {
     ctl: Ctl,
-    keys: mpsc::UnboundedReceiver<Vec<u8>>,
+    keys: mpsc::Receiver<Vec<u8>>,
     winch: tokio::signal::unix::Signal,
     cwd: String,
 }
@@ -243,7 +243,8 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     };
 
     // One reader owns stdin for the whole run; tree mode and attach mode both consume its bytes.
-    let (ktx, keys) = mpsc::unbounded_channel();
+    // At most 64 KiB queued while the UI waits on the daemon.
+    let (ktx, keys) = mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin();
@@ -258,7 +259,7 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
                     break;
                 }
             };
-            if ktx.send(buf[..n].to_vec()).is_err() {
+            if ktx.blocking_send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
@@ -311,18 +312,24 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     let mut stdout = tokio::io::stdout();
     stdout.write_all(b"\x1b[0m\x1b[H\x1b[2J").await?;
     // Frames arrive through a channel so the select! below stays cancel-safe.
-    let (tx, mut frames) = mpsc::unbounded_channel();
+    // A frame can be MAX_FRAME bytes. Backpressure the socket behind slow stdout.
+    let (tx, mut frames) = mpsc::channel(1);
     let pump = tokio::spawn(async move {
-        while let Ok(Some(f)) = frame_io::read(&mut r, a).await {
-            if tx.send(f).is_err() {
-                break;
+        while let Ok(slot) = tx.reserve().await {
+            match frame_io::read(&mut r, a).await {
+                Ok(Some(f)) => slot.send(Ok(f)),
+                Ok(None) => break,
+                Err(e) => {
+                    slot.send(Err(e));
+                    break;
+                }
             }
         }
     });
     let _abort = AbortOnDrop(pump);
     loop {
         tokio::select! {
-            f = frames.recv() => match f {
+            f = frames.recv() => match f.transpose()? {
                 Some((T_DATA, b)) => { stdout.write_all(&b).await?; stdout.flush().await?; }
                 Some((T_CBOR, b)) => match decode_down(&b, a)? {
                     Down::Exit { code } => return Ok(AttachEnd::Exited(code)),

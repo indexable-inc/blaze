@@ -268,7 +268,8 @@ fn tail(path: &Path, from: u64) -> Option<String> {
     let start = from.max(len.saturating_sub(TAIL_BYTES));
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    // The host can keep appending after metadata() returns.
+    f.take(len - start).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf).trim().to_owned();
     (!text.is_empty()).then_some(text)
 }

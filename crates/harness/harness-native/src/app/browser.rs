@@ -106,6 +106,10 @@ const CLOSE_ICON: &str = "\u{EA76}";
 const RECONNECTS: usize = 3;
 const RECONNECT_SECS: u64 = 60;
 
+// Each Mach message can carry 256 KiB and eight send rights. A lost ring or latch
+// would desynchronize the link, so reconnect on overflow instead of skipping it.
+const MAX_PENDING_MESSAGES: usize = 256;
+
 /// What the main-queue handler hands the frame: messages with their port rights, or why the link broke.
 #[derive(Default)]
 struct Inbox {
@@ -358,6 +362,15 @@ impl Browser {
         let handler: harness_mach::Handler = blaze_own::Box::new_in(
             move |m: Result<Msg<&[u8]>, harness_mach::Error>| {
                 let mut i = receiver.borrow_mut();
+                if i.broke.is_some() {
+                    return;
+                }
+                if i.downs.len() >= MAX_PENDING_MESSAGES {
+                    i.broke = Some("browser host message queue full".to_owned());
+                    drop(i);
+                    wake();
+                    return;
+                }
                 match m {
                     Ok(Msg { body, ports }) => match proto::decode::<AppDown>(body, a) {
                         Ok(d) => i.downs.push((d, ports.into_iter().collect())),
@@ -1083,7 +1096,13 @@ impl App {
                     b.extensions = Some(extensions.into_iter().collect());
                 }
             }
-            AppDown::Message { view, msg } => b.ui_inbox.push((view, owned(&msg))),
+            AppDown::Message { view, msg } => {
+                if b.ui_inbox.len() >= MAX_PENDING_MESSAGES {
+                    b.fail(format!("browser UI message queue full for view {view}"));
+                    return;
+                }
+                b.ui_inbox.push((view, owned(&msg)));
+            }
             AppDown::Link { view, url } => {
                 // A UI view's page went for a link outside it: the link opens where a chat's would.
                 eprintln!("harness-native: browser: UI view {view} opens {url}");

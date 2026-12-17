@@ -152,7 +152,7 @@ impl App {
     /// Set the search to `q` (the list goes back to its top).
     fn set_archive_query(&mut self, q: &str) {
         let v = self.world.entity_from_id(self.archive_view());
-        if v.try_cloned::<&ArchiveQuery>().is_none_or(|o| o.s.as_str() != q) {
+        if v.try_cloned::<&ArchiveQuery>().map_or(true, |o| o.s.as_str() != q) {
             v.set(ArchiveQuery { s: q.into() });
             self.archive_scroll_to(0.0);
         }
@@ -162,7 +162,7 @@ impl App {
     /// Turn chip `i` on.
     pub(super) fn set_archive_chip(&mut self, i: u8) {
         let v = self.world.entity_from_id(self.archive_view());
-        if v.try_cloned::<&ArchiveFilter>().is_none_or(|f| f.chip != i) {
+        if v.try_cloned::<&ArchiveFilter>().map_or(true, |f| f.chip != i) {
             v.set(ArchiveFilter { chip: i });
             self.archive_scroll_to(0.0);
         }
@@ -572,7 +572,7 @@ impl App {
     fn archive_scroll_to(&self, y: f32) {
         if let Some(l) = self.archive_list() {
             let e = self.world.entity_from_id(l);
-            if e.try_cloned::<&ScrollStateOf>().is_none_or(|s| (s.y - y).abs() > 0.001) {
+            if e.try_cloned::<&ScrollStateOf>().map_or(true, |s| (s.y - y).abs() > 0.001) {
                 e.set(ScrollStateOf { x: 0.0, y });
             }
         }

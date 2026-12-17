@@ -734,7 +734,7 @@ fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>
     let mut out: Vec<Value> = vec![];
     let mut ids = vec![];
     visit_run_ids(&root, |n| {
-        if before.is_none_or(|b| n < b) {
+        if before.map_or(true, |b| n < b) {
             ids.push(n);
         }
     })?;
@@ -841,14 +841,11 @@ pub fn chunks(idx: &Path) -> Option<Vec<Chunk>> {
     let b = std::fs::read(idx).ok()?;
     b.chunks_exact(IDX_REC)
         .map(|r| {
-            let (ts, r) = r.split_first_chunk()?;
-            let (offset, r) = r.split_first_chunk()?;
-            let (len, r) = r.split_first_chunk()?;
             Some(Chunk {
-                ts_ms: u64::from_le_bytes(*ts),
-                offset: u64::from_le_bytes(*offset),
-                len: u32::from_le_bytes(*len),
-                err: *r.first()? == 1,
+                ts_ms: u64::from_le_bytes(r.get(..8)?.try_into().ok()?),
+                offset: u64::from_le_bytes(r.get(8..16)?.try_into().ok()?),
+                len: u32::from_le_bytes(r.get(16..20)?.try_into().ok()?),
+                err: *r.get(20)? == 1,
             })
         })
         .collect()

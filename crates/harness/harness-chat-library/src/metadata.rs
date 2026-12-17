@@ -202,7 +202,7 @@ fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A
         // A name that is not UTF-8 is no `state_<N>.sqlite`: not this file, whatever else it is.
         let Ok(name) = core::str::from_utf8(name.as_bytes()) else { continue };
         let Some(version) = name.strip_prefix("state_").and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if newest.as_ref().is_none_or(|(v, _)| version > *v) {
+        if newest.as_ref().map_or(true, |(v, _)| version > *v) {
             newest = Some((version, join_in(root, name, alloc)));
         }
     }

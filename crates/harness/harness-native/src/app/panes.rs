@@ -425,7 +425,7 @@ impl App {
             // Attach when it is not: a running object again a second after its last try, an ended one once (its last screen).
             let last = self.tried.get(&sid).copied();
             let due =
-                if running { last.is_none_or(|t| self.time - t > 1.0) } else { last.is_none() };
+                if running { last.map_or(true, |t| self.time - t > 1.0) } else { last.is_none() };
             if !self.link.attached(sid) && due {
                 self.tried.insert(sid, self.time);
                 // A fresh parser for the snapshot the attach starts with.
