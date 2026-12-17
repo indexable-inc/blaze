@@ -2,7 +2,7 @@
   "crate": "blaze-scope",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 4052,
+  "last_pr": 4092,
   "fixed": [
     {
       "pr": 3876,
@@ -109,6 +109,16 @@
       ]
     },
     {
+      "pr": 4014,
+      "lane": "H114",
+      "severity": "P2",
+      "summary": "Use indexed package binaries for integration tests and benchmarks in blaze-world.",
+      "mechanism": "key_list calls list.package_bins(unit.package, c.name) for CARGO_BIN_EXE names, removing the separate unit scan, sort, deduplication and per-package cache.",
+      "files": [
+        "crates/blaze-world/src/list.rs"
+      ]
+    },
+    {
       "pr": 4052,
       "lane": "H191",
       "severity": "P1",
@@ -180,7 +190,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4092,
       "lane": "H219",
       "severity": "P0",
       "summary": "Bound shared preparation handles, keep unconstrained map inputs and results on the caller, and remove source-frame allocation from linkage scans",
@@ -216,27 +226,8 @@
   ],
   "open": [
     {
-      "severity": "P1",
-      "summary": "Wire blaze-ladder SurfaceNames::owner_cut + file_surface_placed/surface_key_placed and retain included-file boundaries in blaze-ladder/blaze-bootstrap body lowering",
-      "files": [
-        "crates/blaze-ladder/src/front2/surface_names.rs",
-        "crates/blaze-ladder/src/front2/body_host.rs",
-        "crates/blaze-bootstrap/src/scope.rs"
-      ],
-      "blocked_by": "H82"
-    },
-    {
-      "severity": "P2",
-      "summary": "Switch blaze-world/src/list.rs from standalone package_bins scan to indexed UnitCrates::bins_for / PackageBins",
-      "files": [
-        "crates/blaze-world/src/list.rs",
-        "crates/blaze-scope/src/crate_env.rs"
-      ],
-      "blocked_by": null
-    },
-    {
       "severity": "P0",
-      "summary": "Migrate scope_record_with_scratch off FrozenCrateNames::get in all four section jobs. The tests and links helpers still take &CrateNames. Keep these calls on the owner or pass allocator-free inputs so the remaining unsafe Send bridge can be removed. The shortened borrow alone cannot prevent extracting a source allocator.",
+      "summary": "In scope_record_with_scratch use names_ref.encode_names(erased.arena()) for section 2 and names_ref.encode_items(has_surface, &par, erased.bump().alloc()) for section 3. Run encode_tests_section (including test_marks::findings) and native_links::scope_table on the owner with done.names for sections 4 and 6. After these four calls migrate, remove get and review the remaining Send boundary in scope.",
       "files": [
         "crates/blaze-cli/src/names.rs"
       ],
@@ -258,6 +249,8 @@
     "H191 (#4052) bounded graph walks and record arithmetic and audited unsafe sites. H219 supersedes its shared cache and map handling.",
     "CrateGraph::get, wave and externs require a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices.",
     "H219 retains the CLI signature &Prepares<'static> but bounds each returned allocator and definition by the live owner. The generic Par::map drivers have no Send or Sync bounds, so ParMapWork now evaluates on the caller. Helpers publish completion only. Restoring parallel evaluation needs typed driver inputs and exclusively owned slots in blaze-cli/src/names/scope.rs and blaze-cli/src/native_sysroot.rs.",
-    "The remaining FrozenCrateNames Send implementation under parallel + records cannot be justified for arbitrary safe callers. The known linkage allocation is fixed, but get still exposes &CrateNames until the CLI section jobs migrate. Unsafe code remains, so a crate-wide ban is not enabled. H219 verification was static only. No builds, tests or Miri ran."
+    "H219 (#4092) removed Sync and shortened the outer get borrow. With parallel and records enabled, Send plus get still permits access to the single-threaded source allocator. Even a scoped callback over the full CrateNames could use it during the call.",
+    "H259 closed the H82 placement note. Ladder H197 (#4063) delegates owner_cut to body_cut and passes the same PlacedBodyAt slice to file_surface_placed and surface_key_placed. The body host tracks physical include origins. Bootstrap H179 (#4039) retains included file identities and checked held-body ranges separately.",
+    "H259 reviewed dependency signatures, feature-gated code, the scanner adapter and tests against origin/main. No cross-crate mismatch was identified. The requested Stage-0 patterns are absent after the sweep. The only external frozen caller is blaze-cli/src/names.rs and its API is unchanged. Source inspection only, without compilation or test execution."
   ]
 }

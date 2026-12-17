@@ -177,7 +177,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         same(fresh.root(k), r.root_module(), &format!("`{c}`'s root module"))?;
         same(n.proc_key, r.proc_key(), &format!("`{c}`'s proc key"))?;
         same(c, rec(r.name(), "name")?, "a crate's name")?;
-        let marked = n.crate_root.0.features.contains(&"rustc_attrs") || n.files.first().is_none_or(|f| {
+        let marked = n.crate_root.0.features.contains(&"rustc_attrs") || n.files.first().map_or(true, |f| {
             f.outline.file_attrs().iter().any(|a| crate::task::strip_attr(a.range.of(f.text)) == "rustc_coherence_is_core")
         });
         same(marked, r.may_write_incoherent(), &format!("`{c}` may write incoherent impls"))?;

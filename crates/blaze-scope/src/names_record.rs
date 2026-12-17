@@ -621,7 +621,7 @@ struct Head {
 impl Head {
     /// Check section bounds and the order of every index used by lazy and full readers.
     fn read(bytes: &[u8]) -> Result<Head, NamesRecordError> {
-        if !(bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(NamesRecordError::Unaligned);
         }
         if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
@@ -663,8 +663,8 @@ impl Head {
         within("failed calls", head.failed_at, head.failed_len, 1)?;
         if head.failed_len < ALIGN
             || head.failed_at + head.failed_len != bytes.len()
-            || !head.failed_at.is_multiple_of(ALIGN)
-            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).is_none_or(|rows| head.failed_len - ALIGN < rows)
+            || head.failed_at % ALIGN != 0
+            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).map_or(true, |rows| head.failed_len - ALIGN < rows)
         {
             return Err(NamesRecordError::Short { what: "failed call rows", at: head.failed_at });
         }
@@ -689,7 +689,7 @@ impl Head {
             return Err(NamesRecordError::VariantFlag { owner, at: v + 40 });
         }
         let (at, len) = (le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize);
-        if at.checked_add(len).is_none_or(|end| end > self.root_at - self.strings_at) {
+        if at.checked_add(len).map_or(true, |end| end > self.root_at - self.strings_at) {
             return Err(NamesRecordError::Short { what: "a variant name", at: v });
         }
         let start = self.strings_at + at;
@@ -755,7 +755,7 @@ pub struct VerifiedModules<'m, A: Allocator> {
 
 impl<'m, A: Allocator> VerifiedModules<'m, A> {
     pub(crate) fn new(bytes: &'m [u8], key: CrateItemKey, modules: usize, alloc: A) -> Self {
-        let count = modules.div_ceil(64);
+        let count = blaze_ids::bits::words_for(modules);
         let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
         words.resize_with(count, || AtomicU64::new(0));
         Self { words, bytes_addr: bytes.as_ptr().addr(), bytes_len: bytes.len(), key, _borrow: PhantomData }
@@ -827,7 +827,7 @@ impl<'m> Verified<'m> {
     pub fn bind_bump_cache(self, bump: Bump<'m>) -> Verified<'m> {
         match self.mode {
             CheckMode::Lazy([]) if self.head.modules > 0 => {
-                let count = self.head.modules.div_ceil(64);
+                let count = blaze_ids::bits::words_for(self.head.modules);
                 let slice: &'m [AtomicU64] = Arena::of(bump).put_iter((0..count).map(|_| AtomicU64::new(0)));
                 Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(slice) }
             }
@@ -849,7 +849,7 @@ impl<'m> Verified<'m> {
             let at = le32(bytes, row + 32);
             if at != NONE {
                 let (start, len) = (at as usize, le32(bytes, row + 36) as usize);
-                if start.checked_add(len).is_none_or(|end| end > head.blob_len) {
+                if start.checked_add(len).map_or(true, |end| end > head.blob_len) {
                     return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at.saturating_add(start) });
                 }
                 let start = head.blob_at + start;
@@ -865,7 +865,7 @@ impl<'m> Verified<'m> {
             let first = le32(bytes, row + 40);
             if first != NONE {
                 let len = usize::from(le16(bytes, row + 44));
-                if (first as usize).checked_add(len).is_none_or(|end| end > head.chain_keys) {
+                if (first as usize).checked_add(len).map_or(true, |end| end > head.chain_keys) {
                     return Err(NamesRecordError::Short { what: "a module's chain", at: row });
                 }
             }
@@ -1021,7 +1021,7 @@ impl<'m> NamesRecord<'m> {
         }
         let rel = usize::try_from(at).ok()?;
         let len = usize::try_from(le32(bytes, row + 36)).ok()?;
-        if rel.checked_add(len).is_none_or(|end| end > self.head.blob_len) {
+        if rel.checked_add(len).map_or(true, |end| end > self.head.blob_len) {
             return None;
         }
         let start = self.head.blob_at.checked_add(rel)?;
@@ -1052,12 +1052,12 @@ impl<'m> NamesRecord<'m> {
         }
         let first = usize::try_from(first).ok()?;
         let len = usize::from(le16(bytes, row + 44));
-        if first.checked_add(len).is_none_or(|end| end > self.head.chain_keys) {
+        if first.checked_add(len).map_or(true, |end| end > self.head.chain_keys) {
             return None;
         }
         let start = self.head.chains_at.checked_add(first.checked_mul(KEY)?)?;
         let slice = bytes.get(start..start.checked_add(len.checked_mul(KEY)?)?)?;
-        let (words, _) = slice.as_chunks::<KEY>();
+        let words = blaze_own::pod::must_cast_slice(slice);
         Some((first, ItemKey::slice_of(words)))
     }
 
@@ -1214,7 +1214,7 @@ impl<'m> Variants<'m> {
 
     fn rows(&self) -> &'m [[u8; VARIANT_ROW]] {
         let bytes: &'m [u8] = self.bytes;
-        bytes[self.rows_at..self.rows_at + self.count * VARIANT_ROW].as_chunks::<VARIANT_ROW>().0
+        blaze_own::pod::must_cast_slice(&bytes[self.rows_at..self.rows_at + self.count * VARIANT_ROW])
     }
 
     fn name_bytes(&self, row: &[u8; VARIANT_ROW]) -> &'m [u8] {

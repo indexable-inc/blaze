@@ -593,7 +593,7 @@ fn traits_from<'a, 'w, N: Name, W: World<N>>(
             }
             if spelling.is_none() {
                 for &(m, name, key) in named.iter() {
-                    if m == start || blockers.0.get(&name).is_none_or(|&owner| owner == Some(m)) {
+                    if m == start || blockers.0.get(&name).map_or(true, |&owner| owner == Some(m)) {
                         out.push(key);
                     } else if !bindings.0.contains_key(&(start, name)) {
                         queries.push(name);

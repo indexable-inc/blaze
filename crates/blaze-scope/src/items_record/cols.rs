@@ -27,7 +27,7 @@ pub(super) fn int_col_bound(rows: usize) -> usize {
     const ENTRY: usize = 24;
     const PAD: usize = 8;
     5usize
-        .saturating_add(rows.div_ceil(BLOCK).saturating_mul(ENTRY))
+        .saturating_add((1 + (rows - 1) / BLOCK).saturating_mul(ENTRY))
         .saturating_add(rows.saturating_mul(8))
         .saturating_add(PAD)
 }
@@ -111,7 +111,7 @@ pub(super) fn read_dir<'a, const K: usize>(
     keys_bytes: usize,
     what: &'static str,
 ) -> Result<(&'a [u8], [&'a [u8]; K]), ItemsRecordError> {
-    let dir_bytes = K * 4;
+    let dir_bytes = K.checked_mul(4).ok_or(ItemsRecordError::Short { what, at: base })?;
     let Some(dir_end) = base.checked_add(dir_bytes) else {
         return Err(ItemsRecordError::Short { what, at: base });
     };
@@ -120,10 +120,8 @@ pub(super) fn read_dir<'a, const K: usize>(
     };
     let mut lens = [0usize; K];
     for (i, slot) in lens.iter_mut().enumerate() {
-        let Some(chunk) = dir.get(i * 4..i * 4 + 4).and_then(<[u8]>::first_chunk::<4>) else {
-            return Err(ItemsRecordError::Short { what, at: base + i * 4 });
-        };
-        let Ok(len) = usize::try_from(u32::from_le_bytes(*chunk)) else {
+        // The directory above contains exactly K four-byte lengths.
+        let Ok(len) = usize::try_from(super::le32(dir, i * 4)) else {
             return Err(ItemsRecordError::Short { what, at: base + i * 4 });
         };
         *slot = len;

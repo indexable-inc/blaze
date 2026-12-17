@@ -55,14 +55,14 @@ mod tests {
     fn a_root_by_its_mark() {
         let dep = CrateItemKey(ContentId([7; 32]));
         let rules = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0 };
-        let transparent = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::Transparent, edition: Edition::E2024, local_inner: false, hygiene: 0 };
         assert_eq!(root_by_mark("$crate", Some(rules)), Root::Crate(dep));
-        let transparent = TextMark { site: DefSite { krate: dep, module: None }, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0 };
-        assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
         assert_eq!(root_by_mark("crate", Some(rules)), Root::Here);
         assert_eq!(root_by_mark("crate", Some(root_mark(dep, Edition::E2021))), Root::Crate(dep));
-        assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
-        assert_eq!(root_by_mark("crate", Some(transparent)), Root::Here);
+        for edition in [Edition::E2021, Edition::E2024] {
+            let transparent = TextMark { transparency: Transparency::Transparent, edition, ..rules };
+            assert_eq!(root_by_mark("$crate", Some(transparent)), Root::Here);
+            assert_eq!(root_by_mark("crate", Some(transparent)), Root::Here);
+        }
         assert_eq!(root_by_mark("$crate", None), Root::Here);
         assert_eq!(root_by_mark("inner", Some(rules)), Root::NotARoot);
     }

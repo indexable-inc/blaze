@@ -3107,7 +3107,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         let next_p = p.peek().map(|i| self.items[**i as usize].index);
                         match (next_r, next_p) {
                             (None, None) => break,
-                            (Some(k), q) if q.is_none_or(|q| k < q) => {
+                            (Some(k), q) if q.map_or(true, |q| k < q) => {
                                 if let Some((&idx, &x)) = r.next() {
                                     edges.push((x.0, x.1, has_lexical && idx == 0));
                                 }
@@ -4029,7 +4029,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let slots = &self.frags[up as usize].slots;
             let Ok(k) = slots.binary_search_by_key(&pos, |s| s.0) else { return Step::Done(false) };
             let Slot::Call(call) = slots[k].1 else { return Step::Done(false) };
-            if self.items[call as usize].call.is_none_or(|c| c.shape != CallShape::Attr) {
+            if self.items[call as usize].call.map_or(true, |c| c.shape != CallShape::Attr) {
                 return Step::Done(false);
             }
             let Some(up_on) = self.items[call as usize].call_on else { return Step::Done(false) };
@@ -4581,7 +4581,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     continue;
                 };
                 match slot {
-                    Slot::Rules(n, def, _) if n == name && (self.plant == CellPlant::SubNamespaceIgnored || sub.is_none_or(|s| same_sub(def, s))) => {
+                    Slot::Rules(n, def, _) if n == name && (self.plant == CellPlant::SubNamespaceIgnored || sub.map_or(true, |s| same_sub(def, s))) => {
                         return Step::Done(Some(def));
                     }
                     Slot::Rules(..) => {}
@@ -4742,7 +4742,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let prefix = r.defs.get(..end).ok_or(key)?;
         for (i, d) in prefix.iter().enumerate() {
             let def = Def { key: d.def, kind: DefKind::Macro(d.shapes) };
-            if d.name == name && (self.plant == CellPlant::SubNamespaceIgnored || sub.is_none_or(|s| same_sub(def, s))) {
+            if d.name == name && (self.plant == CellPlant::SubNamespaceIgnored || sub.map_or(true, |s| same_sub(def, s))) {
                 found = Some((i, def));
             }
         }
@@ -4840,7 +4840,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             let hit = r.defs[..end].iter().rev().find(|d| {
                 let def = Def { key: d.def, kind: DefKind::Macro(d.shapes) };
-                d.name == name && (plant == CellPlant::SubNamespaceIgnored || sub.is_none_or(|s| same_sub(def, s)))
+                d.name == name && (plant == CellPlant::SubNamespaceIgnored || sub.map_or(true, |s| same_sub(def, s)))
             });
             if let Some(d) = hit {
                 return Ok(Some(Def { key: d.def, kind: DefKind::Macro(d.shapes) }));

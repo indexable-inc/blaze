@@ -114,7 +114,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     let solve_in = |solver_alloc: Alloc<'_>| -> Result<Solved<'a>, Unwritten> {
         let deps = BuiltDeps { built, alloc: out_alloc, asks: true, through: core::cell::Cell::new(None) };
         // A one-group solve reads its members' texts alone (edit.rs).
-        let read = |k: ItemKey| only.is_none_or(|o| o.holds(k));
+        let read = |k: ItemKey| only.map_or(true, |o| o.holds(k));
         // Every other module of the crate from its group's record when a member first reads it,
         // its scope kept to be written as it was.
         let records = only.map(|o| OutsideRecords { o, alloc: bump, recorded: core::cell::RefCell::new(GuardedVec::new_in(out_alloc)) });

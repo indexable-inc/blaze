@@ -93,7 +93,7 @@ fn a_kept_item_with_a_doc_comment_and_a_lifetime_keeps_a_column_that_reads() {
     let places = input_places(made.text, InputShape::Whole, Edition::E2021, alloc).expect("the kept text lexes");
     let mut want: GuardedVec<'_, (u32, u32, TextOrigin)> = GuardedVec::new_in(alloc);
     for (i, &(start, end)) in places.iter().enumerate() {
-        if want.last().is_none_or(|w| (w.0, w.1) != (start, end)) {
+        if want.last().map_or(true, |w| (w.0, w.1) != (start, end)) {
             want.push((start, end, TextOrigin::Input(i as u32)));
         }
     }

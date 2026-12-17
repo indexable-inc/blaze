@@ -3444,7 +3444,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // crate's tools (a tool the root registers included: the Reference, `attributes.tool`).
         // A tool's attribute is inert and the item is kept, never the input of a call the cells
         // then skip (names-attr-3: the item vanished).
-        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).is_none_or(|t| !self.tools.0.contains(&t)));
+        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).map_or(true, |t| !self.tools.0.contains(&t)));
         // Keep names and their derive counts in lockstep and in source order.
         let mut kept = 0;
         for read in 0..attrs.others.len() {
