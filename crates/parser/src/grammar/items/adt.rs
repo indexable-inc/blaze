@@ -230,7 +230,7 @@ fn tuple_field_list<S: Sink>(p: &mut Parser<'_, S>) {
                 m.complete(p, MUT_RESTRICTION);
             }
 
-            if !p.at_ts(types::TYPE_FIRST) && !types::at_record_type(p) {
+            if !p.at_ts(types::TYPE_FIRST) && !types::at_record_type(p) && !types::at_literal_union_member(p) {
                 p.error("expected a type");
                 if has_vis {
                     m.complete(p, ERROR);

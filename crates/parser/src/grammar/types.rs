@@ -1,17 +1,15 @@
-use crate::grammar::entry::prefix::pat_top;
-
 use super::{
     CompletedMarker, Marker, Parser, Sink, TokenSet, abi, depth_limit_error, error_block,
     expressions, generic_params, items, lifetime, name, name_ref, opt_ret_type, params, paths, uniq,
 };
 use crate::SyntaxKind::{
-    self, AMP, ARRAY_TYPE, BANG, BUILTIN_KW, COLON, COMMA, COMPTIME_KW, CONST_ARG, CONST_KW,
+    self, AMP, ARRAY_TYPE, BANG, BUILTIN_KW, BYTE, CHAR, COLON, COMMA, COMPTIME_KW, CONST_ARG, CONST_KW,
     CRATE_KW, DOT, DOT2, DOT2EQ, DYN_KW, DYN_TRAIT_TYPE, EFFECT_ROW, EOF, EQ, ERROR, EXTERN_KW,
     FALSE_KW, FN_KW, FN_PTR_TYPE, FOR_BINDER, FOR_KW, FOR_TYPE, IDENT, IMPL_KW, IMPL_TRAIT_TYPE,
     INFER_TYPE, INT_NUMBER, IN_KW, IN_REGION_TYPE, IS_KW, LIFETIME_IDENT, L_ANGLE, L_BRACK, L_CURLY,
-    L_PAREN, MACRO_CALL, MACRO_TYPE, MINUS, MUT_KW, NAME_REF, NEQ, NEVER_TYPE, OUT_KW, PAREN_EXPR,
+    L_PAREN, MACRO_CALL, MACRO_TYPE, MINUS, MOVE_KW, MUT_KW, NAME_REF, NEQ, NEVER_TYPE, OUT_KW, PAREN_EXPR,
     PAREN_TYPE, PATH, PATH_EXPR, PATH_SEGMENT, PATH_TYPE, PATTERN_TYPE, PATTERN_TYPE_KW, PIPE,
-    PIPE2, PIPEEQ, PIPE_GT, PLUS, POUND, PREFIX_EXPR, PTR_TYPE, PUB_KW, PURE_KW, QUESTION,
+    PIPE2, PIPEEQ, PIPE_GT, PLUS, POUND, PTR_TYPE, PUB_KW, PURE_KW, QUESTION,
     RECORD_FIELD, RECORD_FIELD_LIST, RECORD_TYPE, REFINED_TYPE, REF_EXPR, REF_TYPE, R_ANGLE,
     R_BRACK, R_CURLY, R_PAREN, SELF_KW, SELF_TYPE_KW, SEMICOLON, SLASH, SLASHEQ, SLICE_TYPE, STAR,
     STRING, SUPER_KW, TRUE_KW, TUPLE_TYPE, TYPE_BOUND, TYPE_KW, UNDERSCORE, UNION_TYPE,
@@ -27,6 +25,7 @@ pub(super) const TYPE_FIRST: TokenSet = paths::PATH_FIRST.union(TokenSet::new(&[
     AMP,
     UNDERSCORE,
     FN_KW,
+    MOVE_KW,
     TYPE_KW,
     UNSAFE_KW,
     EXTERN_KW,
@@ -156,7 +155,7 @@ fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     }
     let m = p.start();
     let parsed = union_member(p, allow_bounds);
-    if at_union_bar(p) {
+    if at_union_bar(p, 0) {
         union_members(p, allow_bounds);
         m.complete(p, UNION_TYPE);
         return true;
@@ -167,31 +166,33 @@ fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
 
 /// Whether the parser is at a literal singleton type (`"GET"`, `200`, `-1`, `true`, `false`)
 /// inside a Blaze union type (`#![blaze::error_unions]`).
-fn at_literal_union_member<S: Sink>(p: &Parser<'_, S>) -> bool {
-    if !p.union_bar_gate() {
+pub(super) fn at_literal_union_member<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.union_bar_gate(0) {
         return false;
     }
-    matches!(p.current(), INT_NUMBER | TRUE_KW | FALSE_KW)
+    matches!(p.current(), INT_NUMBER | CHAR | BYTE | TRUE_KW | FALSE_KW)
         || (p.at(STRING) && !p.at_regex_string())
         || (p.at(MINUS) && p.nth(1) == INT_NUMBER)
+}
+
+/// A bare literal generic argument remains a const unless a union follows.
+pub(super) fn at_literal_union_arg<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.unions() && at_literal_union_member(p) && at_union_bar(p, 1 + usize::from(p.at(MINUS)))
 }
 
 /// Parses one union member: a literal singleton (`"GET"`, `200`, `-1`, `true`, `false`) under
 /// `#![blaze::error_unions]`, or an ordinary non-union type.
 fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     if at_literal_union_member(p) {
-        if p.at(MINUS) {
-            let lm = p.start();
-            p.bump(MINUS);
-            expressions::literal(p);
-            lm.complete(p, PREFIX_EXPR);
-        } else {
-            expressions::literal(p);
-        }
+        // A singleton is a pattern type with an implicit base. Keep it visible
+        // to UnionType::types() and reuse negative-literal pattern lowering.
+        let m = p.start();
+        super::patterns::literal_pat(p);
+        m.complete(p, PATTERN_TYPE);
         return true;
     }
     let mut parsed = false;
-    p.with_unions(false, |p| parsed = type_with_bounds_cond(p, allow_bounds));
+    p.with_union_member(|p| parsed = type_with_bounds_cond(p, allow_bounds));
     parsed
 }
 
@@ -200,15 +201,16 @@ fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
 fn union_members<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     // blaze, under `#![blaze::error_unions]`: `type E = io::Error | ParseIntError;`
     // or literal singleton union: `type Method = "GET" | "POST" | "DELETE";`
-    while at_union_bar(p) {
+    while at_union_bar(p, 0) {
         p.bump(PIPE);
         union_member(p, allow_bounds);
     }
 }
 
 /// A union bar is a lone `|` from a crate with the extension. Leave composite operators intact.
-fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(PIPE) && !p.at(PIPE2) && !p.at(PIPEEQ) && !p.at(PIPE_GT) && p.union_bar_gate()
+fn at_union_bar<S: Sink>(p: &Parser<'_, S>, offset: usize) -> bool {
+    p.nth_at(offset, PIPE) && !p.nth_at(offset, PIPE2) && !p.nth_at(offset, PIPEEQ)
+        && !p.nth_at(offset, PIPE_GT) && p.union_bar_gate(offset)
 }
 
 fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
@@ -259,6 +261,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
     } else if kind == UNSAFE_KW && p.nth_at(1, L_ANGLE) {
         unsafe_binder_type(p);
     } else if matches!(kind, FN_KW | UNSAFE_KW | EXTERN_KW)
+        || (kind == MOVE_KW && p.blaze_enabled_at(0))
         || (kind == IDENT && fn_ptr_modifier(p).is_some())
     {
         return fn_ptr_type(p);
@@ -277,7 +280,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
     } else if kind == LIFETIME_IDENT && p.nth_at(1, PLUS) {
         bare_dyn_trait_type(p);
     } else if kind == L_CURLY && p.records_gate() {
-        p.with_generic_closer(false, |p| p.without_cast_type(record_type));
+        p.with_unions(true, record_type);
     } else if kind == L_CURLY {
         return !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET);
     } else {
@@ -424,7 +427,8 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
         // type T = (i32,);
         TUPLE_TYPE
     };
-    m.complete(p, kind);
+    let base = m.complete(p, kind);
+    opt_pattern_type(p, base);
 }
 
 // test never_type
@@ -455,8 +459,9 @@ fn ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
         );
     }
 
-    type_no_bounds(p);
-    m.complete(p, PTR_TYPE);
+    p.with_pattern_base(type_no_bounds);
+    let base = m.complete(p, PTR_TYPE);
+    opt_pattern_type(p, base);
 }
 
 fn array_or_slice_type<S: Sink>(p: &mut Parser<'_, S>) {
@@ -538,6 +543,9 @@ fn infer_type<S: Sink>(p: &mut Parser<'_, S>) {
 // type D = extern "C" fn ( u8 , ... ) -> u8;
 fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
+    // Prefix `move fn` is unambiguous. Borrow captures live inside brackets
+    // so `&fn` and `&mut fn` still produce a REF_TYPE around a function pointer.
+    let moved = p.eat(MOVE_KW);
     if let Some(modifier) = fn_ptr_modifier(p) {
         p.bump_remap(modifier);
     }
@@ -554,6 +562,18 @@ fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         m.abandon(p);
         p.error("expected `fn`");
         return false;
+    }
+    if p.at(L_BRACK) && p.blaze_enabled_at(0) {
+        p.bump(L_BRACK);
+        if moved {
+            p.error("duplicate callable capture mode");
+        }
+        if p.eat(AMP) {
+            p.eat(MUT_KW);
+        } else if !p.eat(MOVE_KW) {
+            p.error("expected `&`, `&mut` or `move` in callable capture");
+        }
+        p.expect_token(R_BRACK);
     }
     if p.at(L_PAREN) {
         params::param_list_fn_ptr(p);
@@ -612,6 +632,7 @@ pub(super) fn for_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     // type A = for<'a> unsafe<'b> &'a &'b ();
     if (p.at(UNSAFE_KW) && p.nth_at(1, L_ANGLE))
         || !(matches!(p.current(), FN_KW | UNSAFE_KW | EXTERN_KW)
+            || (p.at(MOVE_KW) && p.blaze_enabled_at(0))
             || paths::is_use_path_start(p))
     {
         p.error("expected a function pointer or path");
@@ -712,39 +733,49 @@ fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     finish_path_type(p, path, allow_bounds);
 }
 
+/// Parse the bare `is PAT`, `is in CONST_EXPR` or `is where EXPR` suffix.
+fn opt_pattern_type<S: Sink>(
+    p: &mut Parser<'_, S>,
+    base: CompletedMarker,
+) -> CompletedMarker {
+    // test bare_pattern_type
+    // type A = E is E::A(..) | E::B;
+    // type B = SemVer is in VERSIONS;
+    if !matches!(base.kind(), PATH_TYPE | PAREN_TYPE | PTR_TYPE)
+        || !p.bare_pattern_types()
+        || !p.at_contextual_kw(IS_KW)
+    {
+        return base;
+    }
+    let m = base.precede(p);
+    p.bump_remap(IS_KW);
+    p.without_cast_type(|p| {
+        if p.eat(IN_KW) {
+            const_set_arg(p);
+        } else if p.eat(WHERE_KW) {
+            p.in_full(expressions::refinement_expr);
+        } else {
+            super::patterns::type_pattern(p);
+        }
+    });
+    m.complete(p, PATTERN_TYPE)
+}
+
 /// Finish a path or macro type, including one parsed while looking for an associated binding.
 pub(super) fn finish_path_type<S: Sink>(
     p: &mut Parser<'_, S>,
     path: CompletedMarker,
     allow_bounds: bool,
 ) -> CompletedMarker {
-    // test bare_pattern_type
-    // type A = E is E::A(..) | E::B;
-    // type B = SemVer is in VERSIONS;
-    let first = if path.kind() == PATH_TYPE && p.bare_pattern_types() && p.at_contextual_kw(IS_KW) {
-        // `#![blaze::pattern_types]`'s `T is PAT`, `T is in CONST_EXPR`, and `T is where EXPR`:
-        // the feature gate refuses it in a crate without the gate, and before the gate `T is` was
-        // never a valid type.
-        let m = path.precede(p);
-        p.bump_remap(IS_KW);
-        p.without_cast_type(|p| {
-            if p.eat(IN_KW) {
-                const_set_arg(p);
-            } else if p.eat(WHERE_KW) {
-                p.in_full(expressions::refinement_expr);
-            } else {
-                pat_top(p);
-            }
-        });
-        m.complete(p, PATTERN_TYPE)
-    } else if allow_bounds {
-        opt_type_bounds_as_dyn_trait_type(p, path)
+    let ty = opt_pattern_type(p, path);
+    let first = if allow_bounds && ty.kind() != PATTERN_TYPE {
+        opt_type_bounds_as_dyn_trait_type(p, ty)
     } else {
-        path
+        ty
     };
 
     // Ordinary types already have an enclosing union parser, which disables unions here.
-    if p.unions() && at_union_bar(p) {
+    if p.unions() && at_union_bar(p, 0) {
         let m = first.precede(p);
         union_members(p, allow_bounds);
         m.complete(p, UNION_TYPE)
@@ -833,7 +864,7 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
         } else if p.eat(WHERE_KW) {
             p.in_full(expressions::expr_no_struct);
         } else {
-            pat_top(p);
+            super::patterns::type_pattern(p);
         }
         p.expect_token(R_PAREN);
         m.complete(p, PATTERN_TYPE);

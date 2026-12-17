@@ -209,6 +209,16 @@ pub(super) fn atom_expr<S: Sink>(
         p.bump(STATIC_KW);
         stmt_list(p);
         m.complete(p, BLOCK_EXPR)
+    } else if kind == UNSAFE_KW && la == L_PAREN && p.blaze_enabled_at(0) {
+        let m = p.start();
+        p.bump(UNSAFE_KW);
+        crate::grammar::items::hazard_list(p);
+        if p.at(L_CURLY) {
+            stmt_list(p);
+        } else {
+            p.error("expected a block after scoped unsafe");
+        }
+        m.complete(p, BLOCK_EXPR)
     } else if matches!(kind, CONST_KW | UNSAFE_KW | ASYNC_KW | GEN_KW) && la == L_CURLY {
         // test effect_blocks
         // fn f() { unsafe { } }

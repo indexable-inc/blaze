@@ -4,6 +4,17 @@
 use super::{has_run, parse_lines};
 use crate::Edition;
 
+#[test]
+fn receiver_views_keep_tuple_projections_in_one_name() {
+    for receiver in ["&self.{pair.0.1}", "&{pair.0.1} self", "&self.{pair.0. 1}"] {
+        let tree = super::lang_2040::blaze_lines(&format!("fn f({receiver}) {{}}"));
+        assert_eq!(tree.iter().filter(|line| *line == "NAME_REF").count(), 1, "{tree:#?}");
+        assert!(!tree.iter().any(|line| line == "FIELD_EXPR"), "{tree:#?}");
+    }
+    super::check_blaze_error("fn f(&{cache.entries} self.{names}) {}");
+    super::check_blaze_error("fn f(&self.{pair.0.}) {}");
+}
+
 /// The fields of a view are `NAME_REF`s in the `SELF_PARAM`, after `self`, its `.` and `{`.
 #[test]
 fn a_receiver_takes_a_view_of_fields() {

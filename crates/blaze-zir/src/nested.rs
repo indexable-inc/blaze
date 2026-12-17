@@ -322,8 +322,8 @@ impl NestedKind {
 enum Open {
     /// A brace group: its entry in [`Nested::blocks`].
     Brace(u32),
-    /// A paren or square group; `stmt`: an attribute's or a visibility's, after which the
-    /// statement is still at its start.
+    /// A paren or square group. Attributes, visibility and hazard lists keep
+    /// the statement at its start (`stmt`).
     Other { stmt: bool },
     /// A macro call's arguments.
     Call,
@@ -2321,10 +2321,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
     // and, for the `name!` read last, whether its path did.
     let mut path_stmt = false;
     let mut bang_stmt = false;
-    // What the last tokens were, for `#[`, `#![`, `pub(`, `name!(`, `=>`, `->`, `.`, `match`,
+    // What the last tokens were, for `#[`, `#![`, `pub(`, `unsafe(`, `name!(`, `=>`, `->`, `.`, `match`,
     // struct literal heads and closure starts.
     let mut after_pound = false;
-    let mut after_pub = false;
+    let mut after_prefix = false;
     let mut after_ident = false;
     let mut after_bang_of: Option<Option<CallHead>> = None;
     // After the first `:` of a `::` (1) or its second (2): a word after the second goes on
@@ -2504,7 +2504,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             continue;
         }
         let was_pound = core::mem::take(&mut after_pound);
-        let was_pub = core::mem::take(&mut after_pub);
+        let was_prefix = core::mem::take(&mut after_prefix);
         let was_ident = core::mem::take(&mut after_ident);
         let bang_of = after_bang_of.take();
         let was_sep = core::mem::take(&mut sep);
@@ -2751,11 +2751,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     Open::Brace(id)
                 }
                 // `#[..]`, `#![..]` (inside a block at statement start, or outside blocks in a
-                // head/signature/group) and `pub(..)` leave the statement at its start.
+                // head/signature/group), `pub(..)` and `unsafe(..)` preserve the prefix.
                 (None, false) if kind == TokenKind::OpenBracket => {
                     Open::Other { stmt: (fresh || block.is_none()) && was_pound }
                 }
-                (None, false) => Open::Other { stmt: fresh && was_pub },
+                (None, false) => Open::Other { stmt: fresh && was_prefix },
             };
             let keeps = matches!(open, Open::Other { stmt: true });
             // A statement starting with a group (`#[cfg(x)] (a, m!());`): under way, under the
@@ -2783,6 +2783,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             }
             heads.push(next_head);
             if !keeps {
+                lead = Lead::None;
                 fresh = matches!(open, Open::Brace(_));
                 stmt_start = None;
                 if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket) {
@@ -2792,7 +2793,6 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             if stack.len() == 1 {
                 top_prev_const = false;
             }
-            lead = Lead::None;
             path_start = None;
             call_start = None;
             continue;
@@ -2897,7 +2897,9 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     stmt_start = None;
                 }
             }
-            lead = Lead::None;
+            if !matches!(closed, Some(Open::Other { stmt: true })) {
+                lead = Lead::None;
+            }
             path_start = None;
             call_start = None;
             continue;
@@ -3276,7 +3278,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 // or variants (not item declarations), so only `pub` stays a visibility lead.
                 if st.is_adt_body {
                     if word == Some("pub") {
-                        after_pub = true;
+                        after_prefix = true;
                         stmt_start = Some(begin);
                         continue;
                     }
@@ -3292,10 +3294,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     continue;
                 }
                 // A contextual modifier after `const` may also be the constant's name.
-                // Only another word can continue a modifier sequence towards `fn`.
+                // A word or the hazard list after `unsafe` continues the sequence.
                 if lead == Lead::Const && word.is_some_and(|w| lead_word(w) == Lead::Qualifier) {
                     let mut peek = at;
-                    if matches!(next_non_trivia(text, &mut peek), Some((TokenKind::Ident, ..))) {
+                    let following = next_non_trivia(text, &mut peek);
+                    if matches!(following, Some((TokenKind::Ident, ..)))
+                        || (word == Some("unsafe")
+                            && matches!(following, Some((TokenKind::OpenParen, ..))))
+                    {
                         lead = Lead::Qualifier;
                     }
                 }
@@ -3341,7 +3347,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 let next = match (lead, word) {
                     (Lead::None, Some("pub")) => {
-                        after_pub = true;
+                        after_prefix = true;
                         stmt_start = Some(begin);
                         continue;
                     }
@@ -3370,6 +3376,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     after_ident = !not_a_macro(spelling);
                 } else {
                     stmt_start = Some(begin);
+                    after_prefix = word == Some("unsafe");
                     // `union` and `default` may be plain names: `union!(..)`, `default.x`.
                     after_ident = true;
                     path_start = Some(offset(start));
@@ -5058,6 +5065,28 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_functions_keep_unsafe_hazard_lists() -> Result<(), &'static str> {
+        let heap = blaze_own::testing::heap();
+        for text in [
+            "fn outer() { unsafe(ffi) fn inner() {} inner(); }",
+            "fn outer() { const unsafe(bounds | ptr) fn inner() {} inner(); }",
+            "fn outer() { pub unsafe(ffi) fn inner() {} inner(); }",
+            "fn outer() { async unsafe(ffi) fn inner() {} inner(); }",
+        ] {
+            let out = with alloc = heap.alloc() { super::scan(text) };
+            assert_eq!(out.end, super::NestedEnd::Whole);
+            assert_eq!(out.items.len(), 1);
+            let item = out.items.get(0).ok_or("missing inner function")?;
+            assert_eq!(item.kind, super::NestedKind::Fn);
+            let expected = text.strip_prefix("fn outer() { ")
+                .and_then(|body| body.strip_suffix(" inner(); }"))
+                .ok_or("invalid outer function fixture")?;
+            assert_eq!(item.range.of(text), expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn subexpression_braces_keep_statement_gates_until_the_semicolon() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();

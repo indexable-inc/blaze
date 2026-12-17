@@ -23,7 +23,13 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::scratch::{Guarded, guard};
 pub use blaze_surface::{Edition, Range};
 pub(crate) use crate::parser_edition;
-pub use self::view::{BodyRange, Columns, FnResultError, Head, TextAt, ZirBody, ZirBodyView, head};
+pub use self::view::{
+    BodyRange, Columns, FnResultError, Head, IsPatternExpr, TextAt, ZirBody, ZirBodyView, head,
+};
+pub use parser::{UnsafeHazard, UnsafeHazardSet};
+pub use self::form::{
+    CallableCapture, RowIdx as GenericParamIdx, RowIdx as ParamIdx, TypeParamVariance, UnsafeHazards,
+};
 pub use self::expand::{BodyCall, BodyOut, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, InputMarks, LocalForm, LocalMacro};
 pub use self::form::{
     Arm, Attr, AttrMeta, BadRow, BinOp, BindAnn, BlockKind, Bound, BoundMods, CallArgLabel, CfgRead,
@@ -33,7 +39,7 @@ pub use self::form::{
     LocalItem, LoopCost, LoopSource, MachineItem, MachineState, MachineTransition, MacroCall,
     MacroPlace, MatchSource, MethodCall, Mutbl, NONE, Name, NameIdx, Node, Param, ParamFlags, Pat,
     PatId, PathIdx, PathRef, RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment, SelfKind,
-    Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeRef, UintTy, UnOp, Unhandled, Variant,
+    Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeRef, UintTy, UnOp, Unhandled, UnionLiteral, Variant,
     ViewClause, ViewField, ViewFieldKind, Vis, WherePred, Why,
 };
 pub use self::machine::Mode;
@@ -652,7 +658,7 @@ pub struct ItemWords<'w> {
     pub ranges: &'w [Range],
 }
 
-fn word_extensions(word: u32) -> Option<parser::Extensions> {
+pub(crate) fn word_extensions(word: u32) -> Option<parser::Extensions> {
     let shift = parser::FRAGMENT.trailing_zeros() + 1;
     let Ok(bits) = u8::try_from(word >> shift) else { return None };
     parser::Extensions::from_bits(bits)

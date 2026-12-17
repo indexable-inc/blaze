@@ -10,7 +10,7 @@ use crate::SyntaxKind::{
     AMP, AMP2, AMPEQ, ARG_LIST, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
     CARETEQ, CAST_EXPR, COLON, COLON2, COMMA, CONST_KW, CRATE_KW, DOT, DOT2, DOT2EQ, DO_EXPR, DO_KW,
     ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, GHOST_KW, GTEQ, IDENT,
-    INDEX_EXPR, INNER_DOC_COMMENT, INT_NUMBER, LET_ELSE, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
+    INDEX_EXPR, INNER_DOC_COMMENT, INT_NUMBER, IS_KW, LET_ELSE, LET_EXPR, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
     L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MUT_KW,
     NEQ, OUT_KW, PATH_EXPR, PERCENT, PERCENTEQ, PIPE, PIPE2, PIPEEQ, PIPE_GT, PLUS, PLUSEQ, POUND,
     PREFIX_EXPR, QUESTION, RANGE_EXPR, RAW_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
@@ -63,9 +63,11 @@ pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 /// In a generic argument, group comparisons and shifts starting with `>` in parentheses.
+/// A top-level assignment power `=` starts a parameter default after the predicate.
 pub(super) fn refinement_expr<S: Sink>(p: &mut Parser<'_, S>) {
     let r = Restrictions { forbid_structs: true, forbid_gt: p.generic_closer, ..Restrictions::EXPR };
-    expr_bp(p, None, r, 1);
+    let min_bp = if p.blaze_enabled_at(0) { 2 } else { 1 };
+    expr_bp(p, None, r, min_bp);
 }
 
 /// Parses the expression in `let pattern = expression`.
@@ -457,6 +459,16 @@ fn expr_bp_here<S: Sink>(
     loop {
         if p.at_fragment_start() || (r.forbid_gt && p.at(R_ANGLE)) {
             break;
+        }
+        // Like a comparison, but the right operand is a pattern. Its single
+        // bars belong to the pattern, while a joint `||` continues this loop.
+        if bp <= 6 && p.at_contextual_kw(IS_KW) && p.blaze_enabled_at(0) {
+            let m = lhs.precede(p);
+            p.bump_remap(IS_KW);
+            patterns::is_pattern(p, r.forbid_structs);
+            lhs = m.complete(p, LET_EXPR);
+            blocklike = BlockLike::NotBlock;
+            continue;
         }
         let is_range = p.at(DOT2) || p.at(DOT2EQ);
         let (op_bp, op, associativity) = current_op(p);

@@ -42,7 +42,7 @@ mod verify;
 
 use crate::{
     SyntaxKind::{
-        self, ABI, ASSOC_ITEM_LIST, AS_KW, BLOCK_EXPR, COLON, CRATE_KW, DEFER_EXPR, EOF,
+        self, ABI, ASSOC_ITEM_LIST, AS_KW, BLOCK_EXPR, COLON, COMMA, CRATE_KW, DEFER_EXPR, EOF,
         ERRDEFER_EXPR, ERROR, EXTERN_ITEM_LIST, EXTERN_KW, FOR_EXPR, IDENT, IF_EXPR, INT_NUMBER,
         IN_KW, ITEM_LIST, LAZY_BODY, LET_KW, LIFETIME, LIFETIME_IDENT, LOOP_EXPR, L_BRACK, L_CURLY,
         L_PAREN, MATCH_ARM_LIST, MATCH_EXPR, NAME, NAME_REF, PUB_KW, RECORD_EXPR_FIELD_LIST,
@@ -368,10 +368,23 @@ fn opt_visibility_inner<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) ->
     // pub(in super::A) struct S;
     // pub(in crate) struct S;
     let next = p.nth(1);
-    // In tuple structs the parentheses may instead enclose a field type.
+    // In a tuple field, (T) can itself be the type, including before a
+    // union bar or refinement. Only consume a restriction before a new type.
+    let package = in_tuple_field && next == IDENT && p.blaze_enabled_at(1)
+        && p.nth(2) == R_PAREN && p.test_at(3, |p| {
+            if p.at_contextual_kw(SyntaxKind::IS_KW) {
+                return matches!(p.nth(1), COMMA | R_PAREN | EOF)
+                    || p.nth_at(1, SyntaxKind::COLON2)
+                    || (p.nth(1) == SyntaxKind::L_ANGLE && !verify::at_qualified_path(p, 1))
+                    || (p.nth(1) == SyntaxKind::BANG && matches!(p.nth(2), L_PAREN | L_BRACK | L_CURLY));
+            }
+            p.at_ts(types::TYPE_FIRST) || types::at_record_type(p)
+                || types::at_literal_union_member(p)
+                || (p.at(SyntaxKind::MUT_KW) && p.nth(1) == L_PAREN)
+        });
     let plain = matches!(next, CRATE_KW | SELF_KW | SUPER_KW | IDENT | R_PAREN)
         && p.nth(2) != COLON
-        && !(in_tuple_field && matches!(next, IDENT | R_PAREN));
+        && !(in_tuple_field && matches!(next, IDENT | R_PAREN) && !package);
     if !plain && next != IN_KW {
         return false;
     }
@@ -382,6 +395,73 @@ fn opt_visibility_inner<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) ->
     p.expect_token(R_PAREN);
     m.complete(p, VISIBILITY_INNER);
     true
+}
+
+#[cfg(test)]
+pub(crate) const TUPLE_FIELD_IS_CASES: &[(&str, &[SyntaxKind])] = {
+    use SyntaxKind::{MACRO_TYPE, PAREN_TYPE, PATH_TYPE, PATTERN_TYPE};
+    &[
+        ("struct S(pub(pkg) is);", &[VISIBILITY_INNER, PATH_TYPE]),
+        ("struct S(pub(pkg) is<T>);", &[VISIBILITY_INNER, PATH_TYPE, PATH_TYPE]),
+        ("struct S(pub(pkg) is::Inner);", &[VISIBILITY_INNER, PATH_TYPE]),
+        ("struct S(pub(pkg) is!());", &[VISIBILITY_INNER, MACRO_TYPE]),
+        ("struct S(pub (T) is 1..=5);", &[PATTERN_TYPE, PAREN_TYPE, PATH_TYPE]),
+        ("struct S(pub (T) is !null);", &[PATTERN_TYPE, PAREN_TYPE, PATH_TYPE]),
+        (
+            "struct S(pub (T) is <U as Tr>::LIMIT);",
+            &[PATTERN_TYPE, PAREN_TYPE, PATH_TYPE, PATH_TYPE, PATH_TYPE],
+        ),
+    ]
+};
+
+#[test]
+fn package_visibility_does_not_take_parenthesized_field_types() {
+    use SyntaxKind::{MACRO_TYPE, PAREN_TYPE, PATH_TYPE, PATTERN_TYPE};
+    use crate::{Edition, LexedStr, OutlineStep, Step, TopEntryPoint};
+
+    let text = "pub(pkg) fn f() {} pub(in pkg) struct S { pub(pkg) a: u32 }
+        struct T(pub(pkg) u32, pub(crate) (u8,), pub (X), pub (pkg), pub (pkg::X),
+            pub(pkg) mut(super) i32);
+        struct A(pub (T) | U);
+        struct B(pub (T) where self > 0);
+        struct C(pub (T));
+        struct D(pub(pkg) u32);
+        struct E(pub (T) is 1..=5);";
+    let parse = |text: &str, outline: bool| {
+        let lexed = if outline {
+            LexedStr::new_outline(Edition::CURRENT, text)
+        } else {
+            LexedStr::new(Edition::CURRENT, text)
+        };
+        let input = lexed.to_input(Edition::CURRENT);
+        let tokens = input.tokens().with_extensions(crate::Extensions::ALL_BLAZE);
+        let output = if outline {
+            TopEntryPoint::SourceFile.parse_outline(tokens)
+        } else {
+            TopEntryPoint::SourceFile.parse(tokens)
+        };
+        let mut nodes = Vec::new();
+        for step in output.steps() {
+            match step {
+                OutlineStep::Step(Step::Enter { kind }) => {
+                    if matches!(kind, VISIBILITY_INNER | PATTERN_TYPE | PAREN_TYPE | PATH_TYPE | MACRO_TYPE) {
+                        nodes.push(kind);
+                    }
+                }
+                OutlineStep::Step(Step::Error { msg }) => panic!("{text}: {msg}"),
+                OutlineStep::Step(Step::Token { .. } | Step::FloatSplit { .. } | Step::Exit)
+                | OutlineStep::Lazy { .. } => {}
+            }
+        }
+        nodes
+    };
+    for outline in [false, true] {
+        let nodes = parse(text, outline);
+        assert_eq!(nodes.iter().filter(|&&kind| kind == VISIBILITY_INNER).count(), 8);
+        for &(source, expected) in TUPLE_FIELD_IS_CASES {
+            assert_eq!(parse(source, outline), expected, "{source} outline={outline}");
+        }
+    }
 }
 
 fn opt_rename<S: Sink>(p: &mut Parser<'_, S>) {
