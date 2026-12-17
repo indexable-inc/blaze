@@ -274,7 +274,8 @@ fn f() -> std::io::Result<()> {
     // 25 pure core `use` lines + 3 qualified sites in `f()` = 28 findings, all warnings.
     assert_eq!(found.len(), 28, "unexpected findings: {found:?}");
     assert!(found.iter().all(|f| f.rule == "std-to-core" && f.severity == astlog_core::Severity::Warning));
-    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] =
+        analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
     assert_eq!(rewritten.content, expected);
     Ok(())
 }
@@ -306,7 +307,8 @@ fn scan<'a>(hay: &'a [u8]) -> (bstd::search::Memchr<'a>, bstd::search::memmem::F
 }
 ";
     let (_dir, analysis) = analyze_inline("bstd-dropin-batteries", dropin_input)?;
-    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] =
+        analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
     assert_eq!(rewritten.content, dropin_expected);
 
     // 2. Lint-only batteries and non-drop-in imports emit warnings with ZERO edits.

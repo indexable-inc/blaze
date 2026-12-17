@@ -59,9 +59,15 @@ impl Search {
     }
 }
 
+/// The two searches meet by half the combined line count, rounded up.
+fn meeting_depth(rows: usize, cols: usize) -> Option<usize> {
+    let total = rows.checked_add(cols)?;
+    Some(total / 2 + total % 2)
+}
+
 /// A minimal script, or None when the search exceeds its budget.
 fn diff(old: &[&str], new: &[&str], remaining: &mut usize) -> Option<Vec<Op>> {
-    let max_d = old.len().checked_add(new.len())?.div_ceil(2).checked_add(1)?;
+    let max_d = meeting_depth(old.len(), new.len())?.checked_add(1)?;
     let mut search =
         Search { forward: V::new(max_d)?, backward: V::new(max_d)?, remaining: *remaining };
     let mut ops = Vec::new();
@@ -163,8 +169,7 @@ fn middle_snake(
     let odd = delta & 1 == 1;
     search.forward.set(1, 0)?;
     search.backward.set(1, 0)?;
-    // Both searches meet by d = ceil((rows + cols) / 2), so the loop always returns.
-    let Ok(limit) = isize::try_from(rows.checked_add(cols)?.div_ceil(2)) else {
+    let Ok(limit) = isize::try_from(meeting_depth(rows, cols)?) else {
         return None;
     };
     for d in 0..=limit {

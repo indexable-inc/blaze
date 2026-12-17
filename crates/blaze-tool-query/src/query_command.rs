@@ -211,7 +211,7 @@ fn classify_response_headers<S: AsRef<str>>(headers: &[(S, S)]) -> ResponseWireF
     {
         ResponseWireFormat::BlazeTab
     } else if media_type.eq_ignore_ascii_case(ExecOutputFormat::Json.accept_header())
-        && blaze_format.is_none_or(|fmt| fmt.eq_ignore_ascii_case(ExecOutputFormat::Json.wire_name()))
+        && blaze_format.map_or(true, |fmt| fmt.eq_ignore_ascii_case(ExecOutputFormat::Json.wire_name()))
     {
         ResponseWireFormat::Json
     } else {

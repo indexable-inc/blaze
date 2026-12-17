@@ -1486,6 +1486,10 @@ fn refresh_lock_payload_and_staleness_rules() {
     ));
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 #[test]
 fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     use blaze_sys::posix::io::{CWD, OpenFlags, close, openat, pwrite};

@@ -57,6 +57,7 @@
     "Corrupt slot handling, linear PID lookup, clock/terminal bounds, and telemetry error propagation landed in H41 (#3924).",
     "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit hardened host sampling and TUI timeout conversions (#4048).",
-    "H216 covered live slot display and reaping. No P0 or P1 findings remain."
+    "H216 covered live slot display and reaping. No P0 or P1 findings remain.",
+    "H252 reviewed all three Rust files, including H216 confined scans and stale-slot reaping, against current workspace APIs. No signature mismatches or listed Stage-0 incompatibilities found by inspection."
   ]
 }

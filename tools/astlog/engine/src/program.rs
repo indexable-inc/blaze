@@ -1130,11 +1130,12 @@ fn parse_body_atom<L: Language>(
                 message: "(count ...) may only count a relation atom".to_owned(),
             });
         };
-        let [result] = terms::<L::Error>(core::slice::from_ref(result))?.try_into().map_err(
-            |_: Vec<Term>| {
-                Error::Dsl { line: form.line(), message: "count result is one term".to_owned() }
-            },
-        )?;
+        let [result]: [Term; 1] = terms::<L::Error>(core::slice::from_ref(result))?
+            .try_into()
+            .map_err(|_| Error::Dsl {
+                line: form.line(),
+                message: "count result is one term".to_owned(),
+            })?;
         return Ok(BodyAtom::Count(CountAtom { result, inner: app, line: form.line() }));
     }
     parse_positive::<L>(form, regexes)

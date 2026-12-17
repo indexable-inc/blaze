@@ -112,8 +112,8 @@ pub fn detect_caps<'e, E>(
     color: Choice,
     read: impl Fn(Option<&'e Env>, &str) -> Result<Option<&'e str>, E>,
 ) -> Result<Caps, E> {
-    const NAMES: [&str; 14] = [
-        "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "NO_COLOR", "COLORTERM", "TMUX",
+    const NAMES: [&str; 15] = [
+        "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "TF_BUILD", "NO_COLOR", "COLORTERM", "TMUX",
         "STY", "KITTY_WINDOW_ID", "LC_ALL", "LC_CTYPE", "LANG", "WT_SESSION", "COLORFGBG",
     ];
     let mut values = [None; NAMES.len()];

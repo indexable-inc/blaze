@@ -138,7 +138,6 @@ struct WorkQueue {
     shallow: VecDeque<DirTask>,
     deep: VecDeque<DirTask>,
     active_workers: usize,
-    done: bool,
 }
 
 struct SharedState<'q> {
@@ -317,7 +316,6 @@ pub fn parallel_walk(
             shallow: initial_shallow,
             deep: VecDeque::with_capacity(256),
             active_workers: 0,
-            done: false,
         }),
         cv: Condvar::new(),
         dirs_visited: AtomicU64::new(0),
@@ -1217,7 +1215,7 @@ pub fn open_index_parallel<'buf>(
                 verify(c)?;
             }
         } else {
-            let chunks_per_worker = remaining_chunks.div_ceil(num_threads);
+            let chunks_per_worker = bfind::ceil_div(remaining_chunks, num_threads);
             std::thread::scope(|scope| {
                 let mismatch_ref = &mismatch;
                 for t in 0..num_threads {
@@ -1646,7 +1644,6 @@ pub fn parallel_walk_and_build_index(
             shallow: initial_shallow,
             deep: VecDeque::with_capacity(256),
             active_workers: 0,
-            done: false,
         }),
         cv: Condvar::new(),
         dirs_visited: AtomicU64::new(0),
@@ -2228,7 +2225,6 @@ pub fn incremental_refresh_index(
             shallow: initial_shallow,
             deep: VecDeque::with_capacity(256),
             active_workers: 0,
-            done: false,
         }),
         cv: Condvar::new(),
         dirs_visited: AtomicU64::new(0),
@@ -2900,7 +2896,7 @@ pub fn search_with_index(
 
         if !query.terms.is_empty() && !cfg.names_only {
             // Pre-verify ONLY the specific 1-MiB posting chunks touched by `query`'s trigrams IN PARALLEL!
-            let mut verified_bitset = vec![0u64; view.chunk_count().div_ceil(64).max(1)];
+            let mut verified_bitset = vec![0u64; bfind::ceil_div(view.chunk_count(), 64).max(1)];
             let mut pre_verified_posting_chunks = 0usize;
             if !view.is_fully_verified() {
                 let touched = collect_query_posting_chunks(view, query, alloc);
@@ -2908,7 +2904,7 @@ pub fn search_with_index(
                     let mismatch = AtomicBool::new(false);
                     if touched.len() >= 2 && num_threads > 1 {
                         let workers = num_threads.min(touched.len());
-                        let per = touched.len().div_ceil(workers);
+                        let per = bfind::ceil_div(touched.len(), workers);
                         let tslice = touched.as_slice();
                         std::thread::scope(|scope| {
                             let mismatch_ref = &mismatch;
@@ -3078,7 +3074,7 @@ pub fn search_with_index(
                 // Dynamic work-stealing across all cores (batch of 2) so slow/large APFS files
                 // never stall a single static worker slice!
                 const BATCH: usize = 2;
-                let worker_count = num_threads.min(to_scan.len().div_ceil(BATCH)).max(1);
+                let worker_count = num_threads.min(bfind::ceil_div(to_scan.len(), BATCH)).max(1);
                 let next_idx = AtomicUsize::new(0);
                 let scan_slice_ref = to_scan.as_slice();
                 let mut outputs: Vec<Option<(Vec<(u32, RichEvalResult<'static>)>, u64, u64)>> =
@@ -3315,7 +3311,6 @@ fn pop_work(queue: &Mutex<WorkQueue>, cv: &Condvar, stop: &AtomicBool) -> Option
     let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
         if stop.load(Ordering::Relaxed) {
-            q.done = true;
             cv.notify_all();
             return None;
         }
@@ -3324,7 +3319,6 @@ fn pop_work(queue: &Mutex<WorkQueue>, cv: &Condvar, stop: &AtomicBool) -> Option
             return Some(t);
         }
         if q.active_workers == 0 {
-            q.done = true;
             cv.notify_all();
             return None;
         }
@@ -3354,7 +3348,6 @@ fn push_children(
         }
     }
     if q.active_workers == 0 && q.shallow.is_empty() && q.deep.is_empty() {
-        q.done = true;
         cv.notify_all();
     }
 }
@@ -3740,7 +3733,7 @@ fn evaluate_file_rich_with_bytes(
 
     // Emit crisp PDF metadata snippet!
     if let Some(ref pdf) = pdf_doc {
-        if meta_snippets.is_empty() && content_scan.as_ref().is_none_or(|c| c.snippets.is_empty()) {
+        if meta_snippets.is_empty() && content_scan.as_ref().map_or(true, |c| c.snippets.is_empty()) {
             let mut s = OwnString::new_in(alloc);
             let _ = write!(s, "[pdf: {} pages", pdf.page_count);
             if let Some(ref t) = pdf.title {
@@ -3828,7 +3821,7 @@ fn evaluate_video_file(
                 // exact aligned `moov` box offset instead of slicing arbitrary mid-stream bytes!
                 let missing_dims = video_meta
                     .as_ref()
-                    .is_none_or(|m| m.duration_secs.is_none() && m.width.is_none());
+                    .map_or(true, |m| m.duration_secs.is_none() && m.width.is_none());
                 if missing_dims && file_size > MAX_VIDEO_META_BYTES as u64 {
                     if let Some((moov_off, moov_len)) = locate_aligned_mp4_moov(file_fd.fd(), file_size) {
                         let read_len = usize::try_from(moov_len.min(MAX_VIDEO_META_BYTES as u64)).ok()?;
