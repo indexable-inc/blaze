@@ -80,7 +80,13 @@ Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/editi
 - **Three verification primitives (`blaze-2026.11`+).** State contracts with `requires(...)` and `ensures(...)`. Use erased `proof fn` for lemmas and trait/quotient laws. Replace `law ...: ...;` with `proof fn assoc(...) ensures(...);` in the trait and `proof name(...) {}` with `proof fn assoc(...) {}` in the impl. Migrate `spec fn` to pure `fn` or erased `ghost fn`. Keep erased values and computations in `ghost let` and `ghost { ... }`.
 - **Syntax.** Do not use inferred `.Variant`, Elvis `?:` or interpolated `f"..."` strings. Write `Enum::Variant`, use `Option`/`Result` combinators or `match`, and format with the single macro-free `bstd::fmt::format`/`println` API. Keep `|>` and postfix `.match`.
 - **Effects.** Once `/` and pure-by-default functions are wired, remove and never introduce `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` or `! {..}`.
-- **General PL primitives.** Never add duplicate `const_*` constructors (`const_parse`, `const_new`), `::lit()` special cases or `Safe*` prefixes. Reserve `Raw*` for untrusted types. In `const`, a failure propagated by `?` is a compile error. Discharge `requires(...)` at consteval. The `.unwrap()` ban includes `const`.
+- **Errors (Long-Term Blaze Error PL).**
+  - **Types.** Return flat normalized unions of plain error structs (`Result<T, A | B>`). Infer private returns with `-> Result<T, _>`. Use transparent aliases (`type StoreErr = A | B`) and reserve `ErasedError` for open `dyn Trait` boundaries. No wrapper enums, `From`, `thiserror` or `anyhow`.
+  - **Propagation.** One `?` auto-widens via `TryWidenPlan`. `expr? with (k: v)` adds structured context to the cold `TrailId` without changing the static error type. Translate across domains with `into_domain(...)`, preserving root cause and trail. In `const`, `?` turns `Err(e)` into a compile error. Deny Pack 3’s `blaze::lossy_map_err`.
+  - **Recovery.** Flow-sensitive `match` narrows the remaining union. Accumulate independent DAG failures with `bstd::error::collect_all`.
+  - **ABI.** `Conv::BlazeResult` keeps trails off the hot path. A 4-byte `TrailId` indexes a `#![no_std]` bump arena. Recovery rewinds in one instruction. The optimizer elides discarded trails.
+  - **Diagnostics.** Use `bstd::error::{ErrorMeta, Fault, Retry, ErrorFix}` and `#[blaze::reflect]` for LLM and human rendering with automatic `Secret<T>` redaction. `blaze-sim` automatically injects faults for each union variant. Unrecoverable bugs belong only in `/ {panic}`.
+- **General PL primitives.** Never add duplicate `const_*` constructors (`const_parse`, `const_new`), `::lit()` special cases or `Safe*` prefixes. Reserve `Raw*` for untrusted types. Discharge `requires(...)` at consteval. The `.unwrap()` ban includes `const`.
 - **Compile-time evaluation.** In `blaze-2026.11`+, pure functions (`using () / {}` or `using alloc / {}`) are compile-time evaluable without `const fn`, `const trait` or `~const` coloring. Reserve `const` for values and blocks (`const P: RelPath = "...".parse()?;`).
 - **Concurrency.** In `blaze-2026.11`+, deny `async fn`, `async { ... }`, `async move` and `.await`. Use `/ {suspend}` (or `/ e`) + `.do` + `machine`/`Cx::scope`/passive `wait_any`. No `Pin`/`Future` or destructive `select!`.
 - **Containers.** Track 2 will expose today’s `bstd::cap::{Vec, Box, Soa}` as `bstd::{Vec, Box, Soa}` and as `Vec`, `Box` and `Soa` in the edition prelude. Port all callers and delete `ABox`, `CapVec` and `blaze_own::Vec<T, A>`. Track 1B then removes `LinearGuard`.
@@ -90,7 +96,7 @@ Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/editi
 - **Seven orthogonal primitives (`blaze-2026.11`+).** Capabilities use `using`/`with`, intrinsic effects and suspension use `/` + `.do`, and resource obligations use `linear` + automatic `DropWith`. Refine and validate with `T is PAT`, `requires`/`ensures` and `?` in `const`. Generate types with `comptime fn(...) -> type` + `reflect`. Verify with `requires`/`ensures`, `proof fn` and `ghost`. Combine errors or values with `A | B`.
 - **No Rust macros.** `BlazeEdition::denies_macros()` bans `macro_rules!`, `macro` and user procedural macros. Pack 3 ships `blaze::no_macros_in_blaze_edition`. When `ExpandCx` supplies a Blaze edition, `blaze-proc-macro` forwards it and `blaze-expand` rejects user macros before dispatch. Compiler built-ins remain available.
 - **Typed generation.** Use `#[blaze::reflect]` and `inline for` over fields or variants. `BlazeEdition::enables_comptime_type_fns()` sets policy for `comptime fn(...) -> type`. See [type synthesis](../../../docs/plan/design/comptime.md) for parser and evaluator support.
-- **Preserve results.** Pack 3 also ships `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`. Keep the cause, handle failures and consume returned values.
+- **Preserve results.** Handle failures and consume returned values (Pack 3’s `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`).
 - **[Pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match)** ship in the parser and ZIR. The formatter still rejects pipe tokens.
 
 - `x |> f(a)` calls `f(x, a)`.
@@ -98,7 +104,6 @@ Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/editi
 - `x |> match { ... }` lowers to `match x { ... }`.
 - `x.match { ... }` lowers to `match x { ... }`.
 - Take `using alloc: Alloc<'_>` and bind `with alloc = frame.provide() { ... }` at the caller.
-- Preserve distinct causes with `ErrA | ErrB` and widen with `?`.
 - Refine a single value with `usize is 1..`. Express relations with `requires(idx < len)` and `ensures`.
 
 - **Capabilities and effects.** Use `using (...)` only for runtime capabilities (`alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses). Use `/ { ... }` only for intrinsic compile-time effect rows (`panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`). Keep the sets disjoint and exclude `ALLOC`/`FS`/`NET` bits from [`EffectSet`](../../../crates/blaze-ty/src/effect_ty.rs).
