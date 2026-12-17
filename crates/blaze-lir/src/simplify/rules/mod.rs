@@ -8,7 +8,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use super::{
-    aegraph::{emit_int_const, is_commutative},
+    aegraph::{is_commutative, try_emit_int_const},
     dce::{EdgeEdit, NONE as NONE_U32, copy_remapped_impl, push_inst_at},
     decode::const_int,
     value_info::{ValueInfo, eval_icmp_facts},
@@ -98,8 +98,14 @@ impl<'a> FuncWriter<'a> {
     }
 
     /// Emits a canonical `Op::Iconst` or `Op::IconstWide` obeying `verify.rs` width rules.
-    fn iconst(&mut self, ty: Ty, value: u128, loc: u32) -> Value {
-        Value(emit_int_const(&mut self.func, ty, value, loc))
+    fn iconst(&mut self, ty: Ty, value: u128, loc: u32) -> Result<Value, RuleError> {
+        try_emit_int_const(&mut self.func, ty, value, loc)
+            .map(Value)
+            .map_err(|error| match error {
+                super::SimplifyError::Refused { what, .. } => RuleError::Malformed { pass: "rules", detail: what },
+                super::SimplifyError::Verify(error) => RuleError::Verify { pass: "rules", error },
+                super::SimplifyError::Build(_) => RuleError::Malformed { pass: "rules", detail: "constant emission failed" },
+            })
     }
 
     #[inline]
@@ -681,7 +687,8 @@ fn promote_enum_slot_tags<'a>(
                 }
                 writes[block as usize] = (first, last_value);
             }
-            if cfg.preds(merge).iter().any(|&p| writes[p as usize].1.is_none()) {
+            let tag_input = |p: u32| writes.as_slice().get(p as usize).and_then(|row| row.1);
+            if cfg.preds(merge).iter().any(|&p| tag_input(p).is_none()) {
                 continue;
             }
 
@@ -708,7 +715,10 @@ fn promote_enum_slot_tags<'a>(
             phis[phi] = (merge, inst);
             phi_count += 1;
             for &pred in cfg.preds(merge) {
-                let value = writes[pred as usize].1.expect("checked tag input");
+                let value = tag_input(pred).ok_or(RuleError::Malformed {
+                    pass: "rules_tagphi",
+                    detail: "missing predecessor tag input",
+                })?;
                 inputs[pred as usize][phi] = value.0;
             }
             for &block in &cfg.rpo {
@@ -1741,6 +1751,7 @@ fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
 /// Ends the current block and starts its continuation with the memcmp result as a parameter.
 fn lower_slicecmp_fast_guards(
     writer: &mut FuncWriter<'_>,
+    ptr_ty: Ty,
     a: Value,
     b: Value,
     len: Value,
@@ -1749,16 +1760,16 @@ fn lower_slicecmp_fast_guards(
     nonzero: bool,
     kind: BlockKind,
     loc: u32,
-) -> Value {
+) -> Result<Value, RuleError> {
     let byte = Block(writer.func.block_starts.len() as u32);
     let tail_check = Block(byte.0 + 1);
     let tail_call = Block(byte.0 + 2);
     let join = Block(byte.0 + 3);
-    let zero = writer.iconst(Ty::I32, 0, loc);
+    let zero = writer.iconst(Ty::I32, 0, loc)?;
     if nonzero {
         writer.jump(byte, &[], loc);
     } else {
-        let len_zero = writer.iconst(len_ty, 0, loc);
+        let len_zero = writer.iconst(len_ty, 0, loc)?;
         let empty = writer.icmp(IntCond::Eq, len, len_zero, loc);
         writer.br(Flags::NONE, empty, join, &[zero], byte, &[], loc);
     }
@@ -1773,17 +1784,16 @@ fn lower_slicecmp_fast_guards(
     writer.br(Flags::NONE, mismatch, join, &[diff], tail_check, &[], loc);
 
     writer.begin_block(kind);
-    let one = writer.iconst(len_ty, 1, loc);
+    let one = writer.iconst(len_ty, 1, loc)?;
     let single = writer.icmp(IntCond::Eq, len, one, loc);
     writer.br(Flags::NONE, single, join, &[zero], tail_call, &[], loc);
 
     writer.begin_block(kind);
-    let ptr_ty = Ty::int(writer.ptr_bits()).expect("verified pointer width");
-    let step = writer.iconst(ptr_ty, 1, loc);
+    let step = writer.iconst(ptr_ty, 1, loc)?;
     let a_tail = writer.ptr_add(Flags::NONE, a, step, loc);
     let b_tail = writer.ptr_add(Flags::NONE, b, step, loc);
     let rem = match constant_len {
-        Some(c) => writer.iconst(len_ty, c - 1, loc),
+        Some(c) => writer.iconst(len_ty, c - 1, loc)?,
         None => writer.binary(Op::Sub, Flags::NONE, len_ty, len, one, loc),
     };
     let operands = writer.func.extra.len() as u32;
@@ -1792,7 +1802,7 @@ fn lower_slicecmp_fast_guards(
     writer.jump(join, &[result], loc);
 
     writer.begin_block(kind);
-    writer.param(Ty::I32, loc)
+    Ok(writer.param(Ty::I32, loc))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1863,7 +1873,7 @@ fn lut_arm(view: View<'_>, edge: Target<'_>) -> Option<(LutOutcome, LutEntry)> {
         return lut_outcome_values(view, Some(edge.block), edge.args);
     }
     let range = view.block(edge.block);
-    let term = range.end - 1;
+    let term = range.clone().next_back()?;
     if range.len() > 3
         || !(range.start..term)
             .all(|at| matches!(view.op(at), Op::Iconst | Op::IconstWide | Op::DataAddr))
@@ -1949,11 +1959,12 @@ fn lut_index(writer: &mut FuncWriter<'_>, idx: Value, ty: Ty, loc: u32) -> Value
 
 fn emit_lut_address(
     writer: &mut FuncWriter<'_>,
+    ptr_ty: Ty,
     entries: &[LutEntry],
     storage: LutShape,
     idx: Value,
     loc: u32,
-) -> Value {
+) -> Result<Value, RuleError> {
     let ptr_bytes = writer.ptr_bits() / 8;
     let (elem_bytes, stride) = match storage {
         LutShape::Int(ty) => {
@@ -1987,25 +1998,25 @@ fn emit_lut_address(
     });
     let reference = writer.func.refs.len() as u32;
     writer.func.refs.push(RefRec { place: data, kind: RefKind::Data as u32 });
-    let ptr_ty = Ty::int(writer.ptr_bits()).expect("verified pointer width");
     let idx = lut_index(writer, idx, ptr_ty, loc);
     let offset = if stride == 1 {
         idx
     } else {
-        let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc);
+        let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc)?;
         writer.binary(Op::Shl, Flags::NONE, ptr_ty, idx, shift, loc)
     };
     let base = writer.push_raw(Op::DataAddr, Flags::NONE, Ty::PTR, reference, 0, loc);
-    writer.ptr_add(Flags::NONE, base, offset, loc)
+    Ok(writer.ptr_add(Flags::NONE, base, offset, loc))
 }
 
 fn emit_lut_integer(
     writer: &mut FuncWriter<'_>,
+    ptr_ty: Ty,
     entries: &[LutEntry],
     ty: Ty,
     idx: Value,
     loc: u32,
-) -> Value {
+) -> Result<Value, RuleError> {
     let bits = ty.bits(writer.ptr_bits());
     // Constant first differences modulo 2^bits prove the formula across both
     // signed and unsigned wrap, including any holes filled by the default arm.
@@ -2022,15 +2033,15 @@ fn emit_lut_integer(
         let scaled = if shift == 0 {
             idx
         } else {
-            let shift = writer.iconst(ty, u128::from(shift), loc);
+            let shift = writer.iconst(ty, u128::from(shift), loc)?;
             writer.binary(Op::Shl, Flags::NONE, ty, idx, shift, loc)
         };
         if step > 0 && entries[0].integer == 0 {
-            return scaled;
+            return Ok(scaled);
         }
-        let base = writer.iconst(ty, u128::from(entries[0].integer), loc);
+        let base = writer.iconst(ty, u128::from(entries[0].integer), loc)?;
         let op = if step < 0 { Op::Sub } else { Op::Add };
-        return writer.binary(op, Flags::NONE, ty, base, scaled, loc);
+        return Ok(writer.binary(op, Flags::NONE, ty, base, scaled, loc));
     }
 
     // A single extension must reconstruct every arm. Test unsigned first
@@ -2063,16 +2074,17 @@ fn emit_lut_integer(
         storage = narrow;
         break;
     }
-    let addr = emit_lut_address(writer, entries, LutShape::Int(storage), idx, loc);
+    let addr = emit_lut_address(writer, ptr_ty, entries, LutShape::Int(storage), idx, loc)?;
     let value = writer.load(storage, Flags::NONE, addr, 0, 0, loc);
-    match extension {
+    Ok(match extension {
         Some(op) => writer.unary(op, Flags::NONE, ty, value, loc),
         None => value,
-    }
+    })
 }
 
 fn lower_dense_switch_luts(
     view: View<'_>,
+    ptr_ty: Ty,
     inst: usize,
     lut: DenseSwitch,
     writer: &mut FuncWriter<'_>,
@@ -2088,14 +2100,14 @@ fn lower_dense_switch_luts(
     let loc = view.locs[inst];
     let ty = view.ty(scrutinee);
     let bits = ty.bits(view.head.ptr_bits);
-    let min = writer.iconst(ty, lut.min, loc);
+    let min = writer.iconst(ty, lut.min, loc)?;
     let idx = writer.binary(Op::Sub, Flags::NONE, ty, map_value(scrutinee)?, min, loc);
     let table = Block(writer.func.block_starts.len() as u32);
     if u128::from(lut.span) > width_mask(bits) {
         // The entire scrutinee domain is in the table, so its span needs no encoding.
         writer.jump(table, &[], loc);
     } else {
-        let span = writer.iconst(ty, u128::from(lut.span), loc);
+        let span = writer.iconst(ty, u128::from(lut.span), loc)?;
         let in_bounds = writer.icmp(IntCond::Ult, idx, span, loc);
         let mut args = guard_vec(
             with alloc = alloc { Vec::with_capacity(default.args.len()) },
@@ -2115,21 +2127,26 @@ fn lower_dense_switch_luts(
     }
 
     writer.begin_block(kind);
-    let mut entries = [lut.fill; 256];
+    let mut table_entries = [lut.fill; 256];
+    let entries = table_entries.get_mut(..lut.span as usize)
+        .filter(|entries| entries.len() >= 2)
+        .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid switch LUT span" })?;
     for (words, target) in o.cases(scrutinee) {
-        entries[(lut_case_key(words) - lut.min) as usize] =
-            lut_arm(view, target).expect("matched LUT arm").1;
+        let entry = lut_case_key(words).checked_sub(lut.min)
+            .filter(|&offset| offset < u128::from(lut.span))
+            .and_then(|offset| entries.get_mut(offset as usize))
+            .ok_or(RuleError::Malformed { pass: "rules", detail: "switch case outside LUT" })?;
+        *entry = lut_arm(view, target)
+            .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid switch LUT arm" })?.1;
     }
-    let entries = &entries[..lut.span as usize];
     let (values, len) = match lut.outcome.shape {
         LutShape::Int(elem_ty) => {
-            let value = emit_lut_integer(writer, entries, elem_ty, idx, loc);
+            let value = emit_lut_integer(writer, ptr_ty, entries, elem_ty, idx, loc)?;
             ([value, value], 1)
         }
         LutShape::Str => {
-            let ptr_ty = Ty::int(view.head.ptr_bits).expect("verified pointer width");
             let ptr_bytes = view.head.ptr_bits / 8;
-            let addr = emit_lut_address(writer, entries, LutShape::Str, idx, loc);
+            let addr = emit_lut_address(writer, ptr_ty, entries, LutShape::Str, idx, loc)?;
             let ptr = writer.load(Ty::PTR, Flags::NONE, addr, 0, 0, loc);
             let len = writer.load(ptr_ty, Flags::NONE, addr, ptr_bytes as i32, 0, loc);
             ([ptr, len], 2)
@@ -3699,9 +3716,9 @@ fn emit_dp_class(
     plans: &[RewritePlan],
     val_fixups: &mut Vec<(FixupSite, u32)>,
     alloc: Alloc<'_>,
-) -> u32 {
+) -> Result<u32, RuleError> {
     if dp_emitted[root_cid as usize] != NONE_U32 {
-        return dp_emitted[root_cid as usize];
+        return Ok(dp_emitted[root_cid as usize]);
     }
     let mut stack = [0u16; MAX_BLOCK_CLASSES];
     let mut sp = 0usize;
@@ -3768,7 +3785,7 @@ fn emit_dp_class(
                         (val_map[rv as usize], rv)
                     }
                 };
-                let c_val = writer.iconst(cls.ty, rhs_const, cls.loc);
+                let c_val = writer.iconst(cls.ty, rhs_const, cls.loc)?;
                 let extra_pos = writer.func.extra.len();
                 let v = writer.binary(op, Flags::NONE, cls.ty, Value(lv), c_val, cls.loc);
                 if lv == NONE_U32 && l_fix != NONE_U32 {
@@ -3782,7 +3799,7 @@ fn emit_dp_class(
         dp_emitted[cid] = emitted_v;
     }
 
-    dp_emitted[root_cid as usize]
+    Ok(dp_emitted[root_cid as usize])
 }
 
 /// Apply verified rewrites and extract shared expressions under a bounded cost model.
@@ -3861,6 +3878,9 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
     if n_insts == 0 || n_blocks == 0 {
         return Ok((None, RuleStats::default()));
     }
+    let ptr_ty = Ty::int(view.head.ptr_bits)
+        .filter(|_| matches!(view.head.ptr_bits, 32 | 64))
+        .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid pointer width" })?;
 
     let mut block_of = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n_insts) }, alloc);
     for b in 0..n_blocks {
@@ -4002,8 +4022,8 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     Op::Neg | Op::Not => {
                         let a = resolve_alias(o.value().0, &plans);
                         let (ca, col) = env.resolve_const(a);
-                        if let Some((va, _)) = ca {
-                            chosen = RewritePlan::ConstInt(arith::unary(op, va, width));
+                        if let Some(value) = ca.and_then(|(va, _)| arith::unary(op, va, width)) {
+                            chosen = RewritePlan::ConstInt(value);
                             used_color = col;
                         }
                     }
@@ -4011,8 +4031,10 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                         let a = resolve_alias(o.value().0, &plans);
                         let (ca_opt, ca_col) = env.resolve_const(a);
                         if let Some((va, src_w)) = ca_opt {
-                            chosen = RewritePlan::ConstInt(arith::convert(op, va, src_w, width));
-                            used_color = ca_col;
+                            if let Some(value) = arith::convert(op, va, src_w, width) {
+                                chosen = RewritePlan::ConstInt(value);
+                                used_color = ca_col;
+                            }
                         } else if op == Op::Trunc
                             && matches!(view.op(a as usize), Op::Zext | Op::Sext)
                         {
@@ -4544,7 +4566,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             plans.as_slice(),
                             &mut val_fixups,
                             alloc,
-                        );
+                        )?;
                         val_map[inst] = new_v;
                     }
                     continue;
@@ -4571,7 +4593,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     val_map[inst] = val_map[rt as usize];
                 }
                 RewritePlan::ConstInt(c) => {
-                    let v = writer.iconst(ty, c, loc);
+                    let v = writer.iconst(ty, c, loc)?;
                     val_map[inst] = v.0;
                 }
                 RewritePlan::Powi { base, exponent } => {
@@ -4592,7 +4614,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 }
                 RewritePlan::BinaryWithConst { op, lhs, rhs_const } => {
                     let rl = resolve_alias(lhs, &plans);
-                    let c_val = writer.iconst(ty, rhs_const, loc);
+                    let c_val = writer.iconst(ty, rhs_const, loc)?;
                     let lhs_mapped = val_map[rl as usize];
                     let extra_pos = writer.func.extra.len();
                     let v = writer.binary(op, Flags::NONE, ty, Value(lhs_mapped), c_val, loc);
@@ -4647,15 +4669,17 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     let mut o = view.operands(inst);
                     let (a, b, len) = (o.value(), o.value(), o.value());
                     let value = lower_slicecmp_fast_guards(
-                        &mut writer, map_value(a)?, map_value(b)?, map_value(len)?,
+                        &mut writer, ptr_ty, map_value(a)?, map_value(b)?, map_value(len)?,
                         view.ty(len), constant_len, nonzero, continuation_kind, loc,
-                    );
+                    )?;
                     val_map[inst] = value.0;
                     stats.slicecmp_inlined += 1;
                 }
                 RewritePlan::SwitchLut(index) => {
+                    let lut = luts.get(index as usize).copied().flatten()
+                        .ok_or(RuleError::Malformed { pass: "rules", detail: "missing planned switch LUT" })?;
                     lower_dense_switch_luts(
-                        view, inst, luts[index as usize].expect("planned switch LUT"), &mut writer,
+                        view, ptr_ty, inst, lut, &mut writer,
                         map_value, block_map.as_slice(), &mut blk_fixups, continuation_kind,
                     )?;
                     stats.switch_lut_emitted += 1;
@@ -4674,7 +4698,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                         val_map.as_slice(),
                         |v| resolve_alias(v, &plans),
                         &mut push_fixup,
-                    );
+                    )?;
                 }
                 RewritePlan::Keep => {
                     let v = writer.copy_inst_remapped(

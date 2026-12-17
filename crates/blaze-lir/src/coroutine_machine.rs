@@ -423,7 +423,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     crate::verify::verify_in(body, &alloc).map_err(|err| MachineError::Inner(CoroutineError::Verify(err)))?;
 
     let scratch = alloc;
-    let in_poll = reach(&body, &[0], false, &scratch);
+    let in_poll = reach(&body, &[0], false, &scratch)?;
     let suspends = collect_suspends(&body, &in_poll, scratch);
 
     // 2. Enforce the zero-Pin invariant: no local stack slot's address may survive across any
@@ -455,7 +455,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     for s in suspends.iter() {
         drop_roots.push(s.cancel);
     }
-    let in_drop = reach(&body, &drop_roots, true, &scratch);
+    let in_drop = reach(&body, &drop_roots, true, &scratch)?;
     for b in 0..body.blocks() {
         if in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false) {
             continue;
@@ -470,7 +470,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Extract exact state-to-state transition graph via bounded iterative CFG walks.
-    let edges = extract_edges(&body, shape, &suspends, scratch, alloc);
+    let edges = extract_edges(&body, shape, &suspends, scratch, alloc)?;
     let graph = MachineGraphSummary {
         points: split.layout.points,
         state_size: split.layout.size,
@@ -638,7 +638,7 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
                 queued[to_idx] = true;
                 work.push(to.0);
             }
-        });
+        })?;
     }
 
     // Check every reachable suspend in deterministic `(point, inst)` order.
@@ -680,7 +680,7 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     for s in suspends.iter() {
         drop_roots.push(s.cancel);
     }
-    let in_drop = reach(view, &drop_roots, true, &alloc);
+    let in_drop = reach(view, &drop_roots, true, &alloc)?;
 
     let mut block_of = filled(view.len(), NONE, alloc);
     let mut has_slot_addr = false;
@@ -723,7 +723,7 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
             if let Some(slot) = starts.get_mut(to.index() + 1) {
                 *slot += 1;
             }
-        });
+        })?;
     }
     for b in 0..blocks {
         let prev = starts.get(b).copied().unwrap_or(0);
@@ -751,7 +751,7 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
                 }
                 *cur += 1;
             }
-        });
+        })?;
     }
 
     // Collect cross-block uses of `Op::SlotAddr` values.
@@ -830,7 +830,7 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
     suspends: &[SuspendAt],
     scratch: S,
     out_alloc: A,
-) -> Vec<MachineEdge, A> {
+) -> Result<Vec<MachineEdge, A>, CoroutineError> {
     let blocks = view.blocks();
     let mut seen = filled(blocks, false, scratch);
     let mut work = Vec::with_capacity_in(blocks, scratch);
@@ -843,17 +843,17 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
         point_at[idx_u32(s.block)] = Some(to_u32(rank));
     }
     let mut visit = |from, resume, cancel| {
-        walk_edges(view, resume, from, Path::Step(&point_at), &mut seen, &mut work, &mut edges);
-        walk_edges(view, cancel, from, Path::Cancel, &mut seen, &mut work, &mut edges);
+        walk_edges(view, resume, from, Path::Step(&point_at), &mut seen, &mut work, &mut edges)?;
+        walk_edges(view, cancel, from, Path::Cancel, &mut seen, &mut work, &mut edges)
     };
-    visit(None, 0, shape.unresumed.0);
+    visit(None, 0, shape.unresumed.0)?;
     for s in suspends {
-        visit(point_at[idx_u32(s.block)], s.resume, s.cancel);
+        visit(point_at[idx_u32(s.block)], s.resume, s.cancel)?;
     }
 
     edges.sort_unstable();
     edges.dedup();
-    edges
+    Ok(edges)
 }
 
 #[derive(Clone, Copy)]
@@ -870,7 +870,7 @@ fn walk_edges<S: Allocator, A: Allocator>(
     seen: &mut [bool],
     work: &mut Vec<u32, S>,
     edges: &mut Vec<MachineEdge, A>,
-) {
+) -> Result<(), CoroutineError> {
     // All roots and successors have already passed verification. Keep the visited
     // blocks in the queue so reset work is proportional to this state's walk.
     seen[idx_u32(start_block)] = true;
@@ -904,13 +904,14 @@ fn walk_edges<S: Allocator, A: Allocator>(
                     seen[to.index()] = true;
                     work.push(to.0);
                 }
-            });
+            })?;
         }
     }
     for &block in work.iter() {
         seen[idx_u32(block)] = false;
     }
     work.clear();
+    Ok(())
 }
 
 #[cfg(test)]

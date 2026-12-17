@@ -124,10 +124,8 @@ fn awaits_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let (func, shape) = awaits_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, shape, plant, TestHeap).map_err(|e| match e {
-        CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
-    })?;
+    let split = split_planted(view, shape, plant, TestHeap)
+        .map_err(|e| split_error(e, view))?;
     agree(view, shape, &split, upvars)
 }
 

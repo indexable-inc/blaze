@@ -1094,7 +1094,12 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let row = self.tables.slots.len() as u32;
         self.tables.slots.push(rec);
         let sink_slot = self.sink.push_slot(rec);
-        debug_assert_eq!(sink_slot.0, row, "LirSink::push_slot must assign sequential SlotIds");
+        if sink_slot.0 != row {
+            self.fail(BuildError::Verify(VerifyError {
+                at: verify::At::Row { table: "slots", row },
+                rule: "LirSink::push_slot must assign sequential SlotIds",
+            }));
+        }
         SlotId(row)
     }
 
@@ -1219,7 +1224,12 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         self.places.push(NONE);
         self.named.push(0);
         let sink_block = self.sink.create_block(kind);
-        debug_assert_eq!(sink_block, block, "LirSink::create_block must assign sequential Blocks");
+        if sink_block != block {
+            self.fail(BuildError::Verify(VerifyError {
+                at: verify::At::Block(block.0),
+                rule: "LirSink::create_block must assign sequential Blocks",
+            }));
+        }
         block
     }
 

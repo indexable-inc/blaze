@@ -1286,8 +1286,12 @@ impl<'a> Values<'a> {
         self.0.is_empty()
     }
 
+    pub fn try_get(&self, at: usize) -> Option<Value> {
+        self.0.get(at).copied().map(Value)
+    }
+
     pub fn get(&self, at: usize) -> Value {
-        Value(self.0[at])
+        self.try_get(at).unwrap_or(Value(crate::func::NONE))
     }
 
     pub fn iter(self) -> impl ExactSizeIterator<Item = Value> + 'a {
@@ -1318,17 +1322,19 @@ impl<'a> Iterator for Cases<'a> {
             return None;
         }
         self.left -= 1;
-        let (value, rest) = self.words.split_at(self.width);
-        let block = Block(rest[0]);
-        let n = rest[1] as usize;
-        let args = Values(&rest[2..2 + n]);
-        self.words = &rest[2 + n..];
-        Some((value, Target { block, args }))
+        let (value, rest) = self.words.split_at_checked(self.width)?;
+        let (&block, rest) = rest.split_first()?;
+        let (&n, rest) = rest.split_first()?;
+        let (args, rest) = rest.split_at_checked(n as usize)?;
+        self.words = rest;
+        Some((value, Target { block: Block(block), args: Values(args) }))
     }
 }
 
-/// An instruction's operands, read in order. Each read panics past the payload, which a built
-/// or read function's never is: the verifier's structure check holds every payload in bounds.
+/// An instruction's operands, read in layout order after [verification](crate::verify::structure).
+/// For raw payloads use [walk] to check lengths. Exhausted cursors yield [crate::func::NONE]
+/// or empty lists. The infallible enum accessors are only for the corresponding verified
+/// operation, whose tag [View::checked_op] also checks. Use the fallible variants for raw tags.
 #[derive(Clone, Copy, Debug)]
 pub struct Operands<'a> {
     words: &'a [u32],
@@ -1342,13 +1348,15 @@ impl<'a> Operands<'a> {
         Self { words, at: 0, tys, ty }
     }
 
-    pub(crate) fn of(view: View<'a>, inst: usize) -> Operands<'a> {
-        let words: &'a [u32] = match view.op(inst).info().layout {
+    pub(crate) fn try_of(view: View<'a>, inst: usize) -> Option<Self> {
+        let op = view.checked_op(inst)?;
+        let data = view.data.get(inst)?;
+        let words: &'a [u32] = match op.info().layout {
             Layout::None => &[],
-            Layout::Data(_) => core::slice::from_ref(&view.data[inst]),
-            Layout::Extra(_) => &view.extra[view.data[inst] as usize..],
+            Layout::Data(_) => core::slice::from_ref(data),
+            Layout::Extra(_) => view.extra.get(*data as usize..)?,
         };
-        Self::from_words(words, view.tys, Ty(view.tys[inst]))
+        Some(Self::from_words(words, view.tys, Ty(*view.tys.get(inst)?)))
     }
 
     /// How many words have been read.
@@ -1356,104 +1364,213 @@ impl<'a> Operands<'a> {
         self.at
     }
 
-    pub fn word(&mut self) -> u32 {
-        let word = self.words[self.at];
+    pub fn try_word(&mut self) -> Option<u32> {
+        let word = *self.words.get(self.at)?;
         self.at += 1;
-        word
+        Some(word)
+    }
+
+    pub fn word(&mut self) -> u32 {
+        self.try_word().unwrap_or(crate::func::NONE)
+    }
+
+    fn try_take_words(&mut self, n: usize) -> Option<&'a [u32]> {
+        let list = self.words.get(self.at..)?.get(..n)?;
+        self.at += n;
+        Some(list)
+    }
+
+    fn try_list(&mut self) -> Option<&'a [u32]> {
+        let n = self.try_word()? as usize;
+        self.try_take_words(n)
     }
 
     fn list(&mut self) -> &'a [u32] {
-        let n = self.word() as usize;
-        let list = &self.words[self.at..self.at + n];
-        self.at += n;
-        list
+        self.try_list().unwrap_or_else(|| {
+            self.at = self.words.len();
+            &[]
+        })
+    }
+
+    pub fn try_value(&mut self) -> Option<Value> {
+        let value = Value(self.try_word()?);
+        self.tys.get(value.index())?;
+        Some(value)
     }
 
     pub fn value(&mut self) -> Value {
         Value(self.word())
     }
 
+    pub fn try_imm(&mut self) -> Option<u32> {
+        self.try_word()
+    }
+
     pub fn imm(&mut self) -> u32 {
         self.word()
+    }
+
+    pub fn try_offset(&mut self) -> Option<i32> {
+        Some(self.try_word()? as i32)
     }
 
     pub fn offset(&mut self) -> i32 {
         self.word() as i32
     }
 
+    pub fn try_int_cond(&mut self) -> Option<IntCond> {
+        IntCond::from_word(self.try_word()?)
+    }
+
     pub fn int_cond(&mut self) -> IntCond {
-        IntCond::from_word(self.word()).expect("a condition of a checked function")
+        self.try_int_cond().unwrap_or(IntCond::Eq)
+    }
+
+    pub fn try_float_cond(&mut self) -> Option<FloatCond> {
+        FloatCond::from_word(self.try_word()?)
     }
 
     pub fn float_cond(&mut self) -> FloatCond {
-        FloatCond::from_word(self.word()).expect("a condition of a checked function")
+        self.try_float_cond().unwrap_or(FloatCond::False)
+    }
+
+    pub fn try_rmw(&mut self) -> Option<AtomicRmw> {
+        AtomicRmw::from_word(self.try_word()?)
     }
 
     pub fn rmw(&mut self) -> AtomicRmw {
-        AtomicRmw::from_word(self.word()).expect("an operation of a checked function")
+        self.try_rmw().unwrap_or(AtomicRmw::Xchg)
+    }
+
+    pub fn try_reference(&mut self) -> Option<RefId> {
+        Some(RefId(self.try_word()?))
     }
 
     pub fn reference(&mut self) -> RefId {
         RefId(self.word())
     }
 
+    pub fn try_sig(&mut self) -> Option<SigId> {
+        Some(SigId(self.try_word()?))
+    }
+
     pub fn sig(&mut self) -> SigId {
         SigId(self.word())
+    }
+
+    pub fn try_slot(&mut self) -> Option<SlotId> {
+        Some(SlotId(self.try_word()?))
     }
 
     pub fn slot(&mut self) -> SlotId {
         SlotId(self.word())
     }
 
+    pub fn try_intrinsic(&mut self) -> Option<IntrinsicId> {
+        Some(IntrinsicId(self.try_word()?))
+    }
+
     pub fn intrinsic(&mut self) -> IntrinsicId {
         IntrinsicId(self.word())
+    }
+
+    pub fn try_asm(&mut self) -> Option<AsmId> {
+        Some(AsmId(self.try_word()?))
     }
 
     pub fn asm(&mut self) -> AsmId {
         AsmId(self.word())
     }
 
+    pub fn try_block(&mut self) -> Option<Block> {
+        Some(Block(self.try_word()?))
+    }
+
     pub fn block(&mut self) -> Block {
         Block(self.word())
     }
 
+    /// Check the encoded span. The caller checks the destination against its CFG.
+    pub fn try_target(&mut self) -> Option<Target<'a>> {
+        Some(Target { block: self.try_block()?, args: self.try_values()? })
+    }
+
     pub fn target(&mut self) -> Target<'a> {
         let block = self.block();
-        Target { block, args: Values(self.list()) }
+        Target { block, args: self.values() }
+    }
+
+    pub fn try_values(&mut self) -> Option<Values<'a>> {
+        let values = Values(self.try_list()?);
+        values.iter().all(|v| v.index() < self.tys.len()).then_some(values)
     }
 
     pub fn values(&mut self) -> Values<'a> {
         Values(self.list())
     }
 
+    pub fn try_blocks(&mut self) -> Option<&'a [u32]> {
+        self.try_list()
+    }
+
     pub fn blocks(&mut self) -> &'a [u32] {
         self.list()
+    }
+
+    pub fn try_mask(&mut self) -> Option<&'a [u32]> {
+        self.try_list()
     }
 
     pub fn mask(&mut self) -> &'a [u32] {
         self.list()
     }
 
+    pub fn try_constant(&mut self) -> Option<&'a [u32]> {
+        let n = self.ty.const_words() as usize;
+        if n == 0 {
+            return None;
+        }
+        self.try_take_words(n)
+    }
+
     /// A constant of the instruction's result type, its words little-endian.
     pub fn constant(&mut self) -> &'a [u32] {
-        let n = self.ty.const_words() as usize;
-        let words = &self.words[self.at..self.at + n];
-        self.at += n;
-        words
+        self.try_constant().unwrap_or_else(|| {
+            self.at = self.words.len();
+            &[]
+        })
+    }
+
+    fn read_cases(&mut self, scrutinee: Value, check_values: bool) -> Option<Cases<'a>> {
+        let ty = Ty(*self.tys.get(scrutinee.index())?);
+        let width = ty.const_words() as usize;
+        if check_values && (width == 0 || !ty.is_int() || !ty.is_scalar()) {
+            return None;
+        }
+        let left = self.try_word()?;
+        let words = self.words.get(self.at..)?;
+        let mut cursor = Cases { words, width, left };
+        while cursor.left != 0 {
+            let (_, target) = cursor.next()?;
+            if check_values && target.args.iter().any(|v| v.index() >= self.tys.len()) {
+                return None;
+            }
+        }
+        let used = words.len() - cursor.words.len();
+        Some(Cases { words: self.try_take_words(used)?, width, left })
+    }
+
+    /// Check all declared cases and argument IDs before returning an iterator.
+    pub fn try_cases(&mut self, scrutinee: Value) -> Option<Cases<'a>> {
+        self.read_cases(scrutinee, true)
     }
 
     /// A `switch`'s cases, of the scrutinee `scrutinee` (its first operand).
     pub fn cases(&mut self, scrutinee: Value) -> Cases<'a> {
-        let width = Ty(self.tys[scrutinee.index()]).const_words() as usize;
-        let left = self.word();
-        let start = self.at;
-        for _ in 0..left {
-            self.at += width;
-            self.at += 1;
-            let n = self.word() as usize;
-            self.at += n;
-        }
-        Cases { words: &self.words[start..self.at], width, left }
+        self.read_cases(scrutinee, false).unwrap_or_else(|| {
+            self.at = self.words.len();
+            Cases { words: &[], width: 0, left: 0 }
+        })
     }
 }
 
@@ -1707,6 +1824,20 @@ fn rewrite_target<S: RewriteSink>(words: &[u32], at: usize, sink: &mut S) -> Res
 #[cfg(test)]
 mod tests {
     use super::{INFOS, Layout, Op, is_pure_target_intrinsic};
+
+    #[test]
+    fn checked_operands_distinguish_empty_lists_from_truncation() {
+        use super::{Operands, Ty, Value};
+        let tys = [Ty::I32.0];
+        let mut empty = Operands::from_words(&[0, 0, 0], &tys, Ty::NONE);
+        assert_eq!(empty.try_target().map(|t| t.args.len()), Some(0));
+        assert_eq!(empty.try_cases(Value(0)).map(|cases| cases.count()), Some(0));
+        assert_eq!(empty.try_word(), None);
+        let mut short = Operands::from_words(&[0, 1], &tys, Ty::NONE);
+        assert!(short.try_target().is_none());
+        let mut cases = Operands::from_words(&[2, 7, 0, 0, 8, 0, 1], &tys, Ty::NONE);
+        assert!(cases.try_cases(Value(0)).is_none());
+    }
 
     #[test]
     fn register_intrinsics_accept_only_known_overloads() {

@@ -98,14 +98,14 @@ pub fn split_in<A: Allocator + Clone>(
 /// cancel target reaches a read of the slot before any full-slot overwrite or `slot_dead`.
 /// Thus a non-dropping loop local written and read only before `.await` — and overwritten on
 /// the next iteration after resume — is not falsely treated as live across the suspension.
-pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
+pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result<Vec<bool, A>, CoroutineError> {
     let view = &body.view;
     let blocks = view.blocks();
     let slots = view.slots.len();
     let held = |b: usize| body.in_poll[b] || body.in_drop[b];
     let mut out = filled(slots, false, alloc);
     if slots == 0 || body.suspends.is_empty() {
-        return out;
+        return Ok(out);
     }
     // An address that leaves its slot's own loads and stores anywhere in the body (stored to
     // memory, passed to a call, made into a derived pointer) may be read after a suspension
@@ -284,9 +284,9 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                 queued[ti] = true;
                 work.push(to);
             }
-        });
+        })?;
     }
-    out
+    Ok(out)
 }
 
 /// The kept slots in a laid state, per slot its offset (`NONE`: not kept), and the LIR conflict
@@ -350,7 +350,7 @@ pub(super) fn kept_by_name<A: Allocator + Copy>(
             }
         }
     }
-    let reached = reached_after(body, alloc);
+    let reached = reached_after(body, alloc)?;
     for i in 0..slots {
         if lir_kept[i] && at[i] == NONE && reached[i] {
             return Err(CoroutineError::UnnamedAcrossSuspend { slot: i as u32 });

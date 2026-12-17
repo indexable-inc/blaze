@@ -7256,7 +7256,8 @@ mod tests {
         ] {
             let acc_ty = match form {
                 CountForm::AddSelectI32Acc => Ty::I32,
-                _ => Ty::I64,
+                CountForm::AddSelect10 | CountForm::AddSelect01 | CountForm::AddZext
+                | CountForm::SubSext | CountForm::SubSelectNeg1 => Ty::I64,
             };
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(
@@ -7599,7 +7600,7 @@ mod tests {
         ] {
             let vals: &[u64; 300] = match form {
                 Pop64Form::DirectAllOnesHeaderBody => &all_ones64,
-                _ => &data64,
+                Pop64Form::TruncZextHeaderBody | Pop64Form::AndMaskSingleBlockRotated => &data64,
             };
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);

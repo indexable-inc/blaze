@@ -5,7 +5,10 @@ use core::ops::Range;
 
 use blaze_own::Vec;
 
-use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, RefRec, SigRec, SlotRec};
+use crate::func::{
+    AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, FnAttrs, Head, IntrinsicRec,
+    LirTablesView, NONE, ParamRec, RefRec, SigRec, SlotRec,
+};
 
 use super::{
     At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Field, Flags, Layout, MemoryFact, Op, Operands,
@@ -52,7 +55,12 @@ pub struct StreamVerifier<A: Allocator + Copy> {
     checked_sig_params: Vec<ParamRec, A>,
     checked_compounds: Vec<CompoundRec, A>,
     checked_compound_tys: Vec<u16, A>,
-    own_sig: Option<SigRec>,
+    checked_intrinsics: Vec<IntrinsicRec, A>,
+    checked_names: Vec<u8, A>,
+    checked_asms: Vec<AsmRec, A>,
+    checked_asm_operands: Vec<AsmOperandRec, A>,
+    checked_asm_pieces: Vec<AsmPieceRec, A>,
+    checked_asm_text: Vec<u8, A>,
     head: Option<Head>,
     params_open: bool,
     ended: bool,
@@ -76,7 +84,12 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             checked_sig_params: Vec::new_in(alloc),
             checked_compounds: Vec::new_in(alloc),
             checked_compound_tys: Vec::new_in(alloc),
-            own_sig: None,
+            checked_intrinsics: Vec::new_in(alloc),
+            checked_names: Vec::new_in(alloc),
+            checked_asms: Vec::new_in(alloc),
+            checked_asm_operands: Vec::new_in(alloc),
+            checked_asm_pieces: Vec::new_in(alloc),
+            checked_asm_text: Vec::new_in(alloc),
             head: None,
             params_open: false,
             ended: false,
@@ -133,12 +146,24 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if !tables.refs.starts_with(self.checked_refs.as_slice()) {
             return Err("reference table changed after entry");
         }
+        if !tables.intrinsics.starts_with(self.checked_intrinsics.as_slice())
+            || !tables.names.starts_with(self.checked_names.as_slice())
+        {
+            return Err("intrinsic tables changed after entry");
+        }
+        if !tables.asms.starts_with(self.checked_asms.as_slice())
+            || !tables.asm_operands.starts_with(self.checked_asm_operands.as_slice())
+            || !tables.asm_pieces.starts_with(self.checked_asm_pieces.as_slice())
+            || !tables.asm_text.starts_with(self.checked_asm_text.as_slice())
+        {
+            return Err("assembly tables changed after entry");
+        }
         if !tables.sigs.starts_with(self.checked_sigs.as_slice())
             || !tables.sig_params.starts_with(self.checked_sig_params.as_slice())
             || !tables.compounds.starts_with(self.checked_compounds.as_slice())
             || !tables.compound_tys.starts_with(self.checked_compound_tys.as_slice())
         {
-            return Err("signature tables changed after entry");
+            return Err(SIG_CHANGED);
         }
         Ok(())
     }
@@ -147,36 +172,32 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         &mut self,
         tables: &LirTablesView<'_>,
     ) -> core::result::Result<(), &'static str> {
-        if tables.slots.len() < self.checked_slots.len() {
-            return Err("slot table changed after entry");
-        }
-        if tables.refs.len() < self.checked_refs.len() {
-            return Err("reference table changed after entry");
-        }
-        if tables.sigs.len() < self.checked_sigs.len()
-            || tables.sig_params.len() < self.checked_sig_params.len()
-            || tables.compounds.len() < self.checked_compounds.len()
-            || tables.compound_tys.len() < self.checked_compound_tys.len()
-        {
-            return Err("signature tables changed after entry");
-        }
-        if let Some(expected_own) = self.own_sig {
-            if tables.sigs.get(tables.head.sig as usize).copied() != Some(expected_own) {
-                return Err("signature tables changed after entry");
+        record_suffix(&mut self.checked_slots, tables.slots, "slot table changed after entry")?;
+        record_suffix(&mut self.checked_refs, tables.refs, "reference table changed after entry")?;
+        record_suffix(&mut self.checked_intrinsics, tables.intrinsics, "intrinsic table shrank")?;
+        record_suffix(&mut self.checked_names, tables.names, "intrinsic names shrank")?;
+        record_suffix(&mut self.checked_asms, tables.asms, "asm table shrank")?;
+        record_suffix(&mut self.checked_asm_operands, tables.asm_operands, "asm operands shrank")?;
+        record_suffix(&mut self.checked_asm_pieces, tables.asm_pieces, "asm pieces shrank")?;
+        record_suffix(&mut self.checked_asm_text, tables.asm_text, "asm text shrank")?;
+        let sigs = self.checked_sigs.len();
+        let compounds = self.checked_compounds.len();
+        record_suffix(&mut self.checked_sigs, tables.sigs, SIG_CHANGED)?;
+        record_suffix(&mut self.checked_sig_params, tables.sig_params, SIG_CHANGED)?;
+        record_suffix(&mut self.checked_compounds, tables.compounds, SIG_CHANGED)?;
+        record_suffix(&mut self.checked_compound_tys, tables.compound_tys, SIG_CHANGED)?;
+        // Unlike whole-function verification, type checking runs before canonical()
+        // checks the final tables. Prove each appended range once before borrowing it.
+        for sig in &tables.sigs[sigs..] {
+            if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {
+                return Err("a signature's parameters past `sig_params`");
             }
         }
-        let slots = self.checked_slots.len();
-        self.checked_slots.extend_from_slice(&tables.slots[slots..]);
-        let refs = self.checked_refs.len();
-        self.checked_refs.extend_from_slice(&tables.refs[refs..]);
-        let sigs = self.checked_sigs.len();
-        let params = self.checked_sig_params.len();
-        let compounds = self.checked_compounds.len();
-        let compound_tys = self.checked_compound_tys.len();
-        self.checked_sigs.extend_from_slice(&tables.sigs[sigs..]);
-        self.checked_sig_params.extend_from_slice(&tables.sig_params[params..]);
-        self.checked_compounds.extend_from_slice(&tables.compounds[compounds..]);
-        self.checked_compound_tys.extend_from_slice(&tables.compound_tys[compound_tys..]);
+        for rec in &tables.compounds[compounds..] {
+            if !within(rec.first, rec.len, tables.compound_tys.len()) {
+                return Err("a compound's members past `compound_tys`");
+            }
+        }
         Ok(())
     }
 
@@ -204,11 +225,14 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             if tables.head.attrs & !FnAttrs::ALL != 0 {
                 return Err(func("function attributes past the known ones"));
             }
-            let own = check_native_signature(tables)?;
+            check_native_signature(tables)?;
             self.head = Some(tables.head);
-            self.own_sig = Some(own);
         } else if self.head != Some(tables.head) {
             return Err(func("function metadata changed after entry"));
+        } else if tables.sigs.get(tables.head.sig as usize)
+            != self.checked_sigs.get(tables.head.sig as usize)
+        {
+            return Err(func(SIG_CHANGED));
         }
         facts.first_value = first;
         let edge_start = self.successors.len();
@@ -296,7 +320,20 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
 
         let mut view = tables.with_ops(&[], &[], &self.tys, &[], &[], &[], &[], &[], &[]);
         view.slots = &self.checked_slots;
+        view.refs = &self.checked_refs;
+        view.sigs = &self.checked_sigs;
+        view.sig_params = &self.checked_sig_params;
+        view.compounds = &self.checked_compounds;
+        view.compound_tys = &self.checked_compound_tys;
+        view.intrinsics = &self.checked_intrinsics;
+        view.names = &self.checked_names;
+        view.asms = &self.checked_asms;
+        view.asm_operands = &self.checked_asm_operands;
+        view.asm_pieces = &self.checked_asm_pieces;
+        view.asm_text = &self.checked_asm_text;
+        check_signature_use(&view, tables, view.head.sig)?;
         check_ty(&view, ty)?;
+        check_compound_use(&view, tables, ty)?;
         check_op_result(op, flags, ty)?;
         if !optional(attrs, view.mem_attrs.len()) {
             return Err("an `attrs` word past `mem_attrs`");
@@ -312,14 +349,38 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         let cross_uses = &mut self.cross_block_uses;
         let mut visit = |word| {
             index(&view, word, self.tys.len(), self.blocks.len())?;
+            if let Word::Of(Field::Sig, row) = word {
+                check_signature_use(&view, tables, row)?;
+            }
+            if let Word::Of(Field::Intrinsic, row) = word {
+                let rec = &view.intrinsics[row as usize];
+                if tables.intrinsics.get(row as usize) != Some(rec) {
+                    return Err("intrinsic tables changed after entry");
+                }
+                check_span(view.names, tables.names, rec.name_first, rec.name_len)
+                    .ok_or("intrinsic name changed or past `names`")?;
+                if rec.sig as usize >= view.sigs.len() {
+                    return Err("an intrinsic's signature past `sigs`");
+                }
+                check_signature_use(&view, tables, rec.sig)?;
+            }
+            if let Word::Of(Field::Asm, row) = word {
+                check_asm_use(&view, tables, row)?;
+            }
+            if let Word::Of(Field::Slot, row) = word {
+                if tables.slots.get(row as usize) != view.slots.get(row as usize) {
+                    return Err("slot table changed after entry");
+                }
+            }
             // Compare each referenced row at use as well as the whole prefix at finish.
             // Otherwise a temporary change restored after a call could evade the check.
             if let Word::Of(Field::Ref, row) = word {
-                if view.refs[row as usize] != self.checked_refs[row as usize] {
+                if tables.refs.get(row as usize) != view.refs.get(row as usize) {
                     return Err("reference table changed after entry");
                 }
             }
             if let Word::Value(value) = word {
+                check_compound_use(&view, tables, Ty(self.tys[value as usize]))?;
                 if self.tys[value as usize] == Ty::NONE.0 {
                     return Err("a use of an instruction that makes no value");
                 }
@@ -401,6 +462,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                     result = Err("an edge to the entry block, which has no predecessors");
                     return;
                 }
+                if self.successors.len() >= u32::MAX as usize {
+                    result = Err("more control-flow edges than a u32 counts");
+                    return;
+                }
                 target.predecessor_count += 1;
                 self.successors.push(edge.to.0);
                 match edge.kind {
@@ -465,7 +530,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             return Err(func("function metadata changed after entry"));
         }
         self.check_table_prefixes(tables).map_err(func)?;
-        let _ = check_native_signature(tables)?;
+        check_native_signature(tables)?;
         let view: View<'_> = tables.with_ops(&[], &[], &self.tys, &[], &[], &[], &[], &[], &[]);
         structure_tables(&view)?;
         structure_debug(&view)?;
@@ -517,7 +582,99 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
     }
 }
 
-fn check_native_signature(tables: &LirTablesView<'_>) -> Result<SigRec> {
+fn record_suffix<T: Copy, A: Allocator + Copy>(
+    saved: &mut Vec<T, A>,
+    live: &[T],
+    rule: &'static str,
+) -> core::result::Result<(), &'static str> {
+    let suffix = live.get(saved.len()..).ok_or(rule)?;
+    saved.extend_from_slice(suffix);
+    Ok(())
+}
+
+// Use the saved row for the bounds. A temporary edit must never redirect a read.
+fn check_span<'a, T: PartialEq>(
+    saved: &'a [T],
+    live: &[T],
+    first: u32,
+    len: u32,
+) -> Option<&'a [T]> {
+    let range = first as usize..(first as usize).checked_add(len as usize)?;
+    let expected = saved.get(range.clone())?;
+    (live.get(range)? == expected).then_some(expected)
+}
+
+const SIG_CHANGED: &str = "signature tables changed after entry";
+
+fn check_compound_use(
+    saved: &View<'_>,
+    live: &LirTablesView<'_>,
+    ty: Ty,
+) -> core::result::Result<(), &'static str> {
+    if let Some(row) = ty.compound_row() {
+        let rec = saved.compounds.get(row as usize).ok_or("a compound type past `compounds`")?;
+        if live.compounds.get(row as usize) != Some(rec) {
+            return Err(SIG_CHANGED);
+        }
+        check_span(saved.compound_tys, live.compound_tys, rec.first, rec.len).ok_or(SIG_CHANGED)?;
+    }
+    Ok(())
+}
+
+fn check_signature_use(
+    saved: &View<'_>,
+    live: &LirTablesView<'_>,
+    row: u32,
+) -> core::result::Result<(), &'static str> {
+    let rec = saved.sigs.get(row as usize).ok_or("a signature past `sigs`")?;
+    if live.sigs.get(row as usize) != Some(rec) {
+        return Err(SIG_CHANGED);
+    }
+    let count = u32::from(rec.params) + u32::from(rec.rets);
+    let params = check_span(saved.sig_params, live.sig_params, rec.first, count).ok_or(SIG_CHANGED)?;
+    for param in params {
+        check_compound_use(saved, live, Ty(param.ty))?;
+    }
+    Ok(())
+}
+
+fn check_asm_use(
+    saved: &View<'_>,
+    live: &LirTablesView<'_>,
+    row: u32,
+) -> core::result::Result<(), &'static str> {
+    let rec = saved.asms.get(row as usize).ok_or("an asm block past `asms`")?;
+    if live.asms.get(row as usize) != Some(rec) {
+        return Err("assembly tables changed after entry");
+    }
+    let text = |first, len| {
+        check_span(saved.asm_text, live.asm_text, first, len)
+            .ok_or("assembly text changed or past `asm_text`")
+    };
+    text(rec.clobbers_first, rec.clobbers_len)?;
+    let pieces = check_span(saved.asm_pieces, live.asm_pieces, rec.pieces_first, rec.pieces_len)
+        .ok_or("assembly pieces changed or past `asm_pieces`")?;
+    for piece in pieces {
+        if piece.kind == AsmPieceRec::TEXT {
+            text(piece.a, piece.b)?;
+        }
+    }
+    let operands = check_span(
+        saved.asm_operands, live.asm_operands, rec.operands_first, rec.operands_len,
+    ).ok_or("assembly operands changed or past `asm_operands`")?;
+    for operand in operands {
+        text(operand.reg_first, operand.reg_len)?;
+        if AsmOperandKind::from_byte(operand.kind) == Some(AsmOperandKind::Sym) {
+            let sym = saved.refs.get(operand.aux as usize).ok_or("a `sym` operand naming no reference")?;
+            if live.refs.get(operand.aux as usize) != Some(sym) {
+                return Err("reference table changed after entry");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_native_signature(tables: &LirTablesView<'_>) -> Result {
     let sig = tables
         .sigs
         .get(tables.head.sig as usize)
@@ -529,7 +686,7 @@ fn check_native_signature(tables: &LirTablesView<'_>) -> Result<SigRec> {
     if Conv::from_byte(sig.conv).is_none_or(Conv::is_gpu) {
         return Err(func("a streaming signature outside native conventions"));
     }
-    Ok(sig)
+    Ok(())
 }
 
 fn require_no_arguments(
@@ -645,6 +802,78 @@ mod tests {
                 verifier.finish(&tables.view()).unwrap_err().rule,
                 "reference table changed after entry",
             );
+        }
+    }
+
+    #[test]
+    fn stream_rejects_temporary_callee_edits() {
+        for edit_row in [false, true] {
+            let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C as u8, params: 1, ..SigRec::default() });
+            tables.sig_params.push(ParamRec { ty: Ty::I32.0, ..ParamRec::default() });
+            tables.refs.push(RefRec { place: 0, kind: RefKind::Func as u32 });
+            let mut verifier = StreamVerifier::new(Global);
+            let entry = verifier.create_block(BlockKind::Normal);
+            verifier.begin_block(entry, &tables.view());
+            verifier.push_op(Value(0), Op::Iconst, Flags::NONE, Ty::I32, 1, &[], 0, 0, &tables.view());
+            if edit_row {
+                tables.sigs[1].params = 0;
+            } else {
+                tables.sig_params[0].ty = Ty::I64.0;
+            }
+            verifier.push_op(
+                Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 1, 1, 0], 0, 0, &tables.view(),
+            );
+            tables.sigs[1].params = 1;
+            tables.sig_params[0].ty = Ty::I32.0;
+            assert_eq!(verifier.finish(&tables.view()).unwrap_err().rule, SIG_CHANGED);
+        }
+    }
+
+    #[test]
+    fn stream_checks_intrinsics_and_asm_at_use_and_finish() {
+        for intrinsic in [false, true] {
+            for temporary in [false, true] {
+                let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+                tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+                tables.intrinsics.push(IntrinsicRec { name_len: 1, ..IntrinsicRec::default() });
+                tables.names.push(b'x');
+                tables.asms.push(AsmRec { operands_len: 1, ..AsmRec::default() });
+                tables.asm_operands.push(AsmOperandRec {
+                    kind: AsmOperandKind::Out as u8, ..AsmOperandRec::default()
+                });
+                let mut verifier = StreamVerifier::new(Global);
+                let entry = verifier.create_block(BlockKind::Normal);
+                verifier.begin_block(entry, &tables.view());
+                let (op, ty) = if intrinsic {
+                    (Op::TargetIntrinsic, Ty::NONE)
+                } else {
+                    (Op::Asm, Ty::I32)
+                };
+                let change = |tables: &mut LirTables<Global>| {
+                    if intrinsic {
+                        tables.intrinsics[0].name_len = 0;
+                    } else {
+                        tables.asm_operands[0].kind = AsmOperandKind::LateOut as u8;
+                    }
+                };
+                if temporary {
+                    change(&mut tables);
+                }
+                verifier.push_op(Value(0), op, Flags::NONE, ty, 0, &[0, 0], 0, 0, &tables.view());
+                assert_eq!(verifier.is_valid(), !temporary);
+                tables.intrinsics[0].name_len = 1;
+                tables.asm_operands[0].kind = AsmOperandKind::Out as u8;
+                verifier.push_op(
+                    Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view(),
+                );
+                if !temporary {
+                    change(&mut tables);
+                }
+                let rule = verifier.finish(&tables.view()).unwrap_err().rule;
+                assert!(rule.starts_with(if intrinsic { "intrinsic" } else { "assembly" }));
+            }
         }
     }
 

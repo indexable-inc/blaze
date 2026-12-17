@@ -331,8 +331,13 @@ impl<A: Allocator + Clone> Run<'_, A> {
         if size == 0 {
             return Ok(Ok(0..0));
         }
-        let first = alloc.start + offset as usize;
-        Ok(Ok(first..first + size as usize))
+        // All bulk operations, including copy_within, consume this checked span.
+        let first = alloc.start.checked_add(offset as usize)
+            .ok_or_else(|| self.refuse(inst, "an access offset beyond host address space"))?;
+        let end = first.checked_add(size as usize)
+            .filter(|&end| end <= self.memory.bytes.len())
+            .ok_or_else(|| self.refuse(inst, "an access beyond the evaluator's backing store"))?;
+        Ok(Ok(first..end))
     }
 
     /// The bytes of a load or store of `ty`: a scalar of whole bytes.

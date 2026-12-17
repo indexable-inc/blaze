@@ -54,11 +54,8 @@ impl<const N: usize> SmallStr<N> {
         self.buf.split_at(self.len as usize).0
     }
 
-    const fn as_str(&self) -> &str {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => s,
-            Err(_) => panic!("invalid UTF-8 in validated rewrite rule"),
-        }
+    fn as_str(&self) -> Result<&str, fmt::Error> {
+        core::str::from_utf8(self.as_bytes()).map_err(|_| fmt::Error)
     }
 
     const fn is_empty(&self) -> bool {
@@ -68,14 +65,22 @@ impl<const N: usize> SmallStr<N> {
 
 impl<const N: usize> fmt::Display for SmallStr<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.as_str()?)
     }
 }
 
 impl<const N: usize> fmt::Debug for SmallStr<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
+        fmt::Debug::fmt(self.as_str()?, f)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Arity {
+    Unary = 1,
+    Binary = 2,
+    Ternary = 3,
 }
 
 /// Pure scalar integer/bitwise/select operations supported in declarative E-Graph rules.
@@ -198,13 +203,13 @@ impl AirOpKind {
         }
     }
 
-    const fn arity(self) -> u8 {
+    const fn arity(self) -> Arity {
         match self {
-            Self::Neg | Self::Not | Self::Clz | Self::Ctz | Self::Popcnt | Self::Bswap | Self::Bitrev => 1,
-            Self::Select => 3,
+            Self::Neg | Self::Not | Self::Clz | Self::Ctz | Self::Popcnt | Self::Bswap | Self::Bitrev => Arity::Unary,
+            Self::Select => Arity::Ternary,
             Self::Add | Self::Sub | Self::Mul | Self::Udiv | Self::Sdiv | Self::Urem | Self::Srem
             | Self::And | Self::Or | Self::Xor | Self::Shl | Self::Lshr | Self::Ashr
-            | Self::Rotl | Self::Rotr | Self::Umin | Self::Umax | Self::Smin | Self::Smax => 2,
+            | Self::Rotl | Self::Rotr | Self::Umin | Self::Umax | Self::Smin | Self::Smax => Arity::Binary,
         }
     }
 
@@ -430,7 +435,7 @@ impl ConstFoldOp {
             Self::Or => ua | ub,
             Self::Xor => ua ^ ub,
             Self::Dec => ua.wrapping_sub(1),
-            Self::Ctz => crate::arith::unary(Op::Ctz, ua, width),
+            Self::Ctz => u128::from(ua.trailing_zeros().min(width)),
             Self::Neg => ua.wrapping_neg(),
             Self::Not => !ua,
         };
@@ -455,7 +460,7 @@ enum PatNode {
     /// Width-polymorphic all-ones literal (`-1`, i.e. `width_mask(width)`).
     LitAllOnes,
     /// Operation node referencing `arity` (`1..=3`) child indices in `args`.
-    Op { op: AirOpKind, args: [PatIdx; 3], arity: u8 },
+    Op { op: AirOpKind, args: [PatIdx; 3], arity: Arity },
     /// RHS-only constant fold over matched LHS constant slots.
     ConstFold { op: ConstFoldOp, lhs_slot: u8, rhs_slot: u8 },
 }
@@ -663,33 +668,43 @@ impl fmt::Display for RuleParseError {
 }
 
 /// Compile-time parsed and zero-TCB verified shipped rule table (`rules.blzrules`).
-pub(super) const SHIPPED_RULES: RuleTable =
-    parse_rules_const(include_str!("rules.blzrules"), AdmissionPolicy::ZeroTcbLeanDefault);
+pub(super) const SHIPPED_RULES: RuleTable = {
+    let mut table = RuleTable::empty();
+    let result = parse_rules_into(include_str!("rules.blzrules"), AdmissionPolicy::ZeroTcbLeanDefault, &mut table);
+    assert!(
+        !matches!(result, Err(RuleParseError::UnverifiedRuleRejected { .. })),
+        "rules.blzrules contains a rule without zero-TCB proof certification"
+    );
+    assert!(
+        !matches!(result, Err(RuleParseError::UnsoundTrappingRhs { .. })),
+        "rules.blzrules contains a rule introducing a trapping RHS operation"
+    );
+    assert!(
+        !matches!(result, Err(RuleParseError::UnboundRhsVar { .. })),
+        "rules.blzrules contains a rule with an unbound RHS variable"
+    );
+    assert!(
+        !matches!(result, Err(RuleParseError::UnboundRhsConst { .. })),
+        "rules.blzrules contains a rule with an unbound RHS constant"
+    );
+    assert!(result.is_ok(), "rules.blzrules failed compile-time parse/validation");
+    table
+};
 
-/// Parses `src` at compile time, panicking immediately on any malformed or uncertified rule.
-const fn parse_rules_const(src: &str, policy: AdmissionPolicy) -> RuleTable {
-    match parse_rules(src, policy) {
-        Ok(table) => table,
-        Err(RuleParseError::UnverifiedRuleRejected { .. }) => {
-            panic!("rules.blzrules contains a rule without zero-TCB proof certification")
-        }
-        Err(RuleParseError::UnsoundTrappingRhs { .. }) => {
-            panic!("rules.blzrules contains a rule introducing a trapping RHS operation")
-        }
-        Err(RuleParseError::UnboundRhsVar { .. }) => {
-            panic!("rules.blzrules contains a rule with an unbound RHS variable")
-        }
-        Err(RuleParseError::UnboundRhsConst { .. }) => {
-            panic!("rules.blzrules contains a rule with an unbound RHS constant")
-        }
-        Err(_) => panic!("rules.blzrules failed compile-time parse/validation"),
-    }
+#[cfg(test)]
+fn parse_rules(src: &str, policy: AdmissionPolicy) -> Result<RuleTable, RuleParseError> {
+    let mut table = RuleTable::empty();
+    parse_rules_into(src, policy, &mut table)?;
+    Ok(table)
 }
 
 /// Parses and validates a `.blzrules` document under `policy`.
-const fn parse_rules(src: &str, policy: AdmissionPolicy) -> Result<RuleTable, RuleParseError> {
+const fn parse_rules_into(
+    src: &str,
+    policy: AdmissionPolicy,
+    table: &mut RuleTable,
+) -> Result<(), RuleParseError> {
     let bytes = src.as_bytes();
-    let mut table = RuleTable::empty();
     let mut pos = 0usize;
     let mut line_no = 0usize;
     let mut seen_version = false;
@@ -732,7 +747,7 @@ const fn parse_rules(src: &str, policy: AdmissionPolicy) -> Result<RuleTable, Ru
     if !seen_version {
         return Err(RuleParseError::BadHeader { line: 1 });
     }
-    Ok(table)
+    Ok(())
 }
 
 const fn parse_rule_line(
@@ -1462,7 +1477,7 @@ fn match_pat_at<E: RuleMatchEnv>(
         PatNode::ConstFold { .. } => false,
         PatNode::Op { op, args, arity } => {
             // Check planned BinaryWithConst first so rules chain seamlessly.
-            if arity == 2 {
+            if arity == Arity::Binary {
                 if let Some((bc_op, bc_lhs, bc_rhs_const)) = env.inspect_binconst(rv) {
                     if AirOpKind::from_lir_op(bc_op) == Some(op) {
                         let saved = *binds;
@@ -1512,11 +1527,11 @@ fn match_pat_at<E: RuleMatchEnv>(
             }
             let mut o = view.operands(rv as usize);
             match arity {
-                1 => {
+                Arity::Unary => {
                     let a = o.value().0;
                     match_pat_at(pat, args[0], a, expected_ty, width, view, env, binds, depth + 1)
                 }
-                2 => {
+                Arity::Binary => {
                     let a = o.value().0;
                     let b = o.value().0;
                     let saved = *binds;
@@ -1564,7 +1579,7 @@ fn match_pat_at<E: RuleMatchEnv>(
                     }
                     false
                 }
-                3 => {
+                Arity::Ternary => {
                     // Select: cond has i1 type, true/false arms have expected_ty.
                     let c = o.value().0;
                     let t = o.value().0;
@@ -1600,7 +1615,6 @@ fn match_pat_at<E: RuleMatchEnv>(
                         false
                     }
                 }
-                0 | 4.. => panic!("invalid arity in validated rewrite LHS"),
             }
         }
     }
@@ -1723,7 +1737,7 @@ fn lower_rhs(rhs: &PatExpr, binds: &Bindings, width: u32) -> Option<DataRuleMatc
         n @ (PatNode::Lit(_) | PatNode::LitAllOnes | PatNode::Const { .. } | PatNode::ConstFold { .. }) => {
             Some(DataRuleMatch::ConstInt(eval_rhs_const(n, binds, width)?))
         }
-        PatNode::Op { op, args, arity: 2 } => {
+        PatNode::Op { op, args, arity: Arity::Binary } => {
             if let (PatNode::Var(lhs_slot), Some(rc)) = (
                 rhs.nodes[args[0].0 as usize],
                 eval_rhs_const(rhs.nodes[args[1].0 as usize], binds, width),
@@ -1757,7 +1771,7 @@ pub(super) fn emit_matched_rhs(
     val_map: &[u32],
     resolve_alias: impl Fn(u32) -> u32,
     push_fixup: &mut impl FnMut(FixupSite, u32),
-) -> u32 {
+) -> Result<u32, super::RuleError> {
     let width = ty.bits(writer.ptr_bits());
     let wmask = width_mask(width);
     let mut emitted = [NONE_U32; MAX_PAT_NODES];
@@ -1771,22 +1785,22 @@ pub(super) fn emit_matched_rhs(
                 orig_var[i] = orig;
             }
             PatNode::Lit(v) => {
-                emitted[i] = writer.iconst(ty, (v as u128) & wmask, loc).0;
+                emitted[i] = writer.iconst(ty, (v as u128) & wmask, loc)?.0;
             }
             PatNode::LitAllOnes => {
-                emitted[i] = writer.iconst(ty, wmask, loc).0;
+                emitted[i] = writer.iconst(ty, wmask, loc)?.0;
             }
             PatNode::Const { slot, .. } => {
-                emitted[i] = writer.iconst(ty, rhs.consts[slot as usize] & wmask, loc).0;
+                emitted[i] = writer.iconst(ty, rhs.consts[slot as usize] & wmask, loc)?.0;
             }
             PatNode::ConstFold { op, lhs_slot, rhs_slot } => {
                 let c = op.eval(rhs.consts[lhs_slot as usize], rhs.consts[rhs_slot as usize], width);
-                emitted[i] = writer.iconst(ty, c, loc).0;
+                emitted[i] = writer.iconst(ty, c, loc)?.0;
             }
             PatNode::Op { op, args, arity } => {
                 let lir_op = op.to_lir_op();
                 match arity {
-                    1 => {
+                    Arity::Unary => {
                         let a_idx = args[0].0 as usize;
                         let a_val = emitted[a_idx];
                         let out_inst = writer.func.ops.len();
@@ -1796,7 +1810,7 @@ pub(super) fn emit_matched_rhs(
                         }
                         emitted[i] = v.0;
                     }
-                    2 => {
+                    Arity::Binary => {
                         let a_idx = args[0].0 as usize;
                         let b_idx = args[1].0 as usize;
                         let a_val = emitted[a_idx];
@@ -1818,7 +1832,7 @@ pub(super) fn emit_matched_rhs(
                         }
                         emitted[i] = v.0;
                     }
-                    3 => {
+                    Arity::Ternary => {
                         let c_idx = args[0].0 as usize;
                         let t_idx = args[1].0 as usize;
                         let f_idx = args[2].0 as usize;
@@ -1848,13 +1862,12 @@ pub(super) fn emit_matched_rhs(
                         }
                         emitted[i] = v.0;
                     }
-                    0 | 4.. => panic!("invalid arity in validated rewrite RHS"),
                 }
             }
         }
     }
 
-    emitted[rhs.expr.root.0 as usize]
+    Ok(emitted[rhs.expr.root.0 as usize])
 }
 
 // ---------------------------------------------------------------------------

@@ -196,6 +196,15 @@ fn usize_u32(v: usize) -> u32 {
     n
 }
 
+#[inline]
+fn pool_id(len: usize, offset: u32) -> Result<u32, SimplifyError> {
+    // The largest record in any indexed pool fits in 64 bytes.
+    if len >= u32_ix(NONE - offset).min(isize::MAX as usize / 64) {
+        return Err(SimplifyError::Refused { inst: 0, what: "aegraph index capacity" });
+    }
+    Ok(usize_u32(len) + offset)
+}
+
 /// Keep the e-graph's scalar constant width check before folding raw IEEE bits.
 #[inline]
 fn float_const_bits(eg: &AeGraph<'_>, c: EClassId, ty: Ty) -> Option<u128> {
@@ -292,13 +301,15 @@ impl<'a> ScopedGvn<'a> {
     fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
         // At most two bindings per instruction (original and reduced form)
         // keep the active load at or below 2/3, even in a straight-line block.
-        let cap = hint_insts.checked_mul(3).and_then(usize::checked_next_power_of_two)
-            .expect("aegraph GVN capacity exceeds host address space").max(32);
+        // This cache can stop accepting new keys when full. Restrict its
+        // initial allocation to a representable power of two on narrow hosts.
+        let limit = 1usize << (usize::BITS - 6);
+        let cap = hint_insts.saturating_mul(3).min(limit).max(32).next_power_of_two();
         Self {
             keys: Vec::from_elem_in(GvnKey::EMPTY, cap, alloc),
             vals: Vec::from_elem_in(NONE, cap, alloc),
             mask: cap - 1,
-            undo: Vec::with_capacity_in(hint_insts.max(32), alloc),
+            undo: Vec::with_capacity_in(hint_insts.min(cap).max(32), alloc),
         }
     }
 
@@ -381,25 +392,39 @@ impl<'a> ScopedGvn<'a> {
     /// Return (class, hit). No mutation of the table is possible between
     /// probing and filling a vacancy.
     #[inline]
-    fn intern(&mut self, key: GvnKey, create: impl FnOnce() -> EClassId) -> (EClassId, bool) {
-        assert!(key != GvnKey::EMPTY, "reserved aegraph GVN key");
+    fn intern(
+        &mut self,
+        key: GvnKey,
+        create: impl FnOnce() -> Result<EClassId, SimplifyError>,
+    ) -> Result<(EClassId, bool), SimplifyError> {
+        if key == GvnKey::EMPTY {
+            return Ok((create()?, false));
+        }
         let vacancy = match self.probe(key) {
-            Ok(prev) => return (prev, true),
+            Ok(prev) => return Ok((prev, true)),
             Err(vacancy) => vacancy,
         };
-        let val = create();
-        assert!(val.0 != NONE, "aegraph class index exhausted");
+        let val = create()?;
         if let Some(slot) = vacancy {
-            self.undo.push(slot);
-            self.keys[slot] = key;
-            self.vals[slot] = val.0;
+            self.bind(slot, key, val);
         }
-        (val, false)
+        Ok((val, false))
+    }
+
+    #[inline]
+    fn bind(&mut self, slot: usize, key: GvnKey, val: EClassId) {
+        self.undo.push(slot);
+        self.keys[slot] = key;
+        self.vals[slot] = val.0;
     }
 
     #[inline]
     fn insert(&mut self, key: GvnKey, val: EClassId) {
-        self.intern(key, || val);
+        if key != GvnKey::EMPTY {
+            if let Err(Some(slot)) = self.probe(key) {
+                self.bind(slot, key, val);
+            }
+        }
     }
 
     /// Pointers and scalar constants have no contextual operands or flags.
@@ -410,19 +435,19 @@ impl<'a> ScopedGvn<'a> {
         inst: u32,
         eg: &mut AeGraph<'a>,
         stats: &mut AegraphStats,
-    ) -> EClassId {
+    ) -> Result<EClassId, SimplifyError> {
         let (class, hit) = self.intern(key, || {
-            let c = eg.make_class(key.ty, inst, ENode::Orig(inst));
+            let c = eg.make_class(key.ty, inst, ENode::Orig(inst))?;
             if let Some(bits) = value {
-                eg.set_const(c, bits);
+                eg.set_const(c, bits)?;
             }
-            c
-        });
+            Ok(c)
+        })?;
         if hit {
             stats.cse_hits = stats.cse_hits.saturating_add(1);
-            eg.find(class)
+            Ok(eg.find(class))
         } else {
-            class
+            Ok(class)
         }
     }
 }
@@ -585,7 +610,7 @@ impl<'a> ScopedCtxEq<'a> {
         )
     }
 
-    fn update(&mut self, id: EClassId, class: ColorClass) {
+    fn update(&mut self, id: EClassId, class: ColorClass) -> Result<(), SimplifyError> {
         while self.heads.len() <= id.idx() {
             self.heads.push(core::cell::Cell::new(NONE));
         }
@@ -594,17 +619,20 @@ impl<'a> ScopedCtxEq<'a> {
             .filter(|version| version.frame == self.active)
         {
             version.class = class;
-            return;
+            return Ok(());
         }
-        let index = usize_u32(self.versions.len());
-        assert!(index != NONE, "aegraph color version index exhausted");
+        let index = pool_id(self.versions.len(), 0)?;
+        let depth = self.frames.len().checked_sub(1).ok_or(SimplifyError::Refused {
+            inst: 0, what: "aegraph update without active color",
+        })?;
         self.versions.push(ColorVersion {
             frame: self.active,
-            depth: u32::try_from(self.frames.len() - 1).expect("color depth bounded by block count"),
+            depth: pool_id(depth, 0)?,
             previous,
             class,
         });
         self.heads[id.idx()].set(index);
+        Ok(())
     }
 
     fn root(&self, eg: &AeGraph<'_>, x: EClassId) -> (EClassId, ColorClass) {
@@ -634,24 +662,25 @@ impl<'a> ScopedCtxEq<'a> {
         self.const_id(x, eg).map(|id| eg.constant(id))
     }
 
-    fn set_truth(&mut self, x: EClassId, truth: bool, eg: &AeGraph<'_>) {
+    fn set_truth(&mut self, x: EClassId, truth: bool, eg: &AeGraph<'_>) -> Result<(), SimplifyError> {
         let (root, mut class) = self.root(eg, x);
         if class.const_id(eg).is_none() {
             class.constant = ConstId(u32::from(truth));
-            self.update(root, class);
+            self.update(root, class)?;
         }
+        Ok(())
     }
 
-    fn union(&mut self, a: EClassId, b: EClassId, eg: &AeGraph<'_>) {
+    fn union(&mut self, a: EClassId, b: EClassId, eg: &AeGraph<'_>) -> Result<(), SimplifyError> {
         let (ra, ca) = self.root(eg, a);
         let (rb, cb) = self.root(eg, b);
         if ra == rb {
-            return;
+            return Ok(());
         }
         let const_a = ca.const_id(eg);
         let const_b = cb.const_id(eg);
         if const_a.zip(const_b).is_some_and(|(a, b)| a != b) {
-            return;
+            return Ok(());
         }
         let (parent, mut parent_class, child, mut child_class) = if ca.rank >= cb.rank {
             (ra, ca, rb, cb)
@@ -674,8 +703,9 @@ impl<'a> ScopedCtxEq<'a> {
         };
         parent_class.constant = const_a.or(const_b).unwrap_or(ConstId(NONE));
         self.links.push((ca.rep, cb.rep));
-        self.update(child, child_class);
-        self.update(parent, parent_class);
+        self.update(child, child_class)?;
+        self.update(parent, parent_class)?;
+        Ok(())
     }
 
     fn record_relation(&mut self, cond: IntCond, a: EClassId, b: EClassId) {
@@ -788,16 +818,16 @@ fn assert_contextual_fact<'a>(
     truth: bool,
     ctx_eq: &mut ScopedCtxEq<'a>,
     depth: u8,
-) {
+) -> Result<(), SimplifyError> {
     if depth >= 4 {
-        return;
+        return Ok(());
     }
     let cond_root = eg.find_const(cond_cls);
     if eg.ty_of(cond_root) != Ty::I1.0 || ctx_eq.const_of(cond_root, eg).is_some() {
-        return;
+        return Ok(());
     }
     let cond_rep = ctx_eq.rep_of(cond_root, eg);
-    ctx_eq.set_truth(cond_rep, truth, eg);
+    ctx_eq.set_truth(cond_rep, truth, eg)?;
 
     // Unwrap structural boolean negations (`Not`, `Xor(_, 1)`, `Select(c, 0, 1)`).
     if let ClassShape::Not(inner) = eg.shape_of(cond_root) {
@@ -809,19 +839,19 @@ fn assert_contextual_fact<'a>(
             !truth,
             ctx_eq,
             depth.saturating_add(1),
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let owner = eg.class_owner.get(cond_root.idx()).copied().unwrap_or(NONE);
     if owner == NONE {
-        return;
+        return Ok(());
     }
     let ci = u32_ix(owner);
     let op = view.op(ci);
     let flags = Flags(view.flags.get(ci).copied().unwrap_or(0));
     if op.info().flags.meanings_only(flags).0 != 0 {
-        return;
+        return Ok(());
     }
 
     let resolve_const = |raw: u32| -> Option<EClassId> {
@@ -831,15 +861,15 @@ fn assert_contextual_fact<'a>(
 
     match rewrite_and_cost(op).0 {
         Rewrite::Icmp => {
-            let Some(at) = view.data.get(ci).copied().map(u32_ix) else { return };
-            let Some((cond_word, raw_a, raw_b)) = extra_triple(view, at) else { return };
-            let Some(icond) = IntCond::from_word(cond_word) else { return };
+            let Some(at) = view.data.get(ci).copied().map(u32_ix) else { return Ok(()) };
+            let Some((cond_word, raw_a, raw_b)) = extra_triple(view, at) else { return Ok(()) };
+            let Some(icond) = IntCond::from_word(cond_word) else { return Ok(()) };
             let (Some(a0), Some(b0)) = (resolve_const(raw_a), resolve_const(raw_b)) else {
-                return;
+                return Ok(());
             };
             let op_ty = Ty(eg.ty_of(a0));
             if !op_ty.is_scalar() || !(op_ty.is_int() || op_ty.is_ptr()) || eg.ty_of(b0) != op_ty.0 {
-                return;
+                return Ok(());
             }
             let a = ctx_eq.rep_of(a0, eg);
             let b = ctx_eq.rep_of(b0, eg);
@@ -867,10 +897,10 @@ fn assert_contextual_fact<'a>(
                         Some((unwrap_i1(operand)?, (bit == 1) == (eff == IntCond::Eq)))
                     };
                     if let Some((inner, value)) = compared_bool(cb, a0).or_else(|| compared_bool(ca, b0)) {
-                        assert_contextual_fact(view, eg, inst_class, inner, value, ctx_eq, depth.saturating_add(1));
+                        assert_contextual_fact(view, eg, inst_class, inner, value, ctx_eq, depth.saturating_add(1))?;
                     }
                     if eff == IntCond::Eq {
-                        ctx_eq.union(a, b, eg);
+                        ctx_eq.union(a, b, eg)?;
                     } else {
                         ctx_eq.record_relation(eff, a, b);
                     }
@@ -893,7 +923,7 @@ fn assert_contextual_fact<'a>(
                     !truth,
                     ctx_eq,
                     depth.saturating_add(1),
-                );
+                )?;
             }
         }
         Rewrite::Binary(BinaryRule::Xor) => {
@@ -911,7 +941,7 @@ fn assert_contextual_fact<'a>(
                         !truth,
                         ctx_eq,
                         depth.saturating_add(1),
-                    );
+                    )?;
                 } else if ca == Some(1) {
                     assert_contextual_fact(
                         view,
@@ -921,7 +951,7 @@ fn assert_contextual_fact<'a>(
                         !truth,
                         ctx_eq,
                         depth.saturating_add(1),
-                    );
+                    )?;
                 }
             }
         }
@@ -930,7 +960,7 @@ fn assert_contextual_fact<'a>(
                 if let Some((ra, rb)) = view.data.get(ci).and_then(|&at| extra_pair(view, u32_ix(at))) {
                     for raw in [ra, rb] {
                         if let Some(inner) = resolve_const(raw) {
-                            assert_contextual_fact(view, eg, inst_class, inner, truth, ctx_eq, depth.saturating_add(1));
+                            assert_contextual_fact(view, eg, inst_class, inner, truth, ctx_eq, depth.saturating_add(1))?;
                         }
                     }
                 }
@@ -944,6 +974,7 @@ fn assert_contextual_fact<'a>(
         | Rewrite::FromExposed | Rewrite::PtrAddr | Rewrite::Select | Rewrite::FloatUnary
         | Rewrite::FloatBinary | Rewrite::Fcmp => {}
     }
+    Ok(())
 }
 
 /// Canonical scalar bits within one graph. Zero and one are immediate so a
@@ -1043,7 +1074,7 @@ struct AeGraph<'a> {
 
 impl<'a> AeGraph<'a> {
     fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
-        let cap = hint_insts.saturating_mul(2).max(32);
+        let cap = hint_insts.max(32).min(isize::MAX as usize / 128);
         Self {
             uf_parent: Vec::with_capacity_in(cap, alloc),
             class_head: Vec::with_capacity_in(cap, alloc),
@@ -1090,9 +1121,8 @@ impl<'a> AeGraph<'a> {
     }
 
     #[inline]
-    fn make_class(&mut self, ty: u16, owner: u32, node: ENode) -> EClassId {
-        let id = EClassId(usize_u32(self.uf_parent.len()));
-        assert!(id.0 != NONE, "aegraph class index exhausted");
+    fn make_class(&mut self, ty: u16, owner: u32, node: ENode) -> Result<EClassId, SimplifyError> {
+        let id = EClassId(pool_id(self.uf_parent.len(), 0)?);
         self.uf_parent.push(id.0);
         self.class_head.push(NONE);
         self.class_ty.push(ty);
@@ -1100,9 +1130,9 @@ impl<'a> AeGraph<'a> {
         self.class_const.push(ConstId(NONE));
         self.class_shape.push(ClassShape::None);
         self.best_cost.push(u32::MAX);
-        self.add_enode(id, node);
+        self.add_enode(id, node)?;
         self.best_node.push(self.class_head[id.idx()]);
-        id
+        Ok(id)
     }
 
     #[inline]
@@ -1111,14 +1141,17 @@ impl<'a> AeGraph<'a> {
     }
 
     #[inline]
-    fn intern_const(&mut self, value: u128) -> ConstId {
+    fn intern_const(&mut self, value: u128) -> Result<ConstId, SimplifyError> {
         if value <= 1 {
-            return ConstId(low_u32(value));
+            return Ok(ConstId(low_u32(value)));
         }
-        let (index, _) = self.constants.insert_full(value.to_le_bytes());
-        let index = usize_u32(index);
-        assert!(index < NONE - 2, "aegraph constant index exhausted");
-        ConstId(index + 2)
+        let key = value.to_le_bytes();
+        if let Some(index) = self.constants.get_index_of(&key) {
+            return Ok(ConstId(usize_u32(index) + 2));
+        }
+        let id = pool_id(self.constants.len(), 2)?;
+        self.constants.insert(key);
+        Ok(ConstId(id))
     }
 
     #[inline]
@@ -1129,51 +1162,53 @@ impl<'a> AeGraph<'a> {
         u128::from_le_bytes(self.constants[u32_ix(id.0 - 2)])
     }
 
-    fn make_int_const(&mut self, ty: u16, owner: u32, value: u128) -> EClassId {
-        let val = self.intern_const(value);
-        let c = self.make_class(ty, owner, ENode::IntConst { ty, val });
+    fn make_int_const(&mut self, ty: u16, owner: u32, value: u128) -> Result<EClassId, SimplifyError> {
+        let val = self.intern_const(value)?;
+        let c = self.make_class(ty, owner, ENode::IntConst { ty, val })?;
         self.class_const[c.idx()] = val;
-        c
+        Ok(c)
     }
 
     #[inline]
-    fn make_synth_int_const(&mut self, ty: u16, val: u128) -> EClassId {
-        let c = self.make_int_const(ty, NONE, val);
+    fn make_synth_int_const(&mut self, ty: u16, val: u128) -> Result<EClassId, SimplifyError> {
+        let c = self.make_int_const(ty, NONE, val)?;
         if let Some(bc) = self.best_cost.get_mut(c.idx()) {
             *bc = 1;
         }
-        c
+        Ok(c)
     }
 
     #[inline]
-    fn add_enode(&mut self, class: EClassId, node: ENode) {
+    fn add_enode(&mut self, class: EClassId, node: ENode) -> Result<(), SimplifyError> {
         let root = self.find(class);
         let head = self.class_head[root.idx()];
-        let node_id = usize_u32(self.enodes.len());
-        assert!(node_id != NONE, "aegraph node index exhausted");
+        let node_id = pool_id(self.enodes.len(), 0)?;
         self.enodes.push(node);
         self.enode_next.push(head);
         self.class_head[root.idx()] = node_id;
+        Ok(())
     }
 
     #[inline]
-    fn set_const(&mut self, class: EClassId, val: u128) {
+    fn set_const(&mut self, class: EClassId, val: u128) -> Result<(), SimplifyError> {
         let root = self.find(class);
-        let id = self.intern_const(val);
+        let id = self.intern_const(val)?;
         self.class_const[root.idx()] = id;
+        Ok(())
     }
 
-    fn add_division(&mut self, class: EClassId, a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool) {
-        let id = usize_u32(self.divisions.len());
-        assert!(id != NONE, "aegraph division index exhausted");
+    fn add_division(&mut self, class: EClassId, a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool) -> Result<(), SimplifyError> {
+        let id = pool_id(self.divisions.len(), 0)?;
         self.divisions.push((divisor, plan));
-        self.add_enode(class, ENode::MagicDiv64 { a, plan: DivId(id), is_rem });
+        self.add_enode(class, ENode::MagicDiv64 { a, plan: DivId(id), is_rem })?;
+        Ok(())
     }
 
     #[inline]
-    fn set_const_shape(&mut self, class: EClassId, value: u128, shape: impl FnOnce(ConstId) -> ClassShape) {
-        let id = self.intern_const(value);
+    fn set_const_shape(&mut self, class: EClassId, value: u128, shape: impl FnOnce(ConstId) -> ClassShape) -> Result<(), SimplifyError> {
+        let id = self.intern_const(value)?;
         self.set_shape(class, shape(id));
+        Ok(())
     }
 
     #[inline]
@@ -1512,46 +1547,52 @@ fn pure_call_key(
     inst_class: &[u32],
     inst: usize,
     prefixes: &mut OrderSet<(u32, u32), FixedState, Alloc<'_>>,
-) -> Option<GvnKey> {
+) -> Result<Option<GvnKey>, SimplifyError> {
+    let invalid = SimplifyError::Refused { inst, what: "malformed aegraph call operands" };
     // Intrinsic IDs bind both name and signature. Keep the opcode in the key
     // so an intrinsic can never alias a direct call with the same numeric ID.
-    let ty = *view.tys.get(inst)?;
+    let ty = *view.tys.get(inst).ok_or(invalid)?;
     if Ty(ty) == Ty::NONE {
-        return None;
+        return Ok(None);
     }
     let op = view.op(inst);
-    let at = u32_ix(*view.data.get(inst)?);
+    let at = u32_ix(*view.data.get(inst).ok_or(invalid)?);
     let (callee, sig, count, start) = if op == Op::TargetIntrinsic {
-        let (id, count) = extra_pair(view, at)?;
+        let (id, count) = extra_pair(view, at).ok_or(invalid)?;
         (id, NONE, count, at + 2)
     } else {
-        let (callee, sig, count) = extra_triple(view, at)?;
+        let (callee, sig, count) = extra_triple(view, at).ok_or(invalid)?;
         (callee, sig, count, at + 3)
     };
-    let args = view.extra.get(start..start.checked_add(u32_ix(count))?)?;
+    let end = start.checked_add(u32_ix(count)).ok_or(invalid)?;
+    let args = view.extra.get(start..end).ok_or(invalid)?;
     let mut prefix = NONE;
     for &arg in args {
-        let arg_ty = Ty(*view.tys.get(u32_ix(arg))?);
+        let arg_ty = Ty(*view.tys.get(u32_ix(arg)).ok_or(invalid)?);
         if op == Op::Call && (!arg_ty.is_scalar() || arg_ty.is_ptr()) {
-            return None;
+            return Ok(None);
         }
-        let class = *inst_class.get(u32_ix(arg))?;
+        let class = *inst_class.get(u32_ix(arg)).ok_or(invalid)?;
         if class == NONE {
-            return None;
+            return Ok(None);
         }
         let root = eg.find_const(EClassId(class));
-        let (id, _) = prefixes.insert_full((prefix, root.0));
-        prefix = usize_u32(id);
-        assert!(prefix != NONE, "aegraph call prefix index exhausted");
+        let key = (prefix, root.0);
+        if let Some(id) = prefixes.get_index_of(&key) {
+            prefix = usize_u32(id);
+        } else {
+            prefix = pool_id(prefixes.len(), 0)?;
+            prefixes.insert(key);
+        }
     }
-    Some(GvnKey {
+    Ok(Some(GvnKey {
         op: op.to_byte(),
         cond: 0,
         ty,
         a: callee,
         b: sig,
         c: prefix,
-    })
+    }))
 }
 
 /// Both the local forwarding table and its frontier must see the same writes
@@ -1655,6 +1696,8 @@ pub fn aegraph_optimize<'a>(
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
 
+    verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+
     // A resume substitutes new entry arguments. Ordinary dominance alone
     // cannot carry GVN keys or predicate facts across this boundary.
     // Unfrozen bits can differ at every use, so they cannot participate in
@@ -1671,12 +1714,14 @@ pub fn aegraph_optimize<'a>(
     });
     if unstable || view.ops.contains(&Op::Suspend.to_byte()) {
         let func = view.to_func_in(alloc);
-        verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         let count = usize_u32(len);
         let stats = AegraphStats { insts_before: count, insts_after: count, ..AegraphStats::default() };
         return Ok(AegraphOutput { func, stats });
     }
 
+    if len > u32_ix(NONE) || blocks > u32_ix(NONE) {
+        return Err(SimplifyError::Refused { inst: 0, what: "aegraph input index capacity" });
+    }
     let dom = CfgAnalysis::build(&view, alloc);
     let loops = dom.loops(alloc);
     let mut natural_loops = 0u32;
@@ -1768,7 +1813,7 @@ pub fn aegraph_optimize<'a>(
                     if let Some(cond_cid) = inst_class.get(u32_ix(br_cond)).copied().filter(|&id| id != NONE) {
                         assert_contextual_fact(
                             &view, &eg, &inst_class, EClassId(cond_cid), branch_truth, &mut ctx_eq, 0,
-                        );
+                        )?;
                     }
                 }
 
@@ -1793,7 +1838,7 @@ pub fn aegraph_optimize<'a>(
                     // Memory operations & pure calls: update dominator-scoped memory state.
                     match memory_action(&view, inst) {
                         MemoryAction::Read => {
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -1831,7 +1876,7 @@ pub fn aegraph_optimize<'a>(
                             continue;
                         }
                         MemoryAction::Write if has_loads => {
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -1854,7 +1899,7 @@ pub fn aegraph_optimize<'a>(
                             if op == Op::TargetIntrinsic {
                                 inst_kept[inst] = false;
                             }
-                            let key = pure_call_key(&view, &eg, &inst_class, inst, &mut prefixes);
+                            let key = pure_call_key(&view, &eg, &inst_class, inst, &mut prefixes)?;
                             if let Some(prev) = key.and_then(|key| gvn.lookup(key)) {
                                 let prev_cls = eg.find(prev);
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -1866,7 +1911,7 @@ pub fn aegraph_optimize<'a>(
                                 stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -1877,7 +1922,7 @@ pub fn aegraph_optimize<'a>(
                         }
                         MemoryAction::Write | MemoryAction::Barrier => {
                             mem_known.clear();
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -1889,7 +1934,7 @@ pub fn aegraph_optimize<'a>(
                     // Record dominator-scoped contextual assumptions (`Op::Assume`) immediately
                     // for subsequent ops in `b` and `b`'s subtree.
                     if op == Op::Assume {
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
@@ -1902,7 +1947,7 @@ pub fn aegraph_optimize<'a>(
                                 true,
                                 &mut ctx_eq,
                                 0,
-                            );
+                            )?;
                         }
                         continue;
                     }
@@ -1910,7 +1955,7 @@ pub fn aegraph_optimize<'a>(
                     // Phase 3 folds them to `Op::Jump` even when the condition is only constant
                     // inside the active dominator scope (from `Op::Assume` or a dominating branch).
                     if matches!(op, Op::Br | Op::Switch) {
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
@@ -1939,7 +1984,7 @@ pub fn aegraph_optimize<'a>(
                         };
                         inst_class[inst] = gvn.intern_leaf(
                             key, None, inst_u32, &mut eg, &mut stats,
-                        ).0;
+                        )?.0;
                         continue;
                     }
                     if let (Op::SlotAddr, Ty::PTR, Some(&slot_id)) = (op, ty, view.data.get(inst)) {
@@ -1953,7 +1998,7 @@ pub fn aegraph_optimize<'a>(
                         };
                         inst_class[inst] = gvn.intern_leaf(
                             key, None, inst_u32, &mut eg, &mut stats,
-                        ).0;
+                        )?.0;
                         continue;
                     }
 
@@ -1972,11 +2017,11 @@ pub fn aegraph_optimize<'a>(
                                 };
                                 inst_class[inst] = gvn.intern_leaf(
                                     key, Some(val), inst_u32, &mut eg, &mut stats,
-                                ).0;
+                                )?.0;
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                            eg.set_const(c, val);
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
+                            eg.set_const(c, val)?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -2000,11 +2045,11 @@ pub fn aegraph_optimize<'a>(
                                     };
                                     inst_class[inst] = gvn.intern_leaf(
                                         key, Some(val), inst_u32, &mut eg, &mut stats,
-                                    ).0;
+                                    )?.0;
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                eg.set_const(c, val);
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
+                                eg.set_const(c, val)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2017,7 +2062,7 @@ pub fn aegraph_optimize<'a>(
                         let key = GvnKey { op: Op::Fconst.to_byte(), cond: 0, ty: ty.0, a: bits, b: 0, c: 0 };
                         inst_class[inst] = gvn.intern_leaf(
                             key, Some(u128::from(bits)), inst_u32, &mut eg, &mut stats,
-                        ).0;
+                        )?.0;
                         continue;
                     }
                     if op == Op::FconstWide && ty.is_scalar() && ty.is_float() && ty.const_words() == 2 {
@@ -2025,7 +2070,7 @@ pub fn aegraph_optimize<'a>(
                             let key = GvnKey { op: Op::FconstWide.to_byte(), cond: 0, ty: ty.0, a: lo, b: hi, c: 0 };
                             inst_class[inst] = gvn.intern_leaf(
                                 key, Some(u128::from(lo) | (u128::from(hi) << 32)), inst_u32, &mut eg, &mut stats,
-                            ).0;
+                            )?.0;
                             continue;
                         }
                     }
@@ -2059,8 +2104,8 @@ pub fn aegraph_optimize<'a>(
                                 stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                            eg.add_enode(c, ENode::Fma { ty: ty.0, flags: flags.0, a: fa, b: fb, c: fc });
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
+                            eg.add_enode(c, ENode::Fma { ty: ty.0, flags: flags.0, a: fa, b: fb, c: fc })?;
                             gvn.insert(key, c);
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
@@ -2072,7 +2117,7 @@ pub fn aegraph_optimize<'a>(
 
                     // Never rewrite or GVN instructions with meaning flags (volatile/atomic/fence).
                     if op.info().flags.meanings_only(flags).0 != 0 {
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
@@ -2083,7 +2128,7 @@ pub fn aegraph_optimize<'a>(
                     match rewrite_and_cost(op).0 {
                         Rewrite::Unary | Rewrite::Not => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2091,7 +2136,7 @@ pub fn aegraph_optimize<'a>(
                             };
                             let Some(a_raw) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2100,9 +2145,10 @@ pub fn aegraph_optimize<'a>(
                             let a = ctx_eq.rep_of(a_raw, &eg);
 
                             // 1. Constant fold unary integer op (including contextually known constants).
-                            if let Some(ca) = ctx_eq.const_of(a, &eg) {
-                                let res = arith::unary(op, ca & mask, bits);
-                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
+                            if let Some(res) = ctx_eq.const_of(a, &eg)
+                                .and_then(|ca| arith::unary(op, ca & mask, bits))
+                            {
+                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2114,7 +2160,7 @@ pub fn aegraph_optimize<'a>(
                                 let r = eg.find(x);
                                 let inner = ctx_eq.rep_of(r, &eg);
                                 if let Some(cv) = ctx_eq.const_of(inner, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2134,7 +2180,7 @@ pub fn aegraph_optimize<'a>(
                             }) {
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2150,7 +2196,7 @@ pub fn aegraph_optimize<'a>(
                                 stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if op == Op::Neg {
                                 eg.set_shape(c, ClassShape::Neg(a));
                             } else if op == Op::Not {
@@ -2164,21 +2210,21 @@ pub fn aegraph_optimize<'a>(
 
                         Rewrite::Binary(rule) => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             };
                             let Some(&at_raw) = view.data.get(inst) else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             };
                             let Some((ra, rb)) = extra_pair(&view, u32_ix(at_raw)) else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2187,7 +2233,7 @@ pub fn aegraph_optimize<'a>(
                             let (Some(a_raw), Some(b_raw)) =
                                 (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
                             else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2214,7 +2260,7 @@ pub fn aegraph_optimize<'a>(
                             if let (true, Some(va), Some(vb)) = (safe_div, ca, cb) {
                                 if let Ok(res) = arith::binary(op, va & mask, vb & mask, bits) {
                                     note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2331,7 +2377,7 @@ pub fn aegraph_optimize<'a>(
                             if let Some(target) = folded_cls {
                                 note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                 if let Some(cv) = ctx_eq.const_of(target, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2348,7 +2394,7 @@ pub fn aegraph_optimize<'a>(
                             }
                             if let Some(cval) = folded_const {
                                 note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
-                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cval, &mut stats);
+                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cval, &mut stats)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2378,7 +2424,7 @@ pub fn aegraph_optimize<'a>(
                                 ca,
                                 cb,
                                 &mut stats,
-                            ) {
+                            )? {
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = reassoc_cls.0;
                                 }
@@ -2387,7 +2433,7 @@ pub fn aegraph_optimize<'a>(
 
                             // Potentially trapping div/rem with non-constant/unsafe divisor: keep pinned, skip GVN.
                             if matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) && !safe_div {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2410,7 +2456,7 @@ pub fn aegraph_optimize<'a>(
                                 }
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2435,11 +2481,11 @@ pub fn aegraph_optimize<'a>(
                             }
 
                             // 5. Create new e-class + add competing inline strength-reduction / canonical e-nodes!
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             gvn.insert(key, c);
 
                             // Record structural shape for downstream inline reassociation.
-                            record_binary_shape(&mut eg, c, rule, bits, mask, a, b, ca, cb);
+                            record_binary_shape(&mut eg, c, rule, bits, mask, a, b, ca, cb)?;
 
                             // Add lower-cost equivalent e-nodes directly into `c` for bottom-up extraction!
                             match rule {
@@ -2449,7 +2495,7 @@ pub fn aegraph_optimize<'a>(
                                         .map(|k| (a, k))
                                         .or_else(|| ca.and_then(is_pow2_gt1).map(|k| (b, k)));
                                     if let Some((base, k)) = pow2_pair.filter(|&(_, k)| k < bits) {
-                                        let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k));
+                                        let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k))?;
                                         let shl_key = GvnKey {
                                             op: Op::Shl.to_byte(),
                                             cond: 0,
@@ -2468,7 +2514,7 @@ pub fn aegraph_optimize<'a>(
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                             continue;
                                         }
-                                        eg.add_enode(c, ENode::Binary { op: Op::Shl, ty: ty.0, a: base, b: k_cls });
+                                        eg.add_enode(c, ENode::Binary { op: Op::Shl, ty: ty.0, a: base, b: k_cls })?;
                                         eg.set_shape(c, ClassShape::ShlConst { base, k });
                                         gvn.insert(shl_key, c);
                                         stats.rewrites = stats.rewrites.saturating_add(1);
@@ -2493,7 +2539,7 @@ pub fn aegraph_optimize<'a>(
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                             continue;
                                         }
-                                        eg.add_enode(c, ENode::Unary { op: Op::Neg, ty: ty.0, a: base });
+                                        eg.add_enode(c, ENode::Unary { op: Op::Neg, ty: ty.0, a: base })?;
                                         eg.set_shape(c, ClassShape::Neg(base));
                                         gvn.insert(neg_key, c);
                                         stats.rewrites = stats.rewrites.saturating_add(1);
@@ -2502,7 +2548,7 @@ pub fn aegraph_optimize<'a>(
                                 BinaryRule::Udiv => {
                                     if let Some(d) = cb {
                                         if let Some(k) = is_pow2_gt1(d).filter(|&k| k < bits) {
-                                            let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k));
+                                            let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k))?;
                                             let lshr_key = GvnKey {
                                                 op: Op::Lshr.to_byte(),
                                                 cond: 0,
@@ -2521,14 +2567,14 @@ pub fn aegraph_optimize<'a>(
                                                 stats.rewrites = stats.rewrites.saturating_add(1);
                                                 continue;
                                             }
-                                            eg.add_enode(c, ENode::Binary { op: Op::Lshr, ty: ty.0, a, b: k_cls });
+                                            eg.add_enode(c, ENode::Binary { op: Op::Lshr, ty: ty.0, a, b: k_cls })?;
                                             eg.set_shape(c, ClassShape::LshrConst { base: a, k });
                                             gvn.insert(lshr_key, c);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                         } else if opts.magic_udiv64 && bits == 64 {
                                             if let Ok(d64) = u64::try_from(d) {
                                                 if let Some(plan) = compute_magic_udiv64(d64) {
-                                                    eg.add_division(c, a, d64, plan, false);
+                                                    eg.add_division(c, a, d64, plan, false)?;
                                                     stats.rewrites = stats.rewrites.saturating_add(1);
                                                 }
                                             }
@@ -2539,7 +2585,7 @@ pub fn aegraph_optimize<'a>(
                                     if let Some(d) = cb {
                                         if let Some(k) = is_pow2_gt1(d).filter(|&k| k < bits) {
                                             let m_val = d - 1;
-                                            let m_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, m_val);
+                                            let m_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, m_val)?;
                                             let (ka, kb) = if a.0 > m_cls.0 { (m_cls, a) } else { (a, m_cls) };
                                             let and_key = GvnKey {
                                                 op: Op::And.to_byte(),
@@ -2559,14 +2605,14 @@ pub fn aegraph_optimize<'a>(
                                                 stats.rewrites = stats.rewrites.saturating_add(1);
                                                 continue;
                                             }
-                                            eg.add_enode(c, ENode::Binary { op: Op::And, ty: ty.0, a, b: m_cls });
-                                            eg.set_const_shape(c, m_val, |c| ClassShape::AndConst { base: a, c });
+                                            eg.add_enode(c, ENode::Binary { op: Op::And, ty: ty.0, a, b: m_cls })?;
+                                            eg.set_const_shape(c, m_val, |c| ClassShape::AndConst { base: a, c })?;
                                             gvn.insert(and_key, c);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                         } else if opts.magic_udiv64 && bits == 64 {
                                             if let Ok(d64) = u64::try_from(d) {
                                                 if let Some(plan) = compute_magic_udiv64(d64) {
-                                                    eg.add_division(c, a, d64, plan, true);
+                                                    eg.add_division(c, a, d64, plan, true)?;
                                                     stats.rewrites = stats.rewrites.saturating_add(1);
                                                 }
                                             }
@@ -2594,7 +2640,7 @@ pub fn aegraph_optimize<'a>(
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                             continue;
                                         }
-                                        eg.add_enode(c, ENode::Unary { op: Op::Not, ty: ty.0, a: base });
+                                        eg.add_enode(c, ENode::Unary { op: Op::Not, ty: ty.0, a: base })?;
                                         eg.set_shape(c, ClassShape::Not(base));
                                         gvn.insert(not_key, c);
                                         stats.rewrites = stats.rewrites.saturating_add(1);
@@ -2613,7 +2659,7 @@ pub fn aegraph_optimize<'a>(
 
                         Rewrite::Convert => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2621,7 +2667,7 @@ pub fn aegraph_optimize<'a>(
                             };
                             let Some(a_raw) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             else {
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2631,7 +2677,7 @@ pub fn aegraph_optimize<'a>(
                             let src_ty = Ty(eg.ty_of(a));
                             if src_ty == ty {
                                 if let Some(cv) = ctx_eq.const_of(a, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2647,7 +2693,7 @@ pub fn aegraph_optimize<'a>(
                                 let inner_root = ctx_eq.rep_of(r, &eg);
                                 if eg.ty_of(inner_root) == ty.0 {
                                     if let Some(cv) = ctx_eq.const_of(inner_root, &eg) {
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats);
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2659,9 +2705,11 @@ pub fn aegraph_optimize<'a>(
                                 }
                             }
                             // Constant fold scalar int conversions (including contextually known constants).
-                            if let (Some(ca), Some((src_bits, _))) = (ctx_eq.const_of(a, &eg), scalar_int_bits(src_ty, ptr_bits)) {
-                                let res = arith::convert(op, ca, src_bits, bits);
-                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
+                            if let Some(res) = ctx_eq.const_of(a, &eg)
+                                .zip(scalar_int_bits(src_ty, ptr_bits))
+                                .and_then(|(ca, (src_bits, _))| arith::convert(op, ca, src_bits, bits))
+                            {
+                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats)?;
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
@@ -2675,7 +2723,7 @@ pub fn aegraph_optimize<'a>(
                             }) {
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
-                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -2691,7 +2739,7 @@ pub fn aegraph_optimize<'a>(
                                 stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if op == Op::Zext {
                                 eg.set_shape(c, ClassShape::Ext { inner: a, signed: false });
                             } else if op == Op::Sext {
@@ -2727,14 +2775,14 @@ pub fn aegraph_optimize<'a>(
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -2745,14 +2793,14 @@ pub fn aegraph_optimize<'a>(
                             {
                                 // Equal addresses can carry different provenance, and `from_exposed`
                                 // depends on prior `expose` side effects so it must not be CSE'd.
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 eg.set_shape(c, ClassShape::IntToPtr(a));
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -2782,14 +2830,14 @@ pub fn aegraph_optimize<'a>(
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -2820,7 +2868,7 @@ pub fn aegraph_optimize<'a>(
                                     if let (Some(va), Some(vb), Some((op_bits, mask))) = (ca, cb, int_bits) {
                                         note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                         let truth = u128::from(arith::compare(cond, va & mask, vb & mask, op_bits));
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2847,7 +2895,7 @@ pub fn aegraph_optimize<'a>(
                                             | IntCond::Slt
                                             | IntCond::Sgt => 0u128,
                                         };
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2872,7 +2920,7 @@ pub fn aegraph_optimize<'a>(
                                             || !is_distinct_slot_or_null(&view, &eg, a_raw, b_raw);
                                         note_contextual_rewrite(context_used, &mut contextual_value[inst], &mut stats);
                                         let truth = u128::from(truth);
-                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
+                                        let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats)?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -2920,7 +2968,7 @@ pub fn aegraph_optimize<'a>(
                                                 inst_u32,
                                                 cv & 1,
                                                 &mut stats,
-                                            );
+                                            )?;
                                             if let Some(slot) = inst_class.get_mut(inst) {
                                                 *slot = c.0;
                                             }
@@ -2961,7 +3009,7 @@ pub fn aegraph_optimize<'a>(
                                                 inst_u32,
                                                 cv & 1,
                                                 &mut stats,
-                                            );
+                                            )?;
                                             if let Some(slot) = inst_class.get_mut(inst) {
                                                 *slot = c.0;
                                             }
@@ -2974,7 +3022,7 @@ pub fn aegraph_optimize<'a>(
                                         }
                                         continue;
                                     }
-                                    let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                    let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                     gvn.insert(key, c);
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
@@ -2982,7 +3030,7 @@ pub fn aegraph_optimize<'a>(
                                     continue;
                                 }
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -3018,7 +3066,7 @@ pub fn aegraph_optimize<'a>(
                                             inst_u32,
                                             cv,
                                             &mut stats,
-                                        );
+                                        )?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3039,7 +3087,7 @@ pub fn aegraph_optimize<'a>(
                                             inst_u32,
                                             cval,
                                             &mut stats,
-                                        );
+                                        )?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3079,8 +3127,8 @@ pub fn aegraph_optimize<'a>(
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                             continue;
                                         }
-                                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                        eg.add_enode(c, ENode::Unary { op: Op::Not, ty: ty.0, a: cond_c });
+                                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
+                                        eg.add_enode(c, ENode::Unary { op: Op::Not, ty: ty.0, a: cond_c })?;
                                         eg.set_shape(c, ClassShape::Not(cond_c));
                                         gvn.insert(not_key, c);
                                         if let Some(slot) = inst_class.get_mut(inst) {
@@ -3108,7 +3156,7 @@ pub fn aegraph_optimize<'a>(
                                             inst_u32,
                                             cv,
                                             &mut stats,
-                                        );
+                                        )?;
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
                                         }
@@ -3121,14 +3169,14 @@ pub fn aegraph_optimize<'a>(
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -3184,7 +3232,7 @@ pub fn aegraph_optimize<'a>(
                                     }
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if op == Op::Fneg {
                                     eg.set_shape(c, ClassShape::Fneg(a));
                                 } else if op == Op::Fabs {
@@ -3196,7 +3244,7 @@ pub fn aegraph_optimize<'a>(
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -3228,7 +3276,7 @@ pub fn aegraph_optimize<'a>(
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 if op == Op::Fmul && flags.contains(Flags::CONTRACT) {
                                     eg.set_shape(c, ClassShape::Fmul { a, b });
                                 }
@@ -3238,7 +3286,7 @@ pub fn aegraph_optimize<'a>(
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -3270,7 +3318,7 @@ pub fn aegraph_optimize<'a>(
                                         inst_u32,
                                         u128::from(truth),
                                         &mut stats,
-                                    );
+                                    )?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -3287,21 +3335,21 @@ pub fn aegraph_optimize<'a>(
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                     continue;
                                 }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                                 gvn.insert(key, c);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
                                 }
                                 continue;
                             }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
                         }
 
                         Rewrite::Keep | Rewrite::FloatUnary | Rewrite::FloatBinary => {
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
+                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32))?;
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
@@ -3360,7 +3408,7 @@ fn register_folded_int<'a>(
     inst_u32: u32,
     val: u128,
     stats: &mut AegraphStats,
-) -> EClassId {
+) -> Result<EClassId, SimplifyError> {
     stats.constants_folded = stats.constants_folded.saturating_add(1);
     if val <= u128::from(u64::MAX) {
         let key = GvnKey {
@@ -3371,12 +3419,12 @@ fn register_folded_int<'a>(
             b: low_u32(val >> 32),
             c: 0,
         };
-        let (class, hit) = gvn.intern(key, || eg.make_int_const(ty, inst_u32, val));
+        let (class, hit) = gvn.intern(key, || eg.make_int_const(ty, inst_u32, val))?;
         if hit {
             stats.cse_hits = stats.cse_hits.saturating_add(1);
-            return eg.find(class);
+            return Ok(eg.find(class));
         }
-        return class;
+        return Ok(class);
     }
     eg.make_int_const(ty, inst_u32, val)
 }
@@ -3421,10 +3469,10 @@ fn register_folded_float<'a>(
         c: 0,
     };
     let (class, hit) = gvn.intern(key, || {
-        let c = eg.make_class(ty.0, inst_u32, node);
-        eg.set_const(c, u128::from(bits));
-        c
-    });
+        let c = eg.make_class(ty.0, inst_u32, node)?;
+        eg.set_const(c, u128::from(bits))?;
+        Ok(c)
+    })?;
     if hit {
         stats.cse_hits = stats.cse_hits.saturating_add(1);
         return Ok(eg.find(class));
@@ -3446,46 +3494,46 @@ fn record_binary_shape(
     b: EClassId,
     ca: Option<u128>,
     cb: Option<u128>,
-) {
+) -> Result<(), SimplifyError> {
     match rule {
         BinaryRule::Add => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: a, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: a, c })?;
             } else if let Some(c) = ca {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: b, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: b, c })?;
             }
         }
         BinaryRule::Sub => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c.wrapping_neg() & mask, |c| ClassShape::AddConst { base: a, c });
+                eg.set_const_shape(class, c.wrapping_neg() & mask, |c| ClassShape::AddConst { base: a, c })?;
             }
         }
         BinaryRule::Mul => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: a, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: a, c })?;
             } else if let Some(c) = ca {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: b, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: b, c })?;
             }
         }
         BinaryRule::And => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: a, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: a, c })?;
             } else if let Some(c) = ca {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: b, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: b, c })?;
             }
         }
         BinaryRule::Or => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: a, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: a, c })?;
             } else if let Some(c) = ca {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: b, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: b, c })?;
             }
         }
         BinaryRule::Xor => {
             if let Some(c) = cb {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: a, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: a, c })?;
             } else if let Some(c) = ca {
-                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: b, c });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: b, c })?;
             }
         }
         BinaryRule::Shl => {
@@ -3508,6 +3556,7 @@ fn record_binary_shape(
         | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
         | BinaryRule::Saturating => {}
     }
+    Ok(())
 }
 
 /// Fires inline associative constant reassociation & shift-chaining rules:
@@ -3532,8 +3581,8 @@ fn try_inline_reassoc<'a>(
     ca: Option<u128>,
     cb: Option<u128>,
     stats: &mut AegraphStats,
-) -> Option<EClassId> {
-    match rule {
+) -> Result<Option<EClassId>, SimplifyError> {
+    Ok(match rule {
         BinaryRule::Add | BinaryRule::Sub => {
             let (base, c1, c2) = if rule == BinaryRule::Add {
                 if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
@@ -3541,28 +3590,28 @@ fn try_inline_reassoc<'a>(
                 } else if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                     (eg.find(base), eg.constant(k1), k2)
                 } else {
-                    return None;
+                    return Ok(None);
                 }
             } else if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2.wrapping_neg() & mask)
             } else {
-                return None;
+                return Ok(None);
             };
             let combined = c1.wrapping_add(c2) & mask;
             stats.rewrites = stats.rewrites.saturating_add(1);
             if combined == 0 {
-                return Some(base);
+                return Ok(Some(base));
             }
-            let c_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
+            let c_cls = lookup_or_synth_int_const(eg, gvn, ty, combined)?;
             let (ka, kb) = if base.0 > c_cls.0 { (c_cls, base) } else { (base, c_cls) };
             let key = GvnKey { op: Op::Add.to_byte(), cond: 0, ty, a: ka.0, b: kb.0, c: 0 };
             if let Some(prev) = gvn.lookup(key) {
                 stats.cse_hits = stats.cse_hits.saturating_add(1);
-                return Some(eg.find(prev));
+                return Ok(Some(eg.find(prev)));
             }
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            eg.add_enode(c, ENode::Binary { op: Op::Add, ty, a: base, b: c_cls });
-            eg.set_const_shape(c, combined, |c| ClassShape::AddConst { base, c });
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
+            eg.add_enode(c, ENode::Binary { op: Op::Add, ty, a: base, b: c_cls })?;
+            eg.set_const_shape(c, combined, |c| ClassShape::AddConst { base, c })?;
             gvn.insert(key, c);
             Some(c)
         }
@@ -3573,28 +3622,28 @@ fn try_inline_reassoc<'a>(
             } else if let (Some(k2), ClassShape::MulConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
-                return None;
+                return Ok(None);
             };
             let combined = c1.wrapping_mul(c2) & mask;
             stats.rewrites = stats.rewrites.saturating_add(1);
             if combined == 0 {
-                return Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats));
+                return Ok(Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats)?));
             }
             if combined == 1 {
-                return Some(base);
+                return Ok(Some(base));
             }
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
             if let Some(k) = is_pow2_gt1(combined).filter(|&k| k < bits) {
-                let k_cls = eg.make_synth_int_const(ty, u128::from(k));
-                eg.add_enode(c, ENode::Binary { op: Op::Shl, ty, a: base, b: k_cls });
+                let k_cls = eg.make_synth_int_const(ty, u128::from(k))?;
+                eg.add_enode(c, ENode::Binary { op: Op::Shl, ty, a: base, b: k_cls })?;
                 eg.set_shape(c, ClassShape::ShlConst { base, k });
             } else if combined == mask {
-                eg.add_enode(c, ENode::Unary { op: Op::Neg, ty, a: base });
+                eg.add_enode(c, ENode::Unary { op: Op::Neg, ty, a: base })?;
                 eg.set_shape(c, ClassShape::Neg(base));
             } else {
-                let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
-                eg.add_enode(c, ENode::Binary { op: Op::Mul, ty, a: base, b: k_cls });
-                eg.set_const_shape(c, combined, |c| ClassShape::MulConst { base, c });
+                let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined)?;
+                eg.add_enode(c, ENode::Binary { op: Op::Mul, ty, a: base, b: k_cls })?;
+                eg.set_const_shape(c, combined, |c| ClassShape::MulConst { base, c })?;
             }
             Some(c)
         }
@@ -3605,26 +3654,26 @@ fn try_inline_reassoc<'a>(
             } else if let (Some(k2), ClassShape::AndConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
-                return None;
+                return Ok(None);
             };
             let combined = (c1 & c2) & mask;
             stats.rewrites = stats.rewrites.saturating_add(1);
             if combined == 0 {
-                return Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats));
+                return Ok(Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats)?));
             }
             if combined == mask {
-                return Some(base);
+                return Ok(Some(base));
             }
-            let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
+            let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined)?;
             let (ka, kb) = if base.0 > k_cls.0 { (k_cls, base) } else { (base, k_cls) };
             let key = GvnKey { op: Op::And.to_byte(), cond: 0, ty, a: ka.0, b: kb.0, c: 0 };
             if let Some(prev) = gvn.lookup(key) {
                 stats.cse_hits = stats.cse_hits.saturating_add(1);
-                return Some(eg.find(prev));
+                return Ok(Some(eg.find(prev)));
             }
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            eg.add_enode(c, ENode::Binary { op: Op::And, ty, a: base, b: k_cls });
-            eg.set_const_shape(c, combined, |c| ClassShape::AndConst { base, c });
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
+            eg.add_enode(c, ENode::Binary { op: Op::And, ty, a: base, b: k_cls })?;
+            eg.set_const_shape(c, combined, |c| ClassShape::AndConst { base, c })?;
             gvn.insert(key, c);
             Some(c)
         }
@@ -3635,26 +3684,26 @@ fn try_inline_reassoc<'a>(
             } else if let (Some(k2), ClassShape::OrConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
-                return None;
+                return Ok(None);
             };
             let combined = (c1 | c2) & mask;
             stats.rewrites = stats.rewrites.saturating_add(1);
             if combined == mask {
-                return Some(register_folded_int(eg, gvn, ty, inst_u32, mask, stats));
+                return Ok(Some(register_folded_int(eg, gvn, ty, inst_u32, mask, stats)?));
             }
             if combined == 0 {
-                return Some(base);
+                return Ok(Some(base));
             }
-            let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
+            let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined)?;
             let (ka, kb) = if base.0 > k_cls.0 { (k_cls, base) } else { (base, k_cls) };
             let key = GvnKey { op: Op::Or.to_byte(), cond: 0, ty, a: ka.0, b: kb.0, c: 0 };
             if let Some(prev) = gvn.lookup(key) {
                 stats.cse_hits = stats.cse_hits.saturating_add(1);
-                return Some(eg.find(prev));
+                return Ok(Some(eg.find(prev)));
             }
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            eg.add_enode(c, ENode::Binary { op: Op::Or, ty, a: base, b: k_cls });
-            eg.set_const_shape(c, combined, |c| ClassShape::OrConst { base, c });
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
+            eg.add_enode(c, ENode::Binary { op: Op::Or, ty, a: base, b: k_cls })?;
+            eg.set_const_shape(c, combined, |c| ClassShape::OrConst { base, c })?;
             gvn.insert(key, c);
             Some(c)
         }
@@ -3665,66 +3714,68 @@ fn try_inline_reassoc<'a>(
             } else if let (Some(k2), ClassShape::XorConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
-                return None;
+                return Ok(None);
             };
             let combined = (c1 ^ c2) & mask;
             stats.rewrites = stats.rewrites.saturating_add(1);
             if combined == 0 {
-                return Some(base);
+                return Ok(Some(base));
             }
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
             if combined == mask {
-                eg.add_enode(c, ENode::Unary { op: Op::Not, ty, a: base });
+                eg.add_enode(c, ENode::Unary { op: Op::Not, ty, a: base })?;
                 eg.set_shape(c, ClassShape::Not(base));
             } else {
-                let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
+                let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined)?;
                 let (ka, kb) = if base.0 > k_cls.0 { (k_cls, base) } else { (base, k_cls) };
                 let key = GvnKey { op: Op::Xor.to_byte(), cond: 0, ty, a: ka.0, b: kb.0, c: 0 };
                 if let Some(prev) = gvn.lookup(key) {
                     stats.cse_hits = stats.cse_hits.saturating_add(1);
-                    return Some(eg.find(prev));
+                    return Ok(Some(eg.find(prev)));
                 }
-                eg.add_enode(c, ENode::Binary { op: Op::Xor, ty, a: base, b: k_cls });
-                eg.set_const_shape(c, combined, |c| ClassShape::XorConst { base, c });
+                eg.add_enode(c, ENode::Binary { op: Op::Xor, ty, a: base, b: k_cls })?;
+                eg.set_const_shape(c, combined, |c| ClassShape::XorConst { base, c })?;
                 gvn.insert(key, c);
             }
             Some(c)
         }
 
         BinaryRule::Shl => {
-            let k2 = low_u32(cb? % u128::from(bits));
+            let Some(cb) = cb else { return Ok(None) };
+            let k2 = low_u32(cb % u128::from(bits));
             let ClassShape::ShlConst { base, k: k1 } = eg.shape_of(a) else {
-                return None;
+                return Ok(None);
             };
             let base = eg.find(base);
             let sum = k1.saturating_add(k2);
             if sum >= bits {
                 stats.rewrites = stats.rewrites.saturating_add(1);
-                return Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats));
+                return Ok(Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats)?));
             }
             stats.rewrites = stats.rewrites.saturating_add(1);
-            let k_cls = eg.make_synth_int_const(ty, u128::from(sum));
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            eg.add_enode(c, ENode::Binary { op: Op::Shl, ty, a: base, b: k_cls });
+            let k_cls = eg.make_synth_int_const(ty, u128::from(sum))?;
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
+            eg.add_enode(c, ENode::Binary { op: Op::Shl, ty, a: base, b: k_cls })?;
             eg.set_shape(c, ClassShape::ShlConst { base, k: sum });
             Some(c)
         }
 
         BinaryRule::Lshr => {
-            let k2 = low_u32(cb? % u128::from(bits));
+            let Some(cb) = cb else { return Ok(None) };
+            let k2 = low_u32(cb % u128::from(bits));
             let ClassShape::LshrConst { base, k: k1 } = eg.shape_of(a) else {
-                return None;
+                return Ok(None);
             };
             let base = eg.find(base);
             let sum = k1.saturating_add(k2);
             if sum >= bits {
                 stats.rewrites = stats.rewrites.saturating_add(1);
-                return Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats));
+                return Ok(Some(register_folded_int(eg, gvn, ty, inst_u32, 0, stats)?));
             }
             stats.rewrites = stats.rewrites.saturating_add(1);
-            let k_cls = eg.make_synth_int_const(ty, u128::from(sum));
-            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            eg.add_enode(c, ENode::Binary { op: Op::Lshr, ty, a: base, b: k_cls });
+            let k_cls = eg.make_synth_int_const(ty, u128::from(sum))?;
+            let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32))?;
+            eg.add_enode(c, ENode::Binary { op: Op::Lshr, ty, a: base, b: k_cls })?;
             eg.set_shape(c, ClassShape::LshrConst { base, k: sum });
             Some(c)
         }
@@ -3732,7 +3783,7 @@ fn try_inline_reassoc<'a>(
         BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem
         | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
         | BinaryRule::Saturating => None,
-    }
+    })
 }
 
 /// Reuses an existing dominating constant e-class when available in `gvn`, else allocates a
@@ -3743,7 +3794,7 @@ fn lookup_or_synth_int_const<'a>(
     gvn: &ScopedGvn<'a>,
     ty: u16,
     val: u128,
-) -> EClassId {
+) -> Result<EClassId, SimplifyError> {
     if val <= u128::from(u64::MAX) {
         let key = GvnKey {
             op: Op::Iconst.to_byte(),
@@ -3754,7 +3805,7 @@ fn lookup_or_synth_int_const<'a>(
             c: 0,
         };
         if let Some(prev) = gvn.lookup(key) {
-            return eg.find(prev);
+            return Ok(eg.find(prev));
         }
     }
     eg.make_synth_int_const(ty, val)
@@ -4061,7 +4112,7 @@ fn elaborate<'a>(
         if !reached.get(b).copied().unwrap_or(false) {
             continue;
         }
-        func.block_starts.push(usize_u32(func.ops.len()));
+        func.block_starts.push(output_index(func.ops.len(), 1)?);
         func.block_kinds.push(view.block_kinds.get(b).copied().unwrap_or(0));
 
         let range = view.block(Block(usize_u32(b)));
@@ -4082,10 +4133,10 @@ fn elaborate<'a>(
 
             // If this instruction is a folded `Br`/`Switch`, emit `Op::Jump` directly.
             if let Some((target_blk, arg_start, arg_len)) = jump_choice[inst].target(view.extra) {
-                let extra_at = usize_u32(func.extra.len());
+                let extra_at = output_index(func.extra.len(), 1)?;
                 let mapped_blk = block_map.get(u32_ix(target_blk)).copied().unwrap_or(0);
-                func.extra.push(mapped_blk);
-                func.extra.push(usize_u32(arg_len));
+                push_extra(&mut func, mapped_blk)?;
+                push_extra(&mut func, usize_u32(arg_len))?;
                 if let Some(args) = view.extra.get(arg_start..arg_start + arg_len) {
                     for &raw in args {
                         let val_pos = func.extra.len();
@@ -4098,10 +4149,10 @@ fn elaborate<'a>(
                             true,
                             val_pos,
                         );
-                        func.extra.push(val_word);
+                        push_extra(&mut func, val_word)?;
                     }
                 }
-                push_raw_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, extra_at, 0, view_loc(view, inst));
+                push_raw_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, extra_at, 0, view_loc(view, inst))?;
                 continue;
             }
 
@@ -4119,7 +4170,7 @@ fn elaborate<'a>(
                     &class_emitted,
                     &mut fixups,
                     &mut func,
-                );
+                )?;
                 if let Some(slot) = cls_opt
                     .filter(|c| eg.class_owner.get(c.idx()).copied().unwrap_or(NONE) == inst_u32)
                     .and_then(|c| class_emitted.get_mut(c.idx()))
@@ -4144,7 +4195,7 @@ fn elaborate<'a>(
                     &mut fixups,
                     loc,
                     &mut func,
-                );
+                )?;
                 if let Some(slot) = class_emitted.get_mut(c.idx()) {
                     *slot = emitted_v;
                 }
@@ -4182,6 +4233,21 @@ fn view_loc(view: &View<'_>, inst: usize) -> u32 {
 }
 
 #[inline]
+fn output_index(len: usize, count: usize) -> Result<u32, SimplifyError> {
+    if len >= u32_ix(NONE) || count > u32_ix(NONE) - len {
+        return Err(SimplifyError::Refused { inst: 0, what: "aegraph output index capacity" });
+    }
+    Ok(usize_u32(len))
+}
+
+#[inline]
+fn push_extra(func: &mut Func<Alloc<'_>>, word: u32) -> Result<(), SimplifyError> {
+    output_index(func.extra.len(), 1)?;
+    func.extra.push(word);
+    Ok(())
+}
+
+#[inline]
 fn push_raw_inst(
     func: &mut Func<Alloc<'_>>,
     op: Op,
@@ -4190,18 +4256,18 @@ fn push_raw_inst(
     data: u32,
     attr: u32,
     loc: u32,
-) -> u32 {
-    let id = usize_u32(func.ops.len());
+) -> Result<u32, SimplifyError> {
+    let id = output_index(func.ops.len(), 1)?;
     func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
     func.attrs.push(attr);
     func.locs.push(loc);
-    id
+    Ok(id)
 }
 
-pub(super) fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> u32 {
+pub(super) fn try_emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> Result<u32, SimplifyError> {
     let bits = ty.bits(func.head.ptr_bits);
     let masked = val & arith::mask(bits);
     if bits <= 32 {
@@ -4209,8 +4275,9 @@ pub(super) fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc:
     }
     let signed = arith::sext(masked, bits);
     let Ok(small) = i32::try_from(signed) else {
-        let at = usize_u32(func.extra.len());
+        output_index(func.ops.len(), 1)?;
         let nw = ty.const_words();
+        let at = output_index(func.extra.len(), u32_ix(nw))?;
         for i in 0..nw {
             func.extra.push(low_u32(masked >> (i * 32)));
         }
@@ -4253,20 +4320,20 @@ fn resolve_class_operand(
     pos: usize,
     loc: u32,
     func: &mut Func<Alloc<'_>>,
-) -> u32 {
+) -> Result<u32, SimplifyError> {
     let root = eg.find_const(c);
     let mapped = class_emitted.get(root.idx()).copied().unwrap_or(NONE);
     if mapped != NONE {
-        return mapped;
+        return Ok(mapped);
     }
     // Synthetic constant e-class (`owner == NONE`): materialize right before use!
     if eg.class_owner.get(root.idx()).copied().unwrap_or(NONE) == NONE {
         if let ENode::IntConst { ty, val } = eg.best(root) {
-            return emit_int_const(func, Ty(ty), eg.constant(val), loc);
+            return try_emit_int_const(func, Ty(ty), eg.constant(val), loc);
         }
     }
     fixups.push(ClassFixup { in_extra, pos, target_class: root });
-    0
+    Ok(0)
 }
 
 #[expect(
@@ -4285,7 +4352,7 @@ fn emit_enode(
     fixups: &mut Vec<ClassFixup, Alloc<'_>>,
     loc: u32,
     func: &mut Func<Alloc<'_>>,
-) -> u32 {
+) -> Result<u32, SimplifyError> {
     match node {
         ENode::Orig(orig_inst) => emit_orig_inst(
             view,
@@ -4298,17 +4365,17 @@ fn emit_enode(
             fixups,
             func,
         ),
-        ENode::IntConst { ty, val } => emit_int_const(func, Ty(ty), eg.constant(val), loc),
+        ENode::IntConst { ty, val } => try_emit_int_const(func, Ty(ty), eg.constant(val), loc),
         ENode::F32Const(bits) => push_raw_inst(func, Op::Fconst, Flags::NONE, Ty::F32, bits, 0, loc),
         ENode::F64Const(bits) => {
-            let at = usize_u32(func.extra.len());
-            func.extra.push(low_u32(u128::from(bits)));
-            func.extra.push(low_u32(u128::from(bits >> 32)));
+            let at = output_index(func.extra.len(), 1)?;
+            push_extra(func, low_u32(u128::from(bits)))?;
+            push_extra(func, low_u32(u128::from(bits >> 32)))?;
             push_raw_inst(func, Op::FconstWide, Flags::NONE, Ty::F64, at, 0, loc)
         }
         ENode::Unary { op, ty, a } => {
             let data_pos = func.ops.len();
-            let a_v = resolve_class_operand(a, eg, class_emitted, fixups, false, data_pos, loc, func);
+            let a_v = resolve_class_operand(a, eg, class_emitted, fixups, false, data_pos, loc, func)?;
             // Re-check `data_pos` in case `a` materialized a synthetic const before us.
             let final_pos = func.ops.len();
             if final_pos != data_pos {
@@ -4324,7 +4391,7 @@ fn emit_enode(
             let b_root = eg.find_const(b);
             let a_pre = if eg.class_owner.get(a_root.idx()).copied().unwrap_or(NONE) == NONE {
                 if let ENode::IntConst { ty: cty, val } = eg.best(a_root) {
-                    Some(emit_int_const(func, Ty(cty), eg.constant(val), loc))
+                    Some(try_emit_int_const(func, Ty(cty), eg.constant(val), loc)?)
                 } else {
                     None
                 }
@@ -4333,39 +4400,39 @@ fn emit_enode(
             };
             let b_pre = if eg.class_owner.get(b_root.idx()).copied().unwrap_or(NONE) == NONE {
                 if let ENode::IntConst { ty: cty, val } = eg.best(b_root) {
-                    Some(emit_int_const(func, Ty(cty), eg.constant(val), loc))
+                    Some(try_emit_int_const(func, Ty(cty), eg.constant(val), loc)?)
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let at = usize_u32(func.extra.len());
+            let at = output_index(func.extra.len(), 1)?;
             let pos_a = func.extra.len();
             let va = match a_pre {
                 Some(v) => v,
-                None => resolve_class_operand(a_root, eg, class_emitted, fixups, true, pos_a, loc, func),
+                None => resolve_class_operand(a_root, eg, class_emitted, fixups, true, pos_a, loc, func)?,
             };
-            func.extra.push(va);
+            push_extra(func, va)?;
             let pos_b = func.extra.len();
             let vb = match b_pre {
                 Some(v) => v,
-                None => resolve_class_operand(b_root, eg, class_emitted, fixups, true, pos_b, loc, func),
+                None => resolve_class_operand(b_root, eg, class_emitted, fixups, true, pos_b, loc, func)?,
             };
-            func.extra.push(vb);
+            push_extra(func, vb)?;
             push_raw_inst(func, op, Flags::NONE, Ty(ty), at, 0, loc)
         }
         ENode::Fma { ty, flags, a, b, c: fc } => {
-            let at = usize_u32(func.extra.len());
+            let at = output_index(func.extra.len(), 1)?;
             let pa = func.extra.len();
-            let va = resolve_class_operand(a, eg, class_emitted, fixups, true, pa, loc, func);
-            func.extra.push(va);
+            let va = resolve_class_operand(a, eg, class_emitted, fixups, true, pa, loc, func)?;
+            push_extra(func, va)?;
             let pb = func.extra.len();
-            let vb = resolve_class_operand(b, eg, class_emitted, fixups, true, pb, loc, func);
-            func.extra.push(vb);
+            let vb = resolve_class_operand(b, eg, class_emitted, fixups, true, pb, loc, func)?;
+            push_extra(func, vb)?;
             let pc = func.extra.len();
-            let vc = resolve_class_operand(fc, eg, class_emitted, fixups, true, pc, loc, func);
-            func.extra.push(vc);
+            let vc = resolve_class_operand(fc, eg, class_emitted, fixups, true, pc, loc, func)?;
+            push_extra(func, vc)?;
             let fma_flags = Flags(flags & flags_and.get(inst).copied().unwrap_or(u8::MAX));
             push_raw_inst(func, Op::Fma, fma_flags, Ty(ty), at, 0, loc)
         }
@@ -4373,10 +4440,10 @@ fn emit_enode(
             let (divisor, plan) = eg.divisions[u32_ix(plan.0)];
             let _ = inst;
             let a_root = eg.find_const(a);
-            let push_bin = |func: &mut Func<Alloc<'_>>, op: Op, lhs: u32, rhs: u32| -> u32 {
-                let at = usize_u32(func.extra.len());
-                func.extra.push(lhs);
-                func.extra.push(rhs);
+            let push_bin = |func: &mut Func<Alloc<'_>>, op: Op, lhs: u32, rhs: u32| -> Result<u32, SimplifyError> {
+                let at = output_index(func.extra.len(), 1)?;
+                push_extra(func, lhs)?;
+                push_extra(func, rhs)?;
                 push_raw_inst(func, op, Flags::NONE, Ty::I64, at, 0, loc)
             };
             let push_bin_fix = |func: &mut Func<Alloc<'_>>,
@@ -4384,54 +4451,54 @@ fn emit_enode(
                                 op: Op,
                                 lhs_cls: EClassId,
                                 rhs: u32|
-             -> u32 {
-                let at = usize_u32(func.extra.len());
+             -> Result<u32, SimplifyError> {
+                let at = output_index(func.extra.len(), 1)?;
                 let pl = func.extra.len();
-                let vl = resolve_class_operand(lhs_cls, eg, class_emitted, fixups, true, pl, loc, func);
-                func.extra.push(vl);
-                func.extra.push(rhs);
+                let vl = resolve_class_operand(lhs_cls, eg, class_emitted, fixups, true, pl, loc, func)?;
+                push_extra(func, vl)?;
+                push_extra(func, rhs)?;
                 push_raw_inst(func, op, Flags::NONE, Ty::I64, at, 0, loc)
             };
 
             let quot = match plan {
                 MagicUdiv64::CompareGe(d) => {
-                    let c_d = emit_int_const(func, Ty::I64, u128::from(d), loc);
-                    let at = usize_u32(func.extra.len());
-                    func.extra.push(IntCond::Uge.word());
+                    let c_d = try_emit_int_const(func, Ty::I64, u128::from(d), loc)?;
+                    let at = output_index(func.extra.len(), 1)?;
+                    push_extra(func, IntCond::Uge.word())?;
                     let pa = func.extra.len();
-                    let va = resolve_class_operand(a_root, eg, class_emitted, fixups, true, pa, loc, func);
-                    func.extra.push(va);
-                    func.extra.push(c_d);
-                    let cmp = push_raw_inst(func, Op::Icmp, Flags::NONE, Ty::I1, at, 0, loc);
-                    push_raw_inst(func, Op::Zext, Flags::NONE, Ty::I64, cmp, 0, loc)
+                    let va = resolve_class_operand(a_root, eg, class_emitted, fixups, true, pa, loc, func)?;
+                    push_extra(func, va)?;
+                    push_extra(func, c_d)?;
+                    let cmp = push_raw_inst(func, Op::Icmp, Flags::NONE, Ty::I1, at, 0, loc)?;
+                    push_raw_inst(func, Op::Zext, Flags::NONE, Ty::I64, cmp, 0, loc)?
                 }
                 MagicUdiv64::MulShift { magic, shift } => {
-                    let c_m = emit_int_const(func, Ty::I64, u128::from(magic), loc);
-                    let hi = push_bin_fix(func, fixups, Op::Umulhi, a_root, c_m);
+                    let c_m = try_emit_int_const(func, Ty::I64, u128::from(magic), loc)?;
+                    let hi = push_bin_fix(func, fixups, Op::Umulhi, a_root, c_m)?;
                     if shift == 0 {
                         hi
                     } else {
-                        let c_s = emit_int_const(func, Ty::I64, u128::from(shift), loc);
-                        push_bin(func, Op::Lshr, hi, c_s)
+                        let c_s = try_emit_int_const(func, Ty::I64, u128::from(shift), loc)?;
+                        push_bin(func, Op::Lshr, hi, c_s)?
                     }
                 }
                 MagicUdiv64::MulAddShift { magic, post_shift } => {
-                    let c_m = emit_int_const(func, Ty::I64, u128::from(magic), loc);
-                    let q = push_bin_fix(func, fixups, Op::Umulhi, a_root, c_m);
-                    let diff = push_bin_fix(func, fixups, Op::Sub, a_root, q);
-                    let c_one = emit_int_const(func, Ty::I64, 1, loc);
-                    let half = push_bin(func, Op::Lshr, diff, c_one);
-                    let sum = push_bin(func, Op::Add, half, q);
+                    let c_m = try_emit_int_const(func, Ty::I64, u128::from(magic), loc)?;
+                    let q = push_bin_fix(func, fixups, Op::Umulhi, a_root, c_m)?;
+                    let diff = push_bin_fix(func, fixups, Op::Sub, a_root, q)?;
+                    let c_one = try_emit_int_const(func, Ty::I64, 1, loc)?;
+                    let half = push_bin(func, Op::Lshr, diff, c_one)?;
+                    let sum = push_bin(func, Op::Add, half, q)?;
                     if post_shift == 0 {
                         sum
                     } else {
-                        let c_s = emit_int_const(func, Ty::I64, u128::from(post_shift), loc);
-                        push_bin(func, Op::Lshr, sum, c_s)
+                        let c_s = try_emit_int_const(func, Ty::I64, u128::from(post_shift), loc)?;
+                        push_bin(func, Op::Lshr, sum, c_s)?
                     }
                 }
             };
             if !is_rem {
-                quot
+                Ok(quot)
             } else {
                 // For 2-bit divisors (`divisor == 2^hi + 2^lo`, e.g. 3, 5, 6, 9, 10, 12, ...),
                 // synthesize `quot * divisor` via shift-add so scalar code avoids the multiply
@@ -4439,18 +4506,18 @@ fn emit_enode(
                 let prod = if divisor.count_ones() == 2 {
                     let lo = divisor.trailing_zeros();
                     let hi = (divisor ^ (1u64 << lo)).trailing_zeros();
-                    let c_hi = emit_int_const(func, Ty::I64, u128::from(hi), loc);
-                    let t_hi = push_bin(func, Op::Shl, quot, c_hi);
+                    let c_hi = try_emit_int_const(func, Ty::I64, u128::from(hi), loc)?;
+                    let t_hi = push_bin(func, Op::Shl, quot, c_hi)?;
                     let t_lo = if lo == 0 {
                         quot
                     } else {
-                        let c_lo = emit_int_const(func, Ty::I64, u128::from(lo), loc);
-                        push_bin(func, Op::Shl, quot, c_lo)
+                        let c_lo = try_emit_int_const(func, Ty::I64, u128::from(lo), loc)?;
+                        push_bin(func, Op::Shl, quot, c_lo)?
                     };
-                    push_bin(func, Op::Add, t_hi, t_lo)
+                    push_bin(func, Op::Add, t_hi, t_lo)?
                 } else {
-                    let c_d = emit_int_const(func, Ty::I64, u128::from(divisor), loc);
-                    push_bin(func, Op::Mul, quot, c_d)
+                    let c_d = try_emit_int_const(func, Ty::I64, u128::from(divisor), loc)?;
+                    push_bin(func, Op::Mul, quot, c_d)?
                 };
                 push_bin_fix(func, fixups, Op::Sub, a_root, prod)
             }
@@ -4472,7 +4539,7 @@ fn emit_orig_inst(
     class_emitted: &[u32],
     fixups: &mut Vec<ClassFixup, Alloc<'_>>,
     func: &mut Func<Alloc<'_>>,
-) -> u32 {
+) -> Result<u32, SimplifyError> {
     let op = view.op(inst);
     let flags = Flags(view.flags.get(inst).copied().unwrap_or(0) & flags_mask);
     let ty = Ty(view.tys.get(inst).copied().unwrap_or(0));
@@ -4495,25 +4562,26 @@ fn emit_orig_inst(
             | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
         ) => view.data.get(inst).copied().unwrap_or(0),
         Layout::Extra(fields) => {
-            let start = usize_u32(func.extra.len());
+            let start = output_index(func.extra.len(), 1)?;
             let mut at = u32_ix(view.data.get(inst).copied().unwrap_or(0));
             let mut scrutinee: Option<u32> = None;
             let words = view.extra;
 
             let emit_target = |at: &mut usize,
                                func: &mut Func<Alloc<'_>>,
-                               fixups: &mut Vec<ClassFixup, Alloc<'_>>| {
+                               fixups: &mut Vec<ClassFixup, Alloc<'_>>| -> Result<(), SimplifyError> {
                 let raw_blk = words.get(*at).copied().unwrap_or(0);
                 let n = u32_ix(words.get(*at + 1).copied().unwrap_or(0));
-                func.extra.push(block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0));
-                func.extra.push(usize_u32(n));
+                push_extra(func, block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0))?;
+                push_extra(func, usize_u32(n))?;
                 for k in 0..n {
                     let raw_v = words.get(*at + 2 + k).copied().unwrap_or(0);
                     let pos = func.extra.len();
                     let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
-                    func.extra.push(w);
+                    push_extra(func, w)?;
                 }
                 *at += 2 + n;
+                Ok(())
             };
 
             for &field in fields {
@@ -4523,12 +4591,12 @@ fn emit_orig_inst(
                         scrutinee = Some(raw_v);
                         let pos = func.extra.len();
                         let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
-                        func.extra.push(w);
+                        push_extra(func, w)?;
                         at += 1;
                     }
                     Field::Block => {
                         let raw_blk = words.get(at).copied().unwrap_or(0);
-                        func.extra.push(block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0));
+                        push_extra(func, block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0))?;
                         at += 1;
                     }
                     Field::Imm
@@ -4541,35 +4609,36 @@ fn emit_orig_inst(
                     | Field::Slot
                     | Field::Intrinsic
                     | Field::Asm => {
-                        func.extra.push(words.get(at).copied().unwrap_or(0));
+                        push_extra(func, words.get(at).copied().unwrap_or(0))?;
                         at += 1;
                     }
-                    Field::Target => emit_target(&mut at, func, fixups),
+                    Field::Target => emit_target(&mut at, func, fixups)?,
                     Field::Values => {
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
-                        func.extra.push(usize_u32(n));
+                        push_extra(func, usize_u32(n))?;
                         for k in 0..n {
                             let raw_v = words.get(at + 1 + k).copied().unwrap_or(0);
                             let pos = func.extra.len();
                             let w =
                                 resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
-                            func.extra.push(w);
+                            push_extra(func, w)?;
                         }
                         at += 1 + n;
                     }
                     Field::Blocks => {
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
-                        func.extra.push(usize_u32(n));
+                        push_extra(func, usize_u32(n))?;
                         for k in 0..n {
                             let raw_b = words.get(at + 1 + k).copied().unwrap_or(0);
-                            func.extra.push(block_map.get(u32_ix(raw_b)).copied().unwrap_or(0));
+                            push_extra(func, block_map.get(u32_ix(raw_b)).copied().unwrap_or(0))?;
                         }
                         at += 1 + n;
                     }
                     Field::Mask => {
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
-                        func.extra.push(usize_u32(n));
-                        if let Some(slice) = words.get(at + 1..at + 1 + n) {
+                        push_extra(func, usize_u32(n))?;
+                        if let Some(slice) = words.get(at + 1..at + 1 + n).filter(|s| !s.is_empty()) {
+                            output_index(func.extra.len(), slice.len())?;
                             func.extra.extend_from_slice(slice);
                         }
                         at += 1 + n;
@@ -4577,6 +4646,7 @@ fn emit_orig_inst(
                     Field::Const => {
                         let nw = u32_ix(ty.const_words());
                         if let Some(slice) = words.get(at..at + nw) {
+                            output_index(func.extra.len(), slice.len())?;
                             func.extra.extend_from_slice(slice);
                         }
                         at += nw;
@@ -4586,14 +4656,15 @@ fn emit_orig_inst(
                             .and_then(|s| view.tys.get(u32_ix(s)).copied())
                             .map_or(0, |t| u32_ix(Ty(t).const_words()));
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
-                        func.extra.push(usize_u32(n));
+                        push_extra(func, usize_u32(n))?;
                         at += 1;
                         for _ in 0..n {
                             if let Some(slice) = words.get(at..at + width) {
+                                output_index(func.extra.len(), slice.len())?;
                                 func.extra.extend_from_slice(slice);
                             }
                             at += width;
-                            emit_target(&mut at, func, fixups);
+                            emit_target(&mut at, func, fixups)?;
                         }
                     }
                 }
@@ -4893,12 +4964,12 @@ mod tests {
         let mark = gvn.mark();
         gvn.insert(b, EClassId(8));
         let inner = gvn.mark();
-        let (class, hit) = gvn.intern(a, || panic!("hit must not construct another class"));
+        let (class, hit) = gvn.intern(a, || panic!("hit must not construct another class")).expect("intern");
         assert!(hit);
         assert_eq!(class, EClassId(7));
         gvn.insert(b, EClassId(10));
         let third = GvnKey { c: 1, ..a };
-        let (class, hit) = gvn.intern(third, || EClassId(11));
+        let (class, hit) = gvn.intern(third, || Ok(EClassId(11))).expect("intern");
         assert!(!hit);
         assert_eq!(class, EClassId(11));
         assert_eq!(gvn.lookup(third), None);
@@ -4924,23 +4995,23 @@ mod tests {
         let alloc = heap.alloc();
         let mut eg = AeGraph::new(1, alloc);
         let value = (1u128 << 127) | 17;
-        let a = eg.make_synth_int_const(Ty::I128.0, value);
-        let b = eg.make_synth_int_const(Ty::I128.0, value);
-        let x = eg.make_class(Ty::I128.0, 0, ENode::Orig(0));
-        let cond = eg.make_class(Ty::I1.0, 1, ENode::Orig(1));
+        let a = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
+        let b = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
+        let x = eg.make_class(Ty::I128.0, 0, ENode::Orig(0)).expect("graph capacity");
+        let cond = eg.make_class(Ty::I1.0, 1, ENode::Orig(1)).expect("graph capacity");
         let mut ctx = ScopedCtxEq::new(alloc);
         ctx.enter(0, false);
         ctx.enter(1, true);
-        ctx.union(x, a, &eg);
-        ctx.union(x, b, &eg);
-        ctx.set_truth(cond, true, &eg);
+        ctx.union(x, a, &eg).expect("graph capacity");
+        ctx.union(x, b, &eg).expect("graph capacity");
+        ctx.set_truth(cond, true, &eg).expect("graph capacity");
         for i in 2u128..130 {
-            eg.make_synth_int_const(Ty::I128.0, i);
+            eg.make_synth_int_const(Ty::I128.0, i).expect("graph capacity");
         }
-        let again = eg.make_synth_int_const(Ty::I128.0, value);
+        let again = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
         assert!(eg.best(a) == eg.best(b) && eg.best(a) == eg.best(again));
-        let narrow = eg.make_synth_int_const(Ty::I32.0, 17);
-        let wide = eg.make_synth_int_const(Ty::I64.0, 17);
+        let narrow = eg.make_synth_int_const(Ty::I32.0, 17).expect("graph capacity");
+        let wide = eg.make_synth_int_const(Ty::I64.0, 17).expect("graph capacity");
         assert!(eg.const_id(narrow) == eg.const_id(wide));
         assert!(eg.best(narrow) != eg.best(wide));
         assert!(eg.const_id(wide) != eg.const_id(a));
@@ -4952,7 +5023,7 @@ mod tests {
         assert_eq!(ctx.const_of(x, &eg), None);
         assert_eq!(ctx.const_of(cond, &eg), None);
         ctx.enter(2, true);
-        ctx.set_truth(cond, false, &eg);
+        ctx.set_truth(cond, false, &eg).expect("graph capacity");
         assert_eq!(ctx.const_of(cond, &eg), Some(0));
     }
 

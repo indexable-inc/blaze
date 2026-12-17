@@ -204,7 +204,7 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
 pub enum InlineError {
     /// A table past what its index can name.
     Build(BuildError),
-    /// The output breaks a rule of the verifier: an inliner bug.
+    /// A caller, callee or the inlined output breaks a verifier rule.
     Verify(VerifyError),
     /// Instruction `inst` of the body holding it is a form the inliner does not take.
     Refused { inst: usize, what: &'static str },
@@ -214,7 +214,7 @@ impl fmt::Display for InlineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InlineError::Build(error) => write!(f, "the inlined function: {error}"),
-            InlineError::Verify(error) => write!(f, "the inlined function is not LIR: {error}"),
+            InlineError::Verify(error) => write!(f, "invalid LIR during inlining: {error}"),
             InlineError::Refused { inst, what } => {
                 write!(f, "v{inst}: {what} (refused by the inliner, blaze_lir::inline)")
             }
@@ -452,10 +452,10 @@ fn summary_of_with_base<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
-    if let Some(&summary) = summaries.get(&id) {
-        return Ok(summary);
-    }
-    if let Some(summary) = base.and_then(|map| map.get_summary(id)) {
+    if let Some(summary) = summaries.get(&id).copied().or_else(|| base.and_then(|map| map.get_summary(id))) {
+        // A precomputed summary does not certify the provider's current columns.
+        // On a miss try_compute checks the view before summarizing it.
+        verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
         return Ok(summary);
     }
     let summary = FnSummary::try_compute(view, alloc)
@@ -925,8 +925,8 @@ fn plan_trivial<'v, A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
+    verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
     let mut nodes = Vec::new_in(*alloc);
-    let mut node_summaries: OwnVec<Option<FnSummary>, A> = OwnVec::new_in(*alloc);
     let mut children: Map<(u32, usize), u32, FixedState, A> = new_map(alloc);
     nodes.push(Node {
         id: root,
@@ -940,25 +940,27 @@ fn plan_trivial<'v, A: Allocator + Copy>(
         invoke_unwind_kind: None,
         in_cleanup: false,
     });
-    node_summaries.push(None);
-    // Keep each caller's use index and cleanup paths while descending into its callees.
+    // Only non-root frames have a callee summary, needed once when that frame closes.
     let mut stack = OwnVec::new_in(*alloc);
-    stack.push((0u32, 0usize, None, cleanup_blocks(view, alloc)?));
+    stack.push((0u32, 0usize, None, cleanup_blocks(view, alloc)?, None));
     let mut used = 0u64;
     while let Some(top) = stack.last_mut() {
         let (n, at) = (top.0, top.1);
-        let body = nodes[n as usize].view;
+        let caller = nodes.get(n as usize).ok_or(InlineError::Refused {
+            inst: at,
+            what: "caller missing from the trivial inline plan",
+        })?;
+        let body = caller.view;
         if at == body.len() {
+            let callee_summary = top.4;
             stack.pop();
-            if n != 0 {
-                let summary = node_summaries[n as usize].expect("callee summary recorded");
+            if let Some(summary) = callee_summary {
                 if !closed_with(body, summary, n, &children)? {
                     for node in &nodes[n as usize..] {
                         used -= trivial_growth(node.view);
                         children.remove(&(node.parent, node.site));
                     }
                     nodes.truncate(n as usize);
-                    node_summaries.truncate(n as usize);
                 }
             }
             continue;
@@ -971,14 +973,20 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc)?
         {
             // With no intervening invoke, the entire splice inherits cleanup semantics.
-            let in_cleanup = nodes[n as usize].in_cleanup
-                || (!top.3.is_empty() && top.3[block_of_inst(body, at).expect("call block") as usize]);
+            let in_cleanup = if caller.in_cleanup || top.3.is_empty() {
+                caller.in_cleanup
+            } else {
+                block_of_inst(body, at)
+                    .and_then(|block| top.3.get(block as usize))
+                    .copied()
+                    .ok_or(InlineError::Refused { inst: at, what: "call outside the cleanup block map" })?
+            };
             if in_cleanup && has_inner_eh(callee) {
                 continue;
             }
             let child = row(nodes.len(), "inlined bodies")?;
             used += trivial_growth(callee);
-            let depth = nodes[n as usize].depth + 1;
+            let depth = caller.depth + 1;
             nodes.push(Node {
                 id,
                 view: callee,
@@ -991,9 +999,8 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 invoke_unwind_kind: None,
                 in_cleanup,
             });
-            node_summaries.push(Some(summary));
             children.insert((n, at), child);
-            stack.push((child, 0, None, cleanup_blocks(callee, alloc)?));
+            stack.push((child, 0, None, cleanup_blocks(callee, alloc)?, Some(summary)));
         }
     }
     Ok((nodes, children))
@@ -1464,6 +1471,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
+    verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
     let mut raw_nodes: OwnVec<Node<'v>, A> = OwnVec::new_in(*alloc);
     let mut raw_summaries: OwnVec<Option<FnSummary>, A> = OwnVec::new_in(*alloc);
     let mut raw_children: Map<(u32, usize), u32, FixedState, A> = new_map(alloc);
@@ -2835,9 +2843,8 @@ fn emit<A: Allocator + Copy>(
     alloc: &A,
 ) -> Result<(Func<A>, Vec<ImportedRef, A>), InlineError> {
     let view = nodes[0].view;
-    // No-op fast path: nothing spliced -> verify and copy directly.
+    // Planning already verified the root.
     if nodes.len() == 1 {
-        verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
         return Ok((view.to_func_in(*alloc), Vec::new_in(*alloc)));
     }
     let mut out = view.to_func_in(*alloc);

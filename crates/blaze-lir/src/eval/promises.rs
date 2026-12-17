@@ -31,7 +31,7 @@
 
 use core::alloc::Allocator;
 
-use super::Outcome;
+use super::{EvalError, Outcome};
 use crate::{
     Flags, Op,
     flags::{FlagClass, FlagKind},
@@ -45,14 +45,20 @@ pub(super) const FLOAT_RANGE: &str = "a float-to-integer conversion outside its 
 /// option, never part of the reference semantics.
 pub(super) fn integer<A: Allocator>(
     inst: usize, op: Op, flags: Flags, a: u128, b: Option<u128>, width: u32,
-) -> Result<u128, Outcome<A>> {
+) -> Result<Result<u128, Outcome<A>>, EvalError> {
     let value = match b {
         Some(b) => int_bin(op, flags, a, b, width, false),
         None => int_unary(op, flags, a, width, false),
     };
-    value.map_err(|error| match error {
+    let error = match value {
+        Ok(value) => return Ok(Ok(value)),
+        Err(error) => error,
+    };
+    let unsupported = |what| EvalError::Unsupported { inst, op, what };
+    Ok(Err(match error {
         IntError::Trap(trap) => Outcome::Trapped(trap),
-        IntError::StrictOverflow => unreachable!("strict overflow traps are disabled"),
+        IntError::InvalidOperation => return Err(unsupported("an invalid integer operation or width")),
+        IntError::StrictOverflow => return Err(unsupported("strict overflow traps")),
         IntError::Promise(kind) => {
             let why = match kind {
                 UbKind::SignedOverflow => "signed overflow with `nsw`",
@@ -64,11 +70,11 @@ pub(super) fn integer<A: Allocator>(
                 UbKind::DanglingPointer | UbKind::Uninitialized | UbKind::PoisonedByte
                 | UbKind::OutOfBoundsPtrAdd | UbKind::FloatToIntOutOfRange | UbKind::OverlappingMemcpy
                 | UbKind::OverlappingSliceAlias | UbKind::AssumedFalse | UbKind::MisalignedAccess
-                | UbKind::ReadonlyWrite | UbKind::Unreachable => unreachable!("noninteger promise"),
+                | UbKind::ReadonlyWrite | UbKind::Unreachable => return Err(unsupported("a noninteger promise")),
             };
             Outcome::Undefined { inst, why }
         }
-    })
+    }))
 }
 
 /// Why instruction flags `flags` on `op` are outside the modelled core, or `None` when the

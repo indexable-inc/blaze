@@ -57,14 +57,14 @@
 //!
 //! Work lists only, no recursion. Every list is in the caller's allocator.
 
-use core::{alloc::Allocator, convert::Infallible, fmt};
+use core::{alloc::Allocator, fmt};
 
 use blaze_own::Vec;
 
 use crate::{
     Block, Func, Op, Ty, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotKind, SlotRec},
-    op::{Field, Layout, RewriteSink, Word, rewrite_fields, walk},
+    op::{Field, Layout, RewriteSink, WalkError, Word, rewrite_fields, walk},
     VerifyError, verify,
 };
 
@@ -104,7 +104,7 @@ pub enum LoopEntryError {
     Variadic,
     /// More words than a signature row holds, or more rows than LIR numbers.
     TooLarge,
-    /// The output broke a rule of LIR (debug builds check it).
+    /// A malformed edge prevented emission, or output verification failed.
     Output(VerifyError),
 }
 
@@ -172,7 +172,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         return Err(LoopEntryError::TooLarge);
     }
     let mut def_block = block_of(&view, &alloc);
-    let region = reach(&view, header.0, &alloc);
+    let region = reach(&view, header.0, &alloc)?;
     if region[0] {
         return Err(LoopEntryError::EntryReached { header: header.0 });
     }
@@ -456,21 +456,38 @@ fn block_of<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
 }
 
 /// Calls `f` with each block the terminator `at` names (every edge, unwind and label too).
-fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) {
-    let Layout::Extra(fields) = view.op(at).info().layout else { return };
-    let words = &view.extra[view.data[at] as usize..];
-    let mut visit = |word: Word| -> Result<(), Infallible> {
+fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) -> Result<(), LoopEntryError> {
+    let op = view.checked_op(at).ok_or(LoopEntryError::Output(VerifyError {
+        at: verify::At::Inst { inst: at as u32, op: "?" },
+        rule: "invalid terminator opcode",
+    }))?;
+    let Layout::Extra(fields) = op.info().layout else { return Ok(()) };
+    let invalid = |rule: &'static str| LoopEntryError::Output(VerifyError {
+        at: verify::At::Inst { inst: at as u32, op: op.name() },
+        rule,
+    });
+    let start = *view.data.get(at).ok_or_else(|| invalid("missing terminator data"))? as usize;
+    let words = view.extra.get(start..).ok_or_else(|| invalid("invalid terminator operand offset"))?;
+    let ty = *view.tys.get(at).ok_or_else(|| invalid("missing terminator type"))?;
+    let mut visit = |word: Word| {
         if let Word::Block(block) = word {
+            if block as usize >= view.blocks() {
+                return Err(invalid("successor outside the block table"));
+            }
             f(block);
         }
         Ok(())
     };
-    let walked = walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit);
-    debug_assert!(walked.is_ok(), "the operands of a verified function walk");
+    walk(words, fields, Ty(ty), view.tys, &mut visit).map_err(|error| match error {
+        WalkError::Short => invalid("truncated terminator operands"),
+        WalkError::NoScrutinee => invalid("missing or invalid switch scrutinee"),
+        WalkError::Visit(error) => error,
+    })?;
+    Ok(())
 }
 
 /// The blocks reached from `from`, itself included.
-fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Vec<bool, A> {
+fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Result<Vec<bool, A>, LoopEntryError> {
     let mut seen = filled(view.blocks(), false, alloc);
     let mut work = Vec::new_in(*alloc);
     seen[from as usize] = true;
@@ -485,9 +502,9 @@ fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Vec<bool
                 seen[to as usize] = true;
                 work.push(to);
             }
-        });
+        })?;
     }
-    seen
+    Ok(seen)
 }
 
 struct Emit<'v, A: Allocator + Copy> {

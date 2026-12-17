@@ -56,6 +56,23 @@ pub struct ModuleBody<A: Allocator> {
     pub func: Func<A>,
 }
 
+fn index_module<A: Allocator + Copy>(
+    module: &[ModuleBody<A>],
+    alloc: A,
+) -> Result<Map<BodyId, usize, FixedState, A>, SimplifyError> {
+    let mut index = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(module.len()) });
+    for (idx, mb) in module.iter().enumerate() {
+        if index.insert(mb.id, idx).is_some() {
+            return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
+        }
+    }
+    // The graph reads operands before phase one computes summaries.
+    for mb in module {
+        crate::verify::structure(mb.func.view()).map_err(SimplifyError::Verify)?;
+    }
+    Ok(index)
+}
+
 /// Profile offsets belong to the input body. Check each transformation's
 /// numbering invariant, including when visiting already-optimized callees.
 struct InputSiteWeights<'a, F> {
@@ -476,7 +493,7 @@ fn build_module_call_graph<A: Allocator + Copy>(
     id_to_index: &Map<BodyId, usize, FixedState, A>,
     external: &dyn Bodies,
     alloc: A,
-) -> (OwnVec<u32, A>, OwnVec<u32, A>) {
+) -> Result<(OwnVec<u32, A>, OwnVec<u32, A>), SimplifyError> {
     let n = module.len();
     let mut adj_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(n + 1, alloc);
     let mut adj: OwnVec<u32, A> = OwnVec::with_capacity_in(n.saturating_mul(2), alloc);
@@ -529,6 +546,7 @@ fn build_module_call_graph<A: Allocator + Copy>(
             seen_ext.insert(callee_id, ());
             ext_stack.push((callee_id, callee_view));
             while let Some((cur_id, cur_view)) = ext_stack.pop() {
+                crate::verify::structure(cur_view).map_err(SimplifyError::Verify)?;
                 for cur_at in 0..cur_view.len() {
                     if !matches!(cur_view.op(cur_at), Op::Call | Op::Invoke) {
                         continue;
@@ -590,7 +608,7 @@ fn build_module_call_graph<A: Allocator + Copy>(
         adj.truncate(w);
         adj_offsets.push(u32_of(adj.len()));
     }
-    (adj_offsets, adj)
+    Ok((adj_offsets, adj))
 }
 
 /// Register-pressure-aware inlining plan combining [`plan_ssa_regalloc`] and
@@ -961,17 +979,10 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
     let n = module.len();
-    let mut id_to_index: Map<BodyId, usize, FixedState, A> = Map::new(MapOpts {
-        hasher: FixedState,
-        alloc: alloc,
-        capacity: Some(n),
-    });
-    for (idx, mb) in module.iter().enumerate() {
-        id_to_index.insert(mb.id, idx);
-    }
+    let id_to_index = index_module(module.as_slice(), alloc)?;
 
     // Build intra-module call graph (including transitive external callback edges) in CSR form.
-    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc);
+    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
@@ -998,13 +1009,13 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
         capacity: Some(n),
     });
     for mb in module.iter_mut() {
-        let prev = FnSummary::compute(mb.func.view(), &alloc);
+        let prev = FnSummary::try_compute(mb.func.view(), &alloc)?;
         prev_summaries.push(prev);
         let (simplified, skipped) = simplify_body_counted(mb.func.view(), alloc)?;
         unchanged.push(views_equal(mb.func.view(), simplified.view()));
         simplify_stats.simplify_body_runs += 1;
         simplify_stats.simplify_subpasses_skipped += skipped;
-        let post = FnSummary::compute(simplified.view(), &alloc);
+        let post = FnSummary::try_compute(simplified.view(), &alloc)?;
         phase1_summaries.push(post);
         summaries.insert(mb.id, post);
         mb.func = simplified;
@@ -1146,12 +1157,12 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             if let Some(mb) = module.get(idx) {
                 let final_view = mb.func.view();
                 let mut final_summary = if changed {
-                    FnSummary::compute(final_view, &alloc)
+                    FnSummary::try_compute(final_view, &alloc)?
                 } else {
                     phase1_summaries
                         .get(idx)
                         .copied()
-                        .unwrap_or_else(|| FnSummary::compute(final_view, &alloc))
+                        .ok_or(SimplifyError::Refused { inst: 0, what: "missing LTO phase summary" })?
                 };
                 if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
                     let my_scc = node_scc.get(idx).copied().unwrap_or(0);
@@ -1310,7 +1321,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
 
             let final_view = cur_owned.as_ref().map_or(phase1_view, |f| f.view());
             let mut final_summary = if changed {
-                FnSummary::compute(final_view, &alloc)
+                FnSummary::try_compute(final_view, &alloc)?
             } else {
                 phase1_summary
             };
@@ -1365,15 +1376,16 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     }
 
     let mut out_bodies: OwnVec<OptimizedBody<A>, A> = OwnVec::with_capacity_in(n, alloc);
-    let mut mod_iter = module.into_iter();
-    let mut read_iter = reads.into_iter();
-    let mut imp_iter = imports.into_iter();
-    for idx in 0..n {
-        let mb = mod_iter.next().expect("same length");
-        let read = read_iter.next().expect("same length");
-        let imported_refs = imp_iter.next().expect("same length");
-        let prev_summary = prev_summaries[idx];
-        let summary = *summaries.get(&mb.id).expect("summary computed");
+    if reads.len() != n || imports.len() != n || prev_summaries.len() != n {
+        return Err(SimplifyError::Refused { inst: 0, what: "LTO output table length mismatch" });
+    }
+    for (((mb, read), imported_refs), prev_summary) in
+        module.into_iter().zip(reads).zip(imports).zip(prev_summaries)
+    {
+        let &summary = summaries.get(&mb.id).ok_or(SimplifyError::Refused {
+            inst: 0,
+            what: "missing LTO body summary",
+        })?;
         let summary_changed = summary.summary_hash != prev_summary.summary_hash;
         out_bodies.push(OptimizedBody {
             id: mb.id,
@@ -1916,17 +1928,10 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             simplify_stats: LtoSimplifyStats::default(),
         });
     }
-    let mut id_to_index: Map<BodyId, usize, FixedState, SharedAlloc<'static>> = Map::new(MapOpts {
-        hasher: FixedState,
-        alloc,
-        capacity: Some(n),
-    });
-    for (idx, mb) in module.iter().enumerate() {
-        id_to_index.insert(mb.id, idx);
-    }
+    let id_to_index = index_module(module.as_slice(), alloc)?;
 
     // Build intra-module call graph (including transitive external callback edges) in CSR form.
-    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc);
+    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
@@ -1946,12 +1951,12 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
                 return Err(SimplifyError::Refused { inst: 0, what: "module index out of range" });
             };
             let view = mb.func.view();
-            let prev = FnSummary::compute(view, &scratch);
+            let prev = FnSummary::try_compute(view, &scratch)?;
             let (simplified, skipped) = simplify_body_counted(view, scratch)?;
             if views_equal(view, simplified.view()) {
                 Ok((prev, prev, None, skipped))
             } else {
-                let post = FnSummary::compute(simplified.view(), &scratch);
+                let post = FnSummary::try_compute(simplified.view(), &scratch)?;
                 let owned = simplified.view().to_func_in(alloc);
                 Ok((prev, post, Some(owned), skipped))
             }
@@ -2155,7 +2160,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
                 let summary = phase1_ref
                     .get(task_idx)
                     .copied()
-                    .unwrap_or_else(|| FnSummary::compute(phase1_view, &scratch));
+                    .ok_or(SimplifyError::Refused { inst: 0, what: "missing LTO phase summary" })?;
                 return Ok(Some(SccNodeResult {
                     func: None,
                     summary,
@@ -2267,13 +2272,13 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             }
 
             let (func_out, mut final_summary) = if let Some(f) = cur_scratch.as_ref().filter(|_| changed) {
-                let sum = FnSummary::compute(f.view(), &scratch);
+                let sum = FnSummary::try_compute(f.view(), &scratch)?;
                 (Some(f.view().to_func_in(alloc)), sum)
             } else {
                 let sum = phase1_ref
                     .get(task_idx)
                     .copied()
-                    .unwrap_or_else(|| FnSummary::compute(phase1_view, &scratch));
+                    .ok_or(SimplifyError::Refused { inst: 0, what: "missing LTO phase summary" })?;
                 (None, sum)
             };
             let final_view = cur_scratch.as_ref().map_or(phase1_view, |f| f.view());
@@ -2328,7 +2333,9 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
         simplify_stats.add_assign(done.stats);
         total_inlined_bodies += done.read.len();
         let final_func = done.func.unwrap_or(mb.func);
-        let prev_summary = prev_summaries.get(idx).copied().unwrap_or_else(|| FnSummary::compute(final_func.view(), &alloc));
+        let prev_summary = prev_summaries.get(idx).copied().ok_or(SimplifyError::Refused {
+            inst: 0, what: "missing LTO phase summary",
+        })?;
         let summary = done.summary;
         let summary_changed = summary.summary_hash != prev_summary.summary_hash;
         let mut read = Vec::with_capacity_in(done.read.len(), alloc);
@@ -2818,14 +2825,14 @@ fn is_tail_trailing_allowed(view: &View<'_>, inst: usize) -> bool {
 /// `Memset`/`Memcmp`/atomics/`MaskedLoad`/`MaskedStore` (such as `slice::swap`'s temporary
 /// `StackSlot` in `Op::Memmove`) do NOT escape and remain 100% sound to reuse across loop
 /// iterations after tail-call elimination.
-fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
+fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Result<bool, SimplifyError> {
     use crate::{
         Block,
         op::{MemoryRole, PtrDerivation},
     };
 
     if view.slots.is_empty() {
-        return false;
+        return Ok(false);
     }
     let len = view.len();
     let mut taint: OwnVec<bool, A> = OwnVec::from_elem_in(false, len, alloc);
@@ -2837,7 +2844,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
         }
     }
     if !has_slot_addr {
-        return false;
+        return Ok(false);
     }
 
     // Phase 1: monotone fixed-point propagation of slot-derived pointers (bounded by `len + 1`).
@@ -2868,7 +2875,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
             }
 
             if op.is_terminator() {
-                view.each_plain_target(inst, |target| {
+                let decoded = view.each_plain_target(inst, |target| {
                     let params = view.params(target.block);
                     for (p, arg) in params.zip(target.args.iter()) {
                         if at(&taint, arg.index(), false) && !taint[p] {
@@ -2877,6 +2884,9 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                         }
                     }
                 });
+                if !decoded {
+                    return Err(SimplifyError::Refused { inst, what: "malformed tail-call branch operands" });
+                }
             }
         }
         if !changed {
@@ -2887,7 +2897,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
     // If any back-edge carried a slot pointer into an entry param, refuse conservatively.
     for p in view.params(Block(0)) {
         if at(&taint, p, false) {
-            return true;
+            return Ok(true);
         }
     }
 
@@ -2901,7 +2911,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                 let mut o = view.operands(inst);
                 let val = o.value();
                 if at(&taint, val.index(), false) {
-                    return true;
+                    return Ok(true);
                 }
             }
             MemoryRole::AtomicRmw => {
@@ -2910,7 +2920,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                 let _ptr = o.value();
                 let val = o.value();
                 if at(&taint, val.index(), false) {
-                    return true;
+                    return Ok(true);
                 }
             }
             MemoryRole::Cmpxchg => {
@@ -2919,7 +2929,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                 let exp = o.value();
                 let new = o.value();
                 if at(&taint, exp.index(), false) || at(&taint, new.index(), false) {
-                    return true;
+                    return Ok(true);
                 }
             }
             MemoryRole::MaskedLoad => {
@@ -2928,7 +2938,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                 let _mask = o.value();
                 let pass = o.value();
                 if at(&taint, pass.index(), false) {
-                    return true;
+                    return Ok(true);
                 }
             }
             MemoryRole::None | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Fence
@@ -2942,13 +2952,13 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                     let mut escapes = false;
                     view.each_value(inst, |v| escapes |= at(&taint, to_idx(v), false));
                     if escapes {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Checks whether `call_inst` (an `Op::Call` inside a block ending with `Op::Return` at `term`)
@@ -3299,7 +3309,7 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
 
     // Soundness check: if any local StackSlot address can escape to memory, a callee, or a return,
     // skip TCE conservatively so distinct recursive frames never alias a single loop frame.
-    if any_slot_escapes(&view, alloc) {
+    if any_slot_escapes(&view, alloc)? {
         return Ok(None);
     }
 
@@ -3430,6 +3440,7 @@ pub fn eliminate_self_tail_calls<A: Allocator + Copy>(
     bodies: &dyn Bodies,
     alloc: A,
 ) -> Result<SelfTceOutput<A>, SimplifyError> {
+    crate::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     match eliminate_self_tail_calls_if_any(view, self_id, bodies, alloc)? {
         Some((func, stats)) => Ok(SelfTceOutput { func, stats }),
         None => Ok(SelfTceOutput { func: view.to_func_in(alloc), stats: SelfTceStats::default() }),
@@ -4459,6 +4470,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     classify_alloc: impl Fn(BodyId, RefId) -> Option<AllocRole>,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
+    let pre_id_to_index = index_module(module.as_slice(), alloc)?;
     // Phase 0a: Whole-program automatic defunctionalization (`defunctionalize_auto`) BEFORE
     // CHA / call-graph construction so closed `CallIndirect` closures / `dyn Fn` combinators
     // collapse into direct `Op::Call`s, enter Tarjan SCC order, and get inlined bottom-up!
@@ -4482,14 +4494,6 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
 
     // Phase 0b: Whole-program CHA + PGO devirtualization BEFORE call-graph construction so newly
     // direct calls enter Tarjan SCC order and get inlined bottom-up!
-    let mut pre_id_to_index: Map<BodyId, usize, FixedState, A> = Map::new(MapOpts {
-        hasher: FixedState,
-        alloc,
-        capacity: Some(module.len()),
-    });
-    for (idx, mb) in module.iter().enumerate() {
-        pre_id_to_index.insert(mb.id, idx);
-    }
     let cha_imports = devirt_module_cha_and_pgo(
         module.as_mut_slice(),
         &mut renumbered,
@@ -4543,7 +4547,9 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         capacity: Some(lto.bodies.len()),
     });
     for (idx, ob) in lto.bodies.iter().enumerate() {
-        id_to_index.insert(ob.id, idx);
+        if id_to_index.insert(ob.id, idx).is_some() {
+            return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
+        }
     }
 
     // Phase 1.5: Post-inline defunctionalization & follow-up inlining for higher-order combinators
@@ -4628,7 +4634,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                         ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
                         ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
                     }
-                    ob.summary = FnSummary::compute(ob.func.view(), &alloc);
+                    ob.summary = FnSummary::try_compute(ob.func.view(), &alloc)?;
                     post_summaries.insert(body_id, ob.summary);
                 }
             }
@@ -4728,7 +4734,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                 ob.func = opt_optimize_body(tce_func.view(), opts, alloc)?;
             }
             let prev_refined_escape = ob.summary.escape_mask;
-            let mut sum = FnSummary::compute(ob.func.view(), &alloc);
+            let mut sum = FnSummary::try_compute(ob.func.view(), &alloc)?;
             if sum.escape_mask != 0 && (prev_refined_escape & !sum.escape_mask) == 0 && prev_refined_escape < sum.escape_mask {
                 sum = sum.with_escape_mask(prev_refined_escape);
             }

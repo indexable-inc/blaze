@@ -78,13 +78,39 @@ pub(crate) struct MalformedView {
     pub(crate) what: &'static str,
 }
 
+impl From<MalformedView> for crate::simplify::SimplifyError {
+    fn from(error: MalformedView) -> Self {
+        Self::Refused { inst: error.inst, what: error.what }
+    }
+}
+
 impl FnSummary {
     /// Computes the [`FnSummary`] of `view` in a single linear pass using scratch in `alloc`.
     ///
     /// Expects a verified LIR [`View`]. If an unverified view has malformed operands or block
     /// edges, conservatively treats those edges as cyclic/open rather than panicking.
     pub fn compute<A: Allocator>(view: View<'_>, alloc: &A) -> FnSummary {
-        compute_impl(view, false, alloc).expect("unchecked compute never returns Err")
+        Self::try_compute(view, alloc).unwrap_or_else(|_| {
+            // No inlining, specialization or escape proofs survive a malformed body.
+            let mut summary = FnSummary {
+                insts: view.len() as u32,
+                blocks: view.blocks() as u32,
+                has_loops: true,
+                has_forbidden_ops: true,
+                has_return: false,
+                is_closed: false,
+                is_nounwind: false,
+                is_cold: false,
+                is_pure: false,
+                inline_attr: Inline::Never,
+                const_param_mask: 0,
+                sroa_ptr_param_mask: 0,
+                escape_mask: u64::MAX,
+                summary_hash: [0; 32],
+            };
+            summary.summary_hash = summary.compute_hash();
+            summary
+        })
     }
 
     /// Checked variant for callers that refuse malformed unverified callees by error.
@@ -92,7 +118,18 @@ impl FnSummary {
         view: View<'_>,
         alloc: &A,
     ) -> Result<FnSummary, MalformedView> {
-        compute_impl(view, true, alloc)
+        // Structure checks the indexed tables, but edge arity is semantic. Escape
+        // propagation requires every argument to have a destination parameter.
+        let verified = crate::verify_in(view, alloc).map_err(|error| {
+            use crate::verify::At;
+            let inst = match error.at {
+                At::Inst { inst, .. } => inst as usize,
+                At::Block(b) => view.block_starts.get(b as usize).copied().unwrap_or(0) as usize,
+                At::Func | At::Row { .. } => 0,
+            };
+            MalformedView { inst, what: error.rule }
+        })?;
+        compute_impl(verified.view(), alloc)
     }
 
     /// Returns `true` iff entry parameter `param_idx` is proven not to escape this function.
@@ -204,7 +241,6 @@ fn propagates_const_dep(op: Op) -> bool {
 
 fn compute_impl<A: Allocator>(
     view: View<'_>,
-    strict: bool,
     alloc: &A,
 ) -> Result<FnSummary, MalformedView> {
     let len = view.len();
@@ -215,7 +251,7 @@ fn compute_impl<A: Allocator>(
     let mut has_return = false;
     let mut is_closed = true;
 
-    let entry_params = if blocks > 0 { view.params(Block(0)) } else { 0..0 };
+    let entry_params = view.params(Block(0));
     let tracked_params = entry_params.len().min(64);
 
     // Per-instruction dependency bitmasks (only allocated when entry has tracked params).
@@ -252,13 +288,15 @@ fn compute_impl<A: Allocator>(
     let mut ptr_escaped = 0u64;
     let mut saw_back_or_self_edge = false;
     let mut saw_forward_val_ref = false;
-    let mut saw_malformed = false;
 
     // Single linear pass over blocks and their instructions.
     for b in 0..blocks {
         let range = view.block(Block(b as u32));
+        if range.is_empty() {
+            return Err(MalformedView { inst: range.start, what: "empty or invalid block" });
+        }
         for at in range {
-            let op = view.op(at);
+            let op = view.checked_op(at).ok_or(MalformedView { inst: at, what: "invalid opcode or tag" })?;
             has_return |= op == Op::Return;
             has_forbidden_ops |= matches!(
                 op,
@@ -282,6 +320,7 @@ fn compute_impl<A: Allocator>(
             let mut first_val = 0u32;
             let mut second_val = 0u32;
 
+            let mut invalid_operand = false;
             let mut visit_word = |word: Word| -> Result<(), Infallible> {
                 match word {
                     Word::Of(Field::Ref, r) => {
@@ -291,7 +330,7 @@ fn compute_impl<A: Allocator>(
                     }
                     Word::Block(to) => {
                         if (to as usize) >= blocks {
-                            saw_malformed = true;
+                            invalid_operand = true;
                         }
                         if (to as usize) <= b {
                             saw_back_or_self_edge = true;
@@ -303,8 +342,9 @@ fn compute_impl<A: Allocator>(
                         } else if op_val_idx == 1 {
                             second_val = v;
                         }
-                        op_val_idx += 1;
+                        op_val_idx = op_val_idx.saturating_add(1);
                         let vs = v as usize;
+                        invalid_operand |= vs >= len;
                         if vs >= at && tracked_params > 0 {
                             saw_forward_val_ref = true;
                         }
@@ -327,19 +367,18 @@ fn compute_impl<A: Allocator>(
                 }
                 Layout::Data(_) => {}
                 Layout::Extra(fields) => {
-                    let words = &view.extra[view.data[at] as usize..];
+                    let words = view.extra.get(view.data[at] as usize..)
+                        .ok_or(MalformedView { inst: at, what: "invalid operand offset" })?;
                     if walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit_word).is_err() {
-                        if strict {
-                            return Err(MalformedView {
-                                inst: at,
-                                what: "operands that run past their words",
-                            });
-                        }
-                        is_closed = false;
-                        saw_back_or_self_edge = true;
-                        saw_malformed = true;
+                        return Err(MalformedView {
+                            inst: at,
+                            what: "operands that run past their words",
+                        });
                     }
                 }
+            }
+            if invalid_operand {
+                return Err(MalformedView { inst: at, what: "invalid block or value operand" });
             }
 
             if tracked_params > 0 {
@@ -489,11 +528,11 @@ fn compute_impl<A: Allocator>(
     let has_loops = if !saw_back_or_self_edge {
         false
     } else {
-        !is_acyclic_kahn(view, strict, alloc)?
+        !is_acyclic_kahn(view, alloc)?
     };
 
     let sroa_ptr_param_mask = (ptr_candidate & ptr_used) & !ptr_escaped;
-    let escape_mask = if saw_malformed || entry_params.len() > 64 {
+    let escape_mask = if entry_params.len() > 64 {
         u64::MAX
     } else if tracked_params == 0 {
         0
@@ -551,7 +590,6 @@ fn mark_escaped_values(view: &View<'_>, at: usize, ptr_origin: &[u64], ptr_escap
 /// Kahn's topological order over `view`'s block graph: `true` iff acyclic.
 fn is_acyclic_kahn<A: Allocator>(
     view: View<'_>,
-    strict: bool,
     alloc: &A,
 ) -> Result<bool, MalformedView> {
     let blocks = view.blocks();
@@ -571,29 +609,23 @@ fn is_acyclic_kahn<A: Allocator>(
             })
             .is_err()
             {
-                if strict {
-                    return Err(MalformedView {
-                        inst: term,
-                        what: "operands that run past their words",
-                    });
-                }
-                return Ok(false);
+                return Err(MalformedView {
+                    inst: term,
+                    what: "operands that run past their words",
+                });
             }
         }
     }
     starts[blocks] = edges.len();
-    let mut incoming = Vec::from_elem_in(0u32, blocks, alloc);
+    let mut incoming = Vec::from_elem_in(0usize, blocks, alloc);
     for &(_, to) in edges.iter() {
         match incoming.get_mut(to as usize) {
             Some(count) => *count += 1,
             None => {
-                if strict {
-                    return Err(MalformedView {
-                        inst: view.terminator(Block(0)),
-                        what: "a callee edge to a block past its blocks",
-                    });
-                }
-                return Ok(false);
+                return Err(MalformedView {
+                    inst: view.terminator(Block(0)),
+                    what: "a callee edge to a block past its blocks",
+                });
             }
         }
     }

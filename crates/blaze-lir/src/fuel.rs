@@ -239,15 +239,18 @@ pub fn op_cost(op: Op, ty: Ty) -> u64 {
 }
 
 /// Computes the deterministic static [`OpCost`] sum of all instructions in `block` (clamped to
-/// at least `1` so every block drains fuel strictly).
+/// at least `1` so every block drains fuel strictly). Charge the maximum for a
+/// missing instruction type or an undecodable opcode in an unchecked view.
 pub fn block_weighted_cost(view: &View<'_>, block: u32) -> u64 {
     let mut total = 0u64;
     for inst in view.block(Block(block)) {
-        let op = view.op(inst);
+        let (Some(op), Some(&ty)) = (view.checked_op(inst), view.tys.get(inst)) else {
+            return u64::MAX;
+        };
         let cost = if op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst) {
             OpCost::SIMD
         } else {
-            op_cost(op, Ty(view.tys[inst]))
+            op_cost(op, Ty(ty))
         };
         total = total.saturating_add(cost);
     }
@@ -589,7 +592,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
         let fields = view.op(term).info().layout.fields();
         if fields.contains(&Field::Target) {
             let mut ordinal = 0;
-            view.each_plain_target(term, |target| {
+            let complete = view.each_plain_target(term, |target| {
                 let dst = target.block.0;
                 if contains_edge(&backedges, src, dst) {
                     trampolines.push(TrampolineSpec {
@@ -603,6 +606,11 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
                 }
                 ordinal += 1;
             });
+            if !complete {
+                return Err(FuelError::InputVerify(verify::inst(
+                    &view, term, "invalid plain branch layout",
+                )));
+            }
         } else if fields.contains(&Field::Block) || fields.contains(&Field::Blocks) {
             crate::cfg::for_each_succ(&view, src, |dst| {
                 if contains_edge(&backedges, src, dst) {
@@ -624,7 +632,6 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     // Entry block 0 splits into: [0: params + entry check] -> [entry_debit] -> [entry_body]
     //                                                      -> [entry_exhausted]
     let entry_check_blk = alloc_blk(&mut next_blk)?;
-    debug_assert_eq!(entry_check_blk, 0);
     let entry_debit_blk = alloc_blk(&mut next_blk)?;
     let entry_exhausted_blk = alloc_blk(&mut next_blk)?;
     let entry_body_blk = alloc_blk(&mut next_blk)?;
@@ -633,7 +640,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     let mut hdr_debit = Vec::from_elem_in(NONE, orig_blocks, alloc);
     let mut hdr_exhausted = Vec::from_elem_in(NONE, orig_blocks, alloc);
     let mut hdr_body = Vec::from_elem_in(NONE, orig_blocks, alloc);
-    blk_map[0] = 0;
+    blk_map[0] = entry_check_blk;
 
     for b in 1..orig_blocks {
         if header_check[b] {
@@ -986,29 +993,42 @@ fn contains_edge(edges: &[(u32, u32)], src: u32, dst: u32) -> bool {
 
 impl<'a> View<'a> {
     /// Visits every `Field::Target` of a `Jump`, `Br`, or `Switch` terminator in operand order.
-    pub(crate) fn each_plain_target(&self, term: usize, mut f: impl FnMut(Target<'a>)) {
-        let fields = self.op(term).info().layout.fields();
+    /// Returns false if the instruction or its layout cannot be decoded.
+    #[must_use]
+    pub(crate) fn each_plain_target(&self, term: usize, mut f: impl FnMut(Target<'a>)) -> bool {
+        let Some(op) = self.checked_op(term) else { return false };
+        let fields = op.info().layout.fields();
         if !fields.contains(&Field::Target) {
-            return;
+            return true;
         }
-        let mut operands = self.operands(term);
+        let Some(mut operands) = self.try_operands(term) else { return false };
         let mut scrutinee = None;
         for &field in fields {
             match field {
-                Field::Value => scrutinee = Some(operands.value()),
-                Field::Target => f(operands.target()),
+                Field::Value => {
+                    let Some(value) = operands.try_value() else { return false };
+                    if value.index() >= self.len() { return false; }
+                    scrutinee = Some(value);
+                }
+                Field::Target => {
+                    let Some(target) = operands.try_target() else { return false };
+                    if target.block.index() >= self.blocks() { return false; }
+                    f(target);
+                }
                 Field::Cases => {
-                    for (_, target) in operands.cases(scrutinee.expect("switch scrutinee precedes cases")) {
+                    let Some(value) = scrutinee else { return false };
+                    let Some(cases) = operands.try_cases(value) else { return false };
+                    for (_, target) in cases {
+                        if target.block.index() >= self.blocks() { return false; }
                         f(target);
                     }
                 }
                 Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
                 | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
-                | Field::Block | Field::Values | Field::Blocks | Field::Mask | Field::Const => {
-                    unreachable!("unexpected operand in a plain branch")
-                }
+                | Field::Block | Field::Values | Field::Blocks | Field::Mask | Field::Const => return false,
             }
         }
+        true
     }
 }
 
@@ -1206,7 +1226,7 @@ fn emit_guard_exhausted<A: Allocator>(
             emit_trap(out, code)?;
         }
         FuelExhaustedAction::CallHook { callee, resume_after_refill, .. } => {
-            let sig = hook_sig.expect("hook_sig prepared for CallHook");
+            let sig = hook_sig.ok_or(FuelError::InvalidHookCallee { callee })?;
             emit_call_hook(out, callee, sig, fuel_ptr)?;
             if resume_after_refill {
                 emit_jump(out, resume_blk, resume_args)?;
@@ -1300,7 +1320,11 @@ fn emit_block_body<A: Allocator>(
             view.tys,
             &mut sink,
         )?;
-        debug_assert!(sink.remaining.is_empty());
+        if !sink.remaining.is_empty() {
+            return Err(FuelError::InputVerify(verify::inst(
+                view, term, "plain branch did not consume all split targets",
+            )));
+        }
         val_map[term] = to_u32(out.ops.len())?;
         out.ops.push(view.ops[term]);
         out.flags.push(view.flags[term]);

@@ -88,7 +88,7 @@ pub enum LegalizeError {
     Refused { inst: usize, op: Op, what: &'static str },
     /// The output would not fit LIR's columns.
     Full { table: &'static str },
-    /// The output is not LIR: a bug of this pass, named by the verifier's rule.
+    /// The input or rewritten function breaks a verifier rule.
     Verify(VerifyError),
 }
 
@@ -103,7 +103,7 @@ impl fmt::Display for LegalizeError {
                 write!(f, "legalize: instruction v{inst} (`{}`): {what}", op.name())
             }
             LegalizeError::Full { table } => write!(f, "legalize: the output's {table} is full"),
-            LegalizeError::Verify(error) => write!(f, "legalize: its output is not LIR: {error}"),
+            LegalizeError::Verify(error) => write!(f, "legalize: invalid LIR: {error}"),
         }
     }
 }
@@ -145,6 +145,7 @@ fn rewrite_for<'a>(
 ) -> Result<Legalized, LegalizeError> {
     let made = {
         let view = func.view();
+        crate::verify::verify_in(view, alloc).map_err(LegalizeError::Verify)?;
         if !needs(&view)? {
             return Ok(Legalized::default());
         }
@@ -165,6 +166,7 @@ fn rewrite_for<'a>(
 /// a caller that keeps its input when nothing needs rewriting (the record emitter) asks this
 /// before copying the function. A scalable vector is refused here.
 pub fn needed(view: &View<'_>) -> Result<bool, LegalizeError> {
+    crate::verify::structure(*view).map_err(LegalizeError::Verify)?;
     needs(view)
 }
 
@@ -239,6 +241,8 @@ pub(super) struct Out<'v, 'r, 'a> {
     holes: Vec<Hole, Alloc<'a>>,
     /// The `locs` word of the input instruction being rewritten.
     loc: u32,
+    /// Unrepresentable generated operation. Discard the rewrite at the instruction boundary.
+    bad_layout: Option<&'static str>,
     stats: Legalized,
 }
 
@@ -269,6 +273,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             pending: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
             loc: 0,
+            bad_layout: None,
             stats: Legalized::default(),
         }
     }
@@ -313,13 +318,23 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                     self.push_lane(first);
                     first += 1;
                 }
-                self.pack_result(inst);
+                self.pack_checked(inst)?;
             }
             for inst in params.end..view.block(block).end {
                 self.loc = view.locs[inst];
                 self.inst(inst)?;
-                self.pack_result(inst);
+                self.pack_checked(inst)?;
             }
+        }
+        Ok(())
+    }
+
+    fn pack_checked(&mut self, inst: usize) -> Result<(), LegalizeError> {
+        if self.bad_layout.is_none() {
+            self.pack_result(inst);
+        }
+        if let Some(what) = self.bad_layout {
+            return Err(self.refuse(inst, what));
         }
         Ok(())
     }
@@ -487,33 +502,41 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     /// An instruction of a plain operation over `args`: one `Value` in `data`, or `extra`
     /// fields of values and at most one condition (`cond`, its word).
     pub(super) fn emit(&mut self, op: Op, flags: u8, ty: Ty, cond: u32, args: &[u32]) -> u32 {
+        let mut args = args.iter().copied();
         match op.info().layout {
             Layout::Data(Field::Value) => {
+                let Some(value) = args.next() else {
+                    self.bad_layout = Some("missing plain operation value");
+                    return NONE;
+                };
                 let at = self.func.ops.len() as u32;
-                if args[0] & PENDING != 0 {
+                if value & PENDING != 0 {
                     self.holes.push(Hole { data: true, at });
                 }
-                self.raw(op, flags, ty, args[0], 0)
+                self.raw(op, flags, ty, value, 0)
             }
             Layout::None | Layout::Data(_) => self.raw(op, flags, ty, 0, 0),
             Layout::Extra(fields) => {
                 let start = self.extra_at();
-                let mut k = 0;
                 for &field in fields {
                     match field {
                         Field::IntCond | Field::FloatCond => self.push_word(cond),
-                        Field::Imm => {
-                            self.push_word(args[k]);
-                            k += 1;
-                        }
-                        Field::Value => {
-                            self.push_value(args[k]);
-                            k += 1;
+                        Field::Imm | Field::Value => {
+                            let Some(value) = args.next() else {
+                                self.bad_layout = Some("missing plain operation operand");
+                                return NONE;
+                            };
+                            if field == Field::Value {
+                                self.push_value(value);
+                            } else {
+                                self.push_word(value);
+                            }
                         }
                         Field::Offset | Field::Rmw | Field::Ref | Field::Sig | Field::Slot
                         | Field::Intrinsic | Field::Asm | Field::Block | Field::Target | Field::Values
                         | Field::Blocks | Field::Mask | Field::Const | Field::Cases => {
-                            unreachable!("unexpected operand of plain operation {op:?}: {field:?}")
+                            self.bad_layout = Some("unexpected plain operation operand layout");
+                            return NONE;
                         }
                     }
                 }

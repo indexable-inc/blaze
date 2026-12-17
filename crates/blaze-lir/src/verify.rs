@@ -702,6 +702,9 @@ fn operand_edges<'a>(op: Op, mut operands: Operands<'a>, mut f: impl FnMut(Edge<
 /// `unreachable` that begins its block, to say where the value it fell through on is held
 /// (blaze-emit pass.rs, blaze-code record.rs `Held`).
 pub fn sole_switch_default(view: &View<'_>, block: Block) -> Option<Value> {
+    if structure(*view).is_err() {
+        return None;
+    }
     let mut reached = 0u32;
     let mut scrutinee = None;
     for b in 0..view.blocks() {

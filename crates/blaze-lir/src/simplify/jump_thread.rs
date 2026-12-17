@@ -352,10 +352,10 @@ fn eval_int_convert(op: Op, from_ty: Ty, to_ty: Ty, ptr_bits: u32, src: EvalVal)
     let from_bits = from_ty.bits(ptr_bits);
     let to_bits = to_ty.bits(ptr_bits);
     match src {
-        EvalVal::Int(a) => EvalVal::Int(convert(op, a, from_bits, to_bits)),
+        EvalVal::Int(a) => convert(op, a, from_bits, to_bits).map_or(EvalVal::Unknown, EvalVal::Int),
         EvalVal::IntNonZero if op.int_extend_kind() != IntExtendKind::None => {
             if from_bits == 1 {
-                EvalVal::Int(convert(op, 1, 1, to_bits))
+                convert(op, 1, 1, to_bits).map_or(EvalVal::Unknown, EvalVal::Int)
             } else {
                 EvalVal::IntNonZero
             }
@@ -951,7 +951,7 @@ fn eval_pure_inst(view: &View<'_>, inst: usize, lookup: impl Fn(u32) -> EvalVal)
             let width = ty.bits(view.head.ptr_bits);
             let a_v = view.operands(inst).value().0;
             match lookup(a_v) {
-                EvalVal::Int(a) => EvalVal::Int(unary(op, a, width)),
+                EvalVal::Int(a) => unary(op, a, width).map_or(EvalVal::Unknown, EvalVal::Int),
                 EvalVal::IntNonZero if op == Op::Not && width == 1 => EvalVal::Int(0),
                 EvalVal::IntNonZero if op == Op::Neg => {
                     if width == 1 {
@@ -2318,8 +2318,8 @@ fn eval_two_valued_switch_scrutinee(
     let (cond_u32, mut ct, mut cf) = base?;
     for idx in (0..conv_len).rev() {
         let (op, from_bits, to_bits) = at(&convs, idx, (Op::Freeze, 0, 0));
-        ct = convert(op, ct, from_bits, to_bits);
-        cf = convert(op, cf, from_bits, to_bits);
+        ct = convert(op, ct, from_bits, to_bits)?;
+        cf = convert(op, cf, from_bits, to_bits)?;
     }
     Some((cond_u32, ct, cf))
 }

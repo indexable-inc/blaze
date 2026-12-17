@@ -72,7 +72,7 @@
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
-use core::{convert::Infallible, fmt};
+use core::fmt;
 
 use crate::{
     Block, Func, Op, Ty, Value, View,
@@ -578,7 +578,7 @@ fn split_inner<A: Allocator + Clone>(
     verify::verify_in(view, &alloc).map_err(CoroutineError::Verify)?;
     let scratch = &alloc;
     let body = read(view, shape, panics, &scratch)?;
-    let live = overlap::addressed(&body, &scratch);
+    let live = overlap::addressed(&body, &scratch)?;
     let lir_kept = kept_slots(&body, &live, plant, &scratch);
     // In a laid state the names decide what is kept, and an unnamed slot the pass would keep
     // that code after a suspension reaches is refused (coroutine_region.rs `kept_by_name`).
@@ -649,7 +649,7 @@ fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<
 
 /// Calls `f` with each block the terminator `at` leads to, and whether the edge is a
 /// suspend's cancel edge. Machine analysis also visits `asm_br` before [`read`] rejects it.
-pub(crate) fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
+pub(crate) fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) -> Result<(), CoroutineError> {
     let op = view.op(at);
     let mut o = view.operands(at);
     if op == Op::Suspend {
@@ -667,9 +667,10 @@ pub(crate) fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bo
         for &lbl in o.blocks() {
             f(Block(lbl), false);
         }
-    } else {
-        view.each_plain_target(at, |target| f(target.block, false));
+    } else if !view.each_plain_target(at, |target| f(target.block, false)) {
+        return Err(CoroutineError::Verify(verify::inst(view, at, "invalid plain branch layout")));
     }
+    Ok(())
 }
 
 /// The blocks reached from `roots`, with or without suspends' cancel edges.
@@ -678,7 +679,7 @@ pub(crate) fn reach<A: Allocator + Copy>(
     roots: &[u32],
     cancel_edges: bool,
     alloc: &A,
-) -> Vec<bool, A> {
+) -> Result<Vec<bool, A>, CoroutineError> {
     let mut seen = filled(view.blocks(), false, alloc);
     let mut work = Vec::with_capacity_in(view.blocks(), *alloc);
     for &root in roots {
@@ -698,9 +699,9 @@ pub(crate) fn reach<A: Allocator + Copy>(
                 *slot = true;
                 work.push(to.0);
             }
-        });
+        })?;
     }
-    seen
+    Ok(seen)
 }
 
 fn read<'a, A: Allocator + Copy>(
@@ -737,11 +738,11 @@ fn read<'a, A: Allocator + Copy>(
     // block. Every block reached from a landing block is a cleanup block, which may not
     // suspend.
     let unwind::Unwinds { landings, invoked } = unwind::unwinds(&view, &mut block_of, alloc)?;
-    let cleanup = reach(&view, &landings, true, alloc);
+    let cleanup = reach(&view, &landings, true, alloc)?;
     unwind::no_suspend_in_cleanup(&view, &cleanup)?;
     // `poll` holds what the entry and the finished-state blocks reach.
     let (roots, n) = unwind::poll_roots(panics);
-    let in_poll = reach(&view, &roots[..n], false, alloc);
+    let in_poll = reach(&view, &roots[..n], false, alloc)?;
     let mut suspends = Vec::new_in(*alloc);
     for b in 0..blocks {
         if !in_poll[b] {
@@ -765,7 +766,7 @@ fn read<'a, A: Allocator + Copy>(
     let mut roots = Vec::with_capacity_in(suspends.len() + 1, *alloc);
     roots.push(shape.unresumed.0);
     roots.extend(suspends.iter().map(|it| it.cancel));
-    let in_drop = reach(&view, &roots, true, alloc);
+    let in_drop = reach(&view, &roots, true, alloc)?;
     for b in 0..blocks {
         if !in_drop[b] {
             continue;
@@ -828,7 +829,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result
     // Predecessors, in CSR.
     let mut starts = filled(blocks + 1, 0u32, alloc);
     for b in (0..blocks).filter(|&b| held(b)) {
-        successors(view, view.terminator(Block(b as u32)), |to, _| starts[to.index() + 1] += 1);
+        successors(view, view.terminator(Block(b as u32)), |to, _| starts[to.index() + 1] += 1)?;
     }
     for b in 0..blocks {
         starts[b + 1] += starts[b];
@@ -840,7 +841,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result
         successors(view, view.terminator(Block(b as u32)), |to, _| {
             preds[next[to.index()] as usize] = b as u32;
             next[to.index()] += 1;
-        });
+        })?;
     }
     let predecessors = |b: usize| &preds[starts[b] as usize..starts[b + 1] as usize];
     // Each use of a value in another block than the one that makes it, once per block. An
@@ -930,12 +931,15 @@ fn check_poll_stack<'p, A: Allocator + Copy>(
             continue;
         }
         let block = Block(b as u32);
-        view.each_plain_target(view.terminator(block), |target| {
+        let term = view.terminator(block);
+        if !view.each_plain_target(term, |target| {
             let first = view.block(target.block).start;
             for (i, arg) in target.args.iter().enumerate() {
                 link(arg.index(), first + i);
             }
-        });
+        }) {
+            return Err(CoroutineError::Verify(verify::inst(view, term, "invalid plain branch layout")));
+        }
         for at in view.block(block) {
             let op = view.op(at);
             if matches!(op, Op::DynAlloca | Op::StackSave) {
@@ -1241,13 +1245,19 @@ fn plan<S: Allocator + Copy, A: Allocator + Clone>(
             if u64::from(slot.offset) + u64::from(slot.size) > i32::MAX as u64 {
                 return Err(CoroutineError::TooLarge);
             }
-            home[slot.inst as usize] = slot.offset;
+            *home.get_mut(slot.inst as usize).ok_or(CoroutineError::TooLarge)? = slot.offset;
         }
         for field in fields[slots..].iter_mut() {
             if let Saved::Value(value) = field.what {
                 let offset = home[value.index()];
-                debug_assert!(offset != DIRECT && offset != REMADE);
-                debug_assert!(offset >= start_at && offset % (1u32 << field.align) == 0);
+                let alignment = 1u32.checked_shl(u32::from(field.align)).ok_or(CoroutineError::TooLarge)?;
+                if offset == DIRECT || offset == REMADE || offset < start_at || offset % alignment != 0 {
+                    return Err(CoroutineError::Refused {
+                        inst: value.0,
+                        op: view.op(value.index()),
+                        why: "invalid colored spill offset",
+                    });
+                }
                 field.offset = offset;
                 at = at.max(u64::from(offset) + u64::from(field.size));
                 align = align.max(field.align);
@@ -1404,7 +1414,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
 
     /// Rematerializes a `can_remat` SSA value (and any of its non-local operands) into the
     /// current block, caching each remade value once per block in `self.fetched`.
-    fn fetch_remade(&mut self, root: u32, loc: u32) {
+    fn fetch_remade(&mut self, root: u32, loc: u32) -> Result<(), CoroutineError> {
         let mut stack = [(0u32, false); 2 * MAX_REMAT_NODES];
         let mut len = 0usize;
         if let Some(first) = stack.get_mut(0) {
@@ -1442,7 +1452,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                 continue;
             }
             if ready {
-                let new = self.copy(at);
+                let new = self.copy(at)?;
                 if let Some(dst) = self.fetched.get_mut(at) {
                     *dst = new;
                 }
@@ -1471,22 +1481,22 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                 });
             }
         }
+        Ok(())
     }
 
     /// Makes the body's `value` usable in the current block: nothing for a value used as it
     /// is made, else a load from its field or the value made again, once per block.
-    fn fetch(&mut self, value: u32, loc: u32) {
+    fn fetch(&mut self, value: u32, loc: u32) -> Result<(), CoroutineError> {
         let at = value as usize;
         if at < self.body.entry_params {
-            return;
+            return Ok(());
         }
         let home = self.plan.home[at];
         if home == DIRECT || self.body.block_of[at] == self.current || self.fetched_in[at] == self.current {
-            return;
+            return Ok(());
         }
         if home == REMADE {
-            self.fetch_remade(value, loc);
-            return;
+            return self.fetch_remade(value, loc);
         }
         let view = self.body.view;
         let ty = Ty(view.tys[at]);
@@ -1502,6 +1512,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
         };
         self.fetched[at] = new;
         self.fetched_in[at] = self.current;
+        Ok(())
     }
 
     /// Stores the body's value `at`, just made here, to its field, if it has one.
@@ -1519,15 +1530,8 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
         self.push(Op::Store, Ty::NONE, &[stored, state, home], loc);
     }
 
-    /// Appends the operands `fields` at `words` to `extra`, each value, block and slot as
-    /// this output names it. The mirror of [`crate::op::walk`], on a verified function.
-    fn rewrite(&mut self, words: &[u32], fields: &[Field], ty: Ty) {
-        let tys = self.body.view.tys;
-        let Ok(()) = rewrite_fields(words, fields, ty, tys, self);
-    }
-
     /// Copies the body's instruction `at`, its operands as this output names them.
-    fn copy(&mut self, at: usize) -> u32 {
+    fn copy(&mut self, at: usize) -> Result<u32, CoroutineError> {
         let view = self.body.view;
         let op = view.op(at);
         let ty = Ty(view.tys[at]);
@@ -1552,15 +1556,16 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
             Layout::Extra(fields) => {
                 let start = self.func.extra.len() as u32;
                 let words: &[u32] = &view.extra[view.data[at] as usize..];
-                self.rewrite(words, fields, ty);
+                rewrite_fields(words, fields, ty, view.tys, self)
+                    .map_err(|why| CoroutineError::Refused { inst: at as u32, op, why })?;
                 start
             }
         };
-        self.raw(op, view.flags[at], ty, data, view.attrs[at], view.locs[at])
+        Ok(self.raw(op, view.flags[at], ty, data, view.attrs[at], view.locs[at]))
     }
 
     /// The body's instruction `at`, not a parameter, as this output has it.
-    fn inst(&mut self, at: usize) {
+    fn inst(&mut self, at: usize) -> Result<(), CoroutineError> {
         let view = self.body.view;
         let op = view.op(at);
         let loc = view.locs[at];
@@ -1572,7 +1577,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                 if op == Op::SlotAddr {
                     self.map[at] = self.state_ptr(offset, loc);
                 }
-                return;
+                return Ok(());
             }
         } else if op == Op::Suspend {
             let mut o = view.operands(at);
@@ -1581,7 +1586,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
             o.block();
             let pending = o.values();
             for value in pending.iter() {
-                self.fetch(value.0, loc);
+                self.fetch(value.0, loc)?;
             }
             // Planted (test builds only): the tag is not stored before the return.
             if !(cfg!(test) && self.plant == Plant::TagAfterReturn) {
@@ -1591,15 +1596,21 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
             let start = self.func.extra.len() as u32;
             self.func.extra.push(pending.len() as u32);
             for value in pending.iter() {
-                let Ok(()) = self.put_value(value.0);
+                self.put_value(value.0).map_err(|why| CoroutineError::Refused { inst: at as u32, op, why })?;
             }
             self.raw(Op::Return, 0, Ty::NONE, start, 0, loc);
-            return;
+            return Ok(());
         } else if op == Op::Cancelled {
             self.push(Op::Return, Ty::NONE, &[0], loc);
-            return;
+            return Ok(());
         }
-        view.each_value(at, |value| self.fetch(value, loc));
+        let mut fetched = Ok(());
+        view.each_value(at, |value| {
+            if fetched.is_ok() {
+                fetched = self.fetch(value, loc);
+            }
+        });
+        fetched?;
         if op == Op::Return {
             self.store_tag(RETURNED, loc);
         }
@@ -1608,17 +1619,18 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
         if op == Op::Resume && !(cfg!(test) && self.plant == Plant::NoPoisonOnUnwind) {
             self.store_tag(PANICKED, loc);
         }
-        self.map[at] = self.copy(at);
+        self.map[at] = self.copy(at)?;
         // An invoke's value is defined in its normal block and stored there
         // (`spill_invoked`): a store here would follow the terminator.
         if !matches!(op, Op::Invoke | Op::InvokeIndirect) {
             self.spill(at);
         }
+        Ok(())
     }
 }
 
 impl<S: Allocator + Copy, A: Allocator> RewriteSink for Emit<'_, '_, S, A> {
-    type Error = Infallible;
+    type Error = &'static str;
 
     /// Appends, to `extra`, the word that stands for the body's `value` in the current block.
     fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {
@@ -1632,13 +1644,13 @@ impl<S: Allocator + Copy, A: Allocator> RewriteSink for Emit<'_, '_, S, A> {
     }
 
     fn put_block(&mut self, block: u32) -> Result<(), Self::Error> {
-        let to = self.block_map[block as usize];
-        debug_assert!(to != NONE, "an edge of a held block leads to a held block");
+        let to = self.block_map.get(block as usize).copied().filter(|&to| to != NONE)
+            .ok_or("edge leads outside the blocks held by this output")?;
         self.func.extra.push(to);
         Ok(())
     }
 
-    fn put_slot(&mut self, slot: u32) -> Result<(), Infallible> {
+    fn put_slot(&mut self, slot: u32) -> Result<(), Self::Error> {
         self.func.extra.push(self.plan.slot_row[slot as usize]);
         Ok(())
     }
@@ -1805,7 +1817,7 @@ fn emit<S: Allocator + Copy, A: Allocator + Clone>(
             e.spill_invoked(body.invoked[b] as usize);
         }
         for at in params.end..view.block(Block(b as u32)).end {
-            e.inst(at);
+            e.inst(at)?;
         }
     }
     // The pass's own blocks.

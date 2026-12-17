@@ -47,19 +47,19 @@ fn format_counterexample<'a>(
     let mut first = true;
     for (name, width, val) in ce.bv_values.as_slice() {
         if !first {
-            out.write_str(", ").expect("writing separator");
+            let _ = out.write_str(", ");
         }
         first = false;
-        write!(&mut out, "{}:bv{}=0x{:x}", name.as_str(), width, val).expect("writing counterexample");
+        let _ = write!(&mut out, "{}:bv{}=0x{:x}", name.as_str(), width, val);
     }
     for (name, val) in ce.bool_values.as_slice() {
         if !first {
-            out.write_str(", ").expect("writing separator");
+            let _ = out.write_str(", ");
         }
         first = false;
-        write!(&mut out, "{}:bool={}", name.as_str(), val).expect("writing counterexample");
+        let _ = write!(&mut out, "{}:bool={}", name.as_str(), val);
     }
-    out.write_char(']').expect("writing counterexample");
+    let _ = out.write_char(']');
     out
 }
 

@@ -387,6 +387,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(view) = bodies.body(id) else {
             return Err(self.refuse(inst, OUTSIDE));
         };
+        let view = self.verified_callee(inst, id, view)?;
         if self.view.head.ptr_bits != view.head.ptr_bits {
             return Err(self.refuse(inst, "a call between bodies with different pointer widths"));
         }

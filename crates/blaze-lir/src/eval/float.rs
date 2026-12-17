@@ -144,13 +144,12 @@ const fn bit_len(m: u128) -> u32 {
 /// `(-1)^negative * (m + t) * 2^e` rounded to nearest, ties to even, in `format`, where
 /// `0 <= t < 1` and `t > 0` exactly when `sticky`. A caller passes `sticky` only with `m` of
 /// more than the format's precision plus one bits, so the rounding shifts right by at least
-/// two and `t` lies below the round bit (asserted).
+/// two and `t` lies below the round bit.
 fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> u128 {
     let sign = format.signed(negative);
     let n = bit_len(m);
     if n == 0 {
         // `0 < t < 1` times `2^e`: no caller makes it (`m` is nonzero whenever `sticky` is).
-        debug_assert!(!sticky, "a rounding of a sticky bit alone");
         return sign;
     }
     let lead = e + n as i32 - 1;
@@ -161,7 +160,6 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
     let (mut m, round, sticky) = match q > e {
         true => shr_round(m, (q - e) as u32, sticky),
         false => {
-            debug_assert!(!sticky, "a sticky bit under a value that needs no rounding");
             // At most `frac + 1` bits after the shift: `q >= lead - frac`.
             (m << (e - q) as u32, false, sticky)
         }
@@ -542,34 +540,37 @@ pub(crate) fn float_unary(op: Op, ty: Ty, a: u128) -> Result<u128, &'static str>
     };
     let a = a & low(format.width());
     let (negative, class) = format.unpack(a);
-    // Sign operations preserve NaN payloads and the signaling bit.
-    if kind == FloatUnary::Fneg {
-        return Ok(a ^ format.sign());
-    }
-    if kind == FloatUnary::Fabs {
-        return Ok(format.magnitude(a));
-    }
+    enum Round { Down, Up, NearestEven, NearestAway, TowardZero }
+    let round = match kind {
+        // Sign operations preserve NaN payloads and the signaling bit.
+        FloatUnary::Fneg => return Ok(a ^ format.sign()),
+        FloatUnary::Fabs => return Ok(format.magnitude(a)),
+        FloatUnary::Sqrt => return Ok(match class {
+            Class::Zero => a,
+            Class::Nan => format.nan(),
+            Class::Inf | Class::Finite { .. } if negative => format.nan(),
+            Class::Inf => a,
+            Class::Finite { m, e } => sqrt(format, m, e),
+        }),
+        FloatUnary::Floor => Round::Down,
+        FloatUnary::Ceil => Round::Up,
+        FloatUnary::Nearest => Round::NearestEven,
+        FloatUnary::Fround => Round::NearestAway,
+        FloatUnary::Ftrunc => Round::TowardZero,
+    };
     let (m, e) = match class {
         Class::Nan => return Ok(format.nan()),
-        Class::Zero => return Ok(a),
-        Class::Inf | Class::Finite { .. } if kind == FloatUnary::Sqrt && negative => return Ok(format.nan()),
-        Class::Inf => return Ok(a),
+        Class::Zero | Class::Inf => return Ok(a),
+        Class::Finite { e, .. } if e >= 0 => return Ok(a),
         Class::Finite { m, e } => (m, e),
     };
-    if kind == FloatUnary::Sqrt {
-        return Ok(sqrt(format, m, e));
-    }
-    if e >= 0 {
-        return Ok(a);
-    }
     let (whole, half, sticky) = shr_round(m, (-e) as u32, false);
-    let increment = match kind {
-        FloatUnary::Floor => negative && (half || sticky),
-        FloatUnary::Ceil => !negative && (half || sticky),
-        FloatUnary::Nearest => half && (sticky || whole & 1 != 0),
-        FloatUnary::Fround => half,
-        FloatUnary::Ftrunc => false,
-        FloatUnary::Fneg | FloatUnary::Fabs | FloatUnary::Sqrt => unreachable!(),
+    let increment = match round {
+        Round::Down => negative && (half || sticky),
+        Round::Up => !negative && (half || sticky),
+        Round::NearestEven => half && (sticky || whole & 1 != 0),
+        Round::NearestAway => half,
+        Round::TowardZero => false,
     };
     Ok(round_pack(format, negative, whole + u128::from(increment), 0, false))
 }
