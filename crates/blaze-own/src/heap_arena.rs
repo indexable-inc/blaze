@@ -96,7 +96,7 @@ impl HeapArena {
     /// Bytes handed out since it was made or last reset, alignment padding included: what the
     /// containers over it took.
     pub fn used(&self) -> usize {
-        self.before.get() + (self.cursor.get().addr() - self.floor.get())
+        self.before.get() + (self.cursor.get() as usize - self.floor.get())
     }
 
     /// Bytes of the chunks it holds.
@@ -119,8 +119,8 @@ impl HeapArena {
         let (base, size) = self.chunks[0].get();
         self.held.set(size);
         self.cursor.set(base);
-        self.floor.set(base.addr());
-        self.end.set(base.addr() + size);
+        self.floor.set(base as usize);
+        self.end.set(base as usize + size);
     }
 
     /// Gives chunk `at` back to the process heap and forgets it.
@@ -154,8 +154,8 @@ impl HeapArena {
         self.held.set(self.held.get() + size);
         self.before.set(self.used());
         self.cursor.set(base);
-        self.floor.set(base.addr());
-        self.end.set(base.addr() + size);
+        self.floor.set(base as usize);
+        self.end.set(base as usize + size);
         Ok(())
     }
 }
@@ -193,22 +193,23 @@ unsafe impl Allocator for HeapArena {
             return Ok(NonNull::slice_from_raw_parts(unsafe { NonNull::new_unchecked(ptr) }, 0));
         }
         let fits = |cursor: *mut u8| {
-            let at = crate::raw::checked_align_up(cursor.addr(), layout.align())?;
+            let at = crate::raw::checked_align_up(cursor as usize, layout.align())?;
             let end = at.checked_add(layout.size())?;
-            (end <= self.end.get() && !cursor.is_null()).then_some((at, end))
+            (end <= self.end.get() && !cursor.is_null()).then_some(at)
         };
-        let (at, end) = match fits(self.cursor.get()) {
-            Some(span) => span,
+        let at = match fits(self.cursor.get()) {
+            Some(at) => at,
             None => {
                 self.chunk_for(layout)?;
                 fits(self.cursor.get()).ok_or(AllocError)?
             }
         };
         let cursor = self.cursor.get();
-        self.cursor.set(cursor.with_addr(end));
+        let start = cursor.wrapping_add(at - cursor as usize);
+        self.cursor.set(start.wrapping_add(layout.size()));
         // SAFETY: `at` is in the current chunk (`floor <= cursor <= at < end <= chunk end`), so
         // not null.
-        let ptr = unsafe { NonNull::new_unchecked(cursor.with_addr(at)) };
+        let ptr = unsafe { NonNull::new_unchecked(start) };
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
@@ -233,20 +234,22 @@ impl crate::ExtendTop for HeapArena {
     /// As required by `ExtendTop`, exclusively own a live, nonempty bump block for the borrow.
     /// Keep its alignment and request at least its current size.
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
-        let (addr, cursor) = (ptr.addr().get(), self.cursor.get());
+        let (addr, cursor) = (ptr.as_ptr() as usize, self.cursor.get());
         // The newest block ends at the cursor, inside the current chunk; any other block,
         // this arena's or another's, does not (blocks never overlap).
         let newest = old.size() > 0
             && addr >= self.floor.get()
-            && addr.checked_add(old.size()) == Some(cursor.addr())
+            && addr.checked_add(old.size()) == Some(cursor as usize)
             && addr % new.align() == 0;
-        let Some(end) = addr.checked_add(new.size()).filter(|&end| newest && end <= self.end.get()) else {
+        let Some(_) = addr.checked_add(new.size()).filter(|&end| newest && end <= self.end.get()) else {
             return Ok(None);
         };
-        self.cursor.set(cursor.with_addr(end));
-        // The chunk's pointer, so the block's provenance covers its new bytes.
+        // The old block ends at the cursor. Derive its start from the chunk's
+        // pointer so the block's provenance also covers the new bytes.
+        let start = cursor.wrapping_sub(old.size());
+        self.cursor.set(start.wrapping_add(new.size()));
         // SAFETY: `addr >= floor`, inside the current chunk, so not null.
-        let block = unsafe { NonNull::new_unchecked(cursor.with_addr(addr)) };
+        let block = unsafe { NonNull::new_unchecked(start) };
         Ok(Some(NonNull::slice_from_raw_parts(block, new.size())))
     }
 }

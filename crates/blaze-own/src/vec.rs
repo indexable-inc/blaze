@@ -1303,12 +1303,12 @@ fn into_iter_drops_overaligned_zsts_once_from_both_ends() {
 
     DROPS.store(0, Relaxed);
     let mut iter = Vec::from_array_in([Aligned, Aligned, Aligned, Aligned], TestHeap).into_iter();
-    assert!(iter.as_slice().as_ptr().is_aligned());
+    assert_eq!((iter.as_slice().as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
     drop(iter.next().unwrap());
     drop(iter.next_back().unwrap());
     assert_eq!(DROPS.load(Relaxed), 2);
     assert_eq!(iter.len(), 2);
-    assert!(iter.as_mut_slice().as_mut_ptr().is_aligned());
+    assert_eq!((iter.as_mut_slice().as_mut_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
     drop(iter);
     assert_eq!(DROPS.load(Relaxed), 4);
 }

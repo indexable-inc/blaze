@@ -655,24 +655,25 @@ impl<A: Allocator> Counting<A> {
             self.record(Wrong::ZeroSize);
             return Err(AllocError);
         }
-        let Some((slot, made, seq)) = self.claim(ptr.addr().get()) else {
+        let addr = ptr.as_ptr() as usize;
+        let Some((slot, made, seq)) = self.claim(addr) else {
             self.record(Wrong::NotLive);
             return Err(AllocError);
         };
         if made != old {
             self.record(Wrong::OtherLayout);
-            Counting::<A>::publish(slot, ptr.addr().get(), made, seq);
+            Counting::<A>::publish(slot, addr, made, seq);
             return Err(AllocError);
         }
         match resize(&self.inner, made) {
             Err(refused) => {
-                Counting::<A>::publish(slot, ptr.addr().get(), made, seq);
+                Counting::<A>::publish(slot, addr, made, seq);
                 Err(refused)
             }
             Ok(block) => {
                 let seq = if grew { self.allocations.fetch_add(1, AcqRel) } else { seq };
                 let start = block.cast::<u8>();
-                Counting::<A>::publish(slot, start.addr().get(), new, seq);
+                Counting::<A>::publish(slot, start.as_ptr() as usize, new, seq);
                 self.live_bytes.fetch_sub(made.size(), AcqRel);
                 self.live_bytes.fetch_add(new.size(), AcqRel);
                 if grew {
@@ -695,7 +696,7 @@ unsafe impl<A: Allocator> Allocator for Counting<A> {
             return Err(AllocError);
         }
         let block = self.inner.allocate(layout)?;
-        let addr = block.cast::<u8>().addr().get();
+        let addr = block.cast::<u8>().as_ptr() as usize;
         let seq = self.allocations.fetch_add(1, AcqRel);
         if !self.enter(addr, layout, seq) {
             self.record(Wrong::TableFull);
@@ -711,7 +712,7 @@ unsafe impl<A: Allocator> Allocator for Counting<A> {
     /// # Safety
     /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        match self.claim(ptr.addr().get()) {
+        match self.claim(ptr.as_ptr() as usize) {
             None => self.record(Wrong::NotLive),
             Some((slot, made, _seq)) => {
                 if made != layout {

@@ -507,7 +507,7 @@ impl<'a> TypedCodeWindow<'a, Executable> {
     /// Returns the executable-view base address of this flushed window.
     #[inline]
     pub fn exec_addr(&self) -> usize {
-        self.exec_raw().addr().get()
+        self.exec_raw().as_ptr() as usize
     }
 
     /// Consumes the [`Executable`] window and transitions it back to [`Writable`] for in-place
@@ -745,7 +745,7 @@ mod tests {
         let exec_res: Result<TypedCodeWindow<'_, Executable>, ()> = win.flush_icache(|ptr, len| {
             flushed_calls += 1;
             last_flushed_len = len;
-            assert_ne!(ptr.addr().get(), 0);
+            assert_ne!(ptr.as_ptr() as usize, 0);
             // SAFETY: `from_writable_slice` derives `ptr` lazily from `&*self.write` after writes
             // finish, so reading `len` bytes through `ptr` has valid shared provenance.
             let flushed = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(flushed_calls, 1);
         assert_eq!(last_flushed_len, 16);
         let addr_before = exec.exec_addr();
-        assert_eq!(addr_before, exec.exec_ptr().addr().get());
+        assert_eq!(addr_before, exec.exec_ptr().as_ptr() as usize);
         // SAFETY: `exec_ptr()` has valid shared provenance over the flushed executable window.
         assert_eq!(unsafe { *exec.exec_ptr().as_ptr() }, 0x20);
 

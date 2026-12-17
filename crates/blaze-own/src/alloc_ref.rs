@@ -92,7 +92,7 @@ pub type Extension = Result<Option<NonNull<[u8]>>, AllocError>;
 ///
 /// A container may be grown through any arena of its lifetime (`Arena`'s points 1 and 2), so
 /// the block handed in may be another arena's: the answer is decided on addresses alone
-/// (`ptr.addr()`, never a read through `ptr`), and is `Some` only for the block that ends at
+/// (never a read through `ptr`), and is `Some` only for the block that ends at
 /// this arena's cursor, inside the bytes it handed out. Every allocator has the trait; one that
 /// cannot answer (a general heap, an atomic shared bump, a wrapper that does not forward)
 /// answers `Ok(None)`, and the container takes a fresh block and copies.
