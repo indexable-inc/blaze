@@ -553,7 +553,7 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
     ) -> Result<Scratch<'a, u8>, VfsError> {
         let size = store.object_size(&oid, self.alloc)?.ok_or(VfsError::NoEnt)?;
-        if size > self.opts.limits.most_file_bytes as u64 {
+        if size > self.opts.limits.most_file_bytes.min(isize::MAX as usize) as u64 {
             return Err(VfsError::NoSpc);
         }
         let mut bytes = Scratch::new_in(self.alloc);
@@ -679,16 +679,16 @@ impl<'a> LazyVfs<'a> {
         }
         let start = usize::try_from(offset).map_err(|_| VfsError::NoSpc)?;
         let end = start.checked_add(data.len()).ok_or(VfsError::NoSpc)?;
-        if end > self.opts.limits.most_file_bytes {
+        if end > self.opts.limits.most_file_bytes.min(isize::MAX as usize) {
             return Err(VfsError::NoSpc);
         }
         self.ensure_file_cow(idx, false, store)?;
         if let NodeBody::File(ref mut f) = self.nodes[idx].body {
-            let buf = f.overlay_bytes.as_mut().expect("cow promoted");
+            let buf = f.overlay_bytes.as_mut().ok_or(VfsError::Inval)?;
             if end > buf.len() {
                 with alloc = self.alloc { buf.resize(end, 0); }
             }
-            buf[start..end].copy_from_slice(data);
+            buf.as_mut_slice().get_mut(start..end).ok_or(VfsError::NoSpc)?.copy_from_slice(data);
             f.size_hint = Some(buf.len() as u64);
             f.dirty = true;
         }
@@ -717,13 +717,13 @@ impl<'a> LazyVfs<'a> {
 
         if let Some(new_sz) = size {
             let new_len = usize::try_from(new_sz).map_err(|_| VfsError::NoSpc)?;
-            if new_len > self.opts.limits.most_file_bytes {
+            if new_len > self.opts.limits.most_file_bytes.min(isize::MAX as usize) {
                 return Err(VfsError::NoSpc);
             }
             // Instant O_TRUNC when truncating to 0: no need to inflate the base blob!
             self.ensure_file_cow(idx, new_len == 0, store)?;
             if let NodeBody::File(ref mut f) = self.nodes[idx].body {
-                let buf = f.overlay_bytes.as_mut().expect("cow promoted");
+                let buf = f.overlay_bytes.as_mut().ok_or(VfsError::Inval)?;
                 with alloc = self.alloc { buf.resize(new_len, 0); }
                 f.size_hint = Some(new_len as u64);
                 f.dirty = true;
@@ -1533,7 +1533,7 @@ pub struct OverlayStatusManifest<'a> {
 
 /// Encode a `BGOV` v1 overlay status manifest protected by a trailing CRC-32 checksum.
 ///
-/// Panics if the branch length, entry count or any path length exceeds the v1 u32 field.
+/// Leaves `out` empty if a length or count cannot be represented in BGOV v1.
 pub fn encode_overlay_status(
     generation: u64,
     branch: Option<&str>,
@@ -1542,16 +1542,9 @@ pub fn encode_overlay_status(
     entries: &[StatusEntry<'_>],
     out: &mut CapVec<u8>,
 ) using alloc: Alloc<'_> {
-    let branch = branch.map(|b| {
-        let len = u32::try_from(b.len()).expect("BGOV branch length exceeds u32");
-        (b, len)
-    });
-    let count = u32::try_from(entries.len()).expect("BGOV entry count exceeds u32");
-    for e in entries {
-        u32::try_from(e.path.len()).expect("BGOV path length exceeds u32");
-    }
-
     out.clear();
+    let Ok(count) = u32::try_from(entries.len()) else { return };
+    let Ok(branch_len) = u32::try_from(branch.map_or(0, str::len)) else { return };
     out.extend_from_slice(BGOV_MAGIC);
     out.extend_from_slice(&BGOV_VERSION.to_le_bytes());
     out.extend_from_slice(&generation.to_le_bytes());
@@ -1568,9 +1561,9 @@ pub fn encode_overlay_status(
     }
 
     match branch {
-        Some((b, len)) => {
+        Some(b) => {
             out.push(1);
-            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&branch_len.to_le_bytes());
             out.extend_from_slice(b.as_bytes());
         }
         None => {
@@ -1589,7 +1582,10 @@ pub fn encode_overlay_status(
         out.push(encode_file_status(e.index));
         out.push(encode_file_status(e.worktree));
         out.push(u8::from(e.unmerged));
-        let len = u32::try_from(e.path.len()).expect("BGOV path length exceeds u32");
+        let Ok(len) = u32::try_from(e.path.len()) else {
+            out.clear();
+            return;
+        };
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(e.path.as_bytes());
     }
@@ -1610,7 +1606,7 @@ pub fn decode_overlay_status<'a>(
     if &bytes[0..4] != BGOV_MAGIC {
         return Err(mal(0));
     }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let ver = crate::storage::u32_le(bytes, 4);
     if ver != BGOV_VERSION {
         return Err(GitError {
             file: GitFile::Slab,
@@ -1619,7 +1615,7 @@ pub fn decode_overlay_status<'a>(
         });
     }
     let body_end = bytes.len() - 4;
-    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+    let stored_crc = crate::storage::u32_le(bytes, body_end);
     if blaze_deflate::crc32(&bytes[..body_end]) != stored_crc {
         return Err(GitError {
             file: GitFile::Slab,
@@ -1629,14 +1625,13 @@ pub fn decode_overlay_status<'a>(
     }
 
     let mut at = 8usize;
-    let generation = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let generation = crate::storage::u64_le(bytes, at);
     at += 8;
 
     if bytes[at] > 1 { return Err(mal(at)); }
     let has_oid = bytes[at] != 0;
     at += 1;
-    let mut oid_raw = [0u8; 20];
-    oid_raw.copy_from_slice(&bytes[at..at + 20]);
+    let oid_raw: [u8; 20] = bytes[at..at + 20].try_into().map_err(|_| mal(at))?;
     at += 20;
     if !has_oid && oid_raw != [0; 20] { return Err(mal(at - 20)); }
     let head_oid = has_oid.then_some(Oid(oid_raw));
@@ -1644,7 +1639,7 @@ pub fn decode_overlay_status<'a>(
     if bytes[at] > 1 { return Err(mal(at)); }
     let has_branch = bytes[at] != 0;
     at += 1;
-    let branch_len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let branch_len = crate::storage::u32_le(bytes, at) as usize;
     at += 4;
     if branch_len > body_end - at || (!has_branch && branch_len != 0) {
         return Err(mal(at));
@@ -1664,11 +1659,11 @@ pub fn decode_overlay_status<'a>(
         return Err(mal(at));
     }
     let mut counts = StatusCounts::default();
-    counts.modified = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    counts.deleted = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-    counts.typechanged = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
-    counts.untracked = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
-    let entry_count = u32::from_le_bytes(bytes[at + 16..at + 20].try_into().unwrap()) as usize;
+    counts.modified = crate::storage::u32_le(bytes, at);
+    counts.deleted = crate::storage::u32_le(bytes, at + 4);
+    counts.typechanged = crate::storage::u32_le(bytes, at + 8);
+    counts.untracked = crate::storage::u32_le(bytes, at + 12);
+    let entry_count = crate::storage::u32_le(bytes, at + 16) as usize;
     at += 20;
 
     if entry_count > (body_end - at) / 8 {
@@ -1683,7 +1678,7 @@ pub fn decode_overlay_status<'a>(
         let worktree = decode_file_status(bytes[at + 1]).ok_or_else(|| mal(at + 1))?;
         if bytes[at + 2] > 1 { return Err(mal(at + 2)); }
         let unmerged = bytes[at + 2] != 0;
-        let plen = u32::from_le_bytes(bytes[at + 3..at + 7].try_into().unwrap()) as usize;
+        let plen = crate::storage::u32_le(bytes, at + 3) as usize;
         at += 7;
         if plen > body_end - at {
             return Err(mal(at));

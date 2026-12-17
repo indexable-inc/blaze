@@ -810,7 +810,7 @@ pub fn resolve_credential(
 
     // 2. `$CARGO_HOME/credentials.toml` (or legacy `$CARGO_HOME/credentials` when absent).
     let (cred_file_name, cred_text, cred_source) = match (input.files.credentials_toml, input.files.legacy_credentials) {
-        (Some(text), _) => ("$CARGO_HOME/credentials.toml", Some(text), CredentialSource::CredentialsToml),
+        (Some(text), Some(_) | None) => ("$CARGO_HOME/credentials.toml", Some(text), CredentialSource::CredentialsToml),
         (None, Some(text)) => ("$CARGO_HOME/credentials", Some(text), CredentialSource::LegacyCredentials),
         (None, None) => ("$CARGO_HOME/credentials.toml", None, CredentialSource::CredentialsToml),
     };
@@ -962,7 +962,7 @@ fn collect_providers(
 
     // Per-registry TOML `credential-provider` (project config > cargo config > credentials file).
     let cred_source = match (input.files.credentials_toml, input.files.legacy_credentials) {
-        (Some(t), _) => ("$CARGO_HOME/credentials.toml", Some(t)),
+        (Some(t), Some(_) | None) => ("$CARGO_HOME/credentials.toml", Some(t)),
         (None, Some(t)) => ("$CARGO_HOME/credentials", Some(t)),
         (None, None) => ("$CARGO_HOME/credentials.toml", None),
     };
@@ -1866,7 +1866,7 @@ impl<'t> TomlCursor<'t> {
                                     }
                                     out.push(TomlEntry { path, value: v });
                                 }
-                                (v, path, _) => {
+                                (v, path, true | false) => {
                                     if let Some(v) = v {
                                         v.drop_with(alloc);
                                     }

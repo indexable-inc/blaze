@@ -64,10 +64,12 @@ pub const BGWS_FLAG_TRANSACTION: u16 = 1 << 1;
 
 #[inline]
 fn dual_id(bytes: &[u8]) -> DualId {
-    DualId {
-        b3: B3Id(bytes[..32].try_into().expect("32 bytes")),
-        sha1: Oid(bytes[32..52].try_into().expect("20 bytes")),
-    }
+    // Callers have verified a 68-byte record header, 64-byte index row,
+    // or the 236-byte superblock prefix (last ID starts at byte 180).
+    let mut id = DualId::ZERO;
+    id.b3.0.copy_from_slice(&bytes[..32]);
+    id.sha1.0.copy_from_slice(&bytes[32..52]);
+    id
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +648,12 @@ impl<'b> DualIndex<'b> {
         self.sha1_rows_off() + (self.count as usize) * 4
     }
 
+    /// An out-of-range row has offset zero, inside the reserved slab header.
     #[inline]
     pub fn row(&self, row_idx: u32) -> DualIndexRow {
+        if row_idx >= self.count {
+            return DualIndexRow { id: DualId::ZERO, slab_id: 0, offset: 0, raw_len: 0 };
+        }
         let off = self.rows_table_off() + (row_idx as usize) * BGIX_V2_ROW_LEN;
         let packed = u64_le(self.bytes, off + 52);
         let raw_len = u32_le(self.bytes, off + 60);
@@ -1088,7 +1094,7 @@ impl<'a> WorkspaceSuperblock<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceSuperblockView<'b> {
     bytes: &'b [u8],
-    ref_len: usize,
+    head_ref: &'b str,
 }
 
 impl<'b> WorkspaceSuperblockView<'b> {
@@ -1110,7 +1116,7 @@ impl<'b> WorkspaceSuperblockView<'b> {
             at: BGWS_FIXED_LEN as u64,
             kind: ErrorKind::Malformed,
         })?;
-        let view = WorkspaceSuperblockView { bytes, ref_len };
+        let view = WorkspaceSuperblockView { bytes, head_ref };
         validate_workspace(view.wal_valid_len(), head_ref, view.flags())?;
         Ok(view)
     }
@@ -1149,12 +1155,11 @@ impl<'b> WorkspaceSuperblockView<'b> {
     pub fn flags(&self) -> u16 {
         // Early bgit v1 writers signalled detached HEAD only by an empty name.
         let flags = u16_le(self.bytes, 234);
-        if self.ref_len == 0 { flags | BGWS_FLAG_DETACHED } else { flags }
+        if self.head_ref.is_empty() { flags | BGWS_FLAG_DETACHED } else { flags }
     }
 
     #[inline]
     pub fn head_ref(&self) -> &'b str {
-        core::str::from_utf8(&self.bytes[BGWS_FIXED_LEN..BGWS_FIXED_LEN + self.ref_len])
-            .expect("validated utf8")
+        self.head_ref
     }
 }

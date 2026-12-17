@@ -68,15 +68,18 @@ pub struct WorktreeRecord<'a> {
 }
 
 /// Encode `records` into `BGWT` v1 binary format protected by a trailing CRC-32 checksum.
+/// Returns an empty (invalid) manifest if a count or field length exceeds the wire format.
 pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let mut out = Scratch::new();
     out.extend_from_slice(BGWT_MAGIC);
     out.extend_from_slice(&BGWT_VERSION.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(records.len()).expect("BGWT record count exceeds u32").to_le_bytes());
+    let Ok(count) = u32::try_from(records.len()) else { return Scratch::new() };
+    out.extend_from_slice(&count.to_le_bytes());
 
     for r in records {
         for field in [&r.name, &r.path, &r.branch, &r.track_branch] {
-            out.extend_from_slice(&u32::try_from(field.len()).expect("BGWT field exceeds u32").to_le_bytes());
+            let Ok(len) = u32::try_from(field.len()) else { return Scratch::new() };
+            out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(field.as_bytes());
         }
         out.extend_from_slice(&r.base_commit.0);
@@ -113,7 +116,7 @@ pub fn decode_worktrees<'a>(
     if &bytes[0..4] != BGWT_MAGIC {
         return Err(mal(0));
     }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let ver = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| mal(4))?);
     if ver != BGWT_VERSION {
         return Err(GitError {
             file: GitFile::Worktree,
@@ -122,7 +125,7 @@ pub fn decode_worktrees<'a>(
         });
     }
     let body_end = bytes.len() - 4;
-    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().map_err(|_| mal(body_end))?);
     if blaze_deflate::crc32(&bytes[..body_end]) != stored_crc {
         return Err(GitError {
             file: GitFile::Worktree,
@@ -131,7 +134,7 @@ pub fn decode_worktrees<'a>(
         });
     }
 
-    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| mal(8))?) as usize;
     if count > most_records {
         return Err(GitError {
             file: GitFile::Worktree,
@@ -200,7 +203,9 @@ fn read_str<'a>(
             kind: ErrorKind::Malformed,
         });
     }
-    let len = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(bytes[*at..*at + 4].try_into().map_err(|_| GitError {
+        file: GitFile::Worktree, at: *at as u64, kind: ErrorKind::Malformed,
+    })?) as usize;
     *at += 4;
     if len > end - *at {
         return Err(GitError {
@@ -488,21 +493,21 @@ where
             (None, None) => break,
             (Some(b), None) => {
                 handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                next_b = bi.as_mut().unwrap().next_entry()?;
+                next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
             }
             (None, Some(t)) => {
                 handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
-                next_t = ti.as_mut().unwrap().next_entry()?;
+                next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
             }
             (Some(b), Some(t)) => {
                 match git_tree_name_cmp(b.name, b.is_dir(), t.name, t.is_dir()) {
                     Ordering::Less => {
                         handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                        next_b = bi.as_mut().unwrap().next_entry()?;
+                        next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                     Ordering::Greater => {
                         handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
-                        next_t = ti.as_mut().unwrap().next_entry()?;
+                        next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                     Ordering::Equal => {
                         if b.oid == t.oid && b.mode == t.mode {
@@ -530,8 +535,8 @@ where
                                 store, path, b, t, read_disk, opts, plan,
                             )?;
                         }
-                        next_b = bi.as_mut().unwrap().next_entry()?;
-                        next_t = ti.as_mut().unwrap().next_entry()?;
+                        next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+                        next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                 }
             }

@@ -43,6 +43,12 @@ fn transfer_limit() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Git transfer exceeds byte budget")
 }
 
+fn io_prefix(buf: &[u8], count: usize) -> io::Result<&[u8]> {
+    buf.get(..count).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("transport reported {count} bytes for {} byte buffer", buf.len()))
+    })
+}
+
 fn bound_transfer(current: usize, additional: usize) -> io::Result<usize> {
     let end = current.checked_add(additional).ok_or_else(transfer_limit)?;
     if end >= isize::MAX as usize || end as u64 > MAX_TRANSFER {
@@ -85,7 +91,7 @@ pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>>
         }
         let prev = out.len();
         out.resize(end, 0);
-        r.read_exact(&mut out[prev..])?;
+        r.read_exact(out.get_mut(prev..).ok_or_else(transfer_limit)?)?;
         r.read_exact(&mut hdr)?;
     }
 }
@@ -276,7 +282,7 @@ impl RootStore for OsRootStore {
 
     fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
         let &(start, end) = self.ranges.get(index)?;
-        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+        parse_trust_anchor(self.der_bytes.get(start..end)?).ok()
     }
 }
 
@@ -345,12 +351,16 @@ impl BlazeTlsStream {
     fn pump_buffered_tls(&mut self) -> io::Result<bool> {
         let mut progressed = false;
         while self.unread_pos < self.unread_wire.len() {
+            let pending = &self.unread_wire[self.unread_pos..];
             let taken = self
                 .tls
-                .read_tls(&self.unread_wire[self.unread_pos..])
+                .read_tls(pending)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("blaze-tls: {e}")))?;
             if taken == 0 {
                 break;
+            }
+            if taken > pending.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS consumed beyond input buffer"));
             }
             self.unread_pos += taken;
             progressed = true;
@@ -402,7 +412,7 @@ impl BlazeTlsStream {
             self.unread_wire.drain(..self.unread_pos);
             self.unread_pos = 0;
         }
-        self.unread_wire.extend_from_slice(&wire[..n]);
+        self.unread_wire.extend_from_slice(io_prefix(&wire, n)?);
         if !self.pump_buffered_tls()? && self.unread_pos < self.unread_wire.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS input buffer stalled"));
         }
@@ -783,8 +793,7 @@ impl<'a> SmartHttpSession<'a> {
                         // Strip the suffix from redirected full URL to get the new `base_path`.
                         if let Some(stripped) = next_target.base_path.strip_suffix(suffix_path_and_query) {
                             next_target.base_path = stripped.to_owned();
-                        } else if let Some(q_idx) = suffix_path_and_query.find('?') {
-                            let suffix = &suffix_path_and_query[..q_idx];
+                        } else if let Some((suffix, _)) = suffix_path_and_query.split_once('?') {
                             if let Some(stripped) = next_target.base_path.strip_suffix(suffix) {
                                 next_target.base_path = stripped.to_owned();
                             }
@@ -849,7 +858,8 @@ impl<'a> SmartHttpSession<'a> {
         if !(was_reused && replay == Replay::Idempotent) {
             return Err(err);
         }
-        self.reconnects += 1;
+        self.reconnects = self.reconnects.checked_add(1)
+            .ok_or_else(|| io::Error::other("HTTP reconnect count overflow"))?;
         self.send_once(method, full_path, content_type, git_v2, body).map_err(|again| {
             io::Error::new(
                 again.kind(),
@@ -991,12 +1001,15 @@ fn h2_exchange(
         while sent < body.len() {
             let remaining = &body[sent..];
             let chunk = &remaining[..remaining.len().min(65_536)];
-            let is_last = sent + chunk.len() == body.len();
+            let is_last = chunk.len() == remaining.len();
             let n = h2
                 .send_body(stream_id, chunk, is_last)
                 .map_err(|e| io::Error::other(format!("h2 send_body: {e}")))?;
             if n == 0 {
                 break;
+            }
+            if n > chunk.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/2 consumed beyond request chunk"));
             }
             sent += n;
         }
@@ -1007,7 +1020,7 @@ fn h2_exchange(
             if n == 0 {
                 break;
             }
-            tls.write_all(&tx_buf[..n])?;
+            tls.write_all(io_prefix(&tx_buf, n)?)?;
         }
         tls.flush()?;
         // Filling the local output buffer can stop send_body before the peer's
@@ -1025,7 +1038,7 @@ fn h2_exchange(
             ));
         }
         let now = H2Instant::from_nanos(epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        h2.received(&rx_buf[..n_read], now)
+        h2.received(io_prefix(&rx_buf, n_read)?, now)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h2 received: {e}")))?;
 
         // 4. Drain all HTTP/2 events and stream body bytes (emitting WINDOW_UPDATEs!).
@@ -1067,7 +1080,7 @@ fn h2_exchange(
                             break;
                         }
                         bound_transfer(resp_body.len(), r)?;
-                        resp_body.extend_from_slice(&data_buf[..r]);
+                        resp_body.extend_from_slice(io_prefix(&data_buf, r)?);
                     }
                 }
                 H2Event::End { stream } if stream == stream_id => {
@@ -1079,7 +1092,7 @@ fn h2_exchange(
                             break;
                         }
                         bound_transfer(resp_body.len(), r)?;
-                        resp_body.extend_from_slice(&data_buf[..r]);
+                        resp_body.extend_from_slice(io_prefix(&data_buf, r)?);
                     }
                     stream_done = true;
                 }
@@ -1109,7 +1122,7 @@ fn h2_exchange(
         if n == 0 {
             break;
         }
-        if let Err(source) = tls.write_all(&tx_buf[..n]) {
+        if let Err(source) = tls.write_all(io_prefix(&tx_buf, n)?) {
             let peer = peer_label(&tls.sock);
             return Err(BgitError::Socket { op: SocketOp::WriteH2Frames, peer, source }.into());
         }
@@ -1160,21 +1173,21 @@ fn h1_exchange<S: Read + Write>(
     // Read response header byte-by-byte until `\r\n\r\n` so we never over-read a keep-alive next response.
     let mut hdr_buf = Vec::with_capacity(512);
     let mut b = [0u8; 1];
-    loop {
+    let headers = loop {
         let n = stream.read(&mut b)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP/1.1 headers"));
         }
         hdr_buf.push(b[0]);
-        if hdr_buf.len() >= 4 && &hdr_buf[hdr_buf.len() - 4..] == b"\r\n\r\n" {
-            break;
-        }
         if hdr_buf.len() > 64 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/1.1 headers exceed 64 KiB"));
         }
-    }
+        if let Some(headers) = hdr_buf.strip_suffix(b"\r\n\r\n") {
+            break headers;
+        }
+    };
 
-    let head = core::str::from_utf8(&hdr_buf[..hdr_buf.len() - 4])
+    let head = core::str::from_utf8(headers)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("non-utf8 HTTP/1.1 headers: {e}")))?;
     let status_line = head.lines().next().unwrap_or("");
     let status = status_line
@@ -1257,24 +1270,24 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut trailer_bytes = 0usize;
     loop {
         line.clear();
-        loop {
+        let size_line = loop {
             r.read_exact(&mut b)?;
             line.push(b[0]);
             if line.len() + trailer_bytes > 64 << 10 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk header or trailers exceed 64 KiB"));
             }
-            if line.len() >= 2 && &line[line.len() - 2..] == b"\r\n" {
-                break;
+            if let Some(contents) = line.strip_suffix(b"\r\n") {
+                break contents;
             }
-        }
+        };
         if trailers {
-            if line == b"\r\n" {
+            if size_line.is_empty() {
                 break;
             }
             trailer_bytes += line.len();
             continue;
         }
-        let len_s = core::str::from_utf8(&line[..line.len() - 2])
+        let len_s = core::str::from_utf8(size_line)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk len utf8: {e}")))?;
         let hex = match len_s.split_once(';') {
             Some((size, _)) => size.trim_end_matches([' ', '\t']),
@@ -1330,7 +1343,11 @@ impl SshSession {
         let mut child = cmd.spawn().map_err(|e| {
             io::Error::other(format!("failed to spawn ssh to {}: {e}", target.destination))
         })?;
-        let stdout = child.stdout.take().expect("piped stdout");
+        let Some(stdout) = child.stdout.take() else {
+            drop(child.stdin.take());
+            child.wait()?;
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "SSH stdout was not piped"));
+        };
         Ok(SshSession { child, stdout })
     }
 

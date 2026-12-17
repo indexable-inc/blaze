@@ -488,6 +488,14 @@ fn try_git_status_in_process<'a>(
     Some(run_bgit_in_process(&bgit_args, work_dir, use_color, alloc))
 }
 
+macro_rules! capture_line {
+    ($($args:tt)*) => {
+        if let Err(error) = writeln!($($args)*) {
+            return Some(ExecOutput::fatal(error));
+        }
+    };
+}
+
 fn try_git_rev_parse_in_process<'a>(
     rest: &[&str],
     work_dir: &Path,
@@ -499,17 +507,17 @@ fn try_git_rev_parse_in_process<'a>(
 
     match rest {
         ["--show-toplevel"] => {
-            writeln!(stdout, "{}", root.display()).expect("writing to a Vec cannot fail");
+            capture_line!(stdout, "{}", root.display());
             Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         ["--is-inside-work-tree"] => {
-            writeln!(stdout, "true").expect("writing to a Vec cannot fail");
+            capture_line!(stdout, "true");
             Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         ["--git-dir"] => {
             let gd = if root.join(".git").exists() { root.join(".git") } else { root.join(".bgit") };
             let rel = gd.strip_prefix(work_dir).unwrap_or(&gd);
-            writeln!(stdout, "{}", rel.display()).expect("writing to a Vec cannot fail");
+            capture_line!(stdout, "{}", rel.display());
             Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         ["--abbrev-ref", "HEAD"] => {
@@ -519,11 +527,11 @@ fn try_git_rev_parse_in_process<'a>(
                 Ok(Some(store)) => match store.read_head(alloc) {
                     Ok(Some(RefTarget::Symbolic(sym))) => {
                         let name = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
-                        writeln!(stdout, "{name}").expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "{name}");
                         return Some(ExecOutput { exit_code: 0, stdout, stderr });
                     }
                     Ok(Some(RefTarget::Direct(_))) => {
-                        writeln!(stdout, "HEAD").expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "HEAD");
                         return Some(ExecOutput { exit_code: 0, stdout, stderr });
                     }
                     Ok(None) => {}
@@ -546,9 +554,9 @@ fn try_git_rev_parse_in_process<'a>(
                     return Some(ExecOutput::fatal("invalid symbolic HEAD"));
                 }
                 let name = sym.strip_prefix("refs/heads/").unwrap_or(sym);
-                writeln!(stdout, "{name}").expect("writing to a Vec cannot fail");
+                capture_line!(stdout, "{name}");
             } else if Oid::parse_hex(line.as_bytes()).is_some() {
-                writeln!(stdout, "HEAD").expect("writing to a Vec cannot fail");
+                capture_line!(stdout, "HEAD");
             } else {
                 return Some(ExecOutput::fatal("invalid detached HEAD"));
             }
@@ -561,15 +569,15 @@ fn try_git_rev_parse_in_process<'a>(
             };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    writeln!(stdout, "{}", ShortOid::from_oid(oid, 7)).expect("writing to a Vec cannot fail");
+                    capture_line!(stdout, "{}", ShortOid::from_oid(oid, 7));
                     Some(ExecOutput { exit_code: 0, stdout, stderr })
                 }
                 Ok(None) => {
-                    writeln!(stderr, "fatal: ambiguous argument '{rev}': unknown revision").expect("writing to a Vec cannot fail");
+                    capture_line!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
                     Some(ExecOutput { exit_code: 128, stdout, stderr })
                 }
                 Err(e) => {
-                    writeln!(stderr, "fatal: {e}").expect("writing to a Vec cannot fail");
+                    capture_line!(stderr, "fatal: {e}");
                     Some(ExecOutput { exit_code: 128, stdout, stderr })
                 }
             }
@@ -581,15 +589,15 @@ fn try_git_rev_parse_in_process<'a>(
             };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    writeln!(stdout, "{oid}").expect("writing to a Vec cannot fail");
+                    capture_line!(stdout, "{oid}");
                     Some(ExecOutput { exit_code: 0, stdout, stderr })
                 }
                 Ok(None) => {
-                    writeln!(stderr, "fatal: ambiguous argument '{rev}': unknown revision").expect("writing to a Vec cannot fail");
+                    capture_line!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
                     Some(ExecOutput { exit_code: 128, stdout, stderr })
                 }
                 Err(e) => {
-                    writeln!(stderr, "fatal: {e}").expect("writing to a Vec cannot fail");
+                    capture_line!(stderr, "fatal: {e}");
                     Some(ExecOutput { exit_code: 128, stdout, stderr })
                 }
             }
@@ -654,25 +662,25 @@ fn try_git_log_in_process<'a>(
             for e in entries {
                 if oneline {
                     if use_color {
-                        writeln!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject).expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject);
                     } else {
-                        writeln!(stdout, "{} {}", e.short_oid, e.subject).expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "{} {}", e.short_oid, e.subject);
                     }
                 } else {
                     if use_color {
-                        writeln!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid).expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid);
                     } else {
-                        writeln!(stdout, "commit {}", e.oid).expect("writing to a Vec cannot fail");
+                        capture_line!(stdout, "commit {}", e.oid);
                     }
-                    writeln!(stdout, "Author: {} <{}>", e.author_name, e.author_email).expect("writing to a Vec cannot fail");
-                    writeln!(stdout, "Date:   {}\n", e.timestamp_secs).expect("writing to a Vec cannot fail");
-                    writeln!(stdout, "    {}\n", e.subject).expect("writing to a Vec cannot fail");
+                    capture_line!(stdout, "Author: {} <{}>", e.author_name, e.author_email);
+                    capture_line!(stdout, "Date:   {}\n", e.timestamp_secs);
+                    capture_line!(stdout, "    {}\n", e.subject);
                 }
             }
             Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         Err(e) => {
-            writeln!(stderr, "fatal: {e}").expect("writing to a Vec cannot fail");
+            capture_line!(stderr, "fatal: {e}");
             Some(ExecOutput { exit_code: 128, stdout, stderr })
         }
     }
@@ -716,12 +724,12 @@ fn try_git_merge_base_in_process<'a>(
                 return Some(ExecOutput { exit_code: 1, stdout, stderr });
             }
             for &base in &bases {
-                writeln!(stdout, "{base}").expect("writing to a Vec cannot fail");
+                capture_line!(stdout, "{base}");
             }
             Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         Err(e) => {
-            writeln!(stderr, "fatal: {e}").expect("writing to a Vec cannot fail");
+            capture_line!(stderr, "fatal: {e}");
             Some(ExecOutput { exit_code: 128, stdout, stderr })
         }
     }
@@ -748,7 +756,7 @@ fn try_git_show_ref_in_process<'a>(
     let mut stderr = Vec::new();
     let result = with alloc = alloc { store.list_refs_into(prefix, &mut refs) };
     if let Err(e) = result {
-        writeln!(stderr, "fatal: {e}").expect("writing to a Vec cannot fail");
+        capture_line!(stderr, "fatal: {e}");
         return Some(ExecOutput { exit_code: 128, stdout, stderr });
     }
     let mut rows: Vec<(String, String)> = Vec::with_capacity(refs.len());
@@ -775,7 +783,7 @@ fn try_git_show_ref_in_process<'a>(
         return Some(ExecOutput { exit_code: 1, stdout, stderr });
     }
     for (name, oid) in rows {
-        writeln!(stdout, "{oid} {name}").expect("writing to a Vec cannot fail");
+        capture_line!(stdout, "{oid} {name}");
     }
     Some(ExecOutput { exit_code: 0, stdout, stderr })
 }
@@ -928,6 +936,37 @@ pub(crate) fn print_help<'a>(
     out.write_all(text.as_bytes())
 }
 
+pub(crate) fn required_positional<'a>(
+    matches: &Matches<'a, Alloc<'_>>,
+    index: usize,
+    name: &'static str,
+) -> io::Result<&'a str> {
+    matches.positional(index).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("missing required argument {name}"))
+    })
+}
+
+// Join even after an error so a later worker panic cannot escape through thread::scope.
+pub(crate) fn join_workers<T>(
+    handles: Vec<io::Result<std::thread::ScopedJoinHandle<'_, io::Result<Vec<T>>>>>,
+    message: &'static str,
+) -> io::Result<Vec<T>> {
+    let mut output = Vec::new();
+    let mut first_error = None;
+    for handle in handles {
+        match handle.and_then(|h| h.join().map_err(|_| io::Error::other(message))?) {
+            Ok(rows) => output.extend(rows),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(output),
+    }
+}
+
 fn dispatch<'a>(
     matches: &Matches<'_, Alloc<'a>>,
     cwd: &Path,
@@ -1017,8 +1056,8 @@ fn dispatch<'a>(
             Ok(())
         }
         "disinfect" => {
-            let dir = resolve_path(cwd, matches.positional(0).expect("required DIR"));
-            let out = resolve_path(cwd, matches.positional(1).expect("required OUT_GIT_DIR"));
+            let dir = resolve_path(cwd, required_positional(matches, 0, "DIR")?);
+            let out = resolve_path(cwd, required_positional(matches, 1, "OUT_GIT_DIR")?);
             let t0 = Instant::now();
             disinfect_repo_on_disk(&dir, &out, alloc)?;
             writeln!(
@@ -1047,7 +1086,7 @@ fn dispatch<'a>(
         "merge-base" => cmd_merge_base(matches, cwd, alloc, io),
         "merge" => cmd_merge(matches, cwd, alloc, io),
         "serve" => {
-            let repo = resolve_path(cwd, matches.positional(0).expect("required REPO"));
+            let repo = resolve_path(cwd, required_positional(matches, 0, "REPO")?);
             match (matches.opt("http"), matches.opt("stdio")) {
                 (Some(addr), None) => serve_http(addr, &repo, alloc),
                 (None, Some(service)) => serve_stdio(service, &repo, alloc),
@@ -1079,7 +1118,7 @@ fn dispatch<'a>(
             remote_ls_remote(&url, alloc, io.out)
         }
         "clone" => {
-            let url = matches.positional(0).expect("required URL");
+            let url = required_positional(matches, 0, "URL")?;
             let dest_raw = matches
                 .positional(1)
                 .map(str::to_owned)
@@ -1124,8 +1163,8 @@ fn cmd_merge_base<'a>(
 ) -> io::Result<()> {
     let (dir, rev_a, rev_b) = if let Some(rb) = matches.positional(2) {
         (
-            resolve_path(cwd, matches.positional(0).expect("required DIR")),
-            matches.positional(1).expect("required REV_A"),
+            resolve_path(cwd, required_positional(matches, 0, "DIR")?),
+            required_positional(matches, 1, "REV_A")?,
             rb,
         )
     } else {
@@ -1134,8 +1173,8 @@ fn cmd_merge_base<'a>(
         })?;
         (
             root,
-            matches.positional(0).expect("required REV_A"),
-            matches.positional(1).expect("required REV_B"),
+            required_positional(matches, 0, "REV_A")?,
+            required_positional(matches, 1, "REV_B")?,
         )
     };
     if dir.join(".bgit/VERSION").is_file() {
@@ -1167,8 +1206,8 @@ fn cmd_push<'a>(
 ) -> io::Result<()> {
     // Backwards-compatible 3-arg form: `bgit push <url> <dir> <ref>`
     if let Some(ref_name) = matches.positional(2) {
-        let url = matches.positional(0).expect("required URL");
-        let dir = resolve_path(cwd, matches.positional(1).expect("required DIR"));
+        let url = required_positional(matches, 0, "URL")?;
+        let dir = resolve_path(cwd, required_positional(matches, 1, "DIR")?);
         return remote_push(url, &dir, ref_name, alloc, io.out);
     }
     // Ergonomic Git form: `bgit push [<remote>] [<branch>]`
@@ -1627,8 +1666,7 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         let mut pack_out = OwnVec::new_in(alloc);
         let t0 = Instant::now();
         let written = store
-            .write_pack_parallel(&oids, blaze_git::pack_write::PackWriteOpts::FAST, &mut pack_out)
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+            .write_pack_parallel(&oids, blaze_git::pack_write::PackWriteOpts::FAST, &mut pack_out)?;
         if written.len() != oids.len() {
             return Err(io::Error::other("benchmark pack omitted listed objects"));
         }

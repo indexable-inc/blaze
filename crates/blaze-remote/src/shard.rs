@@ -203,9 +203,9 @@ impl<'a> Head<'a> {
         Ok((Head { count: shard.count, blocks }, generation))
     }
 
-    /// Entries in block `i`.
+    /// Entries in block `i`, zero past the end.
     pub fn block_entries(&self, i: usize) -> usize {
-        (self.count as usize - i * BLOCK_ENTRIES).min(BLOCK_ENTRIES)
+        (self.count as usize).saturating_sub(i.saturating_mul(BLOCK_ENTRIES)).min(BLOCK_ENTRIES)
     }
 
     /// The block that would hold `key`, if any.
@@ -213,10 +213,11 @@ impl<'a> Head<'a> {
         self.blocks.partition_point(|(first, _)| first <= key).checked_sub(1)
     }
 
-    /// The byte range of block `i` in the shard object.
+    /// The byte range of block `i`, or an empty range at the end of the shard.
     pub fn block_range(&self, i: usize) -> (u64, u64) {
-        let at = head_len(self.count) + i * BLOCK;
-        (at as u64, (self.block_entries(i) * ENTRY) as u64)
+        let entries = self.block_entries(i);
+        let before = if entries == 0 { self.count as usize } else { i * BLOCK_ENTRIES };
+        (head_len(self.count) as u64 + before as u64 * ENTRY as u64, (entries * ENTRY) as u64)
     }
 }
 

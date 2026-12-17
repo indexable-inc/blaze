@@ -103,21 +103,26 @@ pub(crate) fn load_index<'a>(
     file.take(MAX_INDEX_BYTES as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(fs_err(FsOp::ReadStateFile, &idx_path))?;
-    if !(32..=MAX_INDEX_BYTES).contains(&raw.len()) {
+    if raw.len() > MAX_INDEX_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "invalid index length {} at {}", raw.len(), idx_path.display()
         )));
     }
-    let (body, trailer) = raw.split_at(raw.len() - 20);
-    if blaze_sha1::digest(body).as_slice() != trailer {
+    let (body, trailer) = raw.split_last_chunk::<20>().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("missing index checksum at {}", idx_path.display()))
+    })?;
+    let (header, entries) = body.split_first_chunk::<12>().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display()))
+    })?;
+    if &blaze_sha1::digest(body) != trailer {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "index SHA-1 mismatch at {}", idx_path.display()
         )));
     }
     // Every supported DIRC version needs at least 64 bytes per entry. Reject
     // impossible counts before the parser reserves its entry table.
-    let count = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-    if u64::from(count) > ((body.len() - 12) / 64) as u64 {
+    let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if u64::from(count) > (entries.len() / 64) as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated index entries"));
     }
     let parsed = parse_index(&raw, Limits::SHIPPED, alloc, NoPlant)
@@ -184,7 +189,7 @@ pub(crate) fn write_index(
         }
         let entry_len = path.len().checked_add(70).map(|n| n & !7)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path too long"))?;
-        if entry_len > MAX_INDEX_BYTES - 20 - out.len() {
+        if out.len().checked_add(entry_len).is_none_or(|n| n > MAX_INDEX_BYTES - 20) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "index too large"));
         }
         let entry_start = out.len();
@@ -984,8 +989,8 @@ impl GitConfig {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                let inner = line[1..line.len() - 1].trim();
+            if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let inner = inner.trim();
                 if let Some((sec, rest)) = inner.split_once(char::is_whitespace) {
                     cur_sec = sec.trim().to_ascii_lowercase();
                     let sub = rest.trim().trim_matches('"').to_owned();
@@ -1177,18 +1182,16 @@ fn config_preserves_first_seen_sections_and_repeated_keys() {
 }
 
 fn split_config_key(dotted: &str) -> Option<(String, Option<String>, String)> {
-    let first = dotted.find('.')?;
-    let last = dotted.rfind('.')?;
-    let sec = dotted[..first].to_ascii_lowercase();
-    let key = dotted[last + 1..].to_ascii_lowercase();
+    let (sec, rest) = dotted.split_once('.')?;
+    let (sub, key) = match rest.rsplit_once('.') {
+        Some((sub, key)) => (Some(sub.to_owned()), key),
+        None => (None, rest),
+    };
+    let sec = sec.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase();
     if sec.is_empty() || key.is_empty() {
         return None;
     }
-    let sub = if first == last {
-        None
-    } else {
-        Some(dotted[first + 1..last].to_owned())
-    };
     Some((sec, sub, key))
 }
 

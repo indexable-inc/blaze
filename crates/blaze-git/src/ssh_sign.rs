@@ -503,9 +503,13 @@ impl Ed25519SigningKey {
 
     /// Encodes the OpenSSH public key line (`ssh-ed25519 AAAA... <comment>\n`), ready for
     /// `gh ssh-key add --type signing` and GitHub Settings -> SSH and GPG keys (Signing Key).
+    /// Returns empty text if the line cannot fit in an addressable string.
     pub fn encode_openssh_public_key<'a>(&self, comment: &str) -> Text<'a> using alloc: Alloc<'a> {
         let blob = ed25519_blob(&self.public_key);
         let b64 = encode_base64(blob.as_slice());
+        if comment.len() > isize::MAX as usize - b64.len() - b"ssh-ed25519  \n".len() {
+            return Text::new("");
+        }
         let mut out = guard(String::from_str("ssh-ed25519 "), alloc);
         out.0.push_str(core::str::from_utf8(b64.as_slice()).expect("base64 ascii"));
         if !comment.is_empty() {
@@ -518,6 +522,7 @@ impl Ed25519SigningKey {
 
     /// Encodes this unencrypted Ed25519 key in standard OpenSSH `openssh-key-v1` PEM format
     /// (`-----BEGIN OPENSSH PRIVATE KEY-----`), usable by both `bgit` and standard `ssh-keygen`.
+    /// Returns empty text if the comment makes the SSH record or PEM unrepresentable.
     pub fn encode_openssh_private_key<'a>(
         &self,
         comment: &str,
@@ -529,6 +534,26 @@ impl Ed25519SigningKey {
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
         priv_sec.extend_from_slice(&pub_blob);
+        // Include both string lengths, the secret key and alignment padding.
+        let private_len = (priv_sec.len() + 4 + 64 + 4 + comment.len() + 7) & !7usize;
+        if u32::try_from(private_len).is_err() {
+            return Text::new("");
+        }
+        let mut raw = Scratch::with_capacity(256);
+        raw.extend_from_slice(b"openssh-key-v1\0");
+        push_ssh_str(&mut raw, b"none");
+        push_ssh_str(&mut raw, b"none");
+        push_ssh_str(&mut raw, b"");
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        push_ssh_str(&mut raw, &pub_blob);
+        const BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
+        const END: &str = "-----END OPENSSH PRIVATE KEY-----\n";
+        let Some(encoded) = STANDARD.encoded_len(raw.len() + 4 + private_len) else {
+            return Text::new("");
+        };
+        if encoded > isize::MAX as usize - encoded.div_ceil(70) - BEGIN.len() - END.len() {
+            return Text::new("");
+        }
         let mut sk64 = [0u8; 64];
         sk64[0..32].copy_from_slice(&self.seed);
         sk64[32..64].copy_from_slice(&self.public_key);
@@ -540,19 +565,12 @@ impl Ed25519SigningKey {
             pad = pad.wrapping_add(1);
         }
 
-        let mut raw = Scratch::with_capacity(256);
-        raw.extend_from_slice(b"openssh-key-v1\0");
-        push_ssh_str(&mut raw, b"none");
-        push_ssh_str(&mut raw, b"none");
-        push_ssh_str(&mut raw, b"");
-        raw.extend_from_slice(&1u32.to_be_bytes());
-        push_ssh_str(&mut raw, &pub_blob);
         push_ssh_str(&mut raw, &priv_sec);
 
         let b64 = encode_base64(raw.as_slice());
-        let mut out = guard(String::from_str("-----BEGIN OPENSSH PRIVATE KEY-----\n"), alloc);
+        let mut out = guard(String::from_str(BEGIN), alloc);
         append_wrapped_70(b64.as_slice(), &mut out.0);
-        out.0.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        out.0.push_str(END);
         Text::from_guard(out)
     }
 
@@ -619,7 +637,7 @@ impl Ed25519SigningKey {
         {
             return Err(SshKeyError::Malformed);
         }
-        let seed: [u8; 32] = sk_bytes[0..32].try_into().expect("32 bytes");
+        let seed: [u8; 32] = sk_bytes[..32].try_into().map_err(|_| SshKeyError::Malformed)?;
         let key = Ed25519SigningKey::from_seed(seed);
         if key.public_key != pk_bytes || &sk_bytes[32..64] != pk_bytes || outer_pk != pk_bytes {
             return Err(SshKeyError::CheckFailed);
@@ -650,10 +668,7 @@ fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
     let len = usize::try_from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]))
         .map_err(|_| SshKeyError::Malformed)?;
     let rest = &buf[4..];
-    if len > rest.len() {
-        return Err(SshKeyError::Malformed);
-    }
-    Ok(rest.split_at(len))
+    rest.split_at_checked(len).ok_or(SshKeyError::Malformed)
 }
 
 fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
@@ -673,13 +688,10 @@ pub(crate) fn encode_base64<'a>(input: &[u8]) -> Scratch<'a, u8> using alloc: Al
 }
 
 fn append_wrapped_70(bytes: &[u8], out: &mut String) using alloc: Alloc<'_> {
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let end = (pos + 70).min(bytes.len());
-        let line = core::str::from_utf8(&bytes[pos..end]).expect("base64 ascii");
+    for chunk in bytes.chunks(70) {
+        let line = core::str::from_utf8(chunk).expect("base64 ascii");
         out.push_str(line);
         out.push('\n');
-        pos = end;
     }
 }
 
@@ -807,16 +819,16 @@ fn verify_sshsig_parts(
     }
     let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
     let pk_bytes = final_ssh_str(pub_rest)?;
-    if pub_alg != b"ssh-ed25519" || pk_bytes.len() != 32 {
+    if pub_alg != b"ssh-ed25519" {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
+    let pk32: [u8; 32] = pk_bytes.try_into().map_err(|_| SshKeyError::UnsupportedAlgorithm)?;
     let (sig_alg, sig_rest) = read_ssh_str(sig_blob)?;
     let sig_bytes = final_ssh_str(sig_rest)?;
-    if sig_alg != b"ssh-ed25519" || sig_bytes.len() != 64 {
+    if sig_alg != b"ssh-ed25519" {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
-    let pk32: [u8; 32] = pk_bytes.try_into().expect("32 bytes");
-    let sig64: [u8; 64] = sig_bytes.try_into().expect("64 bytes");
+    let sig64: [u8; 64] = sig_bytes.try_into().map_err(|_| SshKeyError::UnsupportedAlgorithm)?;
     let preimage = with alloc = alloc { build_sshsig_preimage(prefix, suffix) };
     blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|_| SshKeyError::CheckFailed)?;
     Ok(pk32)
@@ -836,8 +848,12 @@ pub fn sign_git_commit_ssh(
     }
     let armored = guard(sign_sshsig_git(key, unsigned_commit), alloc);
 
+    let capacity = unsigned_commit.len() + armored.0.len() + 32;
+    if capacity > isize::MAX as usize {
+        return Err(SshKeyError::Malformed);
+    }
     out.clear();
-    out.reserve(unsigned_commit.len() + armored.0.len() + 32);
+    out.reserve(capacity);
     out.extend_from_slice(&unsigned_commit[..split_pos]);
     out.extend_from_slice(b"gpgsig ");
     for (idx, line) in armored.0.as_str().split('\n').enumerate() {

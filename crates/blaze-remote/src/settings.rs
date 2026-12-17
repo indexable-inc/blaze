@@ -524,7 +524,7 @@ pub(crate) fn parse_origin(url: &str) -> Option<(&str, &str, u16)> {
         host.parse::<core::net::Ipv6Addr>().ok()?;
         (host, suffix)
     } else {
-        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let (host, suffix) = authority.split_at_checked(authority.find(':').unwrap_or(authority.len()))?;
         if host.len() > 253 || host.split('.').any(|label| {
             label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
                 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')

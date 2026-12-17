@@ -56,11 +56,16 @@ pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
-        return Ok(());
+    let mut missing = Vec::new();
+    for path in dir.ancestors() {
+        if path.as_os_str().is_empty() || path.is_dir() {
+            break;
+        }
+        if let Some(parent) = path.parent() {
+            missing.push((path, parent));
+        }
     }
-    if let Some(parent) = dir.parent() {
-        ensure_directory(parent)?;
+    for (dir, parent) in missing.into_iter().rev() {
         match fs::create_dir(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
@@ -82,7 +87,7 @@ pub(crate) fn acquire_lock(path: &Path) -> io::Result<FileLock> {
 impl Drop for FileLock {
     fn drop(&mut self) {
         if let Err(e) = fs::remove_file(&self.0) {
-            eprintln!("bgit: cannot remove lock {}: {e}", self.0.display());
+            drop(writeln!(io::stderr(), "bgit: cannot remove lock {}: {e}", self.0.display()));
         }
     }
 }
@@ -194,10 +199,13 @@ impl NewStore {
 
     fn publish(mut self, version: &[u8]) -> io::Result<PathBuf> {
         write_file_atomic(&self.path.join("VERSION"), version)?;
-        let target = self.target.as_ref().expect("unpublished store");
+        let target = self.target.as_ref().ok_or_else(|| io::Error::other("missing store target"))?;
         fs::rename(&self.path, target).map_err(fs_err(FsOp::RenameIntoPlace, target))?;
-        let target = self.target.take().expect("published store");
-        sync_directory(target.parent().expect("validated parent"))?;
+        let target = self.target.take().ok_or_else(|| io::Error::other("missing published target"))?;
+        let parent = target.parent().ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput, format!("missing parent for {}", target.display()),
+        ))?;
+        sync_directory(parent)?;
         Ok(target)
     }
 }
@@ -206,7 +214,7 @@ impl Drop for NewStore {
     fn drop(&mut self) {
         if self.target.is_some() {
             if let Err(e) = fs::remove_dir_all(&self.path) {
-                eprintln!("bgit: cannot remove staged store {}: {e}", self.path.display());
+                drop(writeln!(io::stderr(), "bgit: cannot remove staged store {}: {e}", self.path.display()));
             }
         }
     }
@@ -288,7 +296,9 @@ impl ObjectIndex {
         for i in 0..idx.len() {
             let loc = idx.loc_at(i);
             rows.push(SlabIndexEntry {
-                oid: Oid(idx.oid_at(i).try_into().expect("validated OID width")),
+                oid: Oid(idx.oid_at(i).try_into().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix OID {i}: {e}"))
+                })?),
                 slab_id: loc.slab_id,
                 offset: loc.offset,
                 raw_len: loc.raw_len,
@@ -299,7 +309,7 @@ impl ObjectIndex {
 
     fn lookup(&self, oid: &Oid) -> Option<&SlabIndexEntry> {
         match self.rows.binary_search_by_key(oid, |row| row.oid) {
-            Ok(i) => Some(&self.rows[i]),
+            Ok(i) => self.rows.get(i),
             Err(_) => None,
         }
     }
@@ -536,10 +546,11 @@ impl<'a> BgitDiskStore<'a> {
         oids: &[Oid],
         opts: PackWriteOpts,
         out: &mut OwnVec<u8, Alloc<'_>>,
-    ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
+    ) -> io::Result<Scratch<'a, WrittenPackEntry>> {
         let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if oids.len() < 64 || workers <= 1 || self.overlay.object_count() > 0 {
-            return write_pack_from_store_planted(self, oids, opts, self.alloc, out, blaze_own::planted::NoPlant);
+            return write_pack_from_store_planted(self, oids, opts, self.alloc, out, blaze_own::planted::NoPlant)
+                .map_err(|e| io::Error::other(format!("write pack: {e}")));
         }
 
         let chunk_size = oids.len().div_ceil(workers);
@@ -547,22 +558,26 @@ impl<'a> BgitDiskStore<'a> {
         let slabs = &self.slabs;
         let index = self.index.as_ref();
 
-        let mut results: Vec<Result<(Vec<u8>, Vec<WrittenPackEntry>), GitError>> =
+        let mut results: Vec<io::Result<(Vec<u8>, Vec<WrittenPackEntry>)>> =
             Vec::with_capacity(slices.len());
 
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(slices.len());
             for slice in slices {
-                handles.push(s.spawn(move || {
+                handles.push(thread::Builder::new().spawn_scoped(s, move || {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
                     let view = MappedSlabView { slabs, index };
-                    let chunk = encode_pack_chunk(&view, slice, opts, w_alloc)?;
+                    let chunk = encode_pack_chunk(&view, slice, opts, w_alloc)
+                        .map_err(|e| io::Error::other(format!("encode pack chunk: {e}")))?;
                     Ok((chunk.bytes.as_slice().to_vec(), chunk.entries.as_slice().to_vec()))
                 }));
             }
-            for h in handles {
-                results.push(h.join().expect("pack worker thread"));
+            // Drain all handles even when spawning or joining a worker failed.
+            for handle in handles {
+                results.push(handle.and_then(|h| {
+                    h.join().map_err(|_| io::Error::other("pack worker panicked"))?
+                }));
             }
         });
 
@@ -577,6 +592,7 @@ impl<'a> BgitDiskStore<'a> {
             .collect();
 
         assemble_pack_from_chunks(&borrowed, opts.most_objects, self.alloc, out)
+            .map_err(|e| io::Error::other(format!("assemble pack: {e}")))
     }
 
     /// Flushes any staged objects, ref updates, and rebuilt index/commit-graph atomically to disk.
@@ -744,8 +760,9 @@ impl<'a> BgitDiskStore<'a> {
             return Ok(None);
         }
         // Split base revision from trailing `~` / `^` suffix chain.
-        let split_at = rev.find(['~', '^']).unwrap_or(rev.len());
-        let (base_raw, suffix) = rev.split_at(split_at);
+        let Some((base_raw, suffix)) = rev.split_at_checked(rev.find(['~', '^']).unwrap_or(rev.len())) else {
+            return Ok(None);
+        };
         let base_str = if base_raw == "@" { "HEAD" } else { base_raw };
         let Some(mut oid) = self.resolve_base_rev(base_str)? else {
             return Ok(None);
@@ -758,13 +775,10 @@ impl<'a> BgitDiskStore<'a> {
         let mut buf = Scratch::new_in(self.alloc);
         while !rest.is_empty() {
             if let Some(after) = rest.strip_prefix('~') {
-                let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-                let count: usize = if digits_len == 0 {
-                    1
-                } else {
-                    after[..digits_len].parse().unwrap_or(usize::MAX)
+                let Some((count, tail)) = revision_number(after) else {
+                    return Ok(None);
                 };
-                rest = &after[digits_len..];
+                rest = tail;
                 if let Some(peeled) = blaze_git::storage::peel_tag(self, oid, 8, self.alloc)? {
                     oid = peeled;
                 }
@@ -782,11 +796,10 @@ impl<'a> BgitDiskStore<'a> {
                     oid = parent;
                 }
             } else if let Some(after) = rest.strip_prefix("^{") {
-                let Some(end) = after.find('}') else {
+                let Some((target_kind, tail)) = after.split_once('}') else {
                     return Ok(None);
                 };
-                let target_kind = &after[..end];
-                rest = &after[end + 1..];
+                rest = tail;
                 if let Some(peeled) = blaze_git::storage::peel_tag(self, oid, 8, self.alloc)? {
                     oid = peeled;
                 }
@@ -813,13 +826,10 @@ impl<'a> BgitDiskStore<'a> {
                     _ => return Ok(None),
                 }
             } else if let Some(after) = rest.strip_prefix('^') {
-                let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-                let parent_idx: usize = if digits_len == 0 {
-                    1
-                } else {
-                    after[..digits_len].parse().unwrap_or(usize::MAX)
+                let Some((parent_idx, tail)) = revision_number(after) else {
+                    return Ok(None);
                 };
-                rest = &after[digits_len..];
+                rest = tail;
                 if let Some(peeled) = blaze_git::storage::peel_tag(self, oid, 8, self.alloc)? {
                     oid = peeled;
                 }
@@ -876,9 +886,7 @@ impl<'a> BgitDiskStore<'a> {
             with alloc = self.alloc { self.list_oids_into(&mut all) }?;
             let mut found: Option<Oid> = None;
             for &oid in &all {
-                let hex = oid.hex();
-                let hex_str = core::str::from_utf8(&hex).expect("ascii hex");
-                if hex_str.starts_with(&lower) {
+                if oid.hex().starts_with(lower.as_bytes()) {
                     if found.is_some() {
                         // Ambiguous prefix.
                         return Ok(None);
@@ -968,9 +976,11 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
     let mut loose = OwnVec::new_in(alloc);
     for &oid in &oids {
         let hex = oid.hex();
-        let hex_str = core::str::from_utf8(&hex).expect("ascii hex");
-        let dir = obj_root.join(&hex_str[..2]);
-        let dst = dir.join(&hex_str[2..]);
+        let hex_str = core::str::from_utf8(&hex).map_err(io::Error::other)?;
+        let (fanout, name) = hex_str.split_at_checked(2)
+            .ok_or_else(|| io::Error::other("invalid loose object ID"))?;
+        let dir = obj_root.join(fanout);
+        let dst = dir.join(name);
         reject_symlink_dir(&dir)?;
         let kind = with alloc = alloc { store.read_object_into(&oid, &mut body) }
             .map_err(git_err(GitOp::ReadObject(oid)))?
@@ -1044,8 +1054,11 @@ pub(crate) fn delete_ref_in_git(repo_root: &Path, full_ref: &str) -> io::Result<
         }
     }
     // Keep the loose override until its packed predecessor is durably gone.
+    let parent = ref_path.parent().ok_or_else(|| io::Error::new(
+        io::ErrorKind::InvalidInput, format!("missing parent for {}", ref_path.display()),
+    ))?;
     match fs::remove_file(&ref_path) {
-        Ok(()) => sync_directory(ref_path.parent().expect("refs/ prefix")),
+        Ok(()) => sync_directory(parent),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(fs_err(FsOp::RemoveRef, &ref_path)(e)),
     }
@@ -1069,6 +1082,19 @@ pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) -> io
     };
     let head = git_dir.join("HEAD");
     write_file_atomic(&head, line.as_bytes()).map_err(|e| ref_write_error(FsOp::WriteHead, &head, e))
+}
+
+// An omitted parent number means one. Overflow invalidates the revision.
+fn revision_number(after: &str) -> Option<(usize, &str)> {
+    let len = after.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = after.split_at_checked(len)?;
+    if digits.is_empty() {
+        return Some((1, rest));
+    }
+    match digits.parse() {
+        Ok(n) => Some((n, rest)),
+        Err(_) => None,
+    }
 }
 
 // Both disk stores append IDs from two sources. Keep the caller's prefix intact,
@@ -1351,18 +1377,16 @@ pub(crate) fn infect_repo_on_disk<'a>(
     }
 
     // Inflate loose objects in parallel!
-    let mut extra_objects: Vec<(Oid, ObjectKind, Vec<u8>)> = Vec::new();
-    if !loose_paths.is_empty() {
+    let extra_objects = if loose_paths.is_empty() {
+        Vec::new()
+    } else {
         loose_count = u32::try_from(loose_paths.len()).map_err(io::Error::other)?;
         let chunk_sz = loose_paths.len().div_ceil(workers);
         let chunks: Vec<&[(Oid, PathBuf)]> = loose_paths.chunks(chunk_sz).collect();
-        let mut results: Vec<io::Result<Vec<(Oid, ObjectKind, Vec<u8>)>>> =
-            Vec::with_capacity(chunks.len());
-
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
-                handles.push(s.spawn(move || -> io::Result<Vec<(Oid, ObjectKind, Vec<u8>)>> {
+                handles.push(thread::Builder::new().spawn_scoped(s, move || -> io::Result<Vec<(Oid, ObjectKind, Vec<u8>)>> {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
                     let mut whole = OwnVec::new_in(w_alloc);
@@ -1379,20 +1403,17 @@ pub(crate) fn infect_repo_on_disk<'a>(
                         .map_err(|(at, why)| {
                             io::Error::from(BgitError::LooseParse { oid: *oid, at, why })
                         })?;
-                        out.push((*oid, kind, whole[body_start..].to_vec()));
+                        let body = whole.as_slice().get(body_start..).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, format!("invalid body offset for {oid}"))
+                        })?;
+                        out.push((*oid, kind, body.to_vec()));
                     }
                     Ok(out)
                 }));
             }
-            for h in handles {
-                results.push(h.join().expect("loose inflate worker"));
-            }
-        });
-
-        for res in results {
-            extra_objects.extend(res?);
-        }
-    }
+            crate::join_workers(handles, "loose inflate worker panicked")
+        })?
+    };
 
     // 3. Ingest HEAD (worktree-local `git_dir`), packed-refs, and loose refs (`common_dir`).
     let head_path = git_dir.join("HEAD");
@@ -1459,11 +1480,11 @@ pub(crate) fn infect_repo_on_disk<'a>(
             stored_sum: u64,
         }
 
-        let mut chunk_results: Vec<Result<ChunkOut, GitError>> = Vec::with_capacity(chunks.len());
+        let mut chunk_results: Vec<io::Result<ChunkOut>> = Vec::with_capacity(chunks.len());
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
-                handles.push(s.spawn(move || -> Result<ChunkOut, GitError> {
+                handles.push(thread::Builder::new().spawn_scoped(s, move || -> Result<ChunkOut, GitError> {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
                     let mut buf = Scratch::new_in(w_alloc);
@@ -1486,13 +1507,16 @@ pub(crate) fn infect_repo_on_disk<'a>(
                     Ok(ChunkOut { bytes: buf.as_slice().to_vec(), entries, raw_sum, stored_sum })
                 }));
             }
-            for h in handles {
-                chunk_results.push(h.join().expect("zstd slab worker"));
+            for handle in handles {
+                chunk_results.push(handle.and_then(|h| {
+                    h.join().map_err(|_| io::Error::other("zstd slab worker panicked"))?
+                        .map_err(|e| io::Error::other(format!("slab encode: {e}")))
+                }));
             }
         });
 
         for res in chunk_results {
-            let c = res.map_err(|e| io::Error::other(format!("slab encode: {e}")))?;
+            let c = res?;
             let base_off = slab_bytes.len() as u64;
             with alloc = alloc { slab_bytes.extend_from_slice(&c.bytes); }
             raw_object_bytes = raw_object_bytes.saturating_add(c.raw_sum);
@@ -1696,8 +1720,11 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
                     &mut whole,
                 )
                 .map_err(|(at, why)| io::Error::from(BgitError::LooseParse { oid, at, why }))?;
+                let body = whole.as_slice().get(body_start..).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid body offset for {oid}"))
+                })?;
                 store
-                    .write_object(kind, &whole[body_start..])
+                    .write_object(kind, body)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
                 added_objects = true;
             }
@@ -1776,7 +1803,12 @@ fn ensure_bgit_excluded_in_git(git_dir: &Path) -> io::Result<()> {
 }
 
 fn walk_loose_refs<'a>(dir: &Path, prefix: &str, builder: &mut InfectBuilder<'a>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
+    let mut stack = vec![(dir.to_path_buf(), prefix.to_owned(), fs::read_dir(dir)?)];
+    while let Some((dir, prefix, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_str().ok_or_else(|| io::Error::new(
@@ -1788,7 +1820,9 @@ fn walk_loose_refs<'a>(dir: &Path, prefix: &str, builder: &mut InfectBuilder<'a>
         let full_ref = format!("{prefix}/{name_str}");
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            walk_loose_refs(&entry.path(), &full_ref, builder)?;
+            let path = entry.path();
+            let children = fs::read_dir(&path)?;
+            stack.push((path, full_ref, children));
         } else if ft.is_file() {
             if !valid_ref_name(&full_ref) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid ref {full_ref:?}")));
@@ -1815,9 +1849,7 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     let mut pack_bytes = OwnVec::new_in(alloc);
-    let written = store
-        .write_pack_parallel(&oids, PackWriteOpts::FAST, &mut pack_bytes)
-        .map_err(|e| io::Error::other(format!("parallel pack: {e}")))?;
+    let written = store.write_pack_parallel(&oids, PackWriteOpts::FAST, &mut pack_bytes)?;
     let mut idx_bytes = Scratch::new_in(alloc);
     write_pack_index_v2(&pack_bytes, &written, &mut idx_bytes)
         .map_err(|e| io::Error::other(format!("pack idx: {e}")))?;
@@ -1831,7 +1863,7 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
         }
         Some(RefTarget::Direct(oid)) => {
             let hex = oid.hex();
-            head_bytes.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            head_bytes.push_str(core::str::from_utf8(&hex).map_err(io::Error::other)?);
             head_bytes.push('\n');
         }
         None => head_bytes.push_str("ref: refs/heads/main\n"),
@@ -1848,14 +1880,14 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
         };
         if let Some(oid) = oid {
             let hex = oid.hex();
-            packed_refs_bytes.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            packed_refs_bytes.push_str(core::str::from_utf8(&hex).map_err(io::Error::other)?);
             packed_refs_bytes.push(' ');
             packed_refs_bytes.push_str(r.name.as_str());
             packed_refs_bytes.push('\n');
             if let Some(peeled) = r.peeled {
                 let phex = peeled.hex();
                 packed_refs_bytes.push('^');
-                packed_refs_bytes.push_str(core::str::from_utf8(&phex).expect("ascii"));
+                packed_refs_bytes.push_str(core::str::from_utf8(&phex).map_err(io::Error::other)?);
                 packed_refs_bytes.push('\n');
             }
         }
@@ -1866,9 +1898,11 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
     ensure_directory(&out_git_dir.join("refs/heads"))?;
     ensure_directory(&out_git_dir.join("refs/tags"))?;
 
-    let pack_sha = Oid(pack_bytes[pack_bytes.len() - 20..].try_into().expect("20B"));
+    let trailer = pack_bytes.as_slice().last_chunk::<20>()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing pack checksum"))?;
+    let pack_sha = Oid(*trailer);
     let pack_hex = pack_sha.hex();
-    let hex_str = core::str::from_utf8(&pack_hex).expect("ascii");
+    let hex_str = core::str::from_utf8(&pack_hex).map_err(io::Error::other)?;
 
     write_file_atomic(
         &out_git_dir.join("objects").join("pack").join(format!("pack-{hex_str}.pack")),
@@ -1998,14 +2032,14 @@ impl VfsIndex {
 
     fn lookup_b3(&self, id: &B3Id) -> Option<DualIndexRow> {
         match self.rows.binary_search_by_key(id, |row| row.id.b3) {
-            Ok(i) => Some(self.rows[i]),
+            Ok(i) => self.rows.get(i).copied(),
             Err(_) => None,
         }
     }
 
     fn lookup_sha1(&self, oid: &Oid) -> Option<DualIndexRow> {
         match self.by_sha1.binary_search_by_key(oid, |&i| self.rows[i].id.sha1) {
-            Ok(i) => Some(self.rows[self.by_sha1[i]]),
+            Ok(i) => self.rows.get(*self.by_sha1.get(i)?).copied(),
             Err(_) => None,
         }
     }

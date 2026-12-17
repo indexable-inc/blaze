@@ -468,7 +468,7 @@ impl<'a> Index<'a> {
     pub fn read(&mut self, file: u32, record: Option<&[u8]>) {
         let Some(state) = self.files.get(file as usize) else { return };
         if state.phase != Phase::Reading {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         }
         // Read: from here the file waits on its request, or has ended.
@@ -518,17 +518,18 @@ impl<'a> Index<'a> {
             true => None,
             false => request::condition(state.validator()).map(|(name, value)| (name, String::from_str_in(value, alloc))),
         };
-        let authorization = match (
-            index_planted(IndexPlant::DropAuth),
-            request::should_authenticate(
-                self.index_url.as_str(),
-                self.auth.auth_required,
-                self.auth.credential.is_some(),
-            ),
-            self.auth.credential.as_ref(),
-        ) {
-            (false, true, Some(cred)) => Some(Box::new_in(cred.token.clone_in(alloc), alloc)),
-            (true, _, _) | (false, false, _) | (false, true, None) => None,
+        let authenticate = request::should_authenticate(
+            self.index_url.as_str(),
+            self.auth.auth_required,
+            self.auth.credential.is_some(),
+        );
+        let authorization = if !index_planted(IndexPlant::DropAuth) && authenticate {
+            match self.auth.credential.as_ref() {
+                Some(cred) => Some(Box::new_in(cred.token.clone_in(alloc), alloc)),
+                None => None,
+            }
+        } else {
+            None
         };
         let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
@@ -554,11 +555,11 @@ impl<'a> Index<'a> {
     pub fn answered(&mut self, ask: FileAsk, reply: IndexReply<'_>) {
         let Some(state) = self.files.get(ask.file as usize) else { return };
         let Phase::Asked { seq, deadline, conditional } = state.phase else {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         };
         if seq != ask.seq {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         }
         let file = ask.file;
@@ -603,7 +604,7 @@ impl<'a> Index<'a> {
     pub fn written(&mut self, file: u32, kept: Result<(), StoreFailure>) {
         let Some(state) = self.files.get(file as usize) else { return };
         if state.phase != Phase::Writing {
-            self.stale += 1;
+            self.stale = self.stale.saturating_add(1);
             return;
         }
         match kept {

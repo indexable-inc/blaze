@@ -1,8 +1,8 @@
 {
   "crate": "blaze-git",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3959,
+  "wave": 5,
+  "last_pr": 4027,
   "fixed": [
     {
       "pr": 3938,
@@ -37,6 +37,31 @@
         "crates/blaze-git/src/wire.rs",
         "crates/blaze-git/src/worktree.rs"
       ]
+    },
+    {
+      "pr": 4027,
+      "lane": "H171",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on untrusted Git/pack/slab/WAL/VFS/NFSv3/SSH/wire inputs and enforce Stage-0 hygiene",
+      "mechanism": "Checked OID/index/pack/slab/WAL/commit-graph/tree/NFSv3/VFS/SSH/BGWT/wire decoding, slice bounds, queue/map access, and checked/saturating arithmetic across 16 production files; enumerated remaining finite-enum match arms; confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable/panic, and zero Stage-0 let-chains/+ use<>/#[allow].",
+      "files": [
+        "crates/blaze-git/src/commit_graph.rs",
+        "crates/blaze-git/src/format.rs",
+        "crates/blaze-git/src/index.rs",
+        "crates/blaze-git/src/infect.rs",
+        "crates/blaze-git/src/machine.rs",
+        "crates/blaze-git/src/merge.rs",
+        "crates/blaze-git/src/merkle_vfs.rs",
+        "crates/blaze-git/src/nfs3.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/pack_write.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs",
+        "crates/blaze-git/src/vfs.rs",
+        "crates/blaze-git/src/wal.rs",
+        "crates/blaze-git/src/wire.rs",
+        "crates/blaze-git/src/worktree.rs"
+      ]
     }
   ],
   "open": [
@@ -57,6 +82,7 @@
   "conclusions": [
     "Wave-2 hardening closed OID/digest/CRC verification, WAL slab-ID reuse, VFS/NFSv3 invariants, wire/commit-graph edge cases, and quadratic scans across 25 source files (#3938).",
     "H102 cross-crate seam audit across (blaze-git, bgit, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero P0/P1 mismatches (#3959).",
-    "Only P2 scalar-reduction deduplication (ssh_sign.rs -> blaze-ed25519) remains open."
+    "Only P2 scalar-reduction deduplication (ssh_sign.rs -> blaze-ed25519) remains open.",
+    "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027)."
   ]
 }

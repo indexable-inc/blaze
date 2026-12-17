@@ -287,11 +287,8 @@ impl<'a> RecordWantBatchFrame<'a> {
         if idx >= usize::from(self.count) {
             return None;
         }
-        let start = idx * 32;
-        let slice = self.digests_bytes.get(start..start + 32)?;
-        let mut out = [0u8; 32];
-        out.copy_from_slice(slice);
-        Some(out)
+        let (digests, _) = self.digests_bytes.as_chunks::<32>();
+        digests.get(idx).copied()
     }
 }
 
@@ -403,10 +400,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
-        let slice = self.take(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
+        self.take(N)?.try_into().map_err(|_| WireError::Truncated)
     }
 
     fn take_u8(&mut self) -> Result<u8, WireError> {
@@ -733,12 +727,13 @@ pub fn encode_frame(
     }
 
     let total_len = w.pos;
-    let payload_len = total_len - FRAME_HEADER_LEN;
+    let payload_len = total_len.checked_sub(FRAME_HEADER_LEN).ok_or(WireError::Truncated)?;
     let payload_len_u16 = u16::try_from(payload_len).map_err(|_| WireError::PacketExceedsMtu {
         actual: total_len,
         max: MAX_UDP_PACKET_BYTES,
     })?;
-    w.buf[10..12].copy_from_slice(&payload_len_u16.to_le_bytes());
+    w.buf.get_mut(10..12).ok_or(WireError::Truncated)?
+        .copy_from_slice(&payload_len_u16.to_le_bytes());
     Ok(total_len)
 }
 

@@ -129,24 +129,26 @@ impl<'b> TreeIter<'b> {
             kind: ErrorKind::Malformed,
         })?;
         let name = &self.bytes[name_start..name_start + nul];
-        if !crate::valid_git_component(name) || self.previous.is_some_and(|prev| {
-            prev.name == name
+        let bad_name = GitError {
+            file: GitFile::TreeObject(self.tree_oid), at: name_start as u64, kind: ErrorKind::Malformed,
+        };
+        if !crate::valid_git_component(name) {
+            return Err(bad_name);
+        }
+        if let Some(prev) = self.previous {
+            if prev.name == name
                 || git_tree_name_cmp(prev.name, prev.is_dir(), name, mode == 0o040000) != Ordering::Less
-                || (mode == 0o040000 && prev.name.starts_with(name) && self.has_file(name))
-        }) {
-            return Err(GitError {
-                file: GitFile::TreeObject(self.tree_oid), at: name_start as u64, kind: ErrorKind::Malformed,
-            });
+                || (mode == 0o040000 && prev.name.starts_with(name) && self.has_file(name)?)
+            {
+                return Err(bad_name);
+            }
         }
         let oid_start = name_start + nul + 1;
-        if self.bytes.len() - oid_start < 20 {
-            return Err(GitError {
-                file: GitFile::TreeObject(self.tree_oid),
-                at: oid_start as u64,
-                kind: ErrorKind::Malformed,
-            });
-        }
-        let oid = Oid(self.bytes[oid_start..oid_start + 20].try_into().expect("20 bytes"));
+        let oid = Oid(*self.bytes[oid_start..].first_chunk::<20>().ok_or(GitError {
+            file: GitFile::TreeObject(self.tree_oid),
+            at: oid_start as u64,
+            kind: ErrorKind::Malformed,
+        })?);
         if oid == crate::storage::ZERO_OID {
             return Err(GitError {
                 file: GitFile::TreeObject(self.tree_oid), at: oid_start as u64, kind: ErrorKind::Malformed,
@@ -160,17 +162,22 @@ impl<'b> TreeIter<'b> {
     // Only a file and directory can be separated in Git order, and every intervening
     // name must extend the file name (e.g. a, a.c, a/). Revisit the validated prefix
     // only in this case so the streaming API needs no allocator.
-    fn has_file(&self, name: &[u8]) -> bool {
+    fn has_file(&self, name: &[u8]) -> Result<bool, GitError> {
         let mut prior = &self.bytes[..self.pos];
         while !prior.is_empty() {
-            let nul = memchr(0, prior).expect("validated tree entry");
+            let malformed = GitError {
+                file: GitFile::TreeObject(self.tree_oid),
+                at: (self.pos - prior.len()) as u64,
+                kind: ErrorKind::Malformed,
+            };
+            let nul = memchr(0, prior).ok_or(malformed)?;
             // All accepted leaf modes are six digits followed by a space.
-            if prior[5] != b' ' && &prior[7..nul] == name {
-                return true;
+            if prior.get(5) != Some(&b' ') && prior.get(7..nul).ok_or(malformed)? == name {
+                return Ok(true);
             }
-            prior = &prior[nul + 21..];
+            prior = prior.get(nul + 21..).ok_or(malformed)?;
         }
-        false
+        Ok(false)
     }
 }
 
@@ -710,7 +717,7 @@ pub struct AheadBehindWalker<'a> {
     pending_lookup: Scratch<'a, Oid>,
     /// Commits queued to be pushed once their `CommitInfo` arrives.
     pending_push: Scratch<'a, (Oid, u8)>,
-    non_common_in_heap: u32,
+    non_common_in_heap: usize,
     explored: u32,
     most_commits: u32,
     done: Option<Divergence>,

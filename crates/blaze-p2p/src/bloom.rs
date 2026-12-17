@@ -226,8 +226,10 @@ impl RecordBloom {
     #[inline]
     #[must_use]
     pub fn fragment_count(&self) -> u8 {
-        let count = usize::from(self.byte_len) / BLOOM_FRAGMENT_MAX_BYTES;
-        u8::try_from(count).expect("validated Bloom lengths span one to four fragments")
+        // Even the largest u16 length spans fewer than 256 complete fragments.
+        const _: () = assert!(BLOOM_FRAGMENT_MAX_BYTES >= 256);
+        let [count, ..] = (usize::from(self.byte_len) / BLOOM_FRAGMENT_MAX_BYTES).to_le_bytes();
+        count
     }
 
     /// Returns fragment `index` (`0..self.fragment_count()`) for zero-copy wire framing.
@@ -378,15 +380,16 @@ impl BloomAssembler {
         }
 
         let start = usize::from(fragment_index) * BLOOM_FRAGMENT_MAX_BYTES;
-        let end = start + BLOOM_FRAGMENT_MAX_BYTES;
         let bit = 1u8 << fragment_index;
+        let dst = self.bloom.bits.get_mut(start..start + BLOOM_FRAGMENT_MAX_BYTES)
+            .ok_or(BloomError::InvalidByteLen(total_usize))?;
         if (self.received_mask & bit) != 0 {
-            if self.bloom.bits[start..end] != *fragment_bytes {
+            if *dst != *fragment_bytes {
                 return Err(BloomError::InconsistentEpochMetadata);
             }
             return Ok(self.is_complete());
         }
-        self.bloom.bits[start..end].copy_from_slice(fragment_bytes);
+        dst.copy_from_slice(fragment_bytes);
         self.received_mask |= bit;
 
         Ok(self.is_complete())

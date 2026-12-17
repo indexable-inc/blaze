@@ -154,32 +154,28 @@ impl<'a> Nfs3Conn<'a> {
         let start = tx_out.len();
         let mut reply_body = Scratch::new();
         while tx_out.len() - start < 16 * MOST_RPC_RECORD_BYTES {
-            let avail = self.rx_buf.0.len() - self.rx_pos;
-            if avail < 4 {
+            let pending = self.rx_buf.0.as_slice().get(self.rx_pos..).ok_or(())?;
+            let Some(header) = pending.get(..4) else {
                 break;
-            }
-            let hdr = u32::from_be_bytes(
-                self.rx_buf.0[self.rx_pos..self.rx_pos + 4].try_into().unwrap(),
-            );
+            };
+            let hdr = u32::from_be_bytes(header.try_into().map_err(|_| ())?);
             let is_last = (hdr & 0x8000_0000) != 0;
             let frag_len = (hdr & 0x7fff_ffff) as usize;
             if self.assembled.0.len().saturating_add(frag_len) > MOST_RPC_RECORD_BYTES {
                 self.over_limit = true;
                 return Err(());
             }
-            if avail < 4 + frag_len {
+            let Some(fragment) = pending.get(4..4 + frag_len) else {
                 break;
-            }
-            let frag_start = self.rx_pos + 4;
-            let frag_end = frag_start + frag_len;
-            self.rx_pos = frag_end;
+            };
+            self.rx_pos += 4 + frag_len;
 
             let call = if self.assembled.0.is_empty() && is_last {
                 // Fast path: single-fragment record (99.9% of NFSv3 RPCs), zero copy!
-                &self.rx_buf.0[frag_start..frag_end]
+                fragment
             } else {
                 with alloc = self.assembled.1 {
-                    self.assembled.0.extend_from_slice(&self.rx_buf.0[frag_start..frag_end]);
+                    self.assembled.0.extend_from_slice(fragment);
                 }
                 if !is_last {
                     continue;
@@ -753,7 +749,7 @@ impl<'b> XdrReader<'b> {
         if self.buf.get(end..next)?.iter().any(|&b| b != 0) {
             return None;
         }
-        let s = &self.buf[self.at..end];
+        let s = self.buf.get(self.at..end)?;
         self.at = next;
         Some(s)
     }
@@ -794,11 +790,7 @@ impl<'b> XdrReader<'b> {
     }
 
     fn fh(&mut self) -> Option<u64> {
-        let raw = self.opaque()?;
-        if raw.len() != 8 {
-            return None;
-        }
-        Some(u64::from_be_bytes(raw.try_into().unwrap()))
+        Some(u64::from_be_bytes(self.opaque()?.try_into().ok()?))
     }
 
     fn lookup_args(&mut self) -> Option<(u64, &'b str)> {

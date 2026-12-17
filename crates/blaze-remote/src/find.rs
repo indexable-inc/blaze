@@ -215,9 +215,12 @@ impl<'a> Find<'a> {
         self.root_name.as_str()
     }
 
-    fn shard_object(&self, digest: &ContentId) -> ObjectName {
-        let (generation, _, _) = self.generation_of.get(digest).copied().expect("shard named by this root");
-        name::shard(self.namespace, &self.toolchain, generation, digest).expect("a namespace and toolchain already named")
+    fn shard_object(&self, digest: &ContentId) -> Result<(ObjectName, u64), Failure<'a>> {
+        let (generation, _, _) = self.generation_of.get(digest).copied()
+            .ok_or_else(|| Refusal::new(&self.root_object, None, Why::Malformed("shard not named by root")))?;
+        let object = name::shard(self.namespace, &self.toolchain, generation, digest)
+            .map_err(|why| Refusal::new(&self.root_object, None, Why::Name(why)))?;
+        Ok((object, generation))
     }
 
     fn on(&mut self, asking: Asking, reply: Reply<'a>, trusted: &mut Trusted<'a>, cache: &mut Cache<'a>, ledger: &Ledger<'_>) -> Result<(), Failure<'a>> {
@@ -254,10 +257,9 @@ impl<'a> Find<'a> {
                 }
             }
             Asking::Head(shard) => {
-                let object = self.shard_object(&shard.digest);
+                let (object, expected) = self.shard_object(&shard.digest)?;
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        let expected = self.generation_of[&shard.digest].0;
                         let (head, generation) = Head::decode_for(&object, &bytes, &shard, self.namespace, Some(expected), alloc, ledger)?;
                         cache.keep_head(shard.digest, self.namespace, generation, head);
                         Ok(())
@@ -266,12 +268,11 @@ impl<'a> Find<'a> {
                 }
             }
             Asking::Blocks { shard, first, n } => {
-                let object = self.shard_object(&shard.digest);
+                let (object, expected) = self.shard_object(&shard.digest)?;
                 let bytes = match reply {
                     Reply::Got { bytes, .. } => bytes,
                     other => return Err(failed(object, other)),
                 };
-                let expected = self.generation_of[&shard.digest].0;
                 let head = cache.head(&shard, self.namespace, Some(expected)).ok_or(Failure::Misused(Misuse::BlocksWithoutHead { object }))?.clone();
                 let mut at = 0usize;
                 for i in first..first + n {
@@ -364,7 +365,7 @@ impl<'a> Find<'a> {
                         }
                     }
                     for (_, shard) in wanted {
-                        let name = self.shard_object(&shard.digest);
+                        let (name, _) = self.shard_object(&shard.digest)?;
                         self.pending.ask(out, now, Op::Get { name, range: Some((0, shard::head_len(shard.count) as u64)), most: shard::head_len(shard.count) as u64 }, Asking::Head(shard));
                     }
                     if !self.pending.is_empty() {
@@ -390,7 +391,8 @@ impl<'a> Find<'a> {
                     }
                     let mut asks = Vec::new_in(alloc);
                     for (digest, (shard, blocks)) in wanted {
-                        let head = &cache.heads[&digest].2;
+                        let head = &cache.heads.get(&digest)
+                            .ok_or_else(|| Refusal::new(&self.root_object, None, Why::Malformed("missing cached shard head")))?.2;
                         let blocks: Vec<usize, Alloc<'a>> = blocks.into_iter().collect_in(alloc);
                         let mut start = 0;
                         while start < blocks.len() {
@@ -406,7 +408,7 @@ impl<'a> Find<'a> {
                         }
                     }
                     for (shard, first, n, at, len) in asks {
-                        let name = self.shard_object(&shard.digest);
+                        let (name, _) = self.shard_object(&shard.digest)?;
                         self.pending.ask(out, now, Op::Get { name, range: Some((at, len)), most: len }, Asking::Blocks { shard, first, n });
                     }
                     if !self.pending.is_empty() {
@@ -433,9 +435,10 @@ impl<'a> Find<'a> {
             for run in &seen.root.runs {
                 let Some(i) = run.shard_of(&key) else { continue };
                 let shard = run.shards()[i];
-                let head = cache.head(&shard, self.namespace, Some(run.generation)).ok_or_else(|| {
-                    Failure::Misused(Misuse::BlocksWithoutHead { object: self.shard_object(&shard.digest) })
-                })?;
+                let Some(head) = cache.head(&shard, self.namespace, Some(run.generation)) else {
+                    let (object, _) = self.shard_object(&shard.digest)?;
+                    return Err(Failure::Misused(Misuse::BlocksWithoutHead { object }));
+                };
                 let Some(b) = head.block_of(&key) else { continue };
                 let entries = cache.blocks.get(&(shard.digest, b)).ok_or_else(|| {
                     Refusal::new(&self.root_object, None, Why::Malformed("missing shard block during lookup"))

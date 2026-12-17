@@ -37,7 +37,7 @@ use crate::{
     IoStreams,
     disk::{BgitDiskStore, open_or_infect, write_file_atomic},
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
-    resolve_bgit_binary, resolve_path,
+    required_positional, resolve_bgit_binary, resolve_path,
 };
 
 /// Parsed mount registry record stored in `~/.bgit/vfs/<id>/mount.info`.
@@ -238,16 +238,15 @@ pub(crate) fn cmd_mount<'a>(
         return Ok(());
     }
 
-    let pos = matches.positionals();
-    if pos.len() < 2 {
+    let [repo, mount, rest @ ..] = matches.positionals() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: bgit mount <repo> <mountpoint> [rev] [--ro] [--foreground]",
         ));
-    }
-    let repo_dir = resolve_path(cwd, pos[0]);
-    let mountpoint = resolve_path(cwd, pos[1]);
-    let rev = pos.get(2).copied().unwrap_or("HEAD");
+    };
+    let repo_dir = resolve_path(cwd, repo);
+    let mountpoint = resolve_path(cwd, mount);
+    let rev = rest.first().copied().unwrap_or("HEAD");
     let read_only = matches.flag("ro") || matches.flag("read-only");
     let foreground = matches.flag("foreground");
 
@@ -367,9 +366,9 @@ pub(crate) fn cmd_internal_vfs_serve<'a>(
     cwd: &Path,
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    let repo_dir = resolve_path(cwd, matches.positional(0).expect("required REPO"));
-    let mountpoint = resolve_path(cwd, matches.positional(1).expect("required MOUNTPOINT"));
-    let rev = matches.positional(2).expect("required REV");
+    let repo_dir = resolve_path(cwd, required_positional(matches, 0, "REPO")?);
+    let mountpoint = resolve_path(cwd, required_positional(matches, 1, "MOUNTPOINT")?);
+    let rev = required_positional(matches, 2, "REV")?;
     let read_only = matches.flag("ro");
     let ready_file = matches.opt("ready-file").map(|p| resolve_path(cwd, p));
     serve_vfs_mount(&repo_dir, &mountpoint, rev, read_only, ready_file.as_deref(), alloc)
@@ -381,7 +380,7 @@ pub(crate) fn cmd_unmount<'a>(
     cwd: &Path,
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
-    let mnt = resolve_path(cwd, matches.positional(0).expect("required MOUNTPOINT"));
+    let mnt = resolve_path(cwd, required_positional(matches, 0, "MOUNTPOINT")?);
     cmd_unmount_path(&mnt, matches.flag("force"), io.out)
 }
 
@@ -615,7 +614,7 @@ fn serve_vfs_mount<'a>(
         let head_desc_ref = &head_desc;
         let shutdown_ref = &shutdown;
         let mounted_ref = &mounted;
-        let mount_thread = scope.spawn(move || -> io::Result<()> {
+        let mount_thread = thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
             let mut opts = format!(
                 "nolocks,nobrowse,vers=3,tcp,rsize=131072,wsize=131072,port={port},mountport={port},actimeo=1"
             );
@@ -637,12 +636,13 @@ fn serve_vfs_mount<'a>(
                         let reply = format!("ok\t{port}\t{pid}\t{head_desc_ref}\n");
                         write_file_atomic(rf, reply.as_bytes()).map_err(fs_err(FsOp::WriteStateFile, rf))
                     } else {
-                        eprintln!(
+                        // A foreground diagnostic failure must not strand a live mount.
+                        return writeln!(
+                            io::stderr(),
                             "bgit VFS mounted at {} ({head_desc_ref}, 127.0.0.1:{port}, 0 files materialized). Run `bgit unmount {}` to stop.",
                             mnt_ref.display(),
                             mnt_ref.display()
                         );
-                        Ok(())
                     }
                 }
                 Ok(out) => {
@@ -667,7 +667,7 @@ fn serve_vfs_mount<'a>(
                 shutdown_ref.store(true, Ordering::Release);
             }
             reported
-        });
+        })?;
 
         // Lock-free single-threaded non-blocking event loop over all active NFSv3 TCP clients.
         // One client's socket or protocol failure drops that client only (it is one NFS
@@ -679,6 +679,15 @@ fn serve_vfs_mount<'a>(
         let mut idle_spins = 0u32;
         let mut dropped_conns = 0u64;
         let mut accept_loop: io::Result<()> = Ok(());
+        // A failed diagnostic must not interrupt service or skip joining the mount thread.
+        let mut diagnostics = Ok(());
+        let mut log = |message: std::fmt::Arguments<'_>| {
+            if let Err(e) = writeln!(io::stderr(), "{message}") {
+                if diagnostics.is_ok() {
+                    diagnostics = Err(e);
+                }
+            }
+        };
 
         while !shutdown.load(Ordering::Acquire) {
             let mut did_work = false;
@@ -690,15 +699,15 @@ fn serve_vfs_mount<'a>(
                         did_work = true;
                         // A blocking client socket would stall every other client: refuse it.
                         if let Err(e) = stream.set_nonblocking(true).and_then(|()| stream.set_nodelay(true)) {
-                            dropped_conns += 1;
-                            eprintln!("bgit vfs: refused client {peer} ({dropped_conns} dropped): socket options: {e}");
+                            dropped_conns = dropped_conns.saturating_add(1);
+                            log(format_args!("bgit vfs: refused client {peer} ({dropped_conns} dropped): socket options: {e}"));
                             continue;
                         }
                         conns.push((stream, Nfs3Conn::new(alloc)));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
-                        eprintln!("bgit vfs: accept on 127.0.0.1:{port} failed: {e}");
+                        log(format_args!("bgit vfs: accept on 127.0.0.1:{port} failed: {e}"));
                         break;
                     }
                 }
@@ -707,30 +716,35 @@ fn serve_vfs_mount<'a>(
             // Poll all active connections.
             let now = now_unix_sec();
             let mut i = 0;
-            while i < conns.len() {
+            while let Some((stream, conn)) = conns.get_mut(i) {
                 let mut drop_conn = false;
                 loop {
-                    match conns[i].0.read(&mut rx_chunk) {
+                    match stream.read(&mut rx_chunk) {
                         Ok(0) => {
                             drop_conn = true;
                             break;
                         }
                         Ok(n) => {
                             did_work = true;
-                            conns[i].1.feed_bytes(&rx_chunk[..n]);
+                            let Some(bytes) = rx_chunk.get(..n) else {
+                                log(format_args!("bgit vfs: invalid TCP read length {n}"));
+                                drop_conn = true;
+                                break;
+                            };
+                            conn.feed_bytes(bytes);
                             loop {
                                 tx_out.clear();
                                 let result = with alloc = alloc {
-                                    conns[i].1.poll(&mut state.vfs, &state.store, now, &mut tx_out)
+                                    conn.poll(&mut state.vfs, &state.store, now, &mut tx_out)
                                 };
                                 match result {
                                     Ok(handled) => {
                                         if !tx_out.is_empty() {
                                             if let Err(e) = write_all_nonblocking(
-                                                &mut conns[i].0,
+                                                stream,
                                                 tx_out.as_slice(),
                                             ) {
-                                                eprintln!("bgit vfs: NFS reply failed: {e}");
+                                                log(format_args!("bgit vfs: NFS reply failed: {e}"));
                                                 drop_conn = true;
                                                 break;
                                             }
@@ -740,7 +754,7 @@ fn serve_vfs_mount<'a>(
                                         }
                                     }
                                     Err(e) => {
-                                        eprintln!("bgit vfs: NFS request failed: {e:?}");
+                                        log(format_args!("bgit vfs: NFS request failed: {e:?}"));
                                         drop_conn = true;
                                         break;
                                     }
@@ -753,18 +767,18 @@ fn serve_vfs_mount<'a>(
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            eprintln!("bgit vfs: client read failed: {e}");
+                            log(format_args!("bgit vfs: client read failed: {e}"));
                             drop_conn = true;
                             break;
                         }
                     }
                 }
                 if drop_conn {
-                    dropped_conns += 1;
-                    if let Ok(peer) = conns[i].0.peer_addr() {
-                        eprintln!("bgit vfs: dropped client {peer} ({dropped_conns} dropped)");
+                    dropped_conns = dropped_conns.saturating_add(1);
+                    if let Ok(peer) = stream.peer_addr() {
+                        log(format_args!("bgit vfs: dropped client {peer} ({dropped_conns} dropped)"));
                     } else {
-                        eprintln!("bgit vfs: dropped a closed client ({dropped_conns} dropped)");
+                        log(format_args!("bgit vfs: dropped a closed client ({dropped_conns} dropped)"));
                     }
                     conns.swap_remove(i);
                 } else {
@@ -803,7 +817,7 @@ fn serve_vfs_mount<'a>(
                 canon_mnt.display()
             ))),
         };
-        accept_loop.and(mounted_result)
+        accept_loop.and(mounted_result).and(diagnostics)
     });
 
     // Registry cleanup runs whether serving failed or not, then the first error is returned.
@@ -819,7 +833,11 @@ fn write_all_nonblocking(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<
     while !data.is_empty() {
         match stream.write(data) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "tcp write zero")),
-            Ok(n) => data = &data[n..],
+            Ok(n) => {
+                data = data.get(n..).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid TCP write length {n}"))
+                })?;
+            }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "tcp write timeout"));

@@ -40,7 +40,7 @@ pub use blaze_keyed::kind::Tier;
 use blaze_keyed::store::{Refused, SegmentRef, StoreError, Verifier, WireError};
 pub use blaze_keyed::store::Statement;
 use blaze_hex::Hex;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec, btree::Entry};
 #[cfg(feature = "sign")]
 use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 
@@ -156,7 +156,7 @@ impl core::error::Error for BadSeed {}
 /// Whether `statement`'s signature holds over its body under the key it names, by
 /// blaze-ed25519: `Err` carries its reason. Counted once, in `ledger`.
 fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, statement.signature[..32].try_into().expect("32 bytes"));
+    ledger.note(Check::Signature, key_at(&statement.signature, 0));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -166,7 +166,7 @@ fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), bla
 /// Whether `signature` is `key`'s over `domain || 0x00 || body`, by blaze-ed25519 (its parts
 /// hashed in turn, nothing copied): `Err` carries its reason. Counted once, in `ledger`.
 pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+    ledger.note(Check::Signature, key_at(signature, 0));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -177,7 +177,7 @@ pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: 
 /// what `bound` names (a published set's id, published/set.rs), so it stands for that alone.
 /// Counted once, in `ledger`, as [`verify_sig`].
 pub(crate) fn verify_bound(key: &PublicKey, domain: &str, bound: &[u8], body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+    ledger.note(Check::Signature, key_at(signature, 0));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -673,8 +673,14 @@ impl<'a> Trusted<'a> {
             return Err(Refusal::new(object, None, Why::Malformed("conflicting key lists under one serial")));
         }
         self.saw(namespace, list.serial);
-        self.lists.insert(namespace.0, list);
-        Ok(self.lists.get(&namespace.0).expect("just put"))
+        match self.lists.entry(namespace.0) {
+            Entry::Vacant(slot) => Ok(slot.insert(list)),
+            Entry::Occupied(slot) => {
+                let current = slot.into_mut();
+                *current = list;
+                Ok(current)
+            }
+        }
     }
 
     /// The verifier of `namespace`'s statements under what this holds now (its key list for

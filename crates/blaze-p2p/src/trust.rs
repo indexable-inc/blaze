@@ -149,14 +149,29 @@ pub fn encode_signing_message_parts(
     publisher_key: &[u8; 32],
     out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES],
 ) -> Result<usize, TrustError> {
-    let ns_len_u8 = validate_namespace(namespace)?;
+    let namespace_len = validate_namespace(namespace)?;
+    Ok(write_signing_message(
+        namespace, namespace_len, record_digest, byte_len, publisher_key, out,
+    ))
+}
+
+// Both callers have validated the namespace. Its length is the only variable
+// contribution to MAX_STATEMENT_SIGNING_BYTES.
+fn write_signing_message(
+    namespace: &[u8],
+    namespace_len: u8,
+    record_digest: &[u8; 32],
+    byte_len: u64,
+    publisher_key: &[u8; 32],
+    out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES],
+) -> usize {
     let mut pos = 0usize;
 
     let domain_end = pos + RECORD_STATEMENT_DOMAIN.len();
     out[pos..domain_end].copy_from_slice(RECORD_STATEMENT_DOMAIN);
     pos = domain_end;
 
-    out[pos..pos + 2].copy_from_slice(&u16::from(ns_len_u8).to_le_bytes());
+    out[pos..pos + 2].copy_from_slice(&u16::from(namespace_len).to_le_bytes());
     pos += 2;
 
     let ns_end = pos + namespace.len();
@@ -172,7 +187,7 @@ pub fn encode_signing_message_parts(
     out[pos..pos + 32].copy_from_slice(publisher_key);
     pos += 32;
 
-    Ok(pos)
+    pos
 }
 
 /// Signed metadata statement attesting that `publisher_key` published `record_digest` of
@@ -236,14 +251,14 @@ impl SignedRecordStatement {
     /// Writes the exact canonical bytes signed by `ed25519_sig` into `out` and returns the length.
     #[must_use]
     pub fn encode_signing_message(&self, out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES]) -> usize {
-        encode_signing_message_parts(
+        write_signing_message(
             self.namespace_bytes(),
+            self.namespace_len,
             &self.record_digest,
             self.byte_len,
             &self.publisher_key,
             out,
         )
-        .expect("statement namespace was validated at construction")
     }
 }
 
@@ -271,17 +286,15 @@ impl TrustedNamespacePolicy {
         if max_record_bytes == 0 {
             return Err(TrustError::ZeroMaxRecordBytes);
         }
-        if publisher_keys.is_empty() || publisher_keys.len() > MAX_TRUSTED_PUBLISHERS {
-            return Err(TrustError::InvalidPublisherSet);
-        }
+        let first = publisher_keys.first().ok_or(TrustError::InvalidPublisherSet)?;
+        let mut keys = [first; MAX_TRUSTED_PUBLISHERS];
+        let sorted = keys.get_mut(..publisher_keys.len()).ok_or(TrustError::InvalidPublisherSet)?;
 
         let mut ns_buf = [0u8; MAX_NAMESPACE_LEN];
         ns_buf[..namespace.len()].copy_from_slice(namespace.as_bytes());
         let ns_hash = namespace_hash(namespace.as_bytes());
 
         // Sort compact references once, before decoding the larger verification keys.
-        let mut keys = [&publisher_keys[0]; MAX_TRUSTED_PUBLISHERS];
-        let sorted = &mut keys[..publisher_keys.len()];
         for (slot, key) in sorted.iter_mut().zip(publisher_keys) {
             *slot = key;
         }
@@ -291,9 +304,9 @@ impl TrustedNamespacePolicy {
         }
         let mut publishers: [Option<VerifyingKey>; MAX_TRUSTED_PUBLISHERS] =
             [None; MAX_TRUSTED_PUBLISHERS];
-        for (idx, &raw_key) in sorted.iter().enumerate() {
+        for (slot, &raw_key) in publishers.iter_mut().zip(sorted.iter()) {
             let vk = VerifyingKey::decode(raw_key).map_err(TrustError::InvalidPublisherKey)?;
-            publishers[idx] = Some(vk);
+            *slot = Some(vk);
         }
 
         Ok(Self {

@@ -278,7 +278,7 @@ pub fn parse_in<'a>(
     }
     drop(parsed);
     table.into_record_in(order.as_slice(), name, validator, alloc).map_err(|too| {
-        refused(0, Field::File, Bad::TooLarge { len: too.len, most: u64::from(u32::MAX) })
+        refused(0, Field::File, Bad::TooLarge { len: too.len, most: too.most })
     })
 }
 
@@ -373,7 +373,11 @@ impl<'a> Line<'_, '_, 'a> {
             match (field, value) {
                 (Field::Name, Event::Text(text)) => row.name = self.table.text(&text),
                 (Field::Vers, Event::Text(text)) => row.vers = self.table.text(&text),
-                (Field::Name | Field::Vers, _) => return Err(self.refused(field, Bad::WrongType)),
+                (
+                    Field::Name | Field::Vers,
+                    Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap,
+                ) => return Err(self.refused(field, Bad::WrongType)),
                 (Field::Deps, Event::StartList) => self.deps(&mut reader, &mut invalid)?,
                 (Field::Cksum, Event::Text(text)) => match hex32(&text) {
                     Some(sum) => row.cksum = sum,
@@ -443,11 +447,14 @@ impl<'a> Line<'_, '_, 'a> {
                 row.features = self.run(Field::Features, features, self.table.features.len())?;
             }
         }
-        row.status = match invalid {
-            _ if row.v > INDEX_V_MAX => Status::Unsupported(row.v),
-            Some(field) => Status::Invalid(field),
-            None if yanked => Status::Yanked,
-            None => Status::Candidate,
+        row.status = if row.v > INDEX_V_MAX {
+            Status::Unsupported(row.v)
+        } else {
+            match invalid {
+                Some(field) => Status::Invalid(field),
+                None if yanked => Status::Yanked,
+                None => Status::Candidate,
+            }
         };
         self.table.versions.push(row);
         Ok(version)

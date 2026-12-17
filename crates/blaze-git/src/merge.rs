@@ -260,7 +260,8 @@ pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
     let mut common = Scratch::new();
 
     while live != 0 {
-        let Reverse((_, _, cur_oid)) = queue.0.pop().expect("live commit queued");
+        let malformed = GitError { file: GitFile::Merge, at: visited, kind: ErrorKind::Malformed };
+        let Reverse((_, _, cur_oid)) = queue.0.pop().ok_or(malformed)?;
         visited += 1;
         if visited > u64::from(limits.most_commits) {
             return Err(GitError {
@@ -271,10 +272,10 @@ pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
         }
 
         let (prop_flags, parents_copy) = {
-            let node = nodes.0.get_mut(&cur_oid).expect("in map");
+            let node = nodes.0.get_mut(&cur_oid).ok_or(malformed)?;
             node.queued = false;
             if node.flags & FLAG_STALE == 0 {
-                live -= 1;
+                live = live.checked_sub(1).ok_or(malformed)?;
                 if node.flags & FLAG_BOTH == FLAG_BOTH {
                     common.push(cur_oid);
                     node.flags |= FLAG_STALE;
@@ -291,7 +292,7 @@ pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
                 parent.flags |= prop_flags;
                 if parent.queued {
                     if before & FLAG_STALE == 0 && parent.flags & FLAG_STALE != 0 {
-                        live -= 1;
+                        live = live.checked_sub(1).ok_or(malformed)?;
                     }
                     continue;
                 }
@@ -305,7 +306,7 @@ pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
                     flags: prop_flags, queued: false, generation, commit_time: time, parents,
                 });
             }
-            let parent = nodes.0.get_mut(&p_oid).expect("inserted");
+            let parent = nodes.0.get_mut(&p_oid).ok_or(malformed)?;
             parent.queued = true;
             if parent.flags & FLAG_STALE == 0 {
                 live += 1;
@@ -323,7 +324,9 @@ pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
     let mut stack = Scratch::new();
     let mut seen = guard(Set::with_capacity_and_hasher(32, BuildKeyHasher::default()), alloc);
     for oid in common.iter() {
-        let node = nodes.0.get(oid).expect("discovered candidate");
+        let node = nodes.0.get(oid).ok_or(GitError {
+            file: GitFile::Merge, at: visited, kind: ErrorKind::Malformed,
+        })?;
         stack.extend_from_slice(&node.parents);
     }
     while let Some(cur) = stack.pop() {
@@ -718,7 +721,7 @@ fn append_conflict_marker(prefix: &[u8], label: &str, out: &mut CapVec<u8>) usin
 }
 
 fn ensure_newline(out: &mut CapVec<u8>) using alloc: Alloc<'_> {
-    if !out.is_empty() && *out.last().expect("non-empty") != b'\n' {
+    if out.last().is_some_and(|&byte| byte != b'\n') {
         out.push(b'\n');
     }
 }
@@ -884,7 +887,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
 ) -> Result<Option<Oid>, GitError> using alloc: Alloc<'a> {
     // O(1) ORT subtree pruning: zero child object reads!
     if ours == theirs || base == ours || base == theirs {
-        stats.subtrees_skipped += 1;
+        stats.subtrees_skipped = stats.subtrees_skipped.saturating_add(1);
         return Ok(if base == ours { theirs } else { ours });
     }
     if depth >= opts.limits.most_tree_depth {
@@ -895,7 +898,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
         });
     }
 
-    stats.subtrees_merged += 1;
+    stats.subtrees_merged = stats.subtrees_merged.saturating_add(1);
     let b_entries = read_tree_entries(store, base)?;
     let o_entries = read_tree_entries(store, ours)?;
     let t_entries = read_tree_entries(store, theirs)?;
@@ -924,17 +927,12 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
     let mut ti = 0usize;
     let mut result_entries = Scratch::new();
 
-    while bi < b_entries.len() || oi < o_entries.len() || ti < t_entries.len() {
-        let name_slice = [
-            b_entries.get(bi),
-            o_entries.get(oi),
-            t_entries.get(ti),
-        ]
+    while let Some(name_slice) = [b_entries.get(bi), o_entries.get(oi), t_entries.get(ti)]
         .into_iter()
         .flatten()
         .map(|e| e.name.as_slice())
         .min()
-        .expect("at least one cursor active");
+    {
         let b_e = b_entries.get(bi).filter(|e| e.name.as_slice() == name_slice);
         let o_e = o_entries.get(oi).filter(|e| e.name.as_slice() == name_slice);
         let t_e = t_entries.get(ti).filter(|e| e.name.as_slice() == name_slice);
@@ -967,7 +965,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
             let keep = if b_s == o_s { t_e } else { o_e };
             if let Some(entry) = keep {
                 if entry.is_dir() {
-                    stats.subtrees_skipped += 1;
+                    stats.subtrees_skipped = stats.subtrees_skipped.saturating_add(1);
                 }
                 result_entries.push(clone_entry(entry));
             }
@@ -1032,7 +1030,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                     (&theirs_renames.0, &t_entries)
                 };
                 if let Some(&dst_idx) = renames.get(&b.oid) {
-                    stats.renames_detected += 1;
+                    stats.renames_detected = stats.renames_detected.saturating_add(1);
                     let name = copy_bytes(&entries[dst_idx].name);
                     result_entries.push(OwnedTreeEntry { mode: modified.mode, name, oid: modified.oid });
                 } else {
@@ -1069,7 +1067,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                 let ours_bytes = read_blob(store, o.oid)?;
                 let theirs_bytes = read_blob(store, t.oid)?;
 
-                stats.blobs_merged += 1;
+                stats.blobs_merged = stats.blobs_merged.saturating_add(1);
                 match merge_blobs_in(&base_bytes, &ours_bytes, &theirs_bytes, opts, plant)
                 {
                     BlobMerge::Clean(merged_bytes) => {

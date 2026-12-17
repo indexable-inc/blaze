@@ -1315,8 +1315,8 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     let mut j = 0u32;
 
     while i < old_len || j < new_len {
-        let old = if i < old_len { Some(old_view.expect("old").entry(i)?) } else { None };
-        let new = if j < new_len { Some(new_view.expect("new").entry(j)?) } else { None };
+        let old = old_view.filter(|v| i < v.len()).map(|v| v.entry(i)).transpose()?;
+        let new = new_view.filter(|v| j < v.len()).map(|v| v.entry(j)).transpose()?;
         // Only consume the smaller name, or both when the two cursors agree.
         let (old, new) = match (old, new) {
             (Some(a), Some(b)) => match git_tree_name_cmp(a.name, a.is_dir(), b.name, b.is_dir()) {
@@ -1485,7 +1485,11 @@ fn merge_trees_rec<'a>(
                 oe.map(|e| e.child_b3),
                 te.map(|e| e.child_b3),
                 path.0.as_str(),
-                depth + 1,
+                depth.checked_add(1).ok_or(VfsError::Io(GitError {
+                    file: GitFile::MerkleTree,
+                    at: 0,
+                    kind: ErrorKind::DepthExceeded { most: opts.limits.most_tree_depth },
+                }))?,
                 opts,
                 conflicts,
                 subtrees_skipped,

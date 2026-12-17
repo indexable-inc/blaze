@@ -832,7 +832,8 @@ impl<'a> PackFetchMachine<'a> {
         // packs before committing any rows, so a conflict cannot install a prefix.
         let mut additions = Vec::new_in(self.alloc);
         let mut select = |rec: PackRecord| -> Result<(), PackFetchError> {
-            let meta = pack.segment(usize::from(rec.seg_idx)).expect("verified segment index");
+            let meta = pack.segment(usize::from(rec.seg_idx))
+                .ok_or(PackFetchError::Misuse { what: "record references missing pack segment" })?;
             if let Some(&slot) = self.segment_slots.get(&meta.segment) {
                 if self.segments[slot].meta != meta {
                     return Err(PackFetchError::ConflictingSegment { segment: meta.segment });
@@ -870,7 +871,7 @@ impl<'a> PackFetchMachine<'a> {
             }
         } else {
             for i in 0..pack.record_count() {
-                select(pack.record(i).expect("verified record index"))?;
+                select(pack.record(i).ok_or(PackFetchError::Misuse { what: "missing pack record" })?)?;
             }
         }
         // Each selected record needs at most two IDs (peer and origin).
@@ -878,7 +879,8 @@ impl<'a> PackFetchMachine<'a> {
             return Err(PackFetchError::Misuse { what: "pack action IDs exhausted" });
         }
         for &(seg_idx, row) in additions.as_slice() {
-            let meta = pack.segment(usize::from(seg_idx)).expect("verified segment index");
+            let meta = pack.segment(usize::from(seg_idx))
+                .ok_or(PackFetchError::Misuse { what: "missing selected pack segment" })?;
             let slot = match self.segment_slots.get(&meta.segment) {
                 Some(&idx) => idx,
                 None => {
@@ -1469,13 +1471,12 @@ impl<'a> PackFetchMachine<'a> {
         // The peer request already spent the segment's planned allowance.
         let extra = self.segments[failed_seg_idx].meta.wire_len;
         let most = self.limits.wire_bytes_most;
-        if extra > most - self.committed_bytes {
-            return Err(PackFetchError::WireCapExceeded {
+        self.committed_bytes = self.committed_bytes.checked_add(extra)
+            .filter(|&total| total <= most)
+            .ok_or(PackFetchError::WireCapExceeded {
                 planned: self.committed_bytes.saturating_add(extra),
                 most,
-            });
-        }
-        self.committed_bytes += extra;
+            })?;
         self.active.remove_shift(pos);
         self.next_wire = self.next_wire.min(failed_seg_idx);
         self.peer_disabled = true;
@@ -1535,19 +1536,26 @@ impl<'a> PackFetchMachine<'a> {
         }
 
         let start = range.rec_start as usize;
-        let end = start + range.rec_count as usize;
-        let recs = &self.range_records.as_slice()[start..end];
-
-        // Verify ALL records in the range BEFORE delivering any (Rule 74).
-        for rec in recs {
-            let rel = (rec.offset - range.at) as usize;
-            let payload = buf
-                .get(rel..rel + rec.len as usize)
+        let recs = self.range_records.as_slice().get(start..)
+            .and_then(|tail| tail.get(..range.rec_count as usize))
+            .ok_or(PackFetchError::Misuse { what: "planned range outside record table" })?;
+        let payload_for = |rec: &PlannedRecord| {
+            let offset = rec.offset.checked_sub(range.at)
+                .ok_or(PackFetchError::Misuse { what: "record precedes planned range" })?;
+            let rel = usize::try_from(offset)
+                .map_err(|_| PackFetchError::Misuse { what: "record offset exceeds address space" })?;
+            buf.get(rel..)
+                .and_then(|tail| tail.get(..rec.len as usize))
                 .ok_or(PackFetchError::Short {
                     object,
                     got: buf.len() as u64,
                     wanted: u64::from(range.len),
-                })?;
+                })
+        };
+
+        // Verify ALL records in the range BEFORE delivering any (Rule 74).
+        for rec in recs {
+            let payload = payload_for(rec)?;
             if crate::segment::value_digest(rec.tag, payload) != rec.value_digest {
                 return Err(PackFetchError::PayloadDigestMismatch {
                     segment: seg_id,
@@ -1556,8 +1564,7 @@ impl<'a> PackFetchMachine<'a> {
             }
         }
         for rec in recs {
-            let rel = (rec.offset - range.at) as usize;
-            let payload = &buf[rel..rel + rec.len as usize];
+            let payload = payload_for(rec)?;
             on_record(rec.key, rec.tag, payload);
             self.stats.records_verified = self.stats.records_verified.saturating_add(1);
         }

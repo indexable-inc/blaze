@@ -1,8 +1,8 @@
 {
   "crate": "bgit",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3959,
+  "wave": 5,
+  "last_pr": 4027,
   "fixed": [
     {
       "pr": 3938,
@@ -26,6 +26,25 @@
         "crates/bgit/src/vfs_driver.rs",
         "crates/bgit/src/worktree_driver.rs"
       ]
+    },
+    {
+      "pr": 4027,
+      "lane": "H171",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on untrusted disk/network/CLI/VFS inputs and enforce Stage-0 hygiene",
+      "mechanism": "Hardened OID/header/checksum/UTF-8/HTTP/TLS/HTTP2/TCP/CLI/diff decoding, bounds, and arithmetic across 10 production files; added shared fallible CLI positional and scoped worker spawn/join error propagation in lib.rs and disk.rs; replaced unbounded recursive directory walks with iterative traversal in disk.rs and vfs_cli.rs; fixed 64 KiB HTTP header limit off-by-one in remote_transport.rs; confirmed #![forbid(unsafe_code)] in lib.rs and main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, and zero Stage-0 traps or finite-enum wildcards.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/fsmonitor.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/net_driver.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/remote_transport.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_cli.rs",
+        "crates/bgit/src/vfs_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -36,6 +55,7 @@
   },
   "conclusions": [
     "Wave-2 hardening made disk/index/ref/VFS publication crash-atomic, enforced object/reftable/shallow verification, and hardened porcelain, transport framing, and NFS reply draining across 14 source files (#3938).",
-    "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959)."
+    "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959).",
+    "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027)."
   ]
 }

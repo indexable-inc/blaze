@@ -253,7 +253,8 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         // The URL is made in the machines' allocator and dropped here; the core takes its
         // path in its own.
         let url = s3::public(&self.public_url, op.name(), self.alloc);
-        let path = String::from_str_in(&url[self.public_url.len()..], self.shared);
+        let path = url.strip_prefix(self.public_url.as_str()).ok_or(NotAsked::Invalid)?;
+        let path = String::from_str_in(path, self.shared);
         let authority = String::from_str_in(&self.authority, self.shared);
         let (early, want) = match *op {
             Op::Get { range: Some((at, len)), .. } => {
@@ -368,7 +369,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                         let ticket = pending.ticket;
                         let reply = self.ended(pending, end);
                         if let Reply::Got { bytes, .. } = &reply {
-                            self.counts.received += bytes.len() as u64;
+                            self.counts.received = self.counts.received.saturating_add(bytes.len() as u64);
                         }
                         self.answered.push((ticket, reply));
                     }
@@ -458,7 +459,7 @@ impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
         let now = self.wire.now();
         self.endpoint.advance_clock(now);
         for Asked { ticket, op, deadline_ms } in asked {
-            self.counts.requests += 1;
+            self.counts.requests = self.counts.requests.saturating_add(1);
             let object = *op.name();
             match self.ask(&op, Duration::from_millis(deadline_ms)) {
                 Ok((request, want)) => {
@@ -566,7 +567,11 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
 
     fn counts(&self) -> Counts {
         let (a, b) = (self.h3.counts(), self.h1.counts());
-        Counts { requests: a.requests + b.requests, sent: a.sent + b.sent, received: a.received + b.received }
+        Counts {
+            requests: a.requests.saturating_add(b.requests),
+            sent: a.sent.saturating_add(b.sent),
+            received: a.received.saturating_add(b.received),
+        }
     }
 }
 
@@ -657,15 +662,16 @@ pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>)
     let Some(rest) = bytes.strip_prefix(TICKETS_MAGIC.as_slice()) else {
         return Err(TicketsRefused::NotATicketsFile);
     };
-    let mut at = Reader { bytes: rest };
-    let layout = at.take(1).ok_or(TicketsRefused::NoLayout)?[0];
+    let (&layout, rest) = rest.split_first().ok_or(TicketsRefused::NoLayout)?;
     if layout != TICKETS_LAYOUT {
         return Err(TicketsRefused::Layout { layout });
     }
-    let count = usize::from(at.take(1).ok_or(TicketsRefused::NoCount)?[0]);
+    let (&count, rest) = rest.split_first().ok_or(TicketsRefused::NoCount)?;
+    let count = usize::from(count);
     if count > TICKETS_KEPT {
         return Err(TicketsRefused::TooMany { count });
     }
+    let mut at = Reader { bytes: rest };
     let mut out = Vec::with_capacity_in(count, alloc);
     for i in 0..count {
         let short = TicketsRefused::Cut { ticket: i };
@@ -676,7 +682,8 @@ pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>)
         let name = core::str::from_utf8(at.take(name_len).ok_or(short)?).map_err(|_| TicketsRefused::NameNotUtf8 { ticket: i })?;
         let issued_unix_s = at.u64().ok_or(short)?;
         let lifetime_s = at.u32().ok_or(short)?;
-        let len = at.u32().ok_or(short)? as usize;
+        let len = usize::try_from(at.u32().ok_or(short)?)
+            .map_err(|_| TicketsRefused::TicketTooLong { ticket: i, len: usize::MAX })?;
         if len > TICKET_BYTES_MOST {
             return Err(TicketsRefused::TicketTooLong { ticket: i, len });
         }

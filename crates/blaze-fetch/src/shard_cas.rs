@@ -96,7 +96,7 @@ impl Entry {
         }
         // Each nonempty payload follows a separate, aligned descriptor page.
         if self.byte_len < self.part_count() * 2 * STORE_EXTENT_ALIGNMENT
-            || self.byte_len > u64::try_from(MAX_EXTENT_BYTES).expect("extent cap fits u64")
+            || self.byte_len > u64::try_from(MAX_EXTENT_BYTES).map_err(|why| Security(Refusal::ExtentSize(why)))?
             || !self.byte_len.is_multiple_of(STORE_EXTENT_ALIGNMENT)
         {
             return Err(Security(Refusal::InvalidLength));
@@ -139,7 +139,7 @@ pub fn key_id(public_key: &Digest) -> Digest {
 
 pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, RemoteShardError> {
     manifest.check()?;
-    let count = u16::try_from(manifest.entries.len()).expect("MAX_ENTRIES fits u16");
+    let count = u16::try_from(manifest.entries.len()).map_err(|_| Security(Refusal::InvalidLength))?;
     let capacity = manifest.entries.len().checked_mul(ROW)
         .and_then(|n| n.checked_add(HEADER + SIGNATURE))
         .ok_or(Security(Refusal::InvalidLength))?;
@@ -256,7 +256,7 @@ pub fn verify_extent(entry: &Entry, bytes: &[u8]) -> Result<(), RemoteShardError
     }
     let invalid = || Security(Refusal::InvalidExtent);
     let malformed = |why| Security(Refusal::Manifest(why));
-    let block = usize::try_from(STORE_EXTENT_ALIGNMENT).expect("16 KiB fits usize");
+    let block = usize::try_from(STORE_EXTENT_ALIGNMENT).map_err(|why| Security(Refusal::ExtentSize(why)))?;
     let mut remaining = bytes;
     for _ in 0..entry.part_count() {
         let (page, payload) = remaining.split_at_checked(block).ok_or_else(invalid)?;
@@ -442,7 +442,7 @@ pub fn fetch_batch(
             };
             let entry = rows[index];
             // Charge even aliases to bound downstream structural validation work.
-            let len = usize::try_from(entry.byte_len).expect("bounded extent size");
+            let len = usize::try_from(entry.byte_len).map_err(|why| Security(Refusal::ExtentSize(why)))?;
             total = total.checked_add(len).filter(|&n| n <= MAX_BATCH_BYTES)
                 .ok_or(Security(Refusal::InvalidLength))?;
             if unique.insert(entry.extent_digest, entry)
@@ -456,10 +456,11 @@ pub fn fetch_batch(
     let extents: Vec<_> = unique.into_values().collect();
     let mut verified = BTreeMap::<Digest, Arc<[u8]>>::new();
     for group in extents.chunks(max_in_flight) {
-        let requests: Vec<_> = group.iter().map(|entry| Request {
-            path: extent_path(entry.extent_digest),
-            limit: usize::try_from(entry.byte_len).expect("bounded extent size"),
-        }).collect();
+        let mut requests = Vec::with_capacity(group.len());
+        for entry in group {
+            let limit = usize::try_from(entry.byte_len).map_err(|why| Security(Refusal::ExtentSize(why)))?;
+            requests.push(Request { path: extent_path(entry.extent_digest), limit });
+        }
         let replies = wave(&requests, &mut get)?;
         for (entry, bytes) in group.iter().zip(replies) {
             verify_extent(entry, &bytes)?;
