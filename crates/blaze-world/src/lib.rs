@@ -274,6 +274,52 @@ pub struct Crate<'w> {
     pub side: Side,
 }
 
+impl Crate<'_> {
+    pub const fn forces_cap_prelude(&self) -> bool {
+        self.input.implicit.forces_cap_prelude()
+    }
+
+    pub const fn forces_auto_drop_with(&self) -> bool {
+        self.input.implicit.forces_auto_drop_with()
+    }
+
+    pub const fn forces_native_entry_and_test(&self) -> bool {
+        self.input.implicit.forces_native_entry_and_test()
+    }
+
+    pub const fn forces_comptime_type_position(&self) -> bool {
+        self.input.implicit.forces_comptime_type_position()
+    }
+
+    pub const fn forces_safe_defaults(&self) -> bool {
+        self.input.implicit.forces_safe_defaults()
+    }
+
+    pub const fn forces_explicit_effects(&self) -> bool {
+        self.input.implicit.forces_explicit_effects()
+    }
+
+    pub const fn forces_single_canonical_syntax(&self) -> bool {
+        self.input.implicit.forces_single_canonical_syntax()
+    }
+
+    pub const fn forces_checked_arith(&self) -> bool {
+        self.input.implicit.forces_checked_arith()
+    }
+
+    pub const fn forces_named_ambiguous_args(&self) -> bool {
+        self.input.implicit.forces_named_ambiguous_args()
+    }
+
+    pub const fn denies_glob_imports(&self) -> bool {
+        self.input.implicit.denies_glob_imports()
+    }
+
+    pub const fn forces_witness_diagnostics(&self) -> bool {
+        self.input.implicit.forces_witness_diagnostics()
+    }
+}
+
 /// Every crate's input, and where their files are.
 pub struct World<'w> {
     pub crates: GuardedVec<'w, Crate<'w>>,

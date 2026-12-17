@@ -59,10 +59,73 @@ impl StdIs {
         }
     }
 
+    pub const fn forces_auto_drop_with(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_auto_drop_with(),
+        }
+    }
+
+    pub const fn forces_native_entry_and_test(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_native_entry_and_test(),
+        }
+    }
+
+    pub const fn forces_comptime_type_position(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_comptime_type_position(),
+        }
+    }
+
+    pub const fn forces_safe_defaults(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_safe_defaults(),
+        }
+    }
+
     pub const fn forces_explicit_effects(self) -> bool {
         match self {
             Self::Rust => false,
             Self::Bstd(blaze) => blaze.forces_explicit_effects(),
+        }
+    }
+
+    pub const fn forces_single_canonical_syntax(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_single_canonical_syntax(),
+        }
+    }
+
+    pub const fn forces_checked_arith(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_checked_arith(),
+        }
+    }
+
+    pub const fn forces_named_ambiguous_args(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_named_ambiguous_args(),
+        }
+    }
+
+    pub const fn denies_glob_imports(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.denies_glob_imports(),
+        }
+    }
+
+    pub const fn forces_witness_diagnostics(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_witness_diagnostics(),
         }
     }
 
@@ -161,8 +224,44 @@ impl Implicit {
         self.prelude.forces_cap_prelude()
     }
 
+    pub const fn forces_auto_drop_with(self) -> bool {
+        self.std.forces_auto_drop_with()
+    }
+
+    pub const fn forces_native_entry_and_test(self) -> bool {
+        self.std.forces_native_entry_and_test()
+    }
+
+    pub const fn forces_comptime_type_position(self) -> bool {
+        self.std.forces_comptime_type_position()
+    }
+
+    pub const fn forces_safe_defaults(self) -> bool {
+        self.std.forces_safe_defaults()
+    }
+
     pub const fn forces_explicit_effects(self) -> bool {
         self.std.forces_explicit_effects()
+    }
+
+    pub const fn forces_single_canonical_syntax(self) -> bool {
+        self.std.forces_single_canonical_syntax()
+    }
+
+    pub const fn forces_checked_arith(self) -> bool {
+        self.std.forces_checked_arith()
+    }
+
+    pub const fn forces_named_ambiguous_args(self) -> bool {
+        self.std.forces_named_ambiguous_args()
+    }
+
+    pub const fn denies_glob_imports(self) -> bool {
+        self.std.denies_glob_imports()
+    }
+
+    pub const fn forces_witness_diagnostics(self) -> bool {
+        self.std.forces_witness_diagnostics()
     }
 
     /// What a binary of this unit's edition is given: under a blaze edition, its entry
@@ -170,7 +269,7 @@ impl Implicit {
     /// the rule: [`implicit`] asks it for a `bin` or an example, and a caller that builds a
     /// program crate without a unit kind (blaze-ladder's program crate) asks it directly.
     pub const fn binary(self) -> Implicit {
-        Implicit { entry: matches!(self.std, StdIs::Bstd(_)), ..self }
+        Implicit { entry: self.std.forces_native_entry_and_test(), ..self }
     }
 
     /// The extern prelude it adds, sorted by name: (name, toolchain unit). `alloc` is not in
@@ -208,14 +307,36 @@ mod tests {
         must_ok(PackageEdition::of_manifest(written), written)
     }
 
+    fn check_edition_flags(it: Implicit, expected: bool) {
+        assert_eq!(it.std.forces_cap_prelude(), expected);
+        assert_eq!(it.forces_cap_prelude(), expected);
+        assert_eq!(it.std.forces_auto_drop_with(), expected);
+        assert_eq!(it.forces_auto_drop_with(), expected);
+        assert_eq!(it.std.forces_native_entry_and_test(), expected);
+        assert_eq!(it.forces_native_entry_and_test(), expected);
+        assert_eq!(it.std.forces_comptime_type_position(), expected);
+        assert_eq!(it.forces_comptime_type_position(), expected);
+        assert_eq!(it.std.forces_safe_defaults(), expected);
+        assert_eq!(it.forces_safe_defaults(), expected);
+        assert_eq!(it.std.forces_explicit_effects(), expected);
+        assert_eq!(it.forces_explicit_effects(), expected);
+        assert_eq!(it.std.forces_single_canonical_syntax(), expected);
+        assert_eq!(it.forces_single_canonical_syntax(), expected);
+        assert_eq!(it.std.forces_checked_arith(), expected);
+        assert_eq!(it.forces_checked_arith(), expected);
+        assert_eq!(it.std.forces_named_ambiguous_args(), expected);
+        assert_eq!(it.forces_named_ambiguous_args(), expected);
+        assert_eq!(it.std.denies_glob_imports(), expected);
+        assert_eq!(it.denies_glob_imports(), expected);
+        assert_eq!(it.std.forces_witness_diagnostics(), expected);
+        assert_eq!(it.forces_witness_diagnostics(), expected);
+    }
+
     fn check_rust(it: Implicit, syntax: Edition) {
         assert_eq!(it.std, StdIs::Rust);
         assert_eq!(it.prelude, Prelude::Rust(syntax));
-        assert!(!it.forces_cap_prelude());
+        check_edition_flags(it, false);
         assert!(!it.prelude.forces_cap_prelude());
-        assert!(!it.std.forces_cap_prelude());
-        assert!(!it.forces_explicit_effects());
-        assert!(!it.std.forces_explicit_effects());
         assert_eq!(it.std.blaze_edition(), None);
         assert_eq!(it.std.default_extensions(), Extensions::NONE);
         assert!(!it.std.default_arbitrary_ints());
@@ -253,11 +374,8 @@ mod tests {
             assert_eq!(it.std, StdIs::Bstd(blaze));
             assert_eq!(it.std.blaze_edition(), Some(blaze));
             assert_eq!(it.prelude, Prelude::Blaze(blaze));
-            assert!(it.forces_cap_prelude());
+            check_edition_flags(it, true);
             assert!(it.prelude.forces_cap_prelude());
-            assert!(it.std.forces_cap_prelude());
-            assert!(it.forces_explicit_effects());
-            assert!(it.std.forces_explicit_effects());
             assert_eq!(it.std.default_extensions(), Extensions::ALL_BLAZE);
             assert!(it.std.default_arbitrary_ints());
             assert_eq!(it.std.default_lang_features(), BlazeEdition::DEFAULT_LANG_FEATURES);

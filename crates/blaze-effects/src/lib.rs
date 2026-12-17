@@ -59,6 +59,8 @@ pub use check::{
     check_bound_args, check_declared, check_item_for_edition, diagnose_edition_error,
     diagnose_violation, diagnose_violation_for_declared, judge,
 };
+#[cfg(feature = "cap")]
+pub use check::{CtfeEligibilityError, check_ctfe_eligibility};
 pub use facts::{
     Answer, DropStyle, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen,
     core_arch_intrinsic_effect_row, foreign_effect_row, intrinsic_effect_row,

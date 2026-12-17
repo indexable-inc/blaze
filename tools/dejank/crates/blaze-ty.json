@@ -152,6 +152,7 @@
     "Full core and domain type-system hardening cleared all P0/P1 handle, rollback, memoization, layout, pattern, region, union, and capability defects (#3922).",
     "Cross-crate seam audit in #3944 confirmed alignment bounds, discriminants/niches, and Tuple #7 syscall bitmasks match blaze-code, blaze-whole-opt, and blaze-sys with zero mismatches.",
     "H515 Separated seven intrinsic effects from the three legacy capability bits and standardized `/` row formatting without changing the ten-bit layout. Static review only.",
-    "H528 Fixed the async-signal EffectSet guard with is_pure and audited emptiness calls. Derived the probe mask from group length, saving 32 bytes per four-shard index on 64-bit targets. Pinned Ty, FnHeader, Row, EffectSet and both index headers. Static review only."
+    "H528 Fixed the async-signal EffectSet guard with is_pure and audited emptiness calls. Derived the probe mask from group length, saving 32 bytes per four-shard index on 64-bit targets. Pinned Ty, FnHeader, Row, EffectSet and both index headers. Static review only.",
+    "H545 EffectSet isolates the seven intrinsic CTFE blockers. EffectRow defers eligibility for open rows with a pure base. Static review only."
   ]
 }

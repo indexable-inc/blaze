@@ -86,6 +86,8 @@ impl EffectSet {
     /// All intrinsic host and GPU effects.
     pub const INTRINSIC_MASK: EffectSet =
         EffectSet(Self::INTRINSIC_HOST_ALL.0 | Self::DEVICE.0 | Self::CONVERGENT.0);
+    /// CTFE forbids every intrinsic effect. Capabilities are checked separately.
+    pub const CTFE_FORBIDDEN: EffectSet = Self::INTRINSIC_MASK;
     /// All capability bits in the legacy packed representation.
     pub const CAPABILITY_MASK: EffectSet = EffectSet(Self::ALLOC.0 | Self::FS.0 | Self::NET.0);
     /// Implicit row for an unmarked Blaze 2026.11 function.
@@ -137,6 +139,18 @@ impl EffectSet {
     /// Project a packed row onto the intrinsic effect domain.
     pub const fn intrinsic_only(self) -> EffectSet {
         self.intersection(Self::INTRINSIC_MASK)
+    }
+
+    /// Exact intrinsic effects to report in a CTFE refusal.
+    #[inline]
+    pub const fn ctfe_blocking_effects(self) -> EffectSet {
+        self.intrinsic_only()
+    }
+
+    /// Whether the intrinsic row permits CTFE, independent of capabilities.
+    #[inline]
+    pub const fn is_ctfe_eligible(self) -> bool {
+        self.intrinsic_only().is_pure()
     }
 
     /// Extract the legacy capability obligations from a packed row.
@@ -402,6 +416,21 @@ impl EffectRow {
                     Some(LoweringMode::MachineCoroutine)
                 } else {
                     None
+                }
+            }
+        }
+    }
+
+    /// Instantiation can only add effects, so a blocking base rules out CTFE immediately.
+    #[inline]
+    pub const fn is_ctfe_eligible(self) -> Option<bool> {
+        match self {
+            Self::Concrete(set) => Some(set.is_ctfe_eligible()),
+            Self::Poly { base, .. } => {
+                if base.is_ctfe_eligible() {
+                    None
+                } else {
+                    Some(false)
                 }
             }
         }
@@ -1633,7 +1662,46 @@ mod tests {
             assert!(intrinsic.intersection(caps).is_pure());
             assert_eq!(row.is_pure_intrinsic(), row == caps);
             assert_eq!(row.has_legacy_capability_bits(), row != intrinsic);
+            let blocking = row.ctfe_blocking_effects();
+            assert_eq!(blocking, row.intersection(EffectSet::CTFE_FORBIDDEN));
+            assert_eq!(row.is_ctfe_eligible(), blocking.is_pure());
         }
+    }
+
+    #[test]
+    fn ctfe_blocks_only_intrinsic_effects() {
+        for set in [EffectSet::PURE, EffectSet::ALLOC, EffectSet::FS, EffectSet::NET, EffectSet::CAPABILITY_MASK] {
+            assert!(set.intrinsic_only().is_pure());
+            assert!(set.is_ctfe_eligible());
+            assert_eq!(set.ctfe_blocking_effects(), EffectSet::PURE);
+        }
+        for (_, bit) in EffectSet::INTRINSIC_WORDS {
+            assert!(!bit.is_ctfe_eligible());
+            assert_eq!(bit.ctfe_blocking_effects(), bit);
+        }
+        let pair = EffectSet::STATE.union(EffectSet::PANIC);
+        for (set, blocking) in [
+            (pair.union(EffectSet::ALLOC), pair),
+            (EffectSet::HOST_ALL, EffectSet::INTRINSIC_HOST_ALL),
+            (EffectSet::ALL_HOST_AND_DEVICE, EffectSet::INTRINSIC_MASK),
+        ] {
+            assert!(!set.is_ctfe_eligible());
+            assert_eq!(set.ctfe_blocking_effects(), blocking);
+        }
+    }
+
+    #[test]
+    fn ctfe_row_eligibility_is_monotone_under_instantiation() {
+        assert_eq!(EffectRow::PURE.is_ctfe_eligible(), Some(true));
+        assert_eq!(EffectRow::concrete(EffectSet::STATE).is_ctfe_eligible(), Some(false));
+        let var = EffectVar(0);
+        let open = EffectRow::poly(EffectSet::PURE, var);
+        assert_eq!(open.is_ctfe_eligible(), None);
+        assert_eq!(open.instantiate(var, EffectSet::PURE).is_ctfe_eligible(), Some(true));
+        assert_eq!(open.instantiate(var, EffectSet::PANIC).is_ctfe_eligible(), Some(false));
+        let blocked = EffectRow::poly(EffectSet::BLOCK, var);
+        assert_eq!(blocked.is_ctfe_eligible(), Some(false));
+        assert_eq!(blocked.instantiate(var, EffectSet::PURE).is_ctfe_eligible(), Some(false));
     }
 
     #[test]
