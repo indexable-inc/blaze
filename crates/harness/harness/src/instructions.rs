@@ -13,7 +13,7 @@
 //! it: a rule file that size is a skill's worth of text, and cutting it short would tell the agent half its rules.
 use std::path::{Path, PathBuf};
 
-use crate::err::{Context, Result, bail};
+use crate::err::{Context, Error, Result};
 
 use crate::paths;
 
@@ -94,11 +94,11 @@ fn read(path: &PathBuf) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     if bytes.len() > MAX_BYTES {
-        bail!(
+        return Err(Error::msg(format!(
             "{} is {} bytes, past the {MAX_BYTES} an instructions file may hold: move the detail into skills and keep the file to its rules",
             path.display(),
             bytes.len()
-        );
+        )));
     }
     String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8", path.display()))
 }

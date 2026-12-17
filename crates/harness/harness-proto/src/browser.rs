@@ -24,7 +24,7 @@ use blaze_own::{DefaultIn, HostPath, String};
 use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
-use crate::wire::{Out, float, names, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
+use crate::wire::{Out, float, named, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
 
 /// The socket's file name, in [`DIR`].
 pub const SOCK: &str = "host.sock";
@@ -238,7 +238,32 @@ pub enum PointerKind {
     Leave,
     Wheel,
 }
-names!(PointerKind { Move => "move", Down => "down", Up => "up", Leave => "leave", Wheel => "wheel" });
+
+impl PointerKind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::Leave => "leave",
+            Self::Wheel => "wheel",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for PointerKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for PointerKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Move, Self::Down, Self::Up, Self::Leave, Self::Wheel], Self::name)
+    }
+}
 
 /// A pointer event over a view.
 #[derive(Clone, Copy, PartialEq)]
@@ -266,7 +291,30 @@ pub enum KeyKind {
     /// The text a key typed, after the app's input method passed on it (CEF's CHAR), one per UTF-16 unit of `chars`.
     Char,
 }
-names!(KeyKind { Down => "down", Up => "up", Char => "char" });
+
+impl KeyKind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::Char => "char",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for KeyKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for KeyKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Down, Self::Up, Self::Char], Self::name)
+    }
+}
 
 /// A key event for the view that has focus.
 #[derive(Clone, PartialEq)]

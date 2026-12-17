@@ -10,8 +10,8 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, DropWith, cap, replace_linear};
-use blaze_text::{Put, Show, Shown, Writes};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use harness_native_flecs::MemberError;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_node_api::{Node, narrow_f32};
@@ -93,11 +93,46 @@ impl Show for CueError {
 pub struct CueErrors<'a> {
     items: cap::Vec<CueError>,
     alloc: Alloc<'a>,
+    failure: Option<AllocFailure>,
 }
 
 impl CueErrors<'_> {
-    fn push(&mut self, #[blaze::consumes] error: CueError) {
-        with alloc = self.alloc { self.items.push(error); }
+    fn record(&mut self, entity: EntityView<'_>, member: &str, refused: Refused) {
+        struct Path<'s, 'a> {
+            text: &'s mut cap::String,
+            alloc: Alloc<'a>,
+            failure: Option<AllocFailure>,
+        }
+        impl Put for Path<'_, '_> {
+            fn put_str(&mut self, text: &str) {
+                if self.failure.is_none() {
+                    self.failure = with alloc = self.alloc { self.text.try_push_str(text).err() };
+                }
+            }
+        }
+
+        let alloc = self.alloc;
+        let mut cue = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        let mut path = Path { text: &mut *cue, alloc, failure: None };
+        entity.path_into(&mut path);
+        if let Some(error) = path.failure {
+            self.failure = Some(error);
+            return;
+        }
+        with alloc = alloc {
+            let member = match cap::String::try_from_str(member) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.failure = Some(error);
+                    return;
+                }
+            };
+            let item = CueError { cue: LinearGuard::dismiss(cue), member, refused };
+            if let Err(rejected) = self.items.try_push(item) {
+                rejected.value.drop_with(alloc);
+                self.failure = Some(rejected.why);
+            }
+        }
     }
 }
 
@@ -115,6 +150,12 @@ impl Show for CueErrors<'_> {
             }
             out.show(e);
         }
+        if let Some(error) = self.failure {
+            if !self.items.is_empty() {
+                out.byte(b'\n');
+            }
+            out.str("collecting timeline cues failed: ").put_display(&error);
+        }
     }
 }
 
@@ -129,36 +170,40 @@ impl core::fmt::Display for CueErrors<'_> {
 /// component or member that does not exist or is not a number) and the rule that refused it; nothing is skipped quietly.
 /// What it gathers, and the errors, are made in `alloc`.
 pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(), CueErrors<'a>> {
-    let mut found = cap::Vec::new();
-    let mut errors = CueErrors { items: cap::Vec::new(), alloc };
+    let mut found = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<Found>| v.drop_with(alloc));
+    let mut errors = CueErrors { items: cap::Vec::new(), alloc, failure: None };
     world.new_query::<&Cue>().each_entity(|e, c| {
-        let refused = |refused| CueError {
-            cue: with alloc = alloc { blaze_text::frame_text_in(|o| o.show(&e.path())) },
-            member: with alloc = alloc { cap::String::from_str(c.member.as_str()) },
-            refused,
-        };
+        if errors.failure.is_some() {
+            return;
+        }
+        let member = c.member.as_str();
         let node = core::iter::successors(e.parent(), |p| p.parent()).find(|p| p.has(Node::id()));
         let Some(node) = node else {
-            errors.push(refused(Refused::NoNode));
+            errors.record(e, member, Refused::NoNode);
             return;
         };
-        let Some(dot) = c.member.as_str().find('.') else {
-            errors.push(refused(Refused::NotDotted));
+        let Some(dot) = member.find('.') else {
+            errors.record(e, member, Refused::NotDotted);
             return;
         };
         if !(c.dur >= 0.0 && c.dur.is_finite()) {
-            errors.push(refused(Refused::NegativeDur { dur: c.dur }));
+            errors.record(e, member, Refused::NegativeDur { dur: c.dur });
             return;
         }
         if !time.is_finite() || !c.at.is_finite() || !c.from.is_finite() || !c.to.is_finite() {
-            errors.push(refused(Refused::NotANumber));
+            errors.record(e, member, Refused::NotANumber);
             return;
         }
         // clone: the component's value (its member a flecs string), out of the query's borrow.
         with alloc = alloc {
-            found.push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() });
+            if let Err(rejected) = found.try_push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() }) {
+                errors.failure = Some(rejected.why);
+            }
         }
     });
+    if errors.failure.is_some() {
+        return Err(errors);
+    }
     // Each (node, member) in turn, its cues by start, then by entity id: ids are unique, so the order is total and equal
     // starts settle the same way every run.
     found.as_mut_slice().sort_unstable_by(|a, b| {
@@ -185,14 +230,12 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
         let result = first.parts().ok_or(Refused::NotDotted)
             .and_then(|(component, path)| set(world, first.node, component, path, value));
         if let Err(refused) = result {
-            errors.push(CueError {
-                cue: with alloc = alloc { blaze_text::frame_text_in(|o| o.show(&world.entity_from_id(first.cue).path())) },
-                member: with alloc = alloc { cap::String::from_str(first.c.member.as_str()) },
-                refused,
-            });
+            errors.record(world.entity_from_id(first.cue), first.c.member.as_str(), refused);
+            if errors.failure.is_some() {
+                return Err(errors);
+            }
         }
     }
-    found.drop_with(alloc);
     if errors.items.is_empty() { Ok(()) } else { Err(errors) }
 }
 

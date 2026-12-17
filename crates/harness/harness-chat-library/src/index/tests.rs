@@ -4,7 +4,7 @@ use blaze_own::testing::{TestHeap, heap};
 use blaze_sim::{Config, Tape};
 use blaze_text::Shown;
 
-use crate::source::{Provider, SourceWhy};
+use crate::source::Provider;
 
 const H: TestHeap = TestHeap;
 
@@ -14,6 +14,19 @@ fn s(text: &str) -> String<TestHeap> {
 
 fn memory() -> Index<TestHeap> {
     Index::from_connection(Connection::open_in_memory().unwrap(), s("<simulated chat index>"), H).unwrap()
+}
+
+#[test]
+fn refused_search_page_needs_no_allocation_to_report() {
+    let grant = blaze_own::testing::FailAt::never(H);
+    let path = String::from_str_in("<simulated chat index>", &grant);
+    let index = Index::from_connection(Connection::open_in_memory().unwrap(), path, &grant).unwrap();
+    let next = grant.seen();
+    grant.fail_at(next);
+    let error = index.search("", 1).err().unwrap();
+    assert!(matches!(error.why, IndexWhy::Allocation { error: AllocFailure::Refused { .. }, .. }));
+    assert_eq!(grant.seen(), next + 1);
+    assert!(index.search("", 1).unwrap().is_empty());
 }
 
 fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>, Parsed<TestHeap>) {

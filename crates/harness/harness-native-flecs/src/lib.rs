@@ -4,7 +4,8 @@
 //! entities, archetypes, `ChildOf`/`IsA` prefab hierarchies, queries, phased systems, observers,
 //! recipe-driven JSON reflection, mutable world tokens, and native Rust reactive templates run
 //! directly on `crates/blaze-ecs/`.
-#![feature(core_intrinsics, discriminant_kind, thread_local)]
+#![feature(core_intrinsics, discriminant_kind, register_tool, thread_local)]
+#![register_tool(blaze)]
 
 mod checked;
 pub(crate) mod engine;
@@ -182,25 +183,9 @@ pub mod flecs {
         Panic,
     }
 
-    /// Marker trait for [`ComponentView::add_trait`](crate::ComponentView::add_trait).
-    pub trait FlecsTrait {
-        const TRAIT: TraitKind;
-    }
-
-    macro_rules! traits {
-        ($($name:ident),* $(,)?) => {
-            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-            pub enum TraitKind { $($name),* }
-            $(
-                pub struct $name;
-                impl FlecsTrait for $name {
-                    const TRAIT: TraitKind = TraitKind::$name;
-                }
-            )*
-        };
-    }
-
-    traits! {
+    /// Component policies accepted by [`ComponentView::add_trait`](crate::ComponentView::add_trait).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TraitKind {
         Exclusive,
         Symmetric,
         Transitive,

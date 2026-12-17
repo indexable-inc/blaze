@@ -58,9 +58,9 @@ pub(super) fn text_in<'grant>(
     alloc: Alloc<'grant>,
     write: impl for<'a, 'b> FnOnce(&'a mut CardWriter<'b, 'grant>) -> &'a mut CardWriter<'b, 'grant>,
 ) -> Said {
-    let mut text = Said::new();
+    let mut text = LinearGuard::new(Said::new(), move |s: Said| s.drop_with(alloc));
     write(&mut CardWriter { text: &mut text, alloc });
-    text
+    LinearGuard::dismiss(text)
 }
 
 fn said(text: &str, alloc: Alloc<'_>) -> Said {
@@ -360,10 +360,10 @@ impl App {
             new = !seen_refs.is_empty();
             p.refs = refs;
             // Each page once (the link keeps what it was told): its chip's favicon, its card ready for a hover.
-            let mut asks = with alloc = alloc { CapVec::with_capacity(urls.len().min(PAGES_MAX)) };
+            let asks = with alloc = alloc { CapVec::with_capacity(urls.len().min(PAGES_MAX)) };
+            let mut asks = LinearGuard::new(asks, move |v: CapVec<&str>| v.drop_with(alloc));
             with alloc = alloc { asks.extend_from_iter(urls.iter().map(Said::as_str)) }
             self.link.pages(&asks);
-            asks.drop_with(alloc);
             drop(live);
             self.sync_places(w, &places);
         }
@@ -780,6 +780,10 @@ enum CheckRow {
 /// The list's rows: each its key, its prefab and its row.
 type CheckRows = CapVec<(Said, &'static str, CheckRow)>;
 
+fn drop_check_rows(#[blaze::consumes] rows: CheckRows, alloc: Alloc<'_>) {
+    rows.drop_with_fn(alloc, |(key, _, row)| (key, row).drop_with(alloc));
+}
+
 impl<'a> DropWith<Alloc<'a>> for CheckRow {
     fn drop_with(self, alloc: Alloc<'a>) {
         match self {
@@ -807,10 +811,10 @@ fn check_prefab(s: GhCheckState) -> &'static str {
 /// The list's rows for `c` at `now`: a row each check not passed (in [`checks::listed`]'s order, keyed by its place in
 /// the answer so a row keeps its node while its state moves), then the folded rest; or why there are none.
 fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
-    let mut rows = CapVec::new();
+    let mut rows = LinearGuard::new(CapVec::new(), move |rows| drop_check_rows(rows, alloc));
     if !c.error.is_empty() {
         rows.push((said("why", alloc), "hn.PeekMeta", CheckRow::Why(said(&c.error, alloc))));
-        return rows;
+        return LinearGuard::dismiss(rows);
     }
     for (j, k) in checks::listed(&c.checks, alloc).iter() {
         let step = if k.state == GhCheckState::Running { k.step.as_str() } else { "" };
@@ -836,7 +840,7 @@ fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
     if let Some(words) = checks::folded(&c.checks, c.total, alloc) {
         rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(words)));
     }
-    rows
+    LinearGuard::dismiss(rows)
 }
 
 /// Fill one row of the checks' list.
@@ -924,7 +928,7 @@ impl<'a> DropWith<Alloc<'a>> for Line {
                     glyph.drop_with(alloc);
                 }
                 checks.drop_with(alloc);
-                rows.drop_with_fn(alloc, |(key, _, row)| (key, row).drop_with(alloc));
+                drop_check_rows(rows, alloc);
             }
             Self::Page(_) => {}
         }

@@ -13,7 +13,7 @@ use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
 use blaze_own::{DefaultIn, String};
 use crate::OwnedVec;
 
-use crate::wire::{Out, names, or_default, record};
+use crate::wire::{Out, named, or_default, record};
 
 /// A pull request or an issue.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,7 +21,29 @@ pub enum GhKind {
     Pr,
     Issue,
 }
-names!(GhKind { Pr => "pr", Issue => "issue" });
+
+impl GhKind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pr => "pr",
+            Self::Issue => "issue",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for GhKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for GhKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Pr, Self::Issue], Self::name)
+    }
+}
 
 /// One thing a chip names: `repo` is `owner/name`, `n` its number. Equal, ordered and hashed by those three, whatever
 /// allocator holds the text.
@@ -75,7 +97,32 @@ pub enum GhState {
     Closed,
     NotPlanned,
 }
-names!(GhState { Open => "open", Draft => "draft", Merged => "merged", Closed => "closed", NotPlanned => "not_planned" });
+
+impl GhState {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+            Self::NotPlanned => "not_planned",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for GhState {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for GhState {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Open, Self::Draft, Self::Merged, Self::Closed, Self::NotPlanned], Self::name)
+    }
+}
 
 /// A pull request's head commit's combined checks (GitHub's `statusCheckRollup`): `ERROR` reads as a failure, `EXPECTED`
 /// as pending.
@@ -85,7 +132,30 @@ pub enum GhCi {
     Failure,
     Pending,
 }
-names!(GhCi { Success => "success", Failure => "failure", Pending => "pending" });
+
+impl GhCi {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for GhCi {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for GhCi {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Success, Self::Failure, Self::Pending], Self::name)
+    }
+}
 
 /// What the daemon found for one [`GhRef`]. With `error` set (the repository or number does not exist, `gh` is not
 /// signed in, the query failed) `state` and `ci` are none: the chip shows its unknown state, never a guess.
@@ -155,7 +225,32 @@ pub enum GhCheckState {
     Passed,
     Skipped,
 }
-names!(GhCheckState { Failed => "failed", Running => "running", Queued => "queued", Passed => "passed", Skipped => "skipped" });
+
+impl GhCheckState {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Queued => "queued",
+            Self::Passed => "passed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for GhCheckState {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for GhCheckState {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Failed, Self::Running, Self::Queued, Self::Passed, Self::Skipped], Self::name)
+    }
+}
 
 /// One check: a GitHub Actions job or another app's check run, or a commit status. Times are Unix seconds, 0 when GitHub
 /// gave none (`started` is when it was queued while it waits, when it started once it runs).

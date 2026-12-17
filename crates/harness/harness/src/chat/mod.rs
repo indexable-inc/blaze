@@ -94,7 +94,7 @@ pub mod context;
 pub mod models;
 
 use crate::daemon::Ev;
-use crate::err::{self, Context, bail, ensure, err};
+use crate::err::{self, Context, Error};
 use crate::proto::{self, Body, Event, H, Str};
 use crate::sync::Mutex;
 use blaze_data::value;
@@ -195,8 +195,12 @@ fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, 
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)
         .with_context(|| format!("opening picture {path}"))?;
     let meta = file.metadata().with_context(|| format!("inspecting picture {path}"))?;
-    ensure!(meta.is_file(), "picture {path} is not a regular file");
-    ensure!(meta.len() <= *remaining, "picture {path} exceeds the {PICTURE_BYTES}-byte limit per message");
+    if !meta.is_file() {
+        return Err(Error::msg(format!("picture {path} is not a regular file")));
+    }
+    if meta.len() > *remaining {
+        return Err(Error::msg(format!("picture {path} exceeds the {PICTURE_BYTES}-byte limit per message")));
+    }
     *remaining -= meta.len();
     Ok((file, meta.len()))
 }
@@ -205,17 +209,19 @@ fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, 
 /// message with one that is not is refused before it is recorded. The error names the path and what is wrong with it.
 pub fn check_pictures(images: &[String]) -> err::Result<()> {
     use std::io::Read;
-    ensure!(images.len() <= MAX_PICTURES, "a message takes at most {MAX_PICTURES} pictures");
+    if images.len() > MAX_PICTURES {
+        return Err(Error::msg(format!("a message takes at most {MAX_PICTURES} pictures")));
+    }
     let mut remaining = PICTURE_BYTES;
     for p in images {
         if !p.starts_with('/') {
-            bail!("picture {p:?} is not an absolute path");
+            return Err(Error::msg(format!("picture {p:?} is not an absolute path")));
         }
         let mut head = [0u8; 12];
         let (mut file, _) = open_picture(p, &mut remaining)?;
         let n = file.read(&mut head).with_context(|| format!("reading picture {p}"))?;
         if head.get(..n).and_then(picture_type).is_none() {
-            bail!("{p} is not a PNG, JPEG, GIF or WebP picture");
+            return Err(Error::msg(format!("{p} is not a PNG, JPEG, GIF or WebP picture")));
         }
     }
     Ok(())
@@ -292,7 +298,7 @@ fn migrate_one(oid: &str, a: H) -> err::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", chat.display())),
     };
-    let steps = migrate::plan(false, bytes.as_deref(), a).map_err(|e| err!("{}: {e}", chat.display()))?;
+    let steps = migrate::plan(false, bytes.as_deref(), a).map_err(|e| Error::msg(format!("{}: {e}", chat.display())))?;
     let converts = steps.iter().any(|s| matches!(s, migrate::Step::WriteTmp(_)));
     for step in steps.iter() {
         match step {
@@ -377,7 +383,7 @@ impl Store {
         let bytes = if payload.len() > MAX_FRAME {
             let why = format!("chat event of {} bytes exceeds the {MAX_FRAME}-byte frame limit", payload.len());
             if matches!(&ev.body, Body::User { .. } | Body::Choice { .. }) {
-                bail!("{oid} chat: {why}");
+                return Err(Error::msg(format!("{oid} chat: {why}")));
             }
             eprintln!("{oid} chat: {why}");
             ev.body = error(&why, self.a);
@@ -429,7 +435,7 @@ impl Chat {
             // New, or cut inside its magic by a crash: nothing recorded yet.
             std::fs::write(&path, log::MAGIC).with_context(|| format!("starting {}", path.display()))?;
         }
-        let l = log::read(&bytes, a).map_err(|e| err!("{}: {e}", path.display()))?;
+        let l = log::read(&bytes, a).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
         let file = std::fs::OpenOptions::new().append(true).open(&path)?;
         if let Some((at, len)) = l.torn {
             let end = u64::try_from(l.end).with_context(|| format!("invalid log offset {} in {}", l.end, path.display()))?;
@@ -521,7 +527,9 @@ impl Chat {
     ) -> err::Result<Vec<String>> {
         let oid = &self.oid;
         let (model, effort) = (model.filter(|m| !m.is_empty()), effort.filter(|e| !e.is_empty()));
-        ensure!(model.is_some() || effort.is_some(), "set_model for chat {oid} names neither a model nor an effort");
+        if model.is_none() && effort.is_none() {
+            return Err(Error::msg(format!("set_model for chat {oid} names neither a model nor an effort")));
+        }
         let lines = {
             let mut guard = self.store.lock();
             let st = &mut *guard;
@@ -535,25 +543,25 @@ impl Chat {
                 t.models.as_slice()
             };
             if listed.is_empty() {
-                bail!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts");
+                return Err(Error::msg(format!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts")));
             }
             let ids = || listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ");
             let target = match model {
-                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| err!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids()))?),
+                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| Error::msg(format!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids())))?),
                 None => [t.chosen_model.as_str(), t.model.as_str()].into_iter().find_map(|m| listed.iter().find(|c| c.is(m))),
             };
             if let Some(e) = effort {
                 let Some(target) = target else {
-                    bail!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids());
+                    return Err(Error::msg(format!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids())));
                 };
                 if !target.efforts.iter().any(|x| x == e) {
                     let takes = if target.efforts.is_empty() { "takes no effort".to_owned() } else { format!("takes {}", target.efforts.join(", ")) };
-                    bail!("chat {oid}'s model {} {takes}, not {e:?}", target.id);
+                    return Err(Error::msg(format!("chat {oid}'s model {} {takes}, not {e:?}", target.id)));
                 }
             }
             let choice = Body::Choice { model: proto::opt_text(model, self.a), effort: proto::opt_text(effort, self.a) };
             let event = st.prepare(oid, choice)?;
-            let lines = if live { st.adapter.choose(model, effort).map_err(|why| err!("chat {oid}: {why}"))? } else { Vec::new() };
+            let lines = if live { st.adapter.choose(model, effort).map_err(|why| Error::msg(format!("chat {oid}: {why}")))? } else { Vec::new() };
             self.record_locked(st, event, tx);
             lines
         };
@@ -609,7 +617,7 @@ impl Chat {
     pub fn user_lines(&self, text: &str, images: &[String], tx: &broadcast::Sender<Ev>) -> err::Result<Vec<String>> {
         // Admission, recording and enqueueing must agree even with concurrent senders.
         let mut st = self.store.lock();
-        st.adapter.check_turn(text, images).map_err(|why| err!("chat {}: {why}, message not sent", self.oid))?;
+        st.adapter.check_turn(text, images).map_err(|why| Error::msg(format!("chat {}: {why}, message not sent", self.oid)))?;
         let user = Body::User { text: proto::text(text, self.a), images: proto::texts(images, self.a) };
         let user = st.prepare(&self.oid, user)?;
         let busy = st.prepare(&self.oid, Body::Busy { busy: true })?;

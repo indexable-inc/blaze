@@ -9,7 +9,7 @@
 //! compacted: `messages`, and `chat` (a chat session's event log, which stays one file of CBOR frames for good; chat/mod.rs).
 //! The raw files stay the source of the bytes; meta.json stays authoritative for a live run.
 //! Readers (the REPL's `sql`) attach this file read-only. Write failures are logged, never fatal.
-use crate::err::{Result, bail};
+use crate::err::{Error, Result};
 use crate::json::{self, J};
 use crate::paths;
 use crate::proto::{self, H, List, SessionInfo, Value};
@@ -269,7 +269,7 @@ pub fn check_name(name: &str) -> Result<()> {
         .query_row("select id from objects where name = ?1 and status = 'running'", [name], |r| r.get::<_, String>(0))
         .optional()?;
     if let Some(h) = holder {
-        bail!("name {name:?} is taken by running object {h}");
+        return Err(Error::msg(format!("name {name:?} is taken by running object {h}")));
     }
     Ok(())
 }

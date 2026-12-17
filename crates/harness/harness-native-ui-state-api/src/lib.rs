@@ -42,7 +42,7 @@ hyperion_api_layouts::api_layouts! {
 pub fn register(world: &World) {
     world.component::<Set>().writable();
     world.component::<Repeat>().writable();
-    world.component::<On>().add_trait::<flecs::Exclusive>().writable();
-    world.component::<Selected>().add_trait::<flecs::Exclusive>().writable();
-    world.component::<Open>().add_trait::<flecs::Exclusive>().writable();
+    world.component::<On>().add_trait(flecs::TraitKind::Exclusive).writable();
+    world.component::<Selected>().add_trait(flecs::TraitKind::Exclusive).writable();
+    world.component::<Open>().add_trait(flecs::TraitKind::Exclusive).writable();
 }

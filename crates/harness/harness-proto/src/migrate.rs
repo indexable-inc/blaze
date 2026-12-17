@@ -148,69 +148,23 @@ fn dropped<A: Allocator>(n: usize, len: usize, cause: Option<blaze_json::Error>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::{TestHeap, heap};
-    use blaze_own::{BTreeMap, DropWith, cap, replace_linear};
+    use blaze_own::BTreeMap;
+    use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;
-
-    /// Each branch owns its copy, including when the oracle stops at the first failure.
-    struct Snapshot<T>(cap::Vec<T>);
-
-    impl<T> Snapshot<T> {
-        fn new() -> Self {
-            Self(cap::Vec::new())
-        }
-
-        fn from_slice(items: &[T]) -> Self
-        where
-            T: Clone,
-        {
-            with alloc = heap().alloc() { Self(cap::Vec::from_slice(items)) }
-        }
-
-        fn push(&mut self, value: T) {
-            with alloc = heap().alloc() { self.0.push(value) }
-        }
-    }
-
-    impl<T: Clone> Clone for Snapshot<T> {
-        fn clone(&self) -> Self {
-            Self::from_slice(self)
-        }
-    }
-
-    impl<T> Drop for Snapshot<T> {
-        fn drop(&mut self) {
-            replace_linear(&mut self.0, cap::Vec::new()).drop_with(heap().alloc());
-        }
-    }
-
-    impl<T> core::ops::Deref for Snapshot<T> {
-        type Target = [T];
-
-        fn deref(&self) -> &[T] {
-            self.0.as_slice()
-        }
-    }
-
-    impl<T> core::ops::DerefMut for Snapshot<T> {
-        fn deref_mut(&mut self) -> &mut [T] {
-            self.0.as_mut_slice()
-        }
-    }
 
     /// A file: what it holds now, and what of that the disk has (an fsync makes them equal).
     #[derive(Clone)]
     struct File {
-        data: Snapshot<u8>,
-        synced: Snapshot<u8>,
+        data: OwnedVec<u8, TestHeap>,
+        synced: OwnedVec<u8, TestHeap>,
     }
 
     /// The chat's directory on a disk that can lose power: its names now and as last synced, the files they name,
     /// and the index's mark (SQLite: durable when written).
     #[derive(Clone)]
     struct Disk {
-        files: Snapshot<File>,
+        files: OwnedVec<File, TestHeap>,
         names: BTreeMap<&'static str, usize, TestHeap>,
         synced_names: BTreeMap<&'static str, usize, TestHeap>,
         marked: bool,
@@ -220,8 +174,8 @@ mod tests {
         fn new(chat: &[u8]) -> Self {
             let mut names = BTreeMap::new_in(H);
             names.insert("chat", 0);
-            let mut files = Snapshot::new();
-            files.push(File { data: Snapshot::from_slice(chat), synced: Snapshot::from_slice(chat) });
+            let mut files = OwnedVec::new_in(H);
+            files.push(File { data: OwnedVec::from_slice_in(chat, H), synced: OwnedVec::from_slice_in(chat, H) });
             Self { files, synced_names: names.clone(), names, marked: false }
         }
 
@@ -232,7 +186,7 @@ mod tests {
         fn step(&mut self, s: &Step<TestHeap>) {
             match s {
                 Step::WriteTmp(b) => {
-                    self.files.push(File { data: Snapshot::from_slice(b), synced: Snapshot::new() });
+                    self.files.push(File { data: OwnedVec::from_slice_in(b, H), synced: OwnedVec::new_in(H) });
                     self.names.insert(TMP, self.files.len() - 1);
                 }
                 Step::SyncTmp => {
@@ -250,11 +204,11 @@ mod tests {
 
         /// Every state a power loss now can leave: the directory as synced or as it is (a rename may reach the disk
         /// before its fsync, and before the data it names), and each named file's unsynced bytes lost, torn or kept.
-        fn crashes(&self) -> Snapshot<Disk> {
-            let mut out = Snapshot::new();
+        fn crashes(&self) -> OwnedVec<Disk, TestHeap> {
+            let mut out = OwnedVec::new_in(H);
             for names in [&self.synced_names, &self.names] {
                 // Synced files already have their only possible contents in the clone.
-                let mut choices = Snapshot::new();
+                let mut choices = OwnedVec::new_in(H);
                 for &i in names.values() {
                     let f = &self.files[i];
                     if f.data[..] != f.synced[..] {
@@ -265,7 +219,7 @@ mod tests {
                 loop {
                     let mut d = self.clone();
                     for &(i, outcomes, pick) in choices.iter() {
-                        let kept = Snapshot::from_slice(outcomes[pick]);
+                        let kept = OwnedVec::from_slice_in(outcomes[pick], H);
                         d.files[i] = File { data: kept.clone(), synced: kept };
                     }
                     d.names = names.clone();
@@ -281,7 +235,7 @@ mod tests {
     }
 
     /// Two turns' events, a REPL cell's detail with steps, and a torn last line.
-    fn old_log() -> Snapshot<u8> {
+    fn old_log() -> OwnedVec<u8, TestHeap> {
         let lines: [&str; 11] = [
             r#"{"ev":"session","agent":"claude","model":"opus","session_id":"9f2c","ts":1}"#,
             r#"{"ev":"user","text":"count the files","ts":2}"#,
@@ -295,20 +249,20 @@ mod tests {
             r#"{"ev":"busy","busy":false,"ts":10}"#,
             r#"{"ev":"block","block":"m2:0","kind":"te"#,
         ];
-        let mut out = Snapshot::new();
+        let mut out = OwnedVec::new_in(H);
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 out.push(b'\n');
             }
-            with alloc = heap().alloc() { out.0.extend_from_slice(line.as_bytes()) }
+            out.extend_from_slice(line.as_bytes());
         }
         out
     }
 
     /// The oracle: what the old log's events are, each once and in order, and its one torn line reported.
-    fn expected() -> Snapshot<Event<TestHeap>> {
+    fn expected() -> OwnedVec<Event<TestHeap>, TestHeap> {
         let log = old_log();
-        let mut evs = Snapshot::new();
+        let mut evs = OwnedVec::new_in(H);
         let mut lines = log.split(|&b| b == b'\n');
         let last = lines.next_back().unwrap();
         for line in lines {
@@ -356,7 +310,7 @@ mod tests {
 
     /// Run `plan` on `d` to the end, crashing after `crash` of its steps when asked: the states a crash leaves, or the
     /// finished disk.
-    fn run(d: &Disk, plant: Plant, crash: Option<usize>) -> Result<Snapshot<Disk>, Why> {
+    fn run(d: &Disk, plant: Plant, crash: Option<usize>) -> Result<OwnedVec<Disk, TestHeap>, Why> {
         let steps = plan_planted(d.marked, d.chat(), plant, H).map_err(|e| text_in(H, |o| o.show(&e)))?;
         let mut d = d.clone();
         for (i, s) in steps.iter().enumerate() {
@@ -368,7 +322,7 @@ mod tests {
         if crash == Some(steps.len()) {
             return Ok(d.crashes());
         }
-        let mut done = Snapshot::new();
+        let mut done = OwnedVec::new_in(H);
         done.push(d);
         Ok(done)
     }
@@ -407,7 +361,7 @@ mod tests {
                             return Some(at(crash, Some(crash2), &e));
                         }
                         let done = match run(c2, plant, None) {
-                            Ok(mut v) => v.0.pop().expect("one completed disk"),
+                            Ok(v) => v.into_iter().next().expect("one completed disk"),
                             Err(e) => return Some(at(crash, Some(crash2), &e)),
                         };
                         let whole = match done.chat() {

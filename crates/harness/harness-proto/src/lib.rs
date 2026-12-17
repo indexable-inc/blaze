@@ -128,22 +128,32 @@ impl<T, A: Allocator> OwnedVec<T, A> {
     pub fn clear(&mut self) {
         self.values.clear();
     }
+}
 
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> OwnedVec<T::In, B>
-    where
-        T: CloneIn<B>,
-    {
-        let mut copy = OwnedVec::with_capacity_in(self.len(), alloc.clone());
-        copy.extend(self.iter().map(|item| item.clone_in(alloc.clone())));
-        copy
+impl<T: CloneIn<B>, A: Allocator, B: Allocator + Clone> CloneIn<B> for OwnedVec<T, A> {
+    type In = OwnedVec<T::In, B>;
+
+    fn try_clone_in(&self, alloc: B) -> Result<Self::In, AllocFailure> {
+        let mut copy = OwnedVec::try_with_capacity_in(self.len(), alloc.clone())?;
+        for item in self {
+            let cloned = item.try_clone_in(alloc.clone())?;
+            copy.try_push(cloned).map_err(|refused| refused.why)?;
+        }
+        Ok(copy)
     }
 }
 
 impl<T: Clone, A: Allocator> OwnedVec<T, A> {
+    pub fn try_from_slice_in(values: &[T], alloc: A) -> Result<Self, AllocFailure> {
+        let storage = Erased::new(&alloc);
+        let values = with alloc = storage.handle() { cap::Vec::try_from_slice(values) }?;
+        Ok(Self { values, alloc })
+    }
+
     pub fn from_slice_in(values: &[T], alloc: A) -> Self {
-        let mut copy = Self::with_capacity_in(values.len(), alloc);
-        copy.extend_from_slice(values);
-        copy
+        let storage = Erased::new(&alloc);
+        let values = with alloc = storage.handle() { cap::Vec::from_slice(values) };
+        Self { values, alloc }
     }
 
     pub fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), AllocFailure> {
@@ -247,10 +257,11 @@ impl<A: Allocator + Clone, B: Allocator, T: ToValue<A>> ToValue<A> for OwnedVec<
 
 impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for OwnedVec<T, A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
-        let mut out = Self::with_capacity_in(c.list()?.len().min(wire::INITIAL_ENTRIES), c.alloc().clone());
+        let capacity = c.list()?.len().min(wire::INITIAL_ENTRIES);
+        let mut out = Self::try_with_capacity_in(capacity, c.alloc().clone())
+            .map_err(|error| c.invalid("protocol list", &error))?;
         c.each(|item| {
-            out.push(item.get()?);
-            Ok::<(), ShapeError<A>>(())
+            out.try_push(item.get()?).map_err(|refused| item.invalid("protocol list entry", &refused.why))
         })?;
         Ok(out)
     }
@@ -259,7 +270,8 @@ impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for OwnedVec<T, A> {
 #[cfg(test)]
 mod owned_tests {
     use super::OwnedVec;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
+    use blaze_own::{CloneIn, String};
     use core::cell::Cell;
 
     #[test]
@@ -280,6 +292,23 @@ mod owned_tests {
         assert_eq!(drops.get(), 2);
         drop(first);
         assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn nested_clone_refusal_releases_the_prefix() {
+        let source = OwnedVec::from_slice_in(
+            &[String::from_str_in("first", TestHeap), String::from_str_in("second", TestHeap)],
+            TestHeap,
+        );
+        let counting = Counting::new(TestHeap);
+        // The list and its first string succeed. The second string is refused.
+        let failing = FailAt::at(&counting, 2);
+        assert!(source.try_clone_in(&failing).is_err());
+        counting.assert_empty();
+        let retry = source.try_clone_in(&failing).unwrap();
+        assert!(retry.iter().map(String::as_str).eq(["first", "second"]));
+        drop(retry);
+        counting.assert_empty();
     }
 
     #[test]

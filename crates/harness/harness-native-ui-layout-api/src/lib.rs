@@ -729,7 +729,7 @@ pub fn register(world: &World) {
     world.component::<SafeAreaInset>().writable();
     world.component::<SafeAreaPadding>().writable();
     world.component::<ViewThatFits>().writable().aliased();
-    world.component::<AnchoredTo>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
+    world.component::<AnchoredTo>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
 }
 
 #[cfg(test)]

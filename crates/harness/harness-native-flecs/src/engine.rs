@@ -83,6 +83,8 @@ pub(crate) struct CompEntry {
     pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
     pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>) -> Result<EcsCompId, EcsError>,
     pub(crate) get_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity) -> *mut u8,
+    #[cfg(feature = "json")]
+    pub(crate) patch_json: crate::reflect::PatchJson,
     pub(crate) ensure_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) get_inherited_ptr: fn(&blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) has_comp: fn(&blaze_ecs::World<'static>, EcsEntity) -> bool,
@@ -330,7 +332,7 @@ pub(crate) struct WorldCore {
     pub(crate) observers: Vec<ObserverEntry>,
     pub(crate) observer_depth: u32,
     pub(crate) pending_observers: VecDeque<PendingObserver>,
-    pub(crate) pending_pair_removals: Vec<(RemovePairData, EcsEntity, EcsEntity)>,
+    pub(crate) pending_pair_removals: Vec<(usize, RemovePairData, EcsEntity, EcsEntity)>,
     pending_despawns: HashMap<EcsEntity, EcsEntity>,
     pub(crate) active_borrows: Vec<(TypeId, bool)>,
 }
@@ -662,6 +664,8 @@ impl WorldCore {
             mark_sparse: comp_mark_sparse::<T>,
             mark_toggleable: comp_mark_toggleable::<T>,
             get_mut_ptr: comp_get_mut_ptr::<T>,
+            #[cfg(feature = "json")]
+            patch_json: crate::reflect::patch_json::<T>,
             ensure_mut_ptr: comp_ensure_mut_ptr::<T>,
             get_inherited_ptr: comp_get_inherited_ptr::<T>,
             has_comp: comp_has::<T>,
@@ -748,15 +752,24 @@ impl WorldCore {
                 record_error(-1, &format!("{e}"));
                 return;
             }
-            if let Err(e) = core_mut.ecs_mut().add_pair(entity, rel_entity, target) {
-                record_error(-1, &format!("{e}"));
-                return;
-            }
         }
-        let list = core_mut.data_pairs.entry(entity).or_default();
+        core_mut.attach_data_pair(entity, idx, rel_entity, target);
+    }
+
+    // set_pair already stored or queued the data. Retain its cleanup record
+    // even if adding the separate harness relationship is refused.
+    fn attach_data_pair(&mut self, entity: EcsEntity, idx: usize, relation: EcsEntity, target: EcsEntity) -> bool {
+        let list = self.data_pairs.entry(entity).or_default();
         if !list.contains(&(idx, target)) {
             list.push((idx, target));
         }
+        let alloc = self.alloc;
+        let attached = with alloc = alloc { self.ecs_mut().add_pair(entity, relation, target) };
+        if let Err(error) = attached {
+            record_error(-1, &format!("attach data pair: {error}"));
+            return false;
+        }
+        true
     }
 
     pub(crate) fn get_component_pair<T: ComponentId>(&self, entity: EcsEntity, target: EcsEntity) -> Option<&T> {
@@ -1035,16 +1048,10 @@ impl WorldCore {
                 let rel_entity = entry.entity;
                 let clone_pair = entry.clone_pair_to;
                 let alloc = core_mut.alloc;
-                if clone_pair(core_mut.ecs_mut(), src, dst, target, alloc) {
-                    // set_pair already stored or queued the data. Keep it tracked
-                    // even if attaching the harness relation fails.
-                    core_mut.data_pairs.entry(dst).or_default().push((idx, target));
-                    with alloc = alloc {
-                        if let Err(error) = core_mut.ecs_mut().add_pair(dst, rel_entity, target) {
-                            record_error(-1, &format!("instantiate prefab pair: {error}"));
-                            return;
-                        }
-                    }
+                if clone_pair(core_mut.ecs_mut(), src, dst, target, alloc)
+                    && !core_mut.attach_data_pair(dst, idx, rel_entity, target)
+                {
+                    return;
                 }
             }
         }
@@ -1170,13 +1177,29 @@ impl WorldCore {
                         return;
                     }
                     let wc = core.ecs().wildcard();
-                    if target == wc {
+                    let mut targets = if target == wc {
                         core.targets_of(entity, rel)
                     } else if core.ecs().has_pair(entity, rel, target).unwrap_or(false) {
                         vec![target]
                     } else {
                         Vec::new()
+                    };
+                    // A refused attachment can leave typed data without the
+                    // harness relation. Both exact and wildcard removals must
+                    // still retire those values.
+                    if let (Some(&idx), Some(pairs)) = (core.comps_by_entity.get(&rel), core.data_pairs.get(&entity)) {
+                        if target == wc {
+                            let attached: HashSet<_> = targets.iter().copied().collect();
+                            for &(component, t) in pairs {
+                                if component == idx && !attached.contains(&t) {
+                                    targets.push(t);
+                                }
+                            }
+                        } else if targets.is_empty() && pairs.contains(&(idx, target)) {
+                            targets.push(target);
+                        }
                     }
+                    targets
                 };
                 for t in targets_to_remove {
                     Self::fire_observers(ptr, entity, Event::OnRemove, ResolvedId::Pair(rel, t), Some(t));
@@ -1201,10 +1224,10 @@ impl WorldCore {
                         // Unlike remove_pair, remove_pair_data bypasses ECS deferral.
                         let Some(entry) = core_mut.comps.get(idx) else { return };
                         let remove_dp = entry.remove_pair_data;
-                        if core_mut.can_borrow(idx, true) {
+                        if !core_mut.ecs().is_deferred() && core_mut.can_borrow(idx, true) {
                             remove_dp(core_mut.ecs_mut(), entity, t, alloc);
                         } else {
-                            core_mut.pending_pair_removals.push((remove_dp, entity, t));
+                            core_mut.pending_pair_removals.push((idx, remove_dp, entity, t));
                         }
                         if let Some(list) = core_mut.data_pairs.get_mut(&entity) {
                             list.retain(|&(ci, ct)| !(ci == idx && ct == t));

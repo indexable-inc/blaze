@@ -199,7 +199,7 @@ pub(super) fn emit(di: &DeriveInput, file: &str, enum_tags: Vec<(String, T2)>) -
         return Ok(submit);
     }
     let fix = format!(
-        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (harness_native_flecs::migration!), then run `uv run tools/layouts.py` to update layouts.lock",
+        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (submit harness_native_flecs::migrate::Migration with inventory::submit!), then run `uv run tools/layouts.py` to update layouts.lock",
         u64::from(version) + 1,
         u64::from(version) + 1
     );

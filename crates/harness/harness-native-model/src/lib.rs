@@ -29,6 +29,7 @@
 //!
 //! Apple only, as harness-vt (its terminals) is: off Apple targets the crate is empty.
 #![cfg(target_vendor = "apple")]
+#![feature(allocator_api)]
 pub use harness_chat as chat;
 
 use core::cell::RefCell;
@@ -516,7 +517,7 @@ pub enum RowsError {
 
 impl blaze_text::Show for RowsError {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
-        use blaze_text::Writes;
+        use blaze_text::{PutDisplay, Writes};
         let answer = match self {
             Self::NotAList { answer } | Self::Storage { answer, .. } => answer,
         };
@@ -529,7 +530,7 @@ impl blaze_text::Show for RowsError {
         out.str("harness-native-model: the daemon's ").str(answer);
         match self {
             Self::NotAList { .. } => { out.str(" answer's records are not a list"); }
-            Self::Storage { cause, .. } => { out.str(&format!(" answer could not be stored: {cause}")); }
+            Self::Storage { cause, .. } => { out.str(" answer could not be stored: ").put_display(cause); }
         }
     }
 }
@@ -677,11 +678,11 @@ pub enum LinkState {
 pub fn register(world: &World) {
     world.component::<Device>().writable();
     world.component::<LinkError>().writable();
-    world.component::<Link>().add_trait::<flecs::Exclusive>();
+    world.component::<Link>().add_trait(flecs::TraitKind::Exclusive);
     for_tags(world);
     world.component::<Object>().writable();
-    world.component::<Kind>().add_trait::<flecs::Exclusive>();
-    world.component::<Status>().add_trait::<flecs::Exclusive>();
+    world.component::<Kind>().add_trait(flecs::TraitKind::Exclusive);
+    world.component::<Status>().add_trait(flecs::TraitKind::Exclusive);
     world.component::<Name>().writable();
     world.component::<Title>().writable();
     world.component::<Cwd>().writable();
@@ -709,8 +710,8 @@ pub fn register(world: &World) {
     world.set(ArchiveAfter::DEFAULT);
     world.set(Linger::DEFAULT);
     world.set(History::default());
-    world.component::<Selected>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
-    world.component::<Shows>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Selected>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Shows>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
     world.component::<Term>().writable();
     world.component::<Inbox>().writable();
     world.set(Inbox::default());
@@ -820,7 +821,7 @@ fn install_with(
         let flush = |data: &mut Option<(u64, Vec<u8>)>, idx: &mut Index, inbox: &mut Inbox| {
             if let Some((id, bytes)) = data.take() {
                 inbox.applied = inbox.applied.wrapping_add(1);
-                apply(w, dev, idx, &parsers, Mail::Plain(Msg::Data { id, bytes }));
+                apply_plain(w, dev, idx, &parsers, Msg::Data { id, bytes });
             }
         };
         for msg in mail.take() {
@@ -835,15 +836,14 @@ fn install_with(
                 continue;
             }
             let mail = bridge::mail_of(msg, idx.alloc);
+            let mut list_fingerprint = None;
             match &mail {
                 Mail::List(s) => {
                     let f = fingerprint(s, LIST_KEYS, &[]);
                     if last_list == Some(f) {
                         continue;
                     }
-                    last_list = Some(f);
-                    // Runs hang under sessions: a changed list reconciles the next runs answer too.
-                    last_runs = None;
+                    list_fingerprint = Some(f);
                 }
                 Mail::Runs(r) => {
                     let f = fingerprint(r, RUN_KEYS, STAGE_KEYS);
@@ -858,8 +858,16 @@ fn install_with(
                 | Mail::RunsPage { .. } | Mail::RunsFound(_) => {}
             }
             flush(&mut data, &mut idx, inbox);
+            if let Err(cause) = apply(w, dev, &mut idx, &parsers, mail) {
+                eprintln!("harness-native-model: could not apply session list: {cause}");
+                continue;
+            }
             inbox.applied = inbox.applied.wrapping_add(1);
-            apply(w, dev, &mut idx, &parsers, mail);
+            if let Some(f) = list_fingerprint {
+                last_list = Some(f);
+                // Runs hang under sessions: a changed list reconciles the next runs answer too.
+                last_runs = None;
+            }
         }
         flush(&mut data, &mut idx, inbox);
     });
@@ -1000,11 +1008,11 @@ fn refuse_term(e: EntityView<'_>) {
     e.set(LinkError { text: "the heap refused this object's terminal parser; its output is not shown".into() });
 }
 
-fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), mail: Mail) {
+fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, parsers: &(Terms, Terms, Chats), mail: Mail) -> Result<(), AllocFailure> {
     let alloc = idx.alloc;
-    let msg = match mail {
-        Mail::Plain(msg) => msg,
-        Mail::List(sessions) => return reconcile(w, dev, &mut idx.sessions, &sessions, alloc),
+    match mail {
+        Mail::Plain(msg) => apply_plain(w, dev, idx, parsers, msg),
+        Mail::List(sessions) => reconcile(w, dev, &mut idx.sessions, &sessions, alloc)?,
         Mail::Runs(runs) => {
             // Polls can move the initial cursor but must never overwrite an older page or a pending retry.
             let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
@@ -1014,7 +1022,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
                     w.set(History(next));
                 }
             }
-            return reconcile_runs(w, dev, idx, &runs, false);
+            reconcile_runs(w, dev, idx, &runs, false);
         }
         Mail::RunsPage { runs, full } => {
             reconcile_runs(w, dev, idx, &runs, true);
@@ -1022,10 +1030,14 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
                 Some(n) if full && n > 1 => Paging::Ready(n),
                 Some(_) | None => Paging::Exhausted,
             }));
-            return;
         }
-        Mail::RunsFound(runs) => return reconcile_runs(w, dev, idx, &runs, true),
-    };
+        Mail::RunsFound(runs) => reconcile_runs(w, dev, idx, &runs, true),
+    }
+    Ok(())
+}
+
+fn apply_plain(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), msg: Msg) {
+    let alloc = idx.alloc;
     let by_id = &mut idx.sessions;
     match msg {
         Msg::RunsPageFailed { before } => {
@@ -1321,12 +1333,30 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
 
 /// Bring the objects in line with the daemon's list: new sessions made, gone ones deleted, each one's components and
 /// relations written only where they changed.
-fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Record], alloc: Alloc<'static>) {
+fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Record], alloc: Alloc<'static>) -> Result<(), AllocFailure> {
+    // Stage fallible work before changing the world. Dropping the scratch also
+    // drops every name guard if a later name or reservation is refused.
     let mut seen: IdSet<u64> = id_set(alloc);
-    // Two passes: every object exists before any parent is pointed at.
+    seen.try_reserve(sessions.len())?;
+    let mut prepared = Scratch::empty(alloc);
+    let mut additional = 0;
     for s in sessions {
         let Some(id) = uint(s, "id") else { continue };
-        seen.insert(id);
+        if seen.insert(id) && !by_id.contains_key(&id) {
+            additional += 1;
+        }
+        let name = with alloc = alloc { session_name(s) }?;
+        prepared.try_push((id, s, LinearGuard::new(name, |s| s.drop_with(alloc))))?;
+    }
+    let mut gone = Scratch::empty(alloc);
+    for id in by_id.keys() {
+        if !seen.contains(id) {
+            gone.try_push(*id)?;
+        }
+    }
+    by_id.try_reserve(additional)?;
+    // Two passes: every object exists before any parent is pointed at.
+    for &(id, s, ref name) in prepared.as_slice() {
         let e = match by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) {
             Some(e) => e,
             None => {
@@ -1353,16 +1383,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
         if let Some(code) = int(s, "exit") {
             set_code(e, Some(code));
         }
-        let name = with alloc = alloc { session_name(s) };
-        match name {
-            Ok(name) => {
-                let name = LinearGuard::new(name, |s| s.drop_with(alloc));
-                set_name(e, name.as_str());
-            }
-            Err(cause) => {
-                e.set(LinkError { text: format!("session name: {cause}").as_str().into() });
-            }
-        }
+        set_name(e, name.as_str());
         let title = text(s, "title").unwrap_or("");
         if e.try_cloned::<&Title>().map_or(true, |n| n.s.as_str() != title) {
             e.set(Title { s: title.into() });
@@ -1419,26 +1440,18 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             e.child_of(parent);
         }
     }
-    let mut gone = Scratch::new(0, alloc);
-    for id in by_id.keys() {
-        if !seen.contains(id) {
-            gone.push(*id);
-        }
-    }
     for &id in gone.sorted() {
         if let Some(e) = by_id.remove(&id) {
             let e = w.entity_from_id(e);
             if e.is_alive() {
                 // Its children go back to the device rather than with it.
-                let mut kids = Scratch::new(0, alloc);
-                e.each_child(|c| kids.push(*c.id()));
-                for &k in kids.as_slice() {
-                    w.entity_from_id(k).child_of(dev);
-                }
+                // each_child snapshots the IDs before invoking the callback.
+                e.each_child(|c| { c.child_of(dev); });
                 e.destruct();
             }
         }
     }
+    Ok(())
 }
 
 /// What a chat nothing was asked in yet is called: such a chat is no row in the sidebar (only the one in front shows).

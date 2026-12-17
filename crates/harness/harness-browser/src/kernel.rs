@@ -17,10 +17,9 @@ use blaze_own::Arc;
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::{KernelDown, KernelUp, SOCK};
 use harness_proto::frame::FrameError;
-use harness_proto::{SCHEMA, cbor, frame};
+use harness_proto::{OwnedVec, SCHEMA, cbor, frame};
 
 use crate::cdp_ids::ClientId;
-use harness_proto::OwnedVec;
 use crate::extensions::Lossy;
 use crate::host::{Al, Cmd, Poster, Text};
 
@@ -379,7 +378,10 @@ impl Frames {
                 return if self.buf.is_empty() { Ok(None) } else { Err(KernelError::MidFrame { conn, have: self.buf.len() }) };
             }
             let bytes = chunk.get(..n).ok_or(KernelError::Read { conn, error: std::io::ErrorKind::InvalidData.into() })?;
-            self.buf.extend_from_slice(bytes);
+            self.buf.try_extend_from_slice(bytes).map_err(|error| KernelError::Frame {
+                conn,
+                error: FrameError::Allocation(error),
+            })?;
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Geometry and draw order shared by layout, drawing and hit testing. Component names stay stable across the host and module images.
-use blaze_own::{Alloc, cap::Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use harness_native_flecs::prelude::*;
 
 /// Round a computed coordinate to binary32, preserving signed zero and overflow.
@@ -214,17 +214,17 @@ hyperion_api_layouts::api_layouts! {
 /// order (entity id), which is the order a script declares them in.
 #[must_use]
 pub fn children_in<'a>(e: EntityView<'a>) -> CapVec<EntityView<'a>> using alloc: Alloc<'_> {
-    let mut kids = CapVec::new();
+    let mut kids = LinearGuard::new(CapVec::new(), |v: CapVec<EntityView<'a>>| v.drop_with(alloc));
     e.each_child(|c| {
         if c.has(Node::id()) {
-            kids.push(c);
+            with alloc = alloc { kids.push(c); }
         }
     });
     if !e.has(flecs::OrderedChildren::ID) {
         // Entity ids are unique, so the unstable sort gives the stable one's order.
         kids.sort_unstable_by_key(|c| *c.id());
     }
-    kids
+    LinearGuard::dismiss(kids)
 }
 
 /// [`children_in`] into Rust's `Vec`, kept until its callers (harness-native-ui-draw, harness-native-ui-view) hand an

@@ -605,14 +605,19 @@ fn pcm(s: f32) -> [u8; 2] {
 }
 
 /// `frames` as 16-bit stereo PCM WAV bytes, in `alloc`.
-#[must_use]
-pub fn wav_in(sr: u32, frames: &[[f32; 2]]) -> blaze_own::cap::Vec<u8> using alloc: blaze_own::Alloc<'_> {
-    let mut b = blaze_own::cap::Vec::with_capacity(44 + frames.len().min(MAX_MIX_FRAMES) * 4);
-    b.extend_from_slice(&wav_header(sr, frames));
+///
+/// # Errors
+/// Returns the allocation failure if the header and samples do not fit.
+pub fn wav_in(sr: u32, frames: &[[f32; 2]]) -> Result<blaze_own::cap::Vec<u8>, blaze_own::AllocFailure>
+using alloc: blaze_own::Alloc<'_> {
+    let capacity = 44usize.saturating_add(frames.len().min(MAX_WAV_FRAMES) * 4);
+    let bytes = blaze_own::cap::Vec::try_with_capacity(capacity)?;
+    let mut b = blaze_own::LinearGuard::new(bytes, |v| blaze_own::DropWith::drop_with(v, alloc));
+    b.try_extend_from_slice(&wav_header(sr, frames))?;
     for &s in frames.iter().take(MAX_WAV_FRAMES).flatten() {
-        b.extend_from_slice(&pcm(s));
+        b.try_extend_from_slice(&pcm(s))?;
     }
-    b
+    Ok(blaze_own::LinearGuard::dismiss(b))
 }
 
 /// Standard-library form for callers without an allocator capability.
@@ -659,7 +664,7 @@ mod wav_tests {
     fn wav_forms_agree() {
         let frames = [[0.5f32, -0.5], [2.0, -2.0]];
         let alloc = blaze_own::testing::heap().alloc();
-        let new = with alloc = alloc { super::wav_in(48_000, &frames) };
+        let new = with alloc = alloc { super::wav_in(48_000, &frames) }.expect("WAV storage");
         let old = super::wav(48_000, &frames);
         let same = new.as_slice() == old.as_slice();
         blaze_own::DropWith::drop_with(new, alloc);

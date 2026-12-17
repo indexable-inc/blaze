@@ -331,7 +331,7 @@ pub enum SourceWhy<A: Allocator> {
     /// A session from outside Harness whose agent has no transcript format here.
     UnknownProvider { agent: String<A> },
     /// The records it holds.
-    Parse(ParseError<A>),
+    Parse { at: Place, why: ParseWhy<A> },
     /// The provider metadata [`read_session`] applies.
     Metadata(MetadataError<A>),
 }
@@ -396,7 +396,7 @@ impl<A: Allocator> Show for SourceError<A> {
             SourceWhy::UnknownProvider { agent } => {
                 _ = out.str("chat source ").str(path).str(": unknown provider ").debug(agent.as_str());
             }
-            SourceWhy::Parse(e) => _ = out.show(e),
+            SourceWhy::Parse { at, why } => why.show_at(path, *at, out),
             SourceWhy::Metadata(e) => _ = out.show(e),
         }
     }
@@ -416,9 +416,16 @@ impl<A: Allocator> core::fmt::Debug for SourceError<A> {
     }
 }
 
+impl<A: Allocator> From<ParseError<A>> for SourceError<A> {
+    fn from(ParseError { path, at, why }: ParseError<A>) -> Self {
+        // Preserve the parser's path even when growing the event list exhausted the grant.
+        Self { path, why: SourceWhy::Parse { at, why } }
+    }
+}
+
 impl<A: Allocator> core::error::Error for SourceError<A> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        if let SourceWhy::Catalogue(error) = &self.why {
+        if let SourceWhy::Catalogue(error) | SourceWhy::Parse { why: ParseWhy::Events(error), .. } = &self.why {
             return Some(error);
         }
         if let SourceWhy::BeforeEpoch(error) = &self.why {
@@ -602,12 +609,12 @@ fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io
         if read > MAX_RECORD {
             return Err(fail(path, SourceWhy::RecordTooLarge { line: n + 1, read, most: MAX_RECORD }, alloc));
         }
-        if !state.json_line(&line, n).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))? {
+        if !state.json_line(&line, n)? {
             break;
         }
         n += 1;
     }
-    state.finish().map_err(|e| fail(path, SourceWhy::Parse(e), alloc))
+    state.finish().map_err(SourceError::from)
 }
 
 fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::Read, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
@@ -621,7 +628,7 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => magic = [0; MAGIC.len()],
         Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(0), os: Os::of(&e) }, alloc)),
     }
-    state.harness_header(&magic).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
+    state.harness_header(&magic)?;
     let mut at = u64::try_from(MAGIC.len()).unwrap_or(u64::MAX);
     let erased = Erased::new(alloc);
     let mut payload = Scratch::new(erased.handle()); // one CBOR frame, reused and bounded by frame::MAX_FRAME
@@ -633,7 +640,7 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        let (ty, len) = state.harness_head(&head, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
+        let (ty, len) = state.harness_head(&head, at)?;
         let frame_len = u64::try_from(head.len().saturating_add(len)).unwrap_or(u64::MAX);
         let next = at.saturating_add(frame_len);
         if next > MAX_SOURCE {
@@ -645,10 +652,10 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        state.harness_event(ty, &payload, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
+        state.harness_event(ty, &payload, at)?;
         at = next;
     }
-    state.finish().map_err(|e| fail(path, SourceWhy::Parse(e), alloc))
+    state.finish().map_err(SourceError::from)
 }
 
 /// Read a chat the index found, with its provider's current metadata. `roots` are the places the index was refreshed

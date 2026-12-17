@@ -6,7 +6,7 @@
 //! One start at a time: a request that comes while another starts the host waits behind it and shares its outcome (the
 //! host it started, or the error it got), instead of starting a second one.
 use crate::daemon::WatchedChild;
-use crate::err::{Context, Error, Result, bail, err};
+use crate::err::{Context, Error, Result};
 use crate::paths;
 use crate::proto::{H, Reply, Str};
 use crate::sync::Mutex;
@@ -68,12 +68,12 @@ pub fn request(a: H) -> Result<Reply> {
                     eprintln!("harness browser: the host (pid {}) {status} since it last answered; starting it again", h.pid);
                     st.host = None;
                 }
-                Err(e) => bail!("harness browser: checking whether the host (pid {}) still runs: {e}", h.pid),
+                Err(e) => return Err(Error::msg(format!("harness browser: checking whether the host (pid {}) still runs: {e}", h.pid))),
             }
         }
         if let Some((n, error)) = &st.failed {
             if *n > seen {
-                bail!("{error}");
+                return Err(Error::msg(format!("{error}")));
             }
         }
         st.starts += 1;
@@ -123,7 +123,7 @@ fn reply(pid: u32, a: H) -> Result<Reply> {
     let home = paths::home();
     let dir = harness_proto::browser::dir(host_path(&home), a);
     let dir = core::str::from_utf8(&dir).map_err(|e| {
-        err!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display())
+        Error::msg(format!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display()))
     })?;
     let mut sock = Str::try_with_capacity_in(dir.len() + 1 + harness_proto::browser::SOCK.len(), a)?;
     sock.try_push_str(dir)?;
@@ -139,15 +139,15 @@ fn find_app() -> Result<PathBuf> {
         if p.join(EXE).is_file() {
             return Ok(p);
         }
-        bail!(
+        return Err(Error::msg(format!(
             "harness browser (embedded Chromium): HARNESS_BROWSER_APP is {}, which has no {EXE}; point it at a bundle {BUNDLE} made, or unset it to use the one beside the daemon",
             p.display()
-        );
+        )));
     }
     let exe = std::env::current_exe()
         .and_then(|e| e.canonicalize())
         .context("harness browser (embedded Chromium): the daemon's own path, to find Harness Browser.app beside it")?;
-    let dir = exe.parent().ok_or_else(|| err!("harness browser: the daemon's path {} has no directory", exe.display()))?;
+    let dir = exe.parent().ok_or_else(|| Error::msg(format!("harness browser: the daemon's path {} has no directory", exe.display())))?;
     let mut looked = vec![dir.join(APP)];
     if matches!(dir.file_name().and_then(|n| n.to_str()), Some("deps" | "examples")) {
         if let Some(up) = dir.parent() {
@@ -158,11 +158,11 @@ fn find_app() -> Result<PathBuf> {
         return Ok(found.clone());
     }
     let said: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
-    bail!(
+    Err(Error::msg(format!(
         "harness browser (embedded Chromium) is not built: HARNESS_BROWSER_APP is unset and there is no {APP} at {}; build harness-browser \
          (from the repository root: cargo build --release -p harness-browser) and bundle it with {BUNDLE}",
         said.join(" or ")
-    )
+    )))
 }
 
 /// The browser's state directory, 0700 (README: Processes).
@@ -200,7 +200,7 @@ fn start_host(a: H) -> Result<Host> {
         .with_context(|| format!("harness browser: starting {}", exe.display()))?;
     drop(exec);
     let mut child = WatchedChild(Box::new(child));
-    let stdout = child.0.stdout.take().ok_or_else(|| err!("harness browser: {} has no stdout pipe", exe.display()))?;
+    let stdout = child.0.stdout.take().ok_or_else(|| Error::msg(format!("harness browser: {} has no stdout pipe", exe.display())))?;
     let (tx, rx) = sync_channel(1);
     let child_pid = child.0.id();
     std::thread::Builder::new().name("browser-stdout".into()).spawn(move || {
@@ -213,12 +213,12 @@ fn start_host(a: H) -> Result<Host> {
         }
     })?;
     let why = |what: String| -> Error {
-        err!(
+        Error::msg(format!(
             "harness browser (embedded Chromium) {} {what}; its log is {}{}",
             exe.display(),
             log.display(),
             tail(&err_path, err_from).map(|t| format!(", and its stderr ended:\n{t}")).unwrap_or_default()
-        )
+        ))
     };
     let deadline = Instant::now() + READY_WAIT;
     loop {

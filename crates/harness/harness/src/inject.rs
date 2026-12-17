@@ -8,7 +8,7 @@
 //! press Enter, then keep pressing Enter while the message is still in the box. While it is busy,
 //! Enter queues the message (the box clears), so this also covers sends during a turn.
 use crate::daemon::Session;
-use crate::err::{Result, bail};
+use crate::err::{Error, Result};
 use std::time::{Duration, Instant};
 
 pub fn send(s: &Session, text: &str, submit: bool) -> Result<()> {
@@ -41,7 +41,7 @@ fn cursor_confirm(s: &Session, text: &str) -> Result<()> {
             return Ok(());
         }
         if Instant::now() > deadline {
-            bail!("cursor kept the message in its input box for 60s without submitting it");
+            return Err(Error::msg("cursor kept the message in its input box for 60s without submitting it"));
         }
         s.write(b"\r")?;
     }

@@ -7,7 +7,7 @@
 //! threads and be handed down by value. `main` takes it once (`blaze_own::Heap::process().shared()`) and passes it
 //! on; nothing here names it.
 
-use crate::err::{Result, bail, err};
+use crate::err::{Error, Result};
 use blaze_data::{FromValue, ToValue};
 use blaze_own::SharedAlloc;
 pub use harness_proto::{cbor::encode, opt_text, text, texts};
@@ -51,7 +51,7 @@ pub fn owned_all(v: &[Str]) -> Vec<String> {
 /// Bytes that are not deterministic CBOR of `T`'s shape.
 pub fn decode<T: FromValue<H>>(bytes: &[u8], a: H) -> Result<T> {
     harness_proto::cbor::decode(bytes, a)
-        .map_err(|e| err!("a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))
+        .map_err(|e| Error::msg(format!("a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA)))
 }
 
 /// A value as compact JSON text: what an error that names a message shows (the protocol types have no `Debug`).
@@ -71,6 +71,6 @@ pub fn record(mut v: Value, a: H) -> Result<Map> {
     if let Value::Map(map) = &mut v {
         Ok(map.take())
     } else {
-        bail!("a record must be a JSON object, not {}", crate::json::line(&v, a))
+        Err(Error::msg(format!("a record must be a JSON object, not {}", crate::json::line(&v, a))))
     }
 }

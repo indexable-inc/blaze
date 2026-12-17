@@ -24,12 +24,11 @@ use blaze_text::{Put, PutDisplay, Show, Writes};
 use cef::*;
 use harness_mach::{SendError, SendRight, Source};
 use harness_proto::browser::{AppDown, KernelDown, KernelUp, ViewInfo};
-use harness_proto::cbor;
+use harness_proto::{OwnedVec, cbor, frame};
 use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
-use harness_proto::OwnedVec;
 use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, Slot, Tex};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
@@ -473,10 +472,16 @@ impl Host {
     }
 
     fn to_all(&self, msg: &KernelDown<Al>) {
+        let mut peers = self.conns.values().filter_map(|c| c.upgrade());
+        let Some(first) = peers.next() else { return };
         let f = kernel::frame(msg, None, self.alloc);
-        for tx in self.conns.values().filter_map(|c| c.upgrade()) {
-            tx.send(f.clone());
+        for tx in peers {
+            tx.send(match &f {
+                Ok(bytes) => frame::Bytes::try_from_slice_in(bytes, self.alloc).map_err(frame::FrameError::Allocation),
+                Err(error) => Err(*error),
+            });
         }
+        first.send(f);
     }
 
     /// Send a message (no ports) to the app if one is linked; a failure other than "none linked" is reported.

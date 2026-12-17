@@ -7,7 +7,7 @@
 //! value must be `Send`; text in a frame or an `Alloc` is not). [`Config::read`] is the one line that touches the `Env`
 //! capability.
 use blaze_own::{AllocFailure, Arc, DropWith, SharedAlloc, cap::String, replace_linear, take_option};
-use blaze_text::{Put, Show, Writes};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
 /// Each variable the app reads, by what it is for. [`Var::name`] is its name in the environment.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,14 +235,14 @@ pub enum ConfigError {
 impl Show for ConfigError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            ConfigError::NotAllowed { var, .. } => {
-                out.str("harness-native config: the environment grant may not read ").str(var.name());
+            ConfigError::NotAllowed { var, why } => {
+                out.str("harness-native config: reading ").str(var.name()).str(": ").put_display(why);
             }
-            ConfigError::BadName { var, .. } => {
-                out.str("harness-native config: ").str(var.name()).str(" is no environment variable name");
+            ConfigError::BadName { var, why } => {
+                out.str("harness-native config: naming ").str(var.name()).str(": ").put_display(why);
             }
             ConfigError::NoMemory { why } => {
-                out.str("harness-native config: allocation refused for ").str(why.what());
+                out.str("harness-native config: ").put_display(why);
             }
         }
     }

@@ -169,12 +169,7 @@ impl<'a> FirstLine<'a> {
     /// The text as it is shown, in `alloc`.
     #[must_use]
     pub fn text_in(self) -> CapString using alloc: Alloc<'_> {
-        let mut text = CapString::new();
-        text.push_str(self.line);
-        if self.more {
-            text.push_str(" …");
-        }
-        text
+        blaze_text::frame_text_in(|out| out.show(&self))
     }
 }
 
@@ -446,8 +441,8 @@ pub fn register(world: &World) {
     world.component::<InlineLive>().writable();
     world.component::<InlineHot>().writable();
     world.component::<PageView>().writable();
-    world.component::<InlineState>().add_trait::<flecs::Exclusive>();
-    world.component::<InlineMark>().add_trait::<flecs::Exclusive>();
+    world.component::<InlineState>().add_trait(flecs::TraitKind::Exclusive);
+    world.component::<InlineMark>().add_trait(flecs::TraitKind::Exclusive);
     world.component::<OneLine>().writable();
     world.component::<Icon>().writable();
     world.component::<Mark>().writable();

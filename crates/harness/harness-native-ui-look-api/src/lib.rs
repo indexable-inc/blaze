@@ -547,8 +547,8 @@ pub fn register(world: &World) {
     world.component::<MascotMotion>().writable();
     world.component::<MascotClip>().writable();
     world.component::<MascotInk>().writable();
-    world.component::<RibbonFrom>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Delete);
-    world.component::<RibbonTo>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Delete);
+    world.component::<RibbonFrom>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Delete);
+    world.component::<RibbonTo>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Delete);
 }
 
 #[cfg(test)]

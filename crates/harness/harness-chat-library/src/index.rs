@@ -10,13 +10,13 @@ use core::num::TryFromIntError;
 use core::time::Duration;
 
 use blaze_hash::{HashMap, HashSet};
-use blaze_own::{DropWith, Erased, String, cap, replace_linear};
+use blaze_own::{AllocFailure, DropWith, Erased, String, cap, replace_linear};
+use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use harness_proto::OwnedVec;
-use blaze_text::{Put, Show, Writes, text_in};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::metadata::{Metadata, MetadataError, Sql, text_at};
-use crate::source::{Os, SourceError};
+use crate::source::{Os, ParseWhy, SourceError, SourceWhy};
 use crate::{Parsed, Roots, Scratch, Session, Source};
 
 const SCHEMA: i64 = 1;
@@ -95,11 +95,13 @@ pub enum Doing<A: Allocator> {
 
 /// An index that cannot be opened, refreshed, searched or read: the index's path, and why.
 pub struct IndexError<A: Allocator> {
+    /// Empty on allocation refusal, when copying the index path could itself fail.
     pub index: String<A>,
     pub why: IndexWhy<A>,
 }
 
 pub enum IndexWhy<A: Allocator> {
+    Allocation { doing: &'static str, error: AllocFailure },
     /// The file exists and is empty: a lost index is not taken for a fresh one.
     Empty,
     Stat(Os),
@@ -150,6 +152,7 @@ impl<A: Allocator> Show for IndexError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let index = self.index.as_str();
         match &self.why {
+            IndexWhy::Allocation { doing, error } => _ = out.str("chat index ").str(doing).str(": ").put_display(error),
             IndexWhy::Empty => {
                 _ = out.str("chat index ").str(index).str(" already exists but is empty; refusing to treat a lost index as a fresh one");
             }
@@ -232,6 +235,12 @@ impl<A: Allocator> core::fmt::Debug for IndexError<A> {
 
 impl<A: Allocator> core::error::Error for IndexError<A> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let IndexWhy::Allocation { error, .. } = &self.why {
+            return Some(error);
+        }
+        if let IndexWhy::Discover(error) | IndexWhy::Source(error) = &self.why {
+            return core::error::Error::source(error);
+        }
         if let IndexWhy::Negative { cause, .. } | IndexWhy::PastSqlite { cause, .. } = &self.why {
             return Some(cause);
         }
@@ -241,7 +250,18 @@ impl<A: Allocator> core::error::Error for IndexError<A> {
 
 /// The error for the index at `index`.
 fn fail<A: Allocator + Copy>(index: &String<A>, why: IndexWhy<A>) -> IndexError<A> {
-    IndexError { index: String::from_str_in(index, *index.allocator()), why }
+    let alloc = *index.allocator();
+    let index = if matches!(
+        &why,
+        IndexWhy::Allocation { .. }
+            | IndexWhy::Discover(SourceError { why: SourceWhy::Catalogue(_), .. })
+            | IndexWhy::Source(SourceError { why: SourceWhy::Parse { why: ParseWhy::Events(_), .. }, .. })
+    ) {
+        String::new_in(alloc)
+    } else {
+        String::from_str_in(index, alloc)
+    };
+    IndexError { index, why }
 }
 
 /// SQLite's refusal while `doing`.
@@ -475,12 +495,15 @@ impl<A: Allocator + Copy> Index<A> {
                     Err(error) => {
                         // This source is explicitly failed, not answered from an older indexed copy. Other sources
                         // continue, and the UI can report every named failure alongside successful results.
+                        let refused = |error| fail(&self.path, IndexWhy::Allocation { doing: "recording source failure", error });
+                        let path = String::try_from_str_in(key, self.alloc).map_err(refused)?;
+                        let reserved = with alloc = erased.handle() { self.diagnostics.try_reserve(1) };
+                        reserved.map_err(refused)?;
                         if !self.keep_failed() {
                             self.db
                                 .execute("DELETE FROM documents WHERE path=?1", [key])
                                 .map_err(|e| sql(&self.path, Doing::Delete { source: self.s(key) }, e))?;
                         }
-                        let path = self.s(key);
                         with alloc = erased.handle() { self.diagnostics.push(Failed { path, error }) }
                     }
                 }
@@ -612,7 +635,7 @@ impl<A: Allocator + Copy> Index<A> {
     /// Typed punctuation is treated as text, never as an FTS expression or SQL.
     ///
     /// # Errors
-    /// A query past its length limit, SQLite refusing, or a stored record that is no session.
+    /// A query past its length limit, SQLite refusing, a result page that cannot grow, or an invalid session.
     pub fn search(&self, query: &str, limit: usize) -> Result<OwnedVec<Hit<A>, A>, IndexError<A>> {
         let alloc = self.alloc;
         if limit == 0 {
@@ -623,8 +646,9 @@ impl<A: Allocator + Copy> Index<A> {
         }
         let limit = limit.min(MAX_HITS);
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = OwnedVec::try_with_capacity_in(limit, alloc)
+            .map_err(|error| fail(&self.path, IndexWhy::Allocation { doing: "reserving search results", error }))?;
         let query = fold_in(query.trim(), alloc);
-        let mut out = OwnedVec::with_capacity_in(limit, alloc); // returned search result page
         let mut seen: HashSet<String<A>, A> = HashSet::new_in(alloc); // one page's keys, preserving SQL rank across stages
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         if query.is_empty() {
@@ -695,11 +719,13 @@ impl<A: Allocator + Copy> Index<A> {
         if seen.contains(session.key.as_str()) {
             return Ok(());
         }
-        seen.insert(self.s(&session.key));
+        let refused = |error| fail(&self.path, IndexWhy::Allocation { doing: "storing a search result", error });
+        let key = session.key.try_clone_in(alloc).map_err(refused)?;
+        _ = seen.try_replace(key).map_err(|r| refused(r.why))?;
         let excerpt = excerpt.trim();
         let end = excerpt.char_indices().nth(SNIPPET_CHARS).map_or(excerpt.len(), |(i, _)| i);
-        out.push(Hit { session, snippet: self.s(excerpt.get(..end).unwrap_or(excerpt)) }); // bounded result excerpt
-        Ok(())
+        let snippet = String::try_from_str_in(excerpt.get(..end).unwrap_or(excerpt), alloc).map_err(refused)?;
+        out.try_push(Hit { session, snippet }).map_err(|r| refused(r.why))
     }
 
     /// Read a selected chat from its original source, with current contents. The index never owns source logs.

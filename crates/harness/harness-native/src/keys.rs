@@ -70,7 +70,7 @@ pub struct Selector {
 
 pub fn register(world: &World) {
     world.component::<Keybind>().writable();
-    world.component::<Does>().add_trait::<flecs::Exclusive>().writable();
+    world.component::<Does>().add_trait(flecs::TraitKind::Exclusive).writable();
     world.component::<When>().writable();
     world.component::<SpawnKind>().writable();
     world.component::<SelectN>().writable();

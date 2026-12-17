@@ -114,23 +114,20 @@ impl<A: Allocator + Copy, E: Show> Show for ListError<A, E> {
     }
 }
 
+impl<A: Allocator + Copy, E> From<AllocFailure> for ListError<A, E> {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
 /// `base/name`.
-fn join<A: Allocator + Copy>(base: &[u8], name: &[u8], alloc: A) -> OwnedVec<u8, A> {
-    let mut p = OwnedVec::with_capacity_in(base.len().saturating_add(1).saturating_add(name.len()).min(4096), alloc);
-    p.extend_from_slice(base);
-    p.push(b'/');
-    p.extend_from_slice(name);
-    p
-}
-
-fn bytes<A: Allocator + Copy>(b: &[u8], alloc: A) -> OwnedVec<u8, A> {
-    let mut v = OwnedVec::with_capacity_in(b.len().min(4096), alloc);
-    v.extend_from_slice(b);
-    v
-}
-
-fn text<A: Allocator + Copy>(s: &str, alloc: A) -> String<A> {
-    String::from_str_in(s, alloc)
+fn join<A: Allocator>(base: &[u8], name: &[u8], alloc: A) -> Result<OwnedVec<u8, A>, AllocFailure> {
+    let size = base.len().saturating_add(1).saturating_add(name.len());
+    let mut p = OwnedVec::try_with_capacity_in(size.min(4096), alloc)?;
+    p.try_extend_from_slice(base)?;
+    p.try_push(b'/').map_err(|r| r.why)?;
+    p.try_extend_from_slice(name)?;
+    Ok(p)
 }
 
 /// Chrome's `ManifestLocation` values that mean the Web Store or another packed install, and an unpacked load.
@@ -147,13 +144,13 @@ fn source(location: i64) -> Option<&'static str> {
 /// # Errors
 /// A directory that exists but cannot be read, or an entry that cannot be resolved, naming it.
 pub fn unpacked_dirs<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<OwnedVec<u8, A>, A>, ListError<A, D::Error>> {
-    let root = join(dir, b"extensions", alloc);
+    let root = join(dir, b"extensions", alloc)?;
     let mut out = OwnedVec::new_in(alloc);
     let Some(names) = disk.names(&root, alloc).map_err(ListError::Disk)? else { return Ok(out) };
     for name in names.iter() {
-        let p = join(&root, name, alloc);
-        if disk.is_file(&join(&p, b"manifest.json", alloc)) {
-            out.try_push(disk.canonical(&p, alloc).map_err(ListError::Disk)?).map_err(|r| ListError::Alloc(r.why))?;
+        let p = join(&root, name, alloc)?;
+        if disk.is_file(&join(&p, b"manifest.json", alloc)?) {
+            out.try_push(disk.canonical(&p, alloc).map_err(ListError::Disk)?).map_err(|r| r.why)?;
         }
     }
     out.sort_unstable_by(|a, b| a[..].cmp(&b[..]));
@@ -162,33 +159,38 @@ pub fn unpacked_dirs<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], 
 
 fn read_json<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, path: &[u8], alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
     let Some(b) = disk.read(path, alloc).map_err(ListError::Disk)? else { return Ok(None) };
-    let v = blaze_json::read_in(&b, LIMITS, alloc).map_err(|error| ListError::NotJson { path: bytes(path, alloc), error })?;
-    v.into_map().map(Some).ok_or_else(|| ListError::NotObject { path: bytes(path, alloc) })
+    match blaze_json::read_in(&b, LIMITS, alloc).map(Value::into_map) {
+        Ok(Some(map)) => Ok(Some(map)),
+        Ok(None) => Err(ListError::NotObject { path: OwnedVec::try_from_slice_in(path, alloc)? }),
+        Err(error) => Err(ListError::NotJson { path: OwnedVec::try_from_slice_in(path, alloc)?, error }),
+    }
 }
 
 /// `__MSG_name__` resolved through the extension's `_locales/<default_locale>/messages.json`, as Chrome shows it.
 fn localized<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, name: &str, root: &[u8], manifest: &Map<A>, alloc: A) -> Result<String<A>, ListError<A, D::Error>> {
-    let Some(key) = name.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return Ok(text(name, alloc)) };
-    let Some(locale) = manifest.get("default_locale").and_then(Value::as_str) else {
-        return Err(ListError::NoDefaultLocale { root: bytes(root, alloc), text: text(name, alloc) });
+    let Some(key) = name.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else {
+        return Ok(String::try_from_str_in(name, alloc)?);
     };
-    let path = join(&join(&join(root, b"_locales", alloc), locale.as_bytes(), alloc), b"messages.json", alloc);
+    let Some(locale) = manifest.get("default_locale").and_then(Value::as_str) else {
+        return Err(ListError::NoDefaultLocale { root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)? });
+    };
+    let locales = join(root, b"_locales", alloc)?;
+    let path = join(&join(&locales, locale.as_bytes(), alloc)?, b"messages.json", alloc)?;
     let Some(messages) = read_json(disk, &path, alloc)? else {
-        return Err(ListError::NoMessages { root: bytes(root, alloc), text: text(name, alloc), path });
+        return Err(ListError::NoMessages { root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)?, path });
     };
     let found = messages.sorted().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str);
     match found {
-        Some(m) => Ok(text(m, alloc)),
-        None => Err(ListError::NoMessage { path, root: bytes(root, alloc), text: text(name, alloc) }),
+        Some(m) => Ok(String::try_from_str_in(m, alloc)?),
+        None => Err(ListError::NoMessage { path, root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)? }),
     }
 }
 
-fn popup<A: Allocator + Copy>(manifest: &Map<A>, alloc: A) -> Option<String<A>> {
+fn popup<A: Allocator>(manifest: &Map<A>) -> Option<&str> {
     ["action", "browser_action"]
         .iter()
         .find_map(|k| manifest.get(k)?.get("default_popup")?.as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| text(s, alloc))
 }
 
 fn from_manifest<A: Allocator + Copy, D: Disk<A>>(
@@ -200,18 +202,22 @@ fn from_manifest<A: Allocator + Copy, D: Disk<A>>(
     source: &'static str,
     alloc: A,
 ) -> Result<Extension<A>, ListError<A, D::Error>> {
-    let Some(name) = manifest.get("name").and_then(Value::as_str) else { return Err(ListError::NoName { id, root: bytes(root, alloc) }) };
-    let Some(version) = manifest.get("version").and_then(Value::as_str) else {
-        return Err(ListError::NoVersion { id, root: bytes(root, alloc) });
+    let Some(name) = manifest.get("name").and_then(Value::as_str) else {
+        return Err(ListError::NoName { id, root: OwnedVec::try_from_slice_in(root, alloc)? });
     };
-    let mut path = String::new_in(alloc);
+    let Some(version) = manifest.get("version").and_then(Value::as_str) else {
+        return Err(ListError::NoVersion { id, root: OwnedVec::try_from_slice_in(root, alloc)? });
+    };
+    let mut size = blaze_text::Count::new();
+    Lossy(root).show(&mut size);
+    let mut path = String::try_with_capacity_in(size.bytes, alloc)?;
     Lossy(root).show(&mut path);
     Ok(Extension {
         name: localized(disk, name, root, manifest, alloc)?,
-        version: text(version, alloc),
+        version: String::try_from_str_in(version, alloc)?,
         enabled,
-        popup: popup(manifest, alloc),
-        source: text(source, alloc),
+        popup: popup(manifest).map(|s| String::try_from_str_in(s, alloc)).transpose()?,
+        source: String::try_from_str_in(source, alloc)?,
         path,
         id,
     })
@@ -234,10 +240,10 @@ fn enabled<A: Allocator + Copy>(entry: &Map<A>) -> bool {
 /// # Errors
 /// A preferences file or manifest that cannot be read or parsed, naming it.
 pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<Extension<A>, A>, ListError<A, D::Error>> {
-    let default = join(&join(dir, b"profile", alloc), b"Default", alloc);
+    let default = join(&join(dir, b"profile", alloc)?, b"Default", alloc)?;
     let mut by_id: BTreeMap<String<A>, Extension<A>, A> = BTreeMap::new_in(alloc);
     for file in ["Preferences", "Secure Preferences"] {
-        let path = join(&default, file.as_bytes(), alloc);
+        let path = join(&default, file.as_bytes(), alloc)?;
         let Some(prefs) = read_json(disk, &path, alloc)? else { continue };
         let Some(settings) = prefs.get("extensions").and_then(|e| e.get("settings")).and_then(Value::as_map) else { continue };
         for (id, entry) in settings.sorted() {
@@ -245,25 +251,23 @@ pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A)
             let Some(src) = entry.get("location").and_then(Value::as_i64).and_then(source) else { continue };
             let Some(rel) = entry.get("path").and_then(Value::as_str) else { continue };
             let root = if rel.starts_with('/') {
-                bytes(rel.as_bytes(), alloc)
+                OwnedVec::try_from_slice_in(rel.as_bytes(), alloc)?
             } else {
-                join(&join(&default, b"Extensions", alloc), rel.as_bytes(), alloc)
+                join(&join(&default, b"Extensions", alloc)?, rel.as_bytes(), alloc)?
             };
             let read;
             let manifest = match entry.get("manifest").and_then(Value::as_map) {
                 Some(m) => m,
                 None => {
-                    read = read_json(disk, &join(&root, b"manifest.json", alloc), alloc)?.ok_or_else(|| ListError::NoManifest {
-                        id: text(id, alloc),
-                        source: src,
-                        prefs: bytes(&path, alloc),
-                        root: bytes(&root, alloc),
-                    })?;
+                    let Some(manifest) = read_json(disk, &join(&root, b"manifest.json", alloc)?, alloc)? else {
+                        return Err(ListError::NoManifest { id: String::try_from_str_in(id, alloc)?, source: src, prefs: path, root });
+                    };
+                    read = manifest;
                     &read
                 }
             };
-            let ext = from_manifest(disk, text(id, alloc), &root, manifest, enabled(entry), src, alloc)?;
-            by_id.insert(text(id, alloc), ext);
+            let ext = from_manifest(disk, String::try_from_str_in(id, alloc)?, &root, manifest, enabled(entry), src, alloc)?;
+            drop(by_id.try_insert(String::try_from_str_in(id, alloc)?, ext).map_err(|r| r.why)?);
         }
     }
     for root in unpacked_dirs(disk, dir, alloc)?.iter() {
@@ -271,15 +275,15 @@ pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A)
         if by_id.contains_key(id.as_str()) {
             continue;
         }
-        let mpath = join(root, b"manifest.json", alloc);
+        let mpath = join(root, b"manifest.json", alloc)?;
         let Some(manifest) = read_json(disk, &mpath, alloc)? else { return Err(ListError::WentAway { path: mpath }) };
-        let id = String::try_from_str_in(id.as_str(), alloc).map_err(ListError::Alloc)?;
-        let key = id.try_clone_in(alloc).map_err(ListError::Alloc)?;
-        by_id.insert(key, from_manifest(disk, id, root, &manifest, true, "unpacked", alloc)?);
+        let key = String::try_from_str_in(id.as_str(), alloc)?;
+        let ext = from_manifest(disk, key.try_clone_in(alloc)?, root, &manifest, true, "unpacked", alloc)?;
+        drop(by_id.try_insert(key, ext).map_err(|r| r.why)?);
     }
-    let mut out = OwnedVec::try_with_capacity_in(by_id.len().min(1024), alloc).map_err(ListError::Alloc)?;
+    let mut out = OwnedVec::try_with_capacity_in(by_id.len().min(1024), alloc)?;
     for (_, extension) in by_id {
-        out.try_push(extension).map_err(|r| ListError::Alloc(r.why))?;
+        out.try_push(extension).map_err(|r| r.why)?;
     }
     Ok(out)
 }
@@ -322,7 +326,7 @@ mod tests {
     impl Disk<TestHeap> for Table {
         type Error = Never;
         fn read(&mut self, path: &[u8], alloc: TestHeap) -> Result<Option<OwnedVec<u8, TestHeap>>, Never> {
-            Ok(self.files.get(path).map(|b| bytes(b, alloc)))
+            Ok(self.files.get(path).map(|b| OwnedVec::from_slice_in(*b, alloc)))
         }
         fn names(&mut self, dir: &[u8], alloc: TestHeap) -> Result<Option<OwnedVec<OwnedVec<u8, TestHeap>, TestHeap>>, Never> {
             let mut out: OwnedVec<OwnedVec<u8, TestHeap>, TestHeap> = OwnedVec::new_in(alloc);
@@ -330,7 +334,7 @@ mod tests {
                 let Some(rest) = p.strip_prefix(dir).and_then(|r| r.strip_prefix(b"/")) else { continue };
                 let name = rest.split(|c| *c == b'/').next().unwrap_or(rest);
                 if !out.iter().any(|n| &n[..] == name) {
-                    out.push(bytes(name, alloc));
+                    out.push(OwnedVec::from_slice_in(name, alloc));
                 }
             }
             Ok(if out.is_empty() { None } else { Some(out) })
@@ -339,8 +343,19 @@ mod tests {
             self.files.contains_key(path)
         }
         fn canonical(&mut self, path: &[u8], alloc: TestHeap) -> Result<OwnedVec<u8, TestHeap>, Never> {
-            Ok(bytes(path, alloc))
+            Ok(OwnedVec::from_slice_in(path, alloc))
         }
+    }
+
+    #[test]
+    fn a_refused_path_growth_releases_the_partial_path() {
+        let base = [b'x'; 4096];
+        let points = blaze_own::testing::every_failure(&TestHeap, |alloc| {
+            let path = join(&base, b"manifest.json", alloc)?;
+            assert!(path.starts_with(&base) && path.ends_with(b"/manifest.json"));
+            Ok::<(), AllocFailure>(())
+        });
+        assert!(points.unwrap() > 1);
     }
 
     #[test]

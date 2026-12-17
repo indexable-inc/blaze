@@ -10,7 +10,7 @@
 //!
 //! The daemon polls running agents every 2s and appends new turns; on its first pass after a start it
 //! rebuilds each messages file from the whole transcript, so the stream is a pure function of it.
-use crate::err::{Context, Result, bail};
+use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
 use crate::proto::{H, Value};
 use crate::sync::Mutex;
@@ -229,7 +229,7 @@ pub fn sync(only_running: bool, a: H) {
 
 /// Bring one agent's messages stream up to date now (instead of at the next 2s poll).
 pub fn sync_object(oid: &str, a: H) -> Result<()> {
-    let Some((kind, meta)) = db::object_kind_meta(oid, a) else { bail!("no object {oid}") };
+    let Some((kind, meta)) = db::object_kind_meta(oid, a) else { return Err(Error::msg(format!("no object {oid}"))) };
     if kind != "claude" && kind != "codex" {
         return Ok(());
     }
@@ -277,7 +277,7 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
         let limit = harness_proto::frame::MAX_FRAME;
         let n = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut line)?;
         if n > limit {
-            bail!("{} at byte {}: transcript line exceeds {limit} bytes", src.display(), c.offset);
+            return Err(Error::msg(format!("{} at byte {}: transcript line exceeds {limit} bytes", src.display(), c.offset)));
         }
         if n == 0 || line.last() != Some(&b'\n') {
             break; // a partial line waits for the next pass

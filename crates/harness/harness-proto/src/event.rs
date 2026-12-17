@@ -10,7 +10,7 @@ use blaze_own::{DefaultIn, String};
 use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
-use crate::wire::{self, Out, float, float_opt, names, or_default, record, tag, unknown_tag, value_or_null};
+use crate::wire::{self, Out, float, float_opt, named, or_default, record, tag, unknown_tag, value_or_null};
 
 /// One event: when, and what.
 #[derive(Clone, PartialEq)]
@@ -28,7 +28,29 @@ pub enum Kind {
     Text,
     Thinking,
 }
-names!(Kind { Text => "text", Thinking => "thinking" });
+
+impl Kind {
+    /// Its name on the wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thinking => "thinking",
+        }
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Kind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.name().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for Kind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        named(c, [Self::Text, Self::Thinking], Self::name)
+    }
+}
 
 /// What happened. A `block` names one assistant block (text, thinking) or one tool call, unique in the session.
 #[derive(Clone, PartialEq)]

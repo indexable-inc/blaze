@@ -146,30 +146,28 @@ pub(super) fn send(cell: &str, handler: &str, value: Value, a: crate::proto::H) 
     format!("ui:{}", crate::proto::compact(&v, a))
 }
 
+fn event_list(cell: &str, events: &[(String, Value)], a: crate::proto::H) -> Value {
+    let mut list = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
+    for (handler, value) in events {
+        list.push(blaze_data::value!(in a; [cell, handler, value]));
+    }
+    Value::List(list)
+}
+
 /// The Action of a press that sends each of `events` (handler, value) to `cell`, in order: one event as [`send`] has it,
 /// more as a list of them (an Accordion's close-then-open, a Menu's pick-then-close).
 pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) -> String {
     match events {
         [(h, v)] => send(cell, h, v.clone(), a),
-        _ => {
-            let mut list = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
-            for (h, v) in events {
-                list.push(blaze_data::value!(in a; [cell, h, v]));
-            }
-            format!("ui:{}", crate::proto::compact(&Value::List(list), a))
-        }
+        _ => format!("ui:{}", crate::proto::compact(&event_list(cell, events, a), a)),
     }
 }
 
 /// The Action of a press that does more than send `events` (handler, value) to `cell`: opens `open` first (an `open:`
 /// target, src/open.rs; Option shows it in the Finder), and shuts the context menu `shut` here.
 pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>, a: crate::proto::H) -> String {
-    let mut send = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
-    for (h, v) in events {
-        send.push(blaze_data::value!(in a; [cell, h, v]));
-    }
     let mut o = crate::proto::Map::new_in(a);
-    o.insert(crate::proto::text("send", a), Value::List(send));
+    o.insert(crate::proto::text("send", a), event_list(cell, events, a));
     if let Some(t) = open {
         o.insert(crate::proto::text("open", a), Value::Text(crate::proto::text(t, a)));
     }

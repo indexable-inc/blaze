@@ -16,7 +16,7 @@
 //! were written (`run_read` with stream "ordered"). Runs from before the index have no .idx and read as before.
 //! The caller-visible stdout ("final") is the last stage of each executed pipeline, in order;
 //! the caller-visible stderr is final.err (every stage's stderr, as it arrived).
-use crate::err::{Context, Result, bail, err};
+use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
 use crate::proto::{self, H, Map, RunReq, Value};
 use crate::sync::Mutex;
@@ -74,7 +74,7 @@ fn visit_run_ids(root: &Path, mut visit: impl FnMut(u64)) -> Result<()> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => bail!("list runs in {}: {e}", root.display()),
+        Err(e) => return Err(Error::msg(format!("list runs in {}: {e}", root.display()))),
     };
     for entry in entries {
         let name = entry.with_context(|| format!("read entry in {}", root.display()))?.file_name();
@@ -111,7 +111,7 @@ fn create_run_dir(st: &Store) -> Result<(String, PathBuf)> {
                 return Ok((id, d));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => bail!("create {}: {e}", d.display()),
+            Err(e) => return Err(Error::msg(format!("create {}: {e}", d.display()))),
         }
     }
 }
@@ -122,12 +122,12 @@ pub fn now_ms() -> u64 {
 
 fn run_dir(id: &str) -> Result<PathBuf> {
     if !id.strip_prefix('r').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
-        bail!("bad run id {id:?} (want r<N>)");
+        return Err(Error::msg(format!("bad run id {id:?} (want r<N>)")));
     }
     let d = dir().join(id);
     let path = d.join("meta.json");
     if !path.try_exists().with_context(|| format!("inspect {}", path.display()))? {
-        bail!("no run {id}");
+        return Err(Error::msg(format!("no run {id}")));
     }
     Ok(d)
 }
@@ -368,16 +368,16 @@ pub fn live_named(name: &str) -> Option<String> {
 fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> {
     use std::io::Write;
     let d = run_dir(id)?;
-    let l = store().live.lock().get(id).cloned().ok_or_else(|| err!("run {id} is not running"))?;
+    let l = store().live.lock().get(id).cloned().ok_or_else(|| Error::msg(format!("run {id} is not running")))?;
     let mut w = l.stdin.lock();
     if let Some(input) = w.as_mut() {
         if let Err(e) = input.send_initial() {
             *w = None;
-            return Err(err!("write initial stdin of {id}: {e}"));
+            return Err(Error::msg(format!("write initial stdin of {id}: {e}")));
         }
     }
     if let Some(data) = data.filter(|s| !s.is_empty()) {
-        let input = w.as_mut().ok_or_else(|| err!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
+        let input = w.as_mut().ok_or_else(|| Error::msg(format!("run {id} has no open stdin (spawn it with live stdin; closed already?)")))?;
         let pipe = &mut input.pipe;
         pipe.write_all(data.as_bytes()).with_context(|| format!("write stdin of {id}"))?;
         pipe.flush()?;
@@ -469,7 +469,7 @@ fn start(
     // Command retains its configured Stdio. Close our read end before writing to the pipe.
     drop(c);
     let pid = child.id().context("spawned run has no process ID")?;
-    let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
+    let mut err = child.stderr.take().ok_or_else(|| Error::msg("no stderr pipe"))?;
     let split_flag = parts.len() > 1 || parts.first().is_some_and(|(_, stages)| stages.len() > 1);
     let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
@@ -615,7 +615,7 @@ fn read_meta(d: &Path, a: H) -> Result<Option<Value>> {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => bail!("read {}: {e}", path.display()),
+        Err(e) => return Err(Error::msg(format!("read {}: {e}", path.display()))),
     };
     Ok(Some(json::read_bytes(&bytes, a).with_context(|| format!("decode {}", path.display()))?))
 }
@@ -879,14 +879,14 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
     let jm = J::of(&m);
     let n = jm.k("stages").list().len();
     let terminal: Vec<usize> = match stage {
-        Some(k) if k >= n => bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1)),
+        Some(k) if k >= n => return Err(Error::msg(format!("run {id} has {n} stages (0..{})", n.saturating_sub(1)))),
         Some(k) => vec![k],
         None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64())
             .map(usize::try_from).collect::<Result<Vec<_>, _>>()?,
     };
     let stages: Vec<usize> = stage.map_or_else(|| (0..n).collect(), |k| vec![k]);
     if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && jm.k("end_ms").u64().is_some() {
-        bail!("run {id} has no chunk index (it ran before the index existed): read out and err");
+        return Err(Error::msg(format!("run {id} has no chunk index (it ran before the index existed): read out and err")));
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
@@ -959,12 +959,12 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         (Some(k), "err" | "stderr") => vec![d.join(format!("s{k}.err"))],
         (None, "out" | "stdout" | "final") => terminal_files(&m, &d),
         (None, "err" | "stderr") => vec![d.join("final.err")],
-        (Some(_) | None, s) => bail!("bad stream {s:?} (out | err | final)"),
+        (Some(_) | None, s) => return Err(Error::msg(format!("bad stream {s:?} (out | err | final)"))),
     };
     if let Some(k) = stage {
         let n = J::of(&m).k("stages").list().len();
         if k >= n {
-            bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1));
+            return Err(Error::msg(format!("run {id} has {n} stages (0..{})", n.saturating_sub(1))));
         }
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);

@@ -8,7 +8,7 @@
 //! A driver over the flecs C API (its system is a flecs callback). `walk`'s per-node child list is std's (node-api's
 //! `children`) and stays so until the module entry hands the module an allocator: `harness_native_api::module!`'s
 //! `install(world)` takes none, so the system has no frame to pass `children_in`.
-use blaze_own::{Alloc, AllocFailure, DropWith, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use harness_native_api::HoverAmt;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_draw_api::{Paint, PaintKind, Painted};
@@ -238,8 +238,8 @@ fn walk(
 /// # Errors
 /// Returns the allocation failure after releasing any partially collected frame.
 pub fn painted_in(world: WorldRef<'_>) -> Result<cap::Vec<(u64, Painted)>, AllocFailure> using alloc: Alloc<'_> {
-    let mut out = cap::Vec::new();
-    let Some(frame) = world.try_get::<&Paint>(|p| p.frame) else { return Ok(out) };
+    let Some(frame) = world.try_get::<&Paint>(|p| p.frame) else { return Ok(cap::Vec::new()) };
+    let mut out = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<(u64, Painted)>| v.drop_with(alloc));
     let mut failure = None;
     world.new_query::<&Painted>().each_entity(|e, p| {
         if failure.is_none() && p.frame == frame {
@@ -250,13 +250,12 @@ pub fn painted_in(world: WorldRef<'_>) -> Result<cap::Vec<(u64, Painted)>, Alloc
         }
     });
     if let Some(error) = failure {
-        out.drop_with(alloc);
         return Err(error);
     }
     // Unstable is enough: a key ends in the root (its entity index, unique among live entities) and the paint sequence
     // within that root, which no two painted nodes share.
     out.sort_unstable_by_key(|(_, p)| p.key());
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 harness_native_api::module!(

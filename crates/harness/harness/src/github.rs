@@ -13,7 +13,7 @@
 //! in the same query, so a card costs one `gh` run however many jobs run.
 //!
 //! Every item, check and ref is held in the allocator [`H`] handed in (the daemon's heap); the caches keep them so.
-use crate::err::{self, bail};
+use crate::err::{self, Error};
 use crate::json::{self, J};
 use crate::proto::{self, H, List, Str, Value};
 use crate::sync::Mutex;
@@ -226,7 +226,7 @@ fn now() -> f64 {
 /// [`REFS_MAX`] refs, naming how many. Each item in `a`.
 pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
     if refs.len() > REFS_MAX {
-        bail!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len());
+        return Err(Error::msg(format!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len())));
     }
     let t = now();
     let mut out: Vec<Option<GhItem>> = {
@@ -242,7 +242,7 @@ pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
             *o = got.next();
         }
     }
-    let mut items = List::with_capacity_in(refs.len(), a);
+    let mut items = List::try_with_capacity_in(refs.len(), a)?;
     items.extend(out.into_iter().zip(refs).map(|(o, r)| {
         o.unwrap_or_else(|| GhItem::failed(r, proto::text(&format!("{}#{}: not answered", r.repo, r.n), a)))
     }));

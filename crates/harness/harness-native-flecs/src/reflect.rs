@@ -3,13 +3,19 @@
 //! Replaces C Flecs `ecs_meta_*` / `ecs_ptr_to_json` / `ecs_entity_to_json` / `ecs_iter_to_json`
 //! with deterministic recipe-driven JSON serialization, partial JSON patching, numeric timeline
 //! member writes, and lightweight query-expression evaluation.
-use crate::engine::{FilterTerm, ResolvedId, WorldCore};
-use crate::migrate::{truncated_integer, write_integer, write_tag};
+use crate::engine::{ResolvedId, WorldCore};
+use crate::migrate::truncated_integer;
+#[cfg(any(feature = "json", test))]
+use crate::migrate::write_integer;
+use crate::string::TextOutput;
 use crate::system::Event;
-use crate::{ScriptString, WorldRef};
+use crate::WorldRef;
+#[cfg(feature = "json")]
+use crate::{ScriptString, engine::FilterTerm, migrate::write_tag};
+#[cfg(any(feature = "json", test))]
 use blaze_data::Value;
 use blaze_ecs::Entity as EcsEntity;
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_text::{Put, Show, Shown, Writes};
 use core::fmt;
 use hyperion_layout::layout::{EnumKind, Form, Prim, Recipe};
@@ -28,42 +34,11 @@ pub enum MemberError {
     NotANumber,
 }
 
-// Put is infallible. Keep the first allocation error and never expose partial JSON.
-struct JsonOutput<'a> {
-    alloc: Alloc<'a>,
-    text: cap::String,
-    status: Result<(), AllocFailure>,
-}
-
-impl<'a> JsonOutput<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        Self { alloc, text: cap::String::new(), status: Ok(()) }
-    }
-
-    fn finish(mut self) -> Result<cap::String, AllocFailure> {
-        self.status?;
-        Ok(replace_linear(&mut self.text, cap::String::new()))
-    }
-}
-
-impl Put for JsonOutput<'_> {
-    fn put_str(&mut self, s: &str) {
-        if self.status.is_ok() {
-            self.status = with alloc = self.alloc { self.text.try_push_str(s) };
-        }
-    }
-}
-
-impl Drop for JsonOutput<'_> {
-    fn drop(&mut self) {
-        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
-    }
-}
-
 /// Errors returned by reflection & JSON query/edit helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectError<'s> {
     Allocation(AllocFailure),
+    Patch { component: &'static str, cause: blaze_ecs::EcsError },
     NulInQuery { expr: &'s str },
     Query { expr: &'s str },
     QueryRows { expr: &'s str },
@@ -85,6 +60,10 @@ impl Show for ReflectError<'_> {
                 if fmt::write(&mut FmtPut(out), format_args!("{cause}")).is_err() {
                     out.str("JSON allocation failed");
                 }
+            }
+            ReflectError::Patch { component, cause } => {
+                out.str("patch ").str(component).str(": ");
+                let _ = fmt::write(&mut FmtPut(out), format_args!("{cause}"));
             }
             ReflectError::NulInQuery { expr } => _ = out.str("query ").debug(expr).str(" holds a NUL byte"),
             ReflectError::Query { expr } => _ = out.str("invalid query expression ").debug(expr),
@@ -122,6 +101,9 @@ impl fmt::Display for ReflectError<'_> {
 impl core::error::Error for ReflectError<'_> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         if let Self::Allocation(cause) = self {
+            return Some(cause);
+        }
+        if let Self::Patch { cause, .. } = self {
             return Some(cause);
         }
         if let Self::InvalidJson { cause, .. } = self {
@@ -204,6 +186,7 @@ fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
 /// calls. A Layout proof must cover this value and all descendants.
 // SAFETY: an opaque getter may return a view into its parent. The caller's
 // borrow must cover recursive writes to the sink using that view.
+#[cfg(feature = "json")]
 unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *const u8, out: &mut P) {
     // SAFETY: the proof identifies initialized scalar bytes (never padding),
     // aligned strings and opaque getters, in-bounds field offsets, and array
@@ -371,7 +354,8 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
     }
 }
 
-fn patch_integer<A: core::alloc::Allocator>(kind: Prim, val: &Value<A>, dst: Option<&mut [u8]>) -> bool {
+#[cfg(any(feature = "json", test))]
+fn patch_integer(kind: Prim, val: &Value<Alloc<'_>>, dst: Option<&mut [u8]>) -> bool {
     if let Value::Int(n) = val {
         return write_integer(kind, n.as_i128(), dst);
     }
@@ -395,10 +379,11 @@ fn patch_integer<A: core::alloc::Allocator>(kind: Prim, val: &Value<A>, dst: Opt
 /// and covered by a Layout proof matching `recipe`.
 // SAFETY: validation with None checks only the input shape. For Some, the
 // caller must supply initialized storage since replacing a string drops it.
-unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
+#[cfg(feature = "json")]
+unsafe fn patch_recipe_value(
     recipe: &'static Recipe,
     dst: Option<*mut u8>,
-    val: &Value<A>,
+    val: &Value<Alloc<'_>>,
 ) -> bool {
     // SAFETY: proven fields and array elements lie within the destination.
     // Only valid scalar values and declared discriminants are written, and
@@ -490,6 +475,46 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     }
 }
 
+#[cfg(feature = "json")]
+pub(crate) type PatchJson = for<'s> fn(
+    &mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>, &Value<Alloc<'_>>, &'s str, &mut TextOutput<'_>,
+) -> Result<(), ReflectError<'s>>;
+
+/// Prepare the entire response before publishing a component or stamping its change tick.
+#[cfg(feature = "json")]
+pub(crate) fn patch_json<'s, T: crate::ComponentId>(
+    ecs: &mut blaze_ecs::World<'static>,
+    entity: EcsEntity,
+    alloc: Alloc<'static>,
+    parsed: &Value<Alloc<'_>>,
+    json: &'s str,
+    out: &mut TextOutput<'_>,
+) -> Result<(), ReflectError<'s>> {
+    let refused = ReflectError::DoesNotFit { component: T::NAME, json };
+    let patch_error = |cause| ReflectError::Patch { component: T::NAME, cause };
+    let _proof = crate::__private::layout_proof::<T>().ok_or(refused)?;
+    let mut next = match ecs.get::<T>(entity).map_err(patch_error)? {
+        Some(value) => value.clone(),
+        None if ecs.is_deferred() => return Err(refused),
+        None => T::default(),
+    };
+    // SAFETY: the proof covers T::RECIPE. The local value is initialized,
+    // exclusively held here and dropped on every failed patch or write.
+    unsafe {
+        if !patch_recipe_value(T::RECIPE, Some(core::ptr::from_mut(&mut next).cast()), parsed) {
+            return Err(refused);
+        }
+        write_recipe_value(T::RECIPE, core::ptr::from_ref(&next).cast(), out);
+    }
+    out.as_str().map_err(ReflectError::Allocation)?;
+    if let Some(value) = ecs.get_mut::<T>(entity).map_err(patch_error)? {
+        *value = next;
+    } else {
+        with alloc = alloc { ecs.set(entity, next) }.map_err(patch_error)?;
+    }
+    Ok(())
+}
+
 /// Cues interpolate through fractions, saturating at the destination limits.
 fn cue<T: TryFrom<i128>>(value: f32, min: T, max: T) -> T {
     let limit = if value.is_sign_negative() { min } else { max };
@@ -556,6 +581,7 @@ unsafe fn write_numeric_member(
     }
 }
 
+#[cfg(feature = "json")]
 fn split_query_terms(expr: &str) -> Vec<&str> {
     let mut terms = Vec::new();
     let mut depth = 0usize;
@@ -583,6 +609,7 @@ fn split_query_terms(expr: &str) -> Vec<&str> {
     terms
 }
 
+#[cfg(feature = "json")]
 fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     let t = token.trim();
     if t == "*" {
@@ -688,7 +715,7 @@ impl WorldRef<'_> {
     /// [`schema_json_into`](Self::schema_json_into) returned as a string in `alloc`.
     #[must_use]
     pub fn schema_json_in(self, alloc: Alloc<'_>) -> Result<cap::String, AllocFailure> {
-        let mut out = JsonOutput::new(alloc);
+        let mut out = TextOutput::new(alloc);
         self.schema_json_into(&mut out, alloc);
         out.finish()
     }
@@ -748,7 +775,7 @@ impl WorldRef<'_> {
             }
         }
         let entities = core.query_entities(&fetched, &filters);
-        let mut out = JsonOutput::new(alloc);
+        let mut out = TextOutput::new(alloc);
         out.str("{\"results\":[");
         for (i, &e) in entities.iter().enumerate() {
             if i > 0 {
@@ -759,10 +786,9 @@ impl WorldRef<'_> {
             out.json_str(&name);
             if let Some(parent) = core.parent_of(e) {
                 out.str(",\"parent\":");
-                let mut pbuf = JsonOutput::new(alloc);
+                let mut pbuf = TextOutput::new(alloc);
                 core.entity_path_into(parent, &mut pbuf);
-                pbuf.status.map_err(ReflectError::Allocation)?;
-                out.json_str(pbuf.text.as_str());
+                out.json_str(pbuf.as_str().map_err(ReflectError::Allocation)?);
             }
             out.str(",\"id\":").int(e.raw());
             out.str("}");
@@ -782,16 +808,15 @@ impl WorldRef<'_> {
         let Some(e) = core.lookup_path(path) else {
             return Err(ReflectError::NoEntity { path });
         };
-        let mut out = JsonOutput::new(alloc);
+        let mut out = TextOutput::new(alloc);
         out.str("{\"name\":");
         let name = core.entity_name(e);
         out.json_str(&name);
         if let Some(parent) = core.parent_of(e) {
             out.str(",\"parent\":");
-            let mut pbuf = JsonOutput::new(alloc);
+            let mut pbuf = TextOutput::new(alloc);
             core.entity_path_into(parent, &mut pbuf);
-            pbuf.status.map_err(ReflectError::Allocation)?;
-            out.json_str(pbuf.text.as_str());
+            out.json_str(pbuf.as_str().map_err(ReflectError::Allocation)?);
         }
         out.str(",\"components\":{");
         let mut first = true;
@@ -855,31 +880,15 @@ impl WorldRef<'_> {
             if entry.size == 0 {
                 return Err(ReflectError::Tag { path, component });
             }
-            let recipe = entry.recipe;
-            let ensure_fn = entry.ensure_mut_ptr;
+            let patch = entry.patch_json;
             let cid = entry.cid;
             let comp_entity = entry.entity;
             if !entry.layout_proven || !core_mut.can_borrow(idx, true) {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
-            // SAFETY: validation has no destination and cannot write.
-            if !unsafe { patch_recipe_value(recipe, None, &parsed) } {
-                return Err(ReflectError::DoesNotFit { component, json });
-            }
             let w_alloc = core_mut.alloc;
-            let ptr = ensure_fn(core_mut.ecs_mut(), ent, w_alloc);
-            if ptr.is_null() {
-                return Err(ReflectError::DoesNotFit { component, json });
-            }
-            // SAFETY: the proven registration supplies both recipe and getter.
-            // can_borrow and the exclusive guard rule out conflicting access.
-            let ok = unsafe { patch_recipe_value(recipe, Some(ptr), &parsed) };
-            if !ok {
-                return Err(ReflectError::DoesNotFit { component, json });
-            }
-            let mut out = JsonOutput::new(alloc);
-            // SAFETY: the same guard holds the valid patched value in place.
-            unsafe { write_recipe_value(recipe, ptr, &mut out) };
+            let mut out = TextOutput::new(alloc);
+            patch(core_mut.ecs_mut(), ent, w_alloc, &parsed, json, &mut out)?;
             (ent, cid, comp_entity, out)
         };
         WorldCore::fire_observers(
@@ -899,7 +908,7 @@ impl WorldRef<'_> {
         let core = self.core.borrow();
         let &idx = core.comps_by_name.get(name)?;
         let c = core.comps.get(idx)?;
-        let mut out = JsonOutput::new(alloc);
+        let mut out = TextOutput::new(alloc);
         if c.size == 0 {
             out.str("null");
         } else {
@@ -921,7 +930,7 @@ impl WorldRef<'_> {
         if ptr.is_null() {
             return None;
         }
-        let mut out = JsonOutput::new(alloc);
+        let mut out = TextOutput::new(alloc);
         // SAFETY: the entry's typed downcast and proven recipe agree. The
         // shared guard keeps the variable in place throughout serialization.
         unsafe { write_recipe_value(entry.recipe, ptr, &mut out) };
