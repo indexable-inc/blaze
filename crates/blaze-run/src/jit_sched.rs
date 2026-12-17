@@ -28,6 +28,7 @@
 
 use core::fmt;
 
+use blaze_hash::hash_map::Entry;
 use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, VecDeque};
@@ -585,6 +586,22 @@ impl<'a> JitScheduler<'a> {
         if config.compile_workers == 0 {
             return Err(JitSchedError::ZeroCompileWorkers);
         }
+        // Each pool indexes parallel idle-ID and busy-job arrays. The larger
+        // element bounds both lengths, including on 32-bit targets.
+        let capacity = isize::MAX as usize / core::mem::size_of::<Option<JobKey>>();
+        let limit = u32::try_from(capacity).unwrap_or(u32::MAX);
+        if config.compile_workers > limit {
+            return Err(JitSchedError::InvalidCompileWorker {
+                worker: JitWorkerId(config.compile_workers - 1),
+                count: limit,
+            });
+        }
+        if config.tier_up_workers > limit {
+            return Err(JitSchedError::InvalidTierUpWorker {
+                worker: TierUpWorkerId(config.tier_up_workers - 1),
+                count: limit,
+            });
+        }
         let cw = config.compile_workers as usize;
         let mut compile_idle = GuardedVec::with_capacity(cw);
         let mut compile_busy = GuardedVec::with_capacity(cw);
@@ -1016,8 +1033,7 @@ impl<'a> JitScheduler<'a> {
             // A re-probe may redirect a live demand before its old dependency
             // starts. No waiter need expire to make that queued job orphaned.
             if let Some(old) = blk.waiting_on.replace(dep_key).filter(|old| *old != dep_key) {
-                let job = self.jobs.get_mut(&old).expect("blocked dependency has a job");
-                if job.status == CompileStatus::Queued {
+                if let Some(job) = self.jobs.get_mut(&old).filter(|job| job.status == CompileStatus::Queued) {
                     job.dependents.shift_remove(&symbol_key);
                     if job.dependents.is_empty() && job.waiters.is_empty() {
                         self.jobs.remove(&old);
@@ -1272,12 +1288,9 @@ impl<'a> JitScheduler<'a> {
         ok: bool,
         out: &mut impl Extend<JitEffect>,
     ) -> Result<(), JitSchedError> {
-        let Some(slot) = self.compile_busy.get_mut(worker.0 as usize) else {
-            return Err(JitSchedError::InvalidCompileWorker {
-                worker,
-                count: self.config.compile_workers,
-            });
-        };
+        let invalid = JitSchedError::InvalidCompileWorker { worker, count: self.config.compile_workers };
+        let index = usize::try_from(worker.0).map_err(|_| invalid)?;
+        let slot = self.compile_busy.get_mut(index).ok_or(invalid)?;
         let Some(assigned) = *slot else {
             return Err(JitSchedError::CompileWorkerIdle { worker });
         };
@@ -1341,8 +1354,9 @@ impl<'a> JitScheduler<'a> {
                 }
                 for dep_key in job.dependents.iter().copied() {
                     // A timed-out demand can be replaced while its old dependency still runs.
-                    if self.blocked.get(&dep_key).is_some_and(|blk| blk.waiting_on == Some(completed_key)) {
-                        let blk = self.blocked.remove(&dep_key).expect("checked current dependency");
+                    let Entry::Occupied(entry) = self.blocked.entry(dep_key) else { continue };
+                    if entry.get().waiting_on == Some(completed_key) {
+                        let blk = entry.remove();
                         for waiter in blk.waiters.iter().copied() {
                             out.extend([JitEffect::FailDemand {
                                 run: dep_key.run,
@@ -1494,12 +1508,9 @@ impl<'a> JitScheduler<'a> {
         ok: bool,
         out: &mut impl Extend<JitEffect>,
     ) -> Result<(), JitSchedError> {
-        let Some(slot_ref) = self.tier_up_busy.get_mut(worker.0 as usize) else {
-            return Err(JitSchedError::InvalidTierUpWorker {
-                worker,
-                count: self.config.tier_up_workers,
-            });
-        };
+        let invalid = JitSchedError::InvalidTierUpWorker { worker, count: self.config.tier_up_workers };
+        let index = usize::try_from(worker.0).map_err(|_| invalid)?;
+        let slot_ref = self.tier_up_busy.get_mut(index).ok_or(invalid)?;
         let Some(assigned) = *slot_ref else {
             return Err(JitSchedError::TierUpWorkerIdle { worker });
         };
@@ -1767,7 +1778,10 @@ impl<'a> JitScheduler<'a> {
             let jobs = &mut self.jobs;
             let blocked = &self.blocked;
             self.demand_queue.retain(|key| {
-                let job = jobs.get_mut(key).expect("queued demand has a job");
+                let Some(job) = jobs.get_mut(key) else {
+                    out.extend([JitEffect::AbandonQueued { run: key.run, symbol: key.symbol }]);
+                    return false;
+                };
                 job.dependents.retain(|symbol| blocked.get(symbol).is_some_and(|blk| blk.waiting_on == Some(*key)));
                 if job.waiters.is_empty() && job.dependents.is_empty() {
                     jobs.remove(key);

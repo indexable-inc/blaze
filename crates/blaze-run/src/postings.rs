@@ -75,7 +75,7 @@ pub enum PostingsError {
     Tag { row: usize },
     /// A row is not after the one before it: the rows must be sorted and each once.
     Order { row: usize },
-    /// More rows than a u32 counts.
+    /// The count exceeds u32 or the record exceeds the addressable slice size.
     TooMany { rows: usize },
 }
 
@@ -90,7 +90,7 @@ impl fmt::Display for PostingsError {
             PostingsError::Order { row } => {
                 write!(f, "postings row {row} is not after row {}: rows are sorted and each once (rule 25)", row.saturating_sub(1))
             }
-            PostingsError::TooMany { rows } => write!(f, "{rows} postings rows: more than a u32 counts"),
+            PostingsError::TooMany { rows } => write!(f, "postings record too large to encode ({rows} rows)"),
         }
     }
 }
@@ -104,7 +104,10 @@ pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<GuardedVe
     rows.sort_unstable();
     rows.dedup();
     let count = u32::try_from(rows.len()).map_err(|_| PostingsError::TooMany { rows: rows.len() })?;
-    let mut out = with alloc = alloc { GuardedVec::with_capacity(HEADER + rows.len() * ROW) };
+    let len = rows.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(PostingsError::TooMany { rows: rows.len() })?;
+    let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());

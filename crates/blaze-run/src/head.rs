@@ -109,7 +109,7 @@ pub enum HeadError {
     TwoDigests { read: ReadName },
     /// A test asks a read that the reads given do not answer.
     Unanswered { test: TestId, read: ReadName },
-    /// More rows, asks or reads than a u32 counts.
+    /// A table count exceeds u32 or the record exceeds the addressable slice size.
     TooMany { what: &'static str, count: usize },
 }
 
@@ -153,7 +153,7 @@ impl fmt::Display for HeadError {
                 Hex(&test.0[..8]),
                 Hex(&read.0[..8])
             ),
-            HeadError::TooMany { what, count } => write!(f, "{count} suite head {what}: more than a u32 counts"),
+            HeadError::TooMany { what, count } => write!(f, "suite head too large to encode ({count} {what})"),
         }
     }
 }
@@ -172,6 +172,7 @@ fn encode_rows<'b>(
     rows: &[HeadRow<'_>],
     reads: &[(ReadName, ReadDigest)],
 ) -> Result<GuardedVec<'b, u8>, HeadError> using alloc: Alloc<'b> {
+    let tests = count(rows.len(), "rows")?;
     let mut order = LinearGuard::new(CapVec::with_capacity(rows.len()), |v| v.drop_with(alloc));
     for (at, row) in rows.iter().enumerate() {
         order.push((row.test, at));
@@ -205,11 +206,18 @@ fn encode_rows<'b>(
             }
         }
         let start = count(asks.len(), "asks")?;
-        ranges.push((start, count(scratch.len(), "asks")?));
+        let end = asks.len().checked_add(scratch.len()).ok_or(HeadError::TooMany { what: "asks", count: usize::MAX })?;
+        let total = count(end, "asks")?;
+        if end > (isize::MAX as usize) / ASK {
+            return Err(HeadError::TooMany { what: "asks", count: end });
+        }
+        ranges.push((start, total - start));
         asks.extend_from_slice(&scratch);
     }
-    let (tests, ask_count, read_count) = (count(order.len(), "rows")?, count(asks.len(), "asks")?, count(table.len(), "reads")?);
-    let mut out = GuardedVec::with_capacity(HEADER + order.len() * ROW + asks.len() * ASK + table.len() * READ);
+    let (ask_count, read_count) = (count(asks.len(), "asks")?, count(table.len(), "reads")?);
+    let (_, _, len) = table_ends(order.len(), asks.len(), table.len())
+        .ok_or(HeadError::TooMany { what: "rows including asks and reads", count: order.len() })?;
+    let mut out = GuardedVec::with_capacity(len);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&tests.to_le_bytes());
@@ -238,6 +246,16 @@ fn encode_rows<'b>(
         out.extend_from_slice(&digest.0);
     }
     Ok(out)
+}
+
+fn table_ends(tests: usize, asks: usize, reads: usize) -> Option<(usize, usize, usize)> {
+    let rows_end = HEADER.checked_add(tests.checked_mul(ROW)?)?;
+    let asks_end = rows_end.checked_add(asks.checked_mul(ASK)?)?;
+    let len = asks_end.checked_add(reads.checked_mul(READ)?)?;
+    if len > isize::MAX as usize {
+        return None;
+    }
+    Some((rows_end, asks_end, len))
 }
 
 /// A test's row as [`Head::row`] found it: its last outcome and micros, and where its asks are.
@@ -269,10 +287,7 @@ impl<'r> Head<'r> {
             return Err(HeadError::NotThisRecord);
         }
         let (tests, asks, reads) = (le32(bytes, 8) as usize, le32(bytes, 12) as usize, le32(bytes, 16) as usize);
-        let rows_end = tests.checked_mul(ROW).and_then(|n| n.checked_add(HEADER));
-        let asks_end = asks.checked_mul(ASK).and_then(|n| rows_end.and_then(|end| end.checked_add(n)));
-        let reads_end = reads.checked_mul(READ).and_then(|n| asks_end.and_then(|end| end.checked_add(n)));
-        let (Some(rows_end), Some(asks_end), Some(len)) = (rows_end, asks_end, reads_end) else {
+        let Some((rows_end, asks_end, len)) = table_ends(tests, asks, reads) else {
             return Err(HeadError::Length { tests, asks, reads, len: bytes.len() });
         };
         if len != bytes.len() || le32(bytes, 20) != 0 {
@@ -341,7 +356,7 @@ impl<'r> Head<'r> {
             match self.rows[mid * ROW..mid * ROW + 32].cmp(&test.0[..]) {
                 core::cmp::Ordering::Less => low = mid + 1,
                 core::cmp::Ordering::Greater => high = mid,
-                core::cmp::Ordering::Equal => return Some(self.row_at(mid)),
+                core::cmp::Ordering::Equal => return self.row_at(mid),
             }
         }
         None
@@ -350,12 +365,17 @@ impl<'r> Head<'r> {
     /// Every row, in test id order.
     pub fn rows(&self) -> impl Iterator<Item = RowRef> {
         let head = *self;
-        (0..head.tests).map(move |at| head.row_at(at))
+        (0..head.tests).map_while(move |at| head.row_at(at))
     }
 
-    /// The asks of `row`'s last run, in [`Ask`] order, each once.
+    /// The asks of `row`'s last run, in [`Ask`] order, each once. A row from another
+    /// head whose range falls outside this table yields no asks.
     pub fn asks(&self, row: RowRef) -> Asks<'r> {
         let asks: &'r [u8] = self.asks;
+        let entries = asks.len() / ASK;
+        if row.start > entries || row.count > entries - row.start {
+            return Asks { bytes: &[] };
+        }
         Asks { bytes: &asks[row.start * ASK..(row.start + row.count) * ASK] }
     }
 
@@ -387,13 +407,11 @@ impl<'r> Head<'r> {
         Ok(())
     }
 
-    fn row_at(&self, at: usize) -> RowRef {
-        let bytes = &self.rows[at * ROW..(at + 1) * ROW];
-        let Some(last) = last_of(bytes) else {
-            unreachable!("suite head row {at}: `Head::open` refused every row whose outcome does not decode (rule 74)")
-        };
+    fn row_at(&self, at: usize) -> Option<RowRef> {
+        let bytes = self.rows.chunks_exact(ROW).nth(at)?;
+        let last = last_of(bytes)?;
         let kept = Kept { test: TestId(word(bytes, 0)), last, micros: le64(bytes, MICROS_AT) };
-        RowRef { kept, start: le32(bytes, START_AT) as usize, count: le32(bytes, COUNT_AT) as usize }
+        Some(RowRef { kept, start: le32(bytes, START_AT) as usize, count: le32(bytes, COUNT_AT) as usize })
     }
 
     /// The read table's row of `name`, by one binary search.
@@ -580,6 +598,7 @@ mod tests {
         assert_eq!(head.len(), 4);
         for (row, asks) in [(a, &[f0, f2, Ask::Read(r1)][..]), (b, &[f1][..]), (c, &[f1, Ask::Read(r0)][..]), (d, &[][..])] {
             let found = head.row(row.test).expect("every written test has a row");
+            assert_eq!(Head::EMPTY.asks(found).len(), 0);
             assert_eq!(found.kept, Kept { test: row.test, last: row.last, micros: row.micros });
             let mut back = GuardedVec::new_in(blaze_own::testing::heap().alloc());
             for ask in head.asks(found) {

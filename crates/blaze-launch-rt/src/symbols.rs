@@ -61,8 +61,9 @@ static TABLE: Lock<Option<Table>> = Lock::new("launch.symbols", None);
 
 /// One more placed body. `mapping` is the reach limit, which may exceed the actual reservation.
 pub fn add(base: usize, mapping: usize, offset: u64, len: u64, name: &str) {
-    let Some(end) = offset.checked_add(len).filter(|&end| end <= mapping as u64) else { return };
-    if len == 0 || base.checked_add(end as usize).is_none() {
+    let Some(end) = offset.checked_add(len) else { return };
+    let Ok(end) = usize::try_from(end) else { return };
+    if len == 0 || end > mapping || base.checked_add(end).is_none() {
         return;
     }
     // The lock has no poisoning: a thread that panicked under it left the table whole, as a
@@ -73,7 +74,7 @@ pub fn add(base: usize, mapping: usize, offset: u64, len: u64, name: &str) {
     if table.base != base {
         return;
     }
-    table.len = table.len.max(end as usize);
+    table.len = table.len.max(end);
     table.bodies.push((offset, len, name.into()));
 }
 
@@ -92,15 +93,26 @@ fn section(name: u32, kind: u32, offset: u64, size: u64, link: u32, info: u32, e
 }
 
 /// The ELF file of `bodies`: a header, four section headers (null, `.symtab`, `.strtab`,
-/// `.shstrtab`), then the three sections' bytes.
+/// `.shstrtab`), then the three sections' bytes. Returns an empty vector if the
+/// ELF name offsets or the host file length cannot represent this table.
 pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
     let symbols = 64 + 4 * 64 + NAMES.len();
-    let names = symbols + (bodies.len() + 1) * SYMBOL;
+    let Some(names) = bodies.len().checked_add(1)
+        .and_then(|count| count.checked_mul(SYMBOL))
+        .and_then(|bytes| symbols.checked_add(bytes))
+        .filter(|&start| start < isize::MAX as usize)
+    else { return Vec::new() };
     let mut strings = vec![0u8]; // alloc: the file's bytes, once a file
     let mut table = vec![0u8; SYMBOL]; // alloc: as above; the first symbol is null
     for (offset, len, name) in bodies {
         let mut symbol = [0u8; SYMBOL];
-        symbol[0..4].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        let Ok(name_at) = u32::try_from(strings.len()) else { return Vec::new() };
+        let Some(next) = strings.len().checked_add(name.len()).and_then(|n| n.checked_add(1))
+        else { return Vec::new() };
+        if next > isize::MAX as usize - names {
+            return Vec::new();
+        }
+        symbol[0..4].copy_from_slice(&name_at.to_le_bytes());
         symbol[4] = 0x12; // a global function
         symbol[6..8].copy_from_slice(&0xfff1u16.to_le_bytes()); // defined: SHN_ABS
         symbol[8..16].copy_from_slice(&offset.to_le_bytes());
@@ -134,7 +146,7 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
 /// `<unknown>`, and the launcher says so once (`symbols: off`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SymbolsError {
-    /// `memfd_create` refused the file.
+    /// The symbol file could not be represented or created.
     Create { errno: Errno },
     /// `write` to the memfd refused after `done` of `of` bytes.
     Write { done: usize, of: usize, errno: Errno },
@@ -146,7 +158,7 @@ impl core::fmt::Display for SymbolsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let at = "(blaze-launch-rt symbols.rs)";
         match *self {
-            SymbolsError::Create { errno } => write!(f, "memfd_create of the symbol file refused: {errno} {at}"),
+            SymbolsError::Create { errno } => write!(f, "cannot create symbol file: {errno} {at}"),
             SymbolsError::Write { done, of, errno } => {
                 write!(f, "writing the symbol file refused after {done} of {of} bytes: {errno} {at}")
             }
@@ -161,6 +173,10 @@ impl core::error::Error for SymbolsError {}
 
 /// A memfd that holds `bytes`: its descriptor, left open for the life of the process.
 fn kept(bytes: &[u8]) -> Result<i32, SymbolsError> {
+    // Even a table with no bodies has an ELF header. Never publish an overflow sentinel.
+    if bytes.is_empty() {
+        return Err(SymbolsError::Create { errno: Errno::Overflow });
+    }
     let file = memfd_create(blaze_sys::Path::new(c"blaze-launch-symbols"), MemfdFlags::CLOSE_ON_EXEC)
         .map_err(|errno| SymbolsError::Create { errno })?;
     let mut done = 0;

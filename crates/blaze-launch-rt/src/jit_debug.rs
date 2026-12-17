@@ -223,8 +223,10 @@ fn size32(len: usize, what: &'static str) -> Result<u32, JitError> {
 
 /// Writes the 4-byte length of the run starting at `at` (the length field itself) up to the end.
 fn patch_len(out: &mut cap::Vec<u8>, at: usize, what: &'static str) -> Result<(), JitError> {
-    let len = size32(out.len() - at - 4, what)?;
-    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    let end = at.checked_add(4).ok_or(JitError::TooLarge { what })?;
+    let len = size32(out.len().checked_sub(end).ok_or(JitError::TooLarge { what })?, what)?;
+    let field = out.as_mut_slice().get_mut(at..end).ok_or(JitError::TooLarge { what })?;
+    field.copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
@@ -240,7 +242,7 @@ fn ileb(out: &mut cap::Vec<u8>, value: i64) using alloc: Alloc<'_> {
 
 /// Checks the batch: sorted, disjoint, non-empty, names without NUL, positions sorted and
 /// inside each function.
-fn check(batch: &[Code<'_>]) -> Result<(), JitError> {
+fn check(batch: &[Code<'_>]) -> Result<u64, JitError> {
     let mut end = 0u64;
     for code in batch {
         if code.len == 0 {
@@ -261,14 +263,15 @@ fn check(batch: &[Code<'_>]) -> Result<(), JitError> {
             last = position.at;
         }
     }
-    Ok(())
+    Ok(end)
 }
 
 /// The batch's debugger object: ELF64 for `arch`, a symbol and a compile unit with its line
 /// table a function (the module says the form). `batch` is sorted by address. Deterministic: the
 /// same batch and lines give the same bytes.
 pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap::Vec<u8>, JitError> using alloc: Alloc<'_> {
-    check(batch)?;
+    let hi = check(batch)?;
+    let lo = batch.first().map_or(0, |first| first.at);
     let mut strtab = guard(cap::Vec::new(), alloc);
     strtab.push(0);
     let mut symtab = guard(cap::Vec::new(), alloc);
@@ -327,8 +330,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
             line.extend_from_slice(&[0, 0, 0, 0]);
         }
         line.push(0);
-        let header_len = size32(line.len() - header_len_at - 4, ".debug_line header")?;
-        line[header_len_at..header_len_at + 4].copy_from_slice(&header_len.to_le_bytes());
+        patch_len(&mut line, header_len_at, ".debug_line header")?;
         line.extend_from_slice(&[0, 9, c::DW_LNE_SET_ADDRESS]);
         line.extend_from_slice(&code.at.to_le_bytes());
         let (mut pc, mut file, mut row, mut column) = (0u32, 1u64, 1i64, 0u32);
@@ -381,23 +383,24 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
 
     // Layout: the header, then each section's bytes (8-aligned), then the section headers.
     let parts: [&[u8]; 6] = [symtab.as_slice(), strtab.as_slice(), &c::ABBREV, info.as_slice(), line.as_slice(), c::SHSTRTAB];
-    let mut offsets = [0u64; 6];
+    let mut offsets = [0usize; 6];
     let mut at = c::EHDR;
-    for (i, part) in parts.iter().enumerate() {
-        offsets[i] = at as u64;
-        at = (at + part.len()).next_multiple_of(8);
+    let too_large = JitError::TooLarge { what: "ELF object" };
+    for (offset, part) in offsets.iter_mut().zip(parts.iter()) {
+        *offset = at;
+        let end = at.checked_add(part.len()).ok_or(too_large)?;
+        at = end.checked_add(7).ok_or(too_large)? & !7;
     }
     let shoff = at;
-    let (lo, hi) = match (batch.first(), batch.last()) {
-        (Some(first), Some(last)) => (first.at, last.at + u64::from(last.len)),
-        (None, None) | (None, Some(_)) | (Some(_), None) => (0, 0),
-    };
+    let total = shoff.checked_add(8 * c::SHDR)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or(too_large)?;
     let em = match arch {
         Arch::Arm64 => c::EM_AARCH64,
         Arch::X86_64 => c::EM_X86_64,
         Arch::Nvptx64 | Arch::Amdgpu => return Err(JitError::UnsupportedArch(arch)),
     };
-    let mut out = guard(cap::Vec::with_capacity(shoff + 8 * c::SHDR), alloc);
+    let mut out = guard(cap::Vec::with_capacity(total), alloc);
     out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     u16le(&mut out, c::ET_EXEC);
     u16le(&mut out, em);
@@ -412,11 +415,12 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
     u16le(&mut out, c::SHDR as u16);
     u16le(&mut out, 8);
     u16le(&mut out, 7);
-    for (i, part) in parts.iter().enumerate() {
-        out.resize(offsets[i] as usize, 0);
+    for (&offset, part) in offsets.iter().zip(parts.iter()) {
+        out.resize(offset, 0);
         out.extend_from_slice(part);
     }
     out.resize(shoff, 0);
+    let offsets = offsets.map(|offset| offset as u64);
     // (type, flags, addr, offset, size, link, info, align, entsize) for sections 0 to 7.
     let headers: [(u32, u64, u64, u64, u64, u32, u32, u64, u64); 8] = [
         (0, 0, 0, 0, 0, 0, 0, 0, 0),

@@ -119,7 +119,7 @@ impl Counter {
 }
 
 /// The offset of [`Counter::queued`] in a [`Counter`], which the count stub stores to.
-const QUEUED: u32 = 8;
+const QUEUED: u8 = 8;
 
 /// Which kind of stub a slot's word names: the control thread stores a body at a kind's body
 /// word offset ([`body_offset`]).
@@ -135,9 +135,11 @@ pub enum Kind {
 /// The bytes of a count stub (AArch64), including its trailing body-word `.quad`.
 #[cfg(target_arch = "aarch64")]
 pub const COUNT_STUB: usize = 64;
+// Mark has a single layout. Any host may query it, only AArch64 emits it.
+const MARK_BODY: usize = 40;
 /// The bytes of a mark stub (AArch64), including its trailing body-word `.quad`.
 #[cfg(target_arch = "aarch64")]
-pub const MARK_STUB: usize = 48;
+pub const MARK_STUB: usize = MARK_BODY + 8;
 /// The bytes of a hook stub (AArch64): `adr x16, .; b hook_entry; .quad slot; .quad body`.
 #[cfg(target_arch = "aarch64")]
 pub const HOOK_STUB: usize = 24;
@@ -162,7 +164,7 @@ pub const MARK_SLOTS: u32 = 1 << 24;
 pub const fn body_offset(kind: Kind) -> usize {
     match kind {
         Kind::Count => 56,
-        Kind::Mark => 40,
+        Kind::Mark => MARK_BODY,
         Kind::Hook | Kind::Span | Kind::Alloc => TAGGED_BODY,
     }
 }
@@ -181,13 +183,13 @@ pub const SPAN_STUB: usize = HOOK_STUB;
 #[cfg(target_arch = "x86_64")]
 pub const ALLOC_STUB: usize = HOOK_STUB;
 
-/// The byte offset of the body-word `.quad` in a stub of each kind: x86-64 makes no mark stub.
+/// The byte offset of the body-word `.quad`. Mark describes the AArch64-only format.
 #[cfg(target_arch = "x86_64")]
 pub const fn body_offset(kind: Kind) -> usize {
     match kind {
         Kind::Count => 40,
         Kind::Hook | Kind::Span | Kind::Alloc => TAGGED_BODY,
-        Kind::Mark => panic!("x86-64 makes no mark stub"),
+        Kind::Mark => MARK_BODY,
     }
 }
 
@@ -442,7 +444,6 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
     if !counter.is_multiple_of(16) {
         return Err(OutOfReach { what: "a count stub's counter is not 16-aligned", from: at, to: counter });
     }
-    let queued_off = u8::try_from(QUEUED).expect("Counter::queued offset fits disp8");
     let mut bytes = [0xcc; COUNT_STUB];
     //  0: mov r11, counter
     bytes[0..2].copy_from_slice(&[0x49, 0xbb]);
@@ -454,7 +455,7 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
     // 18: dec r10d; mov [r11], r10d; jmp 34
     bytes[18..26].copy_from_slice(&[0x41, 0xff, 0xca, 0x45, 0x89, 0x13, 0xeb, 0x08]);
     // 26: mov dword ptr [r11 + 8], 1  ; queued
-    bytes[26..34].copy_from_slice(&[0x41, 0xc7, 0x43, queued_off, 1, 0, 0, 0]);
+    bytes[26..34].copy_from_slice(&[0x41, 0xc7, 0x43, QUEUED, 1, 0, 0, 0]);
     // 34: jmp qword ptr [rip]  ; the body word at 40
     bytes[34..40].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
     bytes[40..48].copy_from_slice(&body.to_le_bytes());
@@ -592,7 +593,7 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
         ldr_lit(16, 24),
         br(16),
         movz_w(17, 1),
-        str_w(17, 16, QUEUED),
+        str_w(17, 16, u32::from(QUEUED)),
         ldr_lit(16, 8),
         br(16),
     ];
@@ -649,7 +650,7 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
     ];
     let mut bytes = [0u8; MARK_STUB];
     emit(&code, &mut bytes);
-    bytes[40..48].copy_from_slice(&body.to_le_bytes());
+    bytes[MARK_BODY..].copy_from_slice(&body.to_le_bytes());
     Ok(bytes)
 }
 
@@ -1497,7 +1498,7 @@ pub mod test_reads {
         if ptr.is_null() {
             return None;
         }
-        let cstr = CStr::from_bytes_until_nul(buf).expect("successful getcwd must terminate the path");
+        let Ok(cstr) = CStr::from_bytes_until_nul(buf) else { return None };
         cstr.to_str().ok()
     }
 

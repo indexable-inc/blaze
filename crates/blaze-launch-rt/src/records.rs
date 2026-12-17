@@ -397,7 +397,7 @@ fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> O
         return None;
     }
     let aug_len = if personality { 8 } else { 0 };
-    if record[24] != aug_len || check_cfi(record.get(25 + usize::from(aug_len)..end)?).is_err() {
+    if *record.get(24)? != aug_len || check_cfi(record.get(25 + usize::from(aug_len)..end)?).is_err() {
         return None;
     }
     bytes.get(..fde.checked_add(end)?.checked_add(4)?)
@@ -444,6 +444,9 @@ impl Records for Loaded {
                     Static::At(address as u64)
                 }
                 true => {
+                    if core::alloc::Layout::from_size_align(size.max(1), align).is_err() {
+                        return Err(format!("invalid thread-local layout for `{}`", record.name));
+                    }
                     tls::key().map_err(|errno| {
                         format!("pthread_key_create for the program's thread-locals failed with errno {errno}")
                     })?;
@@ -475,7 +478,9 @@ impl Records for Loaded {
                 place::place_static(&record, &bounds, &addresses, scratch)
                     .map_err(|why| format!("the static `{}`: {why}", record.name))?;
             }
-            match statics[&def.number] {
+            match statics.get(&def.number).copied()
+                .ok_or_else(|| format!("missing allocation for static {}", def.number))?
+            {
                 // Zeroes are what the mapping holds already.
                 Static::At(address) if !record.bytes.is_empty() => data
                     .fill(address as usize, scratch)
@@ -519,8 +524,10 @@ impl Records for Loaded {
         if at.at % align != 0 {
             return Err(format!("`{}` entry at {:#x} requires alignment {align}", record.name, at.at));
         }
+        let padded = record.size.checked_next_multiple_of(8)
+            .ok_or_else(|| format!("`{}`: code alignment overflows", record.name))?;
         let pool = place::pool(&record, KEPT).map_err(|why| format!("`{}`: {why}", record.name))?;
-        if pool.len > record.size.next_multiple_of(8) && at.at % 8 != 0 {
+        if pool.len > padded && at.at % 8 != 0 {
             return Err(format!("`{}`: unaligned word pool at code base {:#x}", record.name, at.at));
         }
         if at.at.checked_add(pool.len).is_none() || bodies.contains_key(&at.at) {
@@ -548,8 +555,16 @@ impl Records for Loaded {
                     Bound::Function { thunk, .. } => Some(*thunk),
                     Bound::At(_) | Bound::Tls { .. } => None,
                 };
-                let personality = entry.personality.and_then(|it| address(&bounds[it as usize]));
-                let lsda = entry.lsda.map(|it| addresses[it as usize]);
+                let personality = match entry.personality {
+                    Some(it) => Some(bounds.get(it as usize).and_then(address)
+                        .ok_or_else(|| format!("`{}`: invalid personality function {it}", record.name))?),
+                    None => None,
+                };
+                let lsda = match entry.lsda {
+                    Some(it) => Some(*addresses.get(it as usize)
+                        .ok_or_else(|| format!("`{}`: missing LSDA datum {it}", record.name))?),
+                    None => None,
+                };
                 let fde = unwind::entry(entry, at.at, record.size, personality, lsda, scratch)
                     .map_err(|why| format!("`{}`: its unwind entry: {why}", record.name))?;
                 let address = data
@@ -562,7 +577,10 @@ impl Records for Loaded {
         // Named before it is placed: a backtrace can only ask once a thread is in it.
         // Not on macOS: its standard library asks dyld's image list (`symbols`).
         #[cfg(target_os = "linux")]
-        crate::symbols::add(at.words as usize, crate::drive::REACH as usize, at.at - at.words, bind.len, record.name);
+        crate::symbols::add(
+            at.words as usize, crate::drive::REACH as usize,
+            at.at.checked_sub(at.words).ok_or("code precedes the slot table")?, bind.len, record.name,
+        );
         let body = Body { len: bind.len, name: record.name.into(), frame, registered: false };
         bodies.insert(at.at, body);
         Ok(())
@@ -661,8 +679,10 @@ impl Records for Loaded {
         // mutable guest statics over the same bytes as a TLS initializer.
         for (&var, source) in vars.iter().zip(&image.tls) {
             if source.init_len != 0 {
-                let begin = source.init as usize;
-                let bytes = &image.data[begin..begin + source.init_len as usize];
+                let begin = usize::try_from(source.init).map_err(|_| "invalid TLS initializer offset")?;
+                let len = usize::try_from(source.init_len).map_err(|_| "invalid TLS initializer length")?;
+                let bytes = image.data.get(begin..).and_then(|rest| rest.get(..len))
+                    .ok_or("image TLS initializer outside relocated data")?;
                 let init: &'static [u8] = Box::leak(Box::from(bytes));
                 // SAFETY: each pointer comes from a distinct Box::into_raw above.
                 // Only its address has been embedded, and no guest can use it yet.
@@ -710,7 +730,10 @@ impl Records for Loaded {
             };
             // Not on macOS: its standard library asks dyld's image list (`symbols`).
             #[cfg(target_os = "linux")]
-            crate::symbols::add(place.words as usize, crate::drive::REACH as usize, at - place.words, body.len, &body.name);
+            crate::symbols::add(
+                place.words as usize, crate::drive::REACH as usize,
+                at.checked_sub(place.words).ok_or("image body precedes the slot table")?, body.len, &body.name,
+            );
             // clone: the body's name, kept for the life of the body
             bodies.insert(at, Body { len: body.len, name: body.name.clone().into(), frame, registered: false });
         }

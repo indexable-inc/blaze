@@ -87,16 +87,22 @@ impl Word {
         Word(STUB_BIT | watch.0 as u64)
     }
 
-    /// What a call that loaded this word runs.
+    /// What a call that loaded this word runs. A malformed word names no
+    /// usable code or stub, so request resolution instead of aliasing a body.
     pub const fn names(self) -> Names {
-        if self.0 == 0 {
+        if self.0 & STUB_BIT != 0 {
+            let watch = self.0 & !STUB_BIT;
+            if watch > u16::MAX as u64 {
+                return Names::Need;
+            }
+            return Names::Stub(Watch(watch as u16));
+        }
+        let payload = self.0 & !OPTIMIZED_BIT;
+        if payload == 0 || payload > u32::MAX as u64 + 1 {
             return Names::Need;
         }
-        if self.0 & STUB_BIT != 0 {
-            return Names::Stub(Watch(self.0 as u16));
-        }
         let tier = if self.0 & OPTIMIZED_BIT != 0 { Tier::Optimized } else { Tier::Fast };
-        Names::Code { body: Body(((self.0 & !OPTIMIZED_BIT) - 1) as u32), tier }
+        Names::Code { body: Body((payload - 1) as u32), tier }
     }
 }
 
@@ -275,17 +281,15 @@ impl<'id> Slots<'id> {
         if slots == 0 {
             return Err(Error::Config { what: "a table of no slot", value: 0 });
         }
-        if u64::from(most_bodies) >= STUB_BIT {
-            return Err(Error::Config {
-                what: "more bodies than a word numbers",
-                value: u64::from(most_bodies),
-            });
-        }
-        let table = Rows::from_elem_in(
+        let count = usize::try_from(slots).map_err(|_| Error::Config {
+            what: "slot count exceeds address space",
+            value: u64::from(slots),
+        })?;
+        let table = Rows::try_from_elem_in(
             alloc,
             Row { slot_word: Word::NEED, body_word: Word::NEED, watch: Watch::NONE },
-            slots as usize,
-        );
+            count,
+        ).map_err(|_| Error::Config { what: "cannot allocate slot table", value: u64::from(slots) })?;
         Ok(Slots {
             table,
             bodies: Vec::new(),
@@ -300,7 +304,8 @@ impl<'id> Slots<'id> {
     }
 
     pub fn slots(&self) -> u32 {
-        self.table.len() as u32
+        // The table has its original u32 length for the lifetime of the run.
+        u32::try_from(self.table.len()).unwrap_or(u32::MAX)
     }
 
     /// The epoch last published.
@@ -360,10 +365,11 @@ impl<'id> Slots<'id> {
                 return Err(Error::Same { slot, code });
             }
         }
-        if self.bodies.len() as u64 >= u64::from(self.most_bodies) {
+        let next = u32::try_from(self.bodies.len()).map_err(|_| Error::Full { most: self.most_bodies })?;
+        if next >= self.most_bodies {
             return Err(Error::Full { most: self.most_bodies });
         }
-        let body = Body(self.bodies.len() as u32);
+        let body = Body(next);
         let raw = *alloc.alloc();
         with alloc = raw {
             self.bodies.push(Placed { slot, tier, code, life: Life::Bound, on_stack: false });
@@ -392,6 +398,7 @@ impl<'id> Slots<'id> {
         }
         if let Names::Code { body: old, .. } = old.names() {
             self.bodies[old.0 as usize].life = Life::Retired;
+            // At most one retirement per publication, bounded by most_bodies (u32).
             let epoch = self.epoch + 1;
             self.epoch = epoch;
             with alloc = raw {

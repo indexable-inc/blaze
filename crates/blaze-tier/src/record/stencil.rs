@@ -214,11 +214,9 @@ pub fn extract_stencil<'a>(
                 let Ok(idx) = usize::try_from(index) else {
                     return Err(FormError::NoSuchTarget { at, target: index });
                 };
-                let Some(&existing) = remap.get(idx) else {
-                    return Err(FormError::NoSuchTarget { at, target: index });
-                };
-                if existing != LOCAL_OWN_CODE {
-                    return Ok(existing);
+                let slot = remap.get_mut(idx).ok_or(FormError::NoSuchTarget { at, target: index })?;
+                if *slot != LOCAL_OWN_CODE {
+                    return Ok(*slot);
                 }
                 let next = params.targets.len();
                 if next >= usize::from(LOCAL_OWN_RELRO) {
@@ -226,9 +224,7 @@ pub fn extract_stencil<'a>(
                 }
                 let local_idx = u16::try_from(next)
                     .map_err(|_| FormError::TooLarge { what: "stencil local target table" })?;
-                if let Some(slot) = remap.get_mut(idx) {
-                    *slot = local_idx;
-                }
+                *slot = local_idx;
                 let target = view.target(idx);
                 // Grow before taking ownership of the name so a failed reserve cannot strand it.
                 params.targets.reserve(1);
@@ -271,8 +267,8 @@ fn normalize_stream_target<I: Copy + Eq + TryFrom<u32>>(
         OWN_CODE => Some(own_code),
         OWN_RELRO => Some(own_relro),
         target => {
-            let index = usize::try_from(target).expect("read validated the target index");
-            let slot = &mut remap[index];
+            let Ok(index) = usize::try_from(target) else { return None };
+            let slot = remap.get_mut(index)?;
             if *slot == own_code {
                 let Ok(local) = I::try_from(*next) else {
                     return None;
@@ -280,8 +276,8 @@ fn normalize_stream_target<I: Copy + Eq + TryFrom<u32>>(
                 if local == own_relro {
                     return None;
                 }
+                *next = (*next).checked_add(1)?;
                 *slot = local;
-                *next += 1;
             }
             Some(*slot)
         }

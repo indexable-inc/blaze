@@ -412,7 +412,7 @@ impl Code {
         self.within(call, at, len)?;
         // A decommit may have replaced pages between the base and this live window.
         let write_ptr = self.write.as_ptr().wrapping_add(at);
-        let exec_ptr = self.exec_at(at);
+        let exec_ptr = self.exec_at(at)?;
         // SAFETY: `write_ptr..write_ptr + len` is inside the writable view (`within` checked
         // above), never unmapped, exclusively owned by `&mut self`, and no program thread reads
         // or executes these bytes while written (the module's invariant).
@@ -519,11 +519,14 @@ impl Code {
     // maintenance must never borrow the whole span as an exclusive byte slice.
     fn flush_address(&self, at: usize, len: usize) -> Result<NonNull<u8>, SysError> {
         self.within("flush_range", at, len)?;
-        Ok(self.exec_at(at))
+        self.exec_at(at)
     }
 
-    fn exec_at(&self, at: usize) -> NonNull<u8> {
-        self.exec.map_addr(|base| base.checked_add(at).expect("mapped address"))
+    fn exec_at(&self, at: usize) -> Result<NonNull<u8>, SysError> {
+        let addr = self.exec.addr().checked_add(at).ok_or(SysError {
+            call: "executable address", errno: Errno::Fault.raw().into(), at, len: self.len,
+        })?;
+        Ok(self.exec.with_addr(addr))
     }
 
     /// Opens a linear [`CodePatchBatch`] guard that stages executable writes via `copy_raw` and
@@ -686,7 +689,8 @@ impl<'a> CodePatchBatch<'a> {
 impl Drop for CodePatchBatch<'_> {
     fn drop(&mut self) {
         if !self.finished && self.len > 0 {
-            debug_assert!(false, "CodePatchBatch dropped with {} unflushed executable span(s); call finish()", self.len);
+            // A later write can fail after earlier spans were staged. Preserve
+            // the caller's error and still drain those spans on every build.
             for i in 0..self.len {
                 let (lo, hi) = self.spans[i];
                 if hi > lo {
@@ -1791,7 +1795,7 @@ impl Data {
         if end > self.committed {
             use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
             let pg = page()?;
-            let want = end.next_multiple_of(pg).min(self.len);
+            let want = end.checked_next_multiple_of(pg).ok_or(full)?.min(self.len);
             let commit_bytes = want - self.committed;
             let ptr = self.base.as_ptr().wrapping_add(self.committed).cast();
             // SAFETY: the page-aligned suffix is still reserved by this Data and unexposed.

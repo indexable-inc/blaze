@@ -327,9 +327,9 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             return Err(ServeError::ClockBack { now, last: self.last });
         }
         self.last = now;
-        self.steps += 1;
+        self.steps = self.steps.saturating_add(1);
         if self.plant.has(ServePlant::SweepEveryChild) {
-            self.steps += self.children.len() as u64;
+            self.steps = self.steps.saturating_add(self.children.len() as u64);
         }
         // An observed exit wins a tie with its own deadline. Other children
         // still expire before we emit the reap, in the usual deadline order.
@@ -403,7 +403,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     fn made(&mut self, worker: WorkerId, answer: H::Answer, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
-        let workers = self.held.len() as u32;
+        let workers = u32::try_from(self.held.len()).map_err(|_| ServeError::Full { what: "workers' holds" })?;
         let hold = self.held.get_mut(worker.0 as usize).ok_or(ServeError::NoWorker { worker, workers })?;
         let (child, seq) = (*hold).ok_or(ServeError::WorkerIdle { worker })?;
         // Before releasing the worker, reserve the whole answer prefix this
@@ -429,7 +429,8 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             }
             return push(effects, Effect::Dropped { child, seq, answer });
         }
-        let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
+        let offset = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })?;
+        let at = usize::try_from(offset).map_err(|_| ServeError::LostSlot { child, seq })?;
         let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
         if plant.has(ServePlant::AnswerAsMade) {
             *slot = Slot::Written;
@@ -458,7 +459,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
                 effects.push(Effect::Answer { child, seq, answer });
             }
         }
-        self.steps += moved;
+        self.steps = self.steps.saturating_add(moved);
         Ok(())
     }
 
@@ -500,7 +501,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
             self.kill(child, KillWhy::Stopped, effects)?;
             self.heap_pop();
         }
-        self.steps += at;
+        self.steps = self.steps.saturating_add(at);
         Ok(())
     }
 
@@ -524,7 +525,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
                 }
             }
             self.heap_pop();
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(1);
         }
         if let Some(entry) = deferred {
             result = result.and_then(|()| effects.try_reserve(1).map_err(|_| ServeError::Full { what: "effects" }));
@@ -542,7 +543,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
                 break;
             }
             self.heap_pop();
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(1);
         }
     }
 
@@ -552,7 +553,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         let skip_second = self.plant.has(ServePlant::SkipSecondAsk);
         while !self.idle.is_empty() || (give_busy && !self.waiting.is_empty()) {
             let Some(&(child, seq)) = self.waiting.front() else { break };
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(1);
             let row = self.children.get_mut(child.0 as usize).ok_or(ServeError::NoChild { child })?;
             if row.state != ChildState::Serving || seq.0 < row.first {
                 self.waiting.pop_front();
@@ -562,7 +563,8 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
                 self.waiting.pop_front();
                 continue;
             }
-            let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
+            let offset = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })?;
+            let at = usize::try_from(offset).map_err(|_| ServeError::LostSlot { child, seq })?;
             let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
             effects.try_reserve(1).map_err(|_| ServeError::Full { what: "effects" })?;
             let Slot::Waiting(ask) = core::mem::replace(slot, Slot::Given) else {

@@ -1073,17 +1073,15 @@ impl ShmPromoteRing {
             let Some(done) = self.try_pop_done() else {
                 break;
             };
-            let slot_idx_usize = usize::try_from(done.slot_idx).unwrap_or(usize::MAX);
-            let offset_usize = usize::try_from(done.native_offset).ok();
-            let native_addr = offset_usize.and_then(|off| native_base.checked_add(off));
+            let slot = usize::try_from(done.slot_idx).ok().and_then(|idx| slot_table.get(idx));
+            let native_addr = usize::try_from(done.native_offset).ok().and_then(|off| {
+                let addr = native_base.checked_add(off)?;
+                addr.checked_add(usize::try_from(done.code_len).ok()?)?;
+                Some(addr)
+            });
 
-            match (slot_table.get(slot_idx_usize), native_addr) {
-                (Some(slot_word), Some(addr))
-                    if done.slot_idx < self.slot_count()
-                        && addr != 0
-                        && done.code_len > 0
-                        && addr.checked_add(done.code_len as usize).is_some() =>
-                {
+            match (slot, native_addr) {
+                (Some(slot_word), Some(addr)) if done.slot_idx < self.slot_count() && addr != 0 && done.code_len > 0 => {
                     before_swap(done, addr);
                     // Release (`STLR` on AArch64): publishes the compiled native machine code
                     // (synchronized via `Acquire` on `DoneCell::seq`) and `before_swap` metadata

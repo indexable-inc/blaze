@@ -44,9 +44,10 @@ pub struct Retired {
 }
 
 impl Retired {
-    /// One past the last byte. [`Appender::append`] refused a range for which this wraps.
+    /// One past the last byte, capped at `usize::MAX` for unsubmitted ranges.
+    /// [`Appender::append`] rejects overflow before publishing a range.
     pub fn end(&self) -> usize {
-        self.start + self.len
+        self.start.saturating_add(self.len)
     }
 
     fn holds(&self, address: usize) -> bool {

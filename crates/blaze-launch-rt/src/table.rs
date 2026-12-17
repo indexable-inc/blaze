@@ -872,9 +872,11 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
             let Some(pair) = read_word::<16>(record as u64) else {
                 return false;
             };
-            let (caller, saved_pc) = pair.split_at(8);
-            let next = usize::from_ne_bytes(caller.try_into().expect("8-byte frame pointer"));
-            let returns = usize::from_ne_bytes(saved_pc.try_into().expect("8-byte return address"));
+            let [caller, saved_pc] = pair.as_chunks::<8>().0 else {
+                return false;
+            };
+            let next = usize::from_ne_bytes(*caller);
+            let returns = usize::from_ne_bytes(*saved_pc);
             if area.start < returns && returns <= area.end {
                 let Ok(at) = u64::try_from(returns - area.start) else {
                     return false;

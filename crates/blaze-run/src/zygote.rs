@@ -165,7 +165,7 @@ impl Gate {
         if threads != 1 {
             return Err(ForkError::Threads { count: threads, forks: self.forks });
         }
-        self.forks += 1;
+        self.forks = self.forks.saturating_add(1);
         Ok(OneThread { _sealed: () })
     }
 
@@ -397,7 +397,7 @@ impl<'a> Capture<'a> {
 
     fn take(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
-        self.total += bytes.len() as u64;
+        self.total = self.total.saturating_add(bytes.len() as u64);
         if bytes.len() >= OUTPUT_CAP {
             self.tail.clear();
             self.tail.extend_from_slice(&bytes[bytes.len() - OUTPUT_CAP..]);
@@ -782,45 +782,43 @@ enum Read<'r> {
     Bad,
 }
 
-fn read_stream(bytes: &[u8], row: u32, check_digest: bool, stacks_asked: bool) -> Read<'_> {
+fn read_stream(mut bytes: &[u8], row: u32, check_digest: bool, stacks_asked: bool) -> Read<'_> {
     let mut ended = None;
     let mut stacks = None;
-    let mut from = 0;
-    while from < bytes.len() {
-        let len = match wire::frame(&bytes[from..]) {
-            Ok(Frame::Whole { len }) => len,
-            Ok(Frame::Need { .. }) | Err(_) => return Read::Bad,
-        };
-        match wire::open_with(&bytes[from..from + len], check_digest) {
+    while !bytes.is_empty() {
+        let Some((message, rest)) = next_frame(bytes) else { return Read::Bad };
+        match wire::open_with(message, check_digest) {
             Ok(Message::Ended(report)) if report.row == row && ended.is_none() => ended = Some(report),
             Ok(Message::Stacks(frames)) if frames.row == row && stacks.is_none() && stacks_asked => stacks = Some(frames),
             Ok(Message::Ended(_) | Message::Stacks(_)) | Err(_) => return Read::Bad,
         }
-        from += len;
+        bytes = rest;
     }
     Read::Good { ended, stacks }
 }
 
 /// Holds whole messages including exactly one `Stacks` (checked fully when the run is decided).
-fn holds_stacks(bytes: &[u8]) -> bool {
-    let mut from = 0;
+fn holds_stacks(mut bytes: &[u8]) -> bool {
     let mut stacks = 0;
     // At most one report and one stack dump are legal. Never rescan an arbitrary
     // prefix of duplicate frames on every byte delivered during the grace period.
     for _ in 0..2 {
-        if from == bytes.len() {
+        if bytes.is_empty() {
             break;
         }
-        match wire::frame(&bytes[from..]) {
-            Ok(Frame::Whole { len }) => {
-                // The kind byte of a whole header (wire.rs: 1 is `Stacks`).
-                stacks += u8::from(bytes[from + 8] == 1);
-                from += len;
-            }
-            Ok(Frame::Need { .. }) | Err(_) => return false,
-        }
+        let Some((message, rest)) = next_frame(bytes) else { return false };
+        // The kind byte of a whole header (wire.rs: 1 is `Stacks`).
+        stacks += u8::from(message.get(8) == Some(&1));
+        bytes = rest;
     }
-    from == bytes.len() && stacks == 1
+    bytes.is_empty() && stacks == 1
+}
+
+fn next_frame(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    match wire::frame(bytes) {
+        Ok(Frame::Whole { len }) => Some(bytes.split_at(len)),
+        Ok(Frame::Need { .. }) | Err(_) => None,
+    }
 }
 
 /// A counted report copied out into the result.

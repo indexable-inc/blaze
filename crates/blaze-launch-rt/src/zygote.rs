@@ -191,7 +191,8 @@ pub fn threads<'s>() -> Result<u32, DriverError<'s>> {
     {
         let info = thread::proc_task_info(thread::getpid())
             .map_err(|err| sys_err("proc_pidinfo(PROC_PIDTASKINFO)", err, None))?;
-        return Ok(info.pti_threadnum.max(0) as u32);
+        return u32::try_from(info.pti_threadnum)
+            .map_err(|_| sys_err("proc_pidinfo: negative thread count", Errno::Inval, None));
     }
     #[cfg(target_os = "linux")]
     {
@@ -204,11 +205,11 @@ pub fn threads<'s>() -> Result<u32, DriverError<'s>> {
         if len == 0 {
             return Err(DriverError::Call { call: "read(/proc/self/stat)", errno: 0, row: None });
         }
-        let text = &buf[..len];
-        let Some(close) = text.iter().rposition(|byte| *byte == b')') else {
+        let text = buf.get(..len).ok_or_else(|| sys_err("read(/proc/self/stat)", Errno::Overflow, None))?;
+        let Some(fields) = text.iter().rposition(|byte| *byte == b')').and_then(|at| text.get(at + 1..)) else {
             return Err(DriverError::Call { call: "parse /proc/self/stat", errno: 0, row: None });
         };
-        let Some(field) = text[close + 1..].split(|byte| *byte == b' ').filter(|part| !part.is_empty()).nth(17) else {
+        let Some(field) = fields.split(|byte| *byte == b' ').filter(|part| !part.is_empty()).nth(17) else {
             return Err(DriverError::Call { call: "parse /proc/self/stat", errno: 0, row: None });
         };
         let mut count = 0u32;
@@ -216,7 +217,9 @@ pub fn threads<'s>() -> Result<u32, DriverError<'s>> {
             if !digit.is_ascii_digit() {
                 return Err(DriverError::Call { call: "parse /proc/self/stat", errno: 0, row: None });
             }
-            count = count.saturating_mul(10).saturating_add(u32::from(digit - b'0'));
+            count = count.checked_mul(10)
+                .and_then(|n| n.checked_add(u32::from(digit - b'0')))
+                .ok_or_else(|| sys_err("parse /proc/self/stat thread count", Errno::Overflow, None))?;
         }
         return Ok(count);
     }
@@ -314,18 +317,26 @@ impl Pipes {
         buf: &mut [u8],
         mut consume: impl FnMut(&[u8]) -> Result<(), PoolError>,
     ) -> Result<(), DriverError<'s>> {
+        let row = self.row;
         let slot = match stream {
             Stream::Report => &mut self.report,
             Stream::Output => &mut self.output,
         };
-        let fd = slot.as_ref().expect("each open stream is polled once").fd();
+        let fd = slot.as_ref().ok_or_else(|| {
+            sys_err("poll returned a closed test pipe", Errno::BadF, Some(row))
+        })?.fd();
         for _ in 0..16 {
             match io::read(fd, buf) {
                 Ok(0) => {
                     *slot = None;
                     return consume(&[]).map_err(DriverError::Pool);
                 }
-                Ok(n) => consume(&buf[..n]).map_err(DriverError::Pool)?,
+                Ok(n) => {
+                    let bytes = buf.get(..n).ok_or_else(|| {
+                        sys_err("read(test child's pipe)", Errno::Overflow, Some(row))
+                    })?;
+                    consume(bytes).map_err(DriverError::Pool)?;
+                }
                 Err(Errno::Intr) => continue,
                 Err(Errno::Again) => break,
                 Err(err) => return Err(sys_err("read(test child's pipe)", err, None)),
@@ -556,7 +567,8 @@ pub fn run<'s, S: Suite>(
                 while matches!(io::read(wake, &mut buf), Ok(n) if n > 0) {}
                 continue;
             };
-            let one = &mut pipes[index];
+            let one = pipes.as_mut_slice().get_mut(index)
+                .ok_or_else(|| sys_err("poll returned an unknown test pipe", Errno::Inval, None))?;
             let child = one.child;
             one.read_ready(stream, &mut buf, |bytes| {
                 if bytes.is_empty() {
@@ -968,7 +980,7 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
             Ok(n) => n,
             Err(err) => return Some(i32::from(err.raw())),
         };
-        if got == room {
+        if got >= room {
             return Some(i32::from(Errno::Overflow.raw()));
         }
         for one in &list[..got] {

@@ -633,12 +633,12 @@ impl JitTelemetryReport {
 
     /// Active slice of ranked cold-compile waste offenders.
     pub fn cold_waste_items(&self) -> &[ColdWasteItem] {
-        &self.top_cold_waste[..self.top_cold_waste_len]
+        &self.top_cold_waste[..self.top_cold_waste_len.min(TOP_COLD_WASTE_CAP)]
     }
 
     /// Active slice of top-10 largest stack frames.
     pub fn top_stack_frames(&self) -> &[StackFrameRank] {
-        &self.top_frames[..self.top_frames_len]
+        &self.top_frames[..self.top_frames_len.min(TOP_FRAMES_CAP)]
     }
 
     /// Renders a compact, deterministic `blaze-tab` report into `out`.

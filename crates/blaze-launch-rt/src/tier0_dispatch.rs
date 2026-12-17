@@ -348,7 +348,8 @@ impl Tier0DispatchRuntime {
         if native_base == 0 {
             return Err(DispatchInitError::ZeroNativeBase);
         }
-        let slot_count = usize::try_from(ring.slot_count()).unwrap_or(0);
+        let slot_count = usize::try_from(ring.slot_count())
+            .map_err(|_| DispatchInitError::Ring(ShmRingError::LayoutOverflow))?;
         let mut words = Vec::with_capacity(slot_count);
         let mut meta = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {

@@ -64,9 +64,19 @@ impl<'a> Heat<'a> {
         if config.bound == 0 {
             return Err(Error::Config { what: "a bound of 0 makes every function hot", value: 0 });
         }
+        let count = usize::try_from(slots).map_err(|_| Error::Config {
+            what: "slot count exceeds address space",
+            value: u64::from(slots),
+        })?;
+        let mut hot = GuardedVec::new();
+        hot.try_reserve(count).map_err(|_| Error::Config {
+            what: "cannot allocate heat table",
+            value: u64::from(slots),
+        })?;
+        hot.resize(count, false);
         Ok(Heat {
             config,
-            hot: GuardedVec::from_elem(false, slots as usize),
+            hot,
             #[cfg(test)]
             plant: Plant::None,
         })
@@ -87,7 +97,7 @@ impl<'a> Heat<'a> {
     /// a later event of the same slot (a stub that fired again before its word was gone) is
     /// nothing.
     pub fn reached(&mut self, slot: SlotId, hot: &mut GuardedVec<'_, SlotId>) -> Result<(), Error> {
-        let slots = self.hot.len() as u32;
+        let slots = u32::try_from(self.hot.len()).unwrap_or(u32::MAX);
         let Some(was) = self.hot.get_mut(slot.index()) else {
             return Err(Error::NoSlot { slot, slots });
         };

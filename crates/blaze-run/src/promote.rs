@@ -150,14 +150,28 @@ impl<'a> Promote<'a> {
         if config.max_cluster == 0 {
             return Err(Error::Config { what: "a cluster maximum of no bytes", value: 0 });
         }
+        let count = usize::try_from(slots).map_err(|_| Error::Config {
+            what: "slot count exceeds address space", value: u64::from(slots),
+        })?;
+        let heat = Heat::new(slots, heat)?;
+        let mut samples = GuardedVec::new_in(alloc);
+        let mut admitted = GuardedVec::new_in(alloc);
+        samples.try_reserve(count).map_err(|_| Error::Config {
+            what: "cannot allocate sample table", value: u64::from(slots),
+        })?;
+        admitted.try_reserve(count).map_err(|_| Error::Config {
+            what: "cannot allocate admission table", value: u64::from(slots),
+        })?;
+        samples.resize(count, 0);
+        admitted.resize(count, false);
         Ok(Promote {
             alloc,
             config,
-            heat: Heat::new(slots, heat)?,
-            samples: GuardedVec::from_elem(0, slots as usize),
+            heat,
+            samples,
             edges: BTreeMap::new_in(alloc),
             ready: GuardedVec::new(),
-            admitted: GuardedVec::from_elem(false, slots as usize),
+            admitted,
             next: 0,
             #[cfg(test)]
             plant: Plant::None,
@@ -175,8 +189,8 @@ impl<'a> Promote<'a> {
     }
 
     fn check(&self, slot: SlotId) -> Result<(), Error> {
-        let slots = self.samples.len() as u32;
         if slot.index() >= self.samples.len() {
+            let slots = u32::try_from(self.samples.len()).unwrap_or(u32::MAX);
             return Err(Error::NoSlot { slot, slots });
         }
         Ok(())

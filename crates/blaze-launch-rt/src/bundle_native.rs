@@ -659,7 +659,9 @@ pub fn load_bundle_natives(
     // Verify ALL embedded native entries upfront once (Rule 22: proof tokens).
     let mut verified_buf: [Option<VerifiedNative<'_>>; blaze_launch::bundle_archive::MOST_EMBEDDED_NATIVES] =
         [None; blaze_launch::bundle_archive::MOST_EMBEDDED_NATIVES];
-    for (index, slot) in verified_buf.iter_mut().take(count).enumerate() {
+    let verified_entries = verified_buf.get_mut(..count)
+        .ok_or(RunModeError::BootImage { why: "BZBA01 native count exceeds capacity" })?;
+    for (index, slot) in verified_entries.iter_mut().enumerate() {
         let entry = archive
             .native(index)
             .ok_or(RunModeError::BootImage { why: "BZBA01 native entry out of range" })?;
@@ -672,8 +674,8 @@ pub fn load_bundle_natives(
     let mut primary_index: Option<usize> = None;
     let mut primary_record: Option<RecordId> = None;
 
-    for index in 0..count {
-        let Some(verified) = verified_buf[index] else {
+    for (index, &item) in verified_entries.iter().enumerate() {
+        let Some(verified) = item else {
             return Err(RunModeError::BootImage { why: "BZBA01 verified native entry missing" });
         };
         let entry = verified.entry();

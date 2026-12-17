@@ -81,12 +81,12 @@ pub(crate) struct Names<'a> {
 impl<'a> Names<'a> {
     /// The names of a parent started with `functions` in slots `0..`: no slot past them unless
     /// it was made by [`Parent::growing`].
-    pub(crate) fn new(functions: &[Function], alloc: Alloc<'a>) -> Names<'a> {
+    pub(crate) fn new(functions: &[Function], most: u32, alloc: Alloc<'a>) -> Names<'a> {
         let mut by_instance = Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None });
-        for (at, function) in functions.iter().enumerate() {
-            by_instance.insert(function.instance, SlotId(at as u32));
+        for (at, function) in (0..most).zip(functions.iter()) {
+            by_instance.insert(function.instance, SlotId(at));
         }
-        Names { by_instance, told: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }), most: functions.len() as u32 }
+        Names { by_instance, told: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }), most }
     }
 
     /// Slots survive refusal. Only declarations staged by this call failed

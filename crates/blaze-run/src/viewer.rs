@@ -181,6 +181,7 @@ pub fn read(bytes: &[u8], most_slots: usize, slots: &mut GuardedVec<'_, SlotId>)
         FALSE => false,
         _ => return Err(Bad::Unexpected { at, wanted: "bool" }),
     };
+    let at = reader.at;
     let len = reader.head(ARRAY, "array of slots")?;
     if len > most_slots as u64 {
         return Err(Bad::TooMany { slots: len, most: most_slots });
@@ -190,7 +191,8 @@ pub fn read(bytes: &[u8], most_slots: usize, slots: &mut GuardedVec<'_, SlotId>)
     if len > (bytes.len() - reader.at) as u64 {
         return Err(Bad::Truncated { at: bytes.len() });
     }
-    slots.reserve(len as usize);
+    let count = usize::try_from(len).map_err(|_| Bad::TooLarge { at, what: "slot count", found: len })?;
+    slots.try_reserve(count).map_err(|_| Bad::TooLarge { at, what: "slot storage", found: len })?;
     for _ in 0..len {
         let at = reader.at;
         let found = reader.head(UINT, "slot")?;

@@ -84,6 +84,9 @@ pub const MOST_REGRESSION: usize = 64;
 pub const MOST_CORPUS: usize = 4_096;
 /// The longest test path, in bytes.
 pub const MOST_PATH: usize = 1_024;
+// Each encoded count or length is checked against its cap before writing.
+const _: () = assert!(MOST_REGRESSION <= u32::MAX as usize && MOST_CORPUS <= u32::MAX as usize);
+const _: () = assert!(MOST_PATH <= u32::MAX as usize && MOST_TAPE_BYTES <= u32::MAX as usize);
 /// A searched entry's length: two u64 seeds.
 const SEARCHED_BYTES: usize = 16;
 
@@ -238,7 +241,8 @@ pub enum TapesError {
     Kind { byte: u8 },
     /// A reserved header byte is not zero.
     Padding { at: usize },
-    /// The record ends inside `field`; `len` is its length.
+    /// The record ends inside `field`; `len` is its length. Encoding reports
+    /// a zero-length header if the output cannot reserve the record.
     Cut { field: Field, len: usize },
     /// More bytes after the last entry.
     Trailing { end: usize, len: usize },
@@ -267,6 +271,7 @@ impl fmt::Display for TapesError {
                 write!(f, "tapes record kind {byte}: none of failing (0), regression (1), corpus (2), searched (3)")
             }
             TapesError::Padding { at } => write!(f, "tapes record header byte {at} is reserved and not zero"),
+            TapesError::Cut { field: Field::Header, len: 0 } => f.write_str("cannot reserve space for the tapes record"),
             TapesError::Cut { field, len } => write!(f, "tapes record of {len} bytes ends inside {field:?}"),
             TapesError::Trailing { end, len } => {
                 write!(f, "tapes record's last entry ends at byte {end} but the record has {len} bytes")
@@ -314,16 +319,16 @@ pub fn encode<A: Allocator>(rec: &TapesRecord<'_>, out: &mut Vec<u8, A>) -> Resu
         if entry.tape.len() > MOST_TAPE_BYTES {
             return Err(TapesError::TapeTooLong { tape, len: entry.tape.len() });
         }
-        size += ENTRY_HEAD + entry.tape.len();
+        // Even capped corpus entries together can exceed a 32-bit address space.
+        size = size.checked_add(ENTRY_HEAD).ok_or(TapesError::Cut { field: Field::EntryHead { tape }, len: size })?;
+        size = size.checked_add(entry.tape.len()).ok_or(TapesError::Cut { field: Field::EntryBytes { tape }, len: size })?;
     }
     let start = out.len();
-    out.reserve(size);
+    out.try_reserve(size).map_err(|_| TapesError::Cut { field: Field::Header, len: 0 })?;
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.push(rec.kind.byte());
     out.extend_from_slice(&[0; 3]);
-    // Both conversions are in range: the count is at most `MOST_CORPUS`, the path at most
-    // `MOST_PATH`, a tape at most `MOST_TAPE_BYTES`, each checked above.
     out.extend_from_slice(&(rec.tapes.len() as u32).to_le_bytes());
     out.extend_from_slice(&rec.test.0);
     out.extend_from_slice(&rec.address.0);

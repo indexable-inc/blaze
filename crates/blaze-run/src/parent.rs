@@ -383,15 +383,14 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
         let raw = *alloc.alloc();
         let n = functions.len();
-        if n > u32::MAX as usize {
-            return Err(Error::Full { most: u32::MAX });
-        }
+        let slots = u32::try_from(n).map_err(|_| Error::Full { most: u32::MAX })?;
         let ids = with alloc = raw { Self::index_functions(functions) }?;
-        let mut table = Rows::with_capacity_in(alloc, n);
+        let mut table = Rows::try_with_capacity_in(alloc, n)
+            .map_err(|_| Error::Config { what: "cannot allocate parent slot table", value: u64::from(slots) })?;
         for function in functions {
             table.push(alloc, Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
         }
-        let names = declare::Names::new(functions, raw);
+        let names = declare::Names::new(functions, slots, raw);
         Ok(Parent {
             names,
             config,
@@ -417,7 +416,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     fn slots(&self) -> u32 {
-        self.table.len() as u32
+        u32::try_from(self.table.len()).unwrap_or(u32::MAX)
     }
 
     fn instance(&self, slot: SlotId) -> InstanceKey {
@@ -802,11 +801,12 @@ impl<'id, 'a> Parent<'id, 'a> {
     pub fn tick(&mut self, now: Nanos, out: &mut GuardedVec<'_, Effect>) {
         self.now = self.now.max(now);
         for slot in expired(&self.deadlines, self.now) {
-            let holds = match self.state(slot) {
-                State::Compiling { priority, .. } => Some(priority),
-                State::Blocked { .. } | State::Queued { deadline: Some(_), .. } => None,
-                State::Unasked | State::Looking { .. } | State::Queued { deadline: None, .. }
-                | State::Ready { .. } | State::Failed { .. } => unreachable!("only pending compiles have deadlines"),
+            // State::deadline indexes only pending work. Only a compile already
+            // dispatched to a worker retains that worker after timeout.
+            let holds = if let State::Compiling { priority, .. } = self.state(slot) {
+                Some(priority)
+            } else {
+                None
             };
             let why = Why::Overran { bound: self.config.compile_bound };
             let error = CompileError { function: self.instance(slot), slot, why };
@@ -911,7 +911,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                 self.set(slot, State::Compiling { priority, deadline });
                 self.running += 1;
                 self.running_background += u32::from(background);
-                self.compiles += 1;
+                self.compiles = self.compiles.saturating_add(1);
                 let key = self.key(slot);
                 out.push(Effect::Compile { slot, key, priority, deadline });
                 out.push(Effect::Say(RunEvent::Compiling { function: key.function }));

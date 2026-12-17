@@ -302,13 +302,14 @@ impl<'r> Waits<'r> {
             return Err(RegionError::NotATable { base: base.addr().get(), magic });
         }
         let rows = header.rows.load(Ordering::Relaxed);
-        if rows > room as u64 {
-            return Err(RegionError::RowsPastEnd { base: base.addr().get(), rows, bytes });
-        }
+        let count = match usize::try_from(rows) {
+            Ok(count) if count <= room => count,
+            Ok(_) | Err(_) => return Err(RegionError::RowsPastEnd { base: base.addr().get(), rows, bytes }),
+        };
         // SAFETY: `rows` rows fit after the header (just checked), aligned, readable for `'r`,
         // atomics valid at any bits.
         let rows = unsafe {
-            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), rows as usize)
+            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), count)
         };
         Ok(Self { rows })
     }

@@ -248,13 +248,21 @@ fn pop(heap: &mut Vec<Candidate>) -> Option<Candidate> {
 /// The offer set's digest, the part of the optimized record's key that names it (D100 point 8):
 /// BLAKE3 in derive-key mode under "blaze offer set v1", over the count as u32 little-endian and
 /// then each row's instance bytes and code bytes, in the order given. [`offer`] gives rows sorted
-/// by instance, so one graph gives one digest in any order. Refuses nothing.
+/// by instance, so one graph gives one digest in any order. Counts beyond the v1 range
+/// use a separate domain with a little-endian u64 count.
 pub fn offer_digest(offer: &[Callee]) -> [u8; 32] {
-    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze offer set v1");
-    // 2^32 rows of 64 bytes would be 256 GiB of offer: no set reaching here is that long, so
-    // the count always fits; it is never clipped.
-    let count = u32::try_from(offer.len()).expect("an offer set has fewer than 2^32 rows");
-    hasher.update(&count.to_le_bytes());
+    let mut hasher = match u32::try_from(offer.len()) {
+        Ok(count) => {
+            let mut h = blaze_blake3::Hasher::new_derive_key("blaze offer set v1");
+            h.update(&count.to_le_bytes());
+            h
+        }
+        Err(_) => {
+            let mut h = blaze_blake3::Hasher::new_derive_key("blaze offer set v2");
+            h.update(&(offer.len() as u64).to_le_bytes());
+            h
+        }
+    };
     for row in offer {
         hasher.update(&row.instance.0);
         hasher.update(&row.code.0);

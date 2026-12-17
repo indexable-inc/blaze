@@ -366,6 +366,12 @@ impl<'r> Verdict<'r> {
                     return Err(ResultError::TooLong { field: Capped::Text, len: w.text.len(), cap: TEXT_CAP });
                 }
                 check_output(fail.output.tail.len(), fail.output.total)?;
+                let text_len = u32::try_from(w.text.len()).map_err(|_| ResultError::TooLong {
+                    field: Capped::Text, len: w.text.len(), cap: TEXT_CAP,
+                })?;
+                let tail_len = u32::try_from(fail.output.tail.len()).map_err(|_| ResultError::TooLong {
+                    field: Capped::Output, len: fail.output.tail.len(), cap: OUTPUT_CAP,
+                })?;
                 let len = FAIL_FIXED + w.text.len() + fail.output.tail.len();
                 let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
                 out.extend_from_slice(&MAGIC);
@@ -386,10 +392,10 @@ impl<'r> Verdict<'r> {
                 };
                 out.extend_from_slice(&item);
                 out.extend_from_slice(&offset.to_le_bytes());
-                out.extend_from_slice(&(w.text.len() as u32).to_le_bytes());
+                out.extend_from_slice(&text_len.to_le_bytes());
                 out.extend_from_slice(&fail.output.digest);
                 out.extend_from_slice(&fail.output.total.to_le_bytes());
-                out.extend_from_slice(&(fail.output.tail.len() as u32).to_le_bytes());
+                out.extend_from_slice(&tail_len.to_le_bytes());
                 out.extend_from_slice(&[0; 4]);
                 out.extend_from_slice(w.text.as_bytes());
                 out.extend_from_slice(fail.output.tail);
@@ -495,10 +501,10 @@ fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
         0 => Ended::Panicked { message: text, at: place },
         1 => Ended::DidNotPanic,
         2 => Ended::PanicTextMissing { message: text, at: place },
-        3 => Ended::Signal { number: le32(bytes, 60) as i32 },
+        3 => Ended::Signal { number: i32::from_le_bytes(le32(bytes, 60).to_le_bytes()) },
         4 => Ended::TimedOut { after: Nanos(le64(bytes, 64)) },
         5 => Ended::Refused { refusal, what: text },
-        _ => Ended::NoReport { code: le32(bytes, 60) as i32, torn: le64(bytes, 64) },
+        _ => Ended::NoReport { code: i32::from_le_bytes(le32(bytes, 60).to_le_bytes()), torn: le64(bytes, 64) },
     };
     let output = Captured { digest: key(bytes, 112), total, tail: &bytes[FAIL_FIXED + text_len..] };
     Ok(Verdict::Fail(Failed { run: CheckoutKey(key(bytes, 16)), micros: le64(bytes, 48), ended, output }))
