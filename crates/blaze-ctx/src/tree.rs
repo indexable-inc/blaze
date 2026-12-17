@@ -18,15 +18,13 @@ use crate::format::DataFields;
 use crate::graph::{EdgeKind, GraphEdge, build_edges};
 
 /// On-disk cache schema version. Incompatible versions are refused and rebuilt cleanly (Rule 26).
-// V2 could pair an edited node with its pre-edit embedding, with no way to tell on load.
-pub const SCHEMA_VERSION: u32 = 3;
+// V3 lacks entry signatures, private functions and expression terms.
+pub const SCHEMA_VERSION: u32 = 4;
 
 // As in blaze-cbor, cap reservations until elements are validated. A list of nulls
 // costs one encoded byte per item but would reserve a full node for each.
 pub(crate) const MAX_CACHE_RESERVE: usize = 4096;
 
-/// Maximum exported items stored per crate entry file.
-const MAX_EXPORTS_PER_CRATE: usize = 64;
 /// Maximum excerpt bytes kept per heading slice.
 const MAX_HEADING_EXCERPT_BYTES: usize = 240;
 /// Maximum cleaned prose bytes stored in `DocNode::body_terms` for BM25 indexing.
@@ -163,11 +161,13 @@ pub fn format_slice_ptr<'a>(path: &str, start_line: u32, end_line: u32, alloc: A
     }
 }
 
-/// A public item exported from a crate's entry file (`src/lib.rs` or `src/main.rs`).
+/// An outlined declaration in a crate's entry file (`src/lib.rs` or `src/main.rs`).
 pub struct ExportItem<'a> {
     pub kind: Text<'a>,
     pub name: Text<'a>,
     pub line: u32,
+    pub end_line: u32,
+    pub signature: Text<'a>,
 }
 
 impl<'a> ExportItem<'a> {
@@ -177,8 +177,20 @@ impl<'a> ExportItem<'a> {
                 kind: Text::from_str(self.kind.as_str()),
                 name: Text::from_str(self.name.as_str()),
                 line: self.line,
+                end_line: self.end_line,
+                signature: Text::from_str(self.signature.as_str()),
             }
         }
+    }
+}
+
+fn clone_items<'a>(items: &[ExportItem<'_>], alloc: Alloc<'a>) -> Scratch<'a, ExportItem<'a>> {
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(items.len().min(MAX_CACHE_RESERVE));
+        for item in items {
+            out.push(item.clone_in(alloc));
+        }
+        out
     }
 }
 
@@ -195,6 +207,8 @@ pub struct CrateNode<'a> {
     pub design_docs: Scratch<'a, Text<'a>>,
     pub deps: Scratch<'a, Text<'a>>,
     pub exports: Scratch<'a, ExportItem<'a>>,
+    pub private_fns: Scratch<'a, ExportItem<'a>>,
+    pub source_terms: Text<'a>,
     pub hash: [u8; 32],
 }
 
@@ -212,13 +226,9 @@ impl<'a> CrateNode<'a> {
                 summary: Text::from_str(self.summary.as_str()),
                 design_docs: clone_str_vec(&self.design_docs),
                 deps: clone_str_vec(&self.deps),
-                exports: {
-                    let mut out = Scratch::with_capacity(self.exports.len().min(MAX_CACHE_RESERVE));
-                    for item in self.exports.as_slice() {
-                        out.push(item.clone_in(alloc));
-                    }
-                    out
-                },
+                exports: clone_items(self.exports.as_slice(), alloc),
+                private_fns: clone_items(self.private_fns.as_slice(), alloc),
+                source_terms: Text::from_str(self.source_terms.as_str()),
                 hash: self.hash,
             }
         }
@@ -1189,6 +1199,8 @@ fn parse_crate<'a>(
 
     let mut entry_lines = 1u32;
     let mut exports = Scratch::new();
+    let mut private_fns = Scratch::new();
+    let mut source_terms = Text::new();
     let mut entry_doc_summary = Text::new();
 
     if let Some(Ok(src)) = snap.entry_bytes.map(core::str::from_utf8) {
@@ -1203,16 +1215,8 @@ fn parse_crate<'a>(
                     entry_doc_summary = clean_single_line(cleaned, 220);
                 }
             }
-            if exports.len() < MAX_EXPORTS_PER_CRATE {
-                if let Some((kind, item_name)) = extract_rust_pub_item(trimmed) {
-                    exports.push(ExportItem {
-                        kind: Text::from_str(kind),
-                        name: Text::from_str(item_name),
-                        line: line_num,
-                    });
-                }
-            }
         }
+        crate::source::index_source(src, &mut exports, &mut private_fns, &mut source_terms, alloc);
         entry_lines = line_num.max(1);
     }
 
@@ -1239,77 +1243,10 @@ fn parse_crate<'a>(
         design_docs: drain_sorted_text(&mut design_docs),
         deps: drain_sorted_text(&mut deps),
         exports,
+        private_fns,
+        source_terms,
         hash,
     }
-}
-
-/// Extracts top-level `pub ...` item declarations from a trimmed Rust source line.
-fn extract_rust_pub_item(trimmed: &str) -> Option<(&'static str, &str)> {
-    let rest = trimmed.strip_prefix("pub ")?;
-    // Skip `pub(crate)`, `pub(super)`, etc. — only public exports.
-    if rest.starts_with('(') {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let (kind, after) = if let Some(r) = rest.strip_prefix("struct ") {
-        ("struct", r)
-    } else if let Some(r) = rest.strip_prefix("enum ") {
-        ("enum", r)
-    } else if let Some(r) = rest.strip_prefix("trait ") {
-        ("trait", r)
-    } else if let Some(r) = rest.strip_prefix("unsafe trait ") {
-        ("trait", r)
-    } else if let Some(r) = rest.strip_prefix("fn ") {
-        ("fn", r)
-    } else if let Some(r) = rest.strip_prefix("const fn ") {
-        ("fn", r)
-    } else if let Some(r) = rest.strip_prefix("unsafe fn ") {
-        ("fn", r)
-    } else if let Some(r) = rest.strip_prefix("async fn ") {
-        ("fn", r)
-    } else if let Some(r) = rest.strip_prefix("type ") {
-        ("type", r)
-    } else if let Some(r) = rest.strip_prefix("mod ") {
-        ("mod", r)
-    } else if let Some(r) = rest.strip_prefix("const ") {
-        ("const", r)
-    } else if let Some(r) = rest.strip_prefix("static ") {
-        ("static", r)
-    } else if let Some(r) = rest.strip_prefix("use ") {
-        let ident = extract_pub_use_target(r)?;
-        return Some(("use", ident));
-    } else {
-        return None;
-    };
-
-    let name = take_rust_ident(after.trim_start())?;
-    Some((kind, name))
-}
-
-fn take_rust_ident(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let first = *bytes.first()?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    let end = s.bytes().take_while(|&b| b.is_ascii_alphanumeric() || b == b'_').count();
-    s.get(..end)
-}
-
-fn extract_pub_use_target(after_use: &str) -> Option<&str> {
-    let clean = after_use.trim().trim_end_matches(';').trim();
-    if clean.is_empty() || clean.starts_with('{') || clean.contains('*') {
-        return None;
-    }
-    // For `pub use foo::Bar;` or `pub use foo::{A, B};`, capture the module or leaf name.
-    if let Some((prefix, _)) = clean.split_once("::{") {
-        return take_rust_ident(prefix.rsplit("::").next()?);
-    }
-    if let Some((_, alias)) = clean.split_once(" as ") {
-        return take_rust_ident(alias.trim());
-    }
-    let leaf = clean.rsplit("::").next().unwrap_or(clean);
-    take_rust_ident(leaf)
 }
 
 fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using alloc: Alloc<'a> {
@@ -2290,6 +2227,8 @@ impl<'a> ToValue<Alloc<'a>> for ExportItem<'_> {
             "kind": self.kind.as_str(),
             "name": self.name.as_str(),
             "line": self.line,
+            "end_line": self.end_line,
+            "signature": self.signature.as_str(),
         })
     }
 }
@@ -2308,7 +2247,7 @@ impl<'a> ToValue<Alloc<'a>> for HeadingSlice<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for CrateNode<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut m = Map::with_capacity_in(12, alloc);
+        let mut m = Map::with_capacity_in(14, alloc);
         m.field("id", self.id.as_str().to_value(alloc), alloc);
         m.field("name", self.name.as_str().to_value(alloc), alloc);
         m.field("path", self.path.as_str().to_value(alloc), alloc);
@@ -2320,6 +2259,8 @@ impl<'a> ToValue<Alloc<'a>> for CrateNode<'_> {
         m.field("design_docs", self.design_docs.as_slice().to_value(alloc), alloc);
         m.field("deps", self.deps.as_slice().to_value(alloc), alloc);
         m.field("exports", self.exports.as_slice().to_value(alloc), alloc);
+        m.field("private_fns", self.private_fns.as_slice().to_value(alloc), alloc);
+        m.field("source_terms", self.source_terms.as_str().to_value(alloc), alloc);
         m.field("hash", hash_to_value(&self.hash, alloc), alloc);
         Value::Map(m)
     }
@@ -2434,6 +2375,37 @@ fn req_hash<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<[u8; 32], CacheError<
     })
 }
 
+fn read_items<'a>(
+    rows: &[Value<Alloc<'a>>],
+    entry_lines: u32,
+    alloc: Alloc<'a>,
+) -> Result<Scratch<'a, ExportItem<'a>>, CacheError<'a>> {
+    with alloc = alloc {
+        let mut items = Scratch::with_capacity(rows.len().min(MAX_CACHE_RESERVE));
+        for row in rows {
+            let Value::Map(m) = row else {
+                return Err(CacheError::Malformed(Text::from_str("source item is not a map")));
+            };
+            let line = req_u32(m, "line")?;
+            let end_line = req_u32(m, "end_line")?;
+            let signature = req_text(m, "signature")?;
+            if line == 0 || end_line < line || end_line > entry_lines
+                || u32::try_from(signature.as_str().lines().count()) != Ok(end_line - line + 1)
+            {
+                return Err(CacheError::Malformed(Text::from_str("invalid source item line span")));
+            }
+            items.push(ExportItem {
+                kind: req_text(m, "kind")?,
+                name: req_text(m, "name")?,
+                line,
+                end_line,
+                signature,
+            });
+        }
+        Ok(items)
+    }
+}
+
 fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
     let Value::Map(m) = v else {
         return Err(CacheError::Malformed(Text::from_str("crate entry is not a map")));
@@ -2441,18 +2413,7 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
     let status_s = req_text(m, "status")?;
     let status = CrateStatus::from_label(status_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad crate status '{}'", status_s.as_str()))))?;
-    let exps_raw = req_list(m, "exports")?;
-    let mut exports = Scratch::with_capacity(exps_raw.len().min(MAX_EXPORTS_PER_CRATE));
-    for item in exps_raw {
-        let Value::Map(em) = item else {
-            return Err(CacheError::Malformed(Text::from_str("export entry is not a map")));
-        };
-        exports.push(ExportItem {
-            kind: req_text(em, "kind")?,
-            name: req_text(em, "name")?,
-            line: req_u32(em, "line")?,
-        });
-    }
+    let entry_lines = req_u32(m, "entry_lines")?;
     let id = req_text(m, "id")?;
     let name = req_text(m, "name")?;
     if id.as_str().strip_prefix("crate:") != Some(name.as_str()) {
@@ -2463,13 +2424,15 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
         name,
         path: req_text(m, "path")?,
         entry_file: req_text(m, "entry_file")?,
-        entry_lines: req_u32(m, "entry_lines")?,
+        entry_lines,
         status,
         domain: req_text(m, "domain")?,
         summary: req_text(m, "summary")?,
         design_docs: req_str_list(m, "design_docs")?,
         deps: req_str_list(m, "deps")?,
-        exports,
+        exports: read_items(req_list(m, "exports")?, entry_lines, alloc)?,
+        private_fns: read_items(req_list(m, "private_fns")?, entry_lines, alloc)?,
+        source_terms: req_text(m, "source_terms")?,
         hash: req_hash(m, "hash")?,
     })
 }

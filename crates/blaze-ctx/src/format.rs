@@ -299,9 +299,10 @@ impl<'a> ToValue<Alloc<'a>> for OutlineEntry<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for AreaExport<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut row = Map::with_capacity_in(3, alloc);
+        let mut row = Map::with_capacity_in(4, alloc);
         row.field("kind", self.kind.as_str().to_value(alloc), alloc);
         row.field("name", self.name.as_str().to_value(alloc), alloc);
+        row.field("signature", self.signature.as_str().to_value(alloc), alloc);
         row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
         Value::Map(row)
     }

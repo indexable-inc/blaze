@@ -2,7 +2,7 @@
   "crate": "blaze-bench",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3989,
+  "last_pr": 4242,
   "fixed": [
     {
       "pr": 3894,
@@ -101,6 +101,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 confirmed fixed-size scratch storage and typed clock, statistics and silicon errors. No legacy allocator containers or dead helpers found.",
     "H361 static audit. No macro definitions or allow attributes. The Windows probe propagates clock errors and the timed loop consumes each generic output after the optimizer barrier.",
-    "H392 made schedule word access checked. Fixed buffers and typed clock and statistics errors remain. No legacy containers, trivial macros or blaze-std dependency."
+    "H392 made schedule word access checked. Fixed buffers and typed clock and statistics errors remain. No legacy containers, trivial macros or blaze-std dependency.",
+    "H414 static audit confirmed SplitMix64 and native clock signatures. Added unrun PairSchedule tests for empty, partial and full words, clamped length and out-of-range indices. No production changes."
   ]
 }

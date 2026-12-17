@@ -63,6 +63,33 @@ fn size_classes_bound_the_largest() {
 }
 
 #[test]
+fn counter_lookup_handles_the_last_cell_and_both_missing_cases() {
+    const CELLS: &[u64] = &[1, u64::MAX];
+    const LAST: u64 = Used::counter(CELLS, 1);
+    assert_eq!(LAST, u64::MAX);
+    assert_eq!(Used::counter(CELLS, CELLS.len()), 0);
+    assert_eq!(Used::counter(CELLS, usize::MAX), 0);
+}
+
+#[test]
+fn grouped_pads_decimal_groups_and_propagates_writer_errors() {
+    assert_eq!(format!("{}", Grouped(0)), "0");
+    assert_eq!(format!("{}", Grouped(999)), "999");
+    assert_eq!(format!("{}", Grouped(1000)), "1,000");
+    assert_eq!(format!("{}", Grouped(1_000_007)), "1,000,007");
+    assert_eq!(format!("{}", Grouped(u64::MAX)), "18,446,744,073,709,551,615");
+
+    struct NoSeparator;
+    impl fmt::Write for NoSeparator {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            if text.contains(',') { Err(fmt::Error) } else { Ok(()) }
+        }
+    }
+    assert!(fmt::write(&mut NoSeparator, format_args!("{}", Grouped(999))).is_ok());
+    assert!(fmt::write(&mut NoSeparator, format_args!("{}", Grouped(1000))).is_err());
+}
+
+#[test]
 fn the_line_says_only_what_is_not_zero() {
     let mut used = Used::ZERO;
     used.cells.counts[Count::StoreGets.index()] = 96_285;

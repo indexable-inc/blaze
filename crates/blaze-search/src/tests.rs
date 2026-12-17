@@ -1,6 +1,6 @@
 //! Comprehensive `#![no_std]` unit tests for `blaze-search`.
 
-use blaze_own::{Alloc, DropWith, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
 
 use crate::{
     ActorKind, BSG1_MAGIC, DEFAULT_FRECENCY_HALF_LIFE_MS, DocId, DocInput, DocKind, Edge,
@@ -13,16 +13,16 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn collect_tokens(text: &str) -> Vec<String<Alloc<'static>>, Alloc<'static>> {
+fn collect_tokens(text: &str) -> LinearGuard<cap::Vec<cap::String>, impl FnOnce(cap::Vec<cap::String>)> {
     let a = heap();
-    let mut out = Vec::new_in(a);
-    for_each_token(text, |tok, _, _, _| {
-        out.push(String::from_str_in(tok, a));
+    let mut out = LinearGuard::new(cap::Vec::<cap::String>::new(), move |v| v.drop_with_alloc_elems(a));
+    for_each_token(text, |tok, _, _, _| with alloc = a {
+        out.push(cap::String::from_str(tok));
     });
     out
 }
 
-fn has_token(tokens: &[String<Alloc<'static>>], needle: &str) -> bool {
+fn has_token(tokens: &[cap::String], needle: &str) -> bool {
     tokens.iter().any(|t| t.as_str() == needle)
 }
 
@@ -88,6 +88,110 @@ fn unicode_diacritics_ligatures_greek_cyrillic_and_cjk_folding() {
     assert_eq!(dominant_script("インスタのストーリー"), ScriptKind::Kana);
     assert_eq!(dominant_script("数据库软件网络"), ScriptKind::Han);
     assert_eq!(dominant_script("Поиск по документам"), ScriptKind::Cyrillic);
+}
+
+#[test]
+fn blaze_operators_separate_search_terms_without_shifting_offsets() {
+    let source = "pub comptime fn shape()->type { input|>resolve.match {} }";
+    let mut expected = ["pub", "comptime", "fn", "shape", "type", "input", "resolve", "match"]
+        .into_iter();
+    for_each_token(source, |term, start, end, _| {
+        assert_eq!(Some(term), expected.next());
+        assert_eq!(source.get(start..end), Some(term));
+    });
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn allocation_refusal_preserves_document_ids_and_old_postings() {
+    let a = heap();
+    let events = blaze_own::testing::every_failure(&a, |allocator| {
+        let mut engine = SearchEngine::new_in(allocator);
+        let original = DocInput {
+            uri: "file://stable",
+            namespace: "old",
+            kind: DocKind::File,
+            updated_ms: 0,
+            fields: &[FieldSlice::new(FieldKind::Title, "original")],
+        };
+        let id = match engine.upsert_doc(original) {
+            Ok(id) => id,
+            Err(err) => {
+                assert!(matches!(err, crate::IndexError::Allocation(_)));
+                assert_eq!(engine.doc_count(), 0);
+                assert_eq!(engine.doc_by_uri(original.uri), None);
+                return Err(err);
+            }
+        };
+        let replacement = DocInput {
+            namespace: "a much longer replacement namespace",
+            fields: &[FieldSlice::new(FieldKind::Title, "many new independent terms for replacement")],
+            ..original
+        };
+        match engine.upsert_doc(replacement) {
+            Ok(updated) => {
+                assert_eq!(updated, id);
+                Ok(())
+            }
+            Err(err) => {
+                assert!(matches!(err, crate::IndexError::Allocation(_)));
+                assert_eq!(engine.doc_by_uri(original.uri), Some(id));
+                let old = engine.search(a, &SearchQuery::simple("original", 0));
+                assert!(matches!(old.hits.as_slice(), [hit] if hit.namespace.as_str() == "old"));
+                old.drop_with(a);
+                assert_eq!(engine.upsert_doc(replacement), Ok(id));
+                Err(err)
+            }
+        }
+    });
+    assert!(matches!(events, Ok(1..)), "{events:?}");
+}
+
+#[test]
+fn empty_search_and_zero_limit_preserve_match_metadata() {
+    let a = heap();
+    let mut engine = SearchEngine::new_in(a);
+    let query = SearchQuery::simple("router", 0).with_limit(0);
+    let empty = engine.search(a, &query).with_elapsed_us(7);
+    assert!(empty.hits.is_empty());
+    assert!(empty.facets.top_namespaces.is_empty());
+    let mut report = String::new_in(a);
+    empty.format_explain(&mut report).expect("write empty report");
+    assert_eq!(report.as_str(), "matched=0 returned=0 elapsed_us=7\n");
+    empty.drop_with(a);
+
+    engine.upsert_doc(DocInput {
+        uri: "file://router",
+        namespace: "core",
+        kind: DocKind::File,
+        updated_ms: 0,
+        fields: &[FieldSlice::new(FieldKind::Title, "router")],
+    }).expect("index router");
+    let limited = engine.search(a, &query);
+    assert!(limited.hits.is_empty());
+    assert_eq!(limited.total_matched, 1);
+    let facet = limited.facets.top_namespaces.first().expect("namespace before truncation");
+    assert_eq!((facet.label.as_str(), facet.count), ("core", 1));
+    limited.drop_with(a);
+}
+
+#[test]
+fn personalized_ranks_handle_empty_oversized_and_invalid_seeds() {
+    let a = heap();
+    let graph = EntityGraph::new_in(a);
+    for count in [0, usize::MAX] {
+        let ranks = with alloc = a {
+            graph.personalized_pagerank(count, &[], 0.85, 20, 1e-4)
+        };
+        assert!(ranks.is_empty());
+        ranks.drop_with(a);
+    }
+    let seeds = [(DocId(0), f32::NAN), (DocId(1), -1.0), (DocId(2), 1.0)];
+    let ranks = with alloc = a {
+        graph.personalized_pagerank(2, &seeds, 0.85, 20, 1e-4)
+    };
+    assert_eq!(ranks.as_slice(), graph.compute_pagerank(2, 0.85, 20, 1e-4).as_slice());
+    ranks.drop_with(a);
 }
 
 #[test]
@@ -320,11 +424,11 @@ fn pagerank_hub_beats_isolated_duplicate_and_ppr_biases_neighborhood() {
 
     // Verify bounded co-change cap prevents quadratic edge blowup
     let mut g = EntityGraph::new_in(a);
-    let mut huge_commit = Vec::with_capacity_in(100, a);
-    for i in 0..100u32 {
-        huge_commit.push(DocId(i));
+    let mut huge_commit = [DocId(0); 100];
+    for (slot, id) in huge_commit.iter_mut().zip(0u32..) {
+        *slot = DocId(id);
     }
-    g.add_cochange_group(huge_commit.as_slice(), 1.0);
+    g.add_cochange_group(&huge_commit, 1.0);
     assert_eq!(g.edge_count(), MAX_COCHANGE_GROUP * (MAX_COCHANGE_GROUP - 1));
     ppr_resp.drop_with(a);
     global_resp.drop_with(a);
@@ -397,38 +501,40 @@ fn frecency_exponential_decay_and_bsg1_roundtrip_and_checksum_rejection() {
     assert_eq!(encoded.as_slice().get(..4), Some(BSG1_MAGIC.as_slice()));
     assert_eq!(&encoded.as_slice()[4..6], &2u16.to_le_bytes());
     let decoded = SignalLedger::decode_bsg1(encoded.as_slice(), a).expect("valid BSG1 decode");
+    assert_eq!(decoded.frecency_score(doc, t0, hl), s0);
+    assert!(decoded.navboost_score(qsig, DocId(7), t0, hl) < 0.0);
+    assert_eq!(decoded.navboost_score(qsig, DocId(u32::MAX), t0, hl), 0.0);
     assert_eq!(decoded.events(), ledger.events());
 
     // Bit-flip corruption must fail BLAKE3 checksum
-    let mut corrupted = Vec::with_capacity_in(encoded.len(), a);
-    corrupted.extend_from_slice(encoded.as_slice());
-    if let Some(byte) = corrupted.get_mut(16) {
+    let mut bytes = with alloc = a {
+        LinearGuard::new(cap::Vec::from_slice(encoded.as_slice()), |v| v.drop_with(a))
+    };
+    if let Some(byte) = bytes.get_mut(16) {
         *byte ^= 0x01;
     }
     assert_eq!(
-        SignalLedger::decode_bsg1(corrupted.as_slice(), a).err(),
+        SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
         Some(LedgerError::ChecksumMismatch)
     );
 
     // Invalid magic, truncated, trailing bytes
-    let mut bad_magic = Vec::with_capacity_in(encoded.len(), a);
-    bad_magic.extend_from_slice(encoded.as_slice());
-    if let Some(b0) = bad_magic.get_mut(0) {
+    bytes.as_mut_slice().copy_from_slice(encoded.as_slice());
+    if let Some(b0) = bytes.get_mut(0) {
         *b0 = b'X';
     }
     assert_eq!(
-        SignalLedger::decode_bsg1(bad_magic.as_slice(), a).err(),
+        SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
         Some(LedgerError::InvalidMagic)
     );
     assert_eq!(
         SignalLedger::decode_bsg1(encoded.as_slice().get(..20).unwrap_or(&[]), a).err(),
         Some(LedgerError::Truncated)
     );
-    let mut trailing = Vec::with_capacity_in(encoded.len() + 1, a);
-    trailing.extend_from_slice(encoded.as_slice());
-    trailing.push(0xFF);
+    bytes.as_mut_slice().copy_from_slice(encoded.as_slice());
+    with alloc = a { bytes.push(0xFF); }
     assert_eq!(
-        SignalLedger::decode_bsg1(trailing.as_slice(), a).err(),
+        SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
         Some(LedgerError::TrailingBytes)
     );
 }
@@ -559,6 +665,20 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
     assert!(explain.as_str().contains("matched=4 returned=4 elapsed_us=42"));
     assert!(explain.as_str().contains("nav="));
     assert!(explain.as_str().contains("auth="));
+    struct HeaderOnly {
+        complete: bool,
+    }
+    impl core::fmt::Write for HeaderOnly {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            if self.complete {
+                return Err(core::fmt::Error);
+            }
+            self.complete = text.contains('\n');
+            Ok(())
+        }
+    }
+    let mut sink = HeaderOnly { complete: false };
+    assert_eq!(resp.format_explain(&mut sink), Err(core::fmt::Error));
     boosted.drop_with(a);
     only_msg.drop_with(a);
     resp.drop_with(a);
