@@ -59,6 +59,7 @@ use super::{
     seat::{Current, Named, Seats},
 };
 use crate::cx::{Canceller, Here};
+use crate::int::idx;
 
 /// Cache-line isolation stride: 128 bytes unconditionally across Apple Silicon, EPYC, and Graviton 5
 /// so adjacent-line spatial prefetchers never false-share hot atomics or per-group queues at 128 cores.
@@ -131,7 +132,7 @@ impl Topology {
         let mut groups = Vec::with_capacity_in(sizes.len(), Global);
         let mut next = 0;
         for &(class, size) in sizes {
-            let mut cpus = Vec::with_capacity_in(size as usize, Global);
+            let mut cpus = Vec::with_capacity_in(idx(size), Global);
             for _ in 0..size {
                 cpus.push(next);
                 next += 1;
@@ -812,7 +813,7 @@ impl Pool {
 
     fn make(topology: &Topology, plants: Plants) -> Shared {
         let count = topology.workers();
-        let mut workers = Vec::with_capacity_in(count as usize, Global);
+        let mut workers = Vec::with_capacity_in(idx(count), Global);
         let mut groups = Vec::with_capacity_in(topology.groups.len(), Global);
         let mut first = 0;
         for (at, group) in topology.groups.iter().enumerate() {
@@ -929,7 +930,7 @@ impl Pool {
     /// Where worker `at`'s thread places itself: its core and class, and `None` when the
     /// topology asks for no placement.
     pub(crate) fn placement(&self, at: u32) -> Option<(u32, Class)> {
-        let worker = &self.shared().workers[at as usize].0;
+        let worker = &self.shared().workers[idx(at)].0;
         self.shared().pin.then_some((worker.cpu, worker.class))
     }
 
@@ -991,7 +992,7 @@ impl Pool {
         let shared = self.shared();
         let near = match (here, class) {
             (Here::Worker(at), Class::Foreground) => {
-                let worker = &shared.workers[at as usize].0;
+                let worker = &shared.workers[idx(at)].0;
                 // The LIFO slot is the worker's own: the newest task runs next, warm in cache.
                 let old = worker.lifo.swap(job.0.as_ptr(), Ordering::Relaxed);
                 let Some(old) = NonNull::new(old) else {
@@ -1005,7 +1006,7 @@ impl Pool {
                 worker.group
             }
             (Here::Worker(at), Class::Background) => {
-                let group = self.background_group(shared.workers[at as usize].0.group);
+                let group = self.background_group(shared.workers[idx(at)].0.group);
                 self.inject(group, class, job)?;
                 group
             }
@@ -1056,7 +1057,7 @@ impl Pool {
     /// else the first that is, else `group` (a machine with one kind of core).
     fn background_group(&self, group: u32) -> u32 {
         let groups = &self.shared().groups;
-        if groups[group as usize].class == Class::Background {
+        if groups[idx(group)].class == Class::Background {
             return group;
         }
         let first = groups.iter().position(|it| it.class == Class::Background);
@@ -1064,7 +1065,7 @@ impl Pool {
     }
 
     fn inject(&self, group: u32, class: Class, job: JobPtr) -> Result<(), Full> {
-        let group = &self.shared().groups[group as usize];
+        let group = &self.shared().groups[idx(group)];
         let (queue, count) = match class {
             Class::Foreground => (&group.foreground, &group.fg_len.0),
             Class::Background => (&group.background, &group.bg_len.0),
@@ -1129,11 +1130,11 @@ impl Pool {
         let groups = shared.groups.len();
         let all = move || {
             (0..groups).flat_map(move |step| {
-                let group = &shared.groups[(near as usize + step) % groups];
+                let group = &shared.groups[(idx(near) + step) % groups];
                 group.first..group.first + group.len
             })
         };
-        let started = move |at: &u32| shared.workers[*at as usize].0.thread.load(Ordering::Acquire);
+        let started = move |at: &u32| shared.workers[idx(*at)].0.thread.load(Ordering::Acquire);
         all().filter(started).chain(all().filter(move |at| !started(at)))
     }
 
@@ -1143,11 +1144,11 @@ impl Pool {
     pub(crate) fn reserve(&self, here: Here, job: JobPtr) -> Result<u32, JobPtr> {
         let shared = self.shared();
         let (near, me) = match here {
-            Here::Worker(at) => (shared.workers[at as usize].0.group, Some(at)),
+            Here::Worker(at) => (shared.workers[idx(at)].0.group, Some(at)),
             Here::Outside => (0, None),
         };
         for at in self.wake_order(near) {
-            let worker = &shared.workers[at as usize].0;
+            let worker = &shared.workers[idx(at)].0;
             if Some(at) == me || !shared.idle.idle(&worker.mark) {
                 continue;
             }
@@ -1157,7 +1158,7 @@ impl Pool {
                 continue;
             }
             if shared.idle.reserve(&worker.mark) {
-                self.rouse(at as usize);
+                self.rouse(idx(at));
                 return Ok(at);
             }
             worker.mailbox.store(ptr::null_mut(), Ordering::Relaxed);
@@ -1169,7 +1170,7 @@ impl Pool {
     /// woken if parked. `Err` when the queue is full.
     pub(crate) fn spawn_on(&self, at: u32, job: JobPtr) -> Result<(), Full> {
         let shared = self.shared();
-        let worker = &shared.workers[at as usize].0;
+        let worker = &shared.workers[idx(at)].0;
         {
             let mut pinned = worker.pinned.lock();
             bounded_push(&mut pinned, PINNED, job)?;
@@ -1178,7 +1179,7 @@ impl Pool {
             worker.pinned_count.fetch_add(1, Ordering::Release);
         }
         if shared.idle.wake_this(&worker.mark) {
-            self.rouse(at as usize);
+            self.rouse(idx(at));
         }
         Ok(())
     }
@@ -1283,7 +1284,7 @@ impl Pool {
 
     /// A task of worker `at`'s own: its pinned queue, its LIFO slot, its deque.
     fn own(&self, at: u32) -> Option<JobPtr> {
-        let worker = &self.shared().workers[at as usize].0;
+        let worker = &self.shared().workers[idx(at)].0;
         // `Acquire`: pairs with `spawn_on`'s `Release`; a zero skips the lock.
         if worker.pinned_count.load(Ordering::Acquire) != 0 {
             let mut pinned = worker.pinned.lock();
@@ -1309,7 +1310,7 @@ impl Pool {
 
     /// Runs `job` on worker `at` if it is still unstarted, then gives up the queue's reference.
     fn run_job(&self, at: u32, job: JobPtr) {
-        let worker = &self.shared().workers[at as usize].0;
+        let worker = &self.shared().workers[idx(at)].0;
         let header = job.0;
         // SAFETY: the queue's reference keeps the job alive until the release below.
         let head = unsafe { header.as_ref() };
@@ -1331,7 +1332,7 @@ impl Pool {
     pub(crate) fn work(&self, at: u32) {
         let shared = self.shared();
         let at_idx = usize::try_from(at).unwrap_or(0);
-        let worker = &shared.workers[at as usize].0;
+        let worker = &shared.workers[idx(at)].0;
         // The thread was parked before it existed (task/idle.rs): it comes back as from a
         // park, a searcher if a spawn woke it, its mailbox first if it was reserved.
         let mut searching = shared.idle.back_at(at_idx, &worker.mark) == Woke::Searching;
@@ -1432,7 +1433,7 @@ impl Pool {
     }
 
     fn take_mailbox(&self, at: u32) {
-        let worker = &self.shared().workers[at as usize].0;
+        let worker = &self.shared().workers[idx(at)].0;
         let job = worker.mailbox.swap(ptr::null_mut(), Ordering::Acquire);
         worker.mark.took_mailbox();
         match NonNull::new(job) {
@@ -1451,8 +1452,8 @@ impl Pool {
     /// Like [`Pool::find`], preserving whether the returned job came from a shared injection queue.
     fn find_next(&self, at: u32, searching: &mut bool) -> Option<FoundJob> {
         let shared = self.shared();
-        let worker = &shared.workers[at as usize].0;
-        let own = &shared.groups[worker.group as usize];
+        let worker = &shared.workers[idx(at)].0;
+        let own = &shared.groups[idx(worker.group)];
         if let Some(job) = self.own(at) {
             return Some(FoundJob { job, from_inject: false });
         }
@@ -1558,7 +1559,7 @@ impl Pool {
     /// Whether any task is visible to worker `at`: the idle protocol's re-check (100% lock-free).
     fn visible(&self, at: u32) -> bool {
         let shared = self.shared();
-        let worker = &shared.workers[at as usize].0;
+        let worker = &shared.workers[idx(at)].0;
         worker.pinned_count.load(Ordering::Acquire) != 0
             || shared.workers.iter().any(|it| !it.0.deque.looks_empty())
             || shared.groups.iter().any(|group| {
@@ -1577,7 +1578,7 @@ impl Pool {
 
     /// Whether worker `at`'s thread left its loop.
     pub(crate) fn exited(&self, at: u32) -> bool {
-        self.shared().workers[at as usize].0.exited.load(Ordering::Acquire)
+        self.shared().workers[idx(at)].0.exited.load(Ordering::Acquire)
     }
 
     /// The workers left running after a stop, or broken, by worker: `None` when there are none.

@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
 
 use super::{DiffError, Op};
 
@@ -45,16 +45,16 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(3))
                 .ok_or(DiffError::BudgetExceeded { steps: budget })?;
-            let mut vf = Vec::new_in(alloc);
-            vf.try_reserve_exact(scratch_len).map_err(DiffError::Alloc)?;
-            for _ in 0..scratch_len {
-                vf.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-            }
-            let mut vb = Vec::new_in(alloc);
-            vb.try_reserve_exact(scratch_len).map_err(DiffError::Alloc)?;
-            for _ in 0..scratch_len {
-                vb.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-            }
+            let scratch = Erased::new(alloc);
+            let grant = scratch.handle();
+            let mut vf = LinearGuard::new(
+                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
+                move |v| v.drop_with(grant),
+            );
+            let mut vb = LinearGuard::new(
+                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
+                move |v| v.drop_with(grant),
+            );
 
             let mut ctx = MyersCtx {
                 old,
@@ -65,13 +65,9 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
                 budget,
                 ops: &mut ops,
             };
-            ctx.conquer_iter(
-                prefix,
-                prefix + old_inner_len,
-                prefix,
-                prefix + new_inner_len,
-                alloc,
-            )?;
+            with alloc = grant {
+                ctx.conquer_iter(prefix, prefix + old_inner_len, prefix, prefix + new_inner_len)
+            }?;
         }
     }
 
@@ -119,11 +115,12 @@ pub(crate) fn edit_distance_myers<T: Eq, A: Allocator + Copy>(
         .ok_or(DiffError::BudgetExceeded { steps: budget })?;
     let offset = isize::try_from(max_d.saturating_add(1))
         .map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
-    let mut v = Vec::new_in(alloc);
-    v.try_reserve_exact(v_len).map_err(DiffError::Alloc)?;
-    for _ in 0..v_len {
-        v.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-    }
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut v = LinearGuard::new(
+        with alloc = grant { cap::Vec::try_from_elem(0isize, v_len) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
 
     let n_i = isize::try_from(n).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
     let m_i = isize::try_from(m).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
@@ -263,9 +260,8 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
         old_end: usize,
         new_start: usize,
         new_end: usize,
-        alloc: A,
-    ) -> Result<(), DiffError> {
-        let mut stack: Vec<WorkItem, A> = Vec::new_in(alloc);
+    ) -> Result<(), DiffError> using alloc: Alloc<'_> {
+        let mut stack = LinearGuard::new(cap::Vec::<WorkItem>::new(), move |v| v.drop_with(alloc));
         stack
             .try_push(WorkItem::Range { old_start, old_end, new_start, new_end })
             .map_err(|r| DiffError::Alloc(r.why))?;

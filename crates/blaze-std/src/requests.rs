@@ -40,7 +40,7 @@ use core::{fmt, time::Duration};
 
 use blaze_h1::{ContentRange, Follow, HeaderFault, Range, Redirects};
 use blaze_mem::Frame;
-use blaze_own::SharedAlloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, cap};
 use blaze_text::Writes as _;
 
 /// Explicit sans-IO HTTP/1.1 exchange state machine over [`blaze_machine::Machine`] and
@@ -550,17 +550,21 @@ fn send(cx: &Cx, line: &Line, request: &Request<'_>, url: &Url) -> Result<Conn, 
         };
         // alloc: once per request, in the task's frame, its headers as the core takes them:
         // the user agent, then the request's.
-        let mut headers: blaze_own::Vec<(&str, &str), &Frame> = blaze_own::Vec::with_capacity_in(1 + request.headers.len(), frame);
-        headers.push(("user-agent", wire.user_agent));
-        headers.extend(request.headers.iter().map(|it| (it.name(), it.value())));
-        let body = request.body.len() as u64;
+        let alloc = Alloc::of(frame);
+        let headers = with alloc = alloc { cap::Vec::with_capacity(1 + request.headers.len()) };
+        let mut headers = LinearGuard::new(headers, move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            headers.push(("user-agent", wire.user_agent));
+            headers.extend_from_iter(request.headers.iter().map(|it| (it.name(), it.value())));
+        }
+        let body = crate::int::Cast::<usize, u64>::widen(request.body.len());
         let carries = matches!(request.method, Method::Post | Method::Put | Method::Patch);
         let head = blaze_h1::Request {
             method: request.method.as_str(),
             target: url.target(),
             host,
             range: request.range,
-            headers: &headers,
+            headers: headers.as_slice(),
             body_len: (body > 0 || carries).then_some(body),
             close: true,
         };

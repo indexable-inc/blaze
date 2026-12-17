@@ -73,7 +73,8 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_cbor::{array, null, text, uint};
-use blaze_own::{Vec, planted::Plants};
+use crate::int::{Cast, idx};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec, cap, planted::Plants};
 
 use super::{SpanPath, SpanRow, TelemetryError};
 
@@ -213,9 +214,11 @@ impl<'a> RingView<'a> {
 /// The slots of `workers` workers, reserved with `alloc` before the pool starts: none at a level
 /// that does not sample (`period` of `None`). 160 KiB a worker (the ring is inline). The Linux
 /// driver needs them for the rest of the process (`&'static`: a leaked vector).
-pub fn slots_in<A: Allocator>(workers: u32, period: Option<Period>, alloc: A) -> Result<Vec<Slot, A>, SamplerError> {
-    let n = if period.is_some() { workers as usize } else { 0 };
-    let mut slots = Vec::try_with_capacity_in(n, alloc).map_err(|_| SamplerError::Reserve { bytes: n.saturating_mul(size_of::<Slot>()) })?;
+pub fn slots_in(workers: u32, period: Option<Period>) -> Result<cap::Vec<Slot>, SamplerError> using alloc: Alloc<'_> {
+    let n = if period.is_some() { idx(workers) } else { 0 };
+    let mut slots = cap::Vec::<Slot>::try_with_capacity(n).map_err(|error| SamplerError::Reserve {
+        bytes: crate::mem::allocation_bytes::<Slot>(error),
+    })?;
     for _ in 0..n {
         slots.push(Slot::new());
     }
@@ -253,7 +256,7 @@ impl<'s> Roster<'s> {
     }
 
     pub fn slot(&self, worker: u32) -> Option<&'s Slot> {
-        self.slots.get(worker as usize)
+        self.slots.get(idx(worker))
     }
 
     /// Worker `worker` parks (hook: just before the park's kernel wait). One store.
@@ -293,7 +296,7 @@ impl<'s> Roster<'s> {
     /// takes. A writer still in flight past [`CLOSE_LOADS`] is [`SamplerError::Busy`].
     pub fn close(&self) -> Result<Stopped, SamplerError> {
         for (worker, slot) in self.slots.iter().enumerate() {
-            slot.close(CLOSE_LOADS).map_err(|StillWriting| SamplerError::Busy { worker: worker as u32 })?;
+            slot.close(CLOSE_LOADS).map_err(|StillWriting| SamplerError::Busy { worker: Cast::<usize, u32>::truncate(worker) })?;
         }
         Ok(Stopped { _made: () })
     }
@@ -376,12 +379,12 @@ impl Name {
         }
         let mut bytes = [0u8; NAME_MOST];
         bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
-        Name { bytes, len: len as u8, cut: len < name.len() }
+        Name { bytes, len: Cast::<usize, u8>::truncate(len), cut: len < name.len() }
     }
 
     pub fn as_str(&self) -> &str {
         // The bytes were a `str` cut at a character boundary.
-        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
     }
 
     pub fn cut(&self) -> bool {
@@ -514,8 +517,8 @@ fn top<const N: usize>(rows: &mut [(u32, u64)], symbols: &impl Symbolize) -> ([O
     (out, other)
 }
 
-fn reserve<T, A: Allocator>(rows: &mut Vec<T, A>, more: usize) -> Result<(), TelemetryError> {
-    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what: "the sampler's fold", bytes: more.saturating_mul(size_of::<T>()) })
+fn reserve<T>(rows: &mut cap::Vec<T>, more: usize) -> Result<(), TelemetryError> using alloc: Alloc<'_> {
+    rows.try_reserve(more).map_err(|cause| TelemetryError::reservation::<T>("the sampler's fold", cause))
 }
 
 /// The rings folded into the report's profile: `symbols` names the functions (a caller's
@@ -528,7 +531,17 @@ pub fn fold<'r, A: Allocator + Copy>(
     sampler: SamplerRow,
     scratch: A,
 ) -> Result<Profile, TelemetryError> {
-    let mut entries: Vec<Entry, A> = Vec::new_in(scratch);
+    let arena = Erased::new(scratch);
+    with alloc = arena.handle() { fold_rings(rings, symbols, spans, sampler) }
+}
+
+fn fold_rings<'r>(
+    rings: impl Iterator<Item = RingView<'r>>,
+    symbols: &impl Symbolize,
+    spans: &[SpanRow],
+    sampler: SamplerRow,
+) -> Result<Profile, TelemetryError> using alloc: Alloc<'_> {
+    let mut entries = LinearGuard::new(cap::Vec::<Entry>::new(), move |v| v.drop_with(alloc));
     let mut on_cpu = 0u64;
     let mut parked = 0u64;
     let mut stops = [0u64; 5];
@@ -547,12 +560,12 @@ pub fn fold<'r, A: Allocator + Copy>(
             entries.push(Entry { leaf: key_of(symbols, sample.pc), caller, span: sample.span, weight: ring.stride });
         }
     }
-    let kept = entries.len() as u64;
+    let kept = Cast::<usize, u64>::widen(entries.len());
     let weighed: u64 = entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.weight));
 
     // By leaf, and by (leaf, caller) inside each leaf's run.
     entries.sort_unstable_by(|a, b| a.leaf.cmp(&b.leaf).then(a.caller.cmp(&b.caller)));
-    let mut leaves: Vec<(u32, u64), A> = Vec::new_in(scratch);
+    let mut leaves = LinearGuard::new(cap::Vec::<(u32, u64)>::new(), move |v| v.drop_with(alloc));
     reserve(&mut leaves, entries.len())?;
     let mut at = 0;
     while at < entries.len() {
@@ -563,7 +576,7 @@ pub fn fold<'r, A: Allocator + Copy>(
     let (funcs, other_funcs) = top::<TOP_FUNCS>(&mut leaves, symbols);
 
     let mut callers = [None; TOP_CALLERS_OF];
-    let mut rows: Vec<(u32, u64), A> = Vec::new_in(scratch);
+    let mut rows = LinearGuard::new(cap::Vec::<(u32, u64)>::new(), move |v| v.drop_with(alloc));
     for (slot, func) in callers.iter_mut().zip(funcs.iter().flatten()) {
         let start = entries.partition_point(|e| e.leaf < func.key);
         let end = entries.partition_point(|e| e.leaf <= func.key);
@@ -581,7 +594,7 @@ pub fn fold<'r, A: Allocator + Copy>(
 
     // By top-level span, then leaf.
     entries.sort_unstable_by(|a, b| a.span.cmp(&b.span).then(a.leaf.cmp(&b.leaf)));
-    let mut groups: Vec<(u64, u64, usize, usize), A> = Vec::new_in(scratch);
+    let mut groups = LinearGuard::new(cap::Vec::<(u64, u64, usize, usize)>::new(), move |v| v.drop_with(alloc));
     reserve(&mut groups, entries.len())?;
     let mut at = 0;
     while at < entries.len() {
@@ -665,7 +678,7 @@ impl Profile {
         }
         fn rows<B: Allocator>(out: &mut Vec<u8, B>, rows: &[Option<FuncRow>], other: u64) {
             array(out, 2);
-            array(out, rows.iter().flatten().count() as u64);
+            array(out, Cast::<usize, u64>::widen(rows.iter().flatten().count()));
             for r in rows.iter().flatten() {
                 row(out, r);
             }
@@ -681,7 +694,7 @@ impl Profile {
             uint(out, n);
         }
         rows(out, &self.funcs, self.other_funcs);
-        array(out, self.spans.iter().flatten().count() as u64);
+        array(out, Cast::<usize, u64>::widen(self.spans.iter().flatten().count()));
         for span in self.spans.iter().flatten() {
             array(out, 3);
             text(out, span.name.as_str());
@@ -689,7 +702,7 @@ impl Profile {
             rows(out, &span.funcs, span.other);
         }
         uint(out, self.other_spans);
-        array(out, self.callers.iter().flatten().count() as u64);
+        array(out, Cast::<usize, u64>::widen(self.callers.iter().flatten().count()));
         for callers in self.callers.iter().flatten() {
             array(out, 2);
             row(out, &callers.leaf);

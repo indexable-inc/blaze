@@ -97,9 +97,12 @@ macro_rules! __blaze_record_builder {
         opt: [$($oname:ident : $oty:ty = $odefault:expr,)*]
         rest: []
     ) => {
-        #[allow(non_snake_case, non_camel_case_types, dead_code)]
+        #[allow(
+            non_camel_case_types, dead_code,
+            reason = "field names double as type parameters and private callers may omit defaulted setters"
+        )]
         $vis mod $mod_name {
-            #[allow(unused_imports)]
+            #[allow(unused_imports, reason = "only caller-defined types and defaults need the parent scope")]
             use super::*;
 
             /// The materialized record parameter passed into the function body.

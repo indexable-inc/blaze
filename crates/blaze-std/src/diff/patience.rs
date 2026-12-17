@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 use core::hash::Hash;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
 use super::myers::{common_prefix_len, common_suffix_len, diff_myers, push_op};
 use super::{DiffError, Op};
@@ -27,11 +27,11 @@ pub(crate) fn diff_patience<T: Eq + Hash, A: Allocator + Copy>(
     old: &[T],
     new: &[T],
     budget: usize,
-    alloc: A,
-) -> Result<Vec<Op, A>, DiffError> {
-    let mut ops = Vec::new_in(alloc);
+    storage: A,
+) -> Result<Vec<Op, A>, DiffError> using alloc: Alloc<'_> {
+    let mut ops = Vec::new_in(storage);
     let mut remaining = budget;
-    let mut stack: Vec<PatienceItem, A> = Vec::new_in(alloc);
+    let mut stack = LinearGuard::new(cap::Vec::<PatienceItem>::new(), move |v| v.drop_with(alloc));
     stack
         .try_push(PatienceItem::Range {
             old_start: 0,
@@ -83,11 +83,13 @@ pub(crate) fn diff_patience<T: Eq + Hash, A: Allocator + Copy>(
                 } else {
                     let sub_old = old.get(old_start..old_end).unwrap_or(&[]);
                     let sub_new = new.get(new_start..new_end).unwrap_or(&[]);
-                    let anchors =
-                        unique_lis_anchors(sub_old, sub_new, &mut remaining, budget, alloc)?;
+                    let anchors = LinearGuard::new(
+                        unique_lis_anchors(sub_old, sub_new, &mut remaining, budget, storage)?,
+                        move |v| v.drop_with(alloc),
+                    );
 
                     if anchors.is_empty() {
-                        let sub_ops = diff_myers(sub_old, sub_new, remaining, alloc)?;
+                        let sub_ops = diff_myers(sub_old, sub_new, remaining, storage)?;
                         for op in sub_ops.as_slice() {
                             let shifted = match *op {
                                 Op::Equal { old_start: os, new_start: ns, len } => Op::Equal {
@@ -153,8 +155,8 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     new: &[T],
     remaining: &mut usize,
     budget: usize,
-    alloc: A,
-) -> Result<Vec<(usize, usize), A>, DiffError> {
+    storage: A,
+) -> Result<cap::Vec<(usize, usize)>, DiffError> using alloc: Alloc<'_> {
     let cost = old.len().saturating_add(new.len());
     if cost > *remaining {
         return Err(DiffError::BudgetExceeded { steps: budget });
@@ -162,7 +164,7 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     *remaining -= cost;
 
     let mut old_seen: Map<&T, Seen, FixedState, A> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(old.len()) });
+        Map::new(MapOpts { hasher: FixedState, alloc: storage, capacity: Some(old.len()) });
     for (idx, item) in old.iter().enumerate() {
         match old_seen.get_mut(&item) {
             Some(slot) => *slot = Seen::Many,
@@ -173,7 +175,7 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     }
 
     let mut new_seen: Map<&T, Seen, FixedState, A> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(new.len()) });
+        Map::new(MapOpts { hasher: FixedState, alloc: storage, capacity: Some(new.len()) });
     for (idx, item) in new.iter().enumerate() {
         match new_seen.get_mut(&item) {
             Some(slot) => *slot = Seen::Many,
@@ -184,7 +186,7 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     }
 
     // Scan `old` in index order so output is completely independent of hash map order.
-    let mut pairs: Vec<(usize, usize), A> = Vec::new_in(alloc);
+    let mut pairs = LinearGuard::new(cap::Vec::<(usize, usize)>::new(), move |v| v.drop_with(alloc));
     for (old_idx, item) in old.iter().enumerate() {
         if let Some(Seen::Once(_)) = old_seen.get(&item) {
             if let Some(&Seen::Once(new_idx)) = new_seen.get(&item) {
@@ -194,17 +196,16 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     }
 
     if pairs.is_empty() {
-        return Ok(pairs);
+        return Ok(LinearGuard::dismiss(pairs));
     }
 
     let k = pairs.len();
-    let mut tails: Vec<usize, A> = Vec::new_in(alloc);
+    let mut tails = LinearGuard::new(cap::Vec::<usize>::new(), move |v| v.drop_with(alloc));
     tails.try_reserve(k).map_err(DiffError::Alloc)?;
-    let mut prev: Vec<usize, A> = Vec::new_in(alloc);
-    prev.try_reserve_exact(k).map_err(DiffError::Alloc)?;
-    for _ in 0..k {
-        prev.try_push(usize::MAX).map_err(|r| DiffError::Alloc(r.why))?;
-    }
+    let mut prev = LinearGuard::new(
+        cap::Vec::try_from_elem(usize::MAX, k).map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(alloc),
+    );
 
     for (i, &(_, target)) in pairs.as_slice().iter().enumerate() {
         let mut lo = 0usize;
@@ -233,8 +234,10 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
         }
     }
 
-    let mut lis: Vec<(usize, usize), A> = Vec::new_in(alloc);
-    lis.try_reserve_exact(tails.len()).map_err(DiffError::Alloc)?;
+    let mut lis = LinearGuard::new(
+        cap::Vec::try_with_capacity(tails.len()).map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(alloc),
+    );
     let mut cur = tails.last().copied().unwrap_or(usize::MAX);
     while cur != usize::MAX {
         if let Some(&pair) = pairs.get(cur) {
@@ -243,5 +246,5 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
         cur = prev.get(cur).copied().unwrap_or(usize::MAX);
     }
     lis.reverse();
-    Ok(lis)
+    Ok(LinearGuard::dismiss(lis))
 }

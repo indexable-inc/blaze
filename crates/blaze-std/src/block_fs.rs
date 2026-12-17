@@ -36,6 +36,7 @@ use blaze_int::Int as _;
 use crate::digest::{BLAKE3_LEN, Blake3};
 use crate::storage::{
     BLOCK_SIZE, Block4K, BlockDriver, BlockVol, DEFAULT_VOLUME_BLOCKS, IoBatch, Lba, StorageError,
+    read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le,
 };
 use crate::vfs::{
     DirEntry, FileKind, FileMeta, FileSystem, FsError, MAX_NAME_LEN, ReadOnlyFileSystem, VfsPath,
@@ -815,45 +816,6 @@ fn inode_coords(id: InodeId) -> Result<(usize, usize), FsError> {
     }
     let idx = usize::try_from(id.0).map_err(|_| FsError::Corrupt("inode id overflow"))?;
     Ok((idx / INODES_PER_LEAF, idx % INODES_PER_LEAF))
-}
-
-#[inline]
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let Ok(arr) = bytes.get(off..)?.get(..2)?.try_into() else { return None };
-    Some(u16::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let Ok(arr) = bytes.get(off..)?.get(..4)?.try_into() else { return None };
-    Some(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let Ok(arr) = bytes.get(off..)?.get(..8)?.try_into() else { return None };
-    Some(u64::from_le_bytes(arr))
-}
-
-#[inline]
-fn write_u16_le(bytes: &mut [u8], off: usize, v: u16) {
-    if let Some(dst) = bytes.get_mut(off..off + 2) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[inline]
-fn write_u32_le(bytes: &mut [u8], off: usize, v: u32) {
-    if let Some(dst) = bytes.get_mut(off..off + 4) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[inline]
-fn write_u64_le(bytes: &mut [u8], off: usize, v: u64) {
-    if let Some(dst) = bytes.get_mut(off..off + 8) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
 }
 
 // ============================================================================
@@ -2231,7 +2193,7 @@ impl<D: BlockDriver> BlockFs<D> {
             let mut slots = [Block4K::ZERO; TX_IO_BATCH_CAP];
             let chunk_len = end - idx;
             let expected_u16 = u16::try_from(chunk_len)
-                .map_err(|_| FsError::Io(String::from("batch length overflow")))?;
+                .map_err(|err| FsError::Io(alloc::format!("batch length {chunk_len} overflow: {err}")))?;
             {
                 let mut w = batch.writer();
                 for offset in 0..chunk_len {
@@ -2239,12 +2201,13 @@ impl<D: BlockDriver> BlockFs<D> {
                         return Err(FsError::Corrupt("staged write slice"));
                     };
                     let slot_u16 = u16::try_from(offset)
-                        .map_err(|_| FsError::Io(String::from("batch slot overflow")))?;
+                        .map_err(|err| FsError::Io(alloc::format!("batch slot {offset} overflow: {err}")))?;
                     if let Some(dst) = slots.get_mut(offset) {
                         *dst = blk;
                     }
-                    w.push_write(lba, slot_u16)
-                        .map_err(|_| FsError::Io(String::from("IO batch full")))?;
+                    w.push_write(lba, slot_u16).map_err(|err| {
+                        FsError::Io(alloc::format!("IO batch full at LBA {} (capacity {})", lba.as_u64(), err.capacity))
+                    })?;
                 }
             }
             let slice = slots.get_mut(..chunk_len).unwrap_or(&mut []);
@@ -2275,7 +2238,11 @@ impl<D: BlockDriver> BlockFs<D> {
         sb_batch
             .writer()
             .push_write(prepared.sb_lba, 0)
-            .map_err(|_| FsError::Io(String::from("superblock batch full")))?;
+            .map_err(|err| {
+                FsError::Io(alloc::format!(
+                    "superblock batch full at LBA {} (capacity {})", prepared.sb_lba.as_u64(), err.capacity
+                ))
+            })?;
         let mut sb_slots = [prepared.sb_block];
         match self.driver.execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots) {
             Ok(done) if done.completed == 1 => {}

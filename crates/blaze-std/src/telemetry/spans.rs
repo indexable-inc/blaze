@@ -169,7 +169,7 @@ impl<A: Allocator + Copy> Spans<A> {
     pub(super) fn new(keeps: bool, alloc: A) -> Result<Spans<A>, TelemetryError> {
         let slots = if keeps { SPAN_ROWS } else { 0 };
         let mut rows = Vec::try_with_capacity_in(slots, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the span table", bytes: slots.saturating_mul(size_of::<Option<SpanRow>>()) })?;
+            .map_err(|cause| TelemetryError::reservation::<Option<SpanRow>>("the span table", cause))?;
         for _ in 0..slots {
             rows.push(None);
         }
@@ -197,7 +197,7 @@ impl<A: Allocator + Copy> Spans<A> {
         if slots == 0 {
             return;
         }
-        let mut at = (path.hash as usize) % slots;
+        let mut at = crate::int::Cast::<u64, usize>::truncate(path.hash) % slots;
         for _ in 0..slots {
             match &mut self.rows[at] {
                 Some(row) if row.path.same(path) => {

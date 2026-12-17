@@ -88,7 +88,7 @@ impl<'s> TermChild<'s> {
             return Ok(Message::Closed);
         }
         let want = if let [a, b, c, d, ..] = into {
-            PREFIX.saturating_add(u32::from_be_bytes([*a, *b, *c, *d]) as usize)
+            PREFIX.saturating_add(crate::int::idx(u32::from_be_bytes([*a, *b, *c, *d])))
         } else {
             PREFIX
         };

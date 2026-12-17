@@ -25,6 +25,7 @@ use core::net::Ipv4Addr;
 use blaze_own::{Alloc, Vec};
 
 use crate::cidr::{CidrError, Ipv4Net};
+use crate::int::Cast;
 
 /// Maximum disjoint canonical intervals stored inline in an [`IntIntervalPat`] or [`SemverPat`].
 pub const MAX_DOMAIN_INTERVALS: usize = 16;
@@ -237,7 +238,7 @@ pub fn verify_pattern_domain_laws_planted<T: Copy, D: PatternDomain<T>>(
                     }
                     let mut pending = missing;
                     while pending != 0 {
-                        let i = pending.trailing_zeros() as usize;
+                        let i = crate::int::idx(pending.trailing_zeros());
                         if D::matches(arm, &batch[i]) {
                             missing &= !(1u64 << i);
                         }
@@ -245,7 +246,7 @@ pub fn verify_pattern_domain_laws_planted<T: Copy, D: PatternDomain<T>>(
                     }
                 }
                 if missing != 0 {
-                    let witness = batch[missing.trailing_zeros() as usize];
+                    let witness = batch[crate::int::idx(missing.trailing_zeros())];
                     return Err(PatternDomainLawViolation::ExhaustiveUnsound { witness });
                 }
             }
@@ -532,15 +533,17 @@ impl Semver {
     /// Strict order-preserving bijection onto `0..=SEMVER_MAX_KEY`.
     #[inline]
     pub const fn to_key(self) -> u128 {
-        ((self.major as u128) << 64) | ((self.minor as u128) << 32) | (self.patch as u128)
+        (Cast::<u32, u128>::widen(self.major) << 64)
+            | (Cast::<u32, u128>::widen(self.minor) << 32)
+            | Cast::<u32, u128>::widen(self.patch)
     }
 
     /// Inverse of [`Semver::to_key`] for any `key <= SEMVER_MAX_KEY`.
     #[inline]
     pub const fn from_key(key: u128) -> Self {
-        let major = ((key >> 64) & 0xFFFF_FFFF) as u32;
-        let minor = ((key >> 32) & 0xFFFF_FFFF) as u32;
-        let patch = (key & 0xFFFF_FFFF) as u32;
+        let major = Cast::<u128, u32>::truncate(key >> 64);
+        let minor = Cast::<u128, u32>::truncate(key >> 32);
+        let patch = Cast::<u128, u32>::truncate(key);
         Self { major, minor, patch }
     }
 }

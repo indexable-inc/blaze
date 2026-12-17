@@ -326,7 +326,8 @@ mod neon_core {
         // SAFETY: `Neon` capability guarantees NEON ISA support; pure register bitmask extraction.
         unsafe {
             let msb_mask = vcltzq_s32(v);
-            vaddvq_u32(vandq_u32(msb_mask, weights)) as u8
+            // The four disjoint weights sum to at most 15.
+            crate::int::Cast::<u32, u8>::truncate(vaddvq_u32(vandq_u32(msb_mask, weights)))
         }
     }
 

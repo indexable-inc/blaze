@@ -52,6 +52,7 @@ use blaze_own::{
     },
 };
 
+use crate::int::{self, Cast};
 use crate::{Stopped, cx::Cx, own::Capability, unfinished::Unfinished};
 
 /// Which provider backs a [`Gpu`] capability.
@@ -172,7 +173,7 @@ impl GpuLimits {
         max_workgroups_x: 65_535,
         max_workgroups_y: 65_535,
         max_workgroups_z: 65_535,
-        max_bindings: MAX_SAFE_BINDINGS as u8,
+        max_bindings: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
         max_gpu_fuel: 10_000_000,
         supports_hw_ray_tracing: false,
     };
@@ -188,7 +189,7 @@ impl GpuLimits {
             || self.max_workgroups_y == 0
             || self.max_workgroups_z == 0
             || self.max_bindings == 0
-            || (self.max_bindings as usize) > MAX_SAFE_BINDINGS
+            || Cast::<u8, usize>::widen(self.max_bindings) > MAX_SAFE_BINDINGS
             || self.max_gpu_fuel == 0
         {
             return Err(GpuError::InvalidLimits);
@@ -552,7 +553,7 @@ fn check_cx(cx: &Cx) -> Result<(), GpuError> {
         Ok(()) => Ok(()),
         Err(Stopped::Cancelled { .. }) => Err(GpuError::Cancelled),
         Err(Stopped::Deadline { .. }) => Err(GpuError::Deadline),
-        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: asked as u64 }),
+        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: Cast::<usize, u64>::widen(asked) }),
         Err(Stopped::Stalled { .. }) => Err(GpuError::Cancelled),
     }
 }
@@ -567,7 +568,7 @@ fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
     let total = len
         .checked_mul(elem)
         .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
-    u64::try_from(total).map_err(|_| GpuError::OutOfMemory { asked: u64::MAX })
+    Ok(Cast::<usize, u64>::widen(total))
 }
 
 /// Zero-byte `Copy` proof token proving the caller holds a [`Gpu`] capability.
@@ -996,15 +997,13 @@ impl Gpu {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
         }
-        let pixel_count = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        let pixel_count = int::idx(width)
+            .checked_mul(int::idx(height))
             .ok_or(GpuError::InvalidDimensions { width, height })?;
         let byte_len_usize = pixel_count
             .checked_mul(4)
             .ok_or(GpuError::InvalidDimensions { width, height })?;
-        let byte_len = u64::try_from(byte_len_usize)
-            .map_err(|_| GpuError::InvalidDimensions { width, height })?;
+        let byte_len = Cast::<usize, u64>::widen(byte_len_usize);
         let lease = BudgetLease::acquire(&self.budget, byte_len)?;
         let mut pixels = OwnVec::try_with_capacity_in(byte_len_usize, alloc)
             .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
@@ -1673,9 +1672,9 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return false;
         }
-        let Some(idx) = (y as usize)
-            .checked_mul(self.width as usize)
-            .and_then(|row| row.checked_add(x as usize))
+        let Some(idx) = int::idx(y)
+            .checked_mul(int::idx(self.width))
+            .and_then(|row| row.checked_add(int::idx(x)))
             .and_then(|px| px.checked_mul(4))
         else {
             return false;
@@ -1698,9 +1697,9 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let idx = (y as usize)
-            .checked_mul(self.width as usize)?
-            .checked_add(x as usize)?
+        let idx = int::idx(y)
+            .checked_mul(int::idx(self.width))?
+            .checked_add(int::idx(x))?
             .checked_mul(4)?;
         let end = idx.checked_add(4)?;
         let Ok(pixel) = self.pixels.as_slice().get(idx..end)?.try_into() else { return None };
@@ -1717,14 +1716,14 @@ impl<A: Allocator> RenderTarget<A> {
         check_cx(cx)?;
         let width = self.width;
         let height = self.height;
-        let row_bytes = (width as usize) * 4;
+        let row_bytes = int::idx(width) * 4;
         let buf = self.pixels.as_mut_slice();
         for y in 0..height {
             check_cx(cx)?;
-            let row_start = (y as usize) * row_bytes;
+            let row_start = int::idx(y) * row_bytes;
             let row = &mut buf[row_start..row_start + row_bytes];
             for x in 0..width {
-                let offset = (x as usize) * 4;
+                let offset = int::idx(x) * 4;
                 row[offset..offset + 4].copy_from_slice(&shader(x, y));
             }
         }
@@ -1794,11 +1793,7 @@ impl<T: Pod> GpuBuf<T> {
             used: backend.vram_bytes(),
             asked: u64::MAX,
         })?;
-        let byte_len = u64::try_from(total_usize).map_err(|_| GpuError::BufferQuotaExceeded {
-            limit: max_bytes,
-            used: backend.vram_bytes(),
-            asked: u64::MAX,
-        })?;
+        let byte_len = Cast::<usize, u64>::widen(total_usize);
         if byte_len > max_bytes {
             return Err(GpuError::BufferQuotaExceeded {
                 limit: max_bytes,
@@ -1829,11 +1824,7 @@ impl<T: Pod> GpuBuf<T> {
         }
         let max_bytes = effective_vram_limit(gpu);
         let bytes = bytes_of_slice(src);
-        let byte_len = u64::try_from(bytes.len()).map_err(|_| GpuError::BufferQuotaExceeded {
-            limit: max_bytes,
-            used: backend.vram_bytes(),
-            asked: u64::MAX,
-        })?;
+        let byte_len = Cast::<usize, u64>::widen(bytes.len());
         if byte_len > max_bytes {
             return Err(GpuError::BufferQuotaExceeded {
                 limit: max_bytes,
@@ -2346,10 +2337,10 @@ impl GpuDispatchNeed {
         if gx == 0 || gy == 0 || gz == 0 {
             return None;
         }
-        let Some(xy) = (gx as u64).checked_mul(gy as u64) else {
+        let Some(xy) = Cast::<u32, u64>::widen(gx).checked_mul(Cast::<u32, u64>::widen(gy)) else {
             return None;
         };
-        xy.checked_mul(gz as u64)
+        xy.checked_mul(Cast::<u32, u64>::widen(gz))
     }
 
     /// Re-validates all safety invariants of a [`GpuDispatchNeed`] against `limits` (used by
@@ -2420,7 +2411,7 @@ impl GpuDispatchNeed {
             if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
                 return Err(GpuError::BindingSlotOutOfRange {
                     slot: entry.slot,
-                    max_slots: MAX_SAFE_BINDINGS as u8,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
                 });
             }
             let bit = 1u32.wrapping_shl(u32::from(entry.slot));
@@ -2436,7 +2427,7 @@ impl GpuDispatchNeed {
             if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
                 return Err(GpuError::BindingSlotOutOfRange {
                     slot: entry.slot,
-                    max_slots: MAX_SAFE_BINDINGS as u8,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
                 });
             }
             let bit = 1u32.wrapping_shl(u32::from(entry.slot));
@@ -2604,7 +2595,7 @@ impl<'a> DispatchEncoder<'a> {
         if usize::from(slot) >= MAX_SAFE_BINDINGS {
             return Err(GpuError::BindingSlotOutOfRange {
                 slot,
-                max_slots: MAX_SAFE_BINDINGS as u8,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         let bit = 1u32 << slot;
@@ -2615,7 +2606,7 @@ impl<'a> DispatchEncoder<'a> {
         if idx >= MAX_ACCEL_BINDINGS {
             return Err(GpuError::TooManyBindings {
                 count: self.accel_binding_count.saturating_add(1),
-                max: MAX_ACCEL_BINDINGS as u8,
+                max: Cast::<usize, u8>::truncate(MAX_ACCEL_BINDINGS),
             });
         }
         self.accel_bindings[idx] = Some(AccelBindingDesc {
@@ -2650,7 +2641,7 @@ impl<'a> DispatchEncoder<'a> {
             });
         }
         self.uniform_bytes[..raw.len()].copy_from_slice(raw);
-        self.uniform_len = raw.len() as u16;
+        self.uniform_len = Cast::<usize, u16>::truncate(raw.len());
         self.uniform_bound = true;
         Ok(())
     }
@@ -2665,7 +2656,7 @@ impl<'a> DispatchEncoder<'a> {
         if usize::from(slot) >= MAX_SAFE_BINDINGS {
             return Err(GpuError::BindingSlotOutOfRange {
                 slot,
-                max_slots: MAX_SAFE_BINDINGS as u8,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         let bit = 1u32 << slot;
@@ -2676,7 +2667,7 @@ impl<'a> DispatchEncoder<'a> {
         if idx >= MAX_SAFE_BINDINGS {
             return Err(GpuError::TooManyBindings {
                 count: self.binding_count.saturating_add(1),
-                max: MAX_SAFE_BINDINGS as u8,
+                max: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         self.bindings[idx] = Some(BindingDesc {
@@ -2694,13 +2685,13 @@ impl<'a> DispatchEncoder<'a> {
     /// Number of bound buffers.
     #[inline]
     pub const fn binding_count(&self) -> usize {
-        self.binding_count as usize
+        Cast::<u8, usize>::widen(self.binding_count)
     }
 
     /// Number of bound acceleration structures.
     #[inline]
     pub const fn accel_binding_count(&self) -> usize {
-        self.accel_binding_count as usize
+        Cast::<u8, usize>::widen(self.accel_binding_count)
     }
 
     /// Total VRAM bytes currently bound across buffers and acceleration structures.
@@ -3504,9 +3495,9 @@ impl GpuBackend for SimGpuBackend {
         let Some(slot) = st.buffers[idx] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != slot.byte_len {
+        if Cast::<usize, u64>::widen(bytes.len()) != slot.byte_len {
             return Err(GpuError::LengthMismatch {
-                expected: slot.byte_len as usize,
+                expected: Cast::<u64, usize>::truncate(slot.byte_len),
                 actual: bytes.len(),
             });
         }
@@ -3528,9 +3519,9 @@ impl GpuBackend for SimGpuBackend {
         let Some(slot) = st.buffers[idx] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if u64::try_from(dst.len()).unwrap_or(u64::MAX) != slot.byte_len {
+        if Cast::<usize, u64>::widen(dst.len()) != slot.byte_len {
             return Err(GpuError::LengthMismatch {
-                expected: slot.byte_len as usize,
+                expected: Cast::<u64, usize>::truncate(slot.byte_len),
                 actual: dst.len(),
             });
         }

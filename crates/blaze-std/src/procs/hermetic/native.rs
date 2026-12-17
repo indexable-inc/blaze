@@ -26,7 +26,7 @@ use crate::{
 const SLICE: Duration = Duration::from_millis(2);
 
 /// `SIGKILL`.
-const SIGKILL: i32 = 9;
+const SIGKILL: u8 = 9;
 
 /// One OS's confined start, and its meter.
 pub(super) trait Confiner {
@@ -115,9 +115,9 @@ impl<'s, 'a, C: Confiner> NativePort<'s, 'a, C> {
     fn kill_group(&self) -> Result<(), Fault> {
         let group = self.pid()?;
         #[cfg(target_os = "macos")]
-        let killed = blaze_sys::seatbelt::kill_group(group, SIGKILL);
+        let killed = blaze_sys::seatbelt::kill_group(group, i32::from(SIGKILL));
         #[cfg(target_os = "linux")]
-        let killed = blaze_sys::linux::kill_group(group, SIGKILL as u32);
+        let killed = blaze_sys::linux::kill_group(group, u32::from(SIGKILL));
         match killed {
             Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
             // On macOS, `killpg` returns `EPERM` when the child group has already exited/reaped.

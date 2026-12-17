@@ -163,6 +163,7 @@ use blaze_own::{
 use blaze_rng::SplitMix64;
 
 use crate::{
+    int::idx,
     task::threads::LINE,
     trace::{Record, RecordKind},
 };
@@ -509,7 +510,7 @@ struct Core {
     callers: [AtomicU64; CALLER_WORDS],
     /// Each worker's telemetry cell is made at this level in this allocator; `None`: no cells.
     telemetry: Option<(crate::telemetry::Level, SharedAlloc<'static>)>,
-    columns: [MaybeUninit<Column>; MOST_SLOTS as usize],
+    columns: [MaybeUninit<Column>; idx(MOST_SLOTS)],
 }
 
 /// Where the own cells start.
@@ -532,13 +533,13 @@ impl Core {
         assert!(id.0 < self.cells, "bstd::workers: worker {} is past the {} cells", id.0, self.cells);
         // SAFETY: inside the reservation (the bound above, `reserved_bytes`); a sparse region
         // reads zero until written, a valid unmade cell (`UNMADE`, `made` 0).
-        unsafe { &*self.base().as_ptr().add(HEADER + id.0 as usize * OWN_STRIDE).cast::<OwnCell>() }
+        unsafe { &*self.base().as_ptr().add(HEADER + idx(id.0) * OWN_STRIDE).cast::<OwnCell>() }
     }
 
     fn column(&self, index: u32) -> &Column {
         debug_assert!(index < self.slots);
         // SAFETY: the first `slots` columns are written at registration and never again.
-        unsafe { self.columns[index as usize].assume_init_ref() }
+        unsafe { self.columns[idx(index)].assume_init_ref() }
     }
 
     /// The cell of slot `index` for worker `id`.
@@ -546,7 +547,7 @@ impl Core {
         let column = self.column(index);
         // SAFETY: inside the reservation: the column's start and `cells` strides of at most
         // `CELL_MOST` were reserved for it.
-        unsafe { self.base().as_ptr().add(column.at + id.0 as usize * column.stride) }
+        unsafe { self.base().as_ptr().add(column.at + idx(id.0) * column.stride) }
     }
 
     /// The first caller cell.
@@ -678,7 +679,7 @@ impl WorkersOpts {
             leased: AtomicU32::new(0),
             callers: [const { AtomicU64::new(0) }; CALLER_WORDS],
             telemetry: None,
-            columns: [const { MaybeUninit::uninit() }; MOST_SLOTS as usize],
+            columns: [const { MaybeUninit::uninit() }; idx(MOST_SLOTS)],
         };
         // SAFETY: the base of a fresh reservation, readable and writable (sparse), aligned to
         // a page, at least `HEADER` long.
@@ -739,8 +740,9 @@ impl WorkersOpts {
         // SAFETY: `F` fits and is aligned (checked above); `Maker` is aligned to 16. `F` is
         // `Copy`: its bytes are the value, and it has no drop.
         unsafe { maker.0.as_mut_ptr().cast::<F>().write(slot.make) };
-        let at = HEADER + this.cells as usize * OWN_STRIDE + index as usize * this.cells as usize * CELL_MOST;
-        this.columns[index as usize].write(Column {
+        let cells = idx(this.cells);
+        let at = HEADER + cells * OWN_STRIDE + idx(index) * cells * CELL_MOST;
+        this.columns[idx(index)].write(Column {
             name: slot.name,
             alloc: slot.alloc,
             stride: round_up(size_of::<T>().max(1), LINE),
@@ -768,10 +770,10 @@ impl Drop for WorkersOpts {
 
 /// The bytes a `Workers` of `cells` cells and `slots` slots reserves.
 fn reserved_bytes(cells: u32, slots: u32) -> Option<usize> {
-    let cells = cells as usize;
+    let cells = idx(cells);
     let own = cells.checked_mul(OWN_STRIDE)?;
-    let columns = (slots as usize).checked_mul(cells)?.checked_mul(CELL_MOST)?;
-    HEADER.checked_add(own)?.checked_add(columns).filter(|&bytes| bytes <= isize::MAX as usize)
+    let columns = idx(slots).checked_mul(cells)?.checked_mul(CELL_MOST)?;
+    HEADER.checked_add(own)?.checked_add(columns).filter(|&bytes| isize::try_from(bytes).is_ok())
 }
 
 /// Every worker's state: bstd's own fields and the registered slots, one column each. A handle:

@@ -35,7 +35,7 @@ use core::{
     },
 };
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
 use super::{
     TaskError, TaskWhy, outlast, said,
@@ -43,6 +43,7 @@ use super::{
 };
 use crate::{
     cx::{Cx, Here},
+    int::idx,
     rt::catch_unwind,
 };
 
@@ -88,7 +89,6 @@ struct Slot<T> {
 /// One slot per worker of the pool (the module's doc).
 pub struct PerWorker<T, A: Allocator + Clone, S = Exclusive> {
     slots: Vec<Padded<Slot<T>>, A>,
-    alloc: A,
     form: PhantomData<S>,
     plant: FoldPlant,
 }
@@ -215,11 +215,11 @@ impl<T: Racy, A: Allocator + Clone> PerWorker<T, A, Shared> {
 
 impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
     fn made(workers: u32, alloc: A, mut make: impl FnMut(u32) -> T) -> PerWorker<T, A, S> {
-        let mut slots = Vec::with_capacity_in(workers as usize, alloc.clone());
+        let mut slots = Vec::with_capacity_in(idx(workers), alloc);
         for at in 0..workers {
             slots.push(Padded(Slot { value: UnsafeCell::new(make(at)), entered: AtomicBool::new(false) }));
         }
-        PerWorker { slots, alloc, form: PhantomData, plant: FoldPlant::None }
+        PerWorker { slots, form: PhantomData, plant: FoldPlant::None }
     }
 
     /// The same value with `fold`'s planted bug: for its control.
@@ -244,7 +244,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         let Here::Worker(worker) = cx.here() else {
             return Err(NotAWorker::Outside { span });
         };
-        match self.slots.get(worker as usize) {
+        match self.slots.get(idx(worker)) {
             Some(slot) => Ok(&slot.0),
             None => Err(NotAWorker::NoSlot { span, worker, slots: self.len() }),
         }
@@ -261,16 +261,17 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
     }
 
     /// Every slot's value, in worker order, each slot left `T::default()`: the merge at the end
-    /// of a reduction (per-worker result buffers, findings, counters), in the value's allocator.
-    pub fn take_all(&mut self) -> Vec<T, A>
+    /// of a reduction (per-worker result buffers, findings, counters), in the active allocator.
+    pub fn take_all(&mut self) -> cap::Vec<T>
+    using alloc: Alloc<'_>
     where
         T: Default,
     {
-        let mut all = Vec::with_capacity_in(self.slots.len(), self.alloc.clone());
+        let mut all = LinearGuard::new(cap::Vec::<T>::with_capacity(self.slots.len()), move |v| v.drop_with(alloc));
         for slot in self.slots.iter_mut() {
             all.push(core::mem::take(slot.0.value.get_mut()));
         }
-        all
+        LinearGuard::dismiss(all)
     }
 
     /// `visit` run on each worker on its own slot, merged by `merge` from `init` in worker
@@ -296,7 +297,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         let workers = self.len().min(pool.workers());
         if self.plant == FoldPlant::ReadsDirectly {
             let mut acc = init;
-            for slot in self.slots.iter().take(workers as usize) {
+            for slot in self.slots.iter().take(idx(workers)) {
                 // The planted bug reads from the wrong thread, still excluding &mut borrows.
                 let _entered = enter(&slot.0, span);
                 // SAFETY: exclusive writers require the same guard. Shared writers use atomics.
@@ -306,8 +307,15 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         }
         let tally = Tally::new(cx.canceller());
         // alloc: the fold's scratch, in the calling task's frame: freed when the task ends.
-        let mut visits = Vec::with_capacity_in(workers as usize, cx.frame());
-        let mut read = Vec::with_capacity_in(workers as usize, cx.frame());
+        let alloc = Alloc::of(cx.frame());
+        let mut visits = LinearGuard::new(
+            with alloc = alloc { cap::Vec::<threads::Queued<Option<V>>>::with_capacity(idx(workers)) },
+            move |v| v.drop_with(alloc),
+        );
+        let mut read = LinearGuard::new(
+            with alloc = alloc { cap::Vec::<Ran<Option<V>>>::with_capacity(idx(workers)) },
+            move |v| v.drop_with(alloc),
+        );
         for at in 0..workers {
             let (this, visit) = (self, &visit);
             let body = move |here: Here| -> Ran<Option<V>> {
@@ -316,7 +324,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
                 if here != Here::Worker(at) {
                     return Ran::Made(None);
                 }
-                let slot = &this.slots[at as usize].0;
+                let slot = &this.slots[idx(at)].0;
                 match catch_unwind(core::panic::AssertUnwindSafe(|| {
                     let _entered = enter(slot, "bstd.per_worker.fold");
                     // SAFETY: on the slot's worker, between its tasks, the flag clear: no `&mut`
@@ -337,19 +345,19 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             if let Err(Full(job)) = pool.spawn_on(at, job) {
                 pool.run_now(cx.here(), job);
             }
-            visits.push(queued);
+            with alloc = alloc { visits.push(queued); }
         }
         // Both scratch vectors were reserved before publishing the first borrowed visit.
-        for queued in &visits {
+        for queued in visits.as_slice() {
             outlast(cx, pool, &tally, "bstd.per_worker.fold", cx.deadline(), || queued.done());
-            read.push(queued.take());
+            with alloc = alloc { read.push(queued.take()); }
         }
         if let Some((_, error)) = tally.take_failed() {
             return Err(FoldError::Visit(error));
         }
         let mut acc = init;
-        for (at, ran) in read.into_iter().enumerate() {
-            match ran {
+        for (at, ran) in read.as_mut_slice().iter_mut().enumerate() {
+            match core::mem::replace(ran, Ran::Made(None)) {
                 Ran::Made(Some(value)) => acc = merge(acc, value),
                 Ran::Made(None) => return Err(FoldError::Unvisited { worker: u32::try_from(at).unwrap_or(u32::MAX) }),
                 Ran::Failed(error) => return Err(FoldError::Visit(error)),

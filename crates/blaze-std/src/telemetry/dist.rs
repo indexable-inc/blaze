@@ -13,13 +13,13 @@ pub const BUCKETS: usize = 64;
 /// The bucket `value` lands in.
 #[inline(always)]
 pub const fn bucket(value: u64) -> usize {
-    63 - (value | 1).leading_zeros() as usize
+    63 - crate::int::idx((value | 1).leading_zeros())
 }
 
 #[inline(always)]
 fn bucket_with(value: u64, plant: impl Planted<DistPlant>) -> usize {
     if plant.has(DistPlant::BucketOffByOne) {
-        let past = 64 - value.leading_zeros() as usize;
+        let past = 64 - crate::int::idx(value.leading_zeros());
         if past > 63 { 63 } else { past }
     } else {
         bucket(value)

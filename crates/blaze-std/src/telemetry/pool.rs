@@ -136,7 +136,7 @@ impl Pool {
 
     /// The ring's samples, oldest first.
     pub fn samples(&self) -> impl Iterator<Item = &DepthSample> {
-        let held = if self.sampled < DEPTH_SAMPLES as u64 { self.sampled as usize } else { DEPTH_SAMPLES };
+        let held = crate::int::Cast::<u64, usize>::saturate(self.sampled).min(DEPTH_SAMPLES);
         let first = if held < DEPTH_SAMPLES { 0 } else { self.next_sample };
         (0..held).map(move |n| &self.samples[(first + n) % DEPTH_SAMPLES])
     }

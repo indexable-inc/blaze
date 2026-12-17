@@ -558,15 +558,14 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
     ) -> Result<Out, Self::Error> {
         use blaze_machine::{Handler as _, Perform};
 
-        macro_rules! forward {
-            ($req:ident, $answer:ident) => {
-                self.handler.perform($req, |perf| {
-                    deliver(match perf {
-                        Perform::Answered(ans) => Perform::Answered(FsAnswer::$answer(ans)),
-                        Perform::Stopped(s) => Perform::Stopped(s),
-                    })
-                })
-            };
+        fn forward<#[blaze::linear] Answer, #[blaze::linear] Wrapped>(
+            #[blaze::consumes] outcome: Perform<Answer>,
+            wrap: impl FnOnce(Answer) -> Wrapped,
+        ) -> Perform<Wrapped> {
+            match outcome {
+                Perform::Answered(answer) => Perform::Answered(wrap(answer)),
+                Perform::Stopped(stop) => Perform::Stopped(stop),
+            }
         }
 
         fn unsupported() -> DirectFsHandlerError {
@@ -576,12 +575,12 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
         }
 
         match request {
-            FsRequest::OpenWrite(req) => forward!(req, OpenedWrite),
-            FsRequest::WriteFrom(req) => forward!(req, Written),
-            FsRequest::Flush(req) => forward!(req, Flushed),
-            FsRequest::Close(req) => forward!(req, Closed),
-            FsRequest::RenameFlushed(req) => forward!(req, Renamed),
-            FsRequest::SyncDir(req) => forward!(req, SyncedDir),
+            FsRequest::OpenWrite(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::OpenedWrite))),
+            FsRequest::WriteFrom(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Written))),
+            FsRequest::Flush(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Flushed))),
+            FsRequest::Close(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Closed))),
+            FsRequest::RenameFlushed(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Renamed))),
+            FsRequest::SyncDir(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::SyncedDir))),
             FsRequest::Remove(req) => {
                 let _ = req.into_parts();
                 Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(

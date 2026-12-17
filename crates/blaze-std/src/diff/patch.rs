@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, String, Vec};
 
 use super::tokenize::{split_lines, strip_lf};
 use super::{ApplyPatchError, DiffError, DiffPlant, Op, ParsePatchError, ParsePatchLimits, ParseWhy};
@@ -100,39 +100,27 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
     let mut hunks = Vec::new_in(alloc);
 
-    let mut change_indices = Vec::new_in(alloc);
-    for (idx, op) in ops.iter().enumerate() {
-        if !matches!(op, Op::Equal { .. }) {
-            change_indices.try_push(idx).map_err(|r| DiffError::Alloc(r.why))?;
-        }
-    }
-    if change_indices.is_empty() {
-        return Ok(hunks);
-    }
-
-    let mut group_start = 0usize;
-    while group_start < change_indices.len() {
-        let mut group_end = group_start;
-        while group_end + 1 < change_indices.len() {
-            let cur_op_idx = change_indices.get(group_end).copied().unwrap_or(0);
-            let next_op_idx = change_indices.get(group_end + 1).copied().unwrap_or(0);
+    let mut changes = ops.iter().enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, Op::Equal { .. })).then_some(idx))
+        .peekable();
+    while let Some(first_change_op) = changes.next() {
+        let mut last_change_op = first_change_op;
+        while let Some(&next_op_idx) = changes.peek() {
             let mut gap = 0usize;
-            if let Some(between) = ops.get((cur_op_idx + 1)..next_op_idx) {
+            if let Some(between) = ops.get((last_change_op + 1)..next_op_idx) {
                 for op in between {
                     if let Op::Equal { len, .. } = *op {
                         gap += len;
                     }
                 }
             }
-            if gap <= context.saturating_mul(2) {
-                group_end += 1;
-            } else {
+            if gap > context.saturating_mul(2) {
                 break;
             }
+            if let Some(idx) = changes.next() {
+                last_change_op = idx;
+            }
         }
-
-        let first_change_op = change_indices.get(group_start).copied().unwrap_or(0);
-        let last_change_op = change_indices.get(group_end).copied().unwrap_or(0);
 
         let preceding = first_change_op.checked_sub(1).and_then(|idx| ops.get(idx));
         let (lead_old_start, lead_new_start, lead_len) = if let Some(&Op::Equal { old_start, new_start, len }) = preceding
@@ -244,8 +232,6 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
                 new_no_newline_at_eof,
             })
             .map_err(|r| DiffError::Alloc(r.why))?;
-
-        group_start = group_end + 1;
     }
 
     Ok(hunks)
@@ -405,8 +391,11 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
     const ADD_EMPH: Style = Style::new().fg(Color::BrightGreen).bold().underline();
     const META: Style = Style::new().dim();
 
-    let Ok(raw_lines) = split_lines(patch_text, alloc) else {
-        return format_patch_ansi_into(patch_text, out);
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let raw_lines = match with alloc = grant { split_lines(patch_text) } {
+        Ok(lines) => LinearGuard::new(lines, move |v| v.drop_with(grant)),
+        Err(_) => return format_patch_ansi_into(patch_text, out),
     };
 
     let mut i = 0usize;
@@ -590,8 +579,13 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
         return Ok(patches);
     }
 
-    let raw_lines = split_lines(text, alloc)
-        .map_err(|_| ParsePatchError { line: 1, why: ParseWhy::OutOfMemory })?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let raw_lines = LinearGuard::new(
+        with alloc = grant { split_lines(text) }
+            .map_err(|error| ParsePatchError { line: 1, why: ParseWhy::OutOfMemory(error) })?,
+        move |v| v.drop_with(grant),
+    );
     let total_lines = raw_lines.len();
     let mut i = 0usize;
     let mut total_hunks = 0usize;
@@ -612,7 +606,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
             if let Some(patch) = current.take().filter(|p| !p.hunks.is_empty() || p.old_name.is_some()) {
                 patches
                     .try_push(patch)
-                    .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory })?;
+                    .map_err(|refused| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
             }
             i += 1;
             continue;
@@ -622,7 +616,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
             if let Some(patch) = current.take().filter(|p| !p.hunks.is_empty() || p.old_name.is_some()) {
                 patches
                     .try_push(patch)
-                    .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory })?;
+                    .map_err(|refused| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
             }
             let Some(&next_raw) = raw_lines.get(i + 1) else {
                 return Err(ParsePatchError { line: line_no, why: ParseWhy::MissingNewHeader });
@@ -700,7 +694,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 if body_line.is_empty() {
                     hunk_lines
                         .try_push(HunkLine::Context(""))
-                        .map_err(|_| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory })?;
+                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
                     seen_old += 1;
                     seen_new += 1;
                     last_kind = Some(b' ');
@@ -711,20 +705,20 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 if let Some(rest) = body_line.strip_prefix(' ') {
                     hunk_lines
                         .try_push(HunkLine::Context(rest))
-                        .map_err(|_| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory })?;
+                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
                     seen_old += 1;
                     seen_new += 1;
                     last_kind = Some(b' ');
                 } else if let Some(rest) = body_line.strip_prefix('-') {
                     hunk_lines
                         .try_push(HunkLine::Delete(rest))
-                        .map_err(|_| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory })?;
+                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
                     seen_old += 1;
                     last_kind = Some(b'-');
                 } else if let Some(rest) = body_line.strip_prefix('+') {
                     hunk_lines
                         .try_push(HunkLine::Insert(rest))
-                        .map_err(|_| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory })?;
+                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
                     seen_new += 1;
                     last_kind = Some(b'+');
                 } else {
@@ -778,7 +772,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                     old_no_newline_at_eof: old_no_newline,
                     new_no_newline_at_eof: new_no_newline,
                 })
-                .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory })?;
+                .map_err(|refused| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
             continue;
         }
 
@@ -793,7 +787,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
     if let Some(patch) = current {
         patches
             .try_push(patch)
-            .map_err(|_| ParsePatchError { line: total_lines, why: ParseWhy::OutOfMemory })?;
+            .map_err(|refused| ParsePatchError { line: total_lines, why: ParseWhy::OutOfMemory(refused.why) })?;
     }
 
     Ok(patches)
@@ -861,14 +855,12 @@ pub(crate) fn apply_hunks<A: Allocator + Copy, B: Allocator>(
         return String::try_from_str_in(base, alloc).map_err(ApplyPatchError::Alloc);
     }
 
-    let base_lines = split_lines(base, alloc).map_err(|e| match e {
-        DiffError::Alloc(a) => ApplyPatchError::Alloc(a),
-        DiffError::BudgetExceeded { .. } => ApplyPatchError::Alloc(AllocFailure::CapacityOverflow {
-            what: "bstd::diff::apply_hunks",
-            len: base.len(),
-            additional: 0,
-        }),
-    })?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let base_lines = LinearGuard::new(
+        with alloc = grant { split_lines(base) }.map_err(ApplyPatchError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
 
     let mut out = String::try_with_capacity_in(base.len(), alloc).map_err(ApplyPatchError::Alloc)?;
     let mut cursor = 0usize;

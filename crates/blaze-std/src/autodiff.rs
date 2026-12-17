@@ -19,7 +19,8 @@ use core::fmt;
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use crate::safety::WireSlice;
+use crate::int;
+use crate::safety::{IntNarrowExt, WireSlice};
 
 /// Stable schema version of [`PureIr`].
 pub const PURE_IR_VERSION: u32 = 1;
@@ -38,6 +39,15 @@ pub enum PureTy {
 }
 
 impl PureTy {
+    fn wire_tag(self) -> u8 {
+        match self {
+            Self::F32 => 0,
+            Self::F64 => 1,
+            Self::I64 => 2,
+            Self::Bool => 3,
+        }
+    }
+
     #[inline]
     pub const fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::F64)
@@ -68,7 +78,7 @@ pub struct PureValId(pub u32);
 impl PureValId {
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        int::idx(self.0)
     }
 }
 
@@ -157,17 +167,17 @@ impl PureIr {
     }
 
     pub fn add_param(&mut self, ty: PureTy) -> PureValId using alloc: Alloc<'_> {
-        assert!(self.nodes.len() < u32::MAX as usize, "PureIr node count overflow");
-        assert!(self.params.len() < u32::MAX as usize, "PureIr parameter count overflow");
-        let param_idx = self.params.len() as u32;
+        assert!(self.nodes.len() < int::idx(u32::MAX), "PureIr node count overflow");
+        assert!(self.params.len() < int::idx(u32::MAX), "PureIr parameter count overflow");
+        let param_idx = self.params.len().trunc_u32();
         self.params.push(ty);
         self.push(ty, PureOp::Param(param_idx))
     }
 
     #[inline]
     pub fn push(&mut self, ty: PureTy, op: PureOp) -> PureValId using alloc: Alloc<'_> {
-        assert!(self.nodes.len() < u32::MAX as usize, "PureIr node count overflow");
-        let id = self.nodes.len() as u32;
+        assert!(self.nodes.len() < int::idx(u32::MAX), "PureIr node count overflow");
+        let id = self.nodes.len().trunc_u32();
         self.nodes.push(PureNode { ty, op });
         PureValId(id)
     }
@@ -314,7 +324,7 @@ impl DropWith<Alloc<'_>> for OwnedVerifiedPureIr {
 
 #[inline]
 fn check_ssa_ref(nodes: &[PureNode], node_idx: usize, target: PureValId) -> Result<PureTy, PureIrError> {
-    let node = node_idx as u32;
+    let node = node_idx.trunc_u32();
     let tid = target.index();
     if tid >= nodes.len() {
         return Err(PureIrError::OutOfBoundsRef { node, target: target.0, node_count: nodes.len() });
@@ -350,9 +360,9 @@ pub fn verify_pure_ir(ir: &PureIr) -> Result<VerifiedPureIr<'_>, PureIrError> {
         return Err(PureIrError::EmptyReturns);
     }
     // The infallible BZPI01 encoder writes all three counts as u32.
-    if ir.nodes.len() > u32::MAX as usize
-        || ir.params.len() > u32::MAX as usize
-        || ir.returns.len() > u32::MAX as usize
+    if ir.nodes.len() > int::idx(u32::MAX)
+        || ir.params.len() > int::idx(u32::MAX)
+        || ir.returns.len() > int::idx(u32::MAX)
     {
         return Err(PureIrError::NodeCountOverflow);
     }
@@ -361,10 +371,10 @@ pub fn verify_pure_ir(ir: &PureIr) -> Result<VerifiedPureIr<'_>, PureIrError> {
     let params = ir.params.as_slice();
 
     for (idx, &PureNode { ty, op }) in nodes.iter().enumerate() {
-        let node = idx as u32;
+        let node = idx.trunc_u32();
         match op {
             PureOp::Param(p) => {
-                let Some(&param_ty) = params.get(p as usize) else {
+                let Some(&param_ty) = params.get(int::idx(p)) else {
                     return Err(PureIrError::InvalidParam {
                         node,
                         param: p,
@@ -426,7 +436,7 @@ pub fn verify_pure_ir(ir: &PureIr) -> Result<VerifiedPureIr<'_>, PureIrError> {
     }
 
     for (return_index, &PureValId(target)) in ir.returns.iter().enumerate() {
-        if (target as usize) >= nodes.len() {
+        if int::idx(target) >= nodes.len() {
             return Err(PureIrError::InvalidReturn {
                 return_index,
                 target,
@@ -530,18 +540,18 @@ pub fn encode_pure_ir_v1(verified: &VerifiedPureIr<'_>) -> Vec<u8> using alloc: 
         .and_then(|n| n.checked_add(ir.params.len()))
         .and_then(|n| n.checked_add(ir.returns.len().checked_mul(4)?))
         .and_then(|n| n.checked_add(6 + 4 + 12))
-        .filter(|&n| n <= isize::MAX as usize);
+        .filter(|&n| isize::try_from(n).is_ok());
     let mut out = Vec::with_capacity(est.unwrap_or(0));
     out.extend_from_slice(&PURE_IR_WIRE_MAGIC);
     out.extend_from_slice(&ir.version.to_le_bytes());
-    out.extend_from_slice(&(ir.params.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(ir.nodes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(ir.returns.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ir.params.len().trunc_u32().to_le_bytes());
+    out.extend_from_slice(&ir.nodes.len().trunc_u32().to_le_bytes());
+    out.extend_from_slice(&ir.returns.len().trunc_u32().to_le_bytes());
     for &ty in ir.params.iter() {
-        out.push(ty as u8);
+        out.push(ty.wire_tag());
     }
     for &PureNode { ty, op } in ir.nodes.iter() {
-        out.push(ty as u8);
+        out.push(ty.wire_tag());
         match op {
             PureOp::Param(p) => {
                 out.push(0);
@@ -711,7 +721,7 @@ using alloc: Alloc<'_> {
     let mut ir = LinearGuard::new(PureIr::new(), |ir: PureIr| ir.drop_with(alloc));
     ir.version = version;
     ir.params.reserve(
-        r.0.checked_reserve_count(n_params as usize, 1).ok_or(PureIrWireError::Truncated)?,
+        r.0.checked_reserve_count(int::idx(n_params), 1).ok_or(PureIrWireError::Truncated)?,
     );
     for _ in 0..n_params {
         let tag = r.u8()?;
@@ -721,7 +731,7 @@ using alloc: Alloc<'_> {
 
     // The shortest node is a type tag, a ConstBool tag and one value byte.
     ir.nodes.reserve(
-        r.0.checked_reserve_count(n_nodes as usize, 3).ok_or(PureIrWireError::Truncated)?,
+        r.0.checked_reserve_count(int::idx(n_nodes), 3).ok_or(PureIrWireError::Truncated)?,
     );
     for _ in 0..n_nodes {
         let ty_tag = r.u8()?;
@@ -761,7 +771,7 @@ using alloc: Alloc<'_> {
     }
 
     ir.returns.reserve(
-        r.0.checked_reserve_count(n_returns as usize, 4).ok_or(PureIrWireError::Truncated)?,
+        r.0.checked_reserve_count(int::idx(n_returns), 4).ok_or(PureIrWireError::Truncated)?,
     );
     for _ in 0..n_returns {
         ir.returns.push(r.val_id()?);
@@ -1142,12 +1152,12 @@ impl PureTransform for ReverseGrad {
             let Some(bar) = adjoints[idx] else { continue };
             let PureNode { ty, op } = src.nodes[idx];
             if !ty.is_float() {
-                return Err(AutodiffError::UnsupportedNonFloatOp { node: idx as u32, ty });
+                return Err(AutodiffError::UnsupportedNonFloatOp { node: idx.trunc_u32(), ty });
             }
-            let py = PureValId(idx as u32);
+            let py = PureValId(idx.trunc_u32());
             match op {
                 PureOp::Param(p) => {
-                    let p_idx = p as usize;
+                    let p_idx = int::idx(p);
                     param_grads[p_idx] = match param_grads[p_idx] {
                         None => Some(bar),
                         Some(prev) => Some(b.add(ty, prev, bar)),
@@ -1211,7 +1221,7 @@ impl PureTransform for ReverseGrad {
                     accumulate_adjoint(&mut b, adjoints.as_mut_slice(), ty, else_val, ce);
                 }
                 PureOp::CmpLt(_, _) => {
-                    return Err(AutodiffError::UnsupportedNonFloatOp { node: idx as u32, ty });
+                    return Err(AutodiffError::UnsupportedNonFloatOp { node: idx.trunc_u32(), ty });
                 }
                 PureOp::Exp(pa) => {
                     // d/da exp(a) = exp(a) = py
@@ -1252,7 +1262,7 @@ impl PureTransform for ReverseGrad {
                     }
                     other => {
                         let km1 = other.checked_sub(1).ok_or(AutodiffError::ExponentOverflow {
-                            node: idx as u32,
+                            node: idx.trunc_u32(),
                             exp: other,
                         })?;
                         let k_const = b.const_float(ty, f64::from(other));
@@ -1509,7 +1519,7 @@ impl PureTransform for ForwardJvp {
                         }
                         other => {
                             let km1 = other.checked_sub(1).ok_or(AutodiffError::ExponentOverflow {
-                                node: idx as u32,
+                                node: idx.trunc_u32(),
                                 exp: other,
                             })?;
                             let k_const = b.const_float(ty, f64::from(other));
@@ -1811,7 +1821,7 @@ impl PureTransform for IntervalBounds {
                             // Reciprocate the base interval first, matching `powi_f64`'s
                             // evaluation order and preventing spurious overflow of `x^|k|`.
                             let pos_exp = exp.checked_neg().ok_or(
-                                AutodiffError::ExponentOverflow { node: idx as u32, exp },
+                                AutodiffError::ExponentOverflow { node: idx.trunc_u32(), exp },
                             )?;
                             let one = b.const_float(ty, 1.0);
                             let (inv_l, inv_h) = iv_div(&mut b, ty, one, one, al, ah);
@@ -1987,7 +1997,7 @@ pub fn eval_pure_ir(
             continue;
         }
         let v = match op {
-            PureOp::Param(p) => args[p as usize],
+            PureOp::Param(p) => args[int::idx(p)],
             PureOp::ConstF32(bits) => PureVal::F32(f32::from_bits(bits)),
             PureOp::ConstF64(bits) => PureVal::F64(f64::from_bits(bits)),
             PureOp::ConstI64(n) => PureVal::I64(n),
@@ -2030,7 +2040,7 @@ pub fn eval_pure_ir(
                 (PureVal::F64(x), PureVal::F64(y)) => PureVal::F64(x / y),
                 (PureVal::I64(x), PureVal::I64(y)) => {
                     if y == 0 {
-                        return Err(PureEvalError::IntDivideByZero { node: idx as u32 });
+                        return Err(PureEvalError::IntDivideByZero { node: idx.trunc_u32() });
                     }
                     PureVal::I64(x.wrapping_div(y))
                 }

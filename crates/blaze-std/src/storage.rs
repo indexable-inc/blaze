@@ -40,6 +40,7 @@ use crate::block::{
     Lba as BlockLba,
 };
 use crate::digest::Blake3;
+use crate::enum_int::DiscriminantInt;
 use crate::own::Capability;
 
 pub mod time_travel;
@@ -2897,26 +2898,43 @@ fn decode_directory_verified(
     Ok(count)
 }
 
-macro_rules! le_field {
-    ($ty:ident, $read:ident, $write:ident) => {
-        #[inline]
-        fn $read(bytes: &[u8], off: usize) -> Option<$ty> {
-            let Ok(arr) = bytes.get(off..)?.get(..size_of::<$ty>())?.try_into() else { return None };
-            Some($ty::from_le_bytes(arr))
-        }
-
-        #[inline]
-        fn $write(bytes: &mut [u8], off: usize, v: $ty) {
-            if let Some(dst) = bytes.get_mut(off..off + size_of::<$ty>()) {
-                dst.copy_from_slice(&v.to_le_bytes());
-            }
-        }
-    };
+// Page and filesystem fields use the same fixed-width little-endian wire encoding.
+#[inline]
+pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    u16::read_le(bytes.get(off..)?)
 }
 
-le_field!(u16, read_u16_le, write_u16_le);
-le_field!(u32, read_u32_le, write_u32_le);
-le_field!(u64, read_u64_le, write_u64_le);
+#[inline]
+pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    u32::read_le(bytes.get(off..)?)
+}
+
+#[inline]
+pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    u64::read_le(bytes.get(off..)?)
+}
+
+#[inline]
+fn write_field<const N: usize>(bytes: &mut [u8], off: usize, field: [u8; N]) {
+    if let Some(dst) = bytes.get_mut(off..).and_then(|tail| tail.get_mut(..N)) {
+        dst.copy_from_slice(&field);
+    }
+}
+
+#[inline]
+pub(crate) fn write_u16_le(bytes: &mut [u8], off: usize, v: u16) {
+    write_field(bytes, off, v.to_le_bytes());
+}
+
+#[inline]
+pub(crate) fn write_u32_le(bytes: &mut [u8], off: usize, v: u32) {
+    write_field(bytes, off, v.to_le_bytes());
+}
+
+#[inline]
+pub(crate) fn write_u64_le(bytes: &mut [u8], off: usize, v: u64) {
+    write_field(bytes, off, v.to_le_bytes());
+}
 
 // ============================================================================
 // Part 5: Rule-43 Deterministic Simulation & Integrity Tests (Zero Heap)

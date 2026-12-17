@@ -324,7 +324,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
                 };
                 let mut over = None;
                 if let Capture::Keep { most } = capture {
-                    if buffer.len().checked_add(bytes.len()).map_or(true, |len| len > most as usize) {
+                    if buffer.len().checked_add(bytes.len()).map_or(true, |len| len > crate::int::idx(most)) {
                         over = Some(Stop::Stream { stream, most });
                     } else {
                         buffer.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
@@ -494,7 +494,7 @@ pub(super) fn decimal(mut value: u64, into: &mut [u8; 20]) -> &str {
     let mut at = into.len();
     loop {
         at -= 1;
-        into[at] = b'0' + (value % 10) as u8;
+        into[at] = b'0' + crate::int::Cast::<u64, u8>::truncate(value % 10);
         value /= 10;
         if value == 0 {
             break;

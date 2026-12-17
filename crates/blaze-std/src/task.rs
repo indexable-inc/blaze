@@ -130,7 +130,7 @@ use core::{
 use blaze_core::wait::{Clock, Deadline};
 use blaze_int::Int as _;
 use blaze_mem::Frame;
-use blaze_own::Arc;
+use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 
 use crate::{
     Plant, Stopped,
@@ -1053,24 +1053,23 @@ impl Drop for RaceFinishGuard<'_> {
 /// cancels all siblings, waits for every spawned task to finish cleanup, and returns the failure
 /// of the lowest input index (`TaskError`).
 #[track_caller]
-pub fn join_all<T, E, F, I, A>(
+pub fn join_all<T, E, F, I>(
     cx: &Cx,
     scratch: usize,
-    alloc: A,
     tasks: I,
-) -> Result<blaze_own::Vec<T, A>, TaskError>
+) -> Result<cap::Vec<T>, TaskError>
+using alloc: Alloc<'_>
 where
     T: Send,
     E: fmt::Display,
     F: FnOnce(&Cx) -> Result<T, E> + Send,
     I: IntoIterator<Item = (&'static str, F)>,
     I::IntoIter: ExactSizeIterator,
-    A: core::alloc::Allocator + Clone,
 {
     let iter = tasks.into_iter();
     let count = iter.len();
     if count == 0 {
-        return Ok(blaze_own::Vec::new_in(alloc));
+        return Ok(cap::Vec::new());
     }
     let count_u32 = count.narrow::<u32>().map_err(|err| TaskError {
         scope: cx.name(),
@@ -1078,12 +1077,12 @@ where
         why: TaskWhy::Failed(err.to_string()),
     })?;
 
-    let mut slots: blaze_own::Vec<Option<T>, A> = blaze_own::Vec::new_in(alloc.clone());
-    if slots.try_reserve(count).is_err() {
+    let mut slots = LinearGuard::new(cap::Vec::<Option<T>>::new(), move |v| v.drop_with(alloc));
+    if let Err(error) = slots.try_reserve(count) {
         return Err(TaskError {
             scope: cx.name(),
             task: "join_all",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
     for _ in 0..count {
@@ -1091,7 +1090,7 @@ where
     }
 
     let scope = cx.scope();
-    let mut batch = match scope.batch::<T, A>(count_u32, alloc.clone()) {
+    let mut batch = match scope.batch::<T, _>(count_u32, alloc) {
         Ok(batch) => batch,
         Err(err) => {
             scope.join(cx)?;
@@ -1119,7 +1118,7 @@ where
     let mut first_err: Option<(u32, TaskError)> = None;
     batch.join_each(cx, |joined| match joined.result {
         Ok(val) => {
-            if let Some(slot) = slots.get_mut(joined.index.widen_to::<usize>()) {
+            if let Some(slot) = slots.as_mut_slice().get_mut(joined.index.widen_to::<usize>()) {
                 *slot = Some(val);
             }
         }
@@ -1139,16 +1138,16 @@ where
         return Err(err);
     }
 
-    let mut out: blaze_own::Vec<T, A> = blaze_own::Vec::new_in(alloc);
-    if out.try_reserve(count).is_err() {
+    let mut out = LinearGuard::new(cap::Vec::<T>::new(), move |v| v.drop_with(alloc));
+    if let Err(error) = out.try_reserve(count) {
         return Err(TaskError {
             scope: cx.name(),
             task: "join_all",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
-    for slot in slots.into_iter() {
-        let Some(val) = slot else {
+    for slot in slots.as_mut_slice() {
+        let Some(val) = slot.take() else {
             return Err(TaskError {
                 scope: cx.name(),
                 task: "join_all",
@@ -1157,7 +1156,7 @@ where
         };
         out.push(val);
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Races 2+ tasks inside a lexical [`SupervisorScope`]: the first task to finish immediately
@@ -1197,17 +1196,22 @@ where
         why: TaskWhy::Failed(err.to_string()),
     })?;
 
-    let mut outcomes: blaze_own::Vec<Option<(&'static str, Result<T, TaskError>)>, A> =
-        blaze_own::Vec::new_in(alloc.clone());
-    if outcomes.try_reserve(count).is_err() {
+    let storage = Erased::new(alloc.clone());
+    let scratch_alloc = storage.handle();
+    let mut outcomes = LinearGuard::new(
+        cap::Vec::<Option<(&'static str, Result<T, TaskError>)>>::new(),
+        move |v| v.drop_with(scratch_alloc),
+    );
+    let reserved = with alloc = scratch_alloc { outcomes.try_reserve(count) };
+    if let Err(error) = reserved {
         return Err(TaskError {
             scope: cx.name(),
             task: "race",
-            why: TaskWhy::OutOfMemory(Stopped::OutOfMemory { arena: cx.name(), asked: count }),
+            why: TaskWhy::OutOfMemory(crate::mem::scratch_oom(error, cx.name())),
         });
     }
     for _ in 0..count {
-        outcomes.push(None);
+        with alloc = scratch_alloc { outcomes.push(None); }
     }
 
     let winner = AtomicU32::new(u32::MAX);
@@ -1270,7 +1274,7 @@ where
         {
             scope.cancel();
         }
-        if let Some(slot) = outcomes.get_mut(joined.index.widen_to::<usize>()) {
+        if let Some(slot) = outcomes.as_mut_slice().get_mut(joined.index.widen_to::<usize>()) {
             *slot = Some((joined.name, joined.result));
         }
     });
@@ -1279,6 +1283,7 @@ where
 
     let win_idx = winner.load(Ordering::Acquire);
     let win_slot = outcomes
+        .as_mut_slice()
         .get_mut(win_idx.widen_to::<usize>())
         .and_then(Option::take);
     match win_slot {

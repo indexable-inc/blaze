@@ -16,7 +16,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 /// Bounds enforced while parsing untrusted YAML text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +134,12 @@ impl fmt::Display for YamlWriteError {
 
 impl core::error::Error for YamlWriteError {}
 
+impl From<fmt::Error> for YamlWriteError {
+    fn from(_: fmt::Error) -> Self {
+        Self::Fmt
+    }
+}
+
 /// Parse YAML 1.2 Core Schema text into a [`Value`] allocated in `alloc`.
 pub fn read_in<A: Allocator + Copy>(
     input: &str,
@@ -150,6 +156,9 @@ pub fn read_in<A: Allocator + Copy>(
     }
 
     let start_pos = if input.starts_with('\u{FEFF}') { 3usize } else { 0usize };
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut stack = LinearGuard::new(cap::Vec::<Frame<A>>::new(), move |v| v.drop_with(scratch));
     let mut parser = Parser {
         cur: Cursor {
             input,
@@ -161,10 +170,10 @@ pub fn read_in<A: Allocator + Copy>(
         limits,
         alloc,
         nodes: 0,
-        stack: Vec::new_in(alloc),
+        stack: &mut stack,
         root: None,
     };
-    parser.parse()
+    with alloc = scratch { parser.parse() }
 }
 
 /// Write `value` as YAML 1.2 Core Schema text into `out` using an iterative stack in `alloc`.
@@ -173,7 +182,8 @@ pub fn write_into<A: Allocator + Copy, W: fmt::Write>(
     alloc: A,
     out: &mut W,
 ) -> Result<(), YamlWriteError> {
-    write_into_planted(value, alloc, out, false)
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() { write_into_planted(value, out, false) }
 }
 
 /// Serialize `value` into a new YAML 1.2 Core Schema [`String`] in `alloc`.
@@ -190,7 +200,8 @@ fn to_string_in_planted<A: Allocator + Copy>(
     plant_skip_keyword_quote: bool,
 ) -> Result<String<A>, YamlWriteError> {
     let mut out = String::new_in(alloc);
-    write_into_planted(value, alloc, &mut out, plant_skip_keyword_quote)?;
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() { write_into_planted(value, &mut out, plant_skip_keyword_quote) }?;
     Ok(out)
 }
 
@@ -369,17 +380,17 @@ enum Chomp {
     Keep,
 }
 
-struct Parser<'a, A: Allocator + Copy> {
+struct Parser<'a, 's, A: Allocator + Copy> {
     cur: Cursor<'a>,
     limits: YamlLimits,
     alloc: A,
     nodes: usize,
-    stack: Vec<Frame<A>, A>,
+    stack: &'s mut cap::Vec<Frame<A>>,
     root: Option<Value<A>>,
 }
 
-impl<'a, A: Allocator + Copy> Parser<'a, A> {
-    fn parse(&mut self) -> Result<Value<A>, YamlError> {
+impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
+    fn parse(&mut self) -> Result<Value<A>, YamlError> using alloc: Alloc<'_> {
         let mut doc_started = false;
 
         loop {
@@ -561,13 +572,12 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         Ok(())
     }
 
-    fn push_frame(&mut self, frame: Frame<A>) -> Result<(), YamlError> {
+    fn push_frame(&mut self, frame: Frame<A>) -> Result<(), YamlError> using alloc: Alloc<'_> {
         if self.stack.len() >= self.limits.most_depth {
             return Err(self.cur.err(YamlWhy::TooDeep { limit: self.limits.most_depth }));
         }
         self.count_node()?;
-        self.stack
-            .try_push(frame)
+        self.stack.try_push(frame)
             .map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
         Ok(())
     }
@@ -709,7 +719,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         }
     }
 
-    fn parse_new_block_value(&mut self) -> Result<(), YamlError> {
+    fn parse_new_block_value(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         if self.cur.at_seq_entry() {
             let start_indent = self.cur.indent();
             self.push_frame(Frame::BlockSeq {
@@ -724,7 +734,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         self.parse_non_seq_block_value()
     }
 
-    fn parse_after_dash(&mut self) -> Result<(), YamlError> {
+    fn parse_after_dash(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         loop {
             match self.cur.peek() {
                 None | Some(b'\n' | b'\r' | b'#') => {
@@ -747,7 +757,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         }
     }
 
-    fn parse_non_seq_block_value(&mut self) -> Result<(), YamlError> {
+    fn parse_non_seq_block_value(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         let start_indent = self.cur.indent();
         match self.cur.peek() {
             Some(b'[') => {
@@ -819,7 +829,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         }
     }
 
-    fn parse_inline_value(&mut self) -> Result<(), YamlError> {
+    fn parse_inline_value(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         match self.cur.peek() {
             None | Some(b'\n' | b'\r' | b'#') => self.finish_inline_tail(),
             Some(b'[') => {
@@ -988,7 +998,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         }
     }
 
-    fn step_flow(&mut self) -> Result<(), YamlError> {
+    fn step_flow(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         self.skip_flow_ws_and_comments();
         if self.cur.is_eof() {
             return Err(self.cur.err(YamlWhy::UnclosedFlow));
@@ -1084,7 +1094,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
         }
     }
 
-    fn parse_flow_value(&mut self) -> Result<(), YamlError> {
+    fn parse_flow_value(&mut self) -> Result<(), YamlError> using alloc: Alloc<'_> {
         match self.cur.peek() {
             Some(b'[') => {
                 self.cur.bump_byte();
@@ -1752,11 +1762,10 @@ enum WriteTask<'v, A: Allocator> {
 
 fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
     value: &Value<A>,
-    alloc: A,
     out: &mut W,
     plant_skip_keyword_quote: bool,
-) -> Result<(), YamlWriteError> {
-    let mut stack: Vec<WriteTask<'_, A>, A> = Vec::new_in(alloc);
+) -> Result<(), YamlWriteError> using alloc: Alloc<'_> {
+    let mut stack = LinearGuard::new(cap::Vec::<WriteTask<'_, A>>::new(), move |v| v.drop_with(alloc));
 
     match value {
         Value::List(items) if !items.is_empty() => {
@@ -1796,10 +1805,10 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                 *idx += 1;
                 let cur_indent = *indent;
                 write_indent(cur_indent, out)?;
-                out.write_char('-').map_err(|_| YamlWriteError::Fmt)?;
+                out.write_char('-')?;
                 match item {
                     Value::List(sub) if !sub.is_empty() => {
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                         stack
                             .try_push(WriteTask::ListItems {
                                 items: sub.as_slice(),
@@ -1809,7 +1818,7 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Map(sub) if !sub.is_empty() => {
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                         stack
                             .try_push(WriteTask::MapEntries {
                                 map: sub,
@@ -1826,9 +1835,9 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                     | Value::Bytes(_)
                     | Value::List(_)
                     | Value::Map(_) => {
-                        out.write_char(' ').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char(' ')?;
                         write_inline_value(item, out, plant_skip_keyword_quote)?;
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                     }
                 }
             }
@@ -1841,10 +1850,10 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                 let cur_indent = *indent;
                 write_indent(cur_indent, out)?;
                 write_yaml_string(key, out, plant_skip_keyword_quote)?;
-                out.write_char(':').map_err(|_| YamlWriteError::Fmt)?;
+                out.write_char(':')?;
                 match val {
                     Value::List(sub) if !sub.is_empty() => {
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                         stack
                             .try_push(WriteTask::ListItems {
                                 items: sub.as_slice(),
@@ -1854,7 +1863,7 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Map(sub) if !sub.is_empty() => {
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                         stack
                             .try_push(WriteTask::MapEntries {
                                 map: sub,
@@ -1871,9 +1880,9 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                     | Value::Bytes(_)
                     | Value::List(_)
                     | Value::Map(_) => {
-                        out.write_char(' ').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char(' ')?;
                         write_inline_value(val, out, plant_skip_keyword_quote)?;
-                        out.write_char('\n').map_err(|_| YamlWriteError::Fmt)?;
+                        out.write_char('\n')?;
                     }
                 }
             }
@@ -1883,9 +1892,9 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
     Ok(())
 }
 
-fn write_indent<W: fmt::Write>(spaces: usize, out: &mut W) -> Result<(), YamlWriteError> {
+fn write_indent<W: fmt::Write>(spaces: usize, out: &mut W) -> fmt::Result {
     for _ in 0..spaces {
-        out.write_char(' ').map_err(|_| YamlWriteError::Fmt)?;
+        out.write_char(' ')?;
     }
     Ok(())
 }
@@ -1896,25 +1905,25 @@ fn write_inline_value<A: Allocator, W: fmt::Write>(
     plant_skip_keyword_quote: bool,
 ) -> Result<(), YamlWriteError> {
     match val {
-        Value::Null => out.write_str("null").map_err(|_| YamlWriteError::Fmt),
-        Value::Bool(true) => out.write_str("true").map_err(|_| YamlWriteError::Fmt),
-        Value::Bool(false) => out.write_str("false").map_err(|_| YamlWriteError::Fmt),
-        Value::Int(n) => write!(out, "{n}").map_err(|_| YamlWriteError::Fmt),
+        Value::Null => out.write_str("null"),
+        Value::Bool(true) => out.write_str("true"),
+        Value::Bool(false) => out.write_str("false"),
+        Value::Int(n) => write!(out, "{n}"),
         Value::Float(f) => {
             if f.is_nan() {
-                out.write_str(".nan").map_err(|_| YamlWriteError::Fmt)
+                out.write_str(".nan")
             } else if f.is_infinite() {
                 let s = if f.is_sign_negative() { "-.inf" } else { ".inf" };
-                out.write_str(s).map_err(|_| YamlWriteError::Fmt)
+                out.write_str(s)
             } else {
-                write!(out, "{f:?}").map_err(|_| YamlWriteError::Fmt)
+                write!(out, "{f:?}")
             }
         }
         Value::Text(s) => write_yaml_string(s.as_str(), out, plant_skip_keyword_quote),
-        Value::Bytes(_) => Err(YamlWriteError::UnsupportedBytes),
-        Value::List(_) => out.write_str("[]").map_err(|_| YamlWriteError::Fmt),
-        Value::Map(_) => out.write_str("{}").map_err(|_| YamlWriteError::Fmt),
-    }
+        Value::Bytes(_) => return Err(YamlWriteError::UnsupportedBytes),
+        Value::List(_) => out.write_str("[]"),
+        Value::Map(_) => out.write_str("{}"),
+    }.map_err(YamlWriteError::from)
 }
 
 fn is_safe_plain_scalar(s: &str, plant_skip_keyword_quote: bool) -> bool {
@@ -1951,38 +1960,38 @@ fn write_yaml_string<W: fmt::Write>(
     s: &str,
     out: &mut W,
     plant_skip_keyword_quote: bool,
-) -> Result<(), YamlWriteError> {
+) -> fmt::Result {
     if is_safe_plain_scalar(s, plant_skip_keyword_quote) {
-        return out.write_str(s).map_err(|_| YamlWriteError::Fmt);
+        return out.write_str(s);
     }
-    out.write_char('"').map_err(|_| YamlWriteError::Fmt)?;
+    out.write_char('"')?;
     for ch in s.chars() {
         match ch {
-            '"' => out.write_str("\\\"").map_err(|_| YamlWriteError::Fmt)?,
-            '\\' => out.write_str("\\\\").map_err(|_| YamlWriteError::Fmt)?,
-            '\n' => out.write_str("\\n").map_err(|_| YamlWriteError::Fmt)?,
-            '\r' => out.write_str("\\r").map_err(|_| YamlWriteError::Fmt)?,
-            '\t' => out.write_str("\\t").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{0000}' => out.write_str("\\0").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{0007}' => out.write_str("\\a").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{0008}' => out.write_str("\\b").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{000B}' => out.write_str("\\v").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{000C}' => out.write_str("\\f").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{001B}' => out.write_str("\\e").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{0085}' => out.write_str("\\N").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{2028}' => out.write_str("\\L").map_err(|_| YamlWriteError::Fmt)?,
-            '\u{2029}' => out.write_str("\\P").map_err(|_| YamlWriteError::Fmt)?,
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            '\u{0000}' => out.write_str("\\0")?,
+            '\u{0007}' => out.write_str("\\a")?,
+            '\u{0008}' => out.write_str("\\b")?,
+            '\u{000B}' => out.write_str("\\v")?,
+            '\u{000C}' => out.write_str("\\f")?,
+            '\u{001B}' => out.write_str("\\e")?,
+            '\u{0085}' => out.write_str("\\N")?,
+            '\u{2028}' => out.write_str("\\L")?,
+            '\u{2029}' => out.write_str("\\P")?,
             other => {
                 let code = u32::from(other);
                 if code < 0x20 || code == 0x7F || (0x80..=0x9F).contains(&code) {
-                    write!(out, "\\u{code:04x}").map_err(|_| YamlWriteError::Fmt)?;
+                    write!(out, "\\u{code:04x}")?;
                 } else {
-                    out.write_char(other).map_err(|_| YamlWriteError::Fmt)?;
+                    out.write_char(other)?;
                 }
             }
         }
     }
-    out.write_char('"').map_err(|_| YamlWriteError::Fmt)
+    out.write_char('"')
 }
 
 #[cfg(test)]

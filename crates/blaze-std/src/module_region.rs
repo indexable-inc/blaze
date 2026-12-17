@@ -364,7 +364,6 @@ impl<A: OwnedMarker, B: OwnedMarker> OwnedMarker for (A, B) {}
 impl<A: OwnedMarker, B: OwnedMarker, C: OwnedMarker> OwnedMarker for (A, B, C) {}
 
 impl<T: OwnedMarker + ?Sized, A: Allocator + OwnedMarker> OwnedMarker for blaze_own::Box<T, A> {}
-impl<T: OwnedMarker, A: Allocator + OwnedMarker> OwnedMarker for blaze_own::Vec<T, A> {}
 impl<A: Allocator + OwnedMarker> OwnedMarker for blaze_own::String<A> {}
 impl<T: OwnedMarker + ?Sized, A: Allocator + OwnedMarker> OwnedMarker for blaze_own::Arc<T, A> {}
 impl<T: OwnedMarker + ?Sized, A: Allocator + OwnedMarker> OwnedMarker for blaze_own::Rc<T, A> {}
@@ -391,7 +390,6 @@ impl<const N: usize> OwnedMarker for blaze_own::FixedString<N> {}
 pub trait StableBacking {}
 
 impl<T: ?Sized, A: Allocator> StableBacking for blaze_own::Box<T, A> {}
-impl<T, A: Allocator> StableBacking for blaze_own::Vec<T, A> {}
 impl<A: Allocator> StableBacking for blaze_own::String<A> {}
 impl<T: ?Sized, A: Allocator> StableBacking for blaze_own::Arc<T, A> {}
 impl<T: ?Sized, A: Allocator> StableBacking for blaze_own::Rc<T, A> {}
@@ -402,11 +400,7 @@ impl<I: LenIdx> StableBacking for blaze_own::cap::StringIdx<I> {}
 impl<T> StableBacking for blaze_own::cap::Arc<T> {}
 impl<T> StableBacking for blaze_own::cap::Rc<T> {}
 
-impl<T, I: LenIdx> StableBacking for blaze_own::UnmanagedVecIdx<'_, T, I> {}
-impl<I: LenIdx> StableBacking for blaze_own::UnmanagedStringIdx<'_, I> {}
-impl<T, I: LenIdx> StableBacking for blaze_own::FrameVecIdx<'_, T, I> {}
-impl<I: LenIdx> StableBacking for blaze_own::FrameStringIdx<'_, I> {}
-impl<T: ?Sized> StableBacking for blaze_own::FrameBox<'_, T> {}
+impl<T, I: LenIdx> StableBacking for blaze_own::cap::BrandedVecIdx<'_, T, I> {}
 
 impl<D: VirtualPageDriver> StableBacking for VirtualStackAlloc<D> {}
 impl<O> StableBacking for SizeClassAlloc<'_, O> {}
@@ -781,14 +775,13 @@ mod tests {
 
         let h = heap();
         let alloc = h.alloc();
-        let mut backing = blaze_own::Vec::new_in(alloc);
-        backing.extend_from_slice(b"hello blaze");
+        let backing = blaze_own::Box::from_slice_in(b"hello blaze", alloc);
 
-        assert_stable::<blaze_own::Vec<u8, blaze_own::Alloc<'_>>>();
+        assert_stable::<blaze_own::cap::Vec<u8>>();
         assert_stable::<blaze_own::Box<[u8], blaze_own::Alloc<'_>>>();
         assert_stable::<blaze_own::String<blaze_own::Alloc<'_>>>();
 
-        // Build movable SelfCell storing a RelSlice into the heap-stable Vec<u8> backing.
+        // Build movable SelfCell storing a RelSlice into the heap-stable boxed slice.
         let cell = SelfCell::new(backing, |bytes| {
             assert_eq!(bytes.len(), 11);
             (RelSlice::<u8>::new(0, 5), RelSlice::<u8>::new(6, 5), 0u32)
@@ -797,8 +790,8 @@ mod tests {
         let mut moved = cell;
         {
             let (owner, dep) = moved.split_dep_mut();
-            assert_eq!(dep.0.resolve_str(owner.as_slice()), Some("hello"));
-            assert_eq!(dep.1.resolve_str(owner.as_slice()), Some("blaze"));
+            assert_eq!(dep.0.resolve_str(owner), Some("hello"));
+            assert_eq!(dep.1.resolve_str(owner), Some("blaze"));
             dep.2 += 1;
         }
         assert_eq!(moved.dependent().2, 1);

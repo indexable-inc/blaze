@@ -311,7 +311,7 @@ pub(crate) fn build_id() -> Option<BuildId> {
             // SAFETY: the loader keeps this single read-only PT_LOAD mapped for the callback.
             // The full note lies in its file-backed bytes at the corresponding file offset.
             // The non-null address and slice length above cannot wrap or exceed isize::MAX in size.
-            let notes = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+            let notes = unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(start), len) };
             if let Some(id) = note_in(notes) {
                 *out = Some(id);
                 return 1;

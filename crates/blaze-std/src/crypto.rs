@@ -51,11 +51,10 @@
 //! Zero `unsafe`, zero integer `as` casts, zero panicking slice indexes, zero recursion, and
 //! constant-time tag verification via [`crate::digest::ct_eq`].
 
-use core::alloc::Allocator;
 use core::fmt;
 
 pub use blaze_ed25519 as ed25519;
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 pub use blaze_pqc as pqc;
 pub use blaze_pqc::x25519::{
     WeakSharedSecret, X25519_BASEPOINT, x25519, x25519_checked, x25519_public_key,
@@ -559,32 +558,30 @@ impl ChaCha20Poly1305 {
         Ok(())
     }
 
-    /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8, A>`] in `alloc` with the
+    /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8>`] in `alloc` with the
     /// 16-byte authentication tag appended.
-    pub fn encrypt_in<A: Allocator>(
+    pub fn encrypt_in(
         &self,
         nonce: [u8; NONCE_LEN],
         aad: &[u8],
         plaintext: &[u8],
-        alloc: A,
-    ) -> Result<Vec<u8, A>, AllocFailure> {
+    ) -> Result<Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
         let total = plaintext.len().saturating_add(TAG_LEN);
-        let mut out = Vec::try_with_capacity_in(total, alloc)?;
+        let mut out = LinearGuard::new(Vec::<u8>::try_with_capacity(total)?, move |v| v.drop_with(alloc));
         out.try_extend_from_slice(plaintext)?;
         let tag = self.seal_in_place(nonce, aad, out.as_mut_slice());
         out.try_extend_from_slice(&tag)?;
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Authenticate and decrypt `ciphertext_and_tag` (ciphertext followed by its 16-byte tag)
-    /// into a new [`Vec<u8, A>`] in `alloc`.
-    pub fn decrypt_in<A: Allocator>(
+    /// into a new [`Vec<u8>`] in `alloc`.
+    pub fn decrypt_in(
         &self,
         nonce: [u8; NONCE_LEN],
         aad: &[u8],
         ciphertext_and_tag: &[u8],
-        alloc: A,
-    ) -> Result<Vec<u8, A>, CryptoError> {
+    ) -> Result<Vec<u8>, CryptoError> using alloc: Alloc<'_> {
         let Some(ct_len) = ciphertext_and_tag.len().checked_sub(TAG_LEN) else {
             return Err(CryptoError::CiphertextTooShort { len: ciphertext_and_tag.len() });
         };
@@ -593,10 +590,10 @@ impl ChaCha20Poly1305 {
         let Ok(tag): Result<[u8; TAG_LEN], _> = tag_slice.try_into() else {
             return Err(CryptoError::CiphertextTooShort { len: ciphertext_and_tag.len() });
         };
-        let mut out = Vec::try_with_capacity_in(ct.len(), alloc).map_err(CryptoError::Alloc)?;
-        out.try_extend_from_slice(ct).map_err(CryptoError::Alloc)?;
+        let bytes = Vec::try_from_slice(ct).map_err(CryptoError::Alloc)?;
+        let mut out = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         self.open_in_place(nonce, aad, out.as_mut_slice(), &tag).map_err(CryptoError::Auth)?;
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -729,28 +726,26 @@ impl XChaCha20Poly1305 {
         aead.open_in_place(subnonce, aad, buf, tag)
     }
 
-    /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8, A>`] with the 16-byte tag appended.
-    pub fn encrypt_in<A: Allocator>(
+    /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8>`] with the 16-byte tag appended.
+    pub fn encrypt_in(
         &self,
         nonce: [u8; XNONCE_LEN],
         aad: &[u8],
         plaintext: &[u8],
-        alloc: A,
-    ) -> Result<Vec<u8, A>, AllocFailure> {
+    ) -> Result<Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
         let (aead, subnonce) = self.derive(nonce);
-        aead.encrypt_in(subnonce, aad, plaintext, alloc)
+        aead.encrypt_in(subnonce, aad, plaintext)
     }
 
-    /// Authenticate and decrypt `ciphertext_and_tag` into a new [`Vec<u8, A>`].
-    pub fn decrypt_in<A: Allocator>(
+    /// Authenticate and decrypt `ciphertext_and_tag` into a new [`Vec<u8>`].
+    pub fn decrypt_in(
         &self,
         nonce: [u8; XNONCE_LEN],
         aad: &[u8],
         ciphertext_and_tag: &[u8],
-        alloc: A,
-    ) -> Result<Vec<u8, A>, CryptoError> {
+    ) -> Result<Vec<u8>, CryptoError> using alloc: Alloc<'_> {
         let (aead, subnonce) = self.derive(nonce);
-        aead.decrypt_in(subnonce, aad, ciphertext_and_tag, alloc)
+        aead.decrypt_in(subnonce, aad, ciphertext_and_tag)
     }
 }
 
@@ -934,11 +929,17 @@ mod tests {
         assert_eq!(buf.as_slice(), plaintext);
 
         // Encrypt/decrypt allocating API.
-        let sealed = aead.encrypt_in(nonce, &aad, plaintext, h.alloc()).expect("encrypt_in");
+        let sealed = LinearGuard::new(
+            with alloc = h.alloc() { aead.encrypt_in(nonce, &aad, plaintext) }.expect("encrypt_in"),
+            |v| v.drop_with(h.alloc()),
+        );
         assert_eq!(sealed.len(), plaintext.len() + TAG_LEN);
         assert_eq!(&sealed.as_slice()[..plaintext.len()], expected_ct.as_slice());
         assert_eq!(&sealed.as_slice()[plaintext.len()..], &expected_tag);
-        let opened = aead.decrypt_in(nonce, &aad, sealed.as_slice(), h.alloc()).expect("decrypt_in");
+        let opened = LinearGuard::new(
+            with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, sealed.as_slice()) }.expect("decrypt_in"),
+            |v| v.drop_with(h.alloc()),
+        );
         assert_eq!(opened.as_slice(), plaintext);
 
         // Tampered tag must fail and wipe the buffer to zeros.
@@ -954,7 +955,7 @@ mod tests {
 
         // Short ciphertext must fail with CiphertextTooShort.
         assert_eq!(
-            aead.decrypt_in(nonce, &aad, &[0u8; 15], h.alloc()),
+            with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, &[0u8; 15]) }.map(|v| v.drop_with(h.alloc())),
             Err(CryptoError::CiphertextTooShort { len: 15 })
         );
     }
@@ -1124,12 +1125,14 @@ mod tests {
             }
 
             let aead = ChaCha20Poly1305::new(key);
-            let sealed = aead
-                .encrypt_in(nonce, aad.as_slice(), pt.as_slice(), h.alloc())
-                .expect("encrypt");
-            let opened = aead
-                .decrypt_in(nonce, aad.as_slice(), sealed.as_slice(), h.alloc())
-                .expect("decrypt");
+            let sealed = LinearGuard::new(
+                with alloc = h.alloc() { aead.encrypt_in(nonce, aad.as_slice(), pt.as_slice()) }.expect("encrypt"),
+                |v| v.drop_with(h.alloc()),
+            );
+            let opened = LinearGuard::new(
+                with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), sealed.as_slice()) }.expect("decrypt"),
+                |v| v.drop_with(h.alloc()),
+            );
             assert_eq!(opened.as_slice(), pt.as_slice());
 
             // Flip 1 bit in tag -> must be refused.
@@ -1139,7 +1142,7 @@ mod tests {
             let tag_bit = 1u8 << u8::try_from(tape.below(8, "tag_bit")).unwrap_or(0);
             bad_tag_ct.as_mut_slice()[tag_pos] ^= tag_bit;
             assert_eq!(
-                aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice(), h.alloc()),
+                with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice()) }.map(|v| v.drop_with(h.alloc())),
                 Err(CryptoError::Auth(AuthError))
             );
 
@@ -1166,7 +1169,7 @@ mod tests {
                 let aad_bit = 1u8 << u8::try_from(tape.below(8, "aad_bit")).unwrap_or(0);
                 bad_aad.as_mut_slice()[aad_pos] ^= aad_bit;
                 assert_eq!(
-                    aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice(), h.alloc()),
+                    with alloc = h.alloc() { aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice()) }.map(|v| v.drop_with(h.alloc())),
                     Err(CryptoError::Auth(AuthError))
                 );
             }
@@ -1257,10 +1260,16 @@ mod tests {
             .expect("tag");
 
         let x = XChaCha20Poly1305::new(aead_key);
-        let sealed = x.encrypt_in(nonce24, &aad, pt, h.alloc()).expect("seal");
+        let sealed = LinearGuard::new(
+            with alloc = h.alloc() { x.encrypt_in(nonce24, &aad, pt) }.expect("seal"),
+            |v| v.drop_with(h.alloc()),
+        );
         assert_eq!(&sealed.as_slice()[..pt.len()], expected_ct.as_slice());
         assert_eq!(&sealed.as_slice()[pt.len()..], &expected_tag);
-        let opened = x.decrypt_in(nonce24, &aad, sealed.as_slice(), h.alloc()).expect("open");
+        let opened = LinearGuard::new(
+            with alloc = h.alloc() { x.decrypt_in(nonce24, &aad, sealed.as_slice()) }.expect("open"),
+            |v| v.drop_with(h.alloc()),
+        );
         assert_eq!(opened.as_slice(), pt);
     }
 

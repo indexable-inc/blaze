@@ -150,7 +150,7 @@ impl<P: Rights> ReadSome for FileCursor<'_, P> {
 
     fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, FsError> {
         let read = self.file.read_into(into, self.at).wait(cx)?;
-        self.at += read as u64;
+        self.at += crate::int::Cast::<usize, u64>::widen(read);
         Ok(read)
     }
 }

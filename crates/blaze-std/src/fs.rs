@@ -100,13 +100,15 @@ use core::{fmt, marker::PhantomData, num::NonZero};
 
 use blaze_core::{DirName, Done, Effect, FileName, Tag};
 use blaze_mem::Frame;
-use blaze_own::Share as _;
+use crate::mem::scratch_oom;
+use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, cap::Vec as CapVec};
 
 use crate::{
     Plant, Stopped,
     budget::{Budget, Over},
     cx::Cx,
     disk::dir_of,
+    int::Cast,
     io::{Ends, Io},
     mem::Bytes,
     path::Path,
@@ -605,7 +607,7 @@ impl FileLock {
                 bytes.resize(cap, 0u8);
                 let mut filled = 0usize;
                 while filled < cap {
-                    let step_off = u64::try_from(filled).map_err(|_| too_long())?;
+                    let step_off = Cast::<usize, u64>::widen(filled);
                     let Some(dst) = bytes.as_mut_slice().get_mut(filled..) else {
                         break;
                     };
@@ -1526,10 +1528,11 @@ fn copy_file(
         };
         let len = read.len();
         if len > 0 {
-            at = at.checked_add(len as u64).ok_or_else(|| {
+            let copied = Cast::<usize, u64>::widen(len);
+            at = at.checked_add(copied).ok_or_else(|| {
                 driver_error(FsOp::CopyTo, of, &"copy exceeds the file offset range")
             })?;
-            within(io, quota, FsOp::CopyTo, to, len as u64, || append(io, cx, FsOp::CopyTo, to, read))?;
+            within(io, quota, FsOp::CopyTo, to, copied, || append(io, cx, FsOp::CopyTo, to, read))?;
         }
         if len < chunk.get() {
             return Ok(at);
@@ -2022,13 +2025,16 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         const WINDOW: usize = 128;
         let cap = dirs.len().min(WINDOW);
-        let mut tags: blaze_own::Vec<Tag, &Frame> = blaze_own::Vec::new_in(frame);
-        let mut meta: blaze_own::Vec<(usize, DirName, Option<Path>), &Frame> = blaze_own::Vec::new_in(frame);
-        let no_room = |asked| FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(
-            Stopped::OutOfMemory { arena: "bstd::fs::entries_many", asked },
+        let alloc = Alloc::of(frame);
+        let mut tags = LinearGuard::new(CapVec::<Tag>::new(), move |v| v.drop_with(alloc));
+        let mut meta = LinearGuard::new(CapVec::<(usize, DirName, Option<Path>)>::new(), move |v| v.drop_with(alloc));
+        let no_room = |error| FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(
+            scratch_oom(error, "bstd::fs::entries_many"),
         ));
-        tags.try_reserve(cap).map_err(|_| no_room(cap * size_of::<Tag>()))?;
-        meta.try_reserve(cap).map_err(|_| no_room(cap * size_of::<(usize, DirName, Option<Path>)>()))?;
+        with alloc = alloc {
+            tags.try_reserve(cap).map_err(no_room)?;
+            meta.try_reserve(cap).map_err(no_room)?;
+        }
 
         let submit_one = |io: &Io, base: &DirName, opt_path: Option<&Path>| {
             let (dir_name, path_owned) = match opt_path {
@@ -2043,16 +2049,18 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let mut next = 0usize;
         while next < dirs.len() && tags.len() < cap {
             let (tag, dir_name, path_owned) = submit_one(&self.io, &self.base, dirs[next]);
-            tags.push(tag);
-            meta.push((next, dir_name, path_owned));
+            with alloc = alloc {
+                tags.push(tag);
+                meta.push((next, dir_name, path_owned));
+            }
             next += 1;
         }
 
         while !tags.is_empty() {
-            let (slot, done) = match cx.wait_any(&self.io, &tags) {
+            let (slot, done) = match cx.wait_any(&self.io, tags.as_slice()) {
                 Ok(pair) => pair,
                 Err(stopped) => {
-                    for &t in &tags {
+                    for &t in tags.iter() {
                         self.io.forget(t, Ends::Once);
                     }
                     return Err(FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(stopped)));
@@ -2070,7 +2078,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                     // Missing folder or non-directory: leave `None`.
                 }
                 other => {
-                    for &t in &tags {
+                    for &t in tags.iter() {
                         self.io.forget(t, Ends::Once);
                     }
                     return Err(unexpected(FsOp::Entries, &dir_name, other));
@@ -2078,8 +2086,10 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             }
             if next < dirs.len() {
                 let (tag, dn, po) = submit_one(&self.io, &self.base, dirs[next]);
-                tags.push(tag);
-                meta.push((next, dn, po));
+                with alloc = alloc {
+                    tags.push(tag);
+                    meta.push((next, dn, po));
+                }
                 next += 1;
             }
         }
@@ -2187,17 +2197,19 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
     /// directory (never a symlink) and returns the leaf's [`EntryKind`].
     fn check_confined_leaf(&self, cx: &Cx, op: FsOp, name: &FileName, path: &Path) -> Result<Option<EntryKind>, FsError> {
         let raw_rel = path.as_str();
-        let mut prefixes = blaze_own::Vec::new_in(cx.frame());
+        let alloc = Alloc::of(cx.frame());
+        let mut prefixes = LinearGuard::new(CapVec::<Path>::new(), move |v| v.drop_with(alloc));
         for (idx, _) in raw_rel.match_indices('/') {
             let Some(prefix) = raw_rel.get(..idx) else { continue };
             let Ok(sub) = Path::new(prefix) else {
                 return Err(FsError::new(op, name, FsKind::Confined(Confined::PrefixNotPath)));
             };
-            prefixes.try_reserve(1).map_err(|_| {
-                let stopped = Stopped::OutOfMemory { arena: "bstd::fs confined prefixes", asked: size_of::<Path>() };
-                FsError::new(op, name, FsKind::Stopped(stopped))
-            })?;
-            prefixes.push(sub);
+            with alloc = alloc {
+                prefixes.try_reserve(1).map_err(|error| {
+                    FsError::new(op, name, FsKind::Stopped(scratch_oom(error, "bstd::fs confined prefixes")))
+                })?;
+                prefixes.push(sub);
+            }
         }
         let looks = self.looks(cx, prefixes.iter().chain(core::iter::once(path)))?;
         for (i, sub) in prefixes.iter().enumerate() {
@@ -2326,10 +2338,14 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         // 1. One batched Stamp verifies every path exists and is a regular file, and tells us its size.
         let looks = self.looks(cx, paths.iter().copied())?;
-        let mut names: blaze_own::Vec<FileName, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
-        names
-            .try_reserve(paths.len())
-            .map_err(|_| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::fs::read_all_many", asked: paths.len().saturating_mul(size_of::<FileName>()) })))?;
+        let alloc = Alloc::of(cx.frame());
+        let mut names = LinearGuard::new(CapVec::<FileName>::new(), move |v| v.drop_with(alloc));
+        let no_room = |error| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(
+            scratch_oom(error, "bstd::fs::read_all_many"),
+        ));
+        with alloc = alloc {
+            names.try_reserve(paths.len()).map_err(no_room)?;
+        }
         for (i, path) in paths.iter().enumerate() {
             let name = self.beneath(path);
             match looks.get(i) {
@@ -2339,7 +2355,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                             .try_reserve(len)
                             .map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
                     }
-                    names.push(name);
+                    with alloc = alloc { names.push(name); }
                 }
                 Some(look) if look.kind == EntryKind::Gone => {
                     return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound));
@@ -2355,13 +2371,12 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         // 2. Overlap up to WINDOW concurrent ReadAll ops and drain completions as they land.
         const WINDOW: usize = 64;
         let cap = paths.len().min(WINDOW);
-        let mut tags: blaze_own::Vec<Tag, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
-        let mut indices: blaze_own::Vec<usize, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
-        let no_room = |asked| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(
-            Stopped::OutOfMemory { arena: "bstd::fs::read_all_many", asked },
-        ));
-        tags.try_reserve(cap).map_err(|_| no_room(cap * size_of::<Tag>()))?;
-        indices.try_reserve(cap).map_err(|_| no_room(cap * size_of::<usize>()))?;
+        let mut tags = LinearGuard::new(CapVec::<Tag>::new(), move |v| v.drop_with(alloc));
+        let mut indices = LinearGuard::new(CapVec::<usize>::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            tags.try_reserve(cap).map_err(no_room)?;
+            indices.try_reserve(cap).map_err(no_room)?;
+        }
         let mut next = 0usize;
         let mut total = 0usize;
         let submit_one = |io: &Io, name: &FileName| {
@@ -2369,16 +2384,18 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             io.submit(|tag| Effect::ReadAll { file, tag })
         };
         while next < names.len() && tags.len() < cap {
-            tags.push(submit_one(&self.io, &names[next]));
-            indices.push(next);
+            with alloc = alloc {
+                tags.push(submit_one(&self.io, &names[next]));
+                indices.push(next);
+            }
             next += 1;
         }
         while !tags.is_empty() {
-            let waited = cx.wait_any(&self.io, &tags);
+            let waited = cx.wait_any(&self.io, tags.as_slice());
             let (slot, done) = match waited {
                 Ok(pair) => pair,
                 Err(stopped) => {
-                    for &t in &tags {
+                    for &t in tags.iter() {
                         self.io.forget(t, crate::io::Ends::Once);
                     }
                     return Err(FsError::new(FsOp::Read, &self.base, FsKind::Stopped(stopped)));
@@ -2389,7 +2406,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             match done {
                 Done::Read(bytes) => {
                     if let Err(stopped) = out[idx].try_extend(&bytes) {
-                        for &t in &tags {
+                        for &t in tags.iter() {
                             self.io.forget(t, crate::io::Ends::Once);
                         }
                         return Err(FsError::new(FsOp::Read, &names[idx], FsKind::Stopped(stopped)));
@@ -2397,15 +2414,17 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                     total = total.saturating_add(bytes.len());
                 }
                 other => {
-                    for &t in &tags {
+                    for &t in tags.iter() {
                         self.io.forget(t, crate::io::Ends::Once);
                     }
                     return Err(unexpected(FsOp::Read, &names[idx], other));
                 }
             }
             if next < names.len() {
-                tags.push(submit_one(&self.io, &names[next]));
-                indices.push(next);
+                with alloc = alloc {
+                    tags.push(submit_one(&self.io, &names[next]));
+                    indices.push(next);
+                }
                 next += 1;
             }
         }
@@ -2505,7 +2524,7 @@ impl Dir<ReadWrite> {
             Kind::Bytes(bytes) => {
                 truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
                 if !bytes.is_empty() {
-                    within(&self.io, quota, FsOp::Publish, &temp, bytes.len() as u64, || {
+                    within(&self.io, quota, FsOp::Publish, &temp, Cast::<usize, u64>::widen(bytes.len()), || {
                         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
                         append(&self.io, cx, FsOp::Publish, &temp, bytes.to_vec())
                     })?;
@@ -2541,14 +2560,20 @@ impl Dir<ReadWrite> {
                         break;
                     }
                     left -= bytes.len();
-                    within(&self.io, quota, FsOp::Publish, &temp, bytes.len() as u64, || append(&self.io, cx, FsOp::Publish, &temp, bytes))?;
+                    within(&self.io, quota, FsOp::Publish, &temp, Cast::<usize, u64>::widen(bytes.len()), || {
+                        append(&self.io, cx, FsOp::Publish, &temp, bytes)
+                    })?;
                 }
                 How::Written
             }
             Kind::PartsOf { parts, then, chunk } => {
                 truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
                 let room = chunk.get();
-                let flush = |full: Vec<u8>| within(&self.io, quota, FsOp::Publish, &temp, full.len() as u64, || append(&self.io, cx, FsOp::Publish, &temp, full));
+                let flush = |full: Vec<u8>| {
+                    within(&self.io, quota, FsOp::Publish, &temp, Cast::<usize, u64>::widen(full.len()), || {
+                        append(&self.io, cx, FsOp::Publish, &temp, full)
+                    })
+                };
                 // alloc: the effect's bytes, which blaze-core's `Effect` owns; one chunk at a time.
                 let buffer = || -> Result<Vec<u8>, FsError> {
                     let mut bytes = Vec::new();
@@ -2580,7 +2605,7 @@ impl Dir<ReadWrite> {
                             return Err(FsError::new(FsOp::Publish, of, FsKind::Answered(answered)));
                         }
                         bytes.extend_from_slice(&read);
-                        at += read.len() as u64;
+                        at += Cast::<usize, u64>::widen(read.len());
                     }
                 }
                 let mut rest = then;
@@ -2613,7 +2638,7 @@ impl Dir<ReadWrite> {
                 remove(&self.io, cx, FsOp::Publish, &temp)?;
                 clone_file(&self.io, cx, FsOp::Publish, base.name(), &temp)?;
                 for patch in patches {
-                    within(&self.io, quota, FsOp::Publish, &temp, patch.bytes.len() as u64, || {
+                    within(&self.io, quota, FsOp::Publish, &temp, Cast::<usize, u64>::widen(patch.bytes.len()), || {
                         // clone: the effect's name, a refcount.
                         let file = temp.clone();
                         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
@@ -2679,7 +2704,7 @@ impl Dir<ReadWrite> {
         let name = self.beneath(path);
         let how = match content.kind {
             Kind::Bytes(bytes) => {
-                within(&self.io, self.quota.as_deref(), FsOp::Publish, &name, bytes.len() as u64, || {
+                within(&self.io, self.quota.as_deref(), FsOp::Publish, &name, Cast::<usize, u64>::widen(bytes.len()), || {
                     // clone: the effect's name, a refcount.
                     let file = name.clone();
                     // alloc: the effect's bytes, which blaze-core's `Effect` owns.
@@ -3589,7 +3614,7 @@ impl File<ReadWrite> {
     /// ([`Io::write_lent`]), so a native world writes them with no copy and the simulation
     /// queues its own copy, as before.
     fn append_bytes(&self, cx: &Cx, bytes: &[u8]) -> Result<(), FsError> {
-        within(&self.io, self.quota.as_deref(), FsOp::Append, &self.name, bytes.len() as u64, || {
+        within(&self.io, self.quota.as_deref(), FsOp::Append, &self.name, Cast::<usize, u64>::widen(bytes.len()), || {
             match self.io.write_lent(cx, &self.name, crate::io::Lent::End, bytes) {
                 Ok(Done::Appended) => Ok(()),
                 Ok(done) => Err(unexpected(FsOp::Append, &self.name, done)),
@@ -3670,7 +3695,7 @@ impl File<ReadWrite> {
         if let Err(error) = positional_span(FsOp::WriteAt, name, at, from.len()) {
             return pending::refused(&self.io, "bstd::fs write_from", WriteFrom::Refused(error));
         }
-        let asked = from.len() as u64;
+        let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the quota is looked at once the bytes are written.
         let after = self.io.plant() == Plant::BudgetCheckedAfter;
         let quota = self.quota.as_deref();
@@ -3712,7 +3737,7 @@ impl File<ReadWrite> {
         cx.stopped_by(self.io.now())
             .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
         positional_span(FsOp::WriteAt, &self.name, at, bytes.len())?;
-        within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, bytes.len() as u64, || {
+        within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, Cast::<usize, u64>::widen(bytes.len()), || {
             match self.io.write_lent(cx, &self.name, crate::io::Lent::At(at), bytes) {
                 Ok(Done::Written) => Ok(()),
                 Ok(done) => Err(unexpected(FsOp::WriteAt, &self.name, done)),
@@ -3800,7 +3825,7 @@ impl File<ReadWrite> {
             .try_fold(0usize, |sum, chunk| sum.checked_add(chunk.len()))
             .ok_or_else(|| driver_error(FsOp::WriteAt, &self.name, &"gather write length overflow"))?;
         positional_span(FsOp::WriteAt, &self.name, at, total)?;
-        let total = total as u64;
+        let total = Cast::<usize, u64>::widen(total);
         let mut written = 0u64;
         within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, total, || {
             // clone: the effect's name, a refcount.

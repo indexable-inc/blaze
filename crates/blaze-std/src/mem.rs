@@ -72,8 +72,27 @@ pub use fast::{
     simd_mismatch, simd_prefix_sum_u32,
 };
 
-use blaze_own::Vec;
+use blaze_own::{AllocFailure, Vec};
 use crate::{Plant, Stopped, io::Io};
+
+/// Byte count of the refused layout, or the saturated request when it overflowed.
+pub(crate) fn allocation_bytes<T>(error: AllocFailure) -> usize {
+    match error {
+        AllocFailure::Refused { layout, .. } => layout.size(),
+        AllocFailure::CapacityOverflow { len, additional, .. } => {
+            len.saturating_add(additional).saturating_mul(size_of::<T>())
+        }
+    }
+}
+
+/// Report the actual allocation request, saturating when no layout could be formed.
+pub(crate) fn scratch_oom(error: AllocFailure, arena: &'static str) -> Stopped {
+    let asked = match error {
+        AllocFailure::Refused { layout, .. } => layout.size(),
+        AllocFailure::CapacityOverflow { .. } => usize::MAX,
+    };
+    Stopped::OutOfMemory { arena, asked }
+}
 
 /// The most a frame not given a limit hands out: a task's ([`crate::task`]) and the root's.
 pub const TASK_FRAME: usize = 64 << 20;
@@ -267,7 +286,7 @@ impl<'a> Bytes<'a> {
     pub fn try_reserve(&mut self, more: usize) -> Result<(), Stopped> {
         self.bytes
             .try_reserve(more)
-            .map_err(|_| Stopped::OutOfMemory { arena: self.arena, asked: more })
+            .map_err(|error| scratch_oom(error, self.arena))
     }
 
     /// `more` zero bytes added at the end, lent back to be filled (by a

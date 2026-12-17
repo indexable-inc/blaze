@@ -67,7 +67,7 @@ impl KeyError {
     #[blaze::nonblocking]
     fn of(raw: &str, why: KeyWhy) -> KeyError {
         let mut cut = raw.len().min(KEY_MOST);
-        while raw.as_bytes().get(cut).is_some_and(|&b| (b as i8) < -0x40) {
+        while !raw.is_char_boundary(cut) {
             cut = cut.saturating_sub(1);
         }
         let mut key = FixedString::new();

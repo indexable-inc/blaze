@@ -580,7 +580,6 @@ macro_rules! __blaze_union_narrow_methods {
         prev: [$($prev_var:ident($prev_ty:ty)),*],
         rest: [$cur_var:ident($cur_ty:ty) => $cur_fn:ident $(, $next_var:ident($next_ty:ty) => $next_fn:ident)*]
     ) => {
-        #[allow(dead_code)]
         #[inline]
         $vis fn $cur_fn(
             self,
@@ -644,6 +643,7 @@ macro_rules! define_union {
             $vis enum $name {
                 $($variant($ty)),+
             }
+            narrow: [$($variant($ty) => $narrow_fn),+]
         }
 
         impl core::error::Error for $name {
@@ -653,15 +653,6 @@ macro_rules! define_union {
                     $(Self::$variant(v) => core::error::Error::source(v)),+
                 }
             }
-        }
-
-        impl $name {
-            $crate::__blaze_union_narrow_methods!(
-                $vis,
-                $name,
-                prev: [],
-                rest: [$($variant($ty) => $narrow_fn),+]
-            );
         }
     };
 
@@ -703,15 +694,7 @@ macro_rules! define_union {
             $vis enum $name {
                 $($variant($ty)),+
             }
-        }
-
-        impl $name {
-            $crate::__blaze_union_narrow_methods!(
-                $vis,
-                $name,
-                prev: [],
-                rest: [$($variant($ty) => $narrow_fn),+]
-            );
+            narrow: [$($variant($ty) => $narrow_fn),+]
         }
     };
 
@@ -738,6 +721,7 @@ macro_rules! define_union {
         $vis:vis enum $name:ident {
             $($variant:ident($ty:ty)),+
         }
+        $(narrow: $methods:tt)?
     ) => {
         $(#[$meta])*
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -788,8 +772,12 @@ macro_rules! define_union {
             }
         }
 
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "private unions may use only a subset of the generated conversions and narrowings")]
         impl $name {
+            $(
+                $crate::__blaze_union_narrow_methods!($vis, $name, prev: [], rest: $methods);
+            )?
+
             /// Converts this concrete union enum into its structural `Union![...]` form.
             #[inline]
             $vis fn into_union(self) -> $crate::Union![$($ty),+] {

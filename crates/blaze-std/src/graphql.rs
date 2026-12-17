@@ -30,10 +30,12 @@ use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead};
 
+use crate::int::{self, Cast};
 use crate::reflect::{
     ComptimeType, ComptimeTypeArena, FieldVis, PrimType, StructDesc, StructFieldDesc, StructRepr,
     SynthesizedStructKey, Type, TypeExprKind, TypeKey, TypeSynthesisError, is_rust_keyword,
 };
+use crate::safety::IntNarrowExt;
 
 /// Maximum input source length in bytes accepted by [`parse_schema`] and [`parse_query`] (Rule 18).
 pub const MAX_INPUT_BYTES: usize = 1 << 20;
@@ -99,8 +101,8 @@ impl SpanU32 {
 
     #[inline]
     fn slice<T>(self, pool: &[T]) -> &[T] {
-        let lo = self.start as usize;
-        let hi = lo.saturating_add(self.len as usize);
+        let lo = int::idx(self.start);
+        let hi = lo.saturating_add(int::idx(self.len));
         pool.get(lo..hi).unwrap_or(&[])
     }
 }
@@ -375,13 +377,30 @@ pub enum GqlError {
         line: u32,
     },
     TypeSynthesis(TypeSynthesisError),
-    AllocFailed,
+    CapacityOverflow { what: &'static str, len: usize, additional: usize },
+    AllocationRefused { what: &'static str, bytes: usize, align: usize },
+    PoolOverflow,
+    InvalidValueIndex(u32),
+    InvalidTypeIndex(GqlTypeRefId),
 }
 
 impl From<AllocFailure> for GqlError {
     #[inline]
-    fn from(_: AllocFailure) -> Self {
-        Self::AllocFailed
+    fn from(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { what, len, additional } => Self::CapacityOverflow { what, len, additional },
+            AllocFailure::Refused { what, layout } => Self::AllocationRefused {
+                what,
+                bytes: layout.size(),
+                align: layout.align(),
+            },
+        }
+    }
+}
+
+impl<T: Copy> From<blaze_own::Refused<T>> for GqlError {
+    fn from(error: blaze_own::Refused<T>) -> Self {
+        Self::from(error.why)
     }
 }
 
@@ -547,7 +566,15 @@ impl fmt::Display for GqlError {
                 field_type.kept()
             ),
             Self::TypeSynthesis(err) => write!(f, "comptime type synthesis failed: {err}"),
-            Self::AllocFailed => f.write_str("allocator refused growth during GraphQL processing"),
+            Self::CapacityOverflow { what, len, additional } => {
+                write!(f, "GraphQL capacity overflow for {what} growing {len} by {additional}")
+            }
+            Self::AllocationRefused { what, bytes, align } => {
+                write!(f, "GraphQL allocation refused for {what} ({bytes} bytes, alignment {align})")
+            }
+            Self::PoolOverflow => f.write_str("GraphQL pool exceeds the u32 index range"),
+            Self::InvalidValueIndex(idx) => write!(f, "invalid GraphQL value index {idx}"),
+            Self::InvalidTypeIndex(id) => write!(f, "invalid GraphQL type index {}", id.0),
         }
     }
 }
@@ -636,7 +663,7 @@ impl<'a> GqlSchema<'a> {
     /// Returns a type reference node by handle.
     #[inline]
     pub fn type_node(&self, id: GqlTypeRefId) -> Option<GqlTypeNode<'a>> {
-        self.type_refs.as_slice().get(id.0 as usize).copied()
+        self.type_refs.as_slice().get(int::idx(id.0)).copied()
     }
 
     /// Returns the root object type name configured for `op`.
@@ -688,19 +715,24 @@ impl<'a> GqlSchema<'a> {
         hash_str(&mut h, self.query_root);
         hash_str(&mut h, self.mutation_root);
         hash_str(&mut h, self.subscription_root);
-        h.update(&(self.types.len() as u64).to_le_bytes());
+        h.update(&Cast::<usize, u64>::widen(self.types.len()).to_le_bytes());
         for t in self.types.as_slice() {
             hash_str(&mut h, t.name);
-            h.update(&[t.kind as u8]);
+            h.update(&[match t.kind {
+                GqlTypeKind::Object => 0,
+                GqlTypeKind::InputObject => 1,
+                GqlTypeKind::Enum => 2,
+                GqlTypeKind::Scalar => 3,
+            }]);
             let fields = self.fields_of(t);
-            h.update(&(fields.len() as u64).to_le_bytes());
+            h.update(&Cast::<usize, u64>::widen(fields.len()).to_le_bytes());
             for f in fields {
                 hash_str(&mut h, f.name);
                 h.update(&[u8::from(f.has_non_null_default)]);
                 hash_str(&mut h, f.default_src);
                 hash_type_ref(&mut h, self.type_refs.as_slice(), f.ty, 0);
                 let args = self.args_of(f);
-                h.update(&(args.len() as u64).to_le_bytes());
+                h.update(&Cast::<usize, u64>::widen(args.len()).to_le_bytes());
                 for a in args {
                     hash_str(&mut h, a.name);
                     h.update(&[u8::from(a.has_non_null_default)]);
@@ -709,7 +741,7 @@ impl<'a> GqlSchema<'a> {
                 }
             }
             let vals = self.enum_values_of(t);
-            h.update(&(vals.len() as u64).to_le_bytes());
+            h.update(&Cast::<usize, u64>::widen(vals.len()).to_le_bytes());
             for v in vals {
                 hash_str(&mut h, v);
             }
@@ -816,7 +848,7 @@ impl<'a> GqlQuery<'a> {
     /// Looks up a parsed value node by index.
     #[inline]
     pub fn value(&self, idx: u32) -> Option<GqlValue<'a>> {
-        self.values.as_slice().get(idx as usize).copied()
+        self.values.as_slice().get(int::idx(idx)).copied()
     }
 
     /// Returns elements of a `GqlValue::List` span.
@@ -834,7 +866,7 @@ impl<'a> GqlQuery<'a> {
     /// Returns a variable type reference node by handle.
     #[inline]
     pub fn type_node(&self, id: GqlTypeRefId) -> Option<GqlTypeNode<'a>> {
-        self.type_refs.as_slice().get(id.0 as usize).copied()
+        self.type_refs.as_slice().get(int::idx(id.0)).copied()
     }
 
     /// Looks up a declared operation variable by name (without leading `$`).
@@ -1374,8 +1406,8 @@ fn push_type_node<'a>(
     pool: &mut CapVec<GqlTypeNode<'a>>,
     node: GqlTypeNode<'a>,
 ) -> Result<GqlTypeRefId, GqlError> using alloc: Alloc<'_> {
-    let id = u32::try_from(pool.len()).map_err(|_| GqlError::AllocFailed)?;
-    pool.try_push(node).map_err(|_| GqlError::AllocFailed)?;
+    let id = pool.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    pool.try_push(node)?;
     Ok(GqlTypeRefId(id))
 }
 
@@ -1481,7 +1513,8 @@ fn push_type_def<'a>(
     schema: &mut GqlSchema<'a>,
     def: GqlTypeDef<'a>,
 ) -> Result<(), GqlError> using alloc: Alloc<'_> {
-    schema.types.try_push(def).map_err(|_| GqlError::AllocFailed)
+    schema.types.try_push(def)?;
+    Ok(())
 }
 
 fn parse_object_type<'a>(
@@ -1504,7 +1537,7 @@ fn parse_object_type<'a>(
     }
     lex.skip_sdl_directives()?;
 
-    let fields_start = u32::try_from(schema.fields.len()).map_err(|_| GqlError::AllocFailed)?;
+    let fields_start = schema.fields.len().try_u32().ok_or(GqlError::PoolOverflow)?;
     let mut fields_len = 0u32;
 
     if lex.peek()?.kind == TokKind::LBrace {
@@ -1512,7 +1545,7 @@ fn parse_object_type<'a>(
         while lex.peek()?.kind != TokKind::RBrace {
             lex.skip_optional_description()?;
             let (field_name, field_line) = lex.expect_name("field name")?;
-            if (fields_len as usize) >= MAX_FIELDS_PER_TYPE {
+            if int::idx(fields_len) >= MAX_FIELDS_PER_TYPE {
                 return Err(GqlError::TooManyItems {
                     kind: "fields on type",
                     max: MAX_FIELDS_PER_TYPE,
@@ -1548,9 +1581,8 @@ fn parse_object_type<'a>(
                     has_non_null_default: false,
                     default_src: "",
                     line: field_line,
-                })
-                .map_err(|_| GqlError::AllocFailed)?;
-            fields_len = fields_len.checked_add(1).ok_or(GqlError::AllocFailed)?;
+                })?;
+            fields_len = fields_len.checked_add(1).ok_or(GqlError::PoolOverflow)?;
         }
         let _ = lex.next()?;
     }
@@ -1573,7 +1605,7 @@ fn parse_field_args<'a>(
     field_name: &'a str,
 ) -> Result<SpanU32, GqlError> using alloc: Alloc<'_> {
     lex.expect_punct(TokKind::LParen, "`(`")?;
-    let start = u32::try_from(schema.args.len()).map_err(|_| GqlError::AllocFailed)?;
+    let start = schema.args.len().try_u32().ok_or(GqlError::PoolOverflow)?;
     let mut len = 0u32;
 
     while lex.peek()?.kind != TokKind::RParen {
@@ -1612,9 +1644,8 @@ fn parse_field_args<'a>(
                 has_non_null_default,
                 default_src,
                 line: arg_line,
-            })
-            .map_err(|_| GqlError::AllocFailed)?;
-        len = len.checked_add(1).ok_or(GqlError::AllocFailed)?;
+            })?;
+        len = len.checked_add(1).ok_or(GqlError::PoolOverflow)?;
     }
     let _ = lex.next()?;
     Ok(SpanU32 { start, len })
@@ -1628,7 +1659,7 @@ fn parse_input_type<'a>(
     ensure_unique_type(schema, name, name_line)?;
     lex.skip_sdl_directives()?;
 
-    let fields_start = u32::try_from(schema.fields.len()).map_err(|_| GqlError::AllocFailed)?;
+    let fields_start = schema.fields.len().try_u32().ok_or(GqlError::PoolOverflow)?;
     let mut fields_len = 0u32;
 
     if lex.peek()?.kind == TokKind::LBrace {
@@ -1636,7 +1667,7 @@ fn parse_input_type<'a>(
         while lex.peek()?.kind != TokKind::RBrace {
             lex.skip_optional_description()?;
             let (field_name, field_line) = lex.expect_name("input field name")?;
-            if (fields_len as usize) >= MAX_FIELDS_PER_TYPE {
+            if int::idx(fields_len) >= MAX_FIELDS_PER_TYPE {
                 return Err(GqlError::TooManyItems {
                     kind: "fields on input type",
                     max: MAX_FIELDS_PER_TYPE,
@@ -1678,9 +1709,8 @@ fn parse_input_type<'a>(
                     has_non_null_default,
                     default_src,
                     line: field_line,
-                })
-                .map_err(|_| GqlError::AllocFailed)?;
-            fields_len = fields_len.checked_add(1).ok_or(GqlError::AllocFailed)?;
+                })?;
+            fields_len = fields_len.checked_add(1).ok_or(GqlError::PoolOverflow)?;
         }
         let _ = lex.next()?;
     }
@@ -1705,7 +1735,7 @@ fn parse_enum_type<'a>(
     ensure_unique_type(schema, name, name_line)?;
     lex.skip_sdl_directives()?;
 
-    let start = u32::try_from(schema.enum_values.len()).map_err(|_| GqlError::AllocFailed)?;
+    let start = schema.enum_values.len().try_u32().ok_or(GqlError::PoolOverflow)?;
     let mut len = 0u32;
 
     if lex.peek()?.kind == TokKind::LBrace {
@@ -1729,8 +1759,8 @@ fn parse_enum_type<'a>(
                 });
             }
             lex.skip_sdl_directives()?;
-            schema.enum_values.try_push(val).map_err(|_| GqlError::AllocFailed)?;
-            len = len.checked_add(1).ok_or(GqlError::AllocFailed)?;
+            schema.enum_values.try_push(val)?;
+            len = len.checked_add(1).ok_or(GqlError::PoolOverflow)?;
         }
         let _ = lex.next()?;
     }
@@ -1941,8 +1971,7 @@ fn parse_variable_defs<'a>(
                 default_value_idx,
                 has_non_null_default,
                 line: var_line,
-            })
-            .map_err(|_| GqlError::AllocFailed)?;
+            })?;
     }
     let _ = lex.next()?;
     Ok(())
@@ -2010,17 +2039,13 @@ fn parse_selection_set<'a>(
                 has_selection_set,
                 selections,
                 line: field_line,
-            })
-            .map_err(|_| GqlError::AllocFailed)?;
+            })?;
     }
     let _ = lex.next()?;
 
-    let start = u32::try_from(query.selections.len()).map_err(|_| GqlError::AllocFailed)?;
-    let len = u32::try_from(local.len()).map_err(|_| GqlError::AllocFailed)?;
-    query
-        .selections
-        .try_extend_from_slice(local.as_slice())
-        .map_err(|_| GqlError::AllocFailed)?;
+    let start = query.selections.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    let len = local.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    query.selections.try_extend_from_slice(local.as_slice())?;
     Ok(SpanU32 { start, len })
 }
 
@@ -2078,16 +2103,12 @@ fn parse_selection_directives<'a>(
             });
         };
         local
-            .try_push(GqlSelectionDirective { is_skip, if_value_idx: idx, line: dline })
-            .map_err(|_| GqlError::AllocFailed)?;
+            .try_push(GqlSelectionDirective { is_skip, if_value_idx: idx, line: dline })?;
     }
 
-    let start = u32::try_from(query.directives.len()).map_err(|_| GqlError::AllocFailed)?;
-    let len = u32::try_from(local.len()).map_err(|_| GqlError::AllocFailed)?;
-    query
-        .directives
-        .try_extend_from_slice(local.as_slice())
-        .map_err(|_| GqlError::AllocFailed)?;
+    let start = query.directives.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    let len = local.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    query.directives.try_extend_from_slice(local.as_slice())?;
     Ok(SpanU32 { start, len })
 }
 
@@ -2114,17 +2135,13 @@ fn parse_call_args<'a>(
         lex.expect_punct(TokKind::Colon, "`:`")?;
         let value_idx = parse_value(lex, query, 0, false)?;
         local
-            .try_push(GqlCallArg { name: arg_name, value_idx, line: arg_line })
-            .map_err(|_| GqlError::AllocFailed)?;
+            .try_push(GqlCallArg { name: arg_name, value_idx, line: arg_line })?;
     }
     let _ = lex.next()?;
 
-    let start = u32::try_from(query.call_args.len()).map_err(|_| GqlError::AllocFailed)?;
-    let len = u32::try_from(local.len()).map_err(|_| GqlError::AllocFailed)?;
-    query
-        .call_args
-        .try_extend_from_slice(local.as_slice())
-        .map_err(|_| GqlError::AllocFailed)?;
+    let start = query.call_args.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    let len = local.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    query.call_args.try_extend_from_slice(local.as_slice())?;
     Ok(SpanU32 { start, len })
 }
 
@@ -2135,8 +2152,8 @@ fn parse_value<'a>(
     const_only: bool,
 ) -> Result<u32, GqlError> using alloc: Alloc<'_> {
     let val = parse_value_inner(lex, query, depth, const_only)?;
-    let idx = u32::try_from(query.values.len()).map_err(|_| GqlError::AllocFailed)?;
-    query.values.try_push(val).map_err(|_| GqlError::AllocFailed)?;
+    let idx = query.values.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+    query.values.try_push(val)?;
     Ok(idx)
 }
 
@@ -2189,15 +2206,12 @@ fn parse_value_inner<'a>(
             );
             while lex.peek()?.kind != TokKind::RBracket {
                 let elem = parse_value_inner(lex, query, depth + 1, const_only)?;
-                elems.try_push(elem).map_err(|_| GqlError::AllocFailed)?;
+                elems.try_push(elem)?;
             }
             let _ = lex.next()?;
-            let start = u32::try_from(query.values.len()).map_err(|_| GqlError::AllocFailed)?;
-            let len = u32::try_from(elems.len()).map_err(|_| GqlError::AllocFailed)?;
-            query
-                .values
-                .try_extend_from_slice(elems.as_slice())
-                .map_err(|_| GqlError::AllocFailed)?;
+            let start = query.values.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+            let len = elems.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+            query.values.try_extend_from_slice(elems.as_slice())?;
             Ok(GqlValue::List(SpanU32 { start, len }))
         }
         TokKind::LBrace => {
@@ -2217,17 +2231,12 @@ fn parse_value_inner<'a>(
                 lex.expect_punct(TokKind::Colon, "`:`")?;
                 let value_idx = parse_value(lex, query, depth + 1, const_only)?;
                 fields
-                    .try_push(GqlObjectField { name: fname, value_idx, line: fline })
-                    .map_err(|_| GqlError::AllocFailed)?;
+                    .try_push(GqlObjectField { name: fname, value_idx, line: fline })?;
             }
             let _ = lex.next()?;
-            let start =
-                u32::try_from(query.object_fields.len()).map_err(|_| GqlError::AllocFailed)?;
-            let len = u32::try_from(fields.len()).map_err(|_| GqlError::AllocFailed)?;
-            query
-                .object_fields
-                .try_extend_from_slice(fields.as_slice())
-                .map_err(|_| GqlError::AllocFailed)?;
+            let start = query.object_fields.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+            let len = fields.len().try_u32().ok_or(GqlError::PoolOverflow)?;
+            query.object_fields.try_extend_from_slice(fields.as_slice())?;
             Ok(GqlValue::Object(SpanU32 { start, len }))
         }
         TokKind::Eof => Err(GqlError::UnexpectedEof { expected: "GraphQL value", line: tok.line }),
@@ -2276,7 +2285,7 @@ pub fn validate_query<'s>(
         }
         check_input_type_acyclic(schema, base, &mut *active_inputs, 0)?;
         if let Some(def_idx) = var.default_value_idx {
-            let def_val = query.value(def_idx).ok_or(GqlError::AllocFailed)?;
+            let def_val = query.value(def_idx).ok_or(GqlError::InvalidValueIndex(def_idx))?;
             validate_value_against_pool(
                 schema,
                 query,
@@ -2363,7 +2372,7 @@ fn check_input_type_acyclic<'s>(
     if active.as_slice().contains(&def.name) {
         return Err(GqlError::CyclicInputType { type_name: TextHead::of(def.name) });
     }
-    active.try_push(def.name).map_err(|_| GqlError::AllocFailed)?;
+    active.try_push(def.name)?;
     for f in schema.fields_of(def) {
         if let Some(base) = schema.base_type_name(f.ty) {
             if let Err(err) = check_input_type_acyclic(schema, base, active, depth + 1) {
@@ -2409,7 +2418,7 @@ fn validate_selection_set<'s, 'q>(
                 line: sel.line,
             });
         }
-        seen_keys.try_push(response_key).map_err(|_| GqlError::AllocFailed)?;
+        seen_keys.try_push(response_key)?;
 
         validate_selection_directives(schema, query, sel)?;
 
@@ -2511,7 +2520,7 @@ fn validate_selection_directives<'s, 'q>(
         [GqlTypeNode::Named("Boolean"), GqlTypeNode::NonNull(GqlTypeRefId(0))];
     for dir in query.directives_of(sel) {
         let dname = if dir.is_skip { "@skip" } else { "@include" };
-        let val = query.value(dir.if_value_idx).ok_or(GqlError::AllocFailed)?;
+        let val = query.value(dir.if_value_idx).ok_or(GqlError::InvalidValueIndex(dir.if_value_idx))?;
         validate_value_against_pool(
             schema,
             query,
@@ -2557,8 +2566,8 @@ fn synthesize_vars_struct<'s, 'q>(
             &mut *active_inputs,
             0,
         )?;
-        field_tys.try_push(lowered).map_err(|_| GqlError::AllocFailed)?;
-        field_names.try_push(var.name).map_err(|_| GqlError::AllocFailed)?;
+        field_tys.try_push(lowered)?;
+        field_names.try_push(var.name)?;
     }
 
     build_struct_from_fields(
@@ -2660,8 +2669,8 @@ fn synthesize_selection_struct<'s, 'q>(
             }
         };
 
-        field_names.try_push(response_key).map_err(|_| GqlError::AllocFailed)?;
-        field_tys.try_push(field_ty).map_err(|_| GqlError::AllocFailed)?;
+        field_names.try_push(response_key)?;
+        field_tys.try_push(field_ty)?;
     }
 
     let parent_arg_ty = arena.named(object_type_key(parent_obj.name), parent_obj.name)?;
@@ -2693,7 +2702,7 @@ fn validate_field_call_args<'s, 'q>(
                 line: provided.line,
             });
         };
-        let val = query.value(provided.value_idx).ok_or(GqlError::AllocFailed)?;
+        let val = query.value(provided.value_idx).ok_or(GqlError::InvalidValueIndex(provided.value_idx))?;
         validate_value_against_pool(
             schema,
             query,
@@ -2766,7 +2775,7 @@ fn validate_value_against_pool<'s, 'q>(
         return Ok(());
     }
 
-    let node = expected_pool.get(expected_ty.0 as usize).copied().ok_or(GqlError::AllocFailed)?;
+    let node = expected_pool.get(int::idx(expected_ty.0)).copied().ok_or(GqlError::InvalidTypeIndex(expected_ty))?;
     let inner_node = match node {
         GqlTypeNode::NonNull(inner) => {
             if matches!(val, GqlValue::Null) {
@@ -2778,7 +2787,7 @@ fn validate_value_against_pool<'s, 'q>(
                     line,
                 });
             }
-            expected_pool.get(inner.0 as usize).copied().ok_or(GqlError::AllocFailed)?
+            expected_pool.get(int::idx(inner.0)).copied().ok_or(GqlError::InvalidTypeIndex(inner))?
         }
         other => {
             if matches!(val, GqlValue::Null) {
@@ -2890,7 +2899,7 @@ fn validate_value_against_pool<'s, 'q>(
                                 line: pf.line,
                             });
                         };
-                        let fv = query.value(pf.value_idx).ok_or(GqlError::AllocFailed)?;
+                        let fv = query.value(pf.value_idx).ok_or(GqlError::InvalidValueIndex(pf.value_idx))?;
                         validate_value_against_pool(
                             schema,
                             query,
@@ -2940,10 +2949,10 @@ fn is_variable_usage_compatible(
     loc_ty: GqlTypeRefId,
     loc_has_non_null_default: bool,
 ) -> bool {
-    let Some(loc_node) = loc_pool.get(loc_ty.0 as usize).copied() else {
+    let Some(loc_node) = loc_pool.get(int::idx(loc_ty.0)).copied() else {
         return false;
     };
-    let Some(var_node) = var_pool.get(var_ty.0 as usize).copied() else {
+    let Some(var_node) = var_pool.get(int::idx(var_ty.0)).copied() else {
         return false;
     };
     if let GqlTypeNode::NonNull(loc_inner) = loc_node {
@@ -2967,10 +2976,10 @@ fn are_types_compatible(
     if depth >= MAX_NESTING_DEPTH {
         return false;
     }
-    let Some(var_node) = var_pool.get(var_ty.0 as usize).copied() else {
+    let Some(var_node) = var_pool.get(int::idx(var_ty.0)).copied() else {
         return false;
     };
-    let Some(loc_node) = loc_pool.get(loc_ty.0 as usize).copied() else {
+    let Some(loc_node) = loc_pool.get(int::idx(loc_ty.0)).copied() else {
         return false;
     };
     match loc_node {
@@ -3026,7 +3035,7 @@ fn wrap_output_type(
     if depth >= MAX_NESTING_DEPTH {
         return Err(GqlError::NestingTooDeep { max: MAX_NESTING_DEPTH, line: 0 });
     }
-    let node = pool.get(id.0 as usize).copied().ok_or(GqlError::AllocFailed)?;
+    let node = pool.get(int::idx(id.0)).copied().ok_or(GqlError::InvalidTypeIndex(id))?;
     match node {
         GqlTypeNode::NonNull(inner) => wrap_output_non_null(arena, pool, inner, base, depth + 1),
         GqlTypeNode::List(_) | GqlTypeNode::Named(_) => {
@@ -3046,7 +3055,7 @@ fn wrap_output_non_null(
     if depth >= MAX_NESTING_DEPTH {
         return Err(GqlError::NestingTooDeep { max: MAX_NESTING_DEPTH, line: 0 });
     }
-    let node = pool.get(id.0 as usize).copied().ok_or(GqlError::AllocFailed)?;
+    let node = pool.get(int::idx(id.0)).copied().ok_or(GqlError::InvalidTypeIndex(id))?;
     match node {
         GqlTypeNode::Named(_) => Ok(base),
         GqlTypeNode::List(elem) => {
@@ -3068,7 +3077,7 @@ fn lower_input_type_ref<'s, 'p>(
     if depth >= MAX_NESTING_DEPTH {
         return Err(GqlError::NestingTooDeep { max: MAX_NESTING_DEPTH, line: 0 });
     }
-    let node = pool.get(id.0 as usize).copied().ok_or(GqlError::AllocFailed)?;
+    let node = pool.get(int::idx(id.0)).copied().ok_or(GqlError::InvalidTypeIndex(id))?;
     match node {
         GqlTypeNode::NonNull(inner) => {
             lower_input_non_null(arena, schema, pool, inner, active_inputs, depth + 1)
@@ -3091,7 +3100,7 @@ fn lower_input_non_null<'s, 'p>(
     if depth >= MAX_NESTING_DEPTH {
         return Err(GqlError::NestingTooDeep { max: MAX_NESTING_DEPTH, line: 0 });
     }
-    let node = pool.get(id.0 as usize).copied().ok_or(GqlError::AllocFailed)?;
+    let node = pool.get(int::idx(id.0)).copied().ok_or(GqlError::InvalidTypeIndex(id))?;
     match node {
         GqlTypeNode::List(elem) => {
             let elem_ty =
@@ -3119,7 +3128,7 @@ fn lower_input_non_null<'s, 'p>(
                     if active_inputs.as_slice().contains(&def.name) {
                         return Err(GqlError::CyclicInputType { type_name: TextHead::of(def.name) });
                     }
-                    active_inputs.try_push(def.name).map_err(|_| GqlError::AllocFailed)?;
+                    active_inputs.try_push(def.name)?;
                     let res = synthesize_input_object(arena, schema, def, active_inputs, depth + 1);
                     let _ = active_inputs.pop();
                     res
@@ -3160,8 +3169,8 @@ fn synthesize_input_object<'s>(
             active_inputs,
             depth + 1,
         )?;
-        field_names.try_push(f.name).map_err(|_| GqlError::AllocFailed)?;
-        field_tys.try_push(fty).map_err(|_| GqlError::AllocFailed)?;
+        field_names.try_push(f.name)?;
+        field_tys.try_push(fty)?;
     }
 
     let input_arg_ty = arena.named(object_type_key(def.name), def.name)?;
@@ -3193,12 +3202,12 @@ fn build_struct_from_fields(
     for &name in names {
         if needs_raw_escape(name) {
             let lo = escaped_buf.len();
-            escaped_buf.try_extend_from_slice(b"r#").map_err(|_| GqlError::AllocFailed)?;
-            escaped_buf.try_extend_from_slice(name.as_bytes()).map_err(|_| GqlError::AllocFailed)?;
+            escaped_buf.try_extend_from_slice(b"r#")?;
+            escaped_buf.try_extend_from_slice(name.as_bytes())?;
             let hi = escaped_buf.len();
-            escaped_ranges.try_push(Some((lo, hi))).map_err(|_| GqlError::AllocFailed)?;
+            escaped_ranges.try_push(Some((lo, hi)))?;
         } else {
-            escaped_ranges.try_push(None).map_err(|_| GqlError::AllocFailed)?;
+            escaped_ranges.try_push(None)?;
         }
     }
 
@@ -3217,8 +3226,7 @@ fn build_struct_from_fields(
             None => orig_name,
         };
         descs
-            .try_push(StructFieldDesc::new(final_name, ty, FieldVis::Pub))
-            .map_err(|_| GqlError::AllocFailed)?;
+            .try_push(StructFieldDesc::new(final_name, ty, FieldVis::Pub))?;
     }
 
     Ok(Type::struct_from(
@@ -3312,7 +3320,7 @@ fn format_synthesized_bounded(
 
 fn base_type_in_pool<'a>(pool: &[GqlTypeNode<'a>], mut id: GqlTypeRefId) -> Option<&'a str> {
     for _ in 0..=MAX_NESTING_DEPTH {
-        match pool.get(id.0 as usize).copied()? {
+        match pool.get(int::idx(id.0)).copied()? {
             GqlTypeNode::Named(name) => return Some(name),
             GqlTypeNode::NonNull(inner) | GqlTypeNode::List(inner) => id = inner,
         }
@@ -3338,7 +3346,7 @@ fn write_type_ref_buf(
     if depth >= MAX_NESTING_DEPTH {
         return;
     }
-    let Some(node) = pool.get(id.0 as usize).copied() else {
+    let Some(node) = pool.get(int::idx(id.0)).copied() else {
         return;
     };
     match node {
@@ -3367,7 +3375,7 @@ fn push_stack_bytes(buf: &mut [u8; 64], len: &mut usize, bytes: &[u8]) {
 }
 
 fn hash_str(h: &mut Hasher, s: &str) {
-    h.update(&(s.len() as u64).to_le_bytes()).update(s.as_bytes());
+    h.update(&Cast::<usize, u64>::widen(s.len()).to_le_bytes()).update(s.as_bytes());
 }
 
 fn hash_type_ref(h: &mut Hasher, pool: &[GqlTypeNode<'_>], id: GqlTypeRefId, depth: usize) {
@@ -3375,7 +3383,7 @@ fn hash_type_ref(h: &mut Hasher, pool: &[GqlTypeNode<'_>], id: GqlTypeRefId, dep
         h.update(&[0xFF]);
         return;
     }
-    let Some(node) = pool.get(id.0 as usize).copied() else {
+    let Some(node) = pool.get(int::idx(id.0)).copied() else {
         h.update(&[0xFE]);
         return;
     };
@@ -3399,7 +3407,7 @@ fn enum_type_key<'a>(schema: &GqlSchema<'a>, def: &GqlTypeDef<'a>) -> TypeKey {
     let mut h = Hasher::new(ENUM_KEY_DOMAIN);
     hash_str(&mut h, def.name);
     let vals = schema.enum_values_of(def);
-    h.update(&(vals.len() as u64).to_le_bytes());
+    h.update(&Cast::<usize, u64>::widen(vals.len()).to_le_bytes());
     for v in vals {
         hash_str(&mut h, v);
     }

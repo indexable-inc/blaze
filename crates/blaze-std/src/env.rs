@@ -7,7 +7,7 @@
 //! [`crate::var!`] as the crate compiles.
 
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
 use blaze_own::{NotRooted, OsStr, RootedPath};
 use blaze_text::{Put, Show, Writes as _};
@@ -434,48 +434,15 @@ impl Env {
     /// allocation of that many pairs, one scan to fill. An allocator that refuses is
     /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
-    fn for_each_os<'a>(&'a self, mut f: impl FnMut((&'a OsStr, &'a OsStr))) {
-        match &self.vars.0 {
-            Source::Process(entries) => {
-                for entry in *entries {
-                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
-                        if self.may_read_bytes(name.as_bytes()) {
-                            f((name, value));
-                        }
-                    }
-                }
-            }
-            Source::Given(vars) => {
-                for (name, value) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        f((OsStr::from_text(name), OsStr::from_text(value)));
-                    }
-                }
-            }
-            Source::Owned(vars) => {
-                for (name, value) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        f((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
-                    }
-                }
-            }
-        }
-    }
-
     #[blaze::nonblocking]
-    pub fn pairs_in<A: Allocator>(&self, alloc: A) -> Result<blaze_own::Vec<(&OsStr, &OsStr), A>, Stopped> {
-        let mut count = 0usize;
-        self.for_each_os(|_| {
-            count = count.saturating_add(1);
-        });
-        let mut pairs = blaze_own::Vec::new_in(alloc);
-        if pairs.try_reserve_exact(count).is_err() {
-            return Err(Stopped::OutOfMemory { arena: "bstd::env pairs_in", asked: count.saturating_mul(size_of::<(&OsStr, &OsStr)>()) });
-        }
-        self.for_each_os(|pair| {
-            // Reserved above: the push grows nothing.
+    pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
+    using alloc: blaze_own::Alloc<'_> {
+        let count = self.each_os().count();
+        let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
+            .map_err(|error| crate::mem::scratch_oom(error, "bstd::env pairs_in"))?;
+        for pair in self.each_os() {
             pairs.push(pair);
-        });
+        }
         Ok(pairs)
     }
 
@@ -581,7 +548,9 @@ mod tests {
     #[test]
     fn pairs_hand_down_exactly_what_the_env_allows() {
         let env = env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
-        let pairs = match env.pairs_in(blaze_own::testing::heap().alloc()) {
+        let h = blaze_own::testing::heap();
+        let result = with alloc = h.alloc() { env.pairs_in() };
+        let pairs = match result {
             Ok(pairs) => pairs,
             Err(_) => panic!("the test heap has room for three pairs"),
         };
@@ -589,6 +558,7 @@ mod tests {
         assert_eq!(view.get_str(OsStr::from_text("HOME")).ok().flatten(), Some("/home/b"));
         assert!(view.get(OsStr::from_text("TOKEN")).is_none(), "a narrowed-away variable is not handed down");
         assert_eq!(pairs.len(), 2);
+        with alloc = h.alloc() { pairs.free() }
     }
 
     #[test]

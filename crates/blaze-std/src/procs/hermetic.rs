@@ -1348,7 +1348,7 @@ impl Outputs {
     }
 
     pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault> using alloc: Alloc<'_> {
-        if self.rows.len() >= most as usize {
+        if self.rows.len() >= crate::int::idx(most) {
             return Err(Fault::OutputsOver { most });
         }
         let at = self.text.len();

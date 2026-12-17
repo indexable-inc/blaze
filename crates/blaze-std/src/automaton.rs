@@ -24,6 +24,8 @@
 use core::simd::Simd;
 use core::simd::num::SimdUint;
 
+use crate::int::{Cast, idx};
+
 /// Sentinel indicating no pattern ends at a state or follows in a match list.
 pub const NO_MATCH: u16 = u16::MAX;
 /// Sentinel indicating no transition exists in an uncompressed trie/comb slot.
@@ -115,11 +117,11 @@ impl ByteSet {
     const EMPTY: Self = Self { words: [0; 4] };
 
     const fn insert(&mut self, b: u8) {
-        self.words[(b >> 6) as usize] |= 1u64 << (b & 63);
+        self.words[Cast::<u8, usize>::widen(b >> 6)] |= 1u64 << (b & 63);
     }
 
     const fn contains(&self, b: u8) -> bool {
-        (self.words[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+        (self.words[Cast::<u8, usize>::widen(b >> 6)] & (1u64 << (b & 63))) != 0
     }
 }
 
@@ -163,7 +165,7 @@ impl GlushkovNfa {
         let mut m = from_mask;
         // Bounded: at most 128 set bits.
         while m != 0 {
-            let p = m.trailing_zeros() as usize;
+            let p = idx(m.trailing_zeros());
             self.follow[p] |= to_mask;
             m &= m - 1;
         }
@@ -206,10 +208,13 @@ impl GlushkovNfa {
             Pat::ByteRange(lo, hi) => {
                 assert!(lo <= hi, "Pat::ByteRange requires lo <= hi");
                 let mut set = ByteSet::EMPTY;
-                let mut b = lo as usize;
+                let mut b = lo;
                 // Bounded: at most 256 iterations.
-                while b <= hi as usize {
-                    set.insert(b as u8);
+                loop {
+                    set.insert(b);
+                    if b == hi {
+                        break;
+                    }
                     b += 1;
                 }
                 let bit = 1u128 << self.add_pos(set);
@@ -301,7 +306,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     let mut any_dead = false;
     let mut b = 0usize;
     while b < 256 {
-        if nfa.pos_mask_for_byte(b as u8) == 0 {
+        if nfa.pos_mask_for_byte(Cast::<usize, u8>::truncate(b)) == 0 {
             any_dead = true;
             break;
         }
@@ -315,7 +320,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     let mut b = 0usize;
     // Bounded: 256 bytes.
     while b < 256 {
-        let m = nfa.pos_mask_for_byte(b as u8);
+        let m = nfa.pos_mask_for_byte(Cast::<usize, u8>::truncate(b));
         let mut found = usize::MAX;
         let mut c = 0;
         while c < n_pre {
@@ -326,10 +331,10 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
             c += 1;
         }
         if found != usize::MAX {
-            pre_map[b] = found as u8;
+            pre_map[b] = Cast::<usize, u8>::truncate(found);
         } else {
             pre_masks[n_pre] = m;
-            pre_map[b] = n_pre as u8;
+            pre_map[b] = Cast::<usize, u8>::truncate(n_pre);
             n_pre += 1;
         }
         b += 1;
@@ -350,7 +355,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
         let mut follow_union = nfa.root_first;
         let mut m = cur_set;
         while m != 0 {
-            let p = m.trailing_zeros() as usize;
+            let p = idx(m.trailing_zeros());
             follow_union |= nfa.follow[p];
             m &= m - 1;
         }
@@ -383,7 +388,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
                 state_sets[n_states] = dst_set;
                 n_states += 1;
             }
-            raw_next[s][c] = dst_id as u16;
+            raw_next[s][c] = Cast::<usize, u16>::truncate(dst_id);
             c += 1;
         }
         s += 1;
@@ -415,10 +420,10 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
             f += 1;
         }
         if found != usize::MAX {
-            pre_to_final[c] = found as u8;
+            pre_to_final[c] = Cast::<usize, u8>::truncate(found);
         } else {
             final_rep[n_classes] = c;
-            pre_to_final[c] = n_classes as u8;
+            pre_to_final[c] = Cast::<usize, u8>::truncate(n_classes);
             n_classes += 1;
         }
         c += 1;
@@ -427,7 +432,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     let mut class_map = [0u8; 256];
     let mut b = 0;
     while b < 256 {
-        class_map[b] = pre_to_final[pre_map[b] as usize];
+        class_map[b] = pre_to_final[Cast::<u8, usize>::widen(pre_map[b])];
         b += 1;
     }
 
@@ -450,7 +455,7 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     let mut teddy_hi = [0u8; 16];
     let mut b = 0usize;
     while b < 256 {
-        let cls = class_map[b] as usize;
+        let cls = Cast::<u8, usize>::widen(class_map[b]);
         if next[0][cls] != 0 {
             let lo = b & 0x0F;
             let hi = b >> 4;
@@ -483,10 +488,10 @@ fn first_nonzero_lane16(v: Simd<u8, 16>) -> usize {
     let a = v.to_array();
     let lo = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
     if lo != 0 {
-        (lo.trailing_zeros() >> 3) as usize
+        idx(lo.trailing_zeros() >> 3)
     } else {
         let hi = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
-        8 + (hi.trailing_zeros() >> 3) as usize
+        8 + idx(hi.trailing_zeros() >> 3)
     }
 }
 
@@ -500,7 +505,6 @@ fn teddy_skip_root(
     lo_tbl: Simd<u8, 16>,
     hi_tbl: Simd<u8, 16>,
 ) -> usize {
-    let len = haystack.len();
     let nibble = Simd::<u8, 16>::splat(0x0F);
     let four = Simd::<u8, 16>::splat(4);
 
@@ -541,7 +545,6 @@ fn teddy_skip_root(
         return pos + first_nonzero_lane16(h);
     }
 
-    let _ = len;
     pos
 }
 
@@ -566,7 +569,7 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
     /// Equivalence class (`0..STRIDE`) of byte `b`.
     #[inline(always)]
     pub const fn class(&self, b: u8) -> u8 {
-        self.class_map[b as usize]
+        self.class_map[Cast::<u8, usize>::widen(b)]
     }
 
     /// Advances `state` by one input byte in O(1) using power-of-2 shift-OR indexing
@@ -574,26 +577,26 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
     /// the absorbing [`DEAD_STATE`] and accept no patterns.
     #[inline(always)]
     pub fn step(&self, state: u16, b: u8) -> u16 {
-        if state as usize >= STATES {
+        if usize::from(state) >= STATES {
             return DEAD_STATE;
         }
-        let cls = self.class_map[b as usize] as usize;
-        self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
+        let cls = usize::from(self.class_map[usize::from(b)]);
+        self.next.as_flattened()[(usize::from(state) << Self::CLASS_SHIFT) | cls]
     }
 
     /// Bitmask of all patterns (bit `p` = pattern `p`) ending at `state`.
     #[inline(always)]
     pub const fn accepts(&self, state: u16) -> u128 {
-        if state as usize >= STATES {
+        if Cast::<u16, usize>::widen(state) >= STATES {
             return 0;
         }
-        self.accept[state as usize]
+        self.accept[Cast::<u16, usize>::widen(state)]
     }
 
     /// Lower 64-bit accepting bitmask for `<= 64` patterns.
     #[inline(always)]
     pub const fn accepts_u64(&self, state: u16) -> u64 {
-        self.accepts(state) as u64
+        Cast::<u128, u64>::truncate(self.accepts(state))
     }
 
     /// Total in-memory footprint in bytes of this DFA table.
@@ -609,9 +612,9 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
         // Bounded: one iteration per input byte.
         while pos < haystack.len() {
             state = self.step(state, haystack[pos]);
-            let mut mask = self.accept[state as usize];
+            let mut mask = self.accept[usize::from(state)];
             while mask != 0 {
-                let pat = mask.trailing_zeros() as u16;
+                let pat = Cast::<u32, u16>::truncate(mask.trailing_zeros());
                 on_match(pat, pos);
                 mask &= mask - 1;
             }
@@ -638,9 +641,9 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
                 }
             }
             state = self.step(state, haystack[pos]);
-            let mut mask = self.accept[state as usize];
+            let mut mask = self.accept[usize::from(state)];
             while mask != 0 {
-                let pat = mask.trailing_zeros() as u16;
+                let pat = Cast::<u32, u16>::truncate(mask.trailing_zeros());
                 on_match(pat, pos);
                 mask &= mask - 1;
             }
@@ -665,7 +668,7 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
                 }
             }
             state = self.step(state, haystack[pos]);
-            if self.accept[state as usize] != 0 {
+            if self.accept[usize::from(state)] != 0 {
                 return true;
             }
             pos += 1;
@@ -725,19 +728,19 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
     /// no patterns. The compact table has at most 255 states.
     #[inline(always)]
     pub fn step(&self, state: u8, b: u8) -> u8 {
-        if state as usize >= STATES {
+        if usize::from(state) >= STATES {
             return u8::MAX;
         }
-        let cls = self.class_map[b as usize] as usize;
-        self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
+        let cls = usize::from(self.class_map[usize::from(b)]);
+        self.next.as_flattened()[(usize::from(state) << Self::CLASS_SHIFT) | cls]
     }
 
     #[inline(always)]
     pub const fn accepts(&self, state: u8) -> u64 {
-        if state as usize >= STATES {
+        if Cast::<u8, usize>::widen(state) >= STATES {
             return 0;
         }
-        self.accept[state as usize]
+        self.accept[Cast::<u8, usize>::widen(state)]
     }
 
     pub const fn byte_size(&self) -> usize {
@@ -751,9 +754,9 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
         let mut pos = 0usize;
         while pos < haystack.len() {
             state = self.step(state, haystack[pos]);
-            let mut mask = self.accept[state as usize];
+            let mut mask = self.accept[usize::from(state)];
             while mask != 0 {
-                let pat = mask.trailing_zeros() as u16;
+                let pat = Cast::<u32, u16>::truncate(mask.trailing_zeros());
                 on_match(pat, pos);
                 mask &= mask - 1;
             }
@@ -777,9 +780,9 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
                 }
             }
             state = self.step(state, haystack[pos]);
-            let mut mask = self.accept[state as usize];
+            let mut mask = self.accept[usize::from(state)];
             while mask != 0 {
-                let pat = mask.trailing_zeros() as u16;
+                let pat = Cast::<u32, u16>::truncate(mask.trailing_zeros());
                 on_match(pat, pos);
                 mask &= mask - 1;
             }
@@ -802,7 +805,7 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
                 }
             }
             state = self.step(state, haystack[pos]);
-            if self.accept[state as usize] != 0 {
+            if self.accept[usize::from(state)] != 0 {
                 return true;
             }
             pos += 1;
@@ -818,7 +821,7 @@ pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(
 ) -> ByteDfa8<STATES, STRIDE> {
     assert!(STRIDE.is_power_of_two(), "STRIDE must be a power of two (use byte_dfa_dims(patterns).stride)");
     assert!(patterns.len() <= 64, "ByteDfa8 supports at most 64 patterns");
-    assert!(STATES <= u8::MAX as usize, "ByteDfa8 supports at most 255 states");
+    assert!(STATES <= Cast::<u8, usize>::widen(u8::MAX), "ByteDfa8 supports at most 255 states");
     let raw = build_byte_dfa_raw(patterns);
     assert!(raw.n_states == STATES, "STATES must equal byte_dfa_dims(patterns).states");
     assert!(raw.n_classes <= STRIDE, "STRIDE must be >= byte_dfa_dims(patterns).classes");
@@ -827,10 +830,10 @@ pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(
     let mut accept = [0u64; STATES];
     let mut s = 0;
     while s < STATES {
-        accept[s] = raw.accept[s] as u64;
+        accept[s] = Cast::<u128, u64>::truncate(raw.accept[s]);
         let mut c = 0;
         while c < raw.n_classes {
-            next[s][c] = raw.next[s][c] as u8;
+            next[s][c] = Cast::<u16, u8>::truncate(raw.next[s][c]);
             c += 1;
         }
         s += 1;
@@ -868,13 +871,13 @@ impl TokenPattern {
             out.syms[i] = syms[i];
             i += 1;
         }
-        out.len = syms.len() as u8;
+        out.len = Cast::<usize, u8>::truncate(syms.len());
         out
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        &self.syms[..self.len as usize]
+        &self.syms[..usize::from(self.len)]
     }
 }
 
@@ -915,8 +918,8 @@ const fn csr_lookup(
     edge_key: &[u8; MAX_TOKEN_STATES],
     edge_dst: &[u16; MAX_TOKEN_STATES],
 ) -> u16 {
-    let start = edge_start[state] as usize;
-    let end = start + edge_len[state] as usize;
+    let start = Cast::<u16, usize>::widen(edge_start[state]);
+    let end = start + Cast::<u16, usize>::widen(edge_len[state]);
     let mut e = start;
     // Bounded: degree of `state` (`<= MAX_TOKEN_STATES`).
     while e < end {
@@ -949,14 +952,14 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     // Bounded: one turn per pattern.
     while p < patterns.len() {
         let pat = patterns[p];
-        assert!(pat.len > 0 && pat.len as usize <= MAX_TOKEN_PAT_LEN, "invalid TokenPattern length");
-        sym_is_starter[pat.syms[0] as usize] = true;
+        assert!(pat.len > 0 && Cast::<u8, usize>::widen(pat.len) <= MAX_TOKEN_PAT_LEN, "invalid TokenPattern length");
+        sym_is_starter[Cast::<u8, usize>::widen(pat.syms[0])] = true;
         let mut node = 0u16;
         let mut k = 0;
-        while k < pat.len as usize {
+        while k < Cast::<u8, usize>::widen(pat.len) {
             let sym = pat.syms[k];
-            assert!((sym as usize) < alphabet, "pattern symbol exceeds ALPHABET");
-            sym_used[sym as usize] = true;
+            assert!(Cast::<u8, usize>::widen(sym) < alphabet, "pattern symbol exceeds ALPHABET");
+            sym_used[Cast::<u8, usize>::widen(sym)] = true;
 
             let mut found = DEAD_STATE;
             let mut e = 0;
@@ -969,21 +972,21 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
             }
             if found == DEAD_STATE {
                 assert!(n_raw_nodes < MAX_TOKEN_STATES, "TokenDfa exceeds MAX_TOKEN_STATES");
-                let child = n_raw_nodes as u16;
+                let child = Cast::<usize, u16>::truncate(n_raw_nodes);
                 n_raw_nodes += 1;
                 edge_src[n_edges] = node;
                 edge_sym[n_edges] = sym;
                 edge_dst[n_edges] = child;
                 n_edges += 1;
-                has_child[node as usize] = true;
+                has_child[Cast::<u16, usize>::widen(node)] = true;
                 node = child;
             } else {
                 node = found;
             }
             k += 1;
         }
-        next_match[p] = raw_first_match[node as usize];
-        raw_first_match[node as usize] = p as u16;
+        next_match[p] = raw_first_match[Cast::<u16, usize>::widen(node)];
+        raw_first_match[Cast::<u16, usize>::widen(node)] = Cast::<usize, u16>::truncate(p);
         p += 1;
     }
 
@@ -1000,7 +1003,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         }
         u += 1;
     }
-    let n_interior = next_id as usize;
+    let n_interior = Cast::<u16, usize>::widen(next_id);
     let mut u = 1;
     while u < n_raw_nodes {
         if !has_child[u] {
@@ -1009,19 +1012,19 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         }
         u += 1;
     }
-    let n_states = next_id as usize;
+    let n_states = Cast::<u16, usize>::widen(next_id);
     assert!(n_states == n_raw_nodes, "partition covers every node");
 
     let mut first_match = [NO_MATCH; MAX_TOKEN_STATES];
     let mut u = 0;
     while u < n_raw_nodes {
-        first_match[old_to_new[u] as usize] = raw_first_match[u];
+        first_match[Cast::<u16, usize>::widen(old_to_new[u])] = raw_first_match[u];
         u += 1;
     }
     let mut e = 0;
     while e < n_edges {
-        edge_src[e] = old_to_new[edge_src[e] as usize];
-        edge_dst[e] = old_to_new[edge_dst[e] as usize];
+        edge_src[e] = old_to_new[Cast::<u16, usize>::widen(edge_src[e])];
+        edge_dst[e] = old_to_new[Cast::<u16, usize>::widen(edge_dst[e])];
         e += 1;
     }
 
@@ -1035,9 +1038,9 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut sym_first_edge = [0u16; 256];
     let mut e = 0;
     while e < n_edges {
-        let s = edge_sym[e] as usize;
+        let s = Cast::<u8, usize>::widen(edge_sym[e]);
         if sym_edge_count[s] == 0 {
-            sym_first_edge[s] = e as u16;
+            sym_first_edge[s] = Cast::<usize, u16>::truncate(e);
         }
         sym_edge_count[s] += 1;
         e += 1;
@@ -1055,7 +1058,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         if want_starter {
             // Class zero is reserved. Never wrap the first starter back to it.
             assert!(n_classes < MAX_TOKEN_CLASSES, "too many symbol equivalence classes");
-            starter_start = n_classes as u8;
+            starter_start = Cast::<usize, u8>::truncate(n_classes);
         }
         let mut s = 0;
         while s < alphabet {
@@ -1064,25 +1067,25 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
                 continue;
             }
             let deg_s = sym_edge_count[s];
-            let first_s = sym_first_edge[s] as usize;
+            let first_s = Cast::<u16, usize>::widen(sym_first_edge[s]);
             let mut matched_cls = usize::MAX;
 
-            let c_begin = if want_starter { starter_start as usize } else { 1 };
+            let c_begin = if want_starter { Cast::<u8, usize>::widen(starter_start) } else { 1 };
             let mut c = c_begin;
             while c < n_classes {
-                let rep = class_rep_sym[c] as usize;
+                let rep = Cast::<u8, usize>::widen(class_rep_sym[c]);
                 if sym_edge_count[rep] == deg_s
-                    && edge_src[first_s] == edge_src[sym_first_edge[rep] as usize]
-                    && edge_dst[first_s] == edge_dst[sym_first_edge[rep] as usize]
+                    && edge_src[first_s] == edge_src[Cast::<u16, usize>::widen(sym_first_edge[rep])]
+                    && edge_dst[first_s] == edge_dst[Cast::<u16, usize>::widen(sym_first_edge[rep])]
                 {
                     let mut all_eq = true;
                     let mut e1 = first_s;
                     while e1 < n_edges {
-                        if edge_sym[e1] as usize == s {
+                        if Cast::<u8, usize>::widen(edge_sym[e1]) == s {
                             let mut found_edge = false;
-                            let mut e2 = sym_first_edge[rep] as usize;
+                            let mut e2 = Cast::<u16, usize>::widen(sym_first_edge[rep]);
                             while e2 < n_edges {
-                                if edge_sym[e2] as usize == rep
+                                if Cast::<u8, usize>::widen(edge_sym[e2]) == rep
                                     && edge_src[e2] == edge_src[e1]
                                     && edge_dst[e2] == edge_dst[e1]
                                 {
@@ -1107,11 +1110,11 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
             }
 
             if matched_cls != usize::MAX {
-                class_map[s] = matched_cls as u8;
+                class_map[s] = Cast::<usize, u8>::truncate(matched_cls);
             } else {
                 assert!(n_classes < MAX_TOKEN_CLASSES, "too many symbol equivalence classes");
-                class_rep_sym[n_classes] = s as u8;
-                class_map[s] = n_classes as u8;
+                class_rep_sym[n_classes] = Cast::<usize, u8>::truncate(s);
+                class_map[s] = Cast::<usize, u8>::truncate(n_classes);
                 n_classes += 1;
             }
             s += 1;
@@ -1124,9 +1127,9 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut e = 0;
     while e < n_edges {
         let sym = edge_sym[e];
-        let cls = class_map[sym as usize];
-        if class_rep_sym[cls as usize] == sym {
-            csr_len[edge_src[e] as usize] += 1;
+        let cls = class_map[Cast::<u8, usize>::widen(sym)];
+        if class_rep_sym[Cast::<u8, usize>::widen(cls)] == sym {
+            csr_len[Cast::<u16, usize>::widen(edge_src[e])] += 1;
         }
         e += 1;
     }
@@ -1144,10 +1147,10 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut e = 0;
     while e < n_edges {
         let sym = edge_sym[e];
-        let cls = class_map[sym as usize];
-        if class_rep_sym[cls as usize] == sym {
-            let src = edge_src[e] as usize;
-            let pos = (csr_start[src] + csr_fill[src]) as usize;
+        let cls = class_map[Cast::<u8, usize>::widen(sym)];
+        if class_rep_sym[Cast::<u8, usize>::widen(cls)] == sym {
+            let src = Cast::<u16, usize>::widen(edge_src[e]);
+            let pos = Cast::<u16, usize>::widen(csr_start[src] + csr_fill[src]);
             csr_cls[pos] = cls;
             csr_dst[pos] = edge_dst[e];
             csr_fill[src] += 1;
@@ -1157,10 +1160,10 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
 
     // Step 4: Direct root transition table `root[cls]` (0 = back to root on miss).
     let mut root = [0u16; MAX_TOKEN_CLASSES];
-    let mut e = csr_start[0] as usize;
-    let root_end = e + csr_len[0] as usize;
+    let mut e = Cast::<u16, usize>::widen(csr_start[0]);
+    let root_end = e + Cast::<u16, usize>::widen(csr_len[0]);
     while e < root_end {
-        root[csr_cls[e] as usize] = csr_dst[e];
+        root[Cast::<u8, usize>::widen(csr_cls[e])] = csr_dst[e];
         e += 1;
     }
 
@@ -1171,51 +1174,51 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut q_head = 0usize;
     let mut q_tail = 0usize;
 
-    let mut e = csr_start[0] as usize;
+    let mut e = Cast::<u16, usize>::widen(csr_start[0]);
     while e < root_end {
         let child = csr_dst[e];
-        fail[child as usize] = 0;
-        out_link[child as usize] = 0;
+        fail[Cast::<u16, usize>::widen(child)] = 0;
+        out_link[Cast::<u16, usize>::widen(child)] = 0;
         queue[q_tail] = child;
         q_tail += 1;
         e += 1;
     }
 
     while q_head < q_tail {
-        let u = queue[q_head] as usize;
+        let u = Cast::<u16, usize>::widen(queue[q_head]);
         q_head += 1;
         if u >= n_interior {
             continue;
         }
-        let mut e = csr_start[u] as usize;
-        let end = e + csr_len[u] as usize;
+        let mut e = Cast::<u16, usize>::widen(csr_start[u]);
+        let end = e + Cast::<u16, usize>::widen(csr_len[u]);
         while e < end {
             let cls = csr_cls[e];
-            let v = csr_dst[e] as usize;
+            let v = Cast::<u16, usize>::widen(csr_dst[e]);
 
             let mut f = fail[u];
             let mut target = DEAD_STATE;
             while f != 0 {
-                if (f as usize) < n_interior {
-                    let hit = csr_lookup(f as usize, cls, &csr_start, &csr_len, &csr_cls, &csr_dst);
+                if Cast::<u16, usize>::widen(f) < n_interior {
+                    let hit = csr_lookup(Cast::<u16, usize>::widen(f), cls, &csr_start, &csr_len, &csr_cls, &csr_dst);
                     if hit != DEAD_STATE {
                         target = hit;
                         break;
                     }
                 }
-                f = fail[f as usize];
+                f = fail[Cast::<u16, usize>::widen(f)];
             }
             if target == DEAD_STATE {
-                target = root[cls as usize];
+                target = root[Cast::<u8, usize>::widen(cls)];
             }
             fail[v] = target;
-            out_link[v] = if first_match[target as usize] != NO_MATCH {
+            out_link[v] = if first_match[Cast::<u16, usize>::widen(target)] != NO_MATCH {
                 target
             } else {
-                out_link[target as usize]
+                out_link[Cast::<u16, usize>::widen(target)]
             };
 
-            queue[q_tail] = v as u16;
+            queue[q_tail] = csr_dst[e];
             q_tail += 1;
             e += 1;
         }
@@ -1225,7 +1228,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut st = 1;
     while st < n_states {
         match_head[st] = if first_match[st] != NO_MATCH {
-            st as u16
+            Cast::<usize, u16>::truncate(st)
         } else {
             out_link[st]
         };
@@ -1237,15 +1240,15 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let n_pack = if n_interior > 1 { n_interior - 1 } else { 0 };
     let mut idx = 0;
     while idx < n_pack {
-        order[idx] = (idx + 1) as u16;
+        order[idx] = Cast::<usize, u16>::truncate(idx + 1);
         idx += 1;
     }
     let mut i = 1;
     while i < n_pack {
         let key = order[i];
-        let key_deg = csr_len[key as usize];
+        let key_deg = csr_len[Cast::<u16, usize>::widen(key)];
         let mut j = i;
-        while j > 0 && csr_len[order[j - 1] as usize] < key_deg {
+        while j > 0 && csr_len[Cast::<u16, usize>::widen(order[j - 1])] < key_deg {
             order[j] = order[j - 1];
             j -= 1;
         }
@@ -1260,9 +1263,9 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
 
     let mut idx = 0;
     while idx < n_pack {
-        let st = order[idx] as usize;
-        let start = csr_start[st] as usize;
-        let end = start + csr_len[st] as usize;
+        let st = Cast::<u16, usize>::widen(order[idx]);
+        let start = Cast::<u16, usize>::widen(csr_start[st]);
+        let end = start + Cast::<u16, usize>::widen(csr_len[st]);
 
         let mut b = 0usize;
         loop {
@@ -1270,21 +1273,21 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
             let mut fits = true;
             let mut e = start;
             while e < end {
-                if check[b + csr_cls[e] as usize] != DEAD_STATE {
+                if check[b + Cast::<u8, usize>::widen(csr_cls[e])] != DEAD_STATE {
                     fits = false;
                     break;
                 }
                 e += 1;
             }
             if fits {
-                base[st] = b as u16;
+                base[st] = Cast::<usize, u16>::truncate(b);
                 if b > max_base {
                     max_base = b;
                 }
                 let mut e = start;
                 while e < end {
-                    let slot = b + csr_cls[e] as usize;
-                    check[slot] = st as u16;
+                    let slot = b + Cast::<u8, usize>::widen(csr_cls[e]);
+                    check[slot] = order[idx];
                     next[slot] = csr_dst[e];
                     e += 1;
                 }
@@ -1374,8 +1377,9 @@ impl<
     /// symbol, `starter_start..CLASSES` = pattern-starting symbol).
     #[inline(always)]
     pub const fn class(&self, sym: u8) -> u8 {
-        if (sym as usize) < ALPHABET {
-            self.class_map[sym as usize]
+        let sym = Cast::<u8, usize>::widen(sym);
+        if sym < ALPHABET {
+            self.class_map[sym]
         } else {
             0
         }
@@ -1385,8 +1389,8 @@ impl<
     /// table loads for all dead and non-starter symbols (`cls < starter_start`).
     #[inline(always)]
     pub const fn root_of_sym(&self, sym: u8) -> u16 {
-        let cls = self.class(sym) as usize;
-        if cls < self.starter_start as usize {
+        let cls = Cast::<u8, usize>::widen(self.class(sym));
+        if cls < Cast::<u8, usize>::widen(self.starter_start) {
             0
         } else {
             self.root[cls]
@@ -1401,30 +1405,30 @@ impl<
     /// tokens perform **zero** `root[]`/`base[]`/`check[]`/`fail[]` table loads.
     #[inline(always)]
     pub fn step(&self, mut state: u16, sym: u8) -> u16 {
-        if state as usize >= STATES {
+        if usize::from(state) >= STATES {
             return DEAD_STATE;
         }
-        let cls = self.class(sym) as usize;
-        if (state as u32 | cls as u32) == 0 {
+        let cls = usize::from(self.class(sym));
+        if (usize::from(state) | cls) == 0 {
             return 0;
         }
         if cls == 0 {
             return 0;
         }
         if state == 0 {
-            return if cls < self.starter_start as usize { 0 } else { self.root[cls] };
+            return if cls < usize::from(self.starter_start) { 0 } else { self.root[cls] };
         }
         // Bounded: each fallback strictly reduces state depth until reaching root `0`.
         loop {
-            if (state as usize) < INTERIOR {
-                let slot = self.base[state as usize] as usize + cls;
+            if usize::from(state) < INTERIOR {
+                let slot = usize::from(self.base[usize::from(state)]) + cls;
                 if self.check[slot] == state {
                     return self.next[slot];
                 }
             }
-            state = self.fail[state as usize];
+            state = self.fail[usize::from(state)];
             if state == 0 {
-                return if cls < self.starter_start as usize { 0 } else { self.root[cls] };
+                return if cls < usize::from(self.starter_start) { 0 } else { self.root[cls] };
             }
         }
     }
@@ -1432,24 +1436,25 @@ impl<
     /// Returns `true` iff at least one pattern ends at `state` (or a suffix of `state`).
     #[inline(always)]
     pub const fn has_match(&self, state: u16) -> bool {
-        (state as usize) < STATES && self.match_head[state as usize] != 0
+        let state = Cast::<u16, usize>::widen(state);
+        state < STATES && self.match_head[state] != 0
     }
 
     /// Invokes `on_match(pattern_id)` for every pattern ending at `state`, longest suffix first.
     #[inline(always)]
     pub fn for_each_match(&self, state: u16, mut on_match: impl FnMut(u16)) {
-        if state as usize >= STATES {
+        if usize::from(state) >= STATES {
             return;
         }
-        let mut m_state = self.match_head[state as usize];
+        let mut m_state = self.match_head[usize::from(state)];
         // Bounded: dictionary suffix chain strictly decreases depth toward `0`.
         while m_state != 0 {
-            let mut pat = self.first_match[m_state as usize];
+            let mut pat = self.first_match[usize::from(m_state)];
             while pat != NO_MATCH {
                 on_match(pat);
-                pat = self.next_match[pat as usize];
+                pat = self.next_match[usize::from(pat)];
             }
-            m_state = self.out_link[m_state as usize];
+            m_state = self.out_link[usize::from(m_state)];
         }
     }
 

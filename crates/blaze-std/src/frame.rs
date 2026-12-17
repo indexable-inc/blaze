@@ -20,6 +20,7 @@
 //! - Vectorized columnar physical executor ([`execute`]) returning [`ExecResult`] with causal
 //!   [`ExecStats`] (`columns_scanned`, `rows_scanned`, `rows_entering_join`, `fused_passes`, ...).
 
+use crate::int::Int;
 use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
 
@@ -2726,7 +2727,7 @@ fn exec_hash_join(
             if matches!(k, ScalarRef::Null) {
                 continue;
             }
-            let bucket = usize::try_from(k.hash_u64() & (mask as u64)).unwrap_or(0);
+            let bucket = k.hash_u64().truncate_to::<usize>() & mask;
             next.as_mut_slice()[row] = heads[bucket];
             heads.as_mut_slice()[bucket] = row + 1;
         }
@@ -2737,7 +2738,7 @@ fn exec_hash_join(
             if matches!(pk, ScalarRef::Null) {
                 continue;
             }
-            let bucket = usize::try_from(pk.hash_u64() & (mask as u64)).unwrap_or(0);
+            let bucket = pk.hash_u64().truncate_to::<usize>() & mask;
             let mut cur = heads[bucket];
             while cur != 0 {
                 let b_row = cur - 1;
@@ -2826,7 +2827,7 @@ fn exec_group_agg(
             let v = input.get(k, row).unwrap_or(ScalarRef::Null);
             h = h.u64_le(v.hash_u64());
         }
-        let bucket = usize::try_from(h.get() & (mask as u64)).unwrap_or(0);
+        let bucket = h.get().truncate_to::<usize>() & mask;
         let mut cur = heads[bucket];
         let mut found: Option<usize> = None;
         while cur != 0 {
@@ -3063,10 +3064,11 @@ fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
     if b.is_nan() {
         return Ordering::Less;
     }
-    if b < (i64::MIN as f64) {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if b < -LIMIT {
         return Ordering::Greater;
     }
-    if b >= 9_223_372_036_854_775_808.0_f64 {
+    if b >= LIMIT {
         return Ordering::Less;
     }
     let b_trunc = b as i64;

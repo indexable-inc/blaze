@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 /// One RFC 6902 JSON Patch operation over [`blaze_data::Value`].
 #[derive(Debug, PartialEq, Eq)]
@@ -119,10 +119,11 @@ pub fn diff_values<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<ValuePatchOp<A>, A>, AllocFailure> {
     let mut ops = Vec::new_in(alloc);
-    let mut stack: Vec<DiffTask<'_, A>, A> = Vec::new_in(alloc);
-    stack
-        .try_push(DiffTask { path: String::new_in(alloc), old, new })
-        .map_err(|r| r.why)?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut stack = LinearGuard::new(cap::Vec::<DiffTask<'_, A>>::new(), move |v| v.drop_with(grant));
+    let initial = DiffTask { path: String::new_in(alloc), old, new };
+    with alloc = grant { stack.try_push(initial) }.map_err(|r| r.why)?;
 
     while let Some(task) = stack.pop() {
         if task.old == task.new {
@@ -138,9 +139,8 @@ pub fn diff_values<A: Allocator + Copy>(
                             .map_err(|r| r.why)?;
                     }
                 }
-                // Collect shared & added keys in sorted order; push shared children in reverse onto
-                // the LIFO stack so they are emitted in ascending key order.
-                let mut child_tasks: Vec<DiffTask<'_, A>, A> = Vec::new_in(alloc);
+                // Reverse only the newly appended tasks so the LIFO walk visits keys in order.
+                let start = stack.len();
                 for (k, nv) in nm.sorted() {
                     let child_path = append_pointer_segment(task.path.as_str(), k, alloc)?;
                     match om.get(k) {
@@ -152,15 +152,14 @@ pub fn diff_values<A: Allocator + Copy>(
                             .map_err(|r| r.why)?;
                         }
                         Some(ov) if ov != nv => {
-                            child_tasks
-                                .try_push(DiffTask { path: child_path, old: ov, new: nv })
-                                .map_err(|r| r.why)?;
+                            let child = DiffTask { path: child_path, old: ov, new: nv };
+                            with alloc = grant { stack.try_push(child) }.map_err(|r| r.why)?;
                         }
                         Some(_) => {}
                     }
                 }
-                while let Some(ct) = child_tasks.pop() {
-                    stack.try_push(ct).map_err(|r| r.why)?;
+                if let Some(children) = stack.as_mut_slice().get_mut(start..) {
+                    children.reverse();
                 }
             }
             (Value::List(ol), Value::List(nl)) => {
@@ -195,9 +194,8 @@ pub fn diff_values<A: Allocator + Copy>(
                     if let (Some(ov), Some(nv)) = (ol.get(i), nl.get(i)) {
                         if ov != nv {
                             let child_path = append_pointer_index(task.path.as_str(), i, alloc)?;
-                            stack
-                                .try_push(DiffTask { path: child_path, old: ov, new: nv })
-                                .map_err(|r| r.why)?;
+                            let child = DiffTask { path: child_path, old: ov, new: nv };
+                            with alloc = grant { stack.try_push(child) }.map_err(|r| r.why)?;
                         }
                     }
                 }
@@ -345,9 +343,9 @@ impl<A: Allocator + Copy> PatchEdits<A> {
 fn finish_patch<A: Allocator + Copy>(
     root: &mut Value<A>,
     edits: &mut [PatchEdits<A>],
-    alloc: A,
-) -> Result<(), ValuePatchError> {
-    let mut pending = Vec::new_in(alloc);
+    storage: A,
+) -> Result<(), ValuePatchError> using alloc: Alloc<'_> {
+    let mut pending = LinearGuard::new(cap::Vec::<(&mut Value<A>, usize)>::new(), move |v| v.drop_with(alloc));
     pending.try_push((root, 0usize)).map_err(|r| ValuePatchError::Alloc(r.why))?;
     while let Some((value, id)) = pending.pop() {
         let edit = &mut edits[id];
@@ -364,7 +362,7 @@ fn finish_patch<A: Allocator + Copy>(
                     continue;
                 }
                 let len = edit.count(edit.root);
-                let mut ordered = Vec::try_with_capacity_in(len, alloc).map_err(ValuePatchError::Alloc)?;
+                let mut ordered = Vec::try_with_capacity_in(len, storage).map_err(ValuePatchError::Alloc)?;
                 for rank in 0..len {
                     let at = edit.select(rank).expect("live list rank");
                     ordered.push(core::mem::replace(&mut list[at], Value::Null));
@@ -391,8 +389,11 @@ pub fn apply_value_patch<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Value<A>, ValuePatchError> {
     let mut root = old.copy_in(alloc);
-    let mut edits = Vec::new_in(alloc);
-    edits.try_push(PatchEdits::new(alloc)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut edits = LinearGuard::new(cap::Vec::<PatchEdits<A>>::new(), move |v| v.drop_with(grant));
+    let entry = PatchEdits::new(alloc);
+    with alloc = grant { edits.try_push(entry) }.map_err(|r| ValuePatchError::Alloc(r.why))?;
 
     for (op_index, op) in ops.iter().enumerate() {
         let path = match op {
@@ -406,7 +407,8 @@ pub fn apply_value_patch<A: Allocator + Copy>(
                 ValuePatchOp::Add { value, .. } | ValuePatchOp::Replace { value, .. } => {
                     root = value.copy_in(alloc);
                     edits.clear();
-                    edits.push(PatchEdits::new(alloc));
+                    let entry = PatchEdits::new(alloc);
+                    with alloc = grant { edits.push(entry) };
                 }
                 ValuePatchOp::Remove { .. } => {
                     return Err(ValuePatchError::TargetNotFound { op_index });
@@ -420,14 +422,14 @@ pub fn apply_value_patch<A: Allocator + Copy>(
         };
 
         // Split pointer into parent segments and final target segment.
-        let mut segments: Vec<String<A>, A> = Vec::new_in(alloc);
+        let mut segments = LinearGuard::new(cap::Vec::<String<A>>::new(), move |v| v.drop_with(grant));
         for raw_seg in rest.split('/') {
             let Some(unesc) =
                 unescape_pointer_segment(raw_seg, alloc).map_err(ValuePatchError::Alloc)?
             else {
                 return Err(ValuePatchError::InvalidPointer { op_index });
             };
-            segments.try_push(unesc).map_err(|r| ValuePatchError::Alloc(r.why))?;
+            with alloc = grant { segments.try_push(unesc) }.map_err(|r| ValuePatchError::Alloc(r.why))?;
         }
         let Some(leaf) = segments.pop() else {
             return Err(ValuePatchError::InvalidPointer { op_index });
@@ -467,7 +469,8 @@ pub fn apply_value_patch<A: Allocator + Copy>(
                 }
             };
             if nested == next {
-                edits.try_push(PatchEdits::new(alloc)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+                let entry = PatchEdits::new(alloc);
+                with alloc = grant { edits.try_push(entry) }.map_err(|r| ValuePatchError::Alloc(r.why))?;
             }
             cursor = child;
             id = nested;
@@ -532,6 +535,7 @@ pub fn apply_value_patch<A: Allocator + Copy>(
         }
     }
 
-    finish_patch(&mut root, edits.as_mut_slice(), alloc)?;
+    let storage = alloc;
+    with alloc = grant { finish_patch(&mut root, edits.as_mut_slice(), storage) }?;
     Ok(root)
 }

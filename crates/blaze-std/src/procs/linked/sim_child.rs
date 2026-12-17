@@ -30,6 +30,7 @@ use super::{
     Exit, Waited,
     run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunError, RunFault, RunStep, RunWaited, whole_messages},
 };
+use crate::int::{Int, idx};
 use crate::{Stopped, procs::ProcId};
 
 /// The longest a piece of a message takes to arrive after the one before it.
@@ -233,7 +234,7 @@ impl SimChild<'_> {
                 if len > most {
                     return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
                 }
-                PREFIX + len as usize
+                PREFIX + idx(len)
             } else {
                 PREFIX
             };
@@ -242,7 +243,7 @@ impl SimChild<'_> {
             }
             let flying = self.in_flight();
             if flying > 0 {
-                let delay = Duration::from_micros(self.draw(MOST_DELAY.as_micros() as u64 + 1));
+                let delay = Duration::from_micros(self.draw(MOST_DELAY.as_micros().truncate_to::<u64>() + 1));
                 let at = self.now.saturating_add(delay);
                 if at > until {
                     self.now = self.now.max(until);
@@ -258,9 +259,9 @@ impl SimChild<'_> {
                     self.act(due);
                 }
                 let flying = self.in_flight();
-                let n = 1 + self.draw(flying as u64) as usize;
-                self.mix(n as u64);
-                self.mix(at.as_micros() as u64);
+                let n = 1 + self.draw(flying.widen_to::<u64>()).truncate_to::<usize>();
+                self.mix(n.widen_to::<u64>());
+                self.mix(at.as_micros().truncate_to::<u64>());
                 self.deliver(into, n);
                 continue;
             }
@@ -292,7 +293,7 @@ impl SimChild<'_> {
         }
         let mut at = 0;
         while let [a, b, c, d, ..] = &bytes[at..] {
-            at += PREFIX + u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            at += PREFIX + idx(u32::from_be_bytes([*a, *b, *c, *d]));
             self.answers = self.answers.saturating_add(1);
         }
         Ok(())

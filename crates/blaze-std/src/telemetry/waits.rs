@@ -57,7 +57,7 @@ impl<A: Allocator + Copy> Waits<A> {
     pub(super) fn new(keeps: bool, alloc: A) -> Result<Waits<A>, TelemetryError> {
         let most = if keeps { WAIT_DIST_ROWS } else { 0 };
         let rows = Vec::try_with_capacity_in(most, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the wait distributions", bytes: most.saturating_mul(size_of::<WaitDistRow>()) })?;
+            .map_err(|cause| TelemetryError::reservation::<WaitDistRow>("the wait distributions", cause))?;
         Ok(Waits { rows, other: WaitDistRow::empty("other") })
     }
 

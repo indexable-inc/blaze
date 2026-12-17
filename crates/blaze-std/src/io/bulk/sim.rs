@@ -7,6 +7,7 @@
 
 #![blaze::sans_io]
 
+use crate::int::Int;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Deref;
@@ -112,14 +113,14 @@ impl SimFile {
                     0 => 0,
                     1 => {
                         let len = pending.bytes.len();
-                        if len <= 1 { 0 } else { (rng.next_u64() as usize) % len }
+                        if len <= 1 { 0 } else { rng.next_u64().truncate_to::<usize>() % len }
                     }
                     _ => {
                         let sectors = pending.bytes.len() / SIM_SECTOR_BYTES;
                         if sectors == 0 {
                             0
                         } else {
-                            ((rng.next_u64() as usize) % sectors).saturating_mul(SIM_SECTOR_BYTES)
+                            (rng.next_u64().truncate_to::<usize>() % sectors).saturating_mul(SIM_SECTOR_BYTES)
                         }
                     }
                 };
@@ -398,7 +399,7 @@ impl SimBulkIo {
             return remaining;
         }
         let max_step = limit.min(remaining);
-        1 + ((self.rng.next_u64() as usize) % max_step)
+        1 + (self.rng.next_u64().truncate_to::<usize>() % max_step)
     }
 
     fn read_one(
@@ -542,7 +543,7 @@ impl SimBulkIo {
         if self.faults.shuffle_parallel_writes && count > 1 {
             let mut i = count.saturating_sub(1);
             while i > 0 {
-                let j = (self.rng.next_u64() as usize) % (i.saturating_add(1));
+                let j = self.rng.next_u64().truncate_to::<usize>() % i.saturating_add(1);
                 order.swap(i, j);
                 i = i.saturating_sub(1);
             }
@@ -619,7 +620,7 @@ impl SliceWriter for SimSliceWriter<'_> {
     ) -> Result<u64, BulkError> {
         let total = if self.io.plant == SimBulkPlant::SkipOverlapCheck {
             slices.iter().try_fold(0u64, |acc, s| {
-                acc.checked_add(s.bytes.len() as u64).ok_or(BulkError::InvalidArg {
+                acc.checked_add(s.bytes.len().widen_to::<u64>()).ok_or(BulkError::InvalidArg {
                     op: BulkOp::WriteFixed,
                     what: "total write length overflow",
                 })
@@ -652,7 +653,7 @@ impl SliceWriter for SimSliceWriter<'_> {
                 if end > slot.len() {
                     return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
                 }
-                sum = sum.saturating_add(slice.len as u64);
+                sum = sum.saturating_add(slice.len.widen_to::<u64>());
             }
             sum
         } else {

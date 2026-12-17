@@ -173,7 +173,7 @@ impl<'b, A: Allocator> Symbols<'b, A> {
 
     /// The name of function `index`.
     pub fn name(&self, index: u32) -> Option<&'b str> {
-        let f = self.funcs.get(index as usize)?;
+        let f = self.funcs.get(crate::int::idx(index))?;
         let Ok(start) = usize::try_from(f.name_at) else { return None };
         let Ok(len) = usize::try_from(f.name_len) else { return None };
         let end = start.checked_add(len)?;
@@ -273,7 +273,8 @@ fn elf<A: Allocator>(bytes: &[u8], funcs: &mut Vec<Func, A>) -> Result<(), Symbo
         return Err(SymbolsError::Short { what: "64-byte section header", at: 58 });
     }
     // Validate whole tables before adding field offsets to file-supplied bases.
-    if shoff > bytes.len() as u64 || shnum * 64 > bytes.len() as u64 - shoff {
+    let file_len = crate::int::Cast::<usize, u64>::widen(bytes.len());
+    if shoff > file_len || shnum * 64 > file_len - shoff {
         return Err(SymbolsError::Short { what: "section headers", at: shoff });
     }
     let mut table = None;
@@ -291,13 +292,13 @@ fn elf<A: Allocator>(bytes: &[u8], funcs: &mut Vec<Func, A>) -> Result<(), Symbo
     if link >= shnum {
         return Err(SymbolsError::Short { what: "string table section", at: header + 40 });
     }
-    if symoff > bytes.len() as u64 || symsize > bytes.len() as u64 - symoff {
+    if symoff > file_len || symsize > file_len - symoff {
         return Err(SymbolsError::Short { what: "symbol table", at: symoff });
     }
     let strings = shoff + link * 64;
     let stroff = u64_at(bytes, strings + 24, "string table offset")?;
     let strsize = u64_at(bytes, strings + 32, "string table size")?;
-    if stroff > bytes.len() as u64 || strsize > bytes.len() as u64 - stroff {
+    if stroff > file_len || strsize > file_len - stroff {
         return Err(SymbolsError::Short { what: "string table", at: stroff });
     }
     let str_end = stroff + strsize;

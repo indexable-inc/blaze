@@ -17,7 +17,8 @@
 use core::alloc::Allocator;
 
 use blaze_cbor::{array, boolean, null, text, uint};
-use blaze_meter::{Call, Cells, Waited};
+use blaze_meter::{Cells, Waited};
+use crate::int::Cast;
 use blaze_own::Vec;
 
 use super::{Brief, ChainReport, Dist, Report, SpanPath, SpanRow, TelemetryError, Then, WaitDistRow, sampler::Profile};
@@ -33,7 +34,7 @@ fn opt<B: Allocator>(out: &mut Vec<u8, B>, n: Option<u64>) {
 }
 
 fn uints<B: Allocator>(out: &mut Vec<u8, B>, ns: &[u64]) {
-    array(out, ns.len() as u64);
+    array(out, Cast::<usize, u64>::widen(ns.len()));
     for n in ns {
         uint(out, *n);
     }
@@ -41,11 +42,11 @@ fn uints<B: Allocator>(out: &mut Vec<u8, B>, ns: &[u64]) {
 
 pub(super) fn dist<B: Allocator>(out: &mut Vec<u8, B>, dist: &Dist) {
     let held = dist.buckets().iter().filter(|n| **n > 0).count();
-    array(out, held as u64);
+    array(out, Cast::<usize, u64>::widen(held));
     for (at, n) in dist.buckets().iter().enumerate() {
         if *n > 0 {
             array(out, 2);
-            uint(out, at as u64);
+            uint(out, Cast::<usize, u64>::widen(at));
             uint(out, *n);
         }
     }
@@ -79,7 +80,7 @@ fn waited<B: Allocator>(out: &mut Vec<u8, B>, waited: &Waited) {
         (None, _) | (Some(_), None) => core::cmp::Ordering::Equal,
     });
     array(out, 3);
-    array(out, held as u64);
+    array(out, Cast::<usize, u64>::widen(held));
     for row in rows.iter().flatten() {
         array(out, 4);
         text(out, row.on);
@@ -93,7 +94,7 @@ fn waited<B: Allocator>(out: &mut Vec<u8, B>, waited: &Waited) {
 
 fn path<B: Allocator>(out: &mut Vec<u8, B>, path: &SpanPath) {
     array(out, 2);
-    array(out, path.names().len() as u64);
+    array(out, Cast::<usize, u64>::widen(path.names().len()));
     for name in path.names() {
         text(out, name);
     }
@@ -126,7 +127,7 @@ fn chain<B: Allocator>(out: &mut Vec<u8, B>, chain: &ChainReport) {
     uint(out, u64::from(chain.len));
     uint(out, chain.partial.tasks_past);
     uint(out, chain.partial.waits_past);
-    array(out, links as u64);
+    array(out, Cast::<usize, u64>::widen(links));
     for link in chain.links.iter().flatten() {
         array(out, 5);
         uint(out, link.task);
@@ -178,7 +179,7 @@ impl<A: Allocator + Copy> Report<A> {
             }
             None => null(out),
         }
-        array(out, self.workers.len() as u64);
+        array(out, Cast::<usize, u64>::widen(self.workers.len()));
         for row in self.workers.iter() {
             let p = &row.pool;
             array(out, 10);
@@ -199,7 +200,7 @@ impl<A: Allocator + Copy> Report<A> {
             opt(out, p.lifetime());
             uint(out, row.open_spans);
             let samples = p.samples().count();
-            array(out, samples as u64);
+            array(out, Cast::<usize, u64>::widen(samples));
             for sample in p.samples() {
                 array(out, 3);
                 uint(out, sample.at_ns);
@@ -207,22 +208,21 @@ impl<A: Allocator + Copy> Report<A> {
                 opt(out, sample.idle.map(|idle| idle.code()));
             }
         }
-        array(out, Call::ALL.len() as u64);
-        for call in Call::ALL {
-            let row = &self.effects[call as usize];
+        array(out, Cast::<usize, u64>::widen(self.effects.len()));
+        for (row, distribution) in self.effects.iter().zip(&self.effect_dists) {
             array(out, 5);
             uint(out, row.count);
             uint(out, row.bytes);
             uint(out, row.ns);
             uint(out, row.most_ns);
-            dist(out, &self.effect_dists[call as usize]);
+            dist(out, distribution);
         }
-        array(out, self.spans.len() as u64);
+        array(out, Cast::<usize, u64>::widen(self.spans.len()));
         for row in self.spans.iter() {
             span(out, row);
         }
         span(out, &self.other_span);
-        array(out, self.waits.len() as u64);
+        array(out, Cast::<usize, u64>::widen(self.waits.len()));
         for row in self.waits.iter() {
             wait(out, row);
         }
@@ -232,7 +232,7 @@ impl<A: Allocator + Copy> Report<A> {
             None => null(out),
         }
         // The sites, then the `other` row last.
-        array(out, self.sites.len() as u64 + 1);
+        array(out, Cast::<usize, u64>::widen(self.sites.len()) + 1);
         for row in self.sites.iter().chain(core::iter::once(&self.other_site)) {
             array(out, 4);
             text(out, row.site);
