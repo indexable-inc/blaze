@@ -233,7 +233,10 @@ unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *con
                     if i > 0 {
                         out.str(",");
                     }
-                    write_recipe_value(elem, ptr.add(i * stride), out);
+                    match i.checked_mul(stride) {
+                        Some(offset) => write_recipe_value(elem, ptr.add(offset), out),
+                        None => _ = out.str("null"),
+                    }
                 }
                 out.str("]");
             }
@@ -301,10 +304,9 @@ unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *con
                         if i > 0 {
                             out.str(",");
                         }
-                        if !base.is_null() {
-                            write_recipe_value(elem, base.add(i * stride), out);
-                        } else {
-                            out.str("null");
+                        match (!base.is_null()).then(|| i.checked_mul(stride)).flatten() {
+                            Some(offset) => write_recipe_value(elem, base.add(offset), out),
+                            None => _ = out.str("null"),
                         }
                     }
                     out.str("]");
@@ -432,7 +434,8 @@ unsafe fn patch_recipe_value(
                 }
                 let stride = elem.size();
                 for (i, item) in items.iter().enumerate() {
-                    if !patch_recipe_value(elem, dst.map(|p| p.add(i * stride)), item) {
+                    let Some(offset) = i.checked_mul(stride) else { return false };
+                    if !patch_recipe_value(elem, dst.map(|p| p.add(offset)), item) {
                         return false;
                     }
                 }
@@ -536,6 +539,7 @@ unsafe fn write_numeric_member(
     member_path: &str,
     value: f32,
 ) -> Result<(), MemberError> {
+    let root_size = recipe.size();
     let mut offset = 0usize;
     for seg in member_path.split('.') {
         if seg.is_empty() {
@@ -550,11 +554,18 @@ unsafe fn write_numeric_member(
         offset = offset.checked_add(f.offset).ok_or(MemberError::NoMember)?;
         recipe = f.ty;
     }
-    let Recipe::Prim { kind, .. } = recipe else {
+    let Recipe::Prim { kind, size, .. } = recipe else {
         return Err(MemberError::NotANumber);
     };
-    if matches!(kind, Prim::Bool | Prim::Ptr | Prim::Str) {
-        return Err(MemberError::NotANumber);
+    let expected_size = match kind {
+        Prim::U8 | Prim::I8 => 1,
+        Prim::U16 | Prim::I16 => 2,
+        Prim::U32 | Prim::I32 | Prim::F32 => 4,
+        Prim::U64 | Prim::I64 | Prim::F64 => 8,
+        Prim::Bool | Prim::Ptr | Prim::Str => return Err(MemberError::NotANumber),
+    };
+    if *size != expected_size || !offset.checked_add(expected_size).is_some_and(|end| end <= root_size) {
+        return Err(MemberError::NoData);
     }
     let base = ensure();
     if base.is_null() {
@@ -581,45 +592,55 @@ unsafe fn write_numeric_member(
     }
 }
 
-#[cfg(feature = "json")]
-fn split_query_terms(expr: &str) -> Vec<&str> {
+#[cfg(any(feature = "json", test))]
+fn split_query_terms(expr: &str) -> Option<Vec<&str>> {
     let mut terms = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
     for (i, b) in expr.bytes().enumerate() {
         match b {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
+            b'(' => {
+                if depth >= 1 {
+                    return None;
+                }
+                depth += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
             b',' if depth == 0 => {
-                let Some(term) = expr.get(start..i) else { return Vec::new() };
+                let term = expr.get(start..i)?;
                 let s = term.trim();
                 if !s.is_empty() {
                     terms.push(s);
                 }
-                start = i + 1;
+                start = i.checked_add(1)?;
             }
             _ => {}
         }
     }
-    let Some(rest) = expr.get(start..) else { return Vec::new() };
+    if depth != 0 {
+        return None;
+    }
+    let rest = expr.get(start..)?;
     let tail = rest.trim();
     if !tail.is_empty() {
         terms.push(tail);
     }
-    terms
+    Some(terms)
 }
 
-#[cfg(feature = "json")]
-fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
+#[cfg(any(feature = "json", test))]
+fn resolve_query_atom(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
     if t == "*" {
         return Some(ResolvedId::Entity(core.ecs().wildcard()));
-    }
-    if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        let (rel_s, tgt_s) = inner.split_once(',')?;
-        let rel = resolve_query_token(core, rel_s)?.as_entity()?;
-        let tgt = resolve_query_token(core, tgt_s)?.as_entity()?;
-        return Some(ResolvedId::Pair(rel, tgt));
     }
     if let Some(&idx) = core.comps_by_name.get(t) {
         let c = core.comps.get(idx)?;
@@ -627,6 +648,18 @@ fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     }
     let ent = core.lookup_path(t)?;
     Some(core.resolve_entity_id(ent))
+}
+
+#[cfg(any(feature = "json", test))]
+fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
+    let t = token.trim();
+    if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let (rel_s, tgt_s) = inner.split_once(',')?;
+        let rel = resolve_query_atom(core, rel_s)?.as_entity()?;
+        let tgt = resolve_query_atom(core, tgt_s)?.as_entity()?;
+        return Some(ResolvedId::Pair(rel, tgt));
+    }
+    resolve_query_atom(core, t)
 }
 
 impl WorldRef<'_> {
@@ -662,7 +695,12 @@ impl WorldRef<'_> {
             let cid = entry.cid;
             let comp_entity = entry.entity;
             let alloc = core_mut.alloc;
-            let ensure = || ensure_fn(core_mut.ecs_mut(), ent, alloc);
+            let ensure = || {
+                if !core_mut.is_alive(ent) {
+                    return core::ptr::null_mut();
+                }
+                ensure_fn(core_mut.ecs_mut(), ent, alloc)
+            };
             // SAFETY: the proven registration supplies both recipe and getter.
             // The core guard and component borrow check exclude other access.
             unsafe { write_numeric_member(recipe, ensure, member_path, value)? };
@@ -753,7 +791,9 @@ impl WorldRef<'_> {
             return Err(ReflectError::NulInQuery { expr });
         }
         let core = self.core.borrow();
-        let raw_terms = split_query_terms(expr);
+        let Some(raw_terms) = split_query_terms(expr) else {
+            return Err(ReflectError::Query { expr });
+        };
         if raw_terms.is_empty() {
             return Err(ReflectError::Query { expr });
         }
@@ -1001,5 +1041,52 @@ mod tests {
         assert_eq!(cue(-129.0, i8::MIN, i8::MAX), i8::MIN);
         assert_eq!(cue(f32::MAX, u64::MIN, u64::MAX), u64::MAX);
         assert_eq!(cue(-1.0, u8::MIN, u8::MAX), 0);
+    }
+
+    #[test]
+    fn query_parser_rejects_unbalanced_and_deeply_nested_pairs_without_recursion() {
+        assert_eq!(split_query_terms("(ChildOf, Parent), Foo"), Some(vec!["(ChildOf, Parent)", "Foo"]));
+        assert_eq!(split_query_terms("(ChildOf, Parent"), None);
+        assert_eq!(split_query_terms("Foo, )Bar"), None);
+        assert_eq!(split_query_terms("(*, (*, *))"), None);
+
+        let world = crate::World::init_host();
+        let core = world.world_ref().core.borrow();
+        assert!(matches!(resolve_query_token(&core, "(*, *)"), Some(ResolvedId::Pair(_, _))));
+
+        let mut deep = String::new();
+        for _ in 0..20_000 {
+            deep.push_str("(*,");
+        }
+        deep.push('*');
+        for _ in 0..20_000 {
+            deep.push(')');
+        }
+        assert_eq!(resolve_query_token(&core, &deep), None);
+    }
+
+    #[test]
+    fn write_numeric_member_refuses_out_of_bounds_recipe_offset() {
+        static F32_PRIM: Recipe = Recipe::Prim { name: "f32", kind: Prim::F32, size: 4, align: 4 };
+        static OOB_FIELDS: [hyperion_layout::layout::Field; 1] = [
+            hyperion_layout::layout::Field { name: "x", offset: 8, ty: &F32_PRIM },
+        ];
+        static OOB_STRUCT: Recipe = Recipe::Struct { fields: &OOB_FIELDS, size: 4, align: 4 };
+
+        let mut called = false;
+        // SAFETY: `ensure` returns null and is never reached because bounds validation rejects the recipe first.
+        let result = unsafe {
+            write_numeric_member(
+                &OOB_STRUCT,
+                || {
+                    called = true;
+                    core::ptr::null_mut()
+                },
+                "x",
+                1.0,
+            )
+        };
+        assert_eq!(result, Err(MemberError::NoData));
+        assert!(!called);
     }
 }

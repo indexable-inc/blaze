@@ -121,12 +121,16 @@ pub fn decode<T: FromValue<A>, A: Allocator + Copy>(bytes: &[u8], alloc: A) -> R
     Cursor::root(&value, alloc).get::<T>().map_err(Error::Shape)
 }
 
+/// Limits for decoding one harness CBOR item: bounded by [`crate::frame::MAX_FRAME`] bytes and
+/// [`Limits::SHIPPED`]'s nesting and value caps.
+pub const LIMITS: Limits = Limits { most_bytes: crate::frame::MAX_FRAME, ..Limits::SHIPPED };
+
 /// One whole CBOR item as a [`Value`] in `alloc`: what [`decode`] reads before the type does.
 ///
 /// # Errors
 /// Bytes that are not one well-formed deterministic item.
 pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Value<A>, Error<A>> {
-    blaze_cbor::read_in(bytes, Limits::SHIPPED, alloc).map_err(Error::Cbor)
+    blaze_cbor::read_in(bytes, LIMITS, alloc).map_err(Error::Cbor)
 }
 
 /// dCBOR's numeric reduction: a float with an integral value a 64-bit integer holds is that integer (`-0.0` is `0`).
@@ -206,5 +210,46 @@ mod tests {
         assert_eq!(encode(&Value::Map(m), a).as_slice(), [0xa1, 0x62, b'-', b'0', 0x00]);
         assert!(decode::<u64, _>(&[0x01, 0x02], a).is_err(), "trailing bytes are refused");
         assert!(decode::<u64, _>(&[0x18, 0x01], a).is_err(), "a head not in its shortest form is refused");
+    }
+
+    #[test]
+    fn malformed_deep_and_corrupt_cbor_is_refused_without_over_allocating() {
+        use blaze_own::testing::{Counting, FailAt};
+
+        // Nesting past LIMITS.most_depth is refused without stack overflow.
+        let mut deep = crate::OwnedVec::new_in(TestHeap);
+        for _ in 0..=LIMITS.most_depth {
+            deep.push(0x81); // array(1)
+        }
+        deep.push(0x00);
+        assert!(matches!(read(deep.as_slice(), TestHeap), Err(Error::Cbor(e)) if e.why == blaze_cbor::why::TOO_DEEP));
+
+        // Untrusted huge length prefixes are refused before allocating.
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::at(&counting, 0);
+        assert!(matches!(
+            read(&[0x9a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::ARRAY_PAST_INPUT
+        ));
+        assert!(matches!(
+            read(&[0x5a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::BYTES_PAST_INPUT
+        ));
+        assert!(matches!(
+            read(&[0x7a, 0xff, 0xff, 0xff, 0xff], &failing),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::TEXT_PAST_INPUT
+        ));
+        assert_eq!(failing.seen(), 0);
+        counting.assert_empty();
+
+        // Invalid UTF-8 and indefinite lengths are refused.
+        assert!(matches!(
+            read(&[0x62, 0xff, 0xfe], TestHeap),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::NOT_UTF8
+        ));
+        assert!(matches!(
+            read(&[0x9f, 0xff], TestHeap),
+            Err(Error::Cbor(e)) if e.why == blaze_cbor::why::INDEFINITE
+        ));
     }
 }

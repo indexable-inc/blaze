@@ -13,11 +13,11 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Sender, channel};
 
-use blaze_own::Arc;
+use blaze_own::{AllocFailure, Arc, Vec as OwnVec};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::{KernelDown, KernelUp, SOCK};
 use harness_proto::frame::FrameError;
-use harness_proto::{OwnedVec, SCHEMA, cbor, frame};
+use harness_proto::{SCHEMA, cbor, frame};
 
 use crate::cdp_ids::ClientId;
 use crate::extensions::Lossy;
@@ -183,7 +183,7 @@ fn accept_loop(listener: &UnixListener, poster: &Poster, alloc: Al) {
             Ok((stream, _)) => {
                 errors = 0;
                 let conn = next;
-                next += 1;
+                next = next.wrapping_add(1);
                 if let Err(e) = start(conn, stream, poster, alloc) {
                     eprintln!("harness-browser: {}", blaze_text::Shown(&e));
                 }
@@ -333,7 +333,7 @@ fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<()
     let poster = poster.clone();
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.read"))
-        .spawn(move || read_loop(conn, Frames { stream, buf: OwnedVec::new_in(alloc), start: 0 }, &tx, &poster, alloc))
+        .spawn(move || read_loop(conn, Frames { stream, buf: OwnVec::new_in(alloc), start: 0 }, &tx, &poster, alloc))
         .map(drop)
         .map_err(|error| KernelError::Spawn { what: "its reader thread", conn, error })
 }
@@ -343,32 +343,67 @@ struct Frames {
     stream: UnixStream,
     /// Bytes read and not yet taken as a frame; bounded by `frame::MAX_FRAME` plus one chunk (`split` refuses a longer
     /// header).
-    buf: OwnedVec<u8, Al>,
+    buf: OwnVec<u8, Al>,
     start: usize,
+}
+
+/// Validate a frame header as soon as `frame::HEAD` bytes arrive, rejecting non-CBOR types and oversized
+/// lengths before buffering up to `frame::MAX_FRAME` bytes.
+fn peek_cbor_frame(buf: &[u8], conn: u64) -> Result<Option<(&[u8], usize)>, KernelError> {
+    let Some(header) = buf.get(..frame::HEAD) else { return Ok(None) };
+    let mut h = [0u8; frame::HEAD];
+    h.copy_from_slice(header);
+    let (t, len) = frame::check(&h).map_err(|error| KernelError::Frame { conn, error })?;
+    if t != frame::T_CBOR {
+        return Err(KernelError::Type { conn, t });
+    }
+    let total = frame::HEAD.checked_add(len).ok_or(KernelError::Frame { conn, error: FrameError::TooLong { len } })?;
+    Ok(buf.get(frame::HEAD..total).map(|payload| (payload, total)))
+}
+
+/// Compact consumed prefix bytes, releasing oversized backing buffers even when small pipelined
+/// residual bytes remain so a single large frame cannot pin a 64 MiB allocation forever.
+fn compact_buf<A: core::alloc::Allocator>(buf: &mut OwnVec<u8, A>, start: &mut usize, alloc: A) -> Result<(), AllocFailure> {
+    if *start == 0 {
+        return Ok(());
+    }
+    let remaining = buf.len().saturating_sub(*start);
+    if buf.capacity() > READ_CHUNK * 4 && remaining <= READ_CHUNK {
+        let fresh = if remaining == 0 {
+            OwnVec::new_in(alloc)
+        } else {
+            let mut v = OwnVec::try_with_capacity_in(remaining, alloc)?;
+            if let Some(tail) = buf.as_slice().get(*start..) {
+                v.try_extend_from_slice(tail)?;
+            }
+            v
+        };
+        *buf = fresh;
+    } else {
+        buf.as_mut_slice().copy_within(*start.., 0);
+        buf.truncate(remaining);
+    }
+    *start = 0;
+    Ok(())
 }
 
 impl Frames {
     /// The next message, or `None` when the connection closed between frames.
     fn next(&mut self, conn: u64, alloc: Al) -> Result<Option<KernelUp<Al>>, KernelError> {
         let mut chunk = [0u8; READ_CHUNK];
-        // Bounded: each pass reads at least one byte or ends, and `split` refuses a frame past MAX_FRAME.
+        // Bounded: each pass reads at least one byte or ends, and `peek_cbor_frame` refuses non-CBOR or oversized headers immediately.
         loop {
-            let rest = self.buf.get(self.start..).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
-            if let Some((t, payload, used)) = frame::split(rest).map_err(|error| KernelError::Frame { conn, error })? {
-                if t != frame::T_CBOR {
-                    return Err(KernelError::Type { conn, t });
-                }
+            let rest = self.buf.as_slice().get(self.start..).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
+            if let Some((payload, used)) = peek_cbor_frame(rest, conn)? {
                 let msg = cbor::decode::<KernelUp<Al>, Al>(payload, alloc).map_err(|error| KernelError::Decode { conn, error });
-                self.start += used;
+                self.start = self.start.checked_add(used).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
                 return msg.map(Some);
             }
-            // Compact once per read, not once per message in a batch of small frames.
-            if self.start != 0 {
-                let remaining = rest.len();
-                self.buf.as_mut_slice().copy_within(self.start.., 0);
-                self.buf.truncate(remaining);
-                self.start = 0;
-            }
+            // Compact once per read, and release oversized backing buffers when residual bytes fit a chunk.
+            compact_buf(&mut self.buf, &mut self.start, alloc).map_err(|error| KernelError::Frame {
+                conn,
+                error: FrameError::Allocation(error),
+            })?;
             // Waits for: the peer's next bytes.
             let n = match self.stream.read(&mut chunk) {
                 Ok(n) => n,
@@ -385,6 +420,64 @@ impl Frames {
             })?;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn peek_cbor_frame_rejects_wrong_type_and_oversized_on_header_alone() {
+    // T_DATA and T_EVENT with a 64 MiB length prefix must be rejected from the 5-byte header alone,
+    // without waiting to buffer 64 MiB.
+    let data_64m = frame::head(frame::T_DATA, frame::MAX_FRAME);
+    assert!(matches!(peek_cbor_frame(&data_64m, 7), Err(KernelError::Type { conn: 7, t: frame::T_DATA })));
+    let event_64m = frame::head(frame::T_EVENT, frame::MAX_FRAME);
+    assert!(matches!(peek_cbor_frame(&event_64m, 7), Err(KernelError::Type { conn: 7, t: frame::T_EVENT })));
+
+    // Oversized T_CBOR rejected on 5 bytes.
+    let too_big = frame::head(frame::T_CBOR, frame::MAX_FRAME + 1);
+    assert!(matches!(peek_cbor_frame(&too_big, 7), Err(KernelError::Frame { conn: 7, error: FrameError::TooLong { .. } })));
+
+    // Partial header or partial valid CBOR waits for more bytes.
+    let partial_cbor = frame::head(frame::T_CBOR, 10);
+    let [pt, pa, pb, pc, _] = partial_cbor;
+    assert!(matches!(peek_cbor_frame(&[pt, pa, pb, pc], 7), Ok(None)));
+    assert!(matches!(peek_cbor_frame(&partial_cbor, 7), Ok(None)));
+
+    // Complete valid CBOR frame splits cleanly.
+    let [ft, fa, fb, fc, fd] = frame::head(frame::T_CBOR, 3);
+    let full = [ft, fa, fb, fc, fd, b'a', b'b', b'c'];
+    assert!(matches!(peek_cbor_frame(&full, 7), Ok(Some((b"abc", 8)))));
+}
+
+#[cfg(test)]
+#[test]
+fn compact_buf_releases_oversized_buffer_with_pipelined_residual() -> Result<(), AllocFailure> {
+    use blaze_own::testing::TestHeap;
+    let fill = [b'x'; 4096];
+    let fill_len = READ_CHUNK * 5;
+    let mut buf = OwnVec::try_with_capacity_in(READ_CHUNK * 8, TestHeap)?;
+    for _ in 0..(fill_len / fill.len()) {
+        buf.try_extend_from_slice(&fill)?;
+    }
+    let residual = b"next-frame";
+    buf.try_extend_from_slice(residual)?;
+    assert!(buf.capacity() > READ_CHUNK * 4);
+    let mut start = fill_len;
+    compact_buf(&mut buf, &mut start, TestHeap)?;
+    assert_eq!(start, 0);
+    assert_eq!(buf.as_slice(), residual);
+    assert!(buf.capacity() <= READ_CHUNK);
+
+    // Also releases completely drained oversized buffer to capacity 0.
+    let mut drained = OwnVec::try_with_capacity_in(READ_CHUNK * 8, TestHeap)?;
+    for _ in 0..(fill_len / fill.len()) {
+        drained.try_extend_from_slice(&fill)?;
+    }
+    let mut drained_start = fill_len;
+    compact_buf(&mut drained, &mut drained_start, TestHeap)?;
+    assert_eq!(drained_start, 0);
+    assert!(drained.is_empty());
+    assert_eq!(drained.capacity(), 0);
+    Ok(())
 }
 
 fn kind(msg: &KernelUp<Al>) -> &'static str {

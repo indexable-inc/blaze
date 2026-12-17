@@ -276,3 +276,96 @@ fn roots_name_each_home_and_refuse_no_home() {
     let none = RootVars { home: None, claude_config_dir: None, codex_home: None, harness_home: None };
     assert!(matches!(Roots::new(none, H), Err(RootsError::NoHome)));
 }
+
+#[test]
+fn codex_multibyte_utf8_stem_fallback_slices_on_char_boundary() {
+    let mid = Source {
+        path: s("/codex/日本語aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl"),
+        provider: Provider::Codex,
+        modified_ms: 1,
+        len: 0,
+        harness_id: None,
+    };
+    let parsed = expect_ok(parse(&mid, b"", H));
+    assert_eq!(parsed.session.chat_id.as_str(), "語aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    let prefixed = Source {
+        path: s("/codex/日本語-11111111-2222-3333-4444-555555555555.jsonl"),
+        provider: Provider::Codex,
+        modified_ms: 1,
+        len: 0,
+        harness_id: None,
+    };
+    let parsed = expect_ok(parse(&prefixed, b"", H));
+    assert_eq!(parsed.session.chat_id.as_str(), "11111111-2222-3333-4444-555555555555");
+}
+
+#[test]
+fn long_title_truncation_leaves_no_trailing_space() {
+    let row = text_in(H, |o| {
+        o.str(r#"{"type":"user","sessionId":"s1","message":{"content":""#);
+        for _ in 0..199 {
+            o.byte(b'a');
+        }
+        o.str(r#" tail"}}"#).byte(b'\n')
+    });
+    let parsed = expect_ok(parse(&source(Provider::Claude), row.as_bytes(), H));
+    assert_eq!(parsed.session.title.len(), 199);
+    assert!(!parsed.session.title.ends_with(' '));
+}
+
+#[test]
+fn truncated_harness_frame_claiming_max_size_does_not_preallocate() {
+    use blaze_own::testing::{TestArena, TestArenaOpts};
+    use harness_proto::frame::{MAX_FRAME, T_EVENT, head};
+    let mut raw = bytes(MAGIC);
+    raw.extend_from_slice(&head(T_EVENT, MAX_FRAME));
+    let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+    let src = Source {
+        path: String::from_str_in("/harness/objects/s9/chat", &arena),
+        provider: Provider::Harness,
+        modified_ms: 1,
+        len: 0,
+        harness_id: Some(9),
+    };
+    let parsed = expect_ok(read_harness(&src, &mut std::io::Cursor::new(raw.as_slice()), &arena));
+    assert!(parsed.events.is_empty());
+    assert!(arena.used() < (64 << 10));
+}
+
+#[test]
+fn read_rejects_symlinks_and_parent_traversal() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!("harness-chat-lib-src-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    expect_ok(std::fs::create_dir_all(&dir.0));
+    let real = dir.0.join("chat.jsonl");
+    let row = br#"{"type":"user","sessionId":"s1","message":{"content":"hello"}}"#;
+    expect_ok(std::fs::write(&real, row));
+
+    #[cfg(unix)]
+    {
+        let link = dir.0.join("link.jsonl");
+        expect_ok(std::os::unix::fs::symlink(&real, &link));
+        let link_str = expect_ok(link.to_str().ok_or("non-utf8 path"));
+        let link_src = Source { path: s(link_str), provider: Provider::Claude, modified_ms: 1, len: 0, harness_id: None };
+        let err = expect_err(read(&link_src, H));
+        assert!(matches!(err.why, SourceWhy::Open(Os::Errno(Errno::Loop))));
+    }
+
+    let real_str = expect_ok(real.to_str().ok_or("non-utf8 path"));
+    let dir_str = expect_ok(dir.0.to_str().ok_or("non-utf8 path"));
+    let traversal = text_in(H, |o| o.str(dir_str).str("/sub/../chat.jsonl"));
+    let trav_src = Source { path: traversal, provider: Provider::Claude, modified_ms: 1, len: 0, harness_id: None };
+    let err = expect_err(read(&trav_src, H));
+    assert!(matches!(err.why, SourceWhy::Open(Os::Errno(Errno::Inval))));
+
+    let ok_src = Source { path: s(real_str), provider: Provider::Claude, modified_ms: 1, len: 0, harness_id: None };
+    let parsed = expect_ok(read(&ok_src, H));
+    assert_eq!(parsed.session.chat_id.as_str(), "s1");
+}

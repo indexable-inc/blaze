@@ -15,6 +15,7 @@ use crate::host::{self, Al, Text};
 enum ExtensionDir<'d> {
     NotUtf8(Lossy<'d>),
     Comma(&'d str),
+    Control(&'d str),
 }
 
 impl Show for ExtensionDir<'_> {
@@ -22,8 +23,20 @@ impl Show for ExtensionDir<'_> {
         match self {
             Self::NotUtf8(d) => out.str("the unpacked extension directory ").show(d).str(" is not UTF-8"),
             Self::Comma(d) => out.str("the unpacked extension directory ").str(d).str(" has a comma, which --load-extension cannot carry"),
+            Self::Control(d) => out.str("the unpacked extension directory ").escaped(d).str(" has a control byte, which --load-extension cannot carry"),
         };
     }
+}
+
+fn validate_extension_dir(d: &[u8]) -> Result<&str, ExtensionDir<'_>> {
+    let Ok(s) = core::str::from_utf8(d) else { return Err(ExtensionDir::NotUtf8(Lossy(d))) };
+    if s.contains(',') {
+        return Err(ExtensionDir::Comma(s));
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ExtensionDir::Control(s));
+    }
+    Ok(s)
 }
 
 /// The browser process cannot go on: say why on stdout (the daemon reads it) and stderr, and exit 1.
@@ -107,11 +120,10 @@ wrap_app! {
                 if !dirs.is_empty() {
                     let mut list = Text::new_in(alloc);
                     for d in dirs.iter() {
-                        let d = d.as_slice();
-                        let Ok(s) = core::str::from_utf8(d) else { failed(&ExtensionDir::NotUtf8(Lossy(d))) };
-                        if s.contains(',') {
-                            failed(&ExtensionDir::Comma(s));
-                        }
+                        let s = match validate_extension_dir(d.as_slice()) {
+                            Ok(s) => s,
+                            Err(e) => failed(&e),
+                        };
                         if !list.is_empty() {
                             list.push_str(",");
                         }
@@ -391,16 +403,18 @@ wrap_display_handler! {
                 if frame.is_some_and(|f| f.is_main() == 0) {
                     return;
                 }
-                // The bindings hand CEF's string over as a std String; it is copied into the host's allocator.
+                // The bindings hand CEF's string over as a std String; bound and copy into the host's allocator.
                 let url = url.map(ToString::to_string).unwrap_or_default();
-                host::info_changed(self.view, |i, alloc| i.url = Text::from_str_in(&url, alloc));
+                let url = host::truncate_utf8(&url, host::MAX_OPEN_BYTES);
+                host::info_changed(self.view, |i, alloc| i.url = Text::from_str_in(url, alloc));
             })
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             crate::callback((), || {
                 let title = title.map(ToString::to_string).unwrap_or_default();
-                host::info_changed(self.view, |i, alloc| i.title = Text::from_str_in(&title, alloc));
+                let title = host::truncate_utf8(&title, host::MAX_TITLE_BYTES);
+                host::info_changed(self.view, |i, alloc| i.title = Text::from_str_in(title, alloc));
             })
         }
 
@@ -639,4 +653,19 @@ wrap_window_delegate! {
 
 pub fn manage_window(view: BrowserView) -> WindowDelegate {
     ManageWindow::new(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_extension_dir_refuses_non_utf8_comma_and_control_bytes() {
+        assert!(matches!(validate_extension_dir(b"/d/extensions/ok"), Ok("/d/extensions/ok")));
+        assert!(matches!(validate_extension_dir(&[0xff, 0xfe]), Err(ExtensionDir::NotUtf8(_))));
+        assert!(matches!(validate_extension_dir(b"/d/extensions/a,b"), Err(ExtensionDir::Comma(_))));
+        assert!(matches!(validate_extension_dir(b"/d/extensions/a\0b"), Err(ExtensionDir::Control(_))));
+        assert!(matches!(validate_extension_dir(b"/d/extensions/a\nb"), Err(ExtensionDir::Control(_))));
+        assert!(matches!(validate_extension_dir(b"/d/extensions/a\rb"), Err(ExtensionDir::Control(_))));
+    }
 }

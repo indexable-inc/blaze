@@ -20,6 +20,8 @@ pub struct Open {
 
 /// What CEF refused, naming the url.
 pub enum ManageError<'u> {
+    InvalidUrl,
+    UrlTooLong { len: usize },
     NoPage { url: &'u str },
     ViewRefused { url: &'u str },
     WindowRefused { url: &'u str },
@@ -29,12 +31,29 @@ pub enum ManageError<'u> {
 impl Show for ManageError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            Self::InvalidUrl => out.str("the manage window URL is empty or contains a NUL byte"),
+            Self::UrlTooLong { len } => out
+                .str("the manage window URL (")
+                .int(*len)
+                .str(" bytes) exceeds ")
+                .int(host::MAX_OPEN_BYTES)
+                .str(" bytes"),
             Self::NoPage { url } => out.str("the manage window has no page to load ").str(url).str(" in"),
             Self::ViewRefused { url } => out.str("CEF refused the manage window's browser view at ").str(url),
             Self::WindowRefused { url } => out.str("CEF refused the manage window at ").str(url),
             Self::NotRunning => out.str("the manage window: the host is not running"),
         };
     }
+}
+
+fn validate_url(url: &str) -> Result<(), ManageError<'_>> {
+    if url.is_empty() || url.contains('\0') {
+        return Err(ManageError::InvalidUrl);
+    }
+    if url.len() > host::MAX_OPEN_BYTES {
+        return Err(ManageError::UrlTooLong { len: url.len() });
+    }
+    Ok(())
 }
 
 /// The open window's references, taken out of the host (CEF `clone` takes a reference).
@@ -48,6 +67,7 @@ fn current() -> Option<(Window, BrowserView)> {
 /// CEF refused the browser view or the window, naming the url.
 pub fn open(url: Option<&str>) -> Result<(), ManageError<'_>> {
     let url = url.unwrap_or(DEFAULT_URL);
+    validate_url(url)?;
     if let Some((window, view)) = current() {
         let frame = view.browser().and_then(|b| b.main_frame()).ok_or(ManageError::NoPage { url })?;
         frame.load_url(Some(&CefString::from(url)));
@@ -76,5 +96,19 @@ pub fn destroyed() {
 pub fn close() {
     if let Some((window, _)) = current() {
         window.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_url_refuses_empty_nul_and_oversized() {
+        assert!(validate_url(DEFAULT_URL).is_ok());
+        assert!(matches!(validate_url(""), Err(ManageError::InvalidUrl)));
+        assert!(matches!(validate_url("chrome://extensions\0"), Err(ManageError::InvalidUrl)));
+        let big = "a".repeat(host::MAX_OPEN_BYTES + 1);
+        assert!(matches!(validate_url(&big), Err(ManageError::UrlTooLong { len }) if len == host::MAX_OPEN_BYTES + 1));
     }
 }

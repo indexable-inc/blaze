@@ -26,6 +26,24 @@ pub fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
     String::from_str_in(s, alloc)
 }
 
+/// Copy protocol text into `alloc`, returning an allocation failure instead of panicking.
+pub(crate) fn try_text<A: Allocator>(s: &str, alloc: A) -> Result<String<A>, blaze_own::AllocFailure> {
+    String::try_from_str_in(s, alloc)
+}
+
+/// An allocation-free [`ShapeError`] for out-of-memory decode failures.
+///
+/// Unlike [`Cursor::invalid`] or [`Cursor::error`], both `path` and `note` are empty
+/// (`String::new_in` performs zero allocations), so persistent allocator exhaustion
+/// returns a typed error instead of panicking while formatting the diagnostic.
+pub(crate) fn alloc_error<A: Allocator + Clone>(alloc: A, ty: &'static str) -> ShapeError<A> {
+    ShapeError {
+        path: String::new_in(alloc.clone()),
+        shape: Shape::Invalid { ty },
+        note: String::new_in(alloc),
+    }
+}
+
 /// Copy optional protocol text into `alloc`.
 #[must_use]
 pub fn opt_text<A: Allocator>(s: Option<&str>, alloc: A) -> Option<String<A>> {
@@ -107,9 +125,12 @@ impl<A: Allocator + Clone> Out<A> {
     }
 
     /// Every entry of `m` beside the fields (serde's `flatten` of an open record).
+    /// Never overwrite envelope tags or fields already written on this message.
     pub(crate) fn entries<B: Allocator>(&mut self, m: &Map<B>) -> &mut Self {
         for (key, value) in m.iter() {
-            self.map.insert(text(key, self.alloc.clone()), value.copy_in(self.alloc.clone()));
+            if !self.map.contains_key(key) {
+                self.map.insert(text(key, self.alloc.clone()), value.copy_in(self.alloc.clone()));
+            }
         }
         self
     }

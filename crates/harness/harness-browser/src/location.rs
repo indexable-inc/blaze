@@ -79,6 +79,7 @@ enum Refusal {
     NilObject { name: &'static str },
     NotRunning,
     AtCapacity,
+    DuplicateRequest,
     Spawn(std::io::Error),
     ServicesOff,
     Restricted,
@@ -98,6 +99,7 @@ impl Show for Refusal {
             Self::DelegateTaken => out.str("the Objective-C class HarnessBrowserLocationDelegate is already registered"),
             Self::NotRunning => out.str("the host is not running"),
             Self::AtCapacity => out.str("64 location timers are already outstanding"),
+            Self::DuplicateRequest => out.str("a location request with this request ID is already waiting"),
             Self::Spawn(e) => out.str("spawning the thread that bounds the wait: ").put_display(e),
             Self::ServicesOff => out.str("Location Services is off for this Mac: turn it on in ").str(SETTINGS),
             Self::Restricted => out
@@ -195,11 +197,15 @@ pub fn request(conn: u64, req: u64) {
             refuse(h, conn, req, &Refusal::NotRunning);
             return None;
         };
+        if l.waiting.iter().any(|w| *w == (conn, req)) {
+            refuse(h, conn, req, &Refusal::DuplicateRequest);
+            return None;
+        }
         if l.timers >= 64 {
             refuse(h, conn, req, &Refusal::AtCapacity);
             return None;
         }
-        l.timers += 1;
+        l.timers = l.timers.saturating_add(1);
         l.waiting.push((conn, req));
         Some((l.waiting.len() == 1, h.poster()))
     }).flatten() else {
@@ -213,7 +219,7 @@ pub fn request(conn: u64, req: u64) {
     if let Err(e) = spawned {
         host::with("releasing a failed location timer", |h| {
             if let Some(l) = &mut h.locator {
-                l.timers -= 1;
+                l.timers = l.timers.saturating_sub(1);
             }
         });
         return fail(&Refusal::Spawn(e));
@@ -270,7 +276,7 @@ fn fail(why: &Refusal) {
 pub fn waited(conn: u64, req: u64) {
     let manager = host::with("ending a location wait", |h| {
         let l = h.locator.as_mut()?;
-        l.timers -= 1;
+        l.timers = l.timers.saturating_sub(1);
         let n = l.waiting.len();
         l.waiting.retain(|w| *w != (conn, req));
         (l.waiting.len() != n).then(|| l.manager.clone())
@@ -281,6 +287,16 @@ pub fn waited(conn: u64, req: u64) {
     let secs = WAIT.as_secs();
     let why = if status == NOT_DETERMINED { Refusal::Undetermined { secs } } else { Refusal::NoFix { secs } };
     host::with("answering a location wait", |h| refuse(h, conn, req, &why));
+}
+
+fn valid_fix(latitude: f64, longitude: f64, accuracy: f64, secs: f64) -> bool {
+    latitude.is_finite()
+        && (-90.0..=90.0).contains(&latitude)
+        && longitude.is_finite()
+        && (-180.0..=180.0).contains(&longitude)
+        && accuracy.is_finite()
+        && accuracy >= 0.0
+        && secs.is_finite()
 }
 
 extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut AnyObject, locations: *mut AnyObject) {
@@ -303,13 +319,10 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
                 Some((at, accuracy, altitude, vertical, secs))
             })
         };
-        // A negative accuracy is Core Location's "this value is not valid".
-        let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| f.1 >= 0.0) else {
+        // A negative or non-finite accuracy or out-of-range coordinate is not a valid fix.
+        let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| valid_fix(f.0.latitude, f.0.longitude, f.1, f.4)) else {
             return fail(&Refusal::NoValidFix);
         };
-        if !secs.is_finite() {
-            return fail(&Refusal::NoValidFix);
-        }
         // Truncate in milliseconds before conversion. Rounding seconds to nanoseconds first
         // can advance a fix just below a millisecond boundary. Use only the integer field.
         let millis = (secs.max(0.0) * 1000.0).trunc();
@@ -323,7 +336,7 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
                         latitude: at.latitude,
                         longitude: at.longitude,
                         accuracy_m: accuracy,
-                        altitude_m: (vertical > 0.0).then_some(altitude),
+                        altitude_m: (vertical.is_finite() && vertical > 0.0 && altitude.is_finite()).then_some(altitude),
                         at_ms,
                     },
                 );
@@ -353,4 +366,20 @@ extern "C-unwind" fn did_change(_this: &AnyObject, _cmd: Sel, manager: *mut AnyO
             ask(unsafe { &*manager });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_fix_refuses_non_finite_and_out_of_range_values() {
+        assert!(valid_fix(37.7749, -122.4194, 5.0, 1_700_000_000.0));
+        assert!(!valid_fix(37.7749, -122.4194, f64::INFINITY, 1_700_000_000.0));
+        assert!(!valid_fix(37.7749, -122.4194, -1.0, 1_700_000_000.0));
+        assert!(!valid_fix(f64::NAN, -122.4194, 5.0, 1_700_000_000.0));
+        assert!(!valid_fix(91.0, -122.4194, 5.0, 1_700_000_000.0));
+        assert!(!valid_fix(37.7749, 181.0, 5.0, 1_700_000_000.0));
+        assert!(!valid_fix(37.7749, -122.4194, 5.0, f64::INFINITY));
+    }
 }

@@ -80,6 +80,8 @@ use harness_native_ui_layout_api::Viewport;
 use harness_native_ui_node_api::Laid;
 #[cfg(target_os = "macos")]
 use harness_native_ui_timeline::CueErrors;
+#[cfg(target_os = "macos")]
+use objc2_metal::MTLTexture;
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -233,7 +235,25 @@ fn rounded_count(value: f64) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn frame_index(seconds: f32, fps: f32) -> u32 {
-    u32::try_from(rounded_count(f64::from(seconds * fps))).unwrap_or(u32::MAX)
+    if !(seconds > 0.0 && fps > 0.0) {
+        return 0;
+    }
+    u32::try_from(rounded_count(f64::from(seconds) * f64::from(fps))).unwrap_or(u32::MAX)
+}
+
+/// Whether `(seconds, sr)` produces a valid, non-empty soundtrack within `MAX_MIX_FRAMES`.
+/// Matches `soundtrack`'s exact `f32` frame count (`to_usize(seconds * to_f32(sr))`) so
+/// validation and synthesis agree on zero-frame and `MAX_MIX_FRAMES` boundaries.
+#[cfg(target_os = "macos")]
+fn valid_mix_frames(seconds: f32, sr: u32) -> bool {
+    if !(1..=384_000).contains(&sr) || !seconds.is_finite() || seconds <= 0.0 {
+        return false;
+    }
+    let mix_frames = harness_native_blaze::numeric::to_usize(
+        seconds * harness_native_blaze::numeric::to_f32(sr),
+    );
+    let max_mix = usize::try_from(MAX_MIX_FRAMES).unwrap_or(usize::MAX);
+    mix_frames > 0 && mix_frames <= max_mix
 }
 
 /// Round only once at the timeline's f32 precision.
@@ -414,9 +434,15 @@ impl Stage {
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
         let mut glints = Scratch::new(alloc);
         self.world.new_query::<(&GlyphsIn, &Text)>().each(|(g, t)| {
+            if !g.at.is_finite() || !g.per.is_finite() {
+                return;
+            }
             let n = t.s.as_str().chars().filter(|c| !c.is_whitespace()).count();
             for i in 0..n {
-                glints.push(g.at + g.per * timeline_number(u32::try_from(i).unwrap_or(u32::MAX)));
+                let at = g.at + g.per * timeline_number(u32::try_from(i).unwrap_or(u32::MAX));
+                if at.is_finite() && at >= 0.0 {
+                    glints.push(at);
+                }
             }
         });
         // Equal times are the same number, so an unstable sort gives the same order every run.
@@ -442,7 +468,7 @@ impl Stage {
                 bad = Some(VideoError::BadSound { path: diagnostic(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos, sweep });
                 return;
             }
-            if s.voice == Voice::Fire && dur > fire_limit {
+            if s.voice == Voice::Fire && (!fire_limit.is_finite() || dur > fire_limit) {
                 bad = Some(VideoError::FireTooLong { path: diagnostic(alloc, |o| o.show(&e.path())), dur, limit: fire_limit });
                 return;
             }
@@ -480,8 +506,8 @@ impl Stage {
                 // Match sound::score, including the extra fade after an explicit exit.
                 let lit = m.start + harness_native_blaze::mark::IGNITE_AT;
                 let burns = exit.map_or(self.video.seconds, |t| t + 0.6) - lit;
-                if !m.start.is_finite() || !m.exit.is_finite() || m.start.abs() > fire_limit
-                    || m.exit.abs() > fire_limit || burns > fire_limit
+                if !fire_limit.is_finite() || !burns.is_finite() || !m.start.is_finite() || !m.exit.is_finite()
+                    || m.start.abs() > fire_limit || m.exit.abs() > fire_limit || burns > fire_limit
                 {
                     return Err(VideoError::BadMark { path, start: m.start, exit: m.exit, limit: fire_limit });
                 }
@@ -491,8 +517,7 @@ impl Stage {
         if mark.is_none() && played.values.is_empty() {
             return Ok(None);
         }
-        // Match soundtrack's conversion for both movie audio and standalone WAV.
-        if self.video.seconds * timeline_number(sr) > timeline_number(MAX_MIX_FRAMES) {
+        if !valid_mix_frames(self.video.seconds, sr) {
             return Err(VideoError::MixTooLong { seconds: self.video.seconds, rate: sr });
         }
         let glints = if mark.is_some() { glints.values.as_slice() } else { &[] };
@@ -813,6 +838,14 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
         .map_err(VideoError::Renderer)?;
     let tex = renderer.offscreen(usize::from(width), usize::from(height));
+    let (tw, th) = (tex.width(), tex.height());
+    if (tw, th) != (usize::from(width), usize::from(height)) {
+        return Err(VideoError::Hdr(hdr::HdrError::SourceSize {
+            actual: (tw, th),
+            w: usize::from(width),
+            h: usize::from(height),
+        }));
+    }
     let dt = 1.0 / v.fps;
     // Which frames to write: every one, one, or one every so often. Every frame before the last wanted one is stepped,
     // so springs and transitions are where they would be in the video.
@@ -975,6 +1008,99 @@ mod tests {
         assert_eq!(fade(&mut rings, 9)?, Some(0.0), "clip.badge Pose");
         rings.video.seconds = 3600.0;
         assert!(matches!(rings.sound(48_000), Err(VideoError::MixTooLong { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn dimension_and_framerate_guards_reject_malformed_inputs() {
+        assert!(!hdr::valid_dimensions(0, 1080));
+        assert!(!hdr::valid_dimensions(1920, 0));
+        assert!(!hdr::valid_dimensions(1921, 1080));
+        assert!(!hdr::valid_dimensions(1920, 1081));
+        assert!(!hdr::valid_dimensions(16_386, 2));
+        assert!(!hdr::valid_dimensions(16_384, 16_384));
+        assert!(!hdr::valid_dimensions(usize::MAX, 2));
+        assert!(hdr::valid_dimensions(8_192, 4_320));
+        assert!(hdr::valid_dimensions(2, 2));
+
+        assert!(!encode::valid_dimensions(0, 2));
+        assert!(!encode::valid_dimensions(3, 2));
+        assert!(!encode::valid_dimensions(2_000_000_000, 2_000_000_000));
+        assert!(encode::valid_dimensions(1920, 1080));
+
+        assert_eq!(encode::frame_timescale(0.0), None);
+        assert_eq!(encode::frame_timescale(-60.0), None);
+        assert_eq!(encode::frame_timescale(f32::NAN), None);
+        assert_eq!(encode::frame_timescale(f32::INFINITY), None);
+        assert_eq!(encode::frame_timescale(0.0001), None);
+        assert_eq!(encode::frame_timescale(3_000_000.0), None);
+        assert_eq!(encode::frame_timescale(60.0), Some(60_000));
+        assert_eq!(encode::frame_timescale(29.97), Some(29_970));
+
+        assert_eq!(frame_index(f32::NAN, 60.0), 0);
+        assert_eq!(frame_index(-1.0, 60.0), 0);
+        assert_eq!(frame_index(-1.0, -60.0), 0);
+        assert_eq!(frame_index(1.0, 0.0), 0);
+        assert_eq!(frame_index(1_000_000.0, 60.0), 60_000_000);
+
+        assert!(!valid_mix_frames(1e-6, 8_000));
+        assert!(!valid_mix_frames(f32::MAX, 48_000));
+        assert!(valid_mix_frames(349.52533, 48_000));
+        assert!(!valid_mix_frames(349.52536, 48_000));
+        assert!(valid_mix_frames(5_592_405.5, 3));
+        assert!(!valid_mix_frames(1.0, 0));
+        assert!(!valid_mix_frames(1.0, 384_001));
+
+        assert!(matches!(parse(&["launch", "out.png", "NaN"]), Err(VideoError::BadTime { .. })));
+        assert!(matches!(parse(&["launch", "out.png", "-0.5"]), Err(VideoError::BadTime { .. })));
+        assert!(matches!(parse(&["launch", "dir/", "0"]), Err(VideoError::BadTime { .. })));
+        assert!(matches!(parse(&["launch", "dir/", "inf"]), Err(VideoError::BadTime { .. })));
+    }
+
+    #[test]
+    fn stage_rejects_malformed_video_and_sound_bounds() -> Result<(), Shown<VideoError<'static>>> {
+        use harness_native_ui_text_api::BlazeMark;
+        let load_video = |v: Video| {
+            Stage::load_with("bad", heap(), |world| {
+                world.world_ref().entity_named("clip").set(v);
+                Ok(())
+            })
+        };
+        for bad in [
+            Video { width: 0.0, height: 100.0, fps: 60.0, seconds: 1.0, scale: 2.0 },
+            Video { width: 100.0, height: f32::NAN, fps: 60.0, seconds: 1.0, scale: 2.0 },
+            Video { width: 100.0, height: 100.0, fps: 0.0, seconds: 1.0, scale: 2.0 },
+            Video { width: 100.0, height: 100.0, fps: 60.0, seconds: f32::INFINITY, scale: 2.0 },
+            Video { width: 100.0, height: 100.0, fps: 60.0, seconds: 1.0, scale: -1.0 },
+        ] {
+            assert!(matches!(load_video(bad), Err(VideoError::BadVideo { .. })));
+        }
+        for odd_or_huge in [
+            Video { width: 3.0, height: 4.0, fps: 60.0, seconds: 1.0, scale: 1.0 },
+            Video { width: 8_192.0, height: 8_192.0, fps: 60.0, seconds: 1.0, scale: 2.0 },
+        ] {
+            assert!(matches!(load_video(odd_or_huge), Err(VideoError::OddPixels { .. })));
+        }
+
+        let mut stage = Stage::load_with("sound-bounds", heap(), |world| {
+            let w = world.world_ref();
+            let clip = w
+                .entity_named("clip")
+                .set(Video { width: 64.0, height: 36.0, fps: 10.0, seconds: 1.0, scale: 2.0 });
+            clip.child("mark").set(BlazeMark { start: 0.1, exit: 0.5, glow: 1.0 });
+            Ok(())
+        })
+        .map_err(Shown)?;
+        assert!(matches!(stage.sound(0), Err(VideoError::MixTooLong { .. })));
+        assert!(matches!(stage.sound(500_000), Err(VideoError::MixTooLong { .. })));
+        stage.video.seconds = f32::NAN;
+        assert!(matches!(stage.sound(8_000), Err(VideoError::BadMark { .. })));
+        stage.video.seconds = -1.0;
+        assert!(matches!(stage.sound(8_000), Err(VideoError::MixTooLong { .. })));
+        stage.video.seconds = 1e-6;
+        assert!(matches!(stage.sound(8_000), Err(VideoError::MixTooLong { .. })));
+        stage.video.seconds = f32::INFINITY;
+        assert!(matches!(stage.sound(8_000), Err(VideoError::BadMark { .. })));
         Ok(())
     }
 }

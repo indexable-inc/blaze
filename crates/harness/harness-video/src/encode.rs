@@ -437,6 +437,23 @@ fn mastering_display() -> [u8; 24] {
     out
 }
 
+/// Whether `(w, h)` is a valid 4:2:0 HEVC frame size within edge and pixel caps.
+pub(crate) fn valid_dimensions(w: u32, h: u32) -> bool {
+    usize::try_from(w)
+        .ok()
+        .zip(usize::try_from(h).ok())
+        .is_some_and(|(wu, hu)| crate::hdr::valid_dimensions(wu, hu))
+}
+
+/// The integer CoreMedia timescale (`round(fps * 1000)`) for a finite positive frame rate.
+pub(crate) fn frame_timescale(fps: f32) -> Option<i32> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    let scale = i32::try_from(crate::rounded_count(f64::from(fps) * 1000.0)).ok()?;
+    (scale > 0).then_some(scale)
+}
+
 impl Encoder {
     /// A hardware HEVC Main 10 session for `w x h` frames at `fps`, writing the host path `path` (nothing may be there:
     /// the caller supplies a fresh staging directory), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
@@ -449,16 +466,12 @@ impl Encoder {
         sound: Option<(u32, Vec<[f32; 2]>)>,
         clock: Clock,
     ) -> Result<Self, EncodeError> {
-        let scale = i32::try_from(crate::rounded_count(f64::from(fps) * 1000.0))
-            .map_err(|why| EncodeError::IntegerRange { field: "frame timescale", why })?;
-        let width = i32::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "encoder width", why })?;
-        let height = i32::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "encoder height", why })?;
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+        if !valid_dimensions(w, h) {
             return Err(EncodeError::InvalidDimensions { w, h });
         }
-        if scale == 0 {
-            return Err(EncodeError::InvalidFrameRate { fps });
-        }
+        let scale = frame_timescale(fps).ok_or(EncodeError::InvalidFrameRate { fps })?;
+        let width = i32::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "encoder width", why })?;
+        let height = i32::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "encoder height", why })?;
         let audio = match sound {
             None => None,
             Some((rate, frames)) => Some(Audio { rate, frames, at: 0, format: lpcm(rate)?, input: None }),

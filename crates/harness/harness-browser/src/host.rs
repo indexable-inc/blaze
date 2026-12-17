@@ -44,7 +44,12 @@ pub type Text = blaze_own::String<Al>;
 pub const DEFAULT_SIZE: [u32; 2] = [1280, 800];
 const MAX_VIEWS: usize = 128;
 // Bound metadata retained by queued opens and copied into view lists.
-const MAX_OPEN_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_OPEN_BYTES: usize = 256 * 1024;
+/// Bound page titles copied into view lists on every `on_title_change`.
+pub(crate) const MAX_TITLE_BYTES: usize = 16 * 1024;
+/// Supported device scale factor range for offscreen viewports.
+const MIN_SCALE: f32 = 0.25;
+const MAX_SCALE: f32 = 8.0;
 /// The scale a view renders at until the app says where it draws it (`AppUp::Resize`): CSS pixels, as headless
 /// Chromium screenshots them.
 pub const DEFAULT_SCALE: f32 = 1.0;
@@ -157,6 +162,7 @@ pub enum HostError {
     InvalidSize { w: u32, h: u32, url: Text },
     TooManyViews,
     OpenTooLong,
+    InvalidUrl,
     TooManyWaiters { view: u64 },
     /// A UI view's url has no origin it can be held to (ui.rs's words; its error borrows the url).
     UiUrl { shown: Text },
@@ -201,6 +207,7 @@ impl Show for HostError {
             Self::InvalidSize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is outside the texture size range"),
             Self::TooManyViews => out.str("the host already has ").int(MAX_VIEWS).str(" open views"),
             Self::OpenTooLong => out.str("view URL and owner exceed ").int(MAX_OPEN_BYTES).str(" bytes"),
+            Self::InvalidUrl => out.str("view URL contains a NUL byte"),
             Self::TooManyWaiters { view } => out.str("128 requests already await view ").int(*view),
             Self::UiUrl { shown } => out.str(shown),
             Self::Quitting { why, url } => out.str("the host is quitting (").str(why).str("): no view opens for ").str(url),
@@ -728,11 +735,30 @@ fn no_params(alloc: Al) -> Value<Al> {
     Value::Map(Map::new_in(alloc))
 }
 
+/// Truncate `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.get(..end).unwrap_or("")
+}
+
 /// CEF takes signed point dimensions and the offscreen Metal texture must fit in pixels.
 fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
+    if !scale.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+        return false;
+    }
+    let max_dim = crate::ring::MAX_TEXTURE_DIM;
     let fits = |n: u32| {
-        let pixels = f64::from(n) * f64::from(scale);
-        i32::try_from(n).is_ok() && (1.0..=16_384.0).contains(&pixels)
+        if n == 0 || n > max_dim || i32::try_from(n).is_err() {
+            return false;
+        }
+        let pixels = (f64::from(n) * f64::from(scale)).ceil();
+        (1.0..=f64::from(max_dim)).contains(&pixels)
     };
     let scaled = |n: u32| (f64::from(n) * f64::from(scale)).ceil();
     let max_pixels = u32::try_from(harness_mach::iosurface::MAX_FRAME_PIXELS).unwrap_or(u32::MAX);
@@ -755,6 +781,9 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
     if spec.url.len().saturating_add(spec.owner.as_ref().map_or(0, |owner| owner.len())) > MAX_OPEN_BYTES {
         return Err(HostError::OpenTooLong);
     }
+    if spec.url.as_str().contains('\0') {
+        return Err(HostError::InvalidUrl);
+    }
     if !valid_size(spec.size, DEFAULT_SCALE) {
         let [w, h] = spec.size;
         return Err(HostError::InvalidSize { w, h, url: spec.url });
@@ -775,7 +804,7 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
             return Err(HostError::TooManyViews);
         }
         let view = h.next_view;
-        h.next_view += 1;
+        h.next_view = h.next_view.wrapping_add(1);
         let mut waiters = OwnedVec::with_capacity_in(1, alloc);
         match spec.waiter {
             Some(WaiterSpec::Kernel { conn, req }) => waiters.push(Waiter::Kernel { conn, req }),
@@ -1040,7 +1069,7 @@ fn dropped(conn: u64, why: &str) {
 
 fn open_popup(opener: u64, url: Text) {
     let spec = with("a page's popup", |h| {
-        h.queued_popups -= 1;
+        h.queued_popups = h.queued_popups.saturating_sub(1);
         let p = h.pages.get(&opener)?;
         Some(OpenSpec {
             url: url.clone_in(h.alloc),
@@ -1307,26 +1336,34 @@ pub fn renderer_gone(view: u64, status: TerminationStatus, code: c_int, words: &
     close(view, why);
 }
 
+fn valid_popup_url(url: &str) -> bool {
+    url.len() <= MAX_OPEN_BYTES && !url.contains('\0')
+}
+
 /// A page asked for a new window: it opens as a view of its own (posted, so it is made outside CEF's callback). A UI
 /// view's never opens: it goes to the app as a link ([`ui_link`]).
 pub fn popup_requested(opener: u64, url: &str) {
+    if !valid_popup_url(url) {
+        eprintln!("harness-browser: view {opener}'s popup URL exceeds {MAX_OPEN_BYTES} bytes or contains a NUL byte");
+        return;
+    }
     let Some((alloc, poster)) = with("a popup request", |h| (h.alloc, h.poster.clone())) else { return };
     if is_ui(opener) {
         return ui_link(opener, Text::from_str_in(url, alloc));
     }
     // CEF may deliver a burst of requests before the first posted task runs.
-    if url.len() > MAX_OPEN_BYTES || with("queueing a popup", |h| {
-        if h.pages.len() + h.queued_popups >= MAX_VIEWS {
+    if with("queueing a popup", |h| {
+        if h.pages.len().saturating_add(h.queued_popups) >= MAX_VIEWS {
             return false;
         }
-        h.queued_popups += 1;
+        h.queued_popups = h.queued_popups.saturating_add(1);
         true
     }) != Some(true) {
-        eprintln!("harness-browser: view {opener}'s popup exceeds the URL or view limit");
+        eprintln!("harness-browser: view {opener}'s popup exceeds the view limit");
         return;
     }
     if !poster.post(Cmd::OpenPopup { opener, url: Text::from_str_in(url, alloc) }) {
-        with("releasing a rejected popup", |h| h.queued_popups -= 1);
+        with("releasing a rejected popup", |h| h.queued_popups = h.queued_popups.saturating_sub(1));
         eprintln!("harness-browser: view {opener}'s popup {url} is not opened: the host is stopping");
     }
 }
@@ -1408,7 +1445,7 @@ pub fn ime_rect(view: u64, bounds: &[Rect]) {
     with("an IME range change", |h| {
         if h.pages.get(&view).is_some_and(|p| p.watched) {
             let (x, y) = (i64::from(x0), i64::from(y0));
-            h.to_app(&AppDown::ImeRect { view, x: points(x), y: points(y), w: points(x1 - x), h: points(y1 - y) });
+            h.to_app(&AppDown::ImeRect { view, x: points(x), y: points(y), w: points((x1 - x).max(0)), h: points((y1 - y).max(0)) });
         }
     });
 }
@@ -1554,7 +1591,7 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
         None => gpu.blit(&[main]),
     }
     .map_err(gpu_err("blit"))?;
-    f.seq += 1;
+    f.seq = f.seq.wrapping_add(1);
     send_frame(link, view, f, slot)
 }
 
@@ -1584,7 +1621,7 @@ fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import
         None => gpu.blit(&[under]),
     }
     .map_err(gpu_err("popup over the newest picture"))?;
-    f.seq += 1;
+    f.seq = f.seq.wrapping_add(1);
     send_frame(link, view, f, slot)
 }
 
@@ -1755,4 +1792,63 @@ pub fn ui_post(view: u64, msg: &str) -> Result<(Frame, Text), HostError> {
     // JSON text is a JavaScript expression; a page with no harnessRecv yet (still loading) gets nothing, and says
     // `ready` once it has one.
     Ok((f, blaze_text::text_in(alloc, |out| out.str("window.harnessRecv && window.harnessRecv(").str(msg).str(");"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_size_rejects_extreme_scales_and_point_dimensions() {
+        assert!(valid_size(DEFAULT_SIZE, DEFAULT_SCALE));
+        assert!(valid_size([3840, 2160], 2.0));
+        assert!(valid_size([7680, 4320], 1.0));
+        // Tiny scale with huge point viewport must be refused.
+        assert!(!valid_size([1_000_000_000, 1_000_000_000], 1e-8));
+        // Extreme scale factor must be refused even when pixel area is small.
+        assert!(!valid_size([1, 1], 4096.0));
+        assert!(!valid_size([100, 100], 0.0));
+        assert!(!valid_size([100, 100], -1.0));
+        assert!(!valid_size([100, 100], f32::NAN));
+        assert!(!valid_size([100, 100], f32::INFINITY));
+        assert!(!valid_size([0, 100], 1.0));
+        assert!(!valid_size([100, 0], 1.0));
+        assert!(!valid_size([16_385, 1], 0.5));
+        assert!(!valid_size([8193, 4320], 1.0));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8("hello", 10), "hello");
+        assert_eq!(truncate_utf8("hello", 5), "hello");
+        assert_eq!(truncate_utf8("hello", 3), "hel");
+        assert_eq!(truncate_utf8("hello", 0), "");
+        // 4-byte emoji: cutting mid-sequence backs off to boundary.
+        assert_eq!(truncate_utf8("a😀b", 1), "a");
+        assert_eq!(truncate_utf8("a😀b", 2), "a");
+        assert_eq!(truncate_utf8("a😀b", 4), "a");
+        assert_eq!(truncate_utf8("a😀b", 5), "a😀");
+        assert_eq!(truncate_utf8("a😀b", 6), "a😀b");
+    }
+
+    #[test]
+    fn valid_popup_url_rejects_oversized_and_nul() {
+        assert!(valid_popup_url("https://example.com/"));
+        assert!(!valid_popup_url("https://example.com/\0"));
+        let exact = "a".repeat(MAX_OPEN_BYTES);
+        assert!(valid_popup_url(&exact));
+        let too_long = "a".repeat(MAX_OPEN_BYTES + 1);
+        assert!(!valid_popup_url(&too_long));
+    }
+
+    #[test]
+    fn cef_coordinate_saturates_without_overflow_or_nan() {
+        assert_eq!(cef_coordinate(f64::NAN), 0);
+        assert_eq!(cef_coordinate(f64::INFINITY), i32::MAX);
+        assert_eq!(cef_coordinate(f64::NEG_INFINITY), i32::MIN);
+        assert_eq!(cef_coordinate(f64::from(i32::MIN) - 10.0), i32::MIN);
+        assert_eq!(cef_coordinate(f64::from(i32::MAX) + 10.0), i32::MAX);
+        assert_eq!(cef_coordinate(-42.9), -42);
+        assert_eq!(cef_coordinate(42.9), 42);
+    }
 }

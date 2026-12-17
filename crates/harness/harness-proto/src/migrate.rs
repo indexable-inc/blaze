@@ -115,7 +115,7 @@ pub fn convert<A: Allocator + Copy>(ndjson: &[u8], alloc: A) -> Result<crate::fr
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let report = |cause| Event { ts, body: Body::Error { text: dropped(i + 1, line.len(), cause, alloc) } };
+        let report = |cause| Event { ts, body: Body::Error { text: dropped(i.saturating_add(1), line.len(), cause, alloc) } };
         let ev = match blaze_json::read_in(line, blaze_json::Limits::SHIPPED, alloc) {
             Ok(value) => Event::from_json(&value, alloc).unwrap_or_else(|| report(None)),
             Err(error) => report(Some(error)),
@@ -426,6 +426,32 @@ mod tests {
         for (plant, name) in [(Plant::NoSync, "NoSync"), (Plant::MarkFirst, "MarkFirst"), (Plant::TrustMark, "TrustMark")] {
             assert!(search(plant, want.as_slice()).is_some(), "{name} went uncaught");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deep_and_non_utf8_ndjson_lines_become_error_events() -> Result<(), Why> {
+        let describe = |error: LogError| text_in(H, |o| o.show(&error));
+        let mut ndjson = OwnedVec::new_in(H);
+        ndjson.extend_from_slice(br#"{"ev":"busy","busy":true,"ts":42}"#);
+        ndjson.push(b'\n');
+        // Invalid UTF-8 line.
+        ndjson.extend_from_slice(b"{\xff}\n");
+        // Overly nested JSON past Limits::SHIPPED.most_depth (128).
+        for _ in 0..130 {
+            ndjson.push(b'[');
+        }
+        for _ in 0..130 {
+            ndjson.push(b']');
+        }
+        ndjson.push(b'\n');
+
+        let converted = convert(ndjson.as_slice(), H).map_err(describe)?;
+        let parsed = log::read(converted.as_slice(), H).map_err(describe)?;
+        assert_eq!(parsed.torn, None);
+        assert_eq!(parsed.records.len(), 3);
+        assert!(matches!(parsed.records.get(1).and_then(|r| r.event.as_ref().ok()), Some(Event { ts: 42, body: Body::Error { .. } })));
+        assert!(matches!(parsed.records.get(2).and_then(|r| r.event.as_ref().ok()), Some(Event { ts: 42, body: Body::Error { .. } })));
         Ok(())
     }
 }

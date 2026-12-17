@@ -33,14 +33,21 @@ pub trait Disk<A: Allocator + Copy> {
     fn canonical(&mut self, path: &[u8], alloc: A) -> Result<OwnedVec<u8, A>, Self::Error>;
 }
 
-/// JSON files of a profile are read under the shipped bounds, a later duplicate key winning as serde_json's did.
-const LIMITS: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+/// Preferences files can be moderately large; cap at 16 MiB, later duplicate keys winning as serde_json did.
+const PREFS_LIMITS: Limits = Limits { most_bytes: 16 << 20, duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+/// Extension manifests and locale message catalogs are small; cap at 4 MiB.
+const MANIFEST_LIMITS: Limits = Limits { most_bytes: 4 << 20, duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
 
 /// Why the extensions cannot be listed, naming the file or extension.
 pub enum ListError<A: Allocator + Copy, E> {
     Disk(E),
     Id(Full<char>),
     Alloc(AllocFailure),
+    InvalidPath { path: OwnedVec<u8, A> },
+    PathEscape { root: OwnedVec<u8, A>, path: OwnedVec<u8, A> },
+    InvalidLocale { root: OwnedVec<u8, A>, locale: String<A> },
+    InvalidId { prefs: OwnedVec<u8, A>, id: String<A> },
+    InvalidPopup { id: String<A>, root: OwnedVec<u8, A>, popup: String<A> },
     NotJson { path: OwnedVec<u8, A>, error: blaze_json::Error },
     NotObject { path: OwnedVec<u8, A> },
     NoDefaultLocale { root: OwnedVec<u8, A>, text: String<A> },
@@ -72,6 +79,29 @@ impl<A: Allocator + Copy, E: Show> Show for ListError<A, E> {
             Self::Disk(e) => out.show(e),
             Self::Id(e) => out.str("encoding unpacked extension id: ").put_display(e),
             Self::Alloc(e) => out.str("listing extensions: ").put_display(e),
+            Self::InvalidPath { path } => out.str("invalid extension path ").show(&Lossy(path.as_slice())),
+            Self::PathEscape { root, path } => out
+                .str("extension path ")
+                .show(&Lossy(path.as_slice()))
+                .str(" escapes ")
+                .show(&Lossy(root.as_slice())),
+            Self::InvalidLocale { root, locale } => out
+                .str("the extension at ")
+                .show(&Lossy(root.as_slice()))
+                .str(" names an invalid default_locale ")
+                .escaped(locale.as_str()),
+            Self::InvalidId { prefs, id } => out
+                .str("invalid extension id ")
+                .escaped(id.as_str())
+                .str(" in ")
+                .show(&Lossy(prefs.as_slice())),
+            Self::InvalidPopup { id, root, popup } => out
+                .str("extension ")
+                .str(id.as_str())
+                .str(" at ")
+                .show(&Lossy(root.as_slice()))
+                .str(" names an invalid action popup ")
+                .escaped(popup.as_str()),
             Self::NotJson { path, error } => out.show(&Lossy(path.as_slice())).str(" is not a JSON object: ").put_display(error),
             Self::NotObject { path } => out.show(&Lossy(path.as_slice())).str(" is not a JSON object"),
             Self::NoDefaultLocale { root, text } => {
@@ -130,6 +160,81 @@ fn join<A: Allocator>(base: &[u8], name: &[u8], alloc: A) -> Result<OwnedVec<u8,
     Ok(p)
 }
 
+/// A single safe directory entry name: non-empty, not `.` or `..`, and free of separators or NUL.
+fn is_safe_segment(seg: &[u8]) -> bool {
+    !seg.is_empty() && seg != b"." && seg != b".." && !seg.iter().any(|b| matches!(*b, b'/' | b'\\' | 0))
+}
+
+/// A relative path made exclusively of safe segments (`a` or `a/b`), never absolute or traversing.
+fn is_safe_rel_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    !b.is_empty() && !b.starts_with(b"/") && !b.ends_with(b"/") && b.split(|c| *c == b'/').all(is_safe_segment)
+}
+
+/// An absolute path free of NUL, backslashes, and `.` / `..` traversal segments.
+fn is_safe_abs_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let Some(rest) = b.strip_prefix(b"/") else { return false };
+    !rest.is_empty()
+        && !b.iter().any(|c| matches!(*c, b'\\' | 0))
+        && rest.split(|c| *c == b'/').all(|seg| seg != b"." && seg != b"..")
+}
+
+fn trim_trailing_slashes(mut p: &[u8]) -> &[u8] {
+    while p.len() > 1 && p.ends_with(b"/") {
+        if let Some(trimmed) = p.strip_suffix(b"/") {
+            p = trimmed;
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+/// Whether `path` is strictly inside `root` after canonicalization, preventing prefix confusion (`/d/ext2`) and dot segments.
+fn is_contained(path: &[u8], root: &[u8]) -> bool {
+    if path.is_empty() || root.is_empty() {
+        return false;
+    }
+    if path.iter().any(|b| matches!(*b, 0 | b'\\')) || root.iter().any(|b| matches!(*b, 0 | b'\\')) {
+        return false;
+    }
+    if path.split(|b| *b == b'/').any(|s| s == b"." || s == b"..") || root.split(|b| *b == b'/').any(|s| s == b"." || s == b"..") {
+        return false;
+    }
+    let path = trim_trailing_slashes(path);
+    let root = trim_trailing_slashes(root);
+    if root == b"/" {
+        return path.starts_with(b"/") && path.len() > 1;
+    }
+    path.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix(b"/"))
+        .is_some_and(|rest| !rest.is_empty() && rest.iter().any(|b| *b != b'/'))
+}
+
+/// A Chrome `_locales/<locale>` directory name: ASCII alphanumeric, `_`, or `-`, bounded in length.
+fn is_valid_locale(locale: &str) -> bool {
+    !locale.is_empty() && locale.len() <= 64 && locale.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An extension identifier safe for use in `chrome-extension://<id>/...` URLs and filesystem lookups.
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An extension action popup path safe to append to `chrome-extension://<id>/`.
+fn is_valid_popup(popup: &str) -> bool {
+    if popup.len() > 4096 || popup.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let path_part = popup.split(['?', '#']).next().unwrap_or("");
+    if path_part.contains("://") || path_part.contains('\\') {
+        return false;
+    }
+    let trimmed = path_part.trim_start_matches('/');
+    !trimmed.is_empty() && trimmed.split('/').all(|seg| seg != "." && seg != "..")
+}
+
 /// Chrome's `ManifestLocation` values that mean the Web Store or another packed install, and an unpacked load.
 fn source(location: i64) -> Option<&'static str> {
     match location {
@@ -139,27 +244,46 @@ fn source(location: i64) -> Option<&'static str> {
     }
 }
 
-/// The unpacked extension directories under `dir/extensions/`, absolute and sorted.
+/// The unpacked extension directories under `dir/extensions/`, absolute, contained in `dir/extensions/`, and sorted.
 ///
 /// # Errors
-/// A directory that exists but cannot be read, or an entry that cannot be resolved, naming it.
+/// A directory that exists but cannot be read, or an entry that is invalid or escapes `dir/extensions/`, naming it.
 pub fn unpacked_dirs<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<OwnedVec<u8, A>, A>, ListError<A, D::Error>> {
+    if dir.is_empty() || dir.contains(&0) {
+        return Err(ListError::InvalidPath { path: OwnedVec::try_from_slice_in(dir, alloc)? });
+    }
     let root = join(dir, b"extensions", alloc)?;
     let mut out = OwnedVec::new_in(alloc);
     let Some(names) = disk.names(root.as_slice(), alloc).map_err(ListError::Disk)? else { return Ok(out) };
+    if names.is_empty() {
+        return Ok(out);
+    }
+    let canon_root = disk.canonical(root.as_slice(), alloc).map_err(ListError::Disk)?;
     for name in names.iter() {
+        if !is_safe_segment(name.as_slice()) {
+            return Err(ListError::InvalidPath { path: OwnedVec::try_from_slice_in(name.as_slice(), alloc)? });
+        }
         let p = join(root.as_slice(), name.as_slice(), alloc)?;
-        if disk.is_file(join(p.as_slice(), b"manifest.json", alloc)?.as_slice()) {
-            out.try_push(disk.canonical(p.as_slice(), alloc).map_err(ListError::Disk)?).map_err(|r| r.why)?;
+        let mpath = join(p.as_slice(), b"manifest.json", alloc)?;
+        if disk.is_file(mpath.as_slice()) {
+            let canon = disk.canonical(p.as_slice(), alloc).map_err(ListError::Disk)?;
+            if !is_contained(canon.as_slice(), canon_root.as_slice()) {
+                return Err(ListError::PathEscape { root: canon_root, path: canon });
+            }
+            let canon_manifest = disk.canonical(mpath.as_slice(), alloc).map_err(ListError::Disk)?;
+            if !is_contained(canon_manifest.as_slice(), canon.as_slice()) {
+                return Err(ListError::PathEscape { root: canon, path: canon_manifest });
+            }
+            out.try_push(canon).map_err(|r| r.why)?;
         }
     }
     out.as_mut_slice().sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
     Ok(out)
 }
 
-fn read_json<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, path: &[u8], alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
+fn read_json<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, path: &[u8], limits: Limits, alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
     let Some(b) = disk.read(path, alloc).map_err(ListError::Disk)? else { return Ok(None) };
-    match blaze_json::read_in(b.as_slice(), LIMITS, alloc).map(Value::into_map) {
+    match blaze_json::read_in(b.as_slice(), limits, alloc).map(Value::into_map) {
         Ok(Some(map)) => Ok(Some(map)),
         Ok(None) => Err(ListError::NotObject { path: OwnedVec::try_from_slice_in(path, alloc)? }),
         Err(error) => Err(ListError::NotJson { path: OwnedVec::try_from_slice_in(path, alloc)?, error }),
@@ -174,9 +298,20 @@ fn localized<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, name: &str, root: &[
     let Some(locale) = manifest.get("default_locale").and_then(Value::as_str) else {
         return Err(ListError::NoDefaultLocale { root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)? });
     };
+    if !is_valid_locale(locale) {
+        return Err(ListError::InvalidLocale { root: OwnedVec::try_from_slice_in(root, alloc)?, locale: String::try_from_str_in(locale, alloc)? });
+    }
     let locales = join(root, b"_locales", alloc)?;
     let path = join(join(locales.as_slice(), locale.as_bytes(), alloc)?.as_slice(), b"messages.json", alloc)?;
-    let Some(messages) = read_json(disk, path.as_slice(), alloc)? else {
+    if !disk.is_file(path.as_slice()) {
+        return Err(ListError::NoMessages { root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)?, path });
+    }
+    let canon_root = disk.canonical(root, alloc).map_err(ListError::Disk)?;
+    let canon_path = disk.canonical(path.as_slice(), alloc).map_err(ListError::Disk)?;
+    if !is_contained(canon_path.as_slice(), canon_root.as_slice()) {
+        return Err(ListError::PathEscape { root: canon_root, path: canon_path });
+    }
+    let Some(messages) = read_json(disk, canon_path.as_slice(), MANIFEST_LIMITS, alloc)? else {
         return Err(ListError::NoMessages { root: OwnedVec::try_from_slice_in(root, alloc)?, text: String::try_from_str_in(name, alloc)?, path });
     };
     let found = messages.sorted().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str);
@@ -208,6 +343,17 @@ fn from_manifest<A: Allocator + Copy, D: Disk<A>>(
     let Some(version) = manifest.get("version").and_then(Value::as_str) else {
         return Err(ListError::NoVersion { id, root: OwnedVec::try_from_slice_in(root, alloc)? });
     };
+    let popup_text = match popup(manifest) {
+        Some(p) if !is_valid_popup(p) => {
+            return Err(ListError::InvalidPopup {
+                id,
+                root: OwnedVec::try_from_slice_in(root, alloc)?,
+                popup: String::try_from_str_in(p, alloc)?,
+            });
+        }
+        Some(p) => Some(String::try_from_str_in(p, alloc)?),
+        None => None,
+    };
     let mut size = blaze_text::Count::new();
     Lossy(root).show(&mut size);
     let mut path = String::try_with_capacity_in(size.bytes, alloc)?;
@@ -216,7 +362,7 @@ fn from_manifest<A: Allocator + Copy, D: Disk<A>>(
         name: localized(disk, name, root, manifest, alloc)?,
         version: String::try_from_str_in(version, alloc)?,
         enabled,
-        popup: popup(manifest).map(|s| String::try_from_str_in(s, alloc)).transpose()?,
+        popup: popup_text,
         source: String::try_from_str_in(source, alloc)?,
         path,
         id,
@@ -238,35 +384,63 @@ fn enabled<A: Allocator + Copy>(entry: &Map<A>) -> bool {
 /// Every extension in the profile at `dir/profile` and under `dir/extensions/`, by id.
 ///
 /// # Errors
-/// A preferences file or manifest that cannot be read or parsed, naming it.
+/// A preferences file or manifest that cannot be read or parsed, or an invalid/escaping path, naming it.
 pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<Extension<A>, A>, ListError<A, D::Error>> {
+    if dir.is_empty() || dir.contains(&0) {
+        return Err(ListError::InvalidPath { path: OwnedVec::try_from_slice_in(dir, alloc)? });
+    }
     let default = join(join(dir, b"profile", alloc)?.as_slice(), b"Default", alloc)?;
+    let ext_root = join(default.as_slice(), b"Extensions", alloc)?;
     let mut by_id: BTreeMap<String<A>, Extension<A>, A> = BTreeMap::new_in(alloc);
     for file in ["Preferences", "Secure Preferences"] {
         let path = join(default.as_slice(), file.as_bytes(), alloc)?;
-        let Some(prefs) = read_json(disk, path.as_slice(), alloc)? else { continue };
+        let Some(prefs) = read_json(disk, path.as_slice(), PREFS_LIMITS, alloc)? else { continue };
         let Some(settings) = prefs.get("extensions").and_then(|e| e.get("settings")).and_then(Value::as_map) else { continue };
         for (id, entry) in settings.sorted() {
             let Some(entry) = entry.as_map() else { continue };
             let Some(src) = entry.get("location").and_then(Value::as_i64).and_then(source) else { continue };
             let Some(rel) = entry.get("path").and_then(Value::as_str) else { continue };
-            let root = if rel.starts_with('/') {
-                OwnedVec::try_from_slice_in(rel.as_bytes(), alloc)?
+            if !is_valid_id(id) {
+                return Err(ListError::InvalidId { prefs: path, id: String::try_from_str_in(id, alloc)? });
+            }
+            let (root, confined_to_ext_root) = if rel.starts_with('/') {
+                if src == "store" || !is_safe_abs_path(rel) {
+                    return Err(ListError::InvalidPath { path: OwnedVec::try_from_slice_in(rel.as_bytes(), alloc)? });
+                }
+                (OwnedVec::try_from_slice_in(rel.as_bytes(), alloc)?, false)
             } else {
-                join(join(default.as_slice(), b"Extensions", alloc)?.as_slice(), rel.as_bytes(), alloc)?
+                if !is_safe_rel_path(rel) {
+                    return Err(ListError::InvalidPath { path: OwnedVec::try_from_slice_in(rel.as_bytes(), alloc)? });
+                }
+                (join(ext_root.as_slice(), rel.as_bytes(), alloc)?, true)
             };
+            let canon_root = disk.canonical(root.as_slice(), alloc).map_err(ListError::Disk)?;
+            if confined_to_ext_root {
+                let canon_ext_root = disk.canonical(ext_root.as_slice(), alloc).map_err(ListError::Disk)?;
+                if !is_contained(canon_root.as_slice(), canon_ext_root.as_slice()) {
+                    return Err(ListError::PathEscape { root: canon_ext_root, path: canon_root });
+                }
+            }
             let read;
             let manifest = match entry.get("manifest").and_then(Value::as_map) {
                 Some(m) => m,
                 None => {
-                    let Some(manifest) = read_json(disk, join(root.as_slice(), b"manifest.json", alloc)?.as_slice(), alloc)? else {
+                    let mpath = join(canon_root.as_slice(), b"manifest.json", alloc)?;
+                    if !disk.is_file(mpath.as_slice()) {
+                        return Err(ListError::NoManifest { id: String::try_from_str_in(id, alloc)?, source: src, prefs: path, root });
+                    }
+                    let canon_mpath = disk.canonical(mpath.as_slice(), alloc).map_err(ListError::Disk)?;
+                    if !is_contained(canon_mpath.as_slice(), canon_root.as_slice()) {
+                        return Err(ListError::PathEscape { root: canon_root, path: canon_mpath });
+                    }
+                    let Some(manifest) = read_json(disk, canon_mpath.as_slice(), MANIFEST_LIMITS, alloc)? else {
                         return Err(ListError::NoManifest { id: String::try_from_str_in(id, alloc)?, source: src, prefs: path, root });
                     };
                     read = manifest;
                     &read
                 }
             };
-            let ext = from_manifest(disk, String::try_from_str_in(id, alloc)?, root.as_slice(), manifest, enabled(entry), src, alloc)?;
+            let ext = from_manifest(disk, String::try_from_str_in(id, alloc)?, canon_root.as_slice(), manifest, enabled(entry), src, alloc)?;
             drop(by_id.try_insert(String::try_from_str_in(id, alloc)?, ext).map_err(|r| r.why)?);
         }
     }
@@ -277,7 +451,14 @@ pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A)
             continue;
         }
         let mpath = join(root, b"manifest.json", alloc)?;
-        let Some(manifest) = read_json(disk, mpath.as_slice(), alloc)? else { return Err(ListError::WentAway { path: mpath }) };
+        if !disk.is_file(mpath.as_slice()) {
+            return Err(ListError::WentAway { path: mpath });
+        }
+        let canon_mpath = disk.canonical(mpath.as_slice(), alloc).map_err(ListError::Disk)?;
+        if !is_contained(canon_mpath.as_slice(), root) {
+            return Err(ListError::PathEscape { root: OwnedVec::try_from_slice_in(root, alloc)?, path: canon_mpath });
+        }
+        let Some(manifest) = read_json(disk, canon_mpath.as_slice(), MANIFEST_LIMITS, alloc)? else { return Err(ListError::WentAway { path: mpath }) };
         let key = String::try_from_str_in(id.as_str(), alloc)?;
         let ext = from_manifest(disk, key.try_clone_in(alloc)?, root, &manifest, true, "unpacked", alloc)?;
         drop(by_id.try_insert(key, ext).map_err(|r| r.why)?);
@@ -308,6 +489,8 @@ mod tests {
     /// The files of a test, by path; a directory is every path under it.
     struct Table {
         files: BTreeMap<&'static [u8], &'static [u8], TestHeap>,
+        links: BTreeMap<&'static [u8], &'static [u8], TestHeap>,
+        extra_names: BTreeMap<&'static [u8], OwnedVec<&'static [u8], TestHeap>, TestHeap>,
     }
 
     struct Never;
@@ -317,10 +500,22 @@ mod tests {
 
     impl Table {
         fn new() -> Self {
-            Self { files: BTreeMap::new_in(TestHeap) }
+            Self {
+                files: BTreeMap::new_in(TestHeap),
+                links: BTreeMap::new_in(TestHeap),
+                extra_names: BTreeMap::new_in(TestHeap),
+            }
         }
         fn put(&mut self, path: &'static str, body: &'static str) {
             self.files.insert(path.as_bytes(), body.as_bytes());
+        }
+        fn link(&mut self, from: &'static str, to: &'static str) {
+            self.links.insert(from.as_bytes(), to.as_bytes());
+        }
+        fn add_dir_entry(&mut self, dir: &'static str, name: &'static [u8]) {
+            let mut list = self.extra_names.remove(dir.as_bytes()).unwrap_or_else(|| OwnedVec::new_in(TestHeap));
+            list.push(name);
+            self.extra_names.insert(dir.as_bytes(), list);
         }
     }
 
@@ -331,6 +526,11 @@ mod tests {
         }
         fn names(&mut self, dir: &[u8], alloc: TestHeap) -> Result<Option<OwnedVec<OwnedVec<u8, TestHeap>, TestHeap>>, Never> {
             let mut out: OwnedVec<OwnedVec<u8, TestHeap>, TestHeap> = OwnedVec::new_in(alloc);
+            if let Some(extra) = self.extra_names.get(dir) {
+                for &name in extra.iter() {
+                    out.push(OwnedVec::from_slice_in(name, alloc));
+                }
+            }
             for (p, _) in self.files.iter() {
                 let Some(rest) = p.strip_prefix(dir).and_then(|r| r.strip_prefix(b"/")) else { continue };
                 let name = rest.split(|c| *c == b'/').next().unwrap_or(rest);
@@ -344,7 +544,8 @@ mod tests {
             self.files.contains_key(path)
         }
         fn canonical(&mut self, path: &[u8], alloc: TestHeap) -> Result<OwnedVec<u8, TestHeap>, Never> {
-            Ok(OwnedVec::from_slice_in(path, alloc))
+            let resolved = self.links.get(path).copied().unwrap_or(path);
+            Ok(OwnedVec::from_slice_in(resolved, alloc))
         }
     }
 
@@ -408,5 +609,107 @@ mod tests {
         let text = blaze_text::text_in(TestHeap, |out| out.show(&e));
         assert!(text.contains("has no message n"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn unpacked_dirs_refuses_symlink_escape_prefix_confusion_and_manifest_escape() {
+        // Direct symlink escape outside /d/extensions
+        let mut t = Table::new();
+        t.put("/d/extensions/evil/manifest.json", r#"{"name":"x","version":"1"}"#);
+        t.link("/d/extensions/evil", "/etc/evil");
+        assert!(matches!(unpacked_dirs(&mut t, b"/d", TestHeap), Err(ListError::PathEscape { .. })));
+
+        // Prefix confusion: /d/extensions2/evil starts with "/d/extensions" bytes but is outside it
+        let mut t = Table::new();
+        t.put("/d/extensions/evil/manifest.json", r#"{"name":"x","version":"1"}"#);
+        t.link("/d/extensions/evil", "/d/extensions2/evil");
+        assert!(matches!(unpacked_dirs(&mut t, b"/d", TestHeap), Err(ListError::PathEscape { .. })));
+
+        // manifest.json symlink escaping the extension root
+        let mut t = Table::new();
+        t.put("/d/extensions/ok/manifest.json", r#"{"name":"x","version":"1"}"#);
+        t.link("/d/extensions/ok/manifest.json", "/etc/secret.json");
+        assert!(matches!(unpacked_dirs(&mut t, b"/d", TestHeap), Err(ListError::PathEscape { .. })));
+    }
+
+    #[test]
+    fn unpacked_dirs_refuses_traversal_and_nul_entries() {
+        for bad in [&b".."[..], b".", b"a/b", b"a\\b", b"a\0b"] {
+            let mut t = Table::new();
+            t.add_dir_entry("/d/extensions", bad);
+            assert!(matches!(unpacked_dirs(&mut t, b"/d", TestHeap), Err(ListError::InvalidPath { .. })));
+        }
+        let mut t = Table::new();
+        assert!(matches!(unpacked_dirs(&mut t, b"/d\0x", TestHeap), Err(ListError::InvalidPath { .. })));
+    }
+
+    #[test]
+    fn localized_refuses_locale_traversal_and_messages_symlink_escape() {
+        for bad_locale in ["../../etc", "..", "/etc", "en/sub", "en\\sub", ""] {
+            assert!(!is_valid_locale(bad_locale), "locale {bad_locale} must be rejected");
+        }
+
+        let mut t = Table::new();
+        t.put("/d/extensions/mine/manifest.json", r#"{"name":"__MSG_n__","version":"1","default_locale":"../../etc"}"#);
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::InvalidLocale { .. })));
+
+        let mut t = Table::new();
+        t.put("/d/extensions/mine/manifest.json", r#"{"name":"__MSG_n__","version":"1","default_locale":"en"}"#);
+        t.put("/d/extensions/mine/_locales/en/messages.json", r#"{"n":{"message":"secret"}}"#);
+        t.link("/d/extensions/mine/_locales/en/messages.json", "/etc/messages.json");
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::PathEscape { .. })));
+    }
+
+    #[test]
+    fn preferences_refuses_store_traversal_invalid_id_and_bad_popup() {
+        // Store extension with traversal path
+        let mut t = Table::new();
+        t.put(
+            "/d/profile/Default/Preferences",
+            r#"{"extensions":{"settings":{"abc":{"location":1,"path":"../../etc","disable_reasons":[]}}}}"#,
+        );
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::InvalidPath { .. })));
+
+        // Store extension with absolute path
+        let mut t = Table::new();
+        t.put(
+            "/d/profile/Default/Preferences",
+            r#"{"extensions":{"settings":{"abc":{"location":1,"path":"/etc/ext","disable_reasons":[]}}}}"#,
+        );
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::InvalidPath { .. })));
+
+        // Invalid extension id
+        let mut t = Table::new();
+        t.put(
+            "/d/profile/Default/Preferences",
+            r#"{"extensions":{"settings":{"../evil":{"location":1,"path":"abc/1.0","disable_reasons":[]}}}}"#,
+        );
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::InvalidId { .. })));
+
+        // Inline manifest in Preferences cannot bypass extension-root canonical confinement
+        let mut t = Table::new();
+        t.put(
+            "/d/profile/Default/Preferences",
+            r#"{"extensions":{"settings":{"abc":{"location":1,"path":"abc/1.0","disable_reasons":[],"manifest":{"name":"Inline","version":"1.0"}}}}}"#,
+        );
+        t.link("/d/profile/Default/Extensions/abc/1.0", "/etc/evil");
+        assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::PathEscape { .. })));
+
+        // Valid popup with URL in query string is accepted, while absolute URL in path is rejected
+        assert!(is_valid_popup("popup.html?next=https://example.com"));
+        assert!(!is_valid_popup("https://evil.com/popup.html"));
+        assert!(!is_valid_popup("popup.html?next=https://example.com\0"));
+
+        // Malicious action.default_popup
+        for bad_popup in [
+            r#"{"name":"Bad","version":"1","action":{"default_popup":"../../other/p.html"}}"#,
+            r#"{"name":"Bad","version":"1","action":{"default_popup":"https://evil.com/popup.html"}}"#,
+            r#"{"name":"Bad","version":"1","action":{"default_popup":"///#frag"}}"#,
+            r#"{"name":"Bad","version":"1","action":{"default_popup":"sub\\p.html"}}"#,
+        ] {
+            let mut t = Table::new();
+            t.put("/d/extensions/mine/manifest.json", bad_popup);
+            assert!(matches!(list(&mut t, b"/d", TestHeap), Err(ListError::InvalidPopup { .. })), "{bad_popup}");
+        }
     }
 }

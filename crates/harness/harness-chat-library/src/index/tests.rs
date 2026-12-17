@@ -152,15 +152,19 @@ impl Show for Broken {
     }
 }
 
+impl core::fmt::Display for Broken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
 /// The invariant: one unreadable source is reported and loses its old searchable contents, while other source
 /// updates commit and remain searchable. The schedule chooses which source fails; all IO is injected.
 #[test]
 fn a_failed_source_does_not_hide_other_chats_or_serve_stale_text() {
     blaze_sim::check(Config::cases(16), |tape| {
         let fail: u64 = tape.int_in(0..=2u64, "the failing source");
-        if let Err(broken) = failed_source(fail, Plant::None) {
-            panic!("{}", Shown(&broken));
-        }
+        failed_source(fail, Plant::None).map_err(blaze_sim::Broken::Oracle)
     });
 }
 
@@ -255,11 +259,7 @@ fn restore(bytes: &[u8]) -> Index<TestHeap> {
 /// this simulation tests our replacement/deletion decisions without filesystem, sleeps or an OS process.
 #[test]
 fn incremental_refresh_and_reopen_equal_a_fresh_index() {
-    blaze_sim::check(Config::cases(32), |tape| {
-        if let Err(broken) = simulate(tape, false) {
-            panic!("{}", Shown(&broken));
-        }
-    });
+    blaze_sim::check(Config::cases(32), |tape| simulate(tape, false).map_err(blaze_sim::Broken::Oracle));
 }
 
 /// One chat the source snapshot holds: its title, text and update time.
@@ -345,4 +345,33 @@ fn another_schema_and_corrupt_metadata_are_refused_by_name() {
     let error = expect_err(index.search("", 20));
     assert!(error.index.as_str() == "<simulated chat index>");
     assert!(matches!(error.why, IndexWhy::Record { .. }));
+}
+
+#[test]
+fn open_refuses_symlink_and_parent_traversal() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!("harness-chat-lib-idx-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    expect_ok(std::fs::create_dir_all(&dir.0));
+    #[cfg(unix)]
+    {
+        let target = dir.0.join("target.sqlite");
+        let link = dir.0.join("link.sqlite");
+        expect_ok(std::fs::write(&target, b"placeholder"));
+        expect_ok(std::os::unix::fs::symlink(&target, &link));
+
+        let link_str = expect_ok(link.to_str().ok_or("non-utf8 path"));
+        let err = expect_err(Index::open(link_str, H));
+        assert!(matches!(err.why, IndexWhy::Stat(Os::Errno(Errno::Loop))));
+    }
+
+    let dir_str = expect_ok(dir.0.to_str().ok_or("non-utf8 path"));
+    let traversal = text_in(H, |o| o.str(dir_str).str("/sub/../chat.sqlite"));
+    let err = expect_err(Index::open(traversal.as_str(), H));
+    assert!(matches!(err.why, IndexWhy::Stat(Os::Errno(Errno::Inval))));
 }

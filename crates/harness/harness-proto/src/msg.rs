@@ -738,7 +738,8 @@ impl<A: Allocator + Clone> FromValue<A> for RunReq<A> {
                     stage: f.take_opt("stage")?,
                     stream: match f.take_opt("stream")? {
                         Some(s) => s,
-                        None => wire::text(DEFAULT_STREAM, a.clone()),
+                        None => wire::try_text(DEFAULT_STREAM, a.clone())
+                            .map_err(|_e| wire::alloc_error(a.clone(), "run_read stream"))?,
                     },
                     offset: or_default(f, "offset", a)?,
                     max_bytes: f.take_opt("max_bytes")?,
@@ -766,7 +767,12 @@ impl<A: Allocator + Clone> Reply<A> {
                 let mut models = BTreeMap::new_in(a.clone());
                 if let Some(m) = f.cursor_opt("models")?.filter(|m| !m.is_null()) {
                     m.entries(|kind, list| {
-                        models.insert(wire::text(kind, a.clone()), list.get()?);
+                        let key = wire::try_text(kind, a.clone())
+                            .map_err(|_e| wire::alloc_error(a.clone(), "session model kind"))?;
+                        let value = list.get()?;
+                        models
+                            .try_insert(key, value)
+                            .map_err(|_refused| wire::alloc_error(a.clone(), "session model entry"))?;
                         Ok::<(), ShapeError<A>>(())
                     })?;
                 }
@@ -844,8 +850,89 @@ fn read_text_map<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<BTreeMap
     let a = c.alloc().clone();
     let mut out = BTreeMap::new_in(a.clone());
     c.entries(|k, v| {
-        out.insert(wire::text(k, a.clone()), v.get()?);
+        let key = wire::try_text(k, a.clone()).map_err(|_e| wire::alloc_error(a.clone(), "environment key"))?;
+        let val = wire::try_text(v.text()?, a.clone()).map_err(|_e| wire::alloc_error(a.clone(), "environment value"))?;
+        out.try_insert(key, val).map_err(|_refused| wire::alloc_error(a.clone(), "environment entry"))?;
         Ok::<(), ShapeError<A>>(())
     })?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbor::{decode, encode};
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
+
+    #[test]
+    fn open_record_entries_cannot_smuggle_envelope_tags() -> Result<(), crate::cbor::Error<TestHeap>> {
+        let h = TestHeap;
+        let mut smuggled = Map::new_in(h);
+        smuggled.insert(wire::text("t", h), Value::Text(wire::text("hello", h)));
+        smuggled.insert(wire::text("op", h), Value::Text(wire::text("shutdown", h)));
+        smuggled.insert(wire::text("reply", h), Value::Text(wire::text("ok", h)));
+        smuggled.insert(wire::text("id", h), Value::Text(wire::text("t1", h)));
+
+        let repl = Up::Req(Request::ReplTask { task: smuggled.clone() });
+        let decoded_repl: Up<TestHeap> = decode(encode(&repl, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_repl,
+            Up::Req(Request::ReplTask { ref task })
+                if task.get("id").and_then(Value::as_str) == Some("t1")
+                    && task.get("t").is_none()
+                    && task.get("op").is_none()
+        ));
+
+        let spawn = Up::Req(Request::SpawnObject { opts: smuggled.clone() });
+        let decoded_spawn: Up<TestHeap> = decode(encode(&spawn, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_spawn,
+            Up::Req(Request::SpawnObject { ref opts })
+                if opts.get("id").and_then(Value::as_str) == Some("t1")
+                    && opts.get("t").is_none()
+                    && opts.get("op").is_none()
+        ));
+
+        let record = Down::Reply(Reply::Record(smuggled));
+        let decoded_record: Down<TestHeap> = decode(encode(&record, h).as_slice(), h)?;
+        assert!(matches!(
+            decoded_record,
+            Down::Reply(Reply::Record(ref rec))
+                if rec.get("id").and_then(Value::as_str) == Some("t1")
+                    && rec.get("t").is_none()
+                    && rec.get("reply").is_none()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn map_decode_returns_error_on_allocation_failure() {
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::never(&counting);
+        let env_val = blaze_data::value!(in &failing; {"A": "1", "B": "2"});
+        // Single-shot failures: key allocation, value allocation, and BTreeMap node allocation without panicking or leaking.
+        for offset in 0..3 {
+            let start = failing.seen();
+            failing.fail_at(start + offset);
+            let res = read_text_map(&Cursor::root(&env_val, &failing));
+            assert!(res.is_err());
+        }
+        failing.fail_at(usize::MAX);
+        let ok = read_text_map(&Cursor::root(&env_val, &failing));
+        assert!(ok.is_ok());
+        drop(ok);
+        drop(env_val);
+        counting.assert_empty();
+
+        // Persistent exhaustion: every allocation after the budget fails, so error construction must not allocate.
+        let pool = blaze_own::Inline::<4096>::new();
+        let persistent_env = blaze_data::value!(in &pool; {"A": "1", "B": "2"});
+        for budget in 0usize..=2 {
+            let exhausted = blaze_own::Inline::<4096>::new();
+            let _fill = blaze_own::Vec::<u8, _>::with_capacity_in(4096 - budget, &exhausted);
+            assert_eq!(exhausted.remaining(), budget);
+            let res = read_text_map(&Cursor::root(&persistent_env, &exhausted));
+            assert!(matches!(res, Err(ref err) if matches!(err.shape, blaze_data::Shape::Invalid { .. })));
+        }
+    }
 }

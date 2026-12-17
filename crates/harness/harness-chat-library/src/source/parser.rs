@@ -239,15 +239,18 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
             let t = &mut self.session.title;
             t.clear();
             // Bound the copy even when a single word spans the entire record.
-            let mut left = 200;
+            let mut left = 200usize;
             for (i, word) in title.split_whitespace().take(24).enumerate() {
                 if i > 0 {
+                    if left <= 1 {
+                        break;
+                    }
                     t.push(' ');
-                    left -= 1;
+                    left = left.saturating_sub(1);
                 }
                 for ch in word.chars().take(left) {
                     t.push(ch);
-                    left -= 1;
+                    left = left.saturating_sub(1);
                 }
                 if left == 0 {
                     break;
@@ -581,7 +584,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 self.session.chat_id = text_in(a, |o| o.byte(b's').int(id));
             } else {
                 let stem = file_stem(&self.source.path);
-                let id = if self.source.provider == Provider::Codex { stem.get(stem.len().saturating_sub(36)..).unwrap_or("") } else { stem };
+                let id = if self.source.provider == Provider::Codex {
+                    let start = stem.char_indices().rev().nth(35).map_or(0, |(i, _)| i);
+                    stem.get(start..).unwrap_or(stem)
+                } else {
+                    stem
+                };
                 if id.is_empty() {
                     return Err(self.fail(ParseWhy::NoConversationId));
                 }
@@ -618,20 +626,23 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     }
 }
 
+/// Deepest nested content container walked (matches JSON's shipped depth limit).
+const MAX_CONTENT_DEPTH: usize = 128;
+
 /// The text of a message's content: a string; a list's items' texts, the empty ones left out, joined by newlines; a
 /// map's `text` (else its `content`); nothing for anything else.
 fn content_text<A: Allocator + Copy>(v: Option<&Value<A>>, alloc: A) -> String<A> {
     let mut out = String::new_in(alloc);
     if let Some(v) = v {
-        content_into(v, &mut out);
+        content_into(v, &mut out, MAX_CONTENT_DEPTH);
     }
     out
 }
 
-fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
+fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>, left: usize) {
     match v {
         Value::Text(s) => out.push_str(s),
-        Value::List(items) => {
+        Value::List(items) if left > 0 => {
             let mut wrote = false;
             for item in items.iter() {
                 let mark = out.len();
@@ -639,7 +650,7 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
                     out.push('\n');
                 }
                 let start = out.len();
-                content_into(item, out);
+                content_into(item, out, left - 1);
                 if out.len() == start {
                     out.truncate(mark);
                 } else {
@@ -647,11 +658,11 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
                 }
             }
         }
-        Value::Map(m) => {
+        Value::Map(m) if left > 0 => {
             if let Some(inner) = m.get("text").or_else(|| m.get("content")) {
-                content_into(inner, out);
+                content_into(inner, out, left - 1);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {}
+        Value::List(_) | Value::Map(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {}
     }
 }
