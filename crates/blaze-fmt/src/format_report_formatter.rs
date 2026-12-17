@@ -1,5 +1,6 @@
 // Follows `src/tools/rustfmt/src/format_report_formatter.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use crate::span::{CharPos, Pos};
 use crate::{ErrorKind, FormatReport};
 use core::fmt::{self, Display};
 use core::ops::Range;
@@ -238,7 +239,7 @@ fn render_diagnostic<M: Display, P: Display>(
 
     let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
     let last_line = diag.line.saturating_add(line_count - 1);
-    let gutter_width = last_line.max(1).ilog10() as usize + 1;
+    let gutter_width = CharPos::from_u32(last_line.max(1).ilog10() + 1).to_usize();
 
     let id = diag.is_internal.then_some("internal");
     styled.write_title(f, diag.level, id, diag.message)?;

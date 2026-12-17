@@ -1019,7 +1019,13 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             }
         }
         let alloc = Alloc::global();
-        let _ = with alloc = alloc { parse_index(&files[2]) };
+        // Mutations may be refused. Any accepted index must still be strictly ordered.
+        let parsed = with alloc = alloc { parse_index(&files[2]) };
+        if let Ok(index) = parsed {
+            assert!(index.entries.windows(2).all(|pair| {
+                matches!(pair, [a, b] if a.path.as_bytes() < b.path.as_bytes())
+            }));
+        }
     }
     Ok(())
 }

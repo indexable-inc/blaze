@@ -58,6 +58,15 @@ use crate::Severity;
 use text::{Ink, Pen, Plant, Sink, Style};
 pub use text::{Buffer, Output};
 
+// Frame positions and display widths saturate at the u32 wire limit.
+fn frame_size(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn index_of(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
 /// How many colours the terminal draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Colour {
@@ -368,7 +377,7 @@ impl Counts {
             counts.add(finding.severity, !finding.fix.is_empty());
             files.insert(finding.file);
         }
-        counts.files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+        counts.files = frame_size(files.len());
         counts
     }
 }
@@ -433,7 +442,7 @@ fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant
 
 fn check(input: &Input<'_>) -> Result<(), FrameError> {
     for (at, finding) in input.findings.iter().enumerate() {
-        let Some(source) = input.sources.get(finding.file as usize) else {
+        let Some(source) = input.sources.get(index_of(finding.file)) else {
             return Err(FrameError::NoSource { finding: at, file: finding.file, sources: input.sources.len() });
         };
         let len = source.text.len();
@@ -443,7 +452,7 @@ fn check(input: &Input<'_>) -> Result<(), FrameError> {
             .chain(finding.fix.iter().zip(finding.fix.iter().skip(1)).map(|(prev, next)| (prev.end, next.start)))
             .chain(finding.item.map(|it| (it, it)));
         for (start, end) in ranges {
-            if start > end || end as usize > len {
+            if start > end || index_of(end) > len {
                 return Err(FrameError::OutOfRange { finding: at, start, end, len });
             }
         }
@@ -463,7 +472,7 @@ impl Position {
     const START: Self = Self { at: 0, line: 1, col: 1 };
 
     fn advance(&mut self, text: &[u8], byte: u32) -> (u32, u32) {
-        let end = (byte as usize).min(text.len());
+        let end = index_of(byte).min(text.len());
         while self.at < end {
             let Some(&first) = text.get(self.at) else { break };
             if first == b'\n' {
@@ -472,7 +481,7 @@ impl Position {
             } else {
                 self.col = self.col.saturating_add(1);
             }
-            let len = first.leading_ones() as usize;
+            let len = index_of(first.leading_ones());
             self.at += if (2..=4).contains(&len)
                 && text.get(self.at..self.at + len).is_some_and(|bytes| core::str::from_utf8(bytes).is_ok())
             {
@@ -493,7 +502,7 @@ pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 
 /// `path:line:col: level[rule]: message`, every control a stand-in.
 fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>, position: &mut Position) {
-    let Some(source) = input.sources.get(finding.file as usize) else { return };
+    let Some(source) = input.sources.get(index_of(finding.file)) else { return };
     let (line, col) = position.advance(source.text, finding.primary.start);
     let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
@@ -596,11 +605,11 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             continue;
         }
         let word = if count == 1 { one } else { many };
-        fits = part(&mut pen, digits(count) + 1 + word.len() as u32, &|pen| {
+        fits = part(&mut pen, digits(count) + 1 + frame_size(word.len()), &|pen| {
             let style = Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } };
             pen.style(style);
             pen.out.int(count).str(" ").str(word);
-            pen.cols += digits(count) + 1 + word.len() as u32;
+            pen.cols += digits(count) + 1 + frame_size(word.len());
         });
     }
     // A stage missing: never `ok`, and each list said (the first word `incomplete`).
@@ -610,7 +619,7 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
         })
     };
     let list = |pen: &mut Pen<'_, '_>, lead: &str, items: &[&str]| {
-        pen.put(Style::DIM, lead, lead.chars().count() as u32);
+        pen.put(Style::DIM, lead, frame_size(lead.chars().count()));
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 pen.put(Style::DIM, ", ", 2);
@@ -652,14 +661,14 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
     }
     let files = if closing.checked == 1 { " file checked" } else { " files checked" };
     fits = fits
-        && part(&mut pen, digits(closing.checked) + files.len() as u32, &|pen| {
+        && part(&mut pen, digits(closing.checked) + frame_size(files.len()), &|pen| {
             pen.style(Style::DIM);
             pen.out.int(closing.checked).str(files);
-            pen.cols += digits(closing.checked) + files.len() as u32;
+            pen.cols += digits(closing.checked) + frame_size(files.len());
         });
     let time = duration(closing.nanos);
     let time = time.as_str();
-    fits = fits && part(&mut pen, time.len() as u32, &|pen| pen.put(Style::DIM, time, time.len() as u32));
+    fits = fits && part(&mut pen, frame_size(time.len()), &|pen| pen.put(Style::DIM, time, frame_size(time.len())));
     if let Some(changed) = closing.changed.filter(|_| fits) {
         match changed {
             0 => part(&mut pen, 15, &|pen| pen.put(Style::DIM, "nothing changed", 15)),
@@ -690,17 +699,17 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
     let style = Style { fg: ink.colour(), ..Style::BOLD };
     let width = usize::from(pen.caps.width.max(1));
     if label.len() + 5 <= width {
-        pen.put(style, label, label.len() as u32);
+        pen.put(style, label, frame_size(label.len()));
         pen.put(punctuation, ":", 1);
         return;
     }
     while label.is_char_boundary(width) {
         let (line, rest) = label.split_at(width);
-        pen.put(style, line, width as u32);
+        pen.put(style, line, frame_size(width));
         pen.end();
         label = rest;
     }
-    pen.put(style, label, label.len() as u32);
+    pen.put(style, label, frame_size(label.len()));
     pen.put(punctuation, ":", 1);
     pen.end();
 }
@@ -753,8 +762,10 @@ pub(crate) fn message_into(out: &mut dyn Output<'_>, severity: Severity, headlin
 pub enum HelpError {
     /// The edit's range is not in the text, or is not on one line.
     NotOneLine { start: u32, end: u32, len: usize },
-    /// The line is not UTF-8.
+    /// The edit splits a character on the line.
     NotText { line: u32 },
+    /// UTF-8 decoding failed on the given line.
+    InvalidUtf8 { line: u32, source: core::str::Utf8Error },
 }
 
 /// Advice attached to an error (the error stands either way): `help: words`, then, for a fix,
@@ -777,16 +788,17 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
     let mut lines = None;
     if let Some(e) = fix {
         let bad = HelpError::NotOneLine { start: e.start, end: e.end, len: text.len() };
-        let (s, x) = (e.start as usize, e.end as usize);
+        let (s, x) = (index_of(e.start), index_of(e.end));
         if text.get(s..x).ok_or(bad)?.contains(&b'\n') {
             return Err(bad);
         }
         let prefix = text.get(..s).ok_or(bad)?;
         let first = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let last = text.get(x..).ok_or(bad)?.iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
-        let number = (prefix.iter().filter(|&&b| b == b'\n').count() as u32).saturating_add(1);
+        let number = frame_size(prefix.iter().filter(|&&b| b == b'\n').count()).saturating_add(1);
         let invalid = HelpError::NotText { line: number };
-        let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?).map_err(|_| invalid)?;
+        let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?)
+            .map_err(|source| HelpError::InvalidUtf8 { line: number, source })?;
         let before = line.get(..s - first).ok_or(invalid)?;
         let removed = line.get(s - first..x - first).ok_or(invalid)?;
         let after = line.get(x - first..).ok_or(invalid)?;

@@ -75,7 +75,7 @@ impl Mapped {
     fn payload(&self, entry: &Entry) -> Option<&[u8]> {
         let Ok(start) = usize::try_from(entry.at) else { return None };
         let end = start.checked_add(entry.len.widen_to::<usize>())?;
-        if start < HEADER || end as u64 > self.seg.index_at {
+        if start < HEADER || end.widen_to::<u64>() > self.seg.index_at {
             return None;
         }
         self.map.bytes().get(start..end)
@@ -215,7 +215,14 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     live: AtomicBool::new(is_live(&seg)),
                 },
             );
-            inserted.map_err(|_| StoreError::Other { what: "duplicate segment in the insert-only mapping table" })?;
+            if let Err(occupied) = inserted {
+                let what = if occupied.current.seg.digest == occupied.not_inserted.seg.digest {
+                    "duplicate segment in the insert-only mapping table"
+                } else {
+                    "conflicting segment digests in the insert-only mapping table"
+                };
+                return Err(StoreError::Other { what });
+            }
         }
         // A replacement may itself be an old, resurrected mapping. Activate all
         // such rows before retiring anything, just as for newly inserted rows.
@@ -276,7 +283,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     // refresh uses only try_insert, so even a duplicate cannot retire the
                     // box. The pin acquired the published entry, which stays allocated for
                     // &self. Its Mapping retains the immutable bytes and live is atomic.
-                    let mapped: &Mapped = unsafe { &*(mapped as *const Mapped) };
+                    let mapped: &Mapped = unsafe { &*core::ptr::from_ref(mapped) };
                     let row = crate::prefix::<ENTRY>(run.get(i.checked_mul(ENTRY)?..)?)?;
                     return Some((mapped, Entry::read(row)));
                 }
@@ -289,14 +296,18 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// through [`Store::put`] gets one on its first put; a pool that names its workers (a
     /// simulation's) asks for them here.
     pub fn lane(&self) -> Result<LaneId, StoreError> {
-        let id = self.next_lane.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        let Ok(id) = self.next_lane.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             (id < LANES_MOST).then(|| id + 1)
-        }).map_err(|_| StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" })?;
+        }) else {
+            return Err(StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" });
+        };
         let mut open = Vec::with_capacity_in(self.writes.len(), Global);
         open.extend(self.writes.iter().map(|it| Held::new(*it)));
         let lanes = self.lanes.pin();
         let lane = Lock::new("store.plain.lane", Lane { open, flushing: None });
-        lanes.try_insert(id, CachePadded::new(lane)).map_err(|_| StoreError::Other { what: "duplicate lane id" })?;
+        if lanes.try_insert(id, CachePadded::new(lane)).is_err() {
+            return Err(StoreError::Other { what: "duplicate lane id" });
+        }
         Ok(LaneId(id))
     }
 
@@ -361,11 +372,11 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             .find(|it| it.batch().namespace() == namespace).map_or(0, |it| it.batch().bytes());
         let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace)
             .ok_or(PutError::NotWritable { namespace })?;
-        let end = flushing.saturating_add(held.batch().bytes()).saturating_add(value.len() as u64);
-        if (end > format::OFFSET_MOST || format::aligned(end) > isize::MAX as u64)
+        let end = flushing.saturating_add(held.batch().bytes()).saturating_add(value.len().widen_to::<u64>());
+        if (end > format::OFFSET_MOST || format::aligned(end) > (usize::MAX >> 1).widen_to::<u64>())
             && held.get(&key).is_none()
         {
-            return Err(PutError::TooLong { key, len: value.len() as u64 });
+            return Err(PutError::TooLong { key, len: value.len().widen_to::<u64>() });
         }
         held.put(key, tag, value)
     }
@@ -486,7 +497,7 @@ fn own_proof(generation: u64) -> Proof {
 /// A read of kind `asked` at `key`, which holds `held_len` bytes of kind `held_tag` (rule 21):
 /// no value of the read's to compare, so no length and no differing byte.
 fn read_of_another_kind(key: blaze_ids::ContentId, asked: Tag, held: Holder, held_tag: Tag, held_len: usize) -> TwoValues {
-    TwoValues { key, tag: asked, len: None, held_tag, held_len: held_len as u64, held, differs_at: None }
+    TwoValues { key, tag: asked, len: None, held_tag, held_len: held_len.widen_to::<u64>(), held, differs_at: None }
 }
 
 /// `entry`'s payload in `mapped`, copied into `frame`, with its tag and proof.

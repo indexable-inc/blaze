@@ -77,7 +77,7 @@ pub enum LitError {
     InvalidIntSuffix(Symbol),
     InvalidFloatSuffix(Symbol),
     NonDecimalFloat(u32), // u32 is the base
-    IntTooLarge(u32),     // u32 is the base
+    InvalidInteger { base: u32, source: core::num::ParseIntError },
 }
 
 impl LitKind {
@@ -368,5 +368,5 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
 
     u128::from_str_radix(digits, base)
         .map(|i| LitKind::Int(i.into(), ty))
-        .map_err(|_| LitError::IntTooLarge(base))
+        .map_err(|source| LitError::InvalidInteger { base, source })
 }

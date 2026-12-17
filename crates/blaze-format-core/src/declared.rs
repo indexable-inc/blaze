@@ -503,7 +503,7 @@ macro_rules! record {
                             offset != ::core::primitive::usize::MAX,
                             ::core::concat!("missing reflected field ", ::core::stringify!($field)),
                         );
-                        offset as u64
+                        $crate::derive_record::usize_to_u64(offset)
                     }),
                     $crate::Part::Schema(<$ty as $crate::Record>::SCHEMA),
                 )*

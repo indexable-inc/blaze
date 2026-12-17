@@ -185,7 +185,7 @@ impl CCompiler for Fake<'_> {
                 reads.push(GuardedString::from_str_in(path, alloc));
             }
         }
-        let file = self.area.borrow_mut().put(&object).map_err(|_| Refused { words: GuardedString::from_str_in("the area refused", alloc) })?;
+        let file = self.area.borrow_mut().put(&object).map_err(|StoreFailed| Refused { words: GuardedString::from_str_in("the area refused", alloc) })?;
         Ok(Compiled::Made { object: file, reads })
     }
 }
@@ -198,7 +198,7 @@ struct Files {
 
 impl Files {
     fn put(&mut self, bytes: &[u8]) -> Result<FileRef, StoreFailed> {
-        let file = FileRef { sha256: ContentId::of("c_tasks test area", bytes).0, len: bytes.len() as u64 };
+        let file = FileRef { sha256: ContentId::of("c_tasks test area", bytes).0, len: crate::wire_len(bytes.len()) };
         if !self.held.iter().any(|(f, _)| *f == file) {
             self.held.push((file, bytes.to_vec()));
         }
@@ -323,7 +323,7 @@ fn a_run_then_a_check_then_a_run() {
     // `check` asks for no object and no archive: it opens the script's record and stops. The
     // store gains nothing and the record is the bytes it was.
     let held = store.held.len();
-    let _ = OutputsRef::open(&record).expect("check opens the record");
+    OutputsRef::open(&record).expect("check opens the record");
     assert_eq!(store.held.len(), held);
     assert_eq!(record.as_slice(), before.as_slice(), "the script's record is unchanged");
     let (objects, archives, second) = run("foo", &record, &world, &files, &mut store, 1, false);
@@ -507,7 +507,7 @@ impl Worlds {
 
 impl Todays for Worlds {
     fn of(&self, state: u32) -> &dyn Today {
-        &self.0[state as usize]
+        &self.0[usize::try_from(state).expect("state index")]
     }
 }
 
@@ -521,7 +521,7 @@ impl CCompiler for PerState<'_> {
     const KIND: CompilerKind = CompilerKind::ShelfClang;
 
     fn compile<'a>(&mut self, unit: &Compile<'_, '_>, alloc: Alloc<'a>) -> Result<Compiled<'a>, Refused<'a>> {
-        Fake { world: &self.worlds.0[unit.state as usize], area: self.area, ran: 0, leaks_host: false }.compile(unit, alloc)
+        Fake { world: &self.worlds.0[usize::try_from(unit.state).expect("unit state index")], area: self.area, ran: 0, leaks_host: false }.compile(unit, alloc)
     }
 }
 
@@ -1010,7 +1010,7 @@ fn archive_append_keeps_duplicates_and_replace_uses_member_names() {
     let bytes = state_record(&requests[..6], &[&[]], &[], alloc);
     let outputs = OutputsRef::open(&bytes).expect("opens");
     let planned = plan(&outputs, &roots(), &["libx.a"], alloc).expect("plans");
-    let members = planned.archives[0].members.iter().map(|index| planned.units[*index as usize].output);
+    let members = planned.archives[0].members.iter().map(|index| planned.units[usize::try_from(*index).expect("archive member index")].output);
     assert!(members.eq([new, b, b]));
 
     let bytes = state_record(&requests, &[&[]], &[], alloc);

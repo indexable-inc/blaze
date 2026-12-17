@@ -24,17 +24,23 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Vec,
+    Alloc, Erased, Int as _, cap::Vec,
     planted::{NoPlant, Planted},
 };
 
 use crate::{
     error::{Error, Field, Name, PathWhy, Why},
-    path::{Paths, normalize},
+    path::{Paths, normalize, path_length},
     plant::TarPlant,
 };
 
 pub(crate) const BLOCK: usize = 512;
+
+pub(crate) fn padding(size: u64) -> u16 {
+    // A tar block is 2^9 bytes. The low nine bits of -size give its padding.
+    let [lo, hi, ..] = size.wrapping_neg().to_le_bytes();
+    u16::from_le_bytes([lo, hi]) & 511
+}
 
 /// Whether an archive may hold links.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -137,30 +143,36 @@ enum Out {
 
 /// Even a local header containing only ignored keys requires a following entry.
 /// GNU and pax share the same slots so neither can overwrite the other's name.
-struct Overrides<A: Allocator> {
-    path: Option<Vec<u8, A>>,
-    link: Option<Vec<u8, A>>,
+struct Overrides {
+    // Names are staged directly in raw and target until the entry consumes them.
+    path: bool,
+    link: bool,
     size: Option<u64>,
 }
 
-impl<A: Allocator> Overrides<A> {
-    const EMPTY: Self = Self { path: None, link: None, size: None };
+impl Overrides {
+    const EMPTY: Self = Self { path: false, link: false, size: None };
 }
 
 /// The tar reader: see the module. `P` is the plant seam (D165): shipped code names
 /// [`Reader`], this with [`NoPlant`].
 pub struct PlantedReader<A: Allocator, P> {
+    alloc: A,
+    inner: ReaderState<P>,
+}
+
+struct ReaderState<P> {
     limits: Limits,
     state: State,
     header: [u8; BLOCK],
     have: usize,
-    meta: Vec<u8, A>,
-    pending: Option<Overrides<A>>,
-    raw: Vec<u8, A>,
-    path: Vec<u8, A>,
-    target: Vec<u8, A>,
-    resolved: Vec<u8, A>,
-    paths: Paths<A>,
+    meta: Vec<u8>,
+    pending: Option<Overrides>,
+    raw: Vec<u8>,
+    path: Vec<u8>,
+    target: Vec<u8>,
+    resolved: Vec<u8>,
+    paths: Paths,
     tag: Tag,
     size: u64,
     mode: u32,
@@ -170,7 +182,6 @@ pub struct PlantedReader<A: Allocator, P> {
     entry_at: u64,
     entries: u32,
     total: u64,
-    alloc: A,
     plant: P,
 }
 
@@ -187,18 +198,18 @@ impl<A: Allocator + Clone> PlantedReader<A, NoPlant> {
 impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
     /// [`Reader::new_in`] with its plant seam: `plant` is a control's [`TarPlant`].
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedReader<A, P> {
-        PlantedReader {
+        let state = ReaderState {
             limits,
             state: State::Header,
             header: [0; BLOCK],
             have: 0,
-            meta: Vec::new_in(alloc.clone()),
+            meta: Vec::new(),
             pending: None,
-            raw: Vec::new_in(alloc.clone()),
-            path: Vec::new_in(alloc.clone()),
-            target: Vec::new_in(alloc.clone()),
-            resolved: Vec::new_in(alloc.clone()),
-            paths: Paths::new_in(alloc.clone()),
+            raw: Vec::new(),
+            path: Vec::new(),
+            target: Vec::new(),
+            resolved: Vec::new(),
+            paths: Paths::new(),
             tag: Tag::File,
             size: 0,
             mode: 0,
@@ -207,16 +218,37 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             entry_at: 0,
             entries: 0,
             total: 0,
-            alloc,
             plant,
-        }
+        };
+        PlantedReader { alloc, inner: state }
     }
 
     /// Takes what it can of `input`. After a refusal, every step and finish return that error.
     pub fn step<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, Error> {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.inner.step(input) }
+    }
+}
+
+impl<A: Allocator, P> Drop for PlantedReader<A, P> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.inner.meta.clear_and_free();
+            self.inner.raw.clear_and_free();
+            self.inner.path.clear_and_free();
+            self.inner.target.clear_and_free();
+            self.inner.resolved.clear_and_free();
+            self.inner.paths.release();
+        }
+    }
+}
+
+impl<P: Planted<TarPlant>> ReaderState<P> {
+    fn step<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, Error> using alloc: Alloc<'_> {
         let mut at = 0;
         let out = self.advance(input, &mut at);
-        let out = match self.offset.checked_add(at as u64) {
+        let out = match self.offset.checked_add(at.widen_to::<u64>()) {
             Some(end) => {
                 self.offset = end;
                 out
@@ -231,7 +263,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 Ok(Some(Event::Data { bytes, last }))
             }
             Out::Entry => {
-                let path = core::str::from_utf8(&self.path).map_err(|_| Why::Path(PathWhy::NotUtf8))?;
+                let path = core::str::from_utf8(&self.path).map_err(|e| Why::Path(PathWhy::NotUtf8(e)))?;
                 let kind = match self.tag {
                     Tag::File => Kind::File,
                     Tag::Dir => Kind::Dir,
@@ -254,7 +286,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         }
     }
 
-    fn advance(&mut self, input: &[u8], at: &mut usize) -> Result<Out, Why> {
+    fn advance(&mut self, input: &[u8], at: &mut usize) -> Result<Out, Why> using alloc: Alloc<'_> {
         loop {
             let rest = input.get(*at..).ok_or(Why::Truncated)?;
             match self.state {
@@ -272,8 +304,9 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     }
                     self.have = 0;
                     // `offset` counts the input of earlier steps; this step's is `at`.
-                    self.entry_at = self.offset.checked_add(*at as u64)
-                        .and_then(|end| end.checked_sub(BLOCK as u64))
+                    let block = BLOCK.widen_to::<u64>();
+                    self.entry_at = self.offset.checked_add((*at).widen_to::<u64>())
+                        .and_then(|end| end.checked_sub(block))
                         .ok_or(Why::Number(Field::Size))?;
                     if let Some(out) = self.header()? {
                         return Ok(out);
@@ -283,21 +316,23 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     self.meta.try_extend_from_slice(rest.get(..n).ok_or(Why::Truncated)?).map_err(Why::Alloc)?;
                     *at += n;
-                    if n as u64 == left {
+                    let consumed = n.widen_to::<u64>();
+                    if consumed == left {
                         self.state = State::Skip { left: pad };
                         self.extension(kind)?;
                     } else {
-                        self.state = State::Meta { kind, left: left - n as u64, pad };
+                        self.state = State::Meta { kind, left: left - consumed, pad };
                         return Ok(Out::Need);
                     }
                 }
                 State::Skip { left } => {
                     let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     *at += n;
-                    if n as u64 == left {
+                    let consumed = n.widen_to::<u64>();
+                    if consumed == left {
                         self.state = State::Header;
                     } else {
-                        self.state = State::Skip { left: left - n as u64 };
+                        self.state = State::Skip { left: left - consumed };
                         return Ok(Out::Need);
                     }
                 }
@@ -308,10 +343,11 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     let from = *at;
                     *at += n;
-                    let last = n as u64 == left;
+                    let consumed = n.widen_to::<u64>();
+                    let last = consumed == left;
                     self.state = match last {
                         true => State::Skip { left: pad },
-                        false => State::Body { left: left - n as u64, pad },
+                        false => State::Body { left: left - consumed, pad },
                     };
                     return Ok(Out::Data { from, to: *at, last });
                 }
@@ -320,7 +356,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
     }
 
     /// A whole header block: an end block, a metadata header, or an entry (`Some`).
-    fn header(&mut self) -> Result<Option<Out>, Why> {
+    fn header(&mut self) -> Result<Option<Out>, Why> using alloc: Alloc<'_> {
         let h = &self.header;
         let second = self.state == State::SecondZero;
         if h.iter().all(|&b| b == 0) {
@@ -372,7 +408,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     let why = PathWhy::TooLong { len: u32::try_from(size).unwrap_or(u32::MAX), most };
                     return Err(if kind == b'L' { Why::Path(why) } else { Why::Target(why) });
                 }
-                let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
+                let pad = u64::from(padding(size));
                 // Grow only as bytes arrive. A truncated header alone must
                 // never allocate its entire claimed payload.
                 self.meta.clear();
@@ -383,10 +419,9 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         }
     }
 
-    fn entry_header(&mut self, kind: u8, header_size: u64) -> Result<Option<Out>, Why> {
+    fn entry_header(&mut self, kind: u8, header_size: u64) -> Result<Option<Out>, Why> using alloc: Alloc<'_> {
         let h = self.header;
         let ustar = h.get(257..263).ok_or(Why::Truncated)? == b"ustar\0";
-        self.raw.clear();
         let overrides = self.pending.take().unwrap_or(Overrides::EMPTY);
         let name = cstring(h.get(..100).ok_or(Why::Truncated)?).map_err(Why::Path)?;
         let prefix = if ustar {
@@ -394,21 +429,20 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         } else {
             &[]
         };
-        match overrides.path {
-            Some(long) => self.raw = long,
-            None => {
-                if !prefix.is_empty() {
-                    self.raw.try_extend_from_slice(prefix).map_err(Why::Alloc)?;
-                    self.raw.try_extend_from_slice(b"/").map_err(Why::Alloc)?;
-                }
-                self.raw.try_extend_from_slice(name).map_err(Why::Alloc)?;
+        if !overrides.path {
+            self.raw.clear();
+            if !prefix.is_empty() {
+                self.raw.try_extend_from_slice(prefix).map_err(Why::Alloc)?;
+                self.raw.try_extend_from_slice(b"/").map_err(Why::Alloc)?;
             }
+            self.raw.try_extend_from_slice(name).map_err(Why::Alloc)?;
         }
         // A pax `size` stands for the header's (which holds at most 8 GiB in octal).
         let size = overrides.size.unwrap_or(header_size);
-        let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
-        let long_link = overrides.link;
-        self.mode = (number(h.get(100..108).ok_or(Why::Truncated)?, Field::Mode)? & 0o7777) as u32;
+        let pad = u64::from(padding(size));
+        let mode = number(h.get(100..108).ok_or(Why::Truncated)?, Field::Mode)?;
+        let [lo, hi, ..] = mode.to_le_bytes();
+        self.mode = u32::from(u16::from_le_bytes([lo, hi]) & 0o7777);
         self.mtime = number(h.get(136..148).ok_or(Why::Truncated)?, Field::Mtime)?;
         self.tag = match kind {
             0 | b'0' | b'7' if !ustar && self.raw.last() == Some(&b'/') => Tag::Dir,
@@ -419,7 +453,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             b'3' | b'4' | b'6' => return Err(Why::Device(kind)),
             other => return Err(Why::Kind(other)),
         };
-        if long_link.is_some() && !matches!(self.tag, Tag::Symlink | Tag::HardLink) {
+        if overrides.link && !matches!(self.tag, Tag::Symlink | Tag::HardLink) {
             return Err(Why::PaxRecord);
         }
         if self.raw.is_empty() {
@@ -438,7 +472,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             if self.total > self.limits.most_total {
                 return Err(Why::TotalOver { most: self.limits.most_total });
             }
-            self.entry_at.checked_add(BLOCK as u64 + pad)
+            self.entry_at.checked_add(BLOCK.widen_to::<u64>() + pad)
                 .and_then(|offset| offset.checked_add(size))
                 .ok_or(Why::Number(Field::Size))?;
         } else if size != 0 || header_size != 0 {
@@ -456,10 +490,11 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             if self.limits.links == Links::Refuse {
                 return Err(Why::LinksRefused);
             }
-            self.target.clear();
             let link = cstring(h.get(157..257).ok_or(Why::Truncated)?).map_err(Why::Target)?;
-            let written = long_link.as_deref().unwrap_or(link);
-            self.target.try_extend_from_slice(written).map_err(Why::Alloc)?;
+            if !overrides.link {
+                self.target.clear();
+                self.target.try_extend_from_slice(link).map_err(Why::Alloc)?;
+            }
         }
         if !self.path.is_empty() {
             self.paths.record(&self.path, self.tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
@@ -477,7 +512,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
     }
 
     /// A metadata header's bytes taken into the next entry's extensions.
-    fn extension(&mut self, kind: u8) -> Result<(), Why> {
+    fn extension(&mut self, kind: u8) -> Result<(), Why> using alloc: Alloc<'_> {
         let mut data = self.meta.as_slice();
         let global = kind == b'g';
         if data.is_empty() || (global && self.pending.is_some()) {
@@ -496,27 +531,24 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             match key {
                 b"path" | b"linkpath" | b"size" if global => return Err(Why::PaxRecord),
                 b"path" | b"linkpath" => {
-                    let (slot, why): (_, fn(PathWhy) -> Why) = if key == b"path" {
-                        (&mut fields.path, Why::Path)
+                    let (slot, name, why): (_, _, fn(PathWhy) -> Why) = if key == b"path" {
+                        (&mut fields.path, &mut self.raw, Why::Path)
                     } else {
-                        (&mut fields.link, Why::Target)
+                        (&mut fields.link, &mut self.target, Why::Target)
                     };
-                    if slot.is_some() {
+                    if *slot {
                         return Err(Why::PaxRecord);
                     }
                     if val.is_empty() {
                         return Err(why(PathWhy::Empty));
                     }
-                    if val.len() > self.limits.most_path as usize {
-                        let len = u32::try_from(val.len()).unwrap_or(u32::MAX);
-                        return Err(why(PathWhy::TooLong { len, most: self.limits.most_path }));
-                    }
+                    path_length(val, self.limits.most_path).map_err(why)?;
                     if val.contains(&0) {
                         return Err(why(PathWhy::Nul));
                     }
-                    let mut name = Vec::new_in(self.alloc.clone());
+                    name.clear();
                     name.try_extend_from_slice(val).map_err(Why::Alloc)?;
-                    *slot = Some(name);
+                    *slot = true;
                 }
                 b"size" => {
                     if fields.size.is_some() {
@@ -542,23 +574,25 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
 }
 
 fn target_text(bytes: &[u8]) -> Result<&str, Why> {
-    core::str::from_utf8(bytes).map_err(|_| Why::Target(PathWhy::NotUtf8))
+    core::str::from_utf8(bytes).map_err(|e| Why::Target(PathWhy::NotUtf8(e)))
 }
 
-impl<A: Allocator, P> PlantedReader<A, P> {
+impl<P> ReaderState<P> {
     fn error(&self, why: Why) -> Error {
         let entry = if let Why::EntriesOver { most } = why { most } else { self.entries.saturating_sub(1) };
         Error { entry, at: self.entry_at, name: Name::of(&self.path), why }
     }
+}
 
+impl<A: Allocator, P> PlantedReader<A, P> {
     /// The input ended: an error unless the archive did.
     pub fn finish(&self) -> Result<(), Error> {
-        match self.state {
+        match self.inner.state {
             State::End => Ok(()),
-            State::Failed(why) => Err(self.error(why)),
+            State::Failed(why) => Err(self.inner.error(why)),
             State::Header | State::SecondZero | State::Meta { .. } | State::Body { .. } | State::Skip { .. } => Err(Error {
-                entry: self.entries.saturating_sub(1),
-                at: self.offset,
+                entry: self.inner.entries.saturating_sub(1),
+                at: self.inner.offset,
                 name: Name::NONE,
                 why: Why::Truncated,
             }),
@@ -567,7 +601,7 @@ impl<A: Allocator, P> PlantedReader<A, P> {
 
     /// Bytes of the archive taken so far.
     pub fn offset(&self) -> u64 {
-        self.offset
+        self.inner.offset
     }
 }
 
@@ -624,8 +658,9 @@ fn decimal(bytes: &[u8]) -> Result<u64, Why> {
 /// One pax record at the start of `data`: its key, its value and its whole length.
 fn pax_record(data: &[u8]) -> Result<(&[u8], &[u8], usize), Why> {
     let digits = data.split(|&b| b == b' ').next().ok_or(Why::PaxRecord)?;
-    let len = decimal(digits).map_err(|_| Why::PaxRecord)?;
-    let len = usize::try_from(len).map_err(|_| Why::PaxRecord)?;
+    let Ok(len) = usize::try_from(decimal(digits)?) else {
+        return Err(Why::Number(Field::Pax));
+    };
     let record = data.get(digits.len()..len)
         .and_then(|bytes| bytes.strip_prefix(b" "))
         .and_then(|bytes| bytes.strip_suffix(b"\n"))

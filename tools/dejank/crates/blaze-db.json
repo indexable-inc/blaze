@@ -89,6 +89,24 @@
         "crates/blaze-db/src/exec.rs",
         "crates/blaze-db/src/pager.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Move pager, tree, catalog, codec and SQL buffers to cap::Vec",
+      "mechanism": "Guard nested page and query buffers, use ThinArcSlice for immutable blobs and retain typed error causes. ScopeGuard handles automatic rollback and group key teardown. No external workspace callers found. Source review only.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/error.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/plan.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
     }
   ],
   "open": [],

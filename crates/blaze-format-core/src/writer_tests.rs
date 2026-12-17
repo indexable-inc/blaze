@@ -3,14 +3,68 @@
 //! [`to_bytes`], is byte for byte the same buffer, and that buffer is pinned here byte by byte.
 
 use core::mem::offset_of;
-use std::vec::Vec;
 
-use blaze_own::{AllocFailure, Inline};
+use blaze_own::{AllocFailure, Inline, cap::Vec as CapVec, testing::heap};
 
 use crate::{
     AlignedIn, FormatError, Own, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
-    Writer, WriterIn, WriterOpts, open, open_as, record, schema, to_bytes,
+    WriteBuffer, Writer, WriterIn, WriterOpts, open, open_as, record, schema, to_bytes,
 };
+
+/// These writers always grow and release their buffers on the same test heap.
+pub(crate) struct TestHeap;
+
+pub(crate) struct TestBytes(CapVec<u8>);
+
+impl WriterIn for TestHeap {
+    type Buffer = TestBytes;
+
+    fn buffer(self, capacity: usize) -> TestBytes {
+        with alloc = heap().alloc() { TestBytes(CapVec::with_capacity(capacity)) }
+    }
+}
+
+impl core::ops::Deref for TestBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for TestBytes {
+    fn drop(&mut self) {
+        with alloc = heap().alloc() { self.0.clear_and_free() }
+    }
+}
+
+impl WriteBuffer for TestBytes {
+    type In = TestHeap;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        with alloc = heap().alloc() { self.0.reserve(additional) }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = heap().alloc() { self.0.extend_from_slice(bytes) }
+    }
+
+    fn resize(&mut self, len: usize, fill: u8) {
+        with alloc = heap().alloc() { self.0.resize(len, fill) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
 
 record! {
     #[derive(Clone, Copy)]
@@ -22,7 +76,7 @@ record! {
 }
 
 struct Note {
-    spans: Vec<RelSpan>,
+    spans: [RelSpan; 2],
     text: &'static str,
     id: u64,
 }
@@ -35,7 +89,7 @@ impl Persist for Note {
         let spans = out.push_slice(&self.spans);
         let text = out.push_str(self.text);
         let at = out.next::<NoteRoot>();
-        let field = |offset: usize| at + offset as u64;
+        let field = |offset: usize| at + crate::derive_record::usize_to_u64(offset);
         let root = NoteRoot {
             spans: Slice::between(field(offset_of!(NoteRoot, spans)), spans, self.spans.len()),
             text: Slice::between(field(offset_of!(NoteRoot, text)), text, self.text.len()),
@@ -54,7 +108,7 @@ impl Persist for Note {
 
 fn note() -> Note {
     Note {
-        spans: std::vec![RelSpan { start: 1, len: 2 }, RelSpan { start: 3, len: 4 }],
+        spans: [RelSpan { start: 1, len: 2 }, RelSpan { start: 3, len: 4 }],
         text: "ab",
         id: 0x0102_0304_0506_0708,
     }
@@ -62,8 +116,8 @@ fn note() -> Note {
 
 /// The buffer [`note`] is, written out by hand from the format's rules: the header, the spans
 /// at 56, the text at 72, the root at 80 (aligned to 8), the end padded to 112.
-fn pinned() -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn pinned() -> TestBytes {
+    let mut bytes = TestHeap.buffer(112);
     bytes.extend_from_slice(b"BLAZEV2\0");
     bytes.extend_from_slice(&Note::SCHEMA.0.0);
     bytes.extend_from_slice(&112u64.to_le_bytes());
@@ -88,13 +142,14 @@ fn a_record_is_the_same_bytes_in_any_allocator() {
     let heap = blaze_own::testing::heap().alloc();
     let inline = Inline::<8192>::new();
 
-    let on_heap = to_bytes(&note, Own(heap));
+    let on_heap = to_bytes(&note, TestHeap);
+    // Exercise the public Own adapter used by callers returning an allocator-bound Vec.
     let in_inline = to_bytes(&note, Own(&inline));
     assert_eq!(&on_heap[..], &pinned()[..], "the bytes the format's rules give");
     assert_eq!(&in_inline[..], &on_heap[..], "two allocators, one buffer");
     assert!(inline.used() > 0, "the second buffer was in the inline allocator");
 
-    let mut small = Writer::new(WriterOpts { schema: Note::SCHEMA, alloc: Own(heap), capacity: Some(1) });
+    let mut small = Writer::new(WriterOpts { schema: Note::SCHEMA, alloc: TestHeap, capacity: Some(1) });
     let root = note.write(&mut small);
     assert_eq!(&small.finish(root)[..], &on_heap[..], "a writer that grew writes the same bytes");
 
@@ -118,10 +173,24 @@ fn aligned_copy_reports_refusal_and_skips_empty_allocations() {
 }
 
 #[test]
+fn aligned_clone_releases_each_block_allocation_once() {
+    let counting = blaze_own::testing::Counting::new(heap().alloc());
+    let bytes = [7; crate::ALIGN + 1];
+    let original = AlignedIn::try_copy_from(&bytes, &counting).unwrap();
+    let copy = original.clone();
+    assert_eq!(counting.live(), 2);
+    drop(original);
+    assert_eq!(counting.live(), 1);
+    assert_eq!(&*copy, &bytes[..]);
+    drop(copy);
+    counting.check().unwrap();
+}
+
+#[test]
 fn a_standalone_zero_sized_record_can_be_a_root_or_rel_target() {
     type Empty = [u64; 0];
     let heap = blaze_own::testing::heap().alloc();
-    let writer = |schema| Writer::new(WriterOpts { schema, alloc: Own(heap), capacity: None });
+    let writer = |schema| Writer::new(WriterOpts { schema, alloc: TestHeap, capacity: None });
     let mut out = writer(Empty::SCHEMA);
     let at = out.push(&[0u64; 0]);
     let root = AlignedIn::try_copy_from(&out.finish(at), heap).unwrap();
@@ -139,7 +208,7 @@ fn a_standalone_zero_sized_record_can_be_a_root_or_rel_target() {
 fn zero_sized_columns_have_no_per_item_padding() {
     type Column = Slice<[u64; 0]>;
     let heap = blaze_own::testing::heap().alloc();
-    let mut out = Writer::new(WriterOpts { schema: Column::SCHEMA, alloc: Own(heap), capacity: None });
+    let mut out = Writer::new(WriterOpts { schema: Column::SCHEMA, alloc: TestHeap, capacity: None });
     let values = [[0u64; 0]; 3];
     let placed = Placed::push(&mut out, &values);
     let each = Placed::push_each(&mut out, values.len(), values.into_iter());

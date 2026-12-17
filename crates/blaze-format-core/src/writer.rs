@@ -2,8 +2,8 @@
 //! [`Writer::new`] from [`WriterOpts`]; [`Persist`], the one trait a kept value writes and reads
 //! itself by; and [`AlignedIn`], owned bytes at the format's alignment, in the caller's allocator.
 //!
-//! A writer's buffer is named by where it is allocated ([`WriterIn`]): [`Own`]`<A>` names
-//! `blaze_own::Vec<u8, A>`, the collection every writer moves to. With the `alloc` feature an
+//! Callers returning `blaze_own::Vec<u8, A>` use [`Own`]`<A>` as their [`WriterIn`].
+//! [`AlignedIn`] uses a capability vector and owns the allocator for teardown. With the `alloc` feature an
 //! allocator `A` itself also names `alloc`'s `Vec<u8, A>`, for the crates whose record buffers
 //! are still `alloc`'s (blaze-surface's `RecordBytes`, blaze-run's events, blaze-expand's and
 //! blaze-keyed's payload writers): the allocator is named there too, never defaulted. One writer,
@@ -19,6 +19,7 @@
 
 use core::alloc::Allocator;
 use core::mem::{align_of, size_of};
+use blaze_own::{Erased, cap::Vec};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (tools/switches.txt).
@@ -309,9 +310,9 @@ const _: () = assert!(size_of::<Block>() == ALIGN && align_of::<Block>() == ALIG
 /// buffer is read from when it is not mmapped (a `Vec<u8>` is aligned to 1). Copying into one is
 /// the one allocation a reader of unaligned bytes makes; mapped or aligned bytes are read where
 /// they are. Once the last [`Aligned`] is ported this is renamed `Aligned`.
-#[derive(Clone)]
 pub struct AlignedIn<A: Allocator> {
-    blocks: blaze_own::Vec<Block, A>,
+    blocks: Vec<Block>,
+    alloc: A,
     len: usize,
 }
 
@@ -319,22 +320,31 @@ impl<A: Allocator> AlignedIn<A> {
     /// `bytes`, copied into blocks of [`ALIGN`] bytes in `alloc`, the last one's tail zeros.
     /// Returns the block layout overflow or allocator refusal without publishing a partial copy.
     pub fn try_copy_from(bytes: &[u8], alloc: A) -> Result<Self, blaze_own::AllocFailure> {
-        let mut blocks = blaze_own::Vec::new_in(alloc);
-        raw::try_copy_into_blocks(bytes, &mut blocks)?;
-        Ok(AlignedIn { blocks, len: bytes.len() })
+        let erased = Erased::new(&alloc);
+        let blocks = with alloc = erased.handle() { raw::try_copy_into_blocks(bytes)? };
+        Ok(AlignedIn { blocks, alloc, len: bytes.len() })
     }
 
     /// Copies through the allocator's infallible collection API. Use [`Self::try_copy_from`]
     /// when allocation failure needs to be returned to the caller.
     pub fn copy_from(bytes: &[u8], alloc: A) -> AlignedIn<A> {
-        let blocks = blaze_own::Vec::from_iter_in(bytes.chunks(ALIGN).map(|chunk| {
-            let mut block = Block([0; ALIGN]);
-            for (slot, byte) in block.0.iter_mut().zip(chunk) {
-                *slot = *byte;
-            }
-            block
-        }), alloc);
-        AlignedIn { blocks, len: bytes.len() }
+        let erased = Erased::new(&alloc);
+        let blocks = with alloc = erased.handle() { raw::copy_into_blocks(bytes) };
+        AlignedIn { blocks, alloc, len: bytes.len() }
+    }
+}
+
+impl<A: Allocator + Clone> Clone for AlignedIn<A> {
+    fn clone(&self) -> Self {
+        Self::copy_from(self, self.alloc.clone())
+    }
+}
+
+impl<A: Allocator> Drop for AlignedIn<A> {
+    fn drop(&mut self) {
+        // Erased forwards to the same owned allocator used at construction.
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.blocks.clear_and_free() }
     }
 }
 

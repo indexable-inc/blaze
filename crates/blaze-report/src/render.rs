@@ -107,7 +107,8 @@ pub fn render_into(out: &mut String, report: &Report, caps: Caps, roots: &Roots<
     out.push_str(": ");
     // Leave at least half the row for the message, even for a long chain of causes.
     let limit = crate::ui::Theme::from_caps(&caps).width / 2;
-    for (visit, report, depth) in report.walk(std::alloc::Global) {
+    let scratch = blaze_own::Erased::new(std::alloc::Global);
+    for (visit, report, depth) in report.walk(scratch.handle()) {
         let indent = (depth * 2).min(limit);
         match visit {
             crate::Visit::Enter => {
@@ -430,15 +431,17 @@ fn below<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
 
 /// A time: `0.12s` below 10 seconds, `38s` below a minute, `1m12s`, `2h05m`.
 pub(crate) fn took_into(out: &mut String, ns: u64) {
-    use core::fmt::Write as _;
+    use blaze_text::Writes;
     let secs = ns / 1_000_000_000;
-    // Writing to a String cannot fail.
-    let _ = match secs {
-        0..10 => write!(out, "{secs}.{:02}s", (ns % 1_000_000_000) / 10_000_000),
-        10..60 => write!(out, "{secs}s"),
-        60..3600 => write!(out, "{}m{:02}s", secs / 60, secs % 60),
-        _ => write!(out, "{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    // At most 20 decimal digits followed by a unit, two digits and a unit.
+    let mut time = blaze_own::FixedString::<24>::new();
+    match secs {
+        0..10 => time.int(secs).str(".").int_zeros((ns % 1_000_000_000) / 10_000_000, 2).str("s"),
+        10..60 => time.int(secs).str("s"),
+        60..3600 => time.int(secs / 60).str("m").int_zeros(secs % 60, 2).str("s"),
+        _ => time.int(secs / 3600).str("h").int_zeros((secs % 3600) / 60, 2).str("m"),
     };
+    out.push_str(time.as_str());
 }
 
 /// `text` in `style` where there is colour.

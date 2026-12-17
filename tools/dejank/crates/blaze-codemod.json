@@ -62,6 +62,16 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Remove stored allocators from codemod vectors and retain token length errors",
+      "mechanism": "Guard cap::Vec scratch buffers through fallible rewrites, release retained hunks through the source allocator and report conversion causes with byte offsets. Migration rules and CLI entry points are unchanged. Source review only.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],

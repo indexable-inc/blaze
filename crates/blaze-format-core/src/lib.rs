@@ -1,7 +1,7 @@
 //! blaze v2's data format (docs/plan/design/bottom.md section 13): **the bytes in memory are the
 //! bytes on disk**. This crate is the part that defines and reads records, the checked
-//! little-endian [`cursor`] and the [`leb`] codec, on `core` alone; blaze-format adds `hex` and
-//! the span side table and re-exports all of this at the paths it always had.
+//! little-endian [`cursor`] and the [`leb`] codec. Their writers and [`blaze_record!`] encoders
+//! append to `blaze_own::cap::Vec<u8>`. Use the same allocator for growth and teardown.
 //!
 //! A long-lived structure (a query's result, a pack of the store, the daemon's image) is a
 //! tree of [`Record`]s in one byte buffer: no pointer, no `Arc`, aligned, little-endian, and
@@ -81,7 +81,7 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
-use core::alloc::Allocator;
+use crate::derive_record::usize_to_u64 as wire_size;
 use core::{
     fmt,
     marker::PhantomData,
@@ -156,14 +156,17 @@ pub unsafe trait Record: Copy + 'static {
     const COLUMNS: bool = false;
     /// Whether `bytes`, `size_of::<Self>()` of them at an aligned address, are a valid value,
     /// the [`Rel`]s and [`Slice`]s in it within `buffer`.
-    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
+    /// Only plain records can use this default. All others must validate their bytes.
+    fn check(_bytes: &[u8], _buffer: &[u8]) -> Result<(), FormatError> {
+        const { assert!(Self::PLAIN, "non-plain records must implement Record::check") };
+        Ok(())
+    }
     /// Pushes each [`WordTable`] reachable from the value at `bytes`, which [`Record::check`]
     /// accepted. What blaze-format's `tiers::BufferColumns` packs, codec by column.
     /// Repeated references emit repeated tables. Discard partial output on error.
     fn columns<O: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut O,
+        _bytes: &[u8], _buffer: &[u8], _out: &mut O,
     ) -> Result<(), ColumnError> {
-        let _ = (bytes, buffer, out);
         Ok(())
     }
 }
@@ -199,15 +202,14 @@ impl fmt::Display for ColumnError {
 
 impl core::error::Error for ColumnError {}
 
-/// Where [`Record::columns`] puts the tables it finds: a vector of them, in the caller's
-/// allocator.
+/// A fallible sink for the tables found by [`Record::columns`].
 pub trait WordTables {
     fn push_table(&mut self, table: WordTable) -> Result<(), ColumnError>;
 }
 
-impl<A: Allocator> WordTables for blaze_own::Vec<WordTable, A> {
+impl<F: FnMut(WordTable) -> Result<(), ColumnError>> WordTables for F {
     fn push_table(&mut self, table: WordTable) -> Result<(), ColumnError> {
-        self.try_push(table).map_err(|refused| ColumnError::Alloc(refused.why))
+        self(table)
     }
 }
 
@@ -271,12 +273,12 @@ fn field_bytes<'a, F: Record>(
     buffer: &[u8],
 ) -> Result<&'a [u8], FormatError> {
     let at = crate::raw::offset_in(record, buffer);
-    let at = at.saturating_add(offset as u64);
+    let at = at.saturating_add(wire_size(offset));
     let bytes = record
         .get(offset..)
         .and_then(|tail| tail.get(..size_of::<F>()))
         .ok_or(FormatError::Invalid { at, what: "a field past the end of its record" })?;
-    if bytes.as_ptr() as usize % align_of::<F>() != 0 {
+    if bytes.as_ptr().addr() % align_of::<F>() != 0 {
         return Err(FormatError::OutOfBounds { at });
     }
     Ok(bytes)
@@ -285,30 +287,88 @@ fn field_bytes<'a, F: Record>(
 /// Whether `bytes` are where a `T` can be read: its size, at its alignment.
 fn fits<T>(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
     let at = crate::raw::offset_in(bytes, buffer);
-    match bytes.len() == size_of::<T>() && bytes.as_ptr() as usize % align_of::<T>() == 0 {
+    match bytes.len() == size_of::<T>() && bytes.as_ptr().addr() % align_of::<T>() == 0 {
         true => Ok(()),
         false => Err(FormatError::Invalid { at, what: "a record of the wrong size or alignment" }),
     }
 }
 
-macro_rules! plain {
-    ($($ty:ty => $name:literal),* $(,)?) => {$(
-        // SAFETY: an integer or a transparent wrapper over an integer or byte array.
-        // All bytes are initialized, every bit pattern is valid and none holds a reference.
-        unsafe impl Record for $ty {
-            const SCHEMA: SchemaHash = schema($name);
-            const PLAIN: bool = true;
-            fn check(_: &[u8], _: &[u8]) -> Result<(), FormatError> {
-                Ok(())
-            }
-        }
-    )*};
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for u8 {
+    const SCHEMA: SchemaHash = schema("u8");
+    const PLAIN: bool = true;
 }
 
-plain! {
-    u8 => "u8", u16 => "u16", u32 => "u32", u64 => "u64", u128 => "u128",
-    i8 => "i8", i16 => "i16", i32 => "i32", i64 => "i64", i128 => "i128",
-    ContentId => "ContentId", Fingerprint => "Fingerprint", SchemaHash => "SchemaHash",
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for u16 {
+    const SCHEMA: SchemaHash = schema("u16");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for u32 {
+    const SCHEMA: SchemaHash = schema("u32");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for u64 {
+    const SCHEMA: SchemaHash = schema("u64");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for u128 {
+    const SCHEMA: SchemaHash = schema("u128");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for i8 {
+    const SCHEMA: SchemaHash = schema("i8");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for i16 {
+    const SCHEMA: SchemaHash = schema("i16");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for i32 {
+    const SCHEMA: SchemaHash = schema("i32");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for i64 {
+    const SCHEMA: SchemaHash = schema("i64");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: integer without padding, valid for every bit pattern.
+unsafe impl Record for i128 {
+    const SCHEMA: SchemaHash = schema("i128");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: transparent wrapper over initialized bytes, valid for every bit pattern.
+unsafe impl Record for ContentId {
+    const SCHEMA: SchemaHash = schema("ContentId");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: transparent wrapper over initialized bytes, valid for every bit pattern.
+unsafe impl Record for Fingerprint {
+    const SCHEMA: SchemaHash = schema("Fingerprint");
+    const PLAIN: bool = true;
+}
+
+// SAFETY: transparent wrapper over initialized bytes, valid for every bit pattern.
+unsafe impl Record for SchemaHash {
+    const SCHEMA: SchemaHash = schema("SchemaHash");
+    const PLAIN: bool = true;
 }
 
 // SAFETY: one byte, and `check` accepts only 0 and 1.
@@ -329,7 +389,7 @@ unsafe impl Record for bool {
 // SAFETY: an array has no padding between its elements, each checked as a `T`.
 unsafe impl<T: Record, const N: usize> Record for [T; N] {
     const SCHEMA: SchemaHash =
-        schema_of(&[Part::Str("array"), Part::U64(N as u64), Part::Schema(T::SCHEMA)]);
+        schema_of(&[Part::Str("array"), Part::U64(wire_size(N)), Part::Schema(T::SCHEMA)]);
     const PLAIN: bool = N == 0 || T::PLAIN;
     const SHALLOW_PLAIN: bool = N == 0 || T::SHALLOW_PLAIN;
     const COLUMNS: bool = N != 0 && T::COLUMNS;
@@ -379,11 +439,11 @@ pub type Str = Slice<u8>;
 
 /// Where `field` is in `buffer`, from its start.
 fn position<F>(field: &F, buffer: &[u8]) -> Result<u64, FormatError> {
-    let (address, base) = (field as *const F as usize, buffer.as_ptr() as usize);
+    let (address, base) = (core::ptr::from_ref(field).addr(), buffer.as_ptr().addr());
     let at = address.wrapping_sub(base);
     match address >= base && at.checked_add(size_of::<F>()).is_some_and(|end| end <= buffer.len()) {
-        true => Ok(at as u64),
-        false => Err(FormatError::OutOfBounds { at: at as u64 }),
+        true => Ok(wire_size(at)),
+        false => Err(FormatError::OutOfBounds { at: wire_size(at) }),
     }
 }
 
@@ -405,15 +465,15 @@ fn target<T>(
     let Some(target) = field_at.checked_add_signed(offset) else {
         return Err(bad);
     };
-    if target < HEADER_LEN as u64 || count > isize::MAX as u64 {
+    if target < wire_size(HEADER_LEN) || count > wire_size(usize::MAX >> 1) {
         return Err(bad);
     }
     let len =
-        (size_of::<T>() as u64).checked_mul(count).ok_or(FormatError::OutOfBounds { at: field_at })?;
+        wire_size(size_of::<T>()).checked_mul(count).ok_or(FormatError::OutOfBounds { at: field_at })?;
     // The bound a [`Verified`] relies on to read a target inside the bytes before its field.
     let bound = match planted::forward() {
         false => field_at,
-        true => buffer.len() as u64,
+        true => wire_size(buffer.len()),
     };
     let Some(end) = target.checked_add(len).filter(|&end| end <= bound) else {
         return Err(bad);
@@ -427,7 +487,7 @@ fn target<T>(
     let Some(bytes) = buffer.get(start..end) else {
         return Err(bad);
     };
-    match bytes.as_ptr() as usize % align_of::<T>() == 0 {
+    match bytes.as_ptr().addr() % align_of::<T>() == 0 {
         true => Ok(Destination { at: field_at, start, count, bytes }),
         false => Err(bad),
     }
@@ -494,8 +554,9 @@ impl<T, O: Offset> Slice<T, O> {
     /// when they were not, or when the distance or the length does not fit an `O`: the form
     /// for a narrow offset (an `i32` one is [`Slice::between`]).
     pub fn between_as(field_at: u64, target_at: u64, len: usize) -> Result<Slice<T, O>, Unfit> {
-        let long = Unfit::Long { field_at, len: len as u64, offset: O::NAME };
-        let len = O::of_count(len as u64).ok_or(long)?;
+        let len = wire_size(len);
+        let long = Unfit::Long { field_at, len, offset: O::NAME };
+        let len = O::of_count(len).ok_or(long)?;
         let offset = offset::offset_between::<O>(field_at, target_at, false)?;
         Ok(Slice { offset, len, of: PhantomData })
     }
@@ -561,8 +622,8 @@ impl<O: Offset> Slice<u8, O> {
 
 /// `bytes`, a part of `buffer`, as text, refused when it is not UTF-8.
 fn utf8<'a>(bytes: &'a [u8], buffer: &[u8]) -> Result<&'a str, FormatError> {
-    core::str::from_utf8(bytes).map_err(|_| FormatError::Invalid {
-        at: crate::raw::offset_in(bytes, buffer),
+    core::str::from_utf8(bytes).map_err(|error| FormatError::Invalid {
+        at: crate::raw::offset_in(bytes, buffer).saturating_add(wire_size(error.valid_up_to())),
         what: "text that is not UTF-8",
     })
 }
@@ -687,7 +748,7 @@ pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
     if buffer.len() < HEADER_LEN {
         return Err(FormatError::Header("shorter than a header"));
     }
-    if buffer.as_ptr() as usize % ALIGN != 0 {
+    if buffer.as_ptr().addr() % ALIGN != 0 {
         return Err(FormatError::Header("not at an address aligned to 16 bytes"));
     }
     let short = || FormatError::Header("shorter than a header");
@@ -702,11 +763,11 @@ pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
         len: derive_record::read_le_u64(buffer, LEN_AT).ok_or_else(short)?,
         root: derive_record::read_le_u64(buffer, ROOT_AT).ok_or_else(short)?,
     };
-    if header.len != buffer.len() as u64 {
+    if header.len != wire_size(buffer.len()) {
         return Err(FormatError::Header("a length that is not the buffer's"));
     }
     // Writer::push reserves a byte even for a zero-sized root.
-    if header.root < HEADER_LEN as u64 || header.root >= header.len {
+    if header.root < wire_size(HEADER_LEN) || header.root >= header.len {
         return Err(FormatError::OutOfBounds { at: header.root });
     }
     Ok(header)
@@ -756,12 +817,12 @@ pub unsafe fn reopen<R: Record>(buffer: &[u8]) -> &Verified<R> {
 /// with it. The one place a [`Verified`] is made from bytes.
 pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, FormatError> {
     let bad = || FormatError::OutOfBounds { at };
-    let start = usize::try_from(at).map_err(|_| bad())?;
+    let Ok(start) = usize::try_from(at) else { return Err(bad()) };
     let end = start
         .checked_add(size_of::<R>())
         .filter(|&end| end <= buffer.len() && start >= HEADER_LEN)
         .ok_or_else(bad)?;
-    if (buffer.as_ptr() as usize).wrapping_add(start) % align_of::<R>() != 0 {
+    if buffer.as_ptr().addr().wrapping_add(start) % align_of::<R>() != 0 {
         return Err(bad());
     }
     let _scope = check_ctx::enter(buffer, at)?;
@@ -935,7 +996,7 @@ mod check_ctx {
 
         fn index(self) -> usize {
             let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(self.kind);
-            let mixed = (hash as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mixed = crate::wire_size(hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             usize::try_from(mixed >> (u64::BITS - MEMO_ENTRIES.ilog2())).unwrap_or(0)
         }
     }
@@ -1087,8 +1148,8 @@ mod check_ctx {
         if crate::planted::forward() || crate::planted::not_utf8() {
             return Ok(guard);
         }
-        let worker = core::ptr::addr_of!(WORKER) as usize;
-        let ptr = buffer.as_ptr() as usize;
+        let worker = core::ptr::addr_of!(WORKER).addr();
+        let ptr = buffer.as_ptr().addr();
         let len = buffer.len();
         let home = ((ptr >> 4) ^ (ptr >> 12) ^ len ^ (worker >> 12)) % SLOTS;
         // A check can reenter open on the same bytes. Waiting for the outer
@@ -1217,12 +1278,12 @@ mod check_ctx {
         dest: super::Destination<'_>, buffer: &[u8],
     ) -> Result<(), FormatError> {
         let start = dest.start;
-        let guard = enter(buffer, start as u64)?;
+        let guard = enter(buffer, crate::wire_size(start))?;
         let end = start.checked_add(dest.bytes.len())
             .ok_or(FormatError::OutOfBounds { at: dest.at })?;
-        let invalid = || FormatError::Invalid { at: start as u64, what: "text that is not UTF-8" };
+        let invalid = || FormatError::Invalid { at: crate::wire_size(start), what: "text that is not UTF-8" };
         let Some(slot) = guard.slot else {
-            return core::str::from_utf8(dest.bytes).map(|_| ()).map_err(|_| invalid());
+            return super::utf8(dest.bytes, buffer).map(|_| ());
         };
         let mut cursor = start;
         while cursor < end {
@@ -1235,14 +1296,14 @@ mod check_ctx {
                 let gap = a.min(end).saturating_sub(cursor);
                 inner.utf8_bytes_left =
                     inner.utf8_bytes_left.checked_sub(gap).ok_or(FormatError::Invalid {
-                        at: start as u64,
+                        at: crate::wire_size(start),
                         what: "text validation exceeds check budget",
                     })?;
                 Ok((a, b))
             })?;
             if cursor < a {
                 let gap = buffer.get(cursor..a.min(end)).ok_or_else(invalid)?;
-                core::str::from_utf8(gap).map_err(|_| invalid())?;
+                super::utf8(gap, buffer)?;
                 if a >= end {
                     break;
                 }

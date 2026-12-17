@@ -23,9 +23,7 @@ use crate::utils::{
     contains_skip, is_attributes_extendable, mk_sp, rewrite_ident, trimmed_last_line_width,
 };
 
-pub(crate) trait AlignedItem {
-    fn skip(&self) -> bool;
-    fn get_span(&self) -> Span;
+pub(crate) trait AlignedItem: Spanned + ast::ast_traits::HasAttrs {
     fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult;
     fn rewrite_aligned_item(
         &self,
@@ -35,48 +33,45 @@ pub(crate) trait AlignedItem {
     ) -> RewriteResult;
 }
 
-macro_rules! aligned_field {
-    ($ty:ty, $rewrite:ident, |$field:ident, $cx:ident, $attrs:ident| $prefix:block) => {
-        impl AlignedItem for $ty {
-            fn skip(&self) -> bool {
-                contains_skip(&self.attrs)
-            }
-
-            fn get_span(&self) -> Span {
-                self.span()
-            }
-
-            fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-                let ($field, $cx) = (self, context);
-                let $attrs = self.attrs.rewrite_result(context, shape)?;
-                let lo = self.span.lo();
-                let start = self.attrs.last().map_or(lo, |attr| attr.span.hi());
-                let (prefix, extendable) = $prefix;
-                combine_strs_with_missing_comments(
-                    context, &$attrs, &prefix, mk_sp(start, lo), shape, extendable,
-                )
-            }
-
-            fn rewrite_aligned_item(
-                &self,
-                context: &RewriteContext<'_>,
-                shape: Shape,
-                prefix_max_width: usize,
-            ) -> RewriteResult {
-                $rewrite(context, self, shape, prefix_max_width)
-            }
-        }
-    };
+fn field_prefix(
+    context: &RewriteContext<'_>,
+    shape: Shape,
+    attributes: &[ast::Attribute],
+    span: Span,
+    prefix: &str,
+    may_extend: bool,
+) -> RewriteResult {
+    let attrs = attributes.rewrite_result(context, shape)?;
+    let lo = span.lo();
+    let start = attributes.last().map_or(lo, |attr| attr.span.hi());
+    let extendable = may_extend && is_attributes_extendable(&attrs);
+    combine_strs_with_missing_comments(context, &attrs, prefix, mk_sp(start, lo), shape, extendable)
 }
 
-aligned_field!(ast::FieldDef, rewrite_struct_field, |field, cx, attrs| {
-    let extendable = field.ident.is_none() && is_attributes_extendable(&attrs);
-    (rewrite_struct_field_prefix(cx, field)?, extendable)
-});
+impl AlignedItem for ast::FieldDef {
+    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        let prefix = rewrite_struct_field_prefix(context, self)?;
+        field_prefix(context, shape, &self.attrs, self.span, &prefix, self.ident.is_none())
+    }
 
-aligned_field!(ast::ExprField, rewrite_field, |field, cx, attrs| {
-    (rewrite_ident(cx, field.ident), is_attributes_extendable(&attrs))
-});
+    fn rewrite_aligned_item(
+        &self, context: &RewriteContext<'_>, shape: Shape, prefix_max_width: usize,
+    ) -> RewriteResult {
+        rewrite_struct_field(context, self, shape, prefix_max_width)
+    }
+}
+
+impl AlignedItem for ast::ExprField {
+    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        field_prefix(context, shape, &self.attrs, self.span, rewrite_ident(context, self.ident), true)
+    }
+
+    fn rewrite_aligned_item(
+        &self, context: &RewriteContext<'_>, shape: Shape, prefix_max_width: usize,
+    ) -> RewriteResult {
+        rewrite_field(context, self, shape, prefix_max_width)
+    }
+}
 
 pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
     mut fields: &[T],
@@ -98,7 +93,7 @@ pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
         let rest = fields.get(end_index..)?;
         let end = if let Some(next) = rest.first() {
             one_line_width = 0;
-            let gap = mk_sp(group.last()?.get_span().hi(), next.get_span().lo());
+            let gap = mk_sp(group.last()?.span().hi(), next.span().lo());
             let after_comma = context.snippet_provider.opt_span_after(gap, ",")?;
             let snippet = context.snippet(mk_sp(after_comma, gap.hi()));
             let comment = snippet.trim_start_matches([' ', '\t']);
@@ -171,8 +166,8 @@ fn rewrite_aligned_items_inner<T: AlignedItem>(
         fields.iter(),
         "}",
         ",",
-        |field| field.get_span().lo(),
-        |field| field.get_span().hi(),
+        |field| field.span().lo(),
+        |field| field.span().hi(),
         |field| field.rewrite_aligned_item(context, item_shape, field_prefix_max_width),
         span.lo(),
         span.hi(),
@@ -223,10 +218,10 @@ fn group_aligned_items<T: AlignedItem>(
 ) -> (&'static str, usize) {
     let mut index = 0;
     for (field, next) in fields.iter().zip(fields.iter().skip(1)) {
-        if field.skip() {
+        if contains_skip(field.attrs()) {
             return ("", index);
         }
-        let span = mk_sp(field.get_span().hi(), next.get_span().lo());
+        let span = mk_sp(field.span().hi(), next.span().lo());
         let snippet = context
             .snippet(span)
             .lines()

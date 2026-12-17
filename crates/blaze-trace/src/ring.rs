@@ -60,7 +60,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, blaze_int::{Cast, idx}, cap::Vec, replace_linear};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 /// The words of a cache line, and of the widest slot.
@@ -178,7 +178,15 @@ impl Default for Line {
 
 /// Lines of atomic words in one allocation: the real [`Cells`].
 pub struct Lines<A: Allocator> {
-    lines: Vec<Line, A>,
+    lines: Vec<Line>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for Lines<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.lines, Vec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator> Lines<A> {
@@ -186,14 +194,17 @@ impl<A: Allocator> Lines<A> {
     /// yield empty storage. Absent words read as zero and cannot be written.
     pub fn new_in(count: usize, alloc: A) -> Lines<A> {
         let most = MOST_LANES.saturating_mul(Ring::<LINE>::words(MOST_LEN) / LINE);
-        if count > most.min(isize::MAX as usize / size_of::<Line>()) {
-            return Lines { lines: Vec::new_in(alloc) };
+        let mut cells = Lines { lines: Vec::new(), alloc };
+        if count <= most.min((usize::MAX >> 1) / size_of::<Line>()) {
+            let erased = Erased::new(&cells.alloc);
+            with alloc = erased.handle() {
+                cells.lines.reserve_exact(count);
+                for _ in 0..count {
+                    cells.lines.push(Line::new());
+                }
+            };
         }
-        let mut lines = Vec::with_capacity_in(count, alloc);
-        for _ in 0..count {
-            lines.push(Line::new());
-        }
-        Lines { lines }
+        cells
     }
 
     /// The bytes the lines take.
@@ -267,20 +278,20 @@ impl<const W: usize> Ring<W> {
     /// Word `w` of entry `n`'s slot. An unaddressable offset yields `usize::MAX`.
     #[inline(always)]
     pub const fn word(self, n: u64, w: usize) -> usize {
-        if self.len == 0 || self.len > isize::MAX as u64 {
+        if self.len == 0 || self.len > Cast::<usize, u64>::widen(usize::MAX >> 1) {
             return usize::MAX;
         }
-        let slot = 1 + (n & (self.len - 1)) as usize;
+        let slot = 1 + Cast::<u64, usize>::narrow_or_stop(n & (self.len - 1));
         self.base.saturating_add(W.saturating_mul(slot)).saturating_add(w)
     }
 
     /// The words a ring of `len` slots takes, including its head, rounded to
     /// whole lines. Unrepresentable sizes yield `usize::MAX`.
     pub const fn words(len: u64) -> usize {
-        if len > isize::MAX as u64 {
+        if len > Cast::<usize, u64>::widen(usize::MAX >> 1) {
             return usize::MAX;
         }
-        match W.saturating_mul(1 + len as usize).checked_add(LINE - 1) {
+        match W.saturating_mul(1 + Cast::<u64, usize>::narrow_or_stop(len)).checked_add(LINE - 1) {
             Some(words) => words / LINE * LINE,
             None => usize::MAX,
         }
@@ -520,7 +531,7 @@ pub enum EmitterError {
     Shape { lanes: usize, len: u64 },
     /// Every lane is held: more threads than the emitter was sized for.
     Full { lanes: usize },
-    NotEnded { lane: Lane },
+    NotEnded { lane: Lane, observed: Option<u64> },
 }
 
 impl fmt::Display for EmitterError {
@@ -533,8 +544,9 @@ impl fmt::Display for EmitterError {
             EmitterError::Full { lanes } => {
                 write!(f, "all {lanes} lanes of the emitter are held by live threads")
             }
-            EmitterError::NotEnded { lane } => {
-                write!(f, "lane {} was freed while its thread still holds it", lane.0)
+            EmitterError::NotEnded { lane, observed: None } => write!(f, "lane {} does not exist", lane.0),
+            EmitterError::NotEnded { lane, observed: Some(state) } => {
+                write!(f, "cannot free lane {} in state {state}, expected {ENDED}", lane.0)
             }
         }
     }
@@ -546,8 +558,15 @@ impl core::error::Error for EmitterError {}
 /// once (`lanes * Ring::words(len) * 8` bytes, touched only as threads record).
 pub struct Emitter<A: Allocator, const W: usize> {
     cells: Lines<A>,
-    states: Vec<AtomicU64, A>,
+    states: Vec<AtomicU64>,
     len: u64,
+}
+
+impl<A: Allocator, const W: usize> Drop for Emitter<A, W> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.cells.alloc);
+        replace_linear(&mut self.states, Vec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
@@ -564,16 +583,20 @@ impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
             || !(1..=limits.most_lanes.min(MOST_LANES)).contains(&lanes)
             || !len.is_power_of_two()
             || !(2..=limits.most_len.min(MOST_LEN)).contains(&len)
-            || lanes > (isize::MAX as usize / size_of::<AtomicU64>()) / Ring::<W>::words(len)
+            || lanes > ((usize::MAX >> 1) / size_of::<AtomicU64>()) / Ring::<W>::words(len)
         {
             return Err(EmitterError::Shape { lanes, len });
         }
-        let cells = Lines::new_in(lanes * Ring::<W>::words(len) / LINE, alloc.clone());
-        let mut states = Vec::with_capacity_in(lanes, alloc);
-        for _ in 0..lanes {
-            states.push(AtomicU64::new(FREE));
-        }
-        Ok(Emitter { cells, states, len })
+        let cells = Lines::new_in(lanes * Ring::<W>::words(len) / LINE, alloc);
+        let mut emitter = Emitter { cells, states: Vec::new(), len };
+        let erased = Erased::new(&emitter.cells.alloc);
+        with alloc = erased.handle() {
+            emitter.states.reserve_exact(lanes);
+            for _ in 0..lanes {
+                emitter.states.push(AtomicU64::new(FREE));
+            }
+        };
+        Ok(emitter)
     }
 }
 
@@ -592,10 +615,10 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 
     /// An absent lane has an empty ring. Its cursor starts and ends at zero.
     pub fn ring(&self, lane: Lane) -> Ring<W> {
-        if lane.0 as usize >= self.lanes() {
+        if idx(lane.0) >= self.lanes() {
             return Ring { base: usize::MAX, len: 0 };
         }
-        Ring { base: lane.0 as usize * Ring::<W>::words(self.len), len: self.len }
+        Ring { base: idx(lane.0) * Ring::<W>::words(self.len), len: self.len }
     }
 
     /// A lane for the calling thread, once, when it starts. `Acquire` on success: it reads the
@@ -605,7 +628,8 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
         let shape_error = EmitterError::Shape { lanes: self.lanes(), len: self.len };
         let stride = Ring::<W>::words(self.len) / LINE;
         for (index, state) in self.states.iter().enumerate() {
-            let lane = Lane(u32::try_from(index).map_err(|_| shape_error)?);
+            // Emitter construction bounds every lane by MOST_LANES.
+            let lane = Lane(Cast::<usize, u32>::narrow_or_stop(index));
             let ring = self.ring(lane);
             let start = ring.base / LINE;
             let lines = self.cells.lines.as_slice().get(start..start + stride).ok_or(shape_error)?;
@@ -627,7 +651,7 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 
     /// Absent lanes have no producer or pending drain.
     pub fn state(&self, lane: Lane) -> LaneState {
-        let Some(state) = self.states.as_slice().get(lane.0 as usize) else { return LaneState::Free };
+        let Some(state) = self.states.as_slice().get(idx(lane.0)) else { return LaneState::Free };
         match state.load(Ordering::Acquire) {
             FREE => LaneState::Free,
             LIVE => LaneState::Live,
@@ -638,10 +662,10 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// Gives an ended lane back for another thread (the reader, after its drain reached the
     /// head it found).
     pub fn free(&self, lane: Lane) -> Result<(), EmitterError> {
-        self.states.as_slice().get(lane.0 as usize).ok_or(EmitterError::NotEnded { lane })?
+        self.states.as_slice().get(idx(lane.0)).ok_or(EmitterError::NotEnded { lane, observed: None })?
             .compare_exchange(ENDED, FREE, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| ())
-            .map_err(|_| EmitterError::NotEnded { lane })
+            .map_err(|state| EmitterError::NotEnded { lane, observed: Some(state) })
     }
 
     /// Every entry of `lane` from `from` to the head the drain finds, each to `each` in order;
@@ -708,7 +732,7 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
         }
         // Slot zero holds the head. shape guarantees whole slots per line and P + 1 == W.
         let lines = self.lines;
-        let index = 1 + (n & self.mask) as usize;
+        let index = 1 + Cast::<u64, usize>::narrow_or_stop(n & self.mask);
         let per_line = LINE / W;
         let start = (index % per_line) * W;
         let Some((marker, words)) = lines.get(index / per_line)
@@ -753,7 +777,7 @@ mod tests {
     fn simulation_limits_cannot_wrap_slot_storage() {
         assert_eq!(super::Ring::<4>::words(1), 8);
         assert_eq!(super::Ring::<4>::words(2), 16);
-        assert_eq!(super::Ring::<8>::words(isize::MAX as u64), usize::MAX);
+        assert_eq!(super::Ring::<8>::words(super::Cast::<usize, u64>::widen(usize::MAX >> 1)), usize::MAX);
         let limits = EmitterLimits { most_lanes: usize::MAX, most_len: u64::MAX };
         let alloc = blaze_own::testing::heap().shared();
         assert!(matches!(

@@ -86,22 +86,37 @@ pub struct Plain<'a> {
 pub enum PlainError {
     /// The edit's range is not in the text, ends before it starts, or splits a character.
     OutOfText { start: u32, end: u32, len: usize },
+    /// The edit covers invalid UTF-8, relative to its starting byte.
+    InvalidUtf8 { start: u32, source: core::str::Utf8Error },
 }
 
 impl core::fmt::Display for PlainError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let PlainError::OutOfText { start, end, len } = *self;
-        write!(f, "blaze_report::frame::plain: a fix's edit {start}..{end} is not in its file of {len} bytes")
+        match *self {
+            PlainError::OutOfText { start, end, len } => {
+                write!(f, "blaze_report::frame::plain: a fix's edit {start}..{end} is not in its file of {len} bytes")
+            }
+            PlainError::InvalidUtf8 { start, source } => {
+                write!(f, "blaze_report::frame::plain: a fix's edit starting at byte {start}: {source}")
+            }
+        }
     }
 }
 
-impl core::error::Error for PlainError {}
+impl core::error::Error for PlainError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            PlainError::OutOfText { .. } => None,
+            PlainError::InvalidUtf8 { source, .. } => Some(source),
+        }
+    }
+}
 
 /// What a fix replaces: the text under it, checked to be text.
 fn replaced<'t>(text: &'t [u8], edit: &Edit<'_>) -> Result<&'t str, PlainError> {
     let bad = PlainError::OutOfText { start: edit.start, end: edit.end, len: text.len() };
-    let start = edit.start as usize;
-    let bytes = text.get(start..edit.end as usize).ok_or(bad)?;
+    let start = super::index_of(edit.start);
+    let bytes = text.get(start..super::index_of(edit.end)).ok_or(bad)?;
     // An empty slice is valid UTF-8 even inside a scalar. Check only the possible
     // crossing scalar, since unrelated bytes in the file may be malformed.
     if bytes.is_empty() && matches!(text.get(start), Some(0x80..=0xbf)) {
@@ -117,7 +132,7 @@ fn replaced<'t>(text: &'t [u8], edit: &Edit<'_>) -> Result<&'t str, PlainError> 
             }
         }
     }
-    core::str::from_utf8(bytes).map_err(|_| bad)
+    core::str::from_utf8(bytes).map_err(|source| PlainError::InvalidUtf8 { start: edit.start, source })
 }
 
 /// `text` with every control character a space: a plain line stays one line.

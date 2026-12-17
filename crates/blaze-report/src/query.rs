@@ -68,7 +68,7 @@ impl Group<'_, '_> {
                 Ok(())
             }
         })
-        .map_err(|_| SayError::Write)
+        .map_err(|fmt::Error| SayError::Write)
     }
 }
 

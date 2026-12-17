@@ -3,6 +3,7 @@
 //! [`SCHEMA_DOMAIN`], which the tests check against the `blake3` crate.
 #![blaze::sans_io]
 
+use blaze_own::blaze_int::Cast;
 use blaze_ids::ContentId;
 
 use crate::SchemaHash;
@@ -57,8 +58,8 @@ pub const fn schema_hash_of<T: 'static>() -> SchemaHash {
     #[cfg(not(blaze))]
     {
         schema_of(&[
-            Part::U64(core::mem::size_of::<T>() as u64),
-            Part::U64(core::mem::align_of::<T>() as u64),
+            Part::U64(crate::wire_size(core::mem::size_of::<T>())),
+            Part::U64(crate::wire_size(core::mem::align_of::<T>())),
         ])
     }
 }
@@ -117,7 +118,7 @@ impl<'a> Reader<'a> {
             match part {
                 Part::Str(text) => {
                     self.bytes = text.as_bytes();
-                    self.pending = text.len() as u128;
+                    self.pending = Cast::<usize, u128>::widen(text.len());
                 }
                 Part::Schema(schema) => {
                     self.bytes = &schema.0.0;
@@ -125,7 +126,7 @@ impl<'a> Reader<'a> {
                 }
                 Part::U64(value) => {
                     self.remaining = 16;
-                    self.pending = 8 | ((*value as u128) << 64);
+                    self.pending = 8 | (Cast::<u64, u128>::widen(*value) << 64);
                 }
             }
         }
@@ -230,7 +231,7 @@ const fn chunk(reader: &mut Reader<'_>, key: &[u32; 8], flags: u32) -> Output {
             let mut shift = 0;
             while shift < 32 {
                 let Some(byte) = reader.next() else { break 'fill };
-                *word |= (byte as u32) << shift;
+                *word |= Cast::<u8, u32>::widen(byte) << shift;
                 len += 1;
                 shift += 8;
             }

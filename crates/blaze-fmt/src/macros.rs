@@ -238,13 +238,14 @@ fn rewrite_macro_inner(
                 // If formatting fails even though parsing succeeds, return the err early
                 RewriteError::SkipFormatting
                 | RewriteError::ExceedsMaxWidth { .. }
+                | RewriteError::InvalidFloat { .. }
                 | RewriteError::MacroFailure { .. }
                 | RewriteError::Unknown => return Err(err),
             },
         }
     }
 
-    if is_nightly_channel!() && macro_name.ends_with("cfg_select!") {
+    if is_nightly_channel() && macro_name.ends_with("cfg_select!") {
         match format_cfg_select(context, shape, mac.span(), &macro_name, style, ts) {
             Ok(rw) => return Ok(rw),
             Err(err) => match err {

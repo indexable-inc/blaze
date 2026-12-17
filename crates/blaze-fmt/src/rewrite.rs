@@ -55,6 +55,8 @@ pub(crate) enum RewriteError {
 
     MacroFailure { kind: MacroErrorKind, span: Span },
 
+    InvalidFloat { reason: &'static str, span: Span },
+
     /// Format failure that does not fit to above categories.
     Unknown,
 }
@@ -75,6 +77,7 @@ impl core::fmt::Display for RewriteError {
             RewriteError::MacroFailure { kind, span } => {
                 write!(f, "Failed to format given macro{kind} at: {span:?}")
             }
+            RewriteError::InvalidFloat { reason, span } => write!(f, "{reason} at {span:?}"),
             RewriteError::Unknown => f.write_str("An unknown error occurred during formatting."),
         }
     }
@@ -165,6 +168,14 @@ impl Drop for InsideMacroGuard {
 }
 
 impl<'a> RewriteContext<'a> {
+    pub(crate) fn check_file_lines(&self, span: Span) -> Result<(), RewriteError> {
+        if self.psess.outside_file_lines(self.config, span) {
+            Err(RewriteError::SkipFormatting)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn snippet(&self, span: Span) -> &str {
         self.snippet_provider.span_to_snippet(span).unwrap_or_else(|| {
             // A required source span failed validation. Reject the file before emission.

@@ -4,7 +4,7 @@ use crate::ast;
 use crate::ast::token::{Delimiter, NonterminalKind, NtExprKind::*, NtPatKind::*, TokenKind};
 use crate::ast::tokenstream::TokenStream;
 use crate::parse::stream::{AllowConstBlockItems, ForceCollect, Parser, exp};
-use crate::span::symbol;
+use crate::span::{BytePos, Pos, symbol};
 
 use crate::macros::MacroArg;
 use crate::rewrite::RewriteContext;
@@ -17,6 +17,13 @@ pub(crate) mod lazy_static;
 enum CfgMacro {
     If,
     Select,
+}
+
+fn cfg_parse_failure(name: &str, payload: Box<dyn core::any::Any + Send>) -> String {
+    let reason = payload.downcast_ref::<String>().map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload");
+    format!("failed to parse {name}: {reason}")
 }
 
 /// Collect module declarations in one cfg_if! or cfg_select! branch.
@@ -196,8 +203,8 @@ fn check_macro_trivia(
     let last = tokens.get(tokens.len() - 1)?.span();
     let file = context.psess.span_to_file_contents(first);
     let src = file.src.as_ref()?;
-    let lo = first.lo().0.checked_sub(file.start_pos.0)? as usize;
-    let hi = last.hi().0.checked_sub(file.start_pos.0)? as usize;
+    let lo = BytePos(first.lo().0.checked_sub(file.start_pos.0)?).to_usize();
+    let hi = BytePos(last.hi().0.checked_sub(file.start_pos.0)?).to_usize();
     let before = before_gap(src.get(..lo)?)?;
     let after = src.get(hi..)?.trim_start();
     if !before.ends_with(['(', '[', '{']) || !after.starts_with([')', ']', '}']) {

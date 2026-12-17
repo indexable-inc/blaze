@@ -29,7 +29,7 @@ use crate::rewrite::{
     ExceedsMaxWidthError, Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult,
 };
 use crate::shape::{Indent, Shape};
-use crate::source_map::{LineRangeUtils, SpanUtils};
+use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt::Stmt;
 use crate::types::opaque_ty;
@@ -55,7 +55,7 @@ impl Rewrite for ast::Local {
             self, shape.width, shape.indent
         );
 
-        skip_out_of_file_lines_range_err!(context, self.span);
+        context.check_file_lines(self.span)?;
 
         if contains_skip(&self.attrs) {
             return Err(RewriteError::SkipFormatting);

@@ -219,7 +219,18 @@ impl Lower<'_> {
                         arms.push(self.arm(arm));
                     }
                 }
-                ast::ExprKind::Match(scrutinee, arms, ast::MatchKind::Prefix)
+                let Some(token) = m.match_token() else {
+                    return self.expr_err(span);
+                };
+                let keyword = self.tsp(token);
+                let kind = if let Some(dot) = m.dot_token() {
+                    ast::MatchKind::Postfix { op: self.tsp(dot), keyword }
+                } else if let Some(pipe) = m.pipe_gt_token() {
+                    ast::MatchKind::Pipe { op: self.tsp(pipe), keyword }
+                } else {
+                    ast::MatchKind::Prefix
+                };
+                ast::ExprKind::Match(scrutinee, arms, kind)
             }
             ra::Expr::MethodCallExpr(m) => {
                 let ident = match m.name_ref() {
@@ -284,13 +295,14 @@ impl Lower<'_> {
                     ra::BinaryOp::Assignment { op: Some(a) } => ast::ExprKind::AssignOp(
                         Spanned { node: assign_op(a), span: op_span }, lhs, rhs,
                     ),
-                    ra::BinaryOp::ArithOp(_) | ra::BinaryOp::CmpOp(_) | ra::BinaryOp::LogicOp(_) => {
+                    ra::BinaryOp::ArithOp(_) | ra::BinaryOp::CmpOp(_)
+                    | ra::BinaryOp::LogicOp(_) | ra::BinaryOp::Pipe => {
                         let Some(node) = bin_op(op) else {
                             return self.expr_err(span);
                         };
                         ast::ExprKind::Binary(Spanned { node, span: op_span }, lhs, rhs)
                     }
-                    ra::BinaryOp::Coalesce | ra::BinaryOp::Pipe => return self.expr_err(span),
+                    ra::BinaryOp::Coalesce => return self.expr_err(span),
                 };
                 return self.mk_expr(full, kind, ThinVec::new());
             }
@@ -987,7 +999,8 @@ fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less, strict: false }) => Le,
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }) => Gt,
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }) => Ge,
-        BinaryOp::Assignment { .. } | BinaryOp::Coalesce | BinaryOp::Pipe => return None,
+        BinaryOp::Pipe => Pipe,
+        BinaryOp::Assignment { .. } | BinaryOp::Coalesce => return None,
     })
 }
 

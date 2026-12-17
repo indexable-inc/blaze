@@ -41,10 +41,6 @@ pub(crate) struct Store<'a> {
     packs: Option<Scratch<'a, Pack<'a>>>,
 }
 
-fn hex_str(oid: &Oid) -> [u8; 40] {
-    oid.hex()
-}
-
 /// One snapshot per store. Only open packs reached by a lookup, and share their
 /// verified bytes and reverse index across every blob compared by status.
 struct Pack<'a> {
@@ -92,7 +88,8 @@ impl<'a> Store<'a> {
         let mut dirs = Scratch::new();
         let mut bytes = Scratch::new();
         if files.read(&crate::git::join(&objects.0, "info/alternates").0, &mut bytes) {
-            let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Alternates))?;
+            let text = core::str::from_utf8(&bytes)
+                .map_err(|why| Refused::FileUtf8 { file: GitFile::Alternates, at: 0, why })?;
             for line in text.lines() {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
@@ -134,8 +131,8 @@ impl<'a> Store<'a> {
                 }
                 out.push(Pack {
                     id,
-                    index_path: Self::pack_path(&dir.0, &id, ".idx")?,
-                    path: Self::pack_path(&dir.0, &id, ".pack")?,
+                    index_path: Self::pack_path(&dir.0, &id, ".idx"),
+                    path: Self::pack_path(&dir.0, &id, ".pack"),
                     index: None,
                     offsets: None,
                 });
@@ -144,11 +141,11 @@ impl<'a> Store<'a> {
         Ok(self.packs.insert(out).as_mut_slice())
     }
 
-    fn pack_path(dir: &str, id: &Oid, ext: &str) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
+    fn pack_path(dir: &str, id: &Oid, ext: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
         let mut out = crate::git::join(dir, "pack/pack-");
-        out.0.push_str(core::str::from_utf8(&hex_str(id)).map_err(|_| Refused::Malformed(GitFile::PackName))?);
+        out.0.push_str(blaze_hex::encode_array_str(&id.0, &mut [0; 40]));
         out.0.push_str(ext);
-        Ok(out)
+        out
     }
 
     /// Borrow the verified body while the decoder's output is live. The git fetch
@@ -156,8 +153,8 @@ impl<'a> Store<'a> {
     pub(crate) fn read<R>(
         &mut self, oid: &Oid, files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
     ) -> Result<R, Refused> using alloc: Alloc<'a> {
-        let hex = hex_str(oid);
-        let hex = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
+        let mut digits = [0; 40];
+        let hex = blaze_hex::encode_array_str(&oid.0, &mut digits);
         let prefix = hex.get(..2).ok_or(Refused::Malformed(GitFile::Head))?;
         let suffix = hex.get(2..).ok_or(Refused::Malformed(GitFile::Head))?;
         let mut file = Scratch::new();
@@ -202,8 +199,8 @@ impl<'a> Store<'a> {
             count += u64::from(idx.len());
             shared = shared.max(idx.shared_hex(oid));
         }
-        let hex = hex_str(oid);
-        let hex_text = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
+        let mut digits = [0; 40];
+        let hex_text = blaze_hex::encode_array_str(&oid.0, &mut digits);
         let prefix = hex_text.get(..2).ok_or(Refused::Malformed(GitFile::Head))?;
         let suffix = hex_text.get(2..).ok_or(Refused::Malformed(GitFile::Head))?;
         for dir in self.dirs.iter() {
@@ -220,8 +217,10 @@ impl<'a> Store<'a> {
         let floor = match min_len {
             Some(n) => n.clamp(4, 40),
             None => {
-                let msb = if count == 0 { 0 } else { 63 - count.leading_zeros() as usize };
-                ((msb + 2) / 2).max(7)
+                let msb = 63u32.saturating_sub(count.leading_zeros());
+                // Even a full u64 count needs only 32 abbreviation digits.
+                let [length, ..] = ((msb + 2) / 2).to_le_bytes();
+                usize::from(length).max(7)
             }
         };
         Ok(floor.max(shared + 1).min(40))
@@ -272,7 +271,8 @@ fn read_packed<'a, R>(
                 }
                 // Grow geometrically with verified offsets, never from the header count.
                 if entry == 0 || entry.is_power_of_two() {
-                    offsets.try_reserve_exact(entry.max(1) as usize)
+                    let additional = offsets.len().max(1);
+                    offsets.try_reserve_exact(additional)
                         .map_err(|why| refuse(0, store::StoreWhy::Entry(PackWhy::Alloc(why))))?;
                 }
                 offsets.push(offset);
@@ -285,14 +285,16 @@ fn read_packed<'a, R>(
         }
     };
     let mut read_entry = |at: u64, window: &mut Vec<u8>| -> Result<store::EntryHead, Refused> {
-        let slot = offsets.binary_search(&at).map_err(|_| refuse(at, store::StoreWhy::Entry(PackWhy::Header)))?;
+        let Ok(slot) = offsets.binary_search(&at) else {
+            return Err(refuse(at, store::StoreWhy::Entry(PackWhy::Header)));
+        };
         let end = offsets.get(slot + 1).copied().unwrap_or(pack_end);
         if end - at > MOST_OBJECT * 2 + 64 {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::ObjectOver { size: end - at, most: MOST_OBJECT * 2 + 64 })));
         }
         window.clear();
         let read = with alloc = alloc { files.read_range(path, at, end - at, window) };
-        if !read || window.len() as u64 != end - at {
+        if !read || crate::wire_len(window.len()) != end - at {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Header)));
         }
         store::entry_head(window).map_err(|why| refuse(at, why))
@@ -363,8 +365,8 @@ fn civil(days: i64) -> Result<(i64, u32, u32), Refused> {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).map_err(|_| Refused::DateOutOfRange)?;
-    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).map_err(|_| Refused::DateOutOfRange)?;
+    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).map_err(Refused::DateConversion)?;
+    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).map_err(Refused::DateConversion)?;
     Ok((yoe + era * 400 + i64::from(month <= 2), month, day))
 }
 
@@ -374,7 +376,8 @@ fn digits(out: &mut CapString, value: u64, width: usize) using alloc: Alloc<'_> 
     let mut rest = value;
     for slot in buf.iter_mut().rev() {
         at -= 1;
-        *slot = b'0' + (rest % 10) as u8;
+        let [digit, ..] = (rest % 10).to_le_bytes();
+        *slot = b'0' + digit;
         rest /= 10;
         if rest == 0 {
             break;
@@ -415,16 +418,18 @@ impl BrokenDate {
             return Err(Refused::DateOutOfRange);
         }
         // 1970-01-01 was Thursday (index 4 in Sun=0..Sat=6).
-        let weekday = (days + 4).rem_euclid(7) as usize;
-        let secs = local.rem_euclid(86_400) as u64;
+        let weekday = usize::try_from((days + 4).rem_euclid(7)).map_err(Refused::DateConversion)?;
+        let secs = u64::try_from(local.rem_euclid(86_400)).map_err(Refused::DateConversion)?;
+        let month_index = usize::try_from(month.checked_sub(1).ok_or(Refused::DateOutOfRange)?)
+            .map_err(Refused::DateConversion)?;
         Ok(BrokenDate {
-            timestamp: u64::try_from(timestamp).map_err(|_| Refused::DateOutOfRange)?,
+            timestamp: u64::try_from(timestamp).map_err(Refused::DateConversion)?,
             zone,
-            year: year as u64,
+            year: u64::try_from(year).map_err(Refused::DateConversion)?,
             month,
             day,
             weekday: *WEEKDAYS.get(weekday).ok_or(Refused::DateOutOfRange)?,
-            month_name: *MONTHS.get(month.checked_sub(1).ok_or(Refused::DateOutOfRange)? as usize).ok_or(Refused::DateOutOfRange)?,
+            month_name: *MONTHS.get(month_index).ok_or(Refused::DateOutOfRange)?,
             hour: secs / 3600,
             minute: (secs / 60) % 60,
             second: secs % 60,
@@ -567,7 +572,7 @@ pub(crate) fn placeholder(
             digits(out, BrokenDate::of(commit.authored, commit.author_zone)?.timestamp, 1);
         }
         Placeholder::AuthorDate => BrokenDate::of(commit.authored, commit.author_zone)?.write_date_format(out, run, date_format)?,
-        Placeholder::Hash => out.push_str(core::str::from_utf8(&oid.hex()).map_err(|_| Refused::Malformed(GitFile::Head))?),
+        Placeholder::Hash => out.push_str(blaze_hex::encode_array_str(&oid.0, &mut [0; 40])),
         Placeholder::Percent => out.push('%'),
     }
     Ok(())
@@ -623,9 +628,14 @@ pub(crate) struct Index<'i> {
     pub root_tree: Option<Oid>,
 }
 
+fn field_bytes<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    let mut field = [0; N];
+    field.copy_from_slice(bytes.get(at..)?.get(..N)?);
+    Some(field)
+}
+
 fn be(bytes: &[u8], at: usize) -> Option<u32> {
-    let [a, b, c, d, ..] = bytes.get(at..)? else { return None };
-    Some(u32::from_be_bytes([*a, *b, *c, *d]))
+    field_bytes(bytes, at).map(u32::from_be_bytes)
 }
 
 /// `.git/index`, versions 2 to 4 (git's index-format documentation): the header `DIRC`, the
@@ -637,7 +647,7 @@ fn be(bytes: &[u8], at: usize) -> Option<u32> {
 /// Mandatory extensions are refused. The trailing checksum is not verified per read: git verifies it
 /// itself only on `fsck`, and a hostile index can lie in its entries just as well.
 pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using alloc: Alloc<'i> {
-    let bad = |at: usize| Refused::IndexMalformed { at: at as u64 };
+    let bad = |at: usize| Refused::IndexMalformed { at: crate::wire_len(at) };
     if bytes.len() < 12 + 20 || !bytes.starts_with(b"DIRC") {
         return Err(bad(0));
     }
@@ -664,17 +674,14 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         if start + 62 > end {
             return Err(bad(start));
         }
-        let flags = bytes.get(start + 60..start + 62).ok_or(bad(start))?;
-        let flags = u16::from_be_bytes(flags.try_into().map_err(|_| bad(start))?);
-        let id = bytes.get(start + 40..start + 60).ok_or(bad(start))?;
-        let id = Oid(id.try_into().map_err(|_| bad(start))?);
+        let flags = u16::from_be_bytes(field_bytes(bytes, start + 60).ok_or(bad(start))?);
+        let id = Oid(field_bytes(bytes, start + 40).ok_or(bad(start))?);
         at = start + 62;
         if flags & 0x4000 != 0 {
             if version < 3 || at + 2 > end {
                 return Err(bad(start));
             }
-            let extended = bytes.get(at..at + 2).ok_or(bad(at))?;
-            let extended = u16::from_be_bytes(extended.try_into().map_err(|_| bad(at))?);
+            let extended = u16::from_be_bytes(field_bytes(bytes, at).ok_or(bad(at))?);
             if extended & 0x4000 != 0 {
                 return Err(Refused::SparseCheckout);
             }
@@ -689,16 +696,15 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         }
         if version == 4 {
             let mut pos = at;
-            let mut drop = 0u64;
+            let mut drop = 0usize;
             let mut byte = *bytes.get(pos).filter(|_| pos < end).ok_or(bad(pos))?;
             pos += 1;
-            drop |= u64::from(byte & 0x7f);
+            drop |= usize::from(byte & 0x7f);
             while byte & 0x80 != 0 {
                 byte = *bytes.get(pos).filter(|_| pos < end).ok_or(bad(pos))?;
                 pos += 1;
-                drop = drop.checked_add(1).and_then(|d| d.checked_mul(128)).ok_or(bad(pos))? | u64::from(byte & 0x7f);
+                drop = drop.checked_add(1).and_then(|d| d.checked_mul(128)).ok_or(bad(pos))? | usize::from(byte & 0x7f);
             }
-            let drop = usize::try_from(drop).map_err(|_| bad(at))?;
             let kept = previous.len().checked_sub(drop).ok_or(bad(at))?;
             previous.truncate(kept);
             let nul = bytes.get(pos..end).ok_or(bad(pos))?.iter().position(|b| *b == 0).ok_or(bad(pos))?;
@@ -720,7 +726,8 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
                 return Err(bad(start));
             }
         }
-        let path = core::str::from_utf8(&previous).map_err(|_| Refused::QuotedPath)?;
+        let path = core::str::from_utf8(&previous)
+            .map_err(|why| Refused::FileUtf8 { file: GitFile::Index, at: start, why })?;
         if path.bytes().filter(|&b| b == b'/').count() > MOST_WORKTREE_DEPTH {
             return Err(Refused::WorktreeDepth);
         }
@@ -728,7 +735,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         // when its first child arrived. Compare bytes even across UTF-8 splits.
         let shared = entries.last().map_or(0, |last| path.bytes().zip(last.path.bytes()).take_while(|(a, b)| a == b).count());
         if !index_path_ok(path) || tracked_parent(&entries, path, shared).is_some() {
-            return Err(Refused::IndexPath { at: start as u64 });
+            return Err(Refused::IndexPath { at: crate::wire_len(start) });
         }
         if usize::from(flags & 0xfff) != path.len().min(0xfff)
             || entries.last().is_some_and(|entry| entry.path.as_bytes() >= path.as_bytes())
@@ -756,7 +763,8 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             return Err(bad(at));
         }
         let signature = bytes.get(at..at + 4).ok_or(bad(at))?;
-        let size = be(bytes, at + 4).ok_or(bad(at))? as usize;
+        let size = usize::try_from(be(bytes, at + 4).ok_or(bad(at + 4))?)
+            .map_err(|why| Refused::IndexSize { at: at + 4, why })?;
         let data = bytes.get(at + 8..end).ok_or(bad(at))?.get(..size).ok_or(bad(at))?;
         match signature {
             b"link" | b"sdir" => return Err(Refused::SparseCheckout),
@@ -768,7 +776,8 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
                 // The root: an empty path, its entry count (-1 when invalid), a space, its
                 // subtree count, a newline, then its id when valid.
                 let line_end = data.iter().position(|b| *b == b'\n').ok_or(bad(at + 8))?;
-                let head = core::str::from_utf8(data.get(..line_end).ok_or(bad(at + 8))?).map_err(|_| bad(at + 8))?;
+                let head = core::str::from_utf8(data.get(..line_end).ok_or(bad(at + 8))?)
+                    .map_err(|why| Refused::FileUtf8 { file: GitFile::Index, at: at + 8, why })?;
                 let counts = head.strip_prefix('\0').ok_or(bad(at + 8))?;
                 let (entry_count, subtrees) = counts.split_once(' ').ok_or(bad(at + 8))?;
                 if subtrees.parse::<u32>().is_err() {
@@ -778,8 +787,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
                     if entry_count.parse::<u32>() != Ok(count) {
                         return Err(bad(at + 8));
                     }
-                    let id = data.get(line_end + 1..line_end + 21).ok_or(bad(at + 8))?;
-                    root_tree = Some(Oid(id.try_into().map_err(|_| bad(at + 8))?));
+                    root_tree = Some(Oid(field_bytes(data, line_end + 1).ok_or(bad(at + 8))?));
                 }
             }
             _ if signature.first().is_some_and(u8::is_ascii_uppercase) => {}
@@ -969,9 +977,9 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
     let executable = entry.mode & 0o111 != 0;
     let mode_differs = want_kind == FileKind::File && stat.executable != executable;
     let same_stat = u64::from(entry.size) == stat.size & 0xffff_ffff
-        && entry.mtime == ((stat.mtime.0 & 0xffff_ffff) as u32, stat.mtime.1)
-        && entry.ctime == ((stat.ctime.0 & 0xffff_ffff) as u32, stat.ctime.1)
-        && entry.ino == (stat.ino & 0xffff_ffff) as u32
+        && (i64::from(entry.mtime.0), entry.mtime.1) == (stat.mtime.0 & 0xffff_ffff, stat.mtime.1)
+        && (i64::from(entry.ctime.0), entry.ctime.1) == (stat.ctime.0 & 0xffff_ffff, stat.ctime.1)
+        && u64::from(entry.ino) == stat.ino & 0xffff_ffff
         && entry.uid == stat.uid
         && entry.gid == stat.gid;
     let racy = i64::from(entry.mtime.0) >= prepared.index_time.0;

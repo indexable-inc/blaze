@@ -75,7 +75,7 @@ fn file_read_exact_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> 
         out = out.get_mut(n..).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "positioned read exceeded its buffer")
         })?;
-        at = at.checked_add(n as u64).ok_or_else(|| {
+        at = at.checked_add(n.widen_to::<u64>()).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "positioned read offset overflow")
         })?;
     }
@@ -204,7 +204,7 @@ impl Source for LocalDir {
             let mut head = [0u8; HEADER];
             let mut foot = [0u8; FOOTER];
             read_file(0, &mut head)?;
-            read_file(len - FOOTER as u64, &mut foot)?;
+            read_file(len - FOOTER.widen_to::<u64>(), &mut foot)?;
             let Some(described) = format::describe(&head, &foot, len) else {
                 return Err(StoreError::Layout { segment, what: "a local source's file is not a plain segment of this format", at: 0 });
             };
@@ -235,8 +235,8 @@ impl Source for LocalDir {
 
     fn fetch_into(&mut self, segment: &SegmentRef, range: Range<u64>, out: &mut [u8]) -> Result<(), StoreError> {
         let wanted = range.end.saturating_sub(range.start);
-        if range.start > range.end || range.end > segment.size() || out.len() as u64 != wanted {
-            return Err(StoreError::Fetched { segment: segment.digest(), len: out.len() as u64, wanted });
+        if range.start > range.end || range.end > segment.size() || out.len().widen_to::<u64>() != wanted {
+            return Err(StoreError::Fetched { segment: segment.digest(), len: out.len().widen_to::<u64>(), wanted });
         }
         self.read_at(&segment.digest().0, range.start, out)
     }
@@ -512,8 +512,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // Several opens can share the process's PID and nonce. Reserve once
         // per driver before submitting the initial read and map requests.
         static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
-        let previous = NEXT_OWNER.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
-            .map_err(|_| StoreError::Other { what: "private segment owner space exhausted" })?;
+        let Ok(previous) = NEXT_OWNER.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)) else {
+            return Err(StoreError::Other { what: "private segment owner space exhausted" });
+        };
         self.core.set_stage_owner(previous + 1)?;
         let it = &mut self;
         it.run_par("opening the plain store", par)?;
@@ -873,9 +874,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // Bounded before any probe: the bound the root's own setting refuses past
         // (`ROOT_KEYS_MOST` direct records, `ROOT_INDEXES_MOST` indexes: equal).
         if keys.len() > super::core::ROOT_KEYS_MOST {
-            return Err(StoreError::IndexOver { keys: keys.len() as u64, most: super::core::ROOT_KEYS_MOST as u64 });
+            return Err(StoreError::IndexOver { keys: keys.len().widen_to::<u64>(), most: super::core::ROOT_KEYS_MOST.widen_to::<u64>() });
         }
-        self.core.count_root_probes(keys.len() as u64);
+        self.core.count_root_probes(keys.len().widen_to::<u64>());
         for key in keys {
             if own(key) || self.get(key)?.is_some() {
                 continue;
@@ -1435,13 +1436,15 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // What is held is asked of every row, not of the mapped ones alone.
         self.map_all_for_maintenance()?;
         let alloc = self.core.alloc().clone();
-        let mut missing: Vec<RecordRef, &A> = Vec::new_in(&alloc);
-        missing.try_reserve_exact(keys.len()).map_err(|e| StoreError::Io {
+        let owner = blaze_own::Erased::new(&alloc);
+        let scratch = owner.handle();
+        let mut missing = crate::scratch_vec::<RecordRef>(0, scratch);
+        with (alloc = scratch) { missing.try_reserve_exact(keys.len()) }.map_err(|e| StoreError::Io {
             doing: "allocating missing fetch records", file: StoreFile::Directory, error: format!("{} records: {e}", keys.len()),
         })?;
         for ask in keys {
             match self.core.get_in(&[namespace], &Key(ask.key)) {
-                None => missing.push(*ask),
+                None => with (alloc = scratch) { missing.push(*ask) },
                 Some(got) if got.tag != ask.tag => return Err(StoreError::TwoValues(TwoValues {
                     key: ask.key, tag: ask.tag, len: None, held_tag: got.tag, held_len: got.bytes.len().widen_to::<u64>(),
                     held: if self.core.held_get(namespace, &Key(ask.key)).is_some() { Holder::ThisProcess } else { Holder::Committed },
@@ -1454,27 +1457,27 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if missing.windows(2).any(|pair| matches!(pair, [a, b] if a.key == b.key && a.tag != b.tag)) {
             return Err(StoreError::Other { what: "one fetch requested different record kinds under the same key" });
         }
-        missing.dedup_by(|a, b| a.key == b.key);
+        missing.dedup();
         if missing.is_empty() {
-            drop(missing);
-            return Ok(Vec::new_in(alloc));
+            return Ok(Vec::new_in(alloc.clone()));
         }
-        let mut found: Vec<Option<Located>, &A> = Vec::new_in(&alloc);
-        found.try_reserve_exact(missing.len()).map_err(|e| StoreError::Io {
+        let mut found = crate::scratch_vec::<Option<Located>>(0, scratch);
+        with (alloc = scratch) { found.try_reserve_exact(missing.len()) }.map_err(|e| StoreError::Io {
             doing: "allocating fetch locations", file: StoreFile::Directory, error: format!("{} locations: {e}", missing.len()),
         })?;
-        found.resize(missing.len(), None);
+        with (alloc = scratch) { found.resize(missing.len(), None); }
         source.find(namespace, &missing, &mut found)?;
         let mut segments: BTreeMap<SegmentId, SegmentRef> = BTreeMap::new();
-        for it in found.into_iter().flatten() {
+        for it in found.iter().flatten() {
             segments.insert(it.segment.digest(), it.segment);
         }
+        drop(found);
         drop(missing);
-        let mut wanted = Vec::new_in(alloc);
-        wanted.try_reserve_exact(segments.len()).map_err(|e| StoreError::Io {
+        let mut wanted = crate::scratch_vec::<SegmentRef>(0, scratch);
+        with (alloc = scratch) { wanted.try_reserve_exact(segments.len()) }.map_err(|e| StoreError::Io {
             doing: "allocating fetch references", file: StoreFile::Directory, error: format!("{} segments: {e}", segments.len()),
         })?;
-        wanted.extend(segments.into_values());
+        with (alloc = scratch) { wanted.extend_from_iter(segments.into_values()); }
         self.pull(source, verifier, namespace, &wanted)
     }
 
@@ -1503,9 +1506,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             verifier.verify(&statement, want).map_err(|why| StoreError::Refused { segment, why })?;
             // The length is the reference's, checked by its constructor against the most a
             // segment is: nothing past it is ever allocated.
-            let len = usize::try_from(want.size()).map_err(|_| StoreError::Layout {
-                segment, what: "a fetched segment does not fit the address space", at: want.size(),
-            })?;
+            let Ok(len) = usize::try_from(want.size()) else {
+                return Err(StoreError::Layout {
+                    segment, what: "a fetched segment does not fit the address space", at: want.size(),
+                });
+            };
             let mut bytes = Vec::new_in(Global);
             bytes.try_reserve_exact(len).map_err(|e| StoreError::Io {
                 doing: "allocating a fetched segment", file: StoreFile::Segment { id: format::segment_id(&segment.0) },
@@ -1571,8 +1576,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
             if !self.effects.is_empty() {
-                // Cleanup is best effort. Preserve the original staging error.
-                let _ = self.run("discarding fetched segments");
+                if let Err(cleanup) = self.run("discarding fetched segments") {
+                    blaze_trace::warn!(target: "blaze_cas::plain", "fetch staging failed ({why}), discarding fetched segments failed: {cleanup}");
+                }
             }
             return Err(why);
         }
@@ -1767,10 +1773,10 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
                 return Err(os("fgetxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &err));
             }
             // A path the system gave holds no NUL; one that does is refused as the kernel would.
-            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os {
-                call: "setxattr",
-                what: "the plain store's directory (a path with a NUL)",
-                errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|why| StoreError::Io {
+                doing: "preparing the store directory for setxattr",
+                file: StoreFile::Directory,
+                error: format!("{}: {why}", dir.display()),
             })?;
             // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
             // `VALUE.len()` bytes; position 0, no options.
@@ -1836,7 +1842,7 @@ fn boot() -> Result<Option<u64>, StoreError> {
 /// This process's: its pid, the wall clock and an address, hashed.
 fn nonce() -> u64 {
     let here = 0u8;
-    let address = (&here as *const u8 as usize as u64).to_le_bytes();
+    let address = core::ptr::from_ref(&here).addr().widen_to::<u64>().to_le_bytes();
     format::id_of("blaze plain store nonce 1", &[&std::process::id().to_le_bytes(), &blaze_core::system_wall_ns().to_le_bytes(), &address])
 }
 

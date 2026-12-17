@@ -8,7 +8,6 @@ use crate::config::StyleEdition;
 use crate::expr::{ExprType, format_expr, is_simple_block};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteResult};
 use crate::shape::Shape;
-use crate::source_map::LineRangeUtils;
 use crate::spanned::Spanned;
 use crate::utils::{semicolon_for_expr, semicolon_for_stmt};
 
@@ -125,7 +124,7 @@ fn format_stmt(
     expr_type: ExprType,
     is_last_expr: bool,
 ) -> RewriteResult {
-    skip_out_of_file_lines_range_err!(context, stmt.span());
+    context.check_file_lines(stmt.span())?;
 
     let result = match stmt.kind {
         ast::StmtKind::Let(ref local) => local.rewrite_result(context, shape),

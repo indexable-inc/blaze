@@ -3,7 +3,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_int::{Int, Narrowed};
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
 use core::alloc::Allocator;
 
 const HEADER: usize = 5;
@@ -17,10 +17,26 @@ pub enum Width {
     Ten = 10,
 }
 
+impl Width {
+    const fn bits(self) -> u8 {
+        match self {
+            Self::Eight => 8,
+            Self::Ten => 10,
+        }
+    }
+}
+
 pub struct RibbonFilter<A: Allocator> {
-    bytes: Vec<u8, A>,
+    bytes: Vec<u8>,
+    alloc: A,
     starts: usize,
     width: usize,
+}
+
+impl<A: Allocator> Drop for RibbonFilter<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(Erased::new(&self.alloc).handle());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -36,17 +52,17 @@ fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
     let [position, low, high] = crate::index_words(key, BAND_SEED);
     let row = (u128::from(high) << 64) | u128::from(low) | 1;
     // The high product is bounded by starts, which fits usize.
-    (((u128::from(position) * starts as u128) >> 64) as usize, row)
+    (((u128::from(position) * starts.widen_to::<u128>()) >> 64).saturate::<usize>(), row)
 }
 
 // The wider band reduces the chance that a nonmember's equation is in the
 // span of the member equations, which would make it pass every plane.
 fn blocks(starts: usize) -> usize {
-    if starts == 0 { 0 } else { ceil_ratio!(starts, 64) + 2 - usize::from(starts % 64 == 1) }
+    if starts == 0 { 0 } else { crate::ceil_ratio(starts, 64) + 2 - usize::from(starts % 64 == 1) }
 }
 
 fn band_starts(n: usize) -> Option<usize> {
-    n.checked_add(ceil_ratio!(n, 50))
+    n.checked_add(crate::ceil_ratio(n, 50))
 }
 
 fn layout(count: usize, width: Width) -> Option<(u32, usize, usize)> {
@@ -54,8 +70,8 @@ fn layout(count: usize, width: Width) -> Option<(u32, usize, usize)> {
         Ok(starts) => starts,
         Err(Narrowed { .. }) => return None,
     };
-    let slots = blocks(starts as usize).checked_mul(64)?;
-    let len = HEADER.checked_add((slots / 8).checked_mul(width as usize)?)?;
+    let slots = blocks(blaze_int::idx(starts)).checked_mul(64)?;
+    let len = HEADER.checked_add((slots / 8).checked_mul(usize::from(width.bits()))?)?;
     Some((starts, slots, len))
 }
 
@@ -107,14 +123,17 @@ fn band_has_stable_words_and_uses_every_input_bit() {
 impl<A: Allocator + Clone> RibbonFilter<A> {
     /// Dependent equations reduce to zero and require no special case or retry.
     pub fn build(keys: &[[u8; 32]], width: Width, alloc: A) -> Option<Self> {
-        let output = alloc.clone();
-        let bytes = Self::build_in(keys, width, alloc, |len| {
-            match Vec::try_with_capacity_in(len, output) {
-                Ok(bytes) => Some(bytes),
-                Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
-            }
-        })?;
-        Some(Self { bytes, starts: band_starts(keys.len())?, width: width as usize })
+        let starts = band_starts(keys.len())?;
+        let erased = Erased::new(&alloc);
+        let bytes = with (alloc = erased.handle()) {
+            Self::build_in(keys, width, |len| {
+                match Vec::try_with_capacity(len) {
+                    Ok(bytes) => Some(bytes),
+                    Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
+                }
+            })
+        }?;
+        Some(Self { bytes, alloc, starts, width: usize::from(width.bits()) })
     }
 
     /// Give the caller the encoded length to reserve its whole frame, then solve
@@ -122,24 +141,23 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
     pub(crate) fn build_in(
         keys: &[[u8; 32]],
         width: Width,
-        alloc: A,
-        begin: impl FnOnce(usize) -> Option<Vec<u8, A>>,
-    ) -> Option<Vec<u8, A>> {
+        begin: impl FnOnce(usize) -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> using alloc: Alloc<'_> {
         let (starts, slots, len) = layout(keys.len(), width)?;
-        let mut frame = begin(len)?;
+        let mut frame = LinearGuard::new(begin(len)?, |v: Vec<u8>| v.drop_with(alloc));
         let prefix = frame.len();
         let end = prefix.checked_add(len)?;
         frame.extend_from_slice(&starts.to_le_bytes());
-        frame.push(BAND_TAG | width as u8);
+        frame.push(BAND_TAG | width.bits());
         frame.resize(end, 0);
         let planes = frame.get_mut(prefix + HEADER..end)?;
-        let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
+        let pivots = match Vec::try_from_elem(0u128, slots) {
             Ok(pivots) => pivots,
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
-        pivots.resize(slots, 0u128);
+        let mut pivots = LinearGuard::new(pivots, |v: Vec<u128>| v.drop_with(alloc));
         for key in keys {
-            let (mut slot, mut row) = band(key, starts as usize);
+            let (mut slot, mut row) = band(key, blaze_int::idx(starts));
             while row != 0 {
                 let pivot = pivots.get_mut(slot)?;
                 if *pivot == 0 {
@@ -148,14 +166,14 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 }
                 row ^= *pivot;
                 let shift = row.trailing_zeros();
-                slot = slot.checked_add(shift as usize)?;
+                slot = slot.checked_add(blaze_int::idx(shift))?;
                 row = row.checked_shr(shift).unwrap_or(0);
             }
         }
         let mut seed = blaze_ids::b3::Hasher::new_derive_key("blaze homogeneous ribbon free variables 1");
         keys.iter().for_each(|key| { seed.update(key); });
         seed.finalize_xof().fill(planes);
-        let width = width as usize;
+        let width = usize::from(width.bits());
         for (slot, &row) in pivots.iter().enumerate().rev() {
             if row == 0 {
                 continue;
@@ -168,7 +186,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 *byte = (*byte & !mask) | (u8::from(parity != 0) * mask);
             }
         }
-        Some(frame)
+        Some(LinearGuard::dismiss(frame))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -183,7 +201,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
 fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Option<u32> {
     let shift = slot % 64;
     let mut at = (slot / 64 * width + bit) * 8;
-    let mut mask = ((row & u128::from(u64::MAX)) as u64) << shift;
+    let mut mask = row.truncate_to::<u64>() << shift;
     let mut rest = row >> (64 - shift);
     let mut matched = 0;
     loop {
@@ -192,7 +210,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Op
         if rest == 0 {
             break;
         }
-        mask = (rest & u128::from(u64::MAX)) as u64;
+        mask = rest.truncate_to::<u64>();
         rest >>= 64;
         at += width * 8;
     }
@@ -201,7 +219,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Op
 
 impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
-        let starts = u32::from_le_bytes(*crate::prefix::<4>(bytes)?) as usize;
+        let starts = blaze_int::idx(u32::from_le_bytes(*crate::prefix::<4>(bytes)?));
         let width = usize::from(bytes.get(4)?.checked_sub(BAND_TAG)?);
         let planes = bytes.get(HEADER..)?;
         if !matches!(width, 8 | 10) || planes.len() != blocks(starts).checked_mul(width * 8)? {
@@ -213,9 +231,9 @@ impl<'a> RibbonFilterRef<'a> {
     pub(crate) fn matches_sidecar(&self, count: usize) -> bool {
         // Root filters omit the entry count but always include the root key.
         if count == 0 {
-            self.width == Width::Ten as usize && self.starts >= 2
+            self.width == usize::from(Width::Ten.bits()) && self.starts >= 2
         } else {
-            self.width == Width::Eight as usize && band_starts(count) == Some(self.starts)
+            self.width == usize::from(Width::Eight.bits()) && band_starts(count) == Some(self.starts)
         }
     }
 

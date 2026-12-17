@@ -54,7 +54,7 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use blaze_own::SharedAlloc;
+use blaze_own::{Int as _, SharedAlloc, blaze_int::{Cast, idx}};
 
 use crate::ring::{Emitter, Producer};
 use crate::{Installed, Metadata, Parent, Sink, Value, Values};
@@ -210,7 +210,7 @@ pub static PROFILE: Profile = Profile::new();
 
 /// The site of id `id`, as the entries name it.
 pub fn site(id: u32) -> Option<&'static Metadata<'static>> {
-    let found = PROFILE.sites.get(id as usize)?.load(Ordering::Acquire);
+    let found = PROFILE.sites.get(idx(id))?.load(Ordering::Acquire);
     // SAFETY: only `register` stores here, and only `&'static Site` pointers.
     unsafe { found.as_ref() }.map(|it| it.meta)
 }
@@ -225,8 +225,8 @@ pub fn refused_sites() -> u64 {
 #[cold]
 #[inline(never)]
 fn register(site: &'static Site) -> u32 {
-    let pointer = (site as *const Site).cast_mut();
-    let mut id = 1 + (pointer as usize / align_of::<Site>()) % (MOST_SITES - 1);
+    let pointer = ptr::from_ref(site).cast_mut();
+    let mut id = 1 + (pointer.addr() / align_of::<Site>()) % (MOST_SITES - 1);
     for _ in 1..MOST_SITES {
         let Some(row) = PROFILE.sites.get(id) else { break };
         let Ok(site_id) = u32::try_from(id) else { break };
@@ -495,17 +495,17 @@ const LANE_SHIFT: u32 = 51;
 /// The span id of entry `n` of `lane`. Zero denotes an unrepresentable id.
 #[inline(always)]
 pub const fn span_id(lane: u32, n: u64) -> u64 {
-    if lane as usize >= crate::ring::MOST_LANES || n >= 1 << LANE_SHIFT {
+    if idx(lane) >= crate::ring::MOST_LANES || n >= 1 << LANE_SHIFT {
         return 0;
     }
-    (lane as u64 + 1) << LANE_SHIFT | n
+    (Cast::<u32, u64>::widen(lane) + 1) << LANE_SHIFT | n
 }
 
 /// A span id's lane and entry number.
 pub const fn span_parts(span: u64) -> Option<(u32, u64)> {
     match span >> LANE_SHIFT {
-        lane if lane > 0 && lane <= crate::ring::MOST_LANES as u64 => {
-            Some(((lane - 1) as u32, span & ((1 << LANE_SHIFT) - 1)))
+        lane if lane > 0 && lane <= Cast::<usize, u64>::widen(crate::ring::MOST_LANES) => {
+            Some((Cast::<u64, u32>::narrow_or_stop(lane - 1), span & ((1 << LANE_SHIFT) - 1)))
         }
         _ => None,
     }
@@ -651,8 +651,8 @@ mod tag {
 }
 
 #[inline(always)]
-const fn head(kind: u8, tag: u8, small: u16, site: u32) -> u64 {
-    (site as u64) << 32 | (small as u64) << 16 | (tag as u64) << 8 | kind as u64
+fn head(kind: u8, tag: u8, small: u16, site: u32) -> u64 {
+    u64::from(site) << 32 | u64::from(small) << 16 | u64::from(tag) << 8 | u64::from(kind)
 }
 
 /// A parent as an entry's word 2: 0 the thread's innermost span, `u64::MAX` none.
@@ -739,11 +739,11 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
         kind::FIELD if site == 0 => Entry::Field {
             index: small,
             value: match tag {
-                tag::I64 if w2 == 0 => Raw::I64(w1 as i64),
+                tag::I64 if w2 == 0 => Raw::I64(i64::from_le_bytes(w1.to_le_bytes())),
                 tag::U64 if w2 == 0 => Raw::U64(w1),
                 tag::F64 if w2 == 0 => Raw::F64(f64::from_bits(w1)),
                 tag::BOOL if w1 <= 1 && w2 == 0 => Raw::Bool(w1 == 1),
-                tag::I128 => Raw::I128((u128::from(w2) << 64 | u128::from(w1)) as i128),
+                tag::I128 => Raw::I128(i128::from_le_bytes((u128::from(w2) << 64 | u128::from(w1)).to_le_bytes())),
                 tag::U128 => Raw::U128(u128::from(w2) << 64 | u128::from(w1)),
                 tag::TEXT if w1 <= MOST_TEXT => Raw::Text { kept: w1, cut: w2 },
                 tag => Raw::Unknown { tag },
@@ -771,14 +771,18 @@ struct Text<'c> {
     cut: u64,
 }
 
+/// Each 16-byte payload is stored low word first, independent of host endianness.
+fn payload_words(tag: u8, bytes: [u8; 16]) -> (u8, u64, u64) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    (tag, u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+}
+
 impl Text<'_> {
     fn flush(&mut self) {
         if self.len == 0 {
             return;
         }
-        let bits = u128::from_le_bytes(self.chunk);
-        let (low, high) = ((bits & u128::from(u64::MAX)) as u64, (bits >> 64) as u64);
-        let len = self.len.min(self.chunk.len()) as u8;
+        let (len, low, high) = payload_words(self.len.saturate::<u8>(), self.chunk);
         push_part(self.config, &THREAD, &[head(kind::TEXT, len, 0, 0), low, high]);
         self.chunk = [0; 16];
         self.len = 0;
@@ -788,11 +792,11 @@ impl Text<'_> {
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let room = if self.cut == 0 { self.config.limits.most_text.min(MOST_TEXT) - self.kept } else { 0 };
-        let mut take = usize::try_from(room).map_err(|_| fmt::Error)?.min(text.len());
+        let mut take = room.saturate::<usize>().min(text.len());
         while !text.is_char_boundary(take) {
             take -= 1;
         }
-        self.cut = self.cut.saturating_add((text.len() - take) as u64);
+        self.cut = self.cut.saturating_add((text.len() - take).widen_to::<u64>());
         for byte in text.bytes().take(take) {
             *self.chunk.get_mut(self.len).ok_or(fmt::Error)? = byte;
             self.len += 1;
@@ -833,12 +837,12 @@ fn formatted(config: &RingConfig, args: fmt::Arguments<'_>) -> (u8, u64, u64) {
 
 fn field(config: &RingConfig, index: u16, value: &Value<'_>) {
     let (tag, low, high) = match *value {
-        Value::I64(it) => (tag::I64, it as u64, 0),
+        Value::I64(it) => (tag::I64, u64::from_le_bytes(it.to_le_bytes()), 0),
         Value::U64(it) => (tag::U64, it, 0),
         Value::F64(it) => (tag::F64, it.to_bits(), 0),
         Value::Bool(it) => (tag::BOOL, u64::from(it), 0),
-        Value::I128(it) => (tag::I128, (it as u128 & u128::from(u64::MAX)) as u64, (it as u128 >> 64) as u64),
-        Value::U128(it) => (tag::U128, (it & u128::from(u64::MAX)) as u64, (it >> 64) as u64),
+        Value::I128(it) => payload_words(tag::I128, it.to_le_bytes()),
+        Value::U128(it) => payload_words(tag::U128, it.to_le_bytes()),
         Value::Str(it) => formatted(config, format_args!("{it}")),
         Value::Debug(it) => formatted(config, format_args!("{it:?}")),
         Value::Display(it) => formatted(config, format_args!("{it}")),
@@ -1016,7 +1020,7 @@ mod tests {
             super::event(&config, 1, Parent::Root, &[Some(Value::Display(&Nested(&config)))]);
             let mut entries = [None; 3];
             let next = rings.drain::<3>(Lane(0), 0, |got| match got {
-                Got::Entry { n, words } => entries[n as usize] = Some(decode(words)),
+                Got::Entry { n, words } => entries[usize::try_from(n).expect("entry index")] = Some(decode(words)),
                 Got::Lost { .. } => panic!("three entries fit in eight slots"),
             }).unwrap();
             assert_eq!(next, 3);

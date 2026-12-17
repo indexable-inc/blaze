@@ -4,7 +4,7 @@
 
 use crate::splitmix64 as mix;
 use blaze_int::{Int, Narrowed};
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
 use core::alloc::Allocator;
 
 const HEADER: usize = 8;
@@ -15,11 +15,18 @@ const MIXER_TAG: u32 = 0xc000_0000;
 const MAX_BUCKET_MEMBERS: usize = 64;
 
 pub struct PtrHash<A: Allocator> {
-    bytes: Vec<u8, A>,
+    alloc: A,
+    bytes: Vec<u8>,
     n: usize,
     slots: usize,
     seed: u32,
     buckets: usize,
+}
+
+impl<A: Allocator> Drop for PtrHash<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(Erased::new(&self.alloc).handle());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -32,12 +39,13 @@ pub struct PtrHashRef<'a> {
 }
 
 fn sizes(n: u32) -> Option<(usize, usize, usize)> {
-    let buckets = match ceil_ratio!(u64::from(n) * 4, 13).narrow::<usize>() {
+    let buckets = match crate::ceil_ratio_u64(u64::from(n) * 4, 13).narrow::<usize>() {
         Ok(count) => count,
         Err(Narrowed { .. }) => return None,
     };
-    let slots = (n as usize).checked_add((n as usize / 50).max(usize::from(n > 0)))?;
-    Some((buckets, slots, remap_width(n as usize)))
+    let n = blaze_int::idx(n);
+    let slots = n.checked_add((n / 50).max(usize::from(n > 0)))?;
+    Some((buckets, slots, remap_width(n)))
 }
 
 fn remap_width(n: usize) -> usize {
@@ -46,7 +54,7 @@ fn remap_width(n: usize) -> usize {
 
 fn reduce(hash: u64, size: usize) -> usize {
     // The high product is strictly less than size for nonempty tables.
-    ((u128::from(hash) * size as u128) >> 64) as usize
+    ((u128::from(hash) * size.widen_to::<u128>()) >> 64).saturate::<usize>()
 }
 
 fn key_hash(key: &[u8; 32]) -> (u64, u64) {
@@ -56,8 +64,8 @@ fn key_hash(key: &[u8; 32]) -> (u64, u64) {
 
 fn bucket(hash: u64, seed: u32, buckets: usize) -> usize {
     let x = mix(hash ^ u64::from(seed));
-    let square = ((u128::from(x) * u128::from(x)) >> 64) as u64;
-    let cube = ((u128::from(square) * u128::from(x)) >> 64) as u64;
+    let square = ((u128::from(x) * u128::from(x)) >> 64).saturate::<u64>();
+    let cube = ((u128::from(square) * u128::from(x)) >> 64).saturate::<u64>();
     reduce(x / 2 + cube / 2, buckets)
 }
 
@@ -65,13 +73,17 @@ fn slot(hash: u64, salt: u64, slots: usize) -> usize {
     reduce(mix(hash ^ salt), slots)
 }
 
-fn scratch<T: Clone, A: Allocator>(len: usize, value: T, alloc: A) -> Option<Vec<T, A>> {
-    let mut out = match Vec::try_with_capacity_in(len, alloc) {
+fn scratch<'a, T: Clone>(
+    len: usize,
+    value: T,
+    alloc: Alloc<'a>,
+) -> Option<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>> {
+    let values = with (alloc = alloc) { Vec::try_from_elem(value, len) };
+    let out = match values {
         Ok(out) => out,
         Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
     };
-    out.resize(len, value);
-    Some(out)
+    Some(LinearGuard::new(out, move |v: Vec<T>| v.drop_with(alloc)))
 }
 
 impl<A: Allocator + Clone> PtrHash<A> {
@@ -84,34 +96,54 @@ impl<A: Allocator + Clone> PtrHash<A> {
     pub(crate) fn build_with_hashes(
         keys: &[[u8; 32]],
         alloc: A,
-    ) -> Option<(Self, Vec<(u64, u64), A>)> {
+    ) -> Option<(Self, impl core::ops::Deref<Target = Vec<(u64, u64)>>)> {
         let n = match keys.len().narrow::<u32>() {
             Ok(n) => n,
             Err(Narrowed { .. }) => return None,
         };
         let (buckets, slots, remap_width) = sizes(n)?;
         let len = HEADER + buckets + (slots - keys.len()) * remap_width;
-        let mut bytes = scratch(len, 0u8, alloc.clone())?;
+        let erased = Erased::new(&alloc);
+        let cx = erased.handle();
+        let mut bytes = scratch(len, 0u8, cx)?;
         bytes.get_mut(..4)?.copy_from_slice(&n.to_le_bytes());
-        if n == 0 {
-            bytes.get_mut(4..8)?.copy_from_slice(&MIXER_TAG.to_le_bytes());
-            return Some((Self { bytes, n: 0, slots, seed: 0, buckets }, Vec::new_in(alloc)));
-        }
-        let mut hashes = match Vec::try_with_capacity_in(keys.len(), alloc.clone()) {
-            Ok(hashes) => hashes,
+        let owner = Erased::new(alloc.clone());
+        let hash_alloc = owner.handle();
+        let hashes = with (alloc = hash_alloc) { Vec::try_with_capacity(keys.len()) };
+        let mut hashes = match hashes {
+            Ok(hashes) => LinearGuard::new(hashes, |v: Vec<(u64, u64)>| v.drop_with(hash_alloc)),
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
-        hashes.extend(keys.iter().map(key_hash));
-        let mut members = scratch(keys.len(), (0usize, 0u64), alloc.clone())?;
-        let mut offsets = scratch(buckets + 1, 0usize, alloc.clone())?;
-        let mut order = scratch(buckets, 0usize, alloc.clone())?;
-        let mut owner = scratch(slots, EMPTY, alloc.clone())?;
+        with (alloc = hash_alloc) { hashes.extend_from_iter(keys.iter().map(key_hash)); }
+        let seed = if n == 0 {
+            0
+        } else {
+            with (alloc = cx) { Self::place(&mut bytes, &hashes, buckets, slots, remap_width) }?
+        };
+        bytes.get_mut(4..8)?.copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
+        let hashes = LinearGuard::dismiss(hashes);
+        let hashes = LinearGuard::new(hashes, move |v: Vec<(u64, u64)>| v.drop_with(owner.handle()));
+        let bytes = LinearGuard::dismiss(bytes);
+        Some((Self { bytes, alloc, n: keys.len(), slots, seed, buckets }, hashes))
+    }
+
+    fn place(
+        bytes: &mut [u8],
+        hashes: &[(u64, u64)],
+        buckets: usize,
+        slots: usize,
+        remap_width: usize,
+    ) -> Option<u32> using alloc: Alloc<'_> {
+        let mut members = scratch(hashes.len(), (0usize, 0u64), alloc)?;
+        let mut offsets = scratch(buckets + 1, 0usize, alloc)?;
+        let mut order = scratch(buckets, 0usize, alloc)?;
+        let mut owner = scratch(slots, EMPTY, alloc)?;
         // A displaced bucket is either queued or placed, never both.
-        let mut pending = match Vec::try_with_capacity_in(buckets, alloc) {
-            Ok(pending) => pending,
+        let mut pending = match Vec::try_with_capacity(buckets) {
+            Ok(pending) => LinearGuard::new(pending, |v: Vec<usize>| v.drop_with(alloc)),
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
         };
-        let salts: [u64; 256] = core::array::from_fn(|i| mix(i as u64));
+        let salts: [u64; 256] = core::array::from_fn(|i| mix(i.widen_to::<u64>()));
         for seed in 0..SEEDS {
             let pilots = bytes.get_mut(HEADER..HEADER + buckets)?;
             pilots.fill(0);
@@ -127,7 +159,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
             if members.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
                 continue;
             }
-            for &(b, _) in &members {
+            for &(b, _) in members.iter() {
                 *offsets.get_mut(b + 1)? += 1;
             }
             // Bound the work per pilot and per eviction, even for skewed inputs.
@@ -138,7 +170,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
                 *item = b;
             }
             order.sort_unstable_by_key(|&b| offsets.get(b + 1).copied());
-            for &b in &order {
+            for &b in order.iter() {
                 if *offsets.get(b + 1)? != 0 {
                     pending.push(b);
                 }
@@ -164,7 +196,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
                 let mut best = None;
                 let mut cost_most = usize::MAX;
                 // Change the visit order on each eviction to avoid deterministic cycles.
-                let [start, ..] = mix((steps as u64) ^ (b as u64).rotate_left(32)).to_le_bytes();
+                let [start, ..] = mix(steps.widen_to::<u64>() ^ b.widen_to::<u64>().rotate_left(32)).to_le_bytes();
                 for step in 0..=u8::MAX {
                     let pilot = start.wrapping_add(step);
                     let salt = *salts.get(usize::from(pilot))?;
@@ -220,14 +252,13 @@ impl<A: Allocator + Clone> PtrHash<A> {
                 recent_at = (recent_at + 1) % recent.len();
                 *pilots.get_mut(b)? = pilot;
             }
-            if owner.iter().filter(|&&b| b != EMPTY).count() != keys.len() {
+            if owner.iter().filter(|&&b| b != EMPTY).count() != hashes.len() {
                 continue;
             }
-            bytes.get_mut(4..8)?.copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
-            let mut holes = owner.iter().take(keys.len()).enumerate()
+            let mut holes = owner.iter().take(hashes.len()).enumerate()
                 .filter_map(|(at, &b)| (b == EMPTY).then_some(at));
             for (entry, &b) in bytes.get_mut(HEADER + buckets..)?
-                .chunks_exact_mut(remap_width).zip(owner.get(keys.len()..)?) {
+                .chunks_exact_mut(remap_width).zip(owner.get(hashes.len()..)?) {
                 let target = if b == EMPTY { 0 } else { holes.next()? };
                 let word = match target.narrow::<u32>() {
                     Ok(row) => row.to_le_bytes(),
@@ -235,7 +266,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
                 };
                 entry.copy_from_slice(word.get(..remap_width)?);
             }
-            return Some((Self { bytes, n: keys.len(), slots, seed, buckets }, hashes));
+            return Some(seed);
         }
         None
     }
@@ -259,7 +290,7 @@ impl<'a> PtrHashRef<'a> {
         let raw_seed = u32::from_le_bytes(*crate::prefix::<4>(bytes.get(4..)?)?);
         let seed = raw_seed.checked_sub(MIXER_TAG)?;
         let (buckets, slots, width) = sizes(count)?;
-        let n = count as usize;
+        let n = blaze_int::idx(count);
         if seed >= SEEDS || bytes.len() != HEADER + buckets + (slots - n) * width {
             return None;
         }
@@ -301,7 +332,7 @@ impl<'a> PtrHashRef<'a> {
 fn read_target(entry: &[u8]) -> Option<usize> {
     let mut bytes = [0; 4];
     bytes.get_mut(..entry.len())?.copy_from_slice(entry);
-    Some(u32::from_le_bytes(bytes) as usize)
+    Some(blaze_int::idx(u32::from_le_bytes(bytes)))
 }
 
 #[cfg(test)]

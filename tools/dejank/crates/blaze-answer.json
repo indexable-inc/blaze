@@ -61,6 +61,19 @@
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-answer/src/segment.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Move all seven AnswerView tables to cap::Vec",
+      "mechanism": "Use one shared allocator and a linear guard for complete and partial views. Check wire sizes with LenIdx and retain automatic cleanup for the three CLI query results. Source review only.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/bytes.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
     }
   ],
   "open": [],

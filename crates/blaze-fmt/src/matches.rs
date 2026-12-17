@@ -9,7 +9,7 @@ use crate::ast::{self, MatchKind};
 use crate::span::{BytePos, Span};
 use blaze_trace::debug;
 
-use crate::comment::{combine_strs_with_missing_comments, rewrite_comment};
+use crate::comment::{combine_strs_with_missing_comments, contains_comment, rewrite_comment};
 use crate::config::lists::*;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
@@ -84,24 +84,84 @@ pub(crate) fn rewrite_match(
         width: context.budget(shape.used_width()),
         ..shape
     };
-    // 6 = `match `
-    let cond_shape = match context.config.indent_style() {
-        IndentStyle::Visual => cond_shape.shrink_left(6, span)?,
-        IndentStyle::Block => cond_shape.offset_left(6, span)?,
+    // Prefix matches reserve space before the scrutinee. A suffix can instead
+    // start a continuation line, with its arms indented relative to that line.
+    let (header, shape, break_brace) = match match_kind {
+        MatchKind::Prefix => {
+            let cond_shape = match context.config.indent_style() {
+                IndentStyle::Visual => cond_shape.shrink_left(6, span)?,
+                IndentStyle::Block => cond_shape.offset_left(6, span)?,
+            };
+            let text = cond.rewrite_result(context, cond_shape)?;
+            let break_brace = !last_line_extendable(&text)
+                && (text.contains('\n') || text.len() + 2 > cond_shape.width);
+            (format!("match {text}"), shape, break_brace)
+        }
+        MatchKind::Postfix { op, keyword } | MatchKind::Pipe { op, keyword } => {
+            let mut text = cond.rewrite_result(context, cond_shape)?;
+            let postfix = matches!(match_kind, MatchKind::Postfix { .. });
+            if postfix && crate::chains::should_add_parens(cond, context) {
+                text = format!("({text})");
+            }
+            let next = match context.config.indent_style() {
+                IndentStyle::Visual => shape.visual_indent(0),
+                IndentStyle::Block => shape.block_indent(context.config.tab_spaces()),
+            };
+            let before = cond.span.between(op);
+            let after = op.between(keyword);
+            let commented;
+            let suffix = if contains_comment(context.snippet(after)) {
+                commented = combine_strs_with_missing_comments(
+                    context, context.snippet(op), "match", after, next, true,
+                )?;
+                commented.as_str()
+            } else if postfix {
+                ".match"
+            } else {
+                "|> match"
+            };
+            let used = crate::utils::last_line_used_width(
+                &text, shape.used_width(), context.config.tab_spaces(),
+            );
+            let (limit, braces) = if arms.is_empty() {
+                (shape.used_width().saturating_add(shape.width), 3)
+            } else {
+                (context.config.max_width(), 2)
+            };
+            let overhead = first_line_width(suffix)
+                .saturating_add(usize::from(!postfix))
+                .saturating_add(braces);
+            let split = used.saturating_add(overhead) > limit
+                || (text.contains('\n') && !last_line_extendable(&text));
+            let has_before = contains_comment(context.snippet(before));
+            if has_before {
+                let mut header_shape = next;
+                header_shape.width = limit.saturating_sub(shape.used_width()).saturating_sub(braces);
+                text = combine_strs_with_missing_comments(
+                    context, &text, suffix, before, header_shape, !split,
+                )?;
+            } else if split {
+                text.push_str(&next.indent.to_string_with_newline(context.config));
+                text.push_str(suffix);
+            } else {
+                if !postfix {
+                    text.push(' ');
+                }
+                text.push_str(suffix);
+            }
+            let shape = if split || suffix.contains('\n') || (has_before && text.contains('\n')) {
+                next
+            } else {
+                shape
+            };
+            (text, shape, false)
+        }
     };
-    let cond_str = cond.rewrite_result(context, cond_shape)?;
     let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
     let block_sep: &str = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine => alt_block_sep,
         ControlBraceStyle::AlwaysSameLine | ControlBraceStyle::ClosingNextLine => {
-            // 2 = ` {`
-            if !last_line_extendable(&cond_str)
-                && (cond_str.contains('\n') || cond_str.len() + 2 > cond_shape.width)
-            {
-                alt_block_sep
-            } else {
-                " "
-            }
+            if break_brace { alt_block_sep } else { " " }
         }
     };
 
@@ -140,35 +200,19 @@ pub(crate) fn rewrite_match(
 
     if arms.is_empty() {
         let snippet = context.snippet(mk_sp(open_brace_pos, span.hi() - BytePos(1)));
-        if snippet.trim().is_empty() {
-            Ok(format!("match {cond_str} {{}}"))
+        if snippet.trim().is_empty() && inner_attrs.is_empty() {
+            Ok(format!("{header} {{}}"))
         } else {
-            // Empty match with comments or inner attributes? We are not going to bother, sorry ;)
+            // Preserve comments and attributes even when there are no arms.
             Ok(context.snippet(span).to_owned())
         }
     } else {
         let span_after_cond = mk_sp(cond.span.hi(), span.hi());
-
-        match match_kind {
-            MatchKind::Prefix => Ok(format!(
-                "match {}{}{{\n{}{}{}\n{}}}",
-                cond_str,
-                block_sep,
-                inner_attrs_str,
-                nested_indent_str,
-                rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
-                shape.indent.to_string(context.config),
-            )),
-            MatchKind::Postfix => Ok(format!(
-                "{}.match{}{{\n{}{}{}\n{}}}",
-                cond_str,
-                block_sep,
-                inner_attrs_str,
-                nested_indent_str,
-                rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
-                shape.indent.to_string(context.config),
-            )),
-        }
+        Ok(format!(
+            "{header}{block_sep}{{\n{inner_attrs_str}{nested_indent_str}{}\n{}}}",
+            rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
+            shape.indent.to_string(context.config),
+        ))
     }
 }
 

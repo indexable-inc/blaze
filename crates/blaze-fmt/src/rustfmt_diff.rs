@@ -108,24 +108,33 @@ impl fmt::Display for ModifiedLines {
 
 // Allows to convert `Display`ed `ModifiedLines` back to the structural data.
 impl core::str::FromStr for ModifiedLines {
-    type Err = ();
+    type Err = io::Error;
 
-    fn from_str(s: &str) -> Result<ModifiedLines, ()> {
+    fn from_str(s: &str) -> io::Result<ModifiedLines> {
         let mut chunks = vec![];
 
-        let mut lines = s.lines();
-        while let Some(header) = lines.next() {
+        let mut lines = s.lines().enumerate();
+        while let Some((index, header)) = lines.next() {
+            let invalid = |reason: &str| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("modified lines header at line {}: {reason}", index + 1),
+                )
+            };
             let mut header = header.split_whitespace();
-            let orig: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
-            let rem: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
-            let new_lines: usize = header.next().ok_or(())?.parse().map_err(|_| ())?;
+            let orig = header.next().ok_or_else(|| invalid("missing line number"))?
+                .parse::<u32>().map_err(|e| invalid(&format!("line number: {e}")))?;
+            let rem = header.next().ok_or_else(|| invalid("missing removal count"))?
+                .parse::<u32>().map_err(|e| invalid(&format!("removal count: {e}")))?;
+            let new_lines = header.next().ok_or_else(|| invalid("missing addition count"))?
+                .parse::<usize>().map_err(|e| invalid(&format!("addition count: {e}")))?;
             if header.next().is_some() {
-                return Err(());
+                return Err(invalid("extra field"));
             }
             let lines = lines.by_ref().take(new_lines);
-            let lines: Vec<_> = lines.map(ToOwned::to_owned).collect();
+            let lines: Vec<_> = lines.map(|(_, line)| line.to_owned()).collect();
             if lines.len() != new_lines {
-                return Err(());
+                return Err(invalid(&format!("expected {new_lines} additions, found {}", lines.len())));
             }
 
             chunks.push(ModifiedChunk {
@@ -360,7 +369,8 @@ mod myers {
         // Check once after roughly one linear pass of frontier work.
         let size = rows + cols;
         // Integer Newton steps descend from an upper bound to floor(sqrt(size)).
-        let mut root = 1usize << ceil_half((usize::BITS - size.leading_zeros()) as usize);
+        let bits = usize::BITS - size.leading_zeros();
+        let mut root = 1usize << ((bits + 1) / 2);
         while root != 0 {
             let next = (root + size / root) / 2;
             if next >= root {

@@ -183,7 +183,8 @@ pub enum TreeError<'a, 'b> {
     BadFile { package: &'b str, name: GuardedString<'a> },
     /// The tree made `file` holding the host folder `host` ([`TreeRan::HostPath`]).
     HostPath { package: &'b str, file: GuardedString<'a>, host: GuardedString<'a> },
-    Store { package: &'b str },
+    Store { package: &'b str, operation: &'static str },
+    RecordLength { package: &'b str, error: core::num::TryFromIntError },
     Damaged { package: &'b str, key: ContentId },
 }
 
@@ -214,7 +215,8 @@ impl core::fmt::Display for TreeError<'_, '_> {
                 file.as_str(),
                 host.as_str()
             ),
-            TreeError::Store { package } => write!(f, "the C of {package}: the store refused its process tree's record"),
+            TreeError::Store { package, operation } => write!(f, "the C of {package}: the store refused to {operation} its process tree's record"),
+            TreeError::RecordLength { package, error } => write!(f, "the C of {package}: process-tree record length: {error}"),
             TreeError::Damaged { package, key } => write!(f, "the C of {package}: the process-tree record at {key:?} is not of its form (c_tasks_tree.rs `TREE_MAGIC`)"),
         }
     }
@@ -231,7 +233,8 @@ pub fn tree_job<'a, 'b>(package: &'b str, outputs: &OutputsRef<'b>, roots: &Gues
     let mut contexts = outputs.c_trees();
     for &request in trees {
         let missing = TreeError::NoContext { package, request };
-        let Some((_, (text, seen))) = requests.find(|(at, _)| *at == request as usize) else { return Err(missing) };
+        let Ok(index) = usize::try_from(request) else { return Err(missing) };
+        let Some((_, (text, seen))) = requests.find(|(at, _)| *at == index) else { return Err(missing) };
         let Some(tree) = contexts.find(|tree| tree.request == request) else { return Err(missing) };
         match state {
             None => state = Some(seen),
@@ -286,23 +289,23 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
         .part(&state);
     // These are the two input streams of c_tasks::script_demand. Frame each separately
     // and preserve their order without materializing the search path × library product.
-    hasher.update(&(outputs.link_search().count() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(outputs.link_search().count()).to_le_bytes());
     for (kind, path) in outputs.link_search() {
-        hasher.update(&[kind as u8]).part(path.as_bytes());
+        hasher.update(&[kind.tag()]).part(path.as_bytes());
     }
-    hasher.update(&(outputs.link_libs().count() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(outputs.link_libs().count()).to_le_bytes());
     for lib in outputs.link_libs() {
         hasher.part(lib.as_bytes());
     }
     crate::key::hash_host_tools(&mut hasher, inputs.tools);
-    hasher.update(&(inputs.sources.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(inputs.sources.len()).to_le_bytes());
     for (guest, digest) in inputs.sources {
         hasher.part(guest.as_bytes()).part(digest);
     }
-    hasher.update(&(job.steps.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(job.steps.len()).to_le_bytes());
     for step in job.steps.iter() {
         hasher.part(step.text.as_bytes()).part(step.tree.cwd.as_bytes());
-        hasher.update(&(step.tree.env().count() as u64).to_le_bytes());
+        hasher.update(&crate::wire_len(step.tree.env().count()).to_le_bytes());
         for (name, value) in step.tree.env() {
             hasher.part(name.as_bytes()).part(value.as_bytes());
         }
@@ -340,14 +343,14 @@ struct TreeRecord<'a> {
 fn decode_record<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<TreeRecord<'a>> {
     let mut cur = bytes.strip_prefix(TREE_MAGIC.as_slice())?;
     let left_out = word(take(&mut cur, 4)?)?;
-    let n = word(take(&mut cur, 4)?)? as usize;
+    let Ok(n) = usize::try_from(word(take(&mut cur, 4)?)?) else { return None };
     // Four bytes of name length, at least one name byte, size, mode and SHA-256.
     if n > MOST_TREE_FILES || n > cur.len() / (4 + 1 + 8 + 4 + 32) {
         return None;
     }
     let mut files: GuardedVec<'a, StoredFile<'a>> = GuardedVec::with_capacity_in(n, alloc);
     for _ in 0..n {
-        let len = word(take(&mut cur, 4)?)? as usize;
+        let Ok(len) = usize::try_from(word(take(&mut cur, 4)?)?) else { return None };
         let name = core::str::from_utf8(take(&mut cur, len)?).ok()?;
         let size = u64::from_le_bytes(<[u8; 8]>::try_from(take(&mut cur, 8)?).ok()?);
         let mode = FileMode::of_word(word(take(&mut cur, 4)?)?)?;
@@ -435,7 +438,7 @@ pub fn run_tree<'a, 'b>(
     let present = |file: &StoredFile<'_>| area.verify(FileRef { sha256: file.sha256, len: file.len }).is_some();
     with alloc = alloc {
         let mut held = Scratch::new();
-        if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
+        if store.get(key, &mut held).map_err(|crate::c_tasks::StoreFailed| TreeError::Store { package, operation: "read" })? {
             let TreeRecord { files, left_out } = decode_record(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
             if files.iter().all(present) {
                 return Ok(TreeDone { key, files, ran: false, left_out });
@@ -461,9 +464,9 @@ pub fn run_tree<'a, 'b>(
     }
     let bytes = with alloc = alloc {
         let mut bytes = Scratch::new();
-        encode_tree(&files, left_out, &mut bytes).map_err(|_| TreeError::Store { package })?;
+        encode_tree(&files, left_out, &mut bytes).map_err(|error| TreeError::RecordLength { package, error })?;
         bytes
     };
-    store.put(key, &bytes).map_err(|_| TreeError::Store { package })?;
+    store.put(key, &bytes).map_err(|crate::c_tasks::StoreFailed| TreeError::Store { package, operation: "write" })?;
     Ok(TreeDone { key, files, ran: true, left_out })
 }

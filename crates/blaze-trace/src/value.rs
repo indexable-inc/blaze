@@ -12,6 +12,8 @@
 use alloc::{borrow::Cow, boxed::Box, rc::Rc, string::String, sync::Arc};
 use core::{alloc::Allocator, fmt, num};
 
+use blaze_own::Int as _;
+
 use crate::field::{Field, Visit};
 
 /// One field's value, borrowed from the site for the call that gives it to the sink.
@@ -83,38 +85,187 @@ pub trait ToValue {
     fn to_value(&self) -> Option<Value<'_>>;
 }
 
-macro_rules! to_value {
-    ($variant:ident as $to:ty: $($t:ty),*) => {
-        $(impl ToValue for $t {
-            #[inline]
-            fn to_value(&self) -> Option<Value<'_>> {
-                Some(Value::$variant(*self as $to))
-            }
-        })*
-    };
+impl ToValue for i8 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(*self)))
+    }
 }
 
-to_value!(I64 as i64: i8, i16, i32, i64, isize);
-to_value!(U64 as u64: u8, u16, u32, u64, usize);
-to_value!(F64 as f64: f32, f64);
-to_value!(I128 as i128: i128);
-to_value!(U128 as u128: u128);
-
-macro_rules! non_zero {
-    ($v:ident as $w:ty: $($t:ty),*) => {
-        $(impl ToValue for num::NonZero<$t> {
-            #[inline]
-            fn to_value(&self) -> Option<Value<'_>> {
-                Some(Value::$v(self.get() as $w))
-            }
-        })*
-    };
+impl ToValue for num::NonZero<i8> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(self.get())))
+    }
 }
 
-non_zero!(I64 as i64: i8, i16, i32, i64, isize);
-non_zero!(U64 as u64: u8, u16, u32, u64, usize);
-non_zero!(I128 as i128: i128);
-non_zero!(U128 as u128: u128);
+impl ToValue for i16 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(*self)))
+    }
+}
+
+impl ToValue for num::NonZero<i16> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(self.get())))
+    }
+}
+
+impl ToValue for i32 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(*self)))
+    }
+}
+
+impl ToValue for num::NonZero<i32> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(i64::from(self.get())))
+    }
+}
+
+impl ToValue for i64 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(*self))
+    }
+}
+
+impl ToValue for num::NonZero<i64> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(self.get()))
+    }
+}
+
+impl ToValue for isize {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64((*self).widen_to::<i64>()))
+    }
+}
+
+impl ToValue for num::NonZero<isize> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I64(self.get().widen_to::<i64>()))
+    }
+}
+
+impl ToValue for u8 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(*self)))
+    }
+}
+
+impl ToValue for num::NonZero<u8> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(self.get())))
+    }
+}
+
+impl ToValue for u16 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(*self)))
+    }
+}
+
+impl ToValue for num::NonZero<u16> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(self.get())))
+    }
+}
+
+impl ToValue for u32 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(*self)))
+    }
+}
+
+impl ToValue for num::NonZero<u32> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(u64::from(self.get())))
+    }
+}
+
+impl ToValue for u64 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(*self))
+    }
+}
+
+impl ToValue for num::NonZero<u64> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(self.get()))
+    }
+}
+
+impl ToValue for usize {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64((*self).widen_to::<u64>()))
+    }
+}
+
+impl ToValue for num::NonZero<usize> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U64(self.get().widen_to::<u64>()))
+    }
+}
+
+impl ToValue for f32 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::F64(f64::from(*self)))
+    }
+}
+
+impl ToValue for f64 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::F64(*self))
+    }
+}
+
+impl ToValue for i128 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I128(*self))
+    }
+}
+
+impl ToValue for num::NonZero<i128> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::I128(self.get()))
+    }
+}
+
+impl ToValue for u128 {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U128(*self))
+    }
+}
+
+impl ToValue for num::NonZero<u128> {
+    #[inline]
+    fn to_value(&self) -> Option<Value<'_>> {
+        Some(Value::U128(self.get()))
+    }
+}
 
 impl ToValue for bool {
     fn to_value(&self) -> Option<Value<'_>> {

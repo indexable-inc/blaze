@@ -65,7 +65,7 @@ impl<'a> FmtVisitor<'a> {
         match rw {
             Some(ref s) if s.is_empty() => {
                 // Format up to last newline
-                let prev_span = mk_sp(self.last_pos, source!(self, span).lo());
+                let prev_span = mk_sp(self.last_pos, span.lo());
                 let trimmed_snippet = self.snippet(prev_span).trim_end();
                 let span_end = self.last_pos.checked_add(trimmed_snippet.len()).unwrap_or(prev_span.hi());
                 self.format_missing(span_end);
@@ -74,16 +74,16 @@ impl<'a> FmtVisitor<'a> {
                     self.buffer.pop();
                     self.line_number = self.line_number.saturating_sub(1);
                 }
-                self.last_pos = source!(self, span).hi();
+                self.last_pos = span.hi();
             }
             Some(ref s) => {
-                self.format_missing_with_indent(source!(self, span).lo());
+                self.format_missing_with_indent(span.lo());
                 self.push_str(s);
-                self.last_pos = source!(self, span).hi();
+                self.last_pos = span.hi();
             }
             None => {
-                self.format_missing_with_indent(source!(self, span).lo());
-                self.format_missing(source!(self, span).hi());
+                self.format_missing_with_indent(span.lo());
+                self.format_missing(span.hi());
             }
         }
     }

@@ -88,6 +88,20 @@
         "crates/blaze-tar/src/read.rs",
         "crates/blaze-tar/src/write.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Remove stored allocators from reader buffers, path trie and writer scratch.",
+      "mechanism": "Use cap vectors and ordered edges, release nested keys on reader drop, guard PAX scratch and retain the caller-owned writer output API. Preserve UTF-8 causes and PAX numeric errors, remove production casts and add allocation-refusal coverage.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/tests.rs",
+        "crates/blaze-tar/src/write.rs"
+      ]
     }
   ],
   "open": [],

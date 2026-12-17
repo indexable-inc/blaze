@@ -166,7 +166,9 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
 /// The root's directory and the members, their paths absolute under `anchor`.
 fn packages(anchor: &Path, units: &Units<'_>) -> Result<(PathBuf, Vec<Package>), String> {
     let manifest_of = |id: blaze_manifest::layout::ManifestId| {
-        units.manifests.get(id.0 as usize)
+        let index = usize::try_from(id.0)
+            .map_err(|err| format!("workspace manifest index {}: {err}", id.0))?;
+        units.manifests.get(index)
             .map(|path| anchor.join(path.as_str()))
             .ok_or_else(|| format!("missing manifest for workspace index {}", id.0))
     };

@@ -12,14 +12,15 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
 use blaze_sim::{Broke, Config, Tape};
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Verdict};
 use crate::planted::{self, Plant};
+use crate::writer_tests::TestHeap;
 use crate::{
-    ColumnError, FormatError, HEADER_LEN, MAGIC, Offset, Own, Part, Record, Rel, SchemaHash, Slice,
+    ColumnError, FormatError, HEADER_LEN, Offset, Part, Record, Rel, SchemaHash, Slice,
     Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, field, open, record,
     schema, schema_of,
 };
@@ -150,11 +151,11 @@ struct Aims {
     words: Vec<(u64, usize)>,
 }
 
-type Out = Writer<Own<Alloc<'static>>>;
+type Out = Writer<TestHeap>;
 
 /// A writer of `schema` on the test's heap.
 fn out_of(schema: SchemaHash) -> Out {
-    Writer::new(WriterOpts { schema, alloc: Own(blaze_own::testing::heap().alloc()), capacity: None })
+    Writer::new(WriterOpts { schema, alloc: TestHeap, capacity: None })
 }
 
 fn leaf_of(model: &LeafModel) -> Leaf {
@@ -392,7 +393,10 @@ fn shifted_text_windows_share_validation_and_forget_it_after_open() {
     buffer.set(start as usize + payload.len() - 1, 0xff);
     assert_eq!(
         open::<Slice<Text>>(buffer.bytes()).err(),
-        Some(FormatError::Invalid { at: start + 4 * 4095, what: "text that is not UTF-8" })
+        Some(FormatError::Invalid {
+            at: start + crate::wire_size(payload.len() - '€'.len_utf8()),
+            what: "text that is not UTF-8",
+        })
     );
 }
 
@@ -470,6 +474,20 @@ impl Declared for ArrayNode {
     type Layout = Fields<([Rel<ArrayNode>; 1], ())>;
 }
 
+/// Compare the whole walk on success and release partial output on refusal.
+fn check_columns<R: Record>(
+    bytes: &[u8], buffer: &[u8], alloc: Alloc<'_>, expected: &[WordTable],
+) -> Result<(), ColumnError> {
+    let mut rows = LinearGuard::new(CapVec::new(), |rows: CapVec<WordTable>| rows.drop_with(alloc));
+    R::columns(bytes, buffer, &mut |table: WordTable| {
+        with alloc = alloc {
+            rows.try_push(table).map_err(|refused| ColumnError::Alloc(refused.why))
+        }
+    })?;
+    assert_eq!(rows.as_slice(), expected);
+    Ok(())
+}
+
 #[test]
 fn inline_arrays_do_not_double_reference_depth_in_columns() {
     let mut out = out_of(<ArrayNode as Record>::SCHEMA);
@@ -481,8 +499,8 @@ fn inline_arrays_do_not_double_reference_depth_in_columns() {
     let buffer = Aligned::of(&out.finish(child));
     let root = open::<ArrayNode>(buffer.bytes()).expect("65 reference edges");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(root)));
-    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-    assert_eq!(ArrayNode::columns(bytes, buffer.bytes(), &mut tables), Ok(()));
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(check_columns::<ArrayNode>(bytes, buffer.bytes(), alloc, &[]), Ok(()));
 }
 
 fn shared_dag(levels: usize) -> (Aligned, u64) {
@@ -507,9 +525,9 @@ fn sibling_fields_share_one_column_budget() {
     let (buffer, _) = shared_dag(16);
     let dag = open::<DagNode>(buffer.bytes()).expect("shared children");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
-    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
     assert!(matches!(
-        DagNode::columns(bytes, buffer.bytes(), &mut tables),
+        check_columns::<DagNode>(bytes, buffer.bytes(), alloc, &[]),
         Err(ColumnError::Format(FormatError::Invalid {
             what: "record reference graph exceeds column budget", ..
         }))
@@ -521,10 +539,10 @@ fn shared_dag_targets_are_checked_once_per_open() {
     let (mut buffer, leaf) = shared_dag(60);
     let dag = open::<DagNode>(buffer.bytes()).expect("sixty levels of shared children");
     // Validation can memoize a child. Emission must account for both paths to it.
-    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
     assert!(matches!(
-        DagNode::columns(bytes, buffer.bytes(), &mut tables),
+        check_columns::<DagNode>(bytes, buffer.bytes(), alloc, &[]),
         Err(ColumnError::Format(FormatError::Invalid {
             what: "record reference graph exceeds column budget", ..
         }))
@@ -551,15 +569,14 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
     let pair = open::<Pair>(buffer.bytes()).expect("two aliases of the same words");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(pair)));
     let tiny = blaze_own::Inline::<1>::new();
-    let mut limited = blaze_own::Vec::new_in(&tiny);
+    let limited = Erased::new(&tiny);
     assert!(matches!(
-        Pair::columns(bytes, buffer.bytes(), &mut limited),
+        check_columns::<Pair>(bytes, buffer.bytes(), limited.handle(), &[]),
         Err(ColumnError::Alloc(blaze_own::AllocFailure::Refused { .. }))
     ));
-    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-    assert_eq!(Pair::columns(bytes, buffer.bytes(), &mut tables), Ok(()));
+    let alloc = blaze_own::testing::heap().alloc();
     let expected = WordTable { at: words as usize, rows: 2, stride: 1 };
-    assert_eq!(tables.as_slice(), &[expected, expected]);
+    assert_eq!(check_columns::<Pair>(bytes, buffer.bytes(), alloc, &[expected, expected]), Ok(()));
 }
 
 // The reads through the proof, with no check.
@@ -693,7 +710,7 @@ mod reference {
         fn text(&self, field: usize, width: usize) -> Read<String> {
             let (at, len) = self.slice(field, width, 1, 1)?;
             let bytes = &self.buffer[at..at + len];
-            String::from_utf8(bytes.to_vec()).map_err(|_| format!("text at {at}: not UTF-8"))
+            String::from_utf8(bytes.to_vec()).map_err(|error| format!("text at {at}: {error}"))
         }
 
         fn words(&self, field: usize, width: usize) -> Read<Vec<u32>> {
@@ -952,7 +969,6 @@ fn a_narrow_reference_has_a_schema_of_its_own() {
     assert_eq!((size_of::<Rel<u32, i8>>(), size_of::<Slice<u32, i8>>()), (1, 2));
     assert_eq!((size_of::<Rel<u32, i16>>(), size_of::<Slice<u32, i16>>()), (2, 4));
     assert_eq!((size_of::<Rel<u32>>(), size_of::<Slice<u32>>()), (4, 8));
-    let _ = MAGIC;
 }
 
 #[test]

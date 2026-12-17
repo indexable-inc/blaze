@@ -12,9 +12,10 @@ use crate::parse::session::ParseSess;
 pub(crate) fn parse_cfg_if<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, &'static str> {
+) -> Result<Vec<ast::Item>, String> {
     catch_unwind(AssertUnwindSafe(|| parse_cfg_if_inner(psess, mac)))
-        .map_err(|_| "failed to parse cfg_if!")?
+        .map_err(|payload| super::cfg_parse_failure("cfg_if!", payload))?
+        .map_err(String::from)
 }
 
 fn parse_cfg_if_inner<'a>(

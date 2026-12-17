@@ -23,11 +23,12 @@ use crate::spanned::Spanned;
 pub(crate) fn parse_items_from_cfg_select<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, &'static str> {
+) -> Result<Vec<ast::Item>, String> {
     catch_unwind(AssertUnwindSafe(|| {
         parse_items_from_cfg_select_inner(psess, mac)
     }))
-    .map_err(|_| "failed to parse cfg_select!")?
+    .map_err(|payload| super::cfg_parse_failure("cfg_select!", payload))?
+    .map_err(String::from)
 }
 
 fn parse_items_from_cfg_select_inner<'a>(
@@ -166,8 +167,8 @@ pub(crate) fn parse_cfg_select_arms(
     let result = catch_unwind(AssertUnwindSafe(|| parse_cfg_select_arms_inner(psess, ts)));
     match result {
         Ok(arms) => arms,
-        Err(..) => {
-            debug!("failed to parse cfg_select! arms");
+        Err(payload) => {
+            debug!("{}", super::cfg_parse_failure("cfg_select! arms", payload));
             None
         }
     }

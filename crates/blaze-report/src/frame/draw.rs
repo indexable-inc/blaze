@@ -9,7 +9,7 @@ use blaze_text::Writes;
 use super::lex::{Class, Classes, highlighter};
 use super::text::{PATH_PUNCTUATION, encoded};
 use super::text::{Cell, Diff, Ink, Pen, Plant, Show, Style, Under, push_cells, safe_width};
-use super::{Background, Buffer, Caps, Colour, Finding, FixBox, Fixes, Input, Output, digits, ink, line_col, tint};
+use super::{Background, Buffer, Caps, Colour, Finding, FixBox, Fixes, Input, Output, digits, frame_size, index_of, ink, line_col, tint};
 
 /// The glyphs of the frame, Unicode or ASCII.
 struct Glyphs {
@@ -63,28 +63,28 @@ impl Lines {
     fn reset(&mut self, text: &[u8]) using alloc: Alloc<'_> {
         self.starts.clear();
         self.starts.push(0);
-        self.len = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        for (at, &byte) in text.iter().take(self.len as usize).enumerate() {
+        self.len = frame_size(text.len());
+        for (at, &byte) in text.iter().take(index_of(self.len)).enumerate() {
             if byte == b'\n' {
-                self.starts.push(at as u32 + 1);
+                self.starts.push(frame_size(at + 1));
             }
         }
     }
 
     fn of_byte(&self, byte: u32) -> u32 {
-        self.starts.partition_point(|&start| start <= byte).saturating_sub(1) as u32
+        frame_size(self.starts.partition_point(|&start| start <= byte).saturating_sub(1))
     }
 
     fn start(&self, line: u32) -> u32 {
-        self.starts.get(line as usize).copied().unwrap_or(self.len)
+        self.starts.get(index_of(line)).copied().unwrap_or(self.len)
     }
 
     /// Past the line's last byte: before its `\n`, and before a `\r` ahead of that.
     fn end(&self, line: u32, text: &[u8]) -> u32 {
-        match (line as usize).checked_add(1).and_then(|at| self.starts.get(at)) {
+        match index_of(line).checked_add(1).and_then(|at| self.starts.get(at)) {
             Some(&next) => {
                 let end = next - 1;
-                if end > self.start(line) && text.get(end as usize - 1) == Some(&b'\r') { end - 1 } else { end }
+                if end > self.start(line) && text.get(index_of(end) - 1) == Some(&b'\r') { end - 1 } else { end }
             }
             None => self.len,
         }
@@ -92,7 +92,7 @@ impl Lines {
 
     /// Whether the line holds nothing but spaces and tabs.
     fn blank(&self, line: u32, text: &[u8]) -> bool {
-        text.get(self.start(line) as usize..self.end(line, text) as usize)
+        text.get(index_of(self.start(line))..index_of(self.end(line, text)))
             .is_some_and(|bytes| bytes.iter().all(|&b| b == b' ' || b == b'\t'))
     }
 }
@@ -189,9 +189,9 @@ pub(super) fn frames(
     let mut shown_fixes = BTreeSet::new();
     while let Some(&(_, lead)) = order.get(at) {
         let file = lead.file;
-        let Some(source) = input.sources.get(file as usize) else { break };
+        let Some(source) = input.sources.get(index_of(file)) else { break };
         lines.reset(source.text);
-        let classes = Classes::of(highlighter(source.shown), source.text.get(..lines.len as usize).unwrap_or(source.text));
+        let classes = Classes::of(highlighter(source.shown), source.text.get(..index_of(lines.len)).unwrap_or(source.text));
         while let Some(&(_, first)) = order.get(at) {
             if first.file != file {
                 break;
@@ -256,7 +256,7 @@ fn group(
         &ASCII
     };
     let Some(&(_, lead)) = group.first() else { return };
-    let Some(source) = input.sources.get(lead.file as usize) else { return };
+    let Some(source) = input.sources.get(index_of(lead.file)) else { return };
     let text = source.text;
     let first_line = source.first_line;
 
@@ -506,7 +506,7 @@ fn build<'t>(
     cells.clear();
     let start = lines.start(line);
     let end = lines.end(line, text);
-    let bytes = text.get(start as usize..end as usize).unwrap_or_default();
+    let bytes = text.get(index_of(start)..index_of(end)).unwrap_or_default();
     push_cells(cells, bytes, start, 0, &|byte| classes.at(byte), Diff::Same, unicode, plant)
 }
 
@@ -845,9 +845,9 @@ fn headline(pen: &mut Pen<'_, '_>, finding: &Finding<'_>, hide_ticks: bool) usin
     let caps = pen.caps;
     let word = finding.severity.label();
     let ink = ink(finding.severity);
-    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, word, word.len() as u32);
+    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, word, frame_size(word.len()));
     pen.spaces(2);
-    let indent = word.len() as u32 + 2;
+    let indent = frame_size(word.len()) + 2;
     let room = caps.width().saturating_sub(indent).max(1);
     let mut cells: Vec<Cell<'_>> = Vec::new();
     words(&mut cells, finding.message, caps.unicode, hide_ticks);
@@ -876,10 +876,10 @@ fn headline(pen: &mut Pen<'_, '_>, finding: &Finding<'_>, hide_ticks: bool) usin
 /// the rest dim.
 fn location(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, lead: &Finding<'_>) {
     let caps = frame.caps;
-    let Some(source) = input.sources.get(lead.file as usize) else { return };
+    let Some(source) = input.sources.get(index_of(lead.file)) else { return };
     let index = frame.lines.of_byte(lead.primary.start);
     let start = frame.lines.start(index);
-    let (_, col) = line_col(frame.text.get(start as usize..).unwrap_or_default(), lead.primary.start - start);
+    let (_, col) = line_col(frame.text.get(index_of(start)..).unwrap_or_default(), lead.primary.start - start);
     let line = index.saturating_add(1).saturating_add(source.first_line);
     let path = safe_width(source.shown, caps.unicode);
     let place = 2 + digits(line) + digits(col);
@@ -1002,7 +1002,7 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
     let end = super::Edit { start: tail, end: tail, insert: "" };
     for edit in finding.fix.iter().chain(core::iter::once(&end)) {
         // The text kept before the edit, line by line.
-        let Some(kept) = text.get(at as usize..edit.start as usize) else { return };
+        let Some(kept) = text.get(index_of(at)..index_of(edit.start)) else { return };
         let mut base = at;
         for (index, piece) in kept.split(|&b| b == b'\n').enumerate() {
             if index > 0 && flush(pen, cells, &mut col) {
@@ -1010,13 +1010,13 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
             }
             let visible = piece.strip_suffix(b"\r").unwrap_or(piece);
             col = push_cells(cells, visible, base, col, &class_of, Diff::Same, unicode, frame.plant);
-            base = base.saturating_add(piece.len() as u32).saturating_add(1);
+            base = base.saturating_add(frame_size(piece.len())).saturating_add(1);
         }
         if edit.end > edit.start {
             if plain {
                 marker(cells, &mut col, "[-", Diff::Removed);
             }
-            let Some(removed) = text.get(edit.start as usize..edit.end as usize) else { return };
+            let Some(removed) = text.get(index_of(edit.start)..index_of(edit.end)) else { return };
             col = push_cells(cells, removed, edit.start, col, &class_of, Diff::Removed, unicode, frame.plant);
             if plain {
                 marker(cells, &mut col, "-]", Diff::Removed);
@@ -1061,9 +1061,14 @@ fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, group: &[
         (Fixes::Command, None, true) | (Fixes::Command | Fixes::ByHand, _, false) => None,
     };
     let id = id.filter(|_| input.fixes == Fixes::Command).copied().unwrap_or("");
-    if let Some(words) = words.filter(|words| safe_width(id, caps.unicode).saturating_add(pen.cols + 1 + words.len() as u32) <= room) {
+    if let Some(words) = words.filter(|words| {
+        safe_width(id, caps.unicode)
+            .saturating_add(pen.cols)
+            .saturating_add(1)
+            .saturating_add(frame_size(words.len())) <= room
+    }) {
         pen.spaces(1);
-        pen.put(Style::DIM, words, words.len() as u32);
+        pen.put(Style::DIM, words, frame_size(words.len()));
         pen.safe(Style::DIM, id);
         first = false;
     }
@@ -1230,13 +1235,13 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
 
     let mut pen = Pen::new(out, caps);
     let rule = |pen: &mut Pen<'_, '_>, left, right, title: bool| {
-        pen.spaces(indent as u32);
+        pen.spaces(frame_size(indent));
         pen.put(border, left, 1);
         let mut fill = inner;
         if title {
             pen.put(border, box_ch.h, 1);
             pen.spaces(1);
-            pen.put(Style::PLAIN, &heading, heading_width as u32);
+            pen.put(Style::PLAIN, &heading, frame_size(heading_width));
             pen.spaces(1);
             fill -= heading_width + 3;
         }
@@ -1251,15 +1256,15 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
     }
     for (range, lead, cols) in rows.iter().cloned() {
         if boxed {
-            pen.spaces(indent as u32);
+            pen.spaces(frame_size(indent));
             pen.put(border, box_ch.v, 1);
         }
-        pen.spaces(lead as u32);
+        pen.spaces(frame_size(lead));
         if let Some(line) = body.get(range) {
-            pen.put(Style::PLAIN, line, u32::try_from(cols).unwrap_or(u32::MAX));
+            pen.put(Style::PLAIN, line, frame_size(cols));
         }
         if boxed {
-            pen.spaces(inner.saturating_sub(lead + cols) as u32);
+            pen.spaces(frame_size(inner.saturating_sub(lead + cols)));
             pen.put(border, box_ch.v, 1);
         }
         pen.end();

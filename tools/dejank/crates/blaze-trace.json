@@ -51,6 +51,20 @@
         "crates/blaze-trace/src/record.rs",
         "crates/blaze-trace/src/ring.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Share ring allocation and guard capture scratch storage",
+      "mechanism": "Use cap::Vec for ring lines and states, lane stacks, handle pages, snapshot buffers and worker handles. Keep detached records and fields owning their storage. Replace numeric field macros and casts, preserve packed bits and report failed lane transitions. Source review only.",
+      "files": [
+        "crates/blaze-trace/src/capture.rs",
+        "crates/blaze-trace/src/record.rs",
+        "crates/blaze-trace/src/ring.rs",
+        "crates/blaze-trace/src/tests.rs",
+        "crates/blaze-trace/src/value.rs"
+      ]
     }
   ],
   "open": [],

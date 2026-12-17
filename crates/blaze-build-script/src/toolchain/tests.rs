@@ -35,6 +35,22 @@ fn the_pin_table_holds_both_archives() {
     assert_eq!(clang_pin(PIN, "x86_64-pc-windows-msvc"), Err(PinError::NoRow { target: "x86_64-pc-windows-msvc" }));
 }
 
+#[test]
+fn malformed_sysroot_records_retain_the_cause() {
+    assert!(matches!(
+        sysroot(r#"{"sysroots":{"test":"00"}}"#, "test"),
+        Err(PinError::Malformed {
+            field: "sysroots",
+            why: super::PinWhy::Digest(blaze_hex::DecodeError::Length { expected: 64, actual: 2 }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        sysroot(r#"{"sysroots":{"test":"linux-host"}"#, "test"),
+        Err(PinError::Malformed { why: super::PinWhy::Json(_), .. })
+    ));
+}
+
 /// macOS takes the machine's SDK, Linux ARM64 and x86_64 use the host `/usr` sysroot, and
 /// unknown targets remain unpinned (a typed refusal).
 #[test]
@@ -451,7 +467,7 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     let bad_url_table = r#"{"cross_sysroots": {"aarch64-apple-darwin": {"env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "rel_dir": ".blaze/sysroots/aarch64-apple-darwin", "format": "mach-o", "marker": "SDKSettings.json", "url": "http://insecure.example/sysroot.tar.xz", "sha256": null}}}"#;
     assert_eq!(
         cross_sysroot_pin(bad_url_table, "aarch64-apple-darwin").err(),
-        Some(PinError::Malformed { target: "aarch64-apple-darwin", field: "url" })
+        Some(PinError::Malformed { target: "aarch64-apple-darwin", field: "url", why: super::PinWhy::Shape })
     );
 
     // Pinned table with a 64-hex SHA-256 parses as `Sysroot::Pinned { sha256 }`.

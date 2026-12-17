@@ -33,6 +33,7 @@ use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::Frame;
+use blaze_own::FixedVec;
 
 use super::{
     Driven,
@@ -74,52 +75,41 @@ fn key(n: u32) -> Key {
 }
 
 /// Deterministic payload of `size` bytes uniquely keyed by `n`.
-fn value(n: u32, size: usize, root: &Frame) -> blaze_own::Vec<u8, &Frame> {
-    let mut out = blaze_own::Vec::with_capacity_in(size, root);
-    for i in 0..size {
-        out.push(u8::try_from((usize::try_from(n).unwrap_or(0).wrapping_mul(31).wrapping_add(i)) & 0xff).unwrap_or(0));
-    }
-    out
+fn value(n: u32, size: usize, root: &Frame) -> &[u8] {
+    let start = n.to_le_bytes()[0].wrapping_mul(31);
+    root.alloc_slice_fill_with(size, |i| start.wrapping_add(i.to_le_bytes()[0]))
 }
 
 /// Drives one store to `ready()` on `sim`.
-macro_rules! settle {
-    ($sim:expr, $store:expr, $effects:expr) => {{
-        let sim: &mut Sim = $sim;
-        let store: &mut Plain<&Frame> = $store;
-        let effects = $effects;
-        let mut done = core::default::Default::default();
-        let mut settled = false;
-        for _ in 0..100_000u32 {
-            if !effects.is_empty() {
-                sim.submit(effects);
-            }
-            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
-                settled = true;
-                break;
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(3600)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if store.owns(c.tag) {
-                    store.complete(c, wall, effects);
-                }
-            }
-            if store.broken().is_some() {
-                settled = true;
-                break;
+fn settle(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut super::core::EffectList) {
+    let mut done = core::default::Default::default();
+    for _ in 0..100_000u32 {
+        if !effects.is_empty() {
+            sim.submit(effects);
+        }
+        if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
+            return;
+        }
+        let now = sim.now();
+        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(3600)));
+        let wall = sim.wall_ns();
+        for c in done.drain(..) {
+            if store.owns(c.tag) {
+                store.complete(c, wall, effects);
             }
         }
-        assert!(settled, "store did not settle (phase: {})", store.what());
-    }};
+        if store.broken().is_some() {
+            return;
+        }
+    }
+    panic!("store did not settle (phase: {})", store.what());
 }
 
 fn open_whole<'f>(sim: &mut Sim, n: u64, boot: u64, cap_bytes: u64, durable: bool, plant: Plant, root: &'f Frame) -> Plain<&'f Frame> {
     let mut store = Plain::planted(cfg(n, boot, cap_bytes, durable, root), root, plant);
     let mut effects = core::default::Default::default();
     store.open_whole(&mut effects);
-    settle!(sim, &mut store, &mut effects);
+    settle(sim, &mut store, &mut effects);
     assert!(store.broken().is_none(), "open failed: {:?}", store.broken());
     store.handed();
     store
@@ -129,7 +119,7 @@ fn commit_ok(sim: &mut Sim, store: &mut Plain<&Frame>) {
     let mut effects = core::default::Default::default();
     let wall = sim.wall_ns();
     store.commit(&[], wall, &mut effects).expect("commit starts");
-    settle!(sim, store, &mut effects);
+    settle(sim, store, &mut effects);
     assert!(store.broken().is_none(), "commit broke: {:?}", store.broken());
     match store.take_committed() {
         Some(Ok(_)) => {}
@@ -143,7 +133,7 @@ fn compact_until_clean(sim: &mut Sim, store: &mut Plain<&Frame>, max_slices: u32
     let mut evicted = 0u32;
     for _ in 0..max_slices {
         assert!(store.compact(&mut effects), "compact starts");
-        settle!(sim, store, &mut effects);
+        settle(sim, store, &mut effects);
         assert!(store.broken().is_none(), "compact broke: {:?}", store.broken());
         let sliced = store.take_sliced().expect("sliced outcome");
         slices += 1;
@@ -167,14 +157,14 @@ fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
     }
     let mut writer = Plain::planted(writer_cfg, &root, Plant::None);
     writer.open_whole(&mut effects);
-    settle!(&mut sim, &mut writer, &mut effects);
+    settle(&mut sim, &mut writer, &mut effects);
     writer.handed();
-    writer.put(key(100), Namespace::PUBLIC, TAG, &value(100, 64, &root)).unwrap();
+    writer.put(key(100), Namespace::PUBLIC, TAG, value(100, 64, &root)).unwrap();
     commit_ok(&mut sim, &mut writer);
     let unrelated = writer.named_rows()[0].id;
     let candidates = (super::core::Tiers::STORE.most() + 1) as u32;
     for n in 0..candidates {
-        writer.put(key(n), Namespace::LOCAL, TAG, &value(n, 64, &root)).unwrap();
+        writer.put(key(n), Namespace::LOCAL, TAG, value(n, 64, &root)).unwrap();
         commit_ok(&mut sim, &mut writer);
     }
 
@@ -182,11 +172,11 @@ fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
     gc_cfg.liveness = Liveness::Everything;
     let mut gc = Plain::planted(gc_cfg, &root, Plant::None);
     gc.open(&mut effects);
-    settle!(&mut sim, &mut gc, &mut effects);
+    settle(&mut sim, &mut gc, &mut effects);
     gc.handed();
     assert_eq!(gc.mapped_segments(Namespace::LOCAL).count(), 0);
     assert!(gc.compact(&mut effects));
-    settle!(&mut sim, &mut gc, &mut effects);
+    settle(&mut sim, &mut gc, &mut effects);
     let slice = gc.take_sliced().expect("GC outcome");
     assert!(slice.merged);
     assert_eq!(slice.segments, candidates);
@@ -197,11 +187,11 @@ fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
         let found = loop {
             match gc.find(&[Namespace::LOCAL], &key(n), sim.wall_ns(), &mut effects).expect("find merged record") {
                 super::Probe::Hit(found) => break found,
-                super::Probe::Map => settle!(&mut sim, &mut gc, &mut effects),
+                super::Probe::Map => settle(&mut sim, &mut gc, &mut effects),
                 super::Probe::Absent => panic!("merged record {n} was not served from the new segment"),
             }
         };
-        assert_eq!(gc.got(found).bytes, value(n, 64, &root).as_slice());
+        assert_eq!(gc.got(found).bytes, value(n, 64, &root));
     }
 }
 
@@ -218,17 +208,17 @@ fn lazy_dry_run_cannot_poison_reach_or_rewrite_a_fully_live_tiny_run() {
     let mut gc = Plain::new(cfg(2, 2, u64::MAX, false, &root), &root);
     let mut effects = core::default::Default::default();
     gc.open(&mut effects);
-    settle!(&mut sim, &mut gc, &mut effects);
+    settle(&mut sim, &mut gc, &mut effects);
     gc.handed();
     assert_eq!(gc.mapped_segments(Namespace::LOCAL).count(), 0);
     let now = sim.wall_ns();
     assert!(matches!(gc.plan_gc(now), Err(blaze_keyed::store::StoreError::Unfinished { .. })));
     while gc.map_compact_reach(now, true, &mut effects).expect("prepare dry run") {
-        settle!(&mut sim, &mut gc, &mut effects);
+        settle(&mut sim, &mut gc, &mut effects);
     }
     assert_eq!(gc.plan_gc(now).expect("prepared plan").evict_roots, 0);
     assert!(gc.compact(&mut effects));
-    settle!(&mut sim, &mut gc, &mut effects);
+    settle(&mut sim, &mut gc, &mut effects);
     let slice = gc.take_sliced().expect("GC outcome");
     assert!(!slice.aborted, "an aborted slice cannot prove that a live run was spared");
     assert_eq!((slice.evicted_roots, slice.segments), (0, 0));
@@ -259,7 +249,7 @@ fn s3_fifo_keeps_reused_roots_through_a_one_hit_flood() {
             let mut writer = open_whole(&mut sim, u64::from(i + 1), 1, u64::MAX, false, Plant::None, &root);
             let name = if i < 4 { names[i as usize].to_owned() } else { format!("scan.{i}") };
             let k = key(i);
-            writer.put(k, Namespace::LOCAL, TAG, &value(i, 3000, &root)).expect("put");
+            writer.put(k, Namespace::LOCAL, TAG, value(i, 3000, &root)).expect("put");
             writer.root_for(&name, &[k], ROOT_LIFE_NS).expect("admit");
             writer.release_lease();
             commit_ok(&mut sim, &mut writer);
@@ -289,7 +279,7 @@ fn verify_surviving_roots(store: &Plain<&Frame>, now_ns: u64, model: &Map<[u8; 3
             let got = store.get(&rec_key).unwrap_or_else(|| panic!("surviving root '{name}' has hole at {rec_key:?}"));
             if let Some(&(n, size)) = model.get(&raw) {
                 let want = value(n, size, root);
-                assert_eq!(got.bytes, want.as_slice(), "corrupt bytes for surviving root '{name}' record {n}");
+                assert_eq!(got.bytes, want, "corrupt bytes for surviving root '{name}' record {n}");
                 checked_records += 1;
             }
         }
@@ -345,7 +335,7 @@ fn under_budget_evicts_nothing_and_hysteresis_holds() {
         let k = key(i);
         let v = value(i, 3000, &root);
         model.insert(k.0.0, (i, 3000));
-        s.put(k, Namespace::LOCAL, TAG, &v).expect("put");
+        s.put(k, Namespace::LOCAL, TAG, v).expect("put");
         let name = if i == 0 { "r0" } else if i == 1 { "r1" } else if i == 2 { "r2" } else { "r3" };
         s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
         s.release_lease();
@@ -367,7 +357,7 @@ fn under_budget_evicts_nothing_and_hysteresis_holds() {
         let k = key(i);
         let v = value(i, 3000, &root);
         model.insert(k.0.0, (i, 3000));
-        s.put(k, Namespace::LOCAL, TAG, &v).expect("put");
+        s.put(k, Namespace::LOCAL, TAG, v).expect("put");
         let name = if i == 4 { "r4" } else if i == 5 { "r5" } else { "r6" };
         s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
         s.release_lease();
@@ -393,7 +383,7 @@ fn under_budget_evicts_nothing_and_hysteresis_holds() {
     let k7 = key(7);
     let v7 = value(7, 1024, &root);
     model.insert(k7.0.0, (7, 1024));
-    s.put(k7, Namespace::LOCAL, TAG, &v7).expect("put");
+    s.put(k7, Namespace::LOCAL, TAG, v7).expect("put");
     s.root_for("r7", &[k7], ROOT_LIFE_NS).expect("root");
     s.release_lease();
     commit_ok(&mut sim, &mut s);
@@ -424,7 +414,7 @@ fn run_priority_scenario(cap_bytes: u64, plant: Plant, root: &Frame) -> (bool, b
         n_proc += 1;
         let k = key(rec_id);
         let v = value(rec_id, size, root);
-        s.put(k, Namespace::LOCAL, TAG, &v).expect("put");
+        s.put(k, Namespace::LOCAL, TAG, v).expect("put");
         s.root_for(name, &[k], life_ns).expect("root");
         if !hold_lease {
             s.release_lease();
@@ -525,19 +515,19 @@ fn indexed_roots_charge_shared_records_to_newest_root() {
     // Evicting old_prog frees 5000 B -> surviving new_prog (shared + new_only) = ~7.5 KiB (<= 9.2 KiB)!
     {
         let mut s = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, &root);
-        let mut shared = blaze_own::Vec::new_in(&root);
+        let mut shared = FixedVec::<Key, 2>::new();
         for id in 0..2u32 {
             let k = key(id);
             model.insert(k.0.0, (id, 2500));
-            s.put(k, Namespace::LOCAL, TAG, &value(id, 2500, &root)).expect("put shared");
-            shared.push(k);
+            s.put(k, Namespace::LOCAL, TAG, value(id, 2500, &root)).expect("put shared");
+            shared.push(k).expect("fixture key count");
         }
-        let mut old_only = blaze_own::Vec::new_in(&root);
+        let mut old_only = FixedVec::<Key, 2>::new();
         for id in 10..12u32 {
             let k = key(id);
             model.insert(k.0.0, (id, 2500));
-            s.put(k, Namespace::LOCAL, TAG, &value(id, 2500, &root)).expect("put old");
-            old_only.push(k);
+            s.put(k, Namespace::LOCAL, TAG, value(id, 2500, &root)).expect("put old");
+            old_only.push(k).expect("fixture key count");
         }
         let shared_idx = s.index(&shared).expect("shared index");
         let old_idx = s.index(&old_only).expect("old index");
@@ -552,7 +542,7 @@ fn indexed_roots_charge_shared_records_to_newest_root() {
         let shared = [key(0), key(1)];
         let k_new = key(20);
         model.insert(k_new.0.0, (20, 2500));
-        s.put(k_new, Namespace::LOCAL, TAG, &value(20, 2500, &root)).expect("put new");
+        s.put(k_new, Namespace::LOCAL, TAG, value(20, 2500, &root)).expect("put new");
         let shared_idx = s.index(&shared).expect("shared index");
         let new_idx = s.index(&[k_new]).expect("new index");
         s.root_through("code.new", &[shared_idx, new_idx], ROOT_LIFE_NS).expect("new root");
@@ -568,7 +558,7 @@ fn indexed_roots_charge_shared_records_to_newest_root() {
     // Shared records and new-only record must all be readable; old-only records must be swept.
     for id in [0u32, 1, 20] {
         let got = gc.get(&key(id)).unwrap_or_else(|| panic!("record {id} must survive"));
-        assert_eq!(got.bytes, value(id, 2500, &root).as_slice());
+        assert_eq!(got.bytes, value(id, 2500, &root));
     }
     for id in [10u32, 11] {
         assert!(gc.get(&key(id)).is_none(), "old-only record {id} must be reclaimed");
@@ -598,7 +588,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
         let mut s = open_whole(&mut sim, u64::from(id) + 1, 1, CAP, true, Plant::None, &root);
         let k = key(id);
         model.insert(k.0.0, (id, 4000));
-        s.put(k, Namespace::LOCAL, TAG, &value(id, 4000, &root)).expect("put");
+        s.put(k, Namespace::LOCAL, TAG, value(id, 4000, &root)).expect("put");
         s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
         s.release_lease();
         commit_ok(&mut sim, &mut s);
@@ -621,7 +611,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
     // Lock-free reader STILL reads every single pre-eviction record intact with zero locks!
     for id in 0..5u32 {
         let got = reader.get(&key(id)).unwrap_or_else(|| panic!("lock-free reader lost record {id}"));
-        assert_eq!(got.bytes, value(id, 4000, &root).as_slice(), "lock-free reader got corrupt bytes for {id}");
+        assert_eq!(got.bytes, value(id, 4000, &root), "lock-free reader got corrupt bytes for {id}");
     }
 
     // 3. Now the concurrent writer commits `c_reuser` naming record 0 (which GC already swept!).
@@ -633,7 +623,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
     // Fresh reader verifies `c_reuser` and every surviving root are 100% intact with zero holes!
     let check = open_whole(&mut sim, 23, 1, CAP, true, Plant::None, &root);
     assert!(check.root_named("c_reuser").is_some(), "c_reuser committed");
-    assert_eq!(check.get(&key(0)).expect("carried record 0 readable").bytes, value(0, 4000, &root).as_slice());
+    assert_eq!(check.get(&key(0)).expect("carried record 0 readable").bytes, value(0, 4000, &root));
     verify_surviving_roots(&check, sim.wall_ns(), &model, &root);
 
     // 4. Advance past GRACE_NS so retired segments unlink, and verify lock-free reader STILL reads
@@ -641,7 +631,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
     //    eviction slice recover cleanly!
     sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
     for id in 0..5u32 {
-        assert_eq!(reader.get(&key(id)).expect("mapped bytes outlive unlink").bytes, value(id, 4000, &root).as_slice());
+        assert_eq!(reader.get(&key(id)).expect("mapped bytes outlive unlink").bytes, value(id, 4000, &root));
     }
 
     // Power cuts (`sim.crash()` + next boot) at EVERY completion step of a durable eviction slice!
@@ -655,7 +645,7 @@ fn concurrent_readers_writers_and_power_cuts_under_budget_lru() {
             let id = u32::try_from(i).unwrap_or(0);
             let mut s = open_whole(&mut branch, u64::from(id) + 1, 1, CAP, true, Plant::None, &root);
             let k = key(id);
-            s.put(k, Namespace::LOCAL, TAG, &value(id, 4000, &root)).expect("put");
+            s.put(k, Namespace::LOCAL, TAG, value(id, 4000, &root)).expect("put");
             s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
             s.release_lease();
             commit_ok(&mut branch, &mut s);
@@ -721,7 +711,7 @@ fn carry_skipped_control_catches_concurrent_eviction_hole() {
         let id = u32::try_from(i).unwrap_or(0);
         let mut s = open_whole(&mut sim, u64::from(id) + 1, 1, CAP, false, Plant::None, &root);
         let k = key(id);
-        s.put(k, Namespace::LOCAL, TAG, &value(id, 4000, &root)).expect("put");
+        s.put(k, Namespace::LOCAL, TAG, value(id, 4000, &root)).expect("put");
         s.root_for(name, &[k], ROOT_LIFE_NS).expect("root");
         s.release_lease();
         commit_ok(&mut sim, &mut s);
@@ -820,13 +810,12 @@ fn cpu_work_inside_on_done_does_not_trip_false_stall_while_real_io_stall_does() 
             self.inner.submit(effects);
         }
 
-        fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
+        fn poll(&mut self, out: &mut Vec<Completion>, _until: Deadline) -> usize {
             if self.hang {
                 // Genuine I/O hang: clock advances past deadline with 0 completions.
                 self.extra_clock.set(self.extra_clock.get() + Duration::from_secs(130));
                 return 0;
             }
-            let _ = until;
             let now = self.inner.now();
             self.inner.poll(out, Deadline::after(now, Duration::from_secs(3600)))
         }
@@ -858,7 +847,7 @@ fn cpu_work_inside_on_done_does_not_trip_false_stall_while_real_io_stall_does() 
             sim.advance(HOUR);
             let mut s = open_whole(&mut sim, u64::from(i) + 1, 1, CAP, false, Plant::None, &root);
             let k = key(i);
-            s.put(k, Namespace::LOCAL, TAG, &value(i, 3000, &root)).expect("put");
+            s.put(k, Namespace::LOCAL, TAG, value(i, 3000, &root)).expect("put");
             if i >= 4 {
                 let name = format!("live-{i}");
                 s.root_for(&name, &[k], ROOT_LIFE_NS).expect("root");
@@ -883,7 +872,7 @@ fn cpu_work_inside_on_done_does_not_trip_false_stall_while_real_io_stall_does() 
     // Verify surviving live roots are still readable.
     for i in 4..8u32 {
         let got = driven.get(&key(i)).expect("get").expect("live key present");
-        assert_eq!(driven.got(got).bytes, value(i, 3000, &root).as_slice());
+        assert_eq!(driven.got(got).bytes, value(i, 3000, &root));
     }
 
     // Part 2 (control): a genuine I/O hang still trips `StoreError::Stalled { waited_for: "compacting" }`.
@@ -918,20 +907,20 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
     for r in 0..10u32 {
         sim.advance(MINUTE);
         let mut s = open_whole(&mut sim, u64::from(r) + 1, 1, u64::MAX, false, Plant::None, &root);
-        let mut rkeys = blaze_own::Vec::new_in(&root);
+        let mut rkeys = FixedVec::<Key, 4>::new();
         for _ in 0..4u32 {
             let id = next_id;
             next_id += 1;
             let k = key(id);
             let sz = 1200 + usize::try_from((id * 37) % 600).unwrap_or(0);
-            s.put(k, Namespace::LOCAL, TAG, &value(id, sz, &root)).expect("put");
+            s.put(k, Namespace::LOCAL, TAG, value(id, sz, &root)).expect("put");
             model.insert(k.0.0, (id, sz));
-            rkeys.push(k);
+            rkeys.push(k).expect("fixture key count");
         }
         // Unrooted dead record in the same segment.
         let dead = key(next_id);
         next_id += 1;
-        s.put(dead, Namespace::LOCAL, TAG, &value(99_000 + r, 2500, &root)).expect("put dead");
+        s.put(dead, Namespace::LOCAL, TAG, value(99_000 + r, 2500, &root)).expect("put dead");
         let name = format!("expiring-{r}");
         s.root_for(&name, &rkeys, 5 * MINUTE.as_nanos() as u64).expect("expiring root");
         s.release_lease();
@@ -943,7 +932,7 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
 
     // 2. 12 indexed roots (`index` + `root_through`), some sharing keys, plus 20 direct roots,
     //    plus 1 permanent (`NEVER`) root and 1 active `tool.active` root (34 more segments).
-    let mut shared_keys = blaze_own::Vec::new_in(&root);
+    let mut shared_keys = FixedVec::<Key, 8>::new();
     {
         let mut s = open_whole(&mut sim, 40, 1, u64::MAX, false, Plant::None, &root);
         for _ in 0..8u32 {
@@ -951,9 +940,9 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
             next_id += 1;
             let k = key(id);
             let sz = 1500;
-            s.put(k, Namespace::LOCAL, TAG, &value(id, sz, &root)).expect("put shared");
+            s.put(k, Namespace::LOCAL, TAG, value(id, sz, &root)).expect("put shared");
             model.insert(k.0.0, (id, sz));
-            shared_keys.push(k);
+            shared_keys.push(k).expect("fixture key count");
         }
         s.root_for("perm.keep", &shared_keys, NEVER).expect("permanent root");
         s.release_lease();
@@ -963,16 +952,18 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
     for r in 0..12u32 {
         sim.advance(MINUTE);
         let mut s = open_whole(&mut sim, 50 + u64::from(r), 1, u64::MAX, false, Plant::None, &root);
-        let mut idx_keys = blaze_own::Vec::new_in(&root);
-        idx_keys.extend_from_slice(&shared_keys[..2]);
+        let mut idx_keys = FixedVec::<Key, 7>::new();
+        for &shared in &shared_keys[..2] {
+            idx_keys.push(shared).expect("two shared keys");
+        }
         for _ in 0..5u32 {
             let id = next_id;
             next_id += 1;
             let k = key(id);
             let sz = 1100 + usize::try_from((id * 53) % 500).unwrap_or(0);
-            s.put(k, Namespace::LOCAL, TAG, &value(id, sz, &root)).expect("put");
+            s.put(k, Namespace::LOCAL, TAG, value(id, sz, &root)).expect("put");
             model.insert(k.0.0, (id, sz));
-            idx_keys.push(k);
+            idx_keys.push(k).expect("fixture key count");
         }
         let idx = s.index(&idx_keys).expect("index");
         let name = format!("indexed-{r}");
@@ -984,15 +975,15 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
     for r in 0..20u32 {
         sim.advance(MINUTE);
         let mut s = open_whole(&mut sim, 80 + u64::from(r), 1, u64::MAX, false, Plant::None, &root);
-        let mut rkeys = blaze_own::Vec::new_in(&root);
+        let mut rkeys = FixedVec::<Key, 3>::new();
         for _ in 0..3u32 {
             let id = next_id;
             next_id += 1;
             let k = key(id);
             let sz = 1400;
-            s.put(k, Namespace::LOCAL, TAG, &value(id, sz, &root)).expect("put");
+            s.put(k, Namespace::LOCAL, TAG, value(id, sz, &root)).expect("put");
             model.insert(k.0.0, (id, sz));
-            rkeys.push(k);
+            rkeys.push(k).expect("fixture key count");
         }
         let name = format!("direct-{r}");
         s.root_for(&name, &rkeys, ROOT_LIFE_NS).expect("direct root");
@@ -1006,7 +997,7 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
         let mut s = open_whole(&mut sim, 120, 1, u64::MAX, false, Plant::None, &root);
         let id = next_id;
         let k = key(id);
-        s.put(k, Namespace::LOCAL, TAG, &value(id, 4096, &root)).expect("put tool");
+        s.put(k, Namespace::LOCAL, TAG, value(id, 4096, &root)).expect("put tool");
         model.insert(k.0.0, (id, 4096));
         s.root_for("tool.active", &[k], ROOT_LIFE_NS).expect("tool root");
         s.release_lease();
@@ -1070,8 +1061,8 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
             let want = value(id, sz, &root);
             let g1 = lent.get(&k).expect("lent get").unwrap_or_else(|| panic!("key {id} of '{name}' missing in Lent"));
             let g2 = snap.get(&k).expect("snap get").unwrap_or_else(|| panic!("key {id} of '{name}' missing in Snapshot"));
-            assert_eq!(g1.bytes, want.as_slice(), "Lent mismatch for key {id}");
-            assert_eq!(g2, want.as_slice(), "Snapshot mismatch for key {id}");
+            assert_eq!(g1.bytes, want, "Lent mismatch for key {id}");
+            assert_eq!(g2, want, "Snapshot mismatch for key {id}");
         };
         for chunk in root_snap.chunks_exact(32) {
             let raw: [u8; 32] = chunk.try_into().expect("32 bytes");
@@ -1106,8 +1097,8 @@ fn over_budget_gc_prioritizes_all_dead_segments_with_zero_write_amp() {
         // Seg 0: 90% live (key 1 rooted, 4000 B) + 10% dead (key 2 unrooted, 400 B).
         {
             let mut s = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, &root);
-            s.put(key(1), Namespace::LOCAL, TAG, &value(1, 4000, &root)).expect("put live");
-            s.put(key(2), Namespace::LOCAL, TAG, &value(2, 400, &root)).expect("put small dead");
+            s.put(key(1), Namespace::LOCAL, TAG, value(1, 4000, &root)).expect("put live");
+            s.put(key(2), Namespace::LOCAL, TAG, value(2, 400, &root)).expect("put small dead");
             s.root_for("keep.live", &[key(1)], ROOT_LIFE_NS).expect("root");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
@@ -1116,7 +1107,7 @@ fn over_budget_gc_prioritizes_all_dead_segments_with_zero_write_amp() {
         sim.advance(MINUTE);
         {
             let mut s = open_whole(&mut sim, 2, 1, CAP, false, Plant::None, &root);
-            s.put(key(3), Namespace::LOCAL, TAG, &value(3, 4000, &root)).expect("put live 2");
+            s.put(key(3), Namespace::LOCAL, TAG, value(3, 4000, &root)).expect("put live 2");
             s.root_for("keep.live2", &[key(3)], ROOT_LIFE_NS).expect("root 2");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
@@ -1125,7 +1116,7 @@ fn over_budget_gc_prioritizes_all_dead_segments_with_zero_write_amp() {
         sim.advance(MINUTE);
         {
             let mut s = open_whole(&mut sim, 3, 1, CAP, false, Plant::None, &root);
-            s.put(key(4), Namespace::LOCAL, TAG, &value(4, 6000, &root)).expect("put all dead");
+            s.put(key(4), Namespace::LOCAL, TAG, value(4, 6000, &root)).expect("put all dead");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
         }
@@ -1135,7 +1126,7 @@ fn over_budget_gc_prioritizes_all_dead_segments_with_zero_write_amp() {
         let mut gc = open_whole(&mut sim, 4, 1, CAP, false, plant, &root);
         let mut effects = core::default::Default::default();
         assert!(gc.compact(&mut effects), "compact must start");
-        settle!(&mut sim, &mut gc, &mut effects);
+        settle(&mut sim, &mut gc, &mut effects);
         gc.take_sliced().expect("slice must complete")
     };
 
@@ -1162,8 +1153,8 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
         // Seed 2 segments: Seg 0 (partially dead: 3000 B live + 3500 B dead), Seg 1 (100% dead: 6000 B).
         {
             let mut s = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, &root);
-            s.put(key(10), Namespace::LOCAL, TAG, &value(10, 3000, &root)).expect("put live");
-            s.put(key(11), Namespace::LOCAL, TAG, &value(11, 3500, &root)).expect("put dead");
+            s.put(key(10), Namespace::LOCAL, TAG, value(10, 3000, &root)).expect("put live");
+            s.put(key(11), Namespace::LOCAL, TAG, value(11, 3500, &root)).expect("put dead");
             s.root_for("r.live", &[key(10)], ROOT_LIFE_NS).expect("root");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
@@ -1171,7 +1162,7 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
         sim.advance(MINUTE);
         {
             let mut s = open_whole(&mut sim, 2, 1, CAP, false, Plant::None, &root);
-            s.put(key(12), Namespace::LOCAL, TAG, &value(12, 6000, &root)).expect("put all dead");
+            s.put(key(12), Namespace::LOCAL, TAG, value(12, 6000, &root)).expect("put all dead");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
         }
@@ -1182,7 +1173,7 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
             let mut gc1 = open_whole(&mut sim, 3, 1, CAP, false, Plant::None, &root);
             let mut effects = core::default::Default::default();
             assert!(gc1.compact(&mut effects));
-            settle!(&mut sim, &mut gc1, &mut effects);
+            settle(&mut sim, &mut gc1, &mut effects);
             let s1 = gc1.take_sliced().expect("first slice drops all-dead seg");
             assert_eq!(s1.bytes_out, 0);
         }
@@ -1195,7 +1186,7 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
         assert!(before_plan.retired_ready >= 1, "retired segment must be ready to unlink");
         let mut effects = core::default::Default::default();
         assert!(gc2.compact(&mut effects));
-        settle!(&mut sim, &mut gc2, &mut effects);
+        settle(&mut sim, &mut gc2, &mut effects);
         let s2 = gc2.take_sliced().expect("second slice completes");
         gc2.set_external_reader_since(None, sim.wall_ns());
         let after_plan = gc2.plan_gc(sim.wall_ns()).expect("plan after");
@@ -1247,10 +1238,10 @@ fn fate_names(g: u32) -> (&'static str, &'static str) {
 }
 
 /// The head record of group `g` at its `save`th write: the member's key, then filler.
-fn fate_head_value(g: u32, save: u32, root: &Frame) -> blaze_own::Vec<u8, &Frame> {
-    let mut out = blaze_own::Vec::with_capacity_in(300, root);
-    out.extend_from_slice(&key(1000 + g).0.0);
-    out.extend_from_slice(&value(2000 + g * 16 + save, 268, root));
+fn fate_head_value(g: u32, save: u32, root: &Frame) -> [u8; 300] {
+    let mut out = [0; 300];
+    out[..32].copy_from_slice(&key(1000 + g).0.0);
+    out[32..].copy_from_slice(value(2000 + g * 16 + save, 268, root));
     out
 }
 
@@ -1335,7 +1326,7 @@ fn run_fate_lru(plant: Plant, case: FateCase, root: &Frame) -> FateSeen {
         let (head, member) = fate_names(g);
         let (k_member, k_head) = (key(1000 + g), key(3000 + g * 16));
         model.insert(k_member.0.0, (1000 + g, MEMBER));
-        s.put(k_member, Namespace::LOCAL, TAG, &value(1000 + g, MEMBER, root)).expect("put member");
+        s.put(k_member, Namespace::LOCAL, TAG, value(1000 + g, MEMBER, root)).expect("put member");
         s.put(k_head, Namespace::LOCAL, TAG, &fate_head_value(g, 0, root)).expect("put head");
         s.root_for(member, &[k_member], ROOT_LIFE_NS).expect("member root");
         s.root_for(head, &[k_head], ROOT_LIFE_NS).expect("head root");
@@ -1381,7 +1372,7 @@ fn run_fate_expiry(plant: Plant, root: &Frame) -> FateSeen {
     const CAP: u64 = 1 << 30;
     {
         let mut s = open_whole(&mut sim, 1, 1, CAP, false, plant, root);
-        s.put(key(1000), Namespace::LOCAL, TAG, &value(1000, 512, root)).expect("put member");
+        s.put(key(1000), Namespace::LOCAL, TAG, value(1000, 512, root)).expect("put member");
         s.put(key(3000), Namespace::LOCAL, TAG, &fate_head_value(0, 0, root)).expect("put head");
         s.root_for("g0.reach.00", &[key(1000)], ROOT_LIFE_NS).expect("member root");
         s.root_for("g0", &[key(3000)], ROOT_LIFE_NS).expect("head root");
@@ -1402,7 +1393,7 @@ fn run_fate_expiry(plant: Plant, root: &Frame) -> FateSeen {
     sim.advance(Duration::from_nanos(ROOT_LIFE_NS) - 4 * HOUR);
     {
         let mut s = open_whole(&mut sim, 3, 1, CAP, false, plant, root);
-        s.put(key(9), Namespace::LOCAL, TAG, &value(9, 64, root)).expect("put tick");
+        s.put(key(9), Namespace::LOCAL, TAG, value(9, 64, root)).expect("put tick");
         s.root_for("tick", &[key(9)], ROOT_LIFE_NS).expect("tick root");
         s.release_lease();
         commit_ok(&mut sim, &mut s);
@@ -1463,9 +1454,9 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
             let k_ans = key(5000 + base);
             let k_p0 = key(5001 + base);
             let k_p1 = key(5002 + base);
-            s.put(k_ans, Namespace::LOCAL, TAG, &value(5000 + base, 512, root)).expect("put answer");
-            s.put(k_p0, Namespace::LOCAL, TAG, &value(5001 + base, PAGE, root)).expect("put shard 0");
-            s.put(k_p1, Namespace::LOCAL, TAG, &value(5002 + base, PAGE, root)).expect("put shard 1");
+            s.put(k_ans, Namespace::LOCAL, TAG, value(5000 + base, 512, root)).expect("put answer");
+            s.put(k_p0, Namespace::LOCAL, TAG, value(5001 + base, PAGE, root)).expect("put shard 0");
+            s.put(k_p1, Namespace::LOCAL, TAG, value(5002 + base, PAGE, root)).expect("put shard 1");
             // Register `.reach.*` shards before `.answer` (matching production write order and
             // `run_fate_lru`): under `Plant::None` the whole headless family shares one fate group
             // and evicts together (4 roots); under `Plant::FateSplit` S3-FIFO evicts `.reach.00`/`.01`
@@ -1531,11 +1522,11 @@ fn interleaved_keys_pack_into_one_segment_per_lifetime_stream() {
     let mut keys = [key(1), key(2), key(3), key(4), key(5), key(6)];
     keys.sort_unstable_by_key(|key| key.0);
     for (i, &key) in keys.iter().enumerate() {
-        batches[i % temperatures.len()].put(key, TAG, &value(i as u32, 64, &frame)).expect("batch input");
+        batches[i % temperatures.len()].put(key, TAG, value(i as u32, 64, &frame)).expect("batch input");
     }
     let mut effects = core::default::Default::default();
     store.commit(&[&batches[0], &batches[1], &batches[2]], sim.wall_ns(), &mut effects).expect("commit starts");
-    settle!(&mut sim, &mut store, &mut effects);
+    settle(&mut sim, &mut store, &mut effects);
     store.take_committed().expect("commit outcome").expect("commit lands");
     let rows = store.named_rows();
     assert_eq!(rows.len(), 3);
@@ -1559,26 +1550,26 @@ fn lifetime_streams_drop_dead_edits_without_copying_cold_records() {
         let payload = value(1, 1024, &frame);
         let mut cold = Batch::new(Namespace::LOCAL).with_temperature(Temperature::Cold);
         let mut edits = Batch::new(Namespace::LOCAL).with_temperature(edit_temperature);
-        cold.put(key(1), TAG, &payload).expect("cold input");
+        cold.put(key(1), TAG, payload).expect("cold input");
         for n in 2..=9 {
-            edits.put(key(n), TAG, &value(n, 1024, &frame)).expect("edit input");
+            edits.put(key(n), TAG, value(n, 1024, &frame)).expect("edit input");
         }
         store.root("toolchain", &[key(1)]).expect("pin cold input");
         store.release_lease();
         let mut effects = core::default::Default::default();
         store.commit(&[&cold, &edits], sim.wall_ns(), &mut effects).expect("commit starts");
-        settle!(&mut sim, &mut store, &mut effects);
+        settle(&mut sim, &mut store, &mut effects);
         store.take_committed().expect("commit outcome").expect("commit lands");
         let cold_id = store.named_rows().iter().find(|seg| seg.temperature == Temperature::Cold).expect("cold segment").id;
         let initial_segment_bytes = store.named_rows().iter().map(|seg| seg.file_len()).sum();
         assert_eq!(store.named_rows().len(), if edit_temperature == Temperature::Hot { 2 } else { 1 });
         assert!(store.compact(&mut effects));
-        settle!(&mut sim, &mut store, &mut effects);
+        settle(&mut sim, &mut store, &mut effects);
         let stats = store.take_sliced().expect("GC outcome");
         assert!(!stats.aborted);
         assert_eq!((stats.segments, stats.dropped), (1, 8), "{stats:?}");
         assert_eq!(store.segment(cold_id).is_some(), edit_temperature == Temperature::Hot);
-        assert_eq!(store.get(&key(1)).expect("cold record still reachable").bytes, payload.as_slice());
+        assert_eq!(store.get(&key(1)).expect("cold record still reachable").bytes, payload);
         (initial_segment_bytes, stats)
     }
 

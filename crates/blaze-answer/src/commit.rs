@@ -4,10 +4,10 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Name};
 use blaze_id::ContentId;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LenIdx, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::answer::{AnswerView, SegmentRef, encode_root};
-use crate::bytes::{bits, pack, packed_bytes};
+use crate::bytes::{bits, len64, pack, packed_bytes};
 use crate::segment::{DictBuilder, RowHead, RowView, RowsBuilder, RunSums, SegmentKind, encode_cells, encode_owed, encode_run};
 use crate::{AnswerError, CellDigest, CellNo, Flags, LinesKey, MAX_CELLS, MAX_READS_PER_ROW, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, MAX_TASKS, Plant, Serial, TaskId, TreeDigest};
 
@@ -340,7 +340,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return self.last.definer(cell).ok_or(AnswerError::UnknownCell { cell });
         }
         match cell.0 < self.cells() {
-            true => self.buffers.dict.definer((cell.0 - self.last.cells()) as usize).ok_or(AnswerError::UnknownCell { cell }),
+            true => self.buffers.dict.definer((cell.0 - self.last.cells()).to_usize()).ok_or(AnswerError::UnknownCell { cell }),
             false => Err(AnswerError::UnknownCell { cell }),
         }
     }
@@ -380,13 +380,13 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return Err(AnswerError::RowSerial { task, serial: from });
         }
         if !crate::segment::valid_flags(row.flags) {
-            return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: task.0 as usize });
+            return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: task.0.to_usize() });
         }
         self.give_value(task)?;
         self.known_task(row.file)?;
-        if reads.len() > MAX_READS_PER_ROW {
-            return Err(AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 });
-        }
+        let read_count = u32::from_usize(reads.len())
+            .filter(|count| count.to_usize() <= MAX_READS_PER_ROW)
+            .ok_or(AnswerError::Cap { what: "reads a row", cap: len64(MAX_READS_PER_ROW) })?;
         for cell in reads.iter() {
             if cell.0 >= self.cells() {
                 return Err(AnswerError::UnknownCell { cell: *cell });
@@ -434,7 +434,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             packed.extend_from_slice(&base.to_le_bytes());
             pack(&mut packed, reads.iter().map(|cell| cell.0), base, width);
         }
-        let meta = u32::try_from(reads.len()).map_err(|_| AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 })? | (width << 24);
+        let meta = read_count | (width << 24);
         let head = RowHead {
             task: task.0,
             key: row.key.0.0,
@@ -556,7 +556,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return Err(AnswerError::Cap { what: "request serial", cap: u64::MAX - 1 });
         }
         if summary.len() > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: len64(MAX_SUMMARY) });
         }
         let alloc = self.buffers.alloc;
         let serial = self.serial;

@@ -17,21 +17,38 @@
 #![deny(blaze::discarded_error)]
 
 // Round unsigned sizes up without overflowing the numerator, including in const layouts.
-macro_rules! ceil_ratio {
-    ($size:expr, $unit:expr) => {{
-        let size = $size;
-        let unit = $unit;
-        size / unit + if size % unit == 0 { 0 } else { 1 }
-    }};
+const fn ceil_ratio(size: usize, unit: usize) -> usize {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
 }
 
-macro_rules! round_up {
-    ($size:expr, $unit:expr) => {{
-        let size = $size;
-        let unit = $unit;
-        let remainder = size % unit;
-        if remainder == 0 { size } else { size + (unit - remainder) }
-    }};
+const fn ceil_ratio_u32(size: u32, unit: u32) -> u32 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn ceil_ratio_u64(size: u64, unit: u64) -> u64 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn ceil_ratio_u128(size: u128, unit: u128) -> u128 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn round_up(size: usize, unit: usize) -> usize {
+    ceil_ratio(size, unit) * unit
+}
+
+const fn round_up_u64(size: u64, unit: u64) -> u64 {
+    ceil_ratio_u64(size, unit) * unit
+}
+
+/// Keep scratch storage paired with the allocator used for growth, including on early returns.
+fn scratch_vec<'a, T>(
+    capacity: usize,
+    alloc: blaze_own::Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+    let values = with (alloc = alloc) { Vec::with_capacity(capacity) };
+    LinearGuard::new(values, move |v| v.drop_with(alloc))
 }
 
 fn prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
@@ -67,6 +84,7 @@ use core::fmt;
 use blaze_core::FileName;
 use blaze_format::SchemaHash;
 use blaze_ids::{ContentId, Hasher};
+use blaze_int::Int;
 
 /// What a value was made from, hashed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -110,7 +128,7 @@ impl Key {
     /// would be reused for inputs it was not made from.
     pub fn of(schema: SchemaHash, producer: ContentId, inputs: &[ContentId]) -> Key {
         let mut hasher = Hasher::new("blaze v2 store key 1");
-        hasher.id(&schema.0).id(&producer).update(&(inputs.len() as u64).to_le_bytes());
+        hasher.id(&schema.0).id(&producer).update(&inputs.len().widen_to::<u64>().to_le_bytes());
         for input in inputs {
             hasher.id(input);
         }

@@ -13,9 +13,10 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
-use blaze_own::{Arc, Share, Vec};
+use blaze_own::{Arc, DropWith, Erased, LinearGuard, Share, cap::Vec as CapVec, replace_linear};
 use blaze_queue::SegQueue;
 
 use crate::Key;
@@ -28,6 +29,7 @@ use super::par::Par;
 use super::verified::IndexProbe;
 
 pub(crate) const SIDECAR_ALLOC: Kept = Kept(MemTag::Store);
+pub(super) static SIDECAR_OWNER: Erased<Kept> = Erased::new(SIDECAR_ALLOC);
 pub(crate) const MAGIC: [u8; 4] = *b"BLPR";
 // v1 used BLAKE3 for both Ribbon and PtrHash. Stop the scan before
 // admitting any such frame. The unindexed tail schedules a rewrite.
@@ -72,9 +74,56 @@ fn digest_prefix(key: &[u8; 32]) -> u64 {
     u64::from_be_bytes([a, b, c, d, e, f, g, h])
 }
 
+/// A frame always uses the store tag, even after ownership passes to a snapshot.
+pub(crate) struct SidecarRecord(CapVec<u8>);
+
+impl SidecarRecord {
+    pub(crate) fn new() -> Self {
+        Self(CapVec::new())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with (alloc = SIDECAR_OWNER.handle()) { self.0.extend_from_slice(bytes); }
+    }
+
+    fn resize(&mut self, len: usize, byte: u8) {
+        with (alloc = SIDECAR_OWNER.handle()) { self.0.resize(len, byte); }
+    }
+}
+
+impl core::ops::Deref for SidecarRecord {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl core::ops::DerefMut for SidecarRecord {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl Drop for SidecarRecord {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, CapVec::new()).drop_with(SIDECAR_OWNER.handle());
+    }
+}
+
 pub(crate) struct SidecarBuilder {
-    keys: Vec<[u8; 32], Kept>,
+    keys: CapVec<[u8; 32]>,
     width: Width,
+}
+
+impl Drop for SidecarBuilder {
+    fn drop(&mut self) {
+        replace_linear(&mut self.keys, CapVec::new()).drop_with(SIDECAR_OWNER.handle());
+    }
 }
 
 impl SidecarBuilder {
@@ -86,37 +135,42 @@ impl SidecarBuilder {
     }
 
     pub(crate) fn new(count: u32) -> Self {
-        Self::with_width(count as usize, Width::Eight)
+        Self::with_width(count.widen_to::<usize>(), Width::Eight)
     }
 
     pub(crate) fn with_width(count: usize, width: Width) -> Self {
-        Self { keys: Vec::with_capacity_in(count.min(PAR_MIN_KEYS), SIDECAR_ALLOC), width }
+        let keys = with (alloc = SIDECAR_OWNER.handle()) { CapVec::with_capacity(count.min(PAR_MIN_KEYS)) };
+        Self { keys, width }
     }
 
     pub(crate) fn insert(&mut self, key: &[u8; 32]) {
-        self.keys.push(*key);
+        with (alloc = SIDECAR_OWNER.handle()) { self.keys.push(*key); }
     }
 
-    pub(crate) fn finish(self, digest: &ContentId) -> Vec<u8, Kept> {
+    pub(crate) fn finish(self, digest: &ContentId) -> SidecarRecord {
         let count = if self.width == Width::Ten { 0 } else { self.keys.len() };
         Self::build(&self.keys, self.width, count, 0, digest)
     }
 
-    pub(crate) fn build_ribbon_from_run(run: &[u8], digest: &ContentId) -> Vec<u8, Kept> {
+    pub(crate) fn build_ribbon_from_run(run: &[u8], digest: &ContentId) -> SidecarRecord {
         Self::build_from_run(run, digest, 0)
     }
 
-    pub(crate) fn build_sealed_from_run(run: &[u8], digest: &ContentId) -> Vec<u8, Kept> {
+    pub(crate) fn build_sealed_from_run(run: &[u8], digest: &ContentId) -> SidecarRecord {
         Self::build_from_run(run, digest, FLAG_SEALED_ACCEL)
     }
 
-    fn build_from_run(run: &[u8], digest: &ContentId, flags: u32) -> Vec<u8, Kept> {
+    fn build_from_run(run: &[u8], digest: &ContentId, flags: u32) -> SidecarRecord {
         let count = run.len() / ENTRY;
-        let Ok(mut keys) = Vec::try_with_capacity_in(count, SIDECAR_ALLOC) else {
-            return Vec::new_in(SIDECAR_ALLOC);
+        let keys = with (alloc = SIDECAR_OWNER.handle()) { CapVec::try_with_capacity(count) };
+        let Ok(keys) = keys else {
+            return SidecarRecord::new();
         };
-        keys.extend((0..count).map(|row| format::key_at(run, row).0));
-        Self::build(&keys, Width::Eight, count, flags, digest)
+        let mut builder = Self { keys, width: Width::Eight };
+        with (alloc = SIDECAR_OWNER.handle()) {
+            builder.keys.extend_from_iter((0..count).map(|row| format::key_at(run, row).0));
+        }
+        Self::build(&builder.keys, builder.width, count, flags, digest)
     }
 
     pub(crate) fn build_par_from<P: Par>(
@@ -125,23 +179,24 @@ impl SidecarBuilder {
         width: Width,
         digest: &ContentId,
         par: &P,
-    ) -> Vec<u8, Kept> {
-        if !Self::supports(count, width) { return Vec::new_in(SIDECAR_ALLOC); }
+    ) -> SidecarRecord {
+        if !Self::supports(count, width) { return SidecarRecord::new(); }
         // A representable filter can still exceed the allocator's budget.
-        let Ok(keys) = Vec::try_with_capacity_in(count, SIDECAR_ALLOC) else {
-            return Vec::new_in(SIDECAR_ALLOC);
+        let keys = with (alloc = SIDECAR_OWNER.handle()) { CapVec::try_with_capacity(count) };
+        let Ok(keys) = keys else {
+            return SidecarRecord::new();
         };
         let mut builder = Self { keys, width };
         if count >= PAR_MIN_KEYS && par.workers() > 1 {
-            let grain = ceil_ratio!(count, par.workers().saturating_mul(2)).max(1024);
-            builder.keys.resize(count, [0; 32]);
+            let grain = crate::ceil_ratio(count, par.workers().saturating_mul(2)).max(1024);
+            with (alloc = SIDECAR_OWNER.handle()) { builder.keys.resize(count, [0; 32]); }
             par.for_each_mut_chunks(builder.keys.as_mut_slice(), grain, |lo, keys| {
                 for (i, key) in keys.iter_mut().enumerate() {
                     *key = key_at(lo + i);
                 }
             });
         } else {
-            builder.keys.extend((0..count).map(key_at));
+            with (alloc = SIDECAR_OWNER.handle()) { builder.keys.extend_from_iter((0..count).map(key_at)); }
         }
         builder.finish(digest)
     }
@@ -152,7 +207,7 @@ impl SidecarBuilder {
         count: usize,
         mut flags: u32,
         digest: &ContentId,
-    ) -> Vec<u8, Kept> {
+    ) -> SidecarRecord {
         let hash = if flags != 0 && count >= 256 {
             PtrHash::build_with_hashes(keys, SIDECAR_ALLOC)
         } else {
@@ -163,8 +218,8 @@ impl SidecarBuilder {
                 Ok(index) => Some(index),
                 Err(
                     RePgmError::Unsorted { .. }
-                    | RePgmError::TooLarge
-                    | RePgmError::Allocation
+                    | RePgmError::TooLarge(_)
+                    | RePgmError::Allocation(_)
                     | RePgmError::InvalidHeader
                     | RePgmError::InvalidChecksum
                     | RePgmError::InvalidLayout,
@@ -173,11 +228,11 @@ impl SidecarBuilder {
         } else {
             None
         };
-        let ptrhash = hash.as_ref().map_or(&[] as &[u8], |(table, _)| table.as_bytes());
-        let repgm = learned.as_ref().map_or(&[] as &[u8], RePgm::as_bytes);
+        let ptrhash = hash.as_ref().map_or([].as_slice(), |(table, _)| table.as_bytes());
+        let repgm = learned.as_ref().map_or([].as_slice(), RePgm::as_bytes);
         let rows_len = if hash.is_some() {
             flags |= FLAG_HAS_ROWS;
-            let Some(len) = count.checked_mul(4) else { return Vec::new_in(SIDECAR_ALLOC) };
+            let Some(len) = count.checked_mul(4) else { return SidecarRecord::new() };
             len
         } else {
             0
@@ -193,25 +248,29 @@ impl SidecarBuilder {
                 .checked_add(rows_len)?
                 .checked_add(repgm.len())?;
             let capacity = raw_len.checked_add(ALIGN - 1)? & !(ALIGN - 1);
-            let mut record = match Vec::try_with_capacity_in(capacity, SIDECAR_ALLOC) {
+            let bytes = with (alloc = SIDECAR_OWNER.handle()) { CapVec::try_with_capacity(capacity) };
+            let record = match bytes {
                 Ok(record) => record,
                 Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => {
                     return None;
                 }
             };
-            record.extend_from_slice(&MAGIC);
-            record.extend_from_slice(&VERSION.to_le_bytes());
-            record.extend_from_slice(&digest.0);
-            for value in [count, ribbon, hash, learned] {
-                record.extend_from_slice(&value.to_le_bytes());
+            let mut record = LinearGuard::new(record, |bytes: CapVec<u8>| bytes.drop_with(SIDECAR_OWNER.handle()));
+            with (alloc = SIDECAR_OWNER.handle()) {
+                record.extend_from_slice(&MAGIC);
+                record.extend_from_slice(&VERSION.to_le_bytes());
+                record.extend_from_slice(&digest.0);
+                for value in [count, ribbon, hash, learned] {
+                    record.extend_from_slice(&value.to_le_bytes());
+                }
+                record.extend_from_slice(&flags.to_le_bytes());
+                record.extend_from_slice(&[0; 4]);
             }
-            record.extend_from_slice(&flags.to_le_bytes());
-            record.extend_from_slice(&[0; 4]);
-            Some(record)
+            Some(LinearGuard::dismiss(record))
         };
-        let Some(mut record) = RibbonFilter::build_in(keys, width, SIDECAR_ALLOC, begin) else {
-            return Vec::new_in(SIDECAR_ALLOC);
-        };
+        let frame = with (alloc = SIDECAR_OWNER.handle()) { RibbonFilter::<Kept>::build_in(keys, width, begin) };
+        let Some(frame) = frame else { return SidecarRecord::new() };
+        let mut record = SidecarRecord(frame);
         record.extend_from_slice(ptrhash);
         if let Some((table, hashes)) = hash.as_ref() {
             let rows_at = record.len();
@@ -222,17 +281,17 @@ impl SidecarBuilder {
                     .and_then(|offset| rows_at.checked_add(offset))
                     .and_then(|at| record.get_mut(at..))
                     .and_then(|tail| tail.get_mut(..4))
-                else { return Vec::new_in(SIDECAR_ALLOC) };
-                let Ok(row) = u32::try_from(row) else { return Vec::new_in(SIDECAR_ALLOC) };
+                else { return SidecarRecord::new() };
+                let Ok(row) = u32::try_from(row) else { return SidecarRecord::new() };
                 dest.copy_from_slice(&row.to_le_bytes());
             }
         }
         record.extend_from_slice(repgm);
         let raw_len = record.len();
-        let Some(crc) = checked_record_crc(&record, raw_len) else { return Vec::new_in(SIDECAR_ALLOC) };
-        let Some(field) = record.get_mut(CRC_AT..RECORD_HEADER) else { return Vec::new_in(SIDECAR_ALLOC) };
+        let Some(crc) = checked_record_crc(&record, raw_len) else { return SidecarRecord::new() };
+        let Some(field) = record.get_mut(CRC_AT..RECORD_HEADER) else { return SidecarRecord::new() };
         field.copy_from_slice(&crc.to_le_bytes());
-        record.resize(round_up!(raw_len, ALIGN), 0);
+        record.resize(crate::round_up(raw_len, ALIGN), 0);
         record
     }
 }
@@ -276,9 +335,9 @@ impl SidecarRef {
             offset,
             record_len: 0,
             entry_count: read_u32(head, 40)?,
-            ribbon_len: read_u32(head, 44)? as usize,
-            ptrhash_len: read_u32(head, 48)? as usize,
-            repgm_len: read_u32(head, 52)? as usize,
+            ribbon_len: read_u32(head, 44)?.widen_to::<usize>(),
+            ptrhash_len: read_u32(head, 48)?.widen_to::<usize>(),
+            repgm_len: read_u32(head, 52)?.widen_to::<usize>(),
             flags: read_u32(head, 56)?,
             crc: read_u32(head, CRC_AT)?,
             trust_corrupt: false,
@@ -300,7 +359,7 @@ impl SidecarRef {
         if self.flags & FLAG_HAS_ROWS == 0 {
             Some(0)
         } else {
-            (self.entry_count as usize).checked_mul(4)
+            self.entry_count.widen_to::<usize>().checked_mul(4)
         }
     }
 
@@ -315,7 +374,7 @@ impl SidecarRef {
             hash,
             rows,
             learned,
-            count: self.entry_count as usize,
+            count: self.entry_count.widen_to::<usize>(),
         })
     }
 
@@ -394,9 +453,15 @@ impl SidecarRef {
 
 struct MappedRecords {
     map: Mapping,
-    states: Vec<AtomicU8, Kept>,
+    states: CapVec<AtomicU8>,
     // Verifiers publish once per bad slot. The first failure allocates the first block.
     corrupt_slots: SegQueue<(usize, ContentId), Kept>,
+}
+
+impl Drop for MappedRecords {
+    fn drop(&mut self) {
+        replace_linear(&mut self.states, CapVec::new()).drop_with(SIDECAR_OWNER.handle());
+    }
 }
 
 pub(crate) struct SidecarMapped(Arc<MappedRecords, Kept>);
@@ -407,7 +472,7 @@ const _: fn() = || {
 };
 
 pub(crate) struct SidecarOwned {
-    record: Vec<u8, Kept>,
+    record: SidecarRecord,
     layout: SidecarRef,
 }
 
@@ -476,7 +541,7 @@ impl SealedAccel<'_> {
             let Some(row) = slot
                 .checked_mul(4)
                 .and_then(|at| read_u32(self.rows, at))
-                .map(|row| row as usize)
+                .map(|row| row.widen_to::<usize>())
                 .filter(|&row| row < self.count)
             else {
                 return IndexProbe::Sorted(format::find(run, &key.0));
@@ -507,8 +572,8 @@ impl SealedAccel<'_> {
                 | crate::re_pgm::Error::InvalidChecksum
                 | crate::re_pgm::Error::InvalidLayout
                 | crate::re_pgm::Error::Unsorted { .. }
-                | crate::re_pgm::Error::TooLarge
-                | crate::re_pgm::Error::Allocation,
+                | crate::re_pgm::Error::TooLarge(_)
+                | crate::re_pgm::Error::Allocation(_),
             ) => {}
         }
         IndexProbe::Sorted(format::find(run, &key.0))
@@ -639,7 +704,7 @@ impl SidecarIndex {
     }
 
     pub(crate) fn set_mapping(&mut self, map: Mapping) {
-        self.mapped_bytes = map.bytes().len() as u64;
+        self.mapped_bytes = map.bytes().len().widen_to::<u64>();
         self.mapping = Some(map);
     }
 
@@ -658,7 +723,8 @@ impl SidecarIndex {
             *self.filter_refs.entry(digest.0).or_insert(0) += 1;
         }
         let Some(map) = self.mapping.take() else { return };
-        let mut states = Vec::with_capacity_in(self.segments.len() + self.filter_refs.len(), SIDECAR_ALLOC);
+        let alloc = SIDECAR_OWNER.handle();
+        let mut states = crate::scratch_vec(self.segments.len() + self.filter_refs.len(), alloc);
         let mut at = 0;
         while let Some((digest, mut layout)) = SidecarRef::parse(map.bytes(), at, states.len()) {
             if self.segments.get(&digest.0).is_some_and(|seg| seg.count == layout.entry_count)
@@ -673,7 +739,7 @@ impl SidecarIndex {
                         self.entries.insert(digest.0, SnapshotSidecar::Mapped(layout));
                     }
                     None => {
-                        states.push(AtomicU8::new(STATE_UNVERIFIED));
+                        with (alloc = alloc) { states.push(AtomicU8::new(STATE_UNVERIFIED)); }
                         self.entries.insert(digest.0, SnapshotSidecar::Mapped(layout));
                     }
                 }
@@ -681,12 +747,12 @@ impl SidecarIndex {
             at += layout.record_len;
         }
         self.torn_tail = at != map.bytes().len();
-        let records = MappedRecords { map, states, corrupt_slots: SegQueue::new_in(SIDECAR_ALLOC) };
+        let records = MappedRecords { map, states: LinearGuard::dismiss(states), corrupt_slots: SegQueue::new_in(SIDECAR_ALLOC) };
         self.shared = Some(SidecarMapped(Arc::new_in(records, SIDECAR_ALLOC)));
         self.live_bytes = self.entries.values().map(Self::record_len).sum();
     }
 
-    pub(super) fn insert_owned(&mut self, record: Vec<u8, Kept>, mapped: impl Fn(u64) -> bool) {
+    pub(super) fn insert_owned(&mut self, record: SidecarRecord, mapped: impl Fn(u64) -> bool) {
         let Some((digest, layout)) = SidecarRef::parse(&record, 0, 0) else { return };
         // Verify CRC and accelerator layout once before admitting into `SidecarOwned`, ensuring
         // `PtrHashRef::from_verified_bytes` and `RePgmView::from_verified_bytes` only ever read
@@ -696,7 +762,7 @@ impl SidecarIndex {
         }
         let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
         self.discard(&digest);
-        self.live_bytes += layout.record_len as u64;
+        self.live_bytes += layout.record_len.widen_to::<u64>();
         self.entries.insert(digest.0, SnapshotSidecar::Owned(owned));
         self.missing_sidecar_segs.remove(&digest.0);
         if layout.flags & FLAG_SEALED_ACCEL == 0 && mapped(format::segment_id(&digest)) {
@@ -706,8 +772,8 @@ impl SidecarIndex {
 
     fn record_len(entry: &SnapshotSidecar) -> u64 {
         match entry {
-            SnapshotSidecar::Mapped(layout) => layout.record_len as u64,
-            SnapshotSidecar::Owned(owned) => owned.layout.record_len as u64,
+            SnapshotSidecar::Mapped(layout) => layout.record_len.widen_to::<u64>(),
+            SnapshotSidecar::Owned(owned) => owned.layout.record_len.widen_to::<u64>(),
         }
     }
 
@@ -790,10 +856,13 @@ impl SidecarIndex {
 
     pub(super) fn missing(&self) -> impl Iterator<Item = (ContentId, bool)> + '_ {
         // Backfill order determines the order of appended records.
-        let mut missing = Vec::with_capacity_in(self.missing_sidecar_segs.len(), SIDECAR_ALLOC);
-        missing.extend(self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed)));
-        missing.sort_unstable_by_key(|&(digest, _)| digest);
-        missing.into_iter()
+        let alloc = SIDECAR_OWNER.handle();
+        let mut missing = crate::scratch_vec(self.missing_sidecar_segs.len(), alloc);
+        with (alloc = alloc) {
+            missing.extend_from_iter(self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed)));
+        }
+        missing.sort_unstable_by_key(|&(digest, _)| core::cmp::Reverse(digest));
+        core::iter::from_fn(move || missing.pop())
     }
 
     pub(super) fn drain_corrupt(&mut self, mapped: impl Fn(u64) -> bool) {
@@ -853,7 +922,7 @@ impl SidecarIndex {
 
     pub(crate) fn accel(&self, seg: &Segment, trust_corrupt: bool) -> Option<SealedAccel<'_>> {
         self.accel_digest(&seg.digest, trust_corrupt)
-            .filter(|accel| accel.count == seg.count as usize)
+            .filter(|accel| accel.count == seg.count.widen_to::<usize>())
     }
 
     pub(crate) fn may_contain(&self, seg: &Segment, key: &[u8; 32], trust_corrupt: bool) -> bool {
@@ -973,7 +1042,7 @@ mod tests {
 
     #[test]
     fn incompatible_accelerators_cannot_hide_sorted_members() {
-        let mut run = Vec::new_in(SIDECAR_ALLOC);
+        let mut run = SidecarRecord::new();
         for i in 0..256u64 {
             run.extend_from_slice(&i.to_be_bytes());
             run.resize(run.len() + ENTRY - 8, 0);
@@ -997,7 +1066,7 @@ mod tests {
         assert!(matches!(probe_segment(layout.parts(&record), &run, &key), IndexProbe::Sorted(Some(64))));
 
         // A model for a disjoint run of the same size predicts an empty window.
-        let model = RePgm::build_by(256, |i| 256 + i as u64, 8, SIDECAR_ALLOC).unwrap();
+        let model = RePgm::build_by(256, |i| 256 + i.widen_to::<u64>(), 8, SIDECAR_ALLOC).unwrap();
         let mut accel = layout.parts(&record).unwrap();
         accel.hash = &[];
         accel.rows = &[];
@@ -1022,7 +1091,7 @@ mod tests {
 
     #[test]
     fn mapped_records_keep_the_latest_live_frame_and_detect_a_torn_tail() {
-        let mut run = Vec::new_in(SIDECAR_ALLOC);
+        let mut run = SidecarRecord::new();
         for i in 0..128u64 {
             run.extend_from_slice(&i.to_be_bytes());
             run.resize(run.len() + ENTRY - 8, 0);
@@ -1032,7 +1101,7 @@ mod tests {
             id: u64::from_le_bytes(digest.0[..8].try_into().unwrap()),
             digest,
             count: 128,
-            len: run.len() as u64,
+            len: run.len().widen_to::<u64>(),
             index_at: 0,
             namespace: Namespace::LOCAL,
             temperature: format::Temperature::Warm,
@@ -1068,7 +1137,7 @@ mod tests {
             let mut old = SidecarBuilder::build_ribbon_from_run(&run, &digest);
             old[4..8].copy_from_slice(&version.to_le_bytes());
             old[RECORD_HEADER + 4] = width;
-            let end = RECORD_HEADER + read_u32(&old, 44).unwrap() as usize;
+            let end = RECORD_HEADER + read_u32(&old, 44).unwrap().widen_to::<usize>();
             // Zero planes solve every homogeneous system, including v1.
             old[RECORD_HEADER + 5..end].fill(0);
             let crc = record_crc(&old, end);
@@ -1121,7 +1190,7 @@ mod tests {
         index.index_manifest(&[seg, other], &[]);
         let stale = index.snapshot_ref(&seg, false).unwrap();
         let shared = index.shared_mapped();
-        let repaired_len = sealed.len() as u64;
+        let repaired_len = sealed.len().widen_to::<u64>();
         index.insert_owned(sealed, |_| true);
         assert!(matches!(
             stale.probe_segment(shared.as_ref(), &run, &key),
@@ -1183,9 +1252,10 @@ mod tests {
 
     #[test]
     fn sparse_live_root_offsets_borrow_their_exact_frames() {
-        let mut bytes = Vec::new_in(SIDECAR_ALLOC);
-        let mut roots = Vec::new_in(SIDECAR_ALLOC);
-        let mut records = Vec::new_in(SIDECAR_ALLOC);
+        let mut bytes = SidecarRecord::new();
+        let alloc = SIDECAR_OWNER.handle();
+        let mut roots = crate::scratch_vec(0, alloc);
+        let mut records = crate::scratch_vec(0, alloc);
         for i in 0..512u32 {
             let key = ContentId::of("sidecar offset test", &i.to_le_bytes());
             let digest = root_filter_digest(&key);
@@ -1195,14 +1265,16 @@ mod tests {
             let at = bytes.len();
             bytes.extend_from_slice(&record);
             if i % 2 == 0 {
-                roots.push(Root {
-                    name: String::new(),
-                    key,
-                    generation: 1,
-                    expires_ns: u64::MAX,
-                    fifo: Default::default(),
-                });
-                records.push((digest, at..bytes.len()));
+                with (alloc = alloc) {
+                    roots.push(Root {
+                        name: String::new(),
+                        key,
+                        generation: 1,
+                        expires_ns: u64::MAX,
+                        fifo: Default::default(),
+                    });
+                    records.push((digest, at..bytes.len()));
+                }
             }
         }
         let mut index = SidecarIndex::new();
@@ -1220,7 +1292,7 @@ mod tests {
         index.apply(delta, |_| false);
         assert_eq!(root_filter_digest_calls(), roots.len());
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), records.len());
-        for (digest, range) in &records {
+        for (digest, range) in records.iter() {
             assert_eq!(index.raw_record_digest(digest), Some(&bytes[range.clone()]));
         }
         let before = index.live_bytes();
@@ -1229,15 +1301,19 @@ mod tests {
         delta.resolve(&index, PendingRoots::new());
         assert!(!delta.live(&index, &records[0].0));
         index.apply(delta, |_| false);
-        assert_eq!(index.live_bytes(), before - records[0].1.len() as u64);
+        assert_eq!(index.live_bytes(), before - records[0].1.len().widen_to::<u64>());
         assert!(!index.has_digest(&records[0].0));
         assert_eq!(root_filter_digest_calls(), roots.len());
     }
 
     #[test]
     fn shuffled_collection_preserves_ribbon_image() {
-        let mut keys = Vec::with_capacity_in(8192, SIDECAR_ALLOC);
-        keys.extend((0..8192u32).map(|i| ContentId::of("sidecar ribbon keys", &i.to_le_bytes()).0));
+        let alloc = SIDECAR_OWNER.handle();
+        let mut keys = crate::scratch_vec(8192, alloc);
+        with (alloc = alloc) {
+            keys.extend_from_iter((0..8192u32).map(|i| ContentId::of("sidecar ribbon keys", &i.to_le_bytes()).0));
+        }
+        let keys = keys.as_slice();
         let digest = ContentId::of("sidecar ribbon segment", b"test");
         let serial =
             SidecarBuilder::build_par_from(keys.len(), |i| keys[i], Width::Eight, &digest, &Serial);

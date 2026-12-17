@@ -9,9 +9,11 @@
 //! never viewed until the compiler has checked its declaration against the type itself.
 #![blaze::sans_io]
 
-use core::mem::{size_of, size_of_val};
+use core::mem::{MaybeUninit, size_of, size_of_val};
+use blaze_own::{Alloc, AllocFailure, cap::Vec as CapVec};
 
 use crate::declared::{ByteEnum, FromByte, Layout};
+use crate::writer::Block;
 use crate::{FormatError, Offset, Record, Rel, Slice, Text};
 
 /// A type every bit pattern of whose size is a value, viewed in place without a check of its
@@ -33,12 +35,12 @@ unsafe impl<T, O: Offset> AnyBits for Slice<T, O> {}
 unsafe impl<O: Offset> AnyBits for Text<O> {}
 
 pub(crate) fn offset_in(bytes: &[u8], buffer: &[u8]) -> u64 {
-    (bytes.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64
+    crate::derive_record::usize_to_u64(bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()))
 }
 
 fn fits<T>(bytes: &[u8], len: usize, buffer: &[u8]) -> Result<(), FormatError> {
     let size = size_of::<T>().checked_mul(len);
-    match size == Some(bytes.len()) && bytes.as_ptr() as usize % core::mem::align_of::<T>() == 0 {
+    match size == Some(bytes.len()) && bytes.as_ptr().addr() % core::mem::align_of::<T>() == 0 {
         true => Ok(()),
         false => Err(FormatError::Invalid {
             at: offset_in(bytes, buffer),
@@ -130,11 +132,11 @@ pub(crate) fn enum_byte<S: FromByte>(value: &S) -> u8 {
     // SAFETY: the verdict above refuses to compile unless `S` is an enum one byte long whose
     // variants hold no fields, so its one byte is its discriminant, always initialised; `u8`
     // needs no alignment, and `value` is a valid `S` borrowed for the read.
-    unsafe { *(value as *const S).cast::<u8>() }
+    unsafe { *core::ptr::from_ref(value).cast::<u8>() }
 }
 
 /// The first `len` bytes of `blocks`.
-pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8] {
+pub(crate) fn blocks_bytes(blocks: &[Block], len: usize) -> &[u8] {
     let len = len.min(size_of_val(blocks));
     // SAFETY: a `Block` is `ALIGN` initialised bytes with no padding, so `blocks` holds at
     // least `len` of them (bounded above) in a row; the bytes borrow `blocks`.
@@ -143,41 +145,55 @@ pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8]
 
 /// Round without adding to `len`. Vec checks the array layout against isize::MAX before
 /// allocating, so the returned block count times ALIGN fits even for a partial final block.
-fn try_block_storage<A: core::alloc::Allocator>(
-    len: usize,
-    blocks: &mut blaze_own::Vec<crate::writer::Block, A>,
-) -> Result<usize, blaze_own::AllocFailure> {
-    let count = len / crate::ALIGN + if len % crate::ALIGN == 0 { 0 } else { 1 };
-    blocks.clear();
-    blocks.try_reserve_exact(count)?;
-    Ok(count)
+fn block_count(len: usize) -> usize {
+    len / crate::ALIGN + usize::from(len % crate::ALIGN != 0)
+}
+
+fn try_block_storage(len: usize) -> Result<CapVec<MaybeUninit<Block>>, AllocFailure>
+using alloc: Alloc<'_>
+{
+    CapVec::try_from_elem(MaybeUninit::uninit(), block_count(len))
+}
+
+pub(crate) fn try_copy_into_blocks(bytes: &[u8]) -> Result<CapVec<Block>, AllocFailure>
+using alloc: Alloc<'_>
+{
+    let slots = try_block_storage(bytes.len())?;
+    // SAFETY: try_block_storage rounded the source length up to whole blocks.
+    Ok(unsafe { initialize_blocks(bytes, slots) })
+}
+
+pub(crate) fn copy_into_blocks(bytes: &[u8]) -> CapVec<Block> using alloc: Alloc<'_> {
+    let slots = CapVec::from_elem(MaybeUninit::uninit(), block_count(bytes.len()));
+    // SAFETY: slots holds exactly the rounded source length in blocks.
+    unsafe { initialize_blocks(bytes, slots) }
 }
 
 /// Copies `bytes` into the fewest aligned blocks with a single bulk
 /// copy and zeros only the trailing `< ALIGN` padding bytes of the final block (avoiding a
 /// redundant full-buffer zero-fill and per-block loop).
-pub(crate) fn try_copy_into_blocks<A: core::alloc::Allocator>(
+///
+/// # Safety
+/// `slots.len()` must be `block_count(bytes.len())`.
+unsafe fn initialize_blocks(
     bytes: &[u8],
-    blocks: &mut blaze_own::Vec<crate::writer::Block, A>,
-) -> Result<(), blaze_own::AllocFailure> {
-    let count = try_block_storage(bytes.len(), blocks)?;
-    if count > 0 {
-        let total = count * crate::ALIGN;
+    #[blaze::consumes] mut slots: CapVec<MaybeUninit<Block>>,
+) -> CapVec<Block> {
+    if !slots.is_empty() {
+        let total = size_of_val(slots.as_slice());
         let tail = total - bytes.len();
-        let dst = blocks.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-        // SAFETY: the reserved spare capacity exclusively owns at least `total` bytes,
+        let dst = slots.as_mut_ptr().cast::<u8>();
+        // SAFETY: the slots exclusively own `total` bytes, at least bytes.len(),
         // disjoint from the live source slice. Both pointers need only byte alignment.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         if tail > 0 {
             let padding = dst.wrapping_add(bytes.len());
-            // SAFETY: this suffix ends exactly at `total` in the same spare capacity.
+            // SAFETY: this suffix ends exactly at `total` in the same allocation.
             unsafe { core::ptr::write_bytes(padding, 0, tail) };
         }
-        // SAFETY: the copy and zero fill initialized every byte of the first `count`
-        // reserved blocks. Each is an array of ALIGN bytes with no padding.
-        unsafe { blocks.set_len(count) };
     }
-    Ok(())
+    // SAFETY: all bytes of every block were copied or zeroed. Block has no padding.
+    unsafe { slots.assume_init() }
 }
 
 #[cfg(test)]
@@ -230,7 +246,7 @@ mod tests {
         let slice = in_place::<Slice<u32>>(&buffer[16..24], buffer).unwrap();
         assert_eq!(
             (slice.offset, slice.len),
-            (words(&buffer[16..20])[0] as i32, words(&buffer[20..24])[0])
+            (i32::from_le_bytes(buffer[16..20].try_into().unwrap()), words(&buffer[20..24])[0])
         );
     }
 
@@ -286,11 +302,17 @@ mod tests {
     fn rounded_block_layout_overflow_precedes_allocation() {
         // Exercise the length calculation without fabricating an invalid slice.
         let inline = blaze_own::Inline::<1>::new();
-        for len in [isize::MAX as usize, usize::MAX] {
-            assert!(matches!(
-                try_block_storage(len, &mut blaze_own::Vec::new_in(&inline)),
-                Err(blaze_own::AllocFailure::CapacityOverflow { .. })
-            ));
+        let erased = blaze_own::Erased::new(&inline);
+        for len in [usize::MAX >> 1, usize::MAX] {
+            let result = with alloc = erased.handle() { try_block_storage(len) };
+            match result {
+                Err(AllocFailure::CapacityOverflow { .. }) => {}
+                Err(other) => panic!("expected layout overflow, got {other:?}"),
+                Ok(slots) => {
+                    with alloc = erased.handle() { slots.free() };
+                    panic!("oversized layout accepted");
+                }
+            }
         }
     }
 
@@ -301,7 +323,7 @@ mod tests {
         for len in [0, 1, 15, 16, 17, 255] {
             let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();
             assert_eq!(&*aligned, &bytes[..len]);
-            assert!(aligned.as_ptr() as usize % crate::ALIGN == 0 || len == 0);
+            assert!(aligned.as_ptr().addr() % crate::ALIGN == 0 || len == 0);
         }
     }
 }

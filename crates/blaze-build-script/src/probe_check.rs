@@ -484,7 +484,7 @@ pub struct CheckerId(pub ContentId);
 /// identity of blaze's target definitions (a target's cfgs and its sysroot's records).
 pub fn checker_id(front_end: &ContentId, implemented: &[&str], targets: &ContentId) -> CheckerId {
     let mut h = Hasher::new(PROBE_CHECK_DOMAIN);
-    h.id(front_end).id(targets).update(&(implemented.len() as u64).to_le_bytes());
+    h.id(front_end).id(targets).update(&crate::wire_len(implemented.len()).to_le_bytes());
     for name in implemented {
         h.part(name.as_bytes());
     }
@@ -513,7 +513,7 @@ impl Question<'_, '_> {
                 // `--test`, the cfgs, the kept flags and the snippet's bytes.
                 h.part(b"compile").id(&c.line.key(c.target, c.source));
                 h.opt_part(c.bootstrap);
-                h.update(&(c.env.len() as u64).to_le_bytes());
+                h.update(&crate::wire_len(c.env.len()).to_le_bytes());
                 for (name, value) in c.env.iter() {
                     h.part(name.as_bytes()).opt_part(*value);
                 }
@@ -660,7 +660,7 @@ fn encode_record<'a>(stored: &Stored<'_>) -> GuardedVec<'a, u8> using alloc: All
     let mut out = GuardedVec::with_capacity(text.map_or(0, str::len).saturating_add(9));
     out.push(kind);
     if let Some(text) = text {
-        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crate::wire_len(text.len()).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
     }
     out
@@ -675,9 +675,10 @@ pub fn decode(bytes: &[u8]) -> Result<Stored<'_>, Malformed> {
     if kind > 2 {
         return Err(Malformed { at: 0 });
     }
-    let len: [u8; 8] = rest.get(..8).ok_or(Malformed { at: 1 })?.try_into().map_err(|_| Malformed { at: 1 })?;
+    let mut len = [0; 8];
+    len.copy_from_slice(rest.get(..8).ok_or(Malformed { at: 1 })?);
     let text = rest.get(8..).ok_or(Malformed { at: 1 })?;
-    if text.len() as u64 != u64::from_le_bytes(len) {
+    if crate::wire_len(text.len()) != u64::from_le_bytes(len) {
         return Err(Malformed { at: 9 });
     }
     let text = core::str::from_utf8(text).map_err(|e| Malformed { at: 9 + e.valid_up_to() })?;

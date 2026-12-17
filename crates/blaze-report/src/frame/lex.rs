@@ -6,6 +6,8 @@ use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 
+use super::{frame_size, index_of};
+
 /// What a piece of code is. The frame draws structure by brightness (draw.rs, `class_style`):
 /// names, keys and keywords in the normal ink, punctuation, operators and comments dim, literals
 /// in one soft tint; the classes stay apart so that rule can change in one place.
@@ -102,9 +104,9 @@ impl Highlighter for Toml {
         let mut containers: Vec<u8> = Vec::new();
         while let Some(tail) = text.get(at..) {
             let Some(&byte) = tail.first() else { break };
-            let start = at as u32;
+            let start = frame_size(at);
             let run = |runs: &mut Vec<(u32, u32, Class)>, end: usize, class: Class| {
-                runs.push((start, end as u32, class));
+                runs.push((start, frame_size(end), class));
                 end
             };
             at = match byte {
@@ -121,19 +123,19 @@ impl Highlighter for Toml {
                 b'[' if key_side && containers.is_empty() && line_start(text, at) => {
                     // `[name]` or `[[name]]`: the brackets punctuation, the name a name.
                     header = true;
-                    classes.headers.push((line as u32, Some(start)));
+                    classes.headers.push((frame_size(line), Some(start)));
                     let Some(table) = tail.split(|&b| b == b'\n' || b == b'#').next() else { break };
                     let len = table.iter().rposition(|&b| b == b']').map_or(table.len(), |it| it + 1);
                     let Some(bracketed) = table.get(..len) else { break };
                     let close = at + len;
                     let open = at + bracketed.iter().take_while(|&&b| b == b'[').count();
                     let shut = close - bracketed.iter().rev().take_while(|&&b| b == b']').count();
-                    runs.push((start, open as u32, Class::Punct));
+                    runs.push((start, frame_size(open), Class::Punct));
                     if shut > open {
-                        runs.push((open as u32, shut as u32, Class::Type));
+                        runs.push((frame_size(open), frame_size(shut), Class::Type));
                     }
                     if close > shut {
-                        runs.push((shut as u32, close as u32, Class::Punct));
+                        runs.push((frame_size(shut), frame_size(close), Class::Punct));
                     }
                     close
                 }
@@ -216,7 +218,7 @@ fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
 impl Classes {
     pub(crate) fn of(kind: &dyn Highlighter, text: &[u8]) -> Classes using alloc: Alloc<'_> {
         let mut classes = Classes { runs: Vec::new(), headers: Vec::new() };
-        kind.index(text.get(..u32::MAX as usize).unwrap_or(text), &mut classes);
+        kind.index(text.get(..index_of(u32::MAX)).unwrap_or(text), &mut classes);
         classes
     }
 
@@ -298,7 +300,7 @@ impl Highlighter for Rust {
             } else if kind == TokenKind::Bang && i == macro_bang {
                 Class::Macro
             } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
-                let Some(word) = source.get(start as usize..end as usize) else { break };
+                let Some(word) = source.get(index_of(start)..index_of(end)) else { break };
                 item |= kind == TokenKind::Ident && ITEMS.contains(&word);
                 let next = next_significant(i + 1);
                 let next_kind = next.map(|(_, kind)| kind);

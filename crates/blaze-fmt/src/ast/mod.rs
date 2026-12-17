@@ -20,7 +20,6 @@
 //! - [`Attribute`]: Metadata associated with item.
 //! - [`UnOp`], [`BinOp`], and [`BinOpKind`]: Unary and binary operators.
 
-use core::borrow::Borrow;
 use core::{cmp, fmt};
 use std::borrow::Cow;
 
@@ -147,46 +146,6 @@ impl Path {
         let [segment] = self.segments.as_slice() else { return None };
         segment.args.is_none().then_some(segment.ident)
     }
-}
-
-/// Joins multiple symbols with "::" into a path, e.g. "a::b::c". If the first
-/// segment is `kw::PathRoot` it will be printed as empty, e.g. "::b::c".
-///
-/// The generics on the `path` argument mean it can accept many forms, such as:
-/// - `&[Symbol]`
-/// - `Vec<Symbol>`
-/// - `Vec<&Symbol>`
-/// - `impl Iterator<Item = Symbol>`
-/// - `impl Iterator<Item = &Symbol>`
-///
-/// An empty path prints as an empty string.
-pub fn join_path_syms(path: impl IntoIterator<Item = impl Borrow<Symbol>>) -> String {
-    join_path(path, |symbol: &Symbol| *symbol)
-}
-
-/// Like `join_path_syms`, but prints raw identifier prefixes as needed.
-pub fn join_path_idents(path: impl IntoIterator<Item = impl Borrow<Ident>>) -> String {
-    join_path(path, |ident: &Ident| ident.name)
-}
-
-fn join_path<T: Copy + fmt::Display>(
-    path: impl IntoIterator<Item = impl Borrow<T>>,
-    name: impl core::ops::Fn(&T) -> Symbol,
-) -> String {
-    use core::fmt::Write as _;
-
-    let mut iter = path.into_iter();
-    let Some(first) = iter.next() else { return String::new() };
-    let first: T = *first.borrow();
-    let mut out = String::new();
-    if name(&first) != kw::PathRoot {
-        let _ = write!(out, "{first}");
-    }
-    for segment in iter {
-        let segment: T = *segment.borrow();
-        let _ = write!(out, "::{segment}");
-    }
-    out
 }
 
 /// A segment of a path: an identifier, an optional lifetime, and a set of types.
@@ -1006,6 +965,8 @@ pub enum BorrowKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BinOpKind {
+    /// Left-associative pipeline, between ranges and logical OR.
+    Pipe,
     /// The `+` operator (addition)
     Add,
     /// The `-` operator (subtraction)
@@ -1048,6 +1009,7 @@ impl BinOpKind {
     pub fn as_str(&self) -> &'static str {
         use BinOpKind::*;
         match self {
+            Pipe => "|>",
             Add => "+",
             Sub => "-",
             Mul => "*",
@@ -1077,7 +1039,7 @@ impl BinOpKind {
         use BinOpKind::*;
         match self {
             Eq | Ne | Lt | Le | Gt | Ge => true,
-            Add | Sub | Mul | Div | Rem | And | Or | BitXor | BitAnd | BitOr | Shl | Shr => false,
+            Pipe | Add | Sub | Mul | Div | Rem | And | Or | BitXor | BitAnd | BitOr | Shl | Shr => false,
         }
     }
 
@@ -2091,7 +2053,9 @@ pub enum MatchKind {
     /// match expr { ... }
     Prefix,
     /// expr.match { ... }
-    Postfix,
+    Postfix { op: Span, keyword: Span },
+    /// expr |> match { ... }
+    Pipe { op: Span, keyword: Span },
 }
 
 /// The kind of yield expression
@@ -2671,17 +2635,6 @@ impl fmt::Display for InlineAsmTemplatePiece {
     }
 }
 
-impl InlineAsmTemplatePiece {
-    /// Rebuilds the asm template string from its pieces.
-    pub fn to_string(s: &[Self]) -> String {
-        use fmt::Write;
-        let mut out = String::new();
-        for p in s.iter() {
-            let _ = write!(out, "{p}");
-        }
-        out
-    }
-}
 
 /// Inline assembly symbol operands get their own AST node that is somewhat
 /// similar to `AnonConst`.

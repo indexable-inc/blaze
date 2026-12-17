@@ -294,7 +294,7 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
         stdout: GuardedString::from_str_in("", alloc),
         stderr: GuardedString::from_str_in("clang: warning in $IN0.c\n", alloc),
     };
-    let bytes = with alloc = alloc {
+    let mut bytes = with alloc = alloc {
         let mut bytes = Scratch::new();
         encode_answer(&ans, &mut bytes);
         bytes
@@ -302,6 +302,15 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
     let decoded = decode_answer(bytes.as_slice(), alloc).expect("decode");
     assert_eq!(decoded, ans);
     assert_eq!(canonical_reply_digest(&decoded), canonical_reply_digest(&ans));
+
+    let last = bytes.as_mut_slice().last_mut().expect("stderr byte");
+    let saved = core::mem::replace(last, 0xff);
+    assert!(matches!(
+        decode_answer(bytes.as_slice(), alloc),
+        Err(crate::c_tasks_probe::ProbeDecodeError::BadUtf8 { stream: "stderr", error })
+            if error.valid_up_to() == ans.stderr.len() - 1
+    ));
+    *bytes.as_mut_slice().last_mut().expect("stderr byte") = saved;
 
     struct CountingAnswerer(AtomicUsize);
     impl ProbeAnswerer for CountingAnswerer {

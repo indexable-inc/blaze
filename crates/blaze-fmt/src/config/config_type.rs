@@ -5,7 +5,7 @@ use core::fmt;
 use std::path::PathBuf;
 use core::str::FromStr;
 
-use blaze_data::{Int, Map, Value};
+use blaze_data::{Map, ToValue, Value};
 use blaze_own::Alloc;
 use blaze_toml::{Item, Kind};
 
@@ -92,11 +92,11 @@ pub enum Refusal {
     /// A value of another TOML type.
     Expected { expected: &'static str, found: Kind },
     /// A negative or too large integer where an unsigned one goes.
-    NotUnsigned(i64),
+    NotUnsigned(i64, core::num::TryFromIntError),
     ZeroTabWidth,
     WhitespaceTooLarge(usize),
     /// An integer past the platform's `isize`.
-    NotSigned(i64),
+    NotSigned(i64, core::num::TryFromIntError),
     /// A string that names none of the option's values.
     UnknownVariant {
         found: String,
@@ -116,12 +116,16 @@ impl fmt::Display for Refusal {
             Refusal::Expected { expected, found } => {
                 write!(f, "expected {expected}, found {}", found.name())
             }
-            Refusal::NotUnsigned(n) => write!(f, "expected an unsigned integer, found {n}"),
+            Refusal::NotUnsigned(n, cause) => {
+                write!(f, "expected an unsigned integer, found {n}: {cause}")
+            }
             Refusal::ZeroTabWidth => f.write_str("tab width must be positive"),
             Refusal::WhitespaceTooLarge(n) => {
                 write!(f, "{n} exceeds the formatter's whitespace or width limit")
             }
-            Refusal::NotSigned(n) => write!(f, "{n} is past a signed integer of this platform"),
+            Refusal::NotSigned(n, cause) => {
+                write!(f, "{n} is past a signed integer of this platform: {cause}")
+            }
             Refusal::UnknownVariant { found, allowed } => {
                 write!(f, "unknown variant `{found}`, expected one of ")?;
                 for (at, value) in allowed.iter().enumerate() {
@@ -164,7 +168,7 @@ impl fmt::Display for NoTomlForm {
 
 /// `text` as a TOML string value in `alloc`.
 pub(crate) fn toml_text<'a>(text: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    Value::Text(blaze_own::String::from_str_in(text, alloc))
+    text.to_value(alloc)
 }
 
 /// The strings of a TOML array, each refused by its index when it is not one.
@@ -182,15 +186,6 @@ fn toml_strings<'d>(
             })
         })
         .collect() // alloc: the strings of one option's array, read once
-}
-
-/// `texts` as a TOML array of strings in `alloc`.
-fn toml_list<'s, 'a>(texts: impl Iterator<Item = &'s str>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut list = blaze_own::Vec::new_in(alloc);
-    for text in texts {
-        list.push(toml_text(text, alloc));
-    }
-    Value::List(list)
 }
 
 impl ConfigType for bool {
@@ -217,16 +212,16 @@ impl ConfigType for usize {
         let n = item
             .as_integer()
             .ok_or_else(|| OptionRefusal::expected(item, "an unsigned integer"))?;
-        usize::try_from(n).map_err(|_| OptionRefusal::new(item, Refusal::NotUnsigned(n)))
+        usize::try_from(n).map_err(|cause| OptionRefusal::new(item, Refusal::NotUnsigned(n, cause)))
     }
 
     fn validate(&self, key: &str) -> Result<(), Refusal> {
         // Bound generated whitespace per indent or gap. Widths are budgets,
         // and need room for a newline in both a String and a u32 BytePos.
-        let limit = (u32::MAX as usize).min(isize::MAX as usize);
+        let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX).min(usize::MAX / 2);
         match key {
             "tab_spaces" if *self == 0 => Err(Refusal::ZeroTabWidth),
-            "tab_spaces" | "blank_lines_lower_bound" if *self > u16::MAX as usize => {
+            "tab_spaces" | "blank_lines_lower_bound" if *self > usize::from(u16::MAX) => {
                 Err(Refusal::WhitespaceTooLarge(*self))
             }
             "max_width" | "comment_width" | "doc_comment_code_block_width" if *self >= limit => {
@@ -237,8 +232,8 @@ impl ConfigType for usize {
         }
     }
 
-    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        Ok(Value::Int(Int::from_u64(*self as u64)))
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
+        Ok(self.to_value(alloc))
     }
 }
 
@@ -251,11 +246,11 @@ impl ConfigType for isize {
         let n = item
             .as_integer()
             .ok_or_else(|| OptionRefusal::expected(item, "a signed integer"))?;
-        isize::try_from(n).map_err(|_| OptionRefusal::new(item, Refusal::NotSigned(n)))
+        isize::try_from(n).map_err(|cause| OptionRefusal::new(item, Refusal::NotSigned(n, cause)))
     }
 
-    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        Ok(Value::Int(Int::from_i64(*self as i64)))
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
+        Ok(self.to_value(alloc))
     }
 }
 
@@ -306,8 +301,7 @@ impl ConfigType for MacroSelectors {
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        let names: Vec<String> = self.0.iter().map(ToString::to_string).collect(); // alloc: the selectors as text, written once
-        Ok(toml_list(names.iter().map(String::as_str), alloc))
+        Ok(self.0.as_slice().to_value(alloc))
     }
 }
 
@@ -425,7 +419,7 @@ impl ConfigType for IgnoreList {
                     .ok_or_else(|| NoTomlForm::NotUtf8(path.to_owned()))
             })
             .collect::<Result<_, _>>()?; // alloc: the paths as text, written once
-        Ok(toml_list(paths.into_iter(), alloc))
+        Ok(paths.as_slice().to_value(alloc))
     }
 }
 
@@ -807,7 +801,7 @@ macro_rules! create_config {
             /// As an example use case, this method is used when formatting
             /// arms within a declarative macro.
             pub fn reduce_max_width(&mut self, delta: usize) {
-                self.adjust_max_width(-(delta.min(isize::MAX as usize) as isize));
+                self.adjust_max_width(-isize::try_from(delta).unwrap_or(isize::MAX));
             }
 
             /// Increases the maximum width of the configuration.
@@ -821,7 +815,7 @@ macro_rules! create_config {
             /// As an example use case, this method is used when formatting
             /// arms within a declarative macro.
             pub fn increase_max_width(&mut self, delta: usize) {
-                self.adjust_max_width(delta.min(isize::MAX as usize) as isize);
+                self.adjust_max_width(isize::try_from(delta).unwrap_or(isize::MAX));
             }
 
             fn set_heuristics(&mut self) {
@@ -934,7 +928,7 @@ pub(crate) fn is_stable_option_and_value<T>(
 where
     T: PartialEq + core::fmt::Debug + ConfigType,
 {
-    let nightly = crate::is_nightly_channel!();
+    let nightly = crate::is_nightly_channel();
     let variant_stable = option_value.stable_variant();
     match (nightly, option_stable, variant_stable) {
         // Stable with an unstable option

@@ -53,9 +53,15 @@ fn encode_frame(
     for (_, loc) in rows {
         out.extend_from_slice(&loc.segment_digest.0);
         // fits: the 4 GiB BLPS cap includes the index and footer after the payload.
-        out.extend_from_slice(&u32::try_from(loc.payload_at).map_err(|_| invalid())?.to_le_bytes());
+        let Ok(offset) = u32::try_from(loc.payload_at) else {
+            return Err(StoreError::Manifest { generation, what: "extent payload offset exceeds u32", at: loc.payload_at });
+        };
+        out.extend_from_slice(&offset.to_le_bytes());
         // fits: the record length includes this payload and is a u32.
-        out.extend_from_slice(&u32::try_from(loc.payload_len).map_err(|_| invalid())?.to_le_bytes());
+        let Ok(len) = u32::try_from(loc.payload_len) else {
+            return Err(StoreError::Manifest { generation, what: "extent payload length exceeds u32", at: loc.payload_at });
+        };
+        out.extend_from_slice(&len.to_le_bytes());
         out.push(loc.spec.family.tag());
         out.extend_from_slice(&loc.spec.schema.0);
         out.extend_from_slice(&loc.spec.logical.0);
@@ -76,7 +82,10 @@ fn encode_frame(
     table.copy_from_slice(&ExtentEntry { extent, startup: false }.encode());
     header.copy_from_slice(&UnifiedExtentManifest::encode(
         ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, contract, table,
-    ).map_err(|_| invalid())?);
+    ).map_err(|why| {
+        let what = super::extent::manifest_problem(why);
+        StoreError::Manifest { generation, what, at: 0 }
+    })?);
     Ok(out)
 }
 

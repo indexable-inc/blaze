@@ -131,12 +131,16 @@ fn a_shelf_row_is_refused_unless_whole() {
     for (fields, field) in [
         (r#""path": null, "shelf": "llvm-nm", "env": "NM""#, "path"),
         (r#""path": "/bin/nm", "shelf": 1"#, "shelf"),
-        (r#""path": "/bin/nm", "env": "NM", "env": "NM""#, "env"),
         (r#""nested": {"path": "/bin/nm"}"#, "path"),
     ] {
         let invalid = row(fields);
         assert_eq!(host_tools(invalid.as_str(), "t", alloc).err(), refused(field));
     }
+    let duplicate = row(r#""path": "/bin/nm", "env": "NM", "env": "NM""#);
+    assert!(matches!(
+        host_tools(duplicate.as_str(), "t", alloc).err(),
+        Some(HostToolError::Invalid { target: "t", tool: "nm", field: "env", source: crate::toolchain::PinWhy::Duplicate { .. } })
+    ));
     let no_row = row(r#""shelf": "nm", "env": "NM""#);
     assert_eq!(host_tools(no_row.as_str(), "t", alloc).err(), refused("shelf"));
     let no_env = row(r#""shelf": "llvm-nm""#);

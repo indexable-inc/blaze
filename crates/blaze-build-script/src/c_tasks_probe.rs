@@ -482,6 +482,7 @@ pub enum TableWhy {
     Form,
     /// The text is not the shape a table has: what was wanted.
     Shape(&'static str),
+    ExitStatus(i64),
     /// A key a map already had.
     TwoKeys,
     /// A row whose key an earlier row has (rule 21): its index.
@@ -495,6 +496,7 @@ impl fmt::Display for TableError {
             TableWhy::Json(what) => write!(f, "{what}"),
             TableWhy::Form => write!(f, "`form` is not {FORM}"),
             TableWhy::Shape(wanted) => write!(f, "{wanted} was wanted"),
+            TableWhy::ExitStatus(status) => write!(f, "exit status {status} is outside i32"),
             TableWhy::TwoKeys => f.write_str("a key the object already has"),
             TableWhy::TwoRows { row } => write!(f, "rows[{row}] has the key of an earlier row: two answers to one probe (rule 21)"),
         }
@@ -582,7 +584,8 @@ pub enum ProbeDecodeError {
     Truncated,
     BadMagic,
     BadVersion(u32),
-    BadUtf8,
+    StreamLength { stream: &'static str, len: u32 },
+    BadUtf8 { stream: &'static str, error: core::str::Utf8Error },
     Trailing,
 }
 
@@ -592,7 +595,8 @@ impl fmt::Display for ProbeDecodeError {
             ProbeDecodeError::Truncated => f.write_str("truncated c-probe record"),
             ProbeDecodeError::BadMagic => f.write_str("c-probe record magic mismatch"),
             ProbeDecodeError::BadVersion(v) => write!(f, "unsupported c-probe record version {v}"),
-            ProbeDecodeError::BadUtf8 => f.write_str("c-probe record stream is not UTF-8"),
+            ProbeDecodeError::StreamLength { stream, len } => write!(f, "c-probe {stream} length {len} exceeds the address space"),
+            ProbeDecodeError::BadUtf8 { stream, error } => write!(f, "c-probe {stream} is not UTF-8: {error}"),
             ProbeDecodeError::Trailing => f.write_str("trailing bytes in c-probe record"),
         }
     }
@@ -619,28 +623,27 @@ pub fn decode_answer<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<ProbeAnswer<'
         *at = end;
         Ok(slice)
     };
-    let take_u32 = |at: &mut usize| -> Result<u32, ProbeDecodeError> {
-        let b = take(at, 4)?;
-        let arr: [u8; 4] = b.try_into().map_err(|_| ProbeDecodeError::Truncated)?;
-        Ok(u32::from_le_bytes(arr))
+    let word = |at: &mut usize| -> Result<[u8; 4], ProbeDecodeError> {
+        let &[a, b, c, d] = take(at, 4)? else { return Err(ProbeDecodeError::Truncated) };
+        Ok([a, b, c, d])
+    };
+    let stream_text = |at: &mut usize, stream: &'static str| -> Result<&str, ProbeDecodeError> {
+        let len = u32::from_le_bytes(word(at)?);
+        let Ok(size) = usize::try_from(len) else { return Err(ProbeDecodeError::StreamLength { stream, len }) };
+        core::str::from_utf8(take(at, size)?).map_err(|error| ProbeDecodeError::BadUtf8 { stream, error })
     };
     let mut at = 0usize;
     let magic = take(&mut at, 4)?;
     if magic != ANSWER_MAGIC {
         return Err(ProbeDecodeError::BadMagic);
     }
-    let version = take_u32(&mut at)?;
+    let version = u32::from_le_bytes(word(&mut at)?);
     if version != ANSWER_VERSION {
         return Err(ProbeDecodeError::BadVersion(version));
     }
-    let code_bytes: [u8; 4] = take(&mut at, 4)?.try_into().map_err(|_| ProbeDecodeError::Truncated)?;
-    let code = i32::from_le_bytes(code_bytes);
-    let out_len = usize::try_from(take_u32(&mut at)?).map_err(|_| ProbeDecodeError::Truncated)?;
-    let out_raw = take(&mut at, out_len)?;
-    let out_str = core::str::from_utf8(out_raw).map_err(|_| ProbeDecodeError::BadUtf8)?;
-    let err_len = usize::try_from(take_u32(&mut at)?).map_err(|_| ProbeDecodeError::Truncated)?;
-    let err_raw = take(&mut at, err_len)?;
-    let err_str = core::str::from_utf8(err_raw).map_err(|_| ProbeDecodeError::BadUtf8)?;
+    let code = i32::from_le_bytes(word(&mut at)?);
+    let out_str = stream_text(&mut at, "stdout")?;
+    let err_str = stream_text(&mut at, "stderr")?;
     if at != bytes.len() {
         return Err(ProbeDecodeError::Trailing);
     }
@@ -1247,7 +1250,7 @@ pub fn canonicalize<'b, 's>(
 }
 
 fn hash_segments(h: &mut Hasher, segs: &[Segment<'_>]) {
-    h.update(&(segs.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(segs.len()).to_le_bytes());
     for seg in segs {
         match seg {
             Segment::Literal(s) => {
@@ -1279,16 +1282,16 @@ fn probe_key(
 ) -> ProbeKey {
     let mut h = Hasher::new(PROBE_KEY_DOMAIN);
     h.id(&answerer_id).part(clang).part(sdk_id.as_bytes()).part(row.program.as_bytes());
-    h.update(&(exec_args.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(exec_args.len()).to_le_bytes());
     for segs in exec_args {
         hash_segments(&mut h, segs.as_slice());
     }
-    h.update(&(exec_env.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(exec_env.len()).to_le_bytes());
     for (k, segs) in exec_env {
         h.part(k.as_bytes());
         hash_segments(&mut h, segs.as_slice());
     }
-    h.update(&(row.files.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(row.files.len()).to_le_bytes());
     for (k, v) in row.files.iter() {
         h.part(k.as_bytes()).part(v.as_bytes());
     }
@@ -1684,7 +1687,8 @@ fn push_decimal(out: &mut GuardedString<'_>, value: u32) {
     let mut digits = [0u8; 10];
     let mut left = value;
     for digit in digits.iter_mut().rev() {
-        *digit = b'0' + (left % 10) as u8;
+        let [units, ..] = (left % 10).to_le_bytes();
+        *digit = b'0' + units;
         left /= 10;
         if left == 0 {
             break;
@@ -1828,7 +1832,8 @@ fn push_json(out: &mut GuardedString<'_>, text: &str) {
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             c if u32::from(c) < 0x20 => {
-                let [high, low] = blaze_hex::byte(u32::from(c) as u8);
+                let [control, ..] = u32::from(c).to_le_bytes();
+                let [high, low] = blaze_hex::byte(control);
                 out.push_str("\\u00");
                 out.push(char::from(high));
                 out.push(char::from(low));
@@ -2002,7 +2007,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                 "code" => {
                     let Event::Int(n) = self.next()? else { return Err(self.shape("an exit status")) };
                     let status = n.as_i64().ok_or_else(|| self.shape("an exit status in i32"))?;
-                    let status = i32::try_from(status).map_err(|_| self.shape("an exit status in i32"))?;
+                    let Ok(status) = i32::try_from(status) else { return Err(self.error(TableWhy::ExitStatus(status))) };
                     code.replace(status).is_none()
                 }
                 "stdout" => stdout.replace(self.text()?).is_none(),

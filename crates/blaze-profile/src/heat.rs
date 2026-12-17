@@ -70,7 +70,10 @@ pub enum HeatError {
     InvalidCoverage,
     NonCanonicalSymbols,
     TooManySymbols,
-    Allocation,
+    Allocation(blaze_own::AllocFailure),
+    IndexOverflow(core::num::TryFromIntError),
+    TraversalOverflow(blaze_own::Full<u32>),
+    SharedOutput,
 }
 
 impl HeatError {
@@ -78,8 +81,10 @@ impl HeatError {
         match self {
             Self::InvalidCoverage => "PGO coverage must be in (0, 1]",
             Self::NonCanonicalSymbols => "PGO symbols are duplicated or out of order",
-            Self::TooManySymbols => "PGO symbol count exceeds Patricia index capacity",
-            Self::Allocation => "PGO hot set allocation failed",
+            Self::TooManySymbols | Self::IndexOverflow(_) => "PGO symbol count exceeds Patricia index capacity",
+            Self::Allocation(_) => "PGO hot set allocation failed",
+            Self::TraversalOverflow(_) => "PGO traversal exceeds the rank width",
+            Self::SharedOutput => "PGO hot set output is already shared",
         }
     }
 }
@@ -89,7 +94,7 @@ impl HeatError {
 const LEAF: u32 = 1 << 31;
 
 fn index(node: u32) -> Result<usize, HeatError> {
-    usize::try_from(node & !LEAF).map_err(|_| HeatError::TooManySymbols)
+    usize::try_from(node & !LEAF).map_err(HeatError::IndexOverflow)
 }
 
 struct Branch {
@@ -119,7 +124,7 @@ fn split_bit(a: &[u8; 40], b: &[u8; 40]) -> Result<u16, HeatError> {
     for (i, (&left, &right)) in (0u16..).zip(a.iter().zip(b)) {
         let diff = left ^ right;
         if diff != 0 {
-            let prefix = u16::try_from(diff.leading_zeros()).map_err(|_| HeatError::TooManySymbols)?;
+            let prefix = u16::try_from(diff.leading_zeros()).map_err(HeatError::IndexOverflow)?;
             return Ok(i * 8 + prefix);
         }
     }
@@ -196,26 +201,26 @@ impl<'id> WeightedPatriciaTree<'id> {
         if item.weight == 0 {
             return Ok(());
         }
-        let offset = u32::try_from(self.leaves.len()).map_err(|_| HeatError::TooManySymbols)?;
+        let offset = u32::try_from(self.leaves.len()).map_err(HeatError::IndexOverflow)?;
         if offset >= LEAF {
             return Err(HeatError::TooManySymbols);
         }
         let fresh = LEAF | offset;
-        self.leaves.try_reserve(1).map_err(|_| HeatError::Allocation)?;
+        self.leaves.try_reserve(1).map_err(HeatError::Allocation)?;
         let Some(root) = self.root else {
             self.leaves.push(item);
             self.root = Some(fresh);
             return Ok(());
         };
         // Reserve both slabs before changing any counts, links or lengths.
-        self.branches.try_reserve(1).map_err(|_| HeatError::Allocation)?;
+        self.branches.try_reserve(1).map_err(HeatError::Allocation)?;
         let key = item.rank();
         let mut node = root;
         while let Some(b) = self.branch(node) {
             node = *b.children.get(direction(&key, b.bit)?).ok_or(HeatError::NonCanonicalSymbols)?;
         }
         let bit = split_bit(&key, &self.checked_leaf(node)?.rank())?;
-        let link = u32::try_from(self.branches.len()).map_err(|_| HeatError::TooManySymbols)?;
+        let link = u32::try_from(self.branches.len()).map_err(HeatError::IndexOverflow)?;
 
         // Splice immediately above the first node beyond the differing bit.
         let mut parent = None;
@@ -297,7 +302,7 @@ impl<'id> WeightedPatriciaTree<'id> {
         while let Some(b) = self.branch(node) {
             let [left, right] = b.children;
             let (w, left_count) = self.totals(left)?;
-            let n = usize::try_from(left_count).map_err(|_| HeatError::TooManySymbols)?;
+            let n = usize::try_from(left_count).map_err(HeatError::IndexOverflow)?;
             if weight + w < target && count + n < cap {
                 count += n;
                 weight += w;
@@ -319,7 +324,7 @@ impl<'id> WeightedPatriciaTree<'id> {
             let mut node = next.ok_or(HeatError::NonCanonicalSymbols)?;
             while let Some(b) = self.branch(node) {
                 let [left, right] = b.children;
-                pending.push(right).map_err(|_| HeatError::NonCanonicalSymbols)?;
+                pending.push(right).map_err(HeatError::TraversalOverflow)?;
                 node = left;
             }
             next = pending.pop();
@@ -349,8 +354,8 @@ impl<'id> WeightedPatriciaTree<'id> {
             None
         } else {
             let mut keys = AThinArcSlice::try_from_iter_in((0..selected_count).map(|_| [0u8; 32]), alloc)
-                .map_err(|_| HeatError::Allocation)?;
-            let slice = keys.get_mut_slice().ok_or(HeatError::Allocation)?;
+                .map_err(HeatError::Allocation)?;
+            let slice = keys.get_mut_slice().ok_or(HeatError::SharedOutput)?;
             self.write_prefix(slice)?;
             slice.sort_unstable();
             Some(keys)

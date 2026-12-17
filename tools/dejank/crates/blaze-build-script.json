@@ -158,6 +158,43 @@
         "crates/blaze-build-script/src/probe_check.rs",
         "crates/blaze-build-script/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Preserve decode and store error context across build-script inputs",
+      "mechanism": "Use explicit wire tags and checked lengths, report pin, probe, Git and shim failures with context, and handle diagnostic writes. Keep the four Git buffers required by blaze-git-fetch. Source review only.",
+      "files": [
+        "crates/blaze-build-script/src/c_request.rs",
+        "crates/blaze-build-script/src/c_tasks.rs",
+        "crates/blaze-build-script/src/c_tasks_built.rs",
+        "crates/blaze-build-script/src/c_tasks_probe.rs",
+        "crates/blaze-build-script/src/c_tasks_probe_tests.rs",
+        "crates/blaze-build-script/src/c_tasks_tests.rs",
+        "crates/blaze-build-script/src/c_tasks_tree.rs",
+        "crates/blaze-build-script/src/c_tasks_tree_tests.rs",
+        "crates/blaze-build-script/src/cx.rs",
+        "crates/blaze-build-script/src/env.rs",
+        "crates/blaze-build-script/src/fact_shim.rs",
+        "crates/blaze-build-script/src/git.rs",
+        "crates/blaze-build-script/src/git_objects.rs",
+        "crates/blaze-build-script/src/git_tests.rs",
+        "crates/blaze-build-script/src/host_tools.rs",
+        "crates/blaze-build-script/src/instr.rs",
+        "crates/blaze-build-script/src/key.rs",
+        "crates/blaze-build-script/src/lib.rs",
+        "crates/blaze-build-script/src/nm_row_tests.rs",
+        "crates/blaze-build-script/src/outputs.rs",
+        "crates/blaze-build-script/src/probe_ask.rs",
+        "crates/blaze-build-script/src/probe_ask_tests.rs",
+        "crates/blaze-build-script/src/probe_check.rs",
+        "crates/blaze-build-script/src/safety.rs",
+        "crates/blaze-build-script/src/shelf_pins.rs",
+        "crates/blaze-build-script/src/tests.rs",
+        "crates/blaze-build-script/src/toolchain.rs",
+        "crates/blaze-build-script/src/toolchain/tests.rs"
+      ]
     }
   ],
   "open": [

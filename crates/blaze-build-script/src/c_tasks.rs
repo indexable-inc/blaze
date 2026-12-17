@@ -201,13 +201,16 @@ pub struct RefusedRequest<'t> {
 impl core::fmt::Display for RefusedRequest<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let RequestError { request, arg, why } = self.error;
-        let fault = self.text.split('\0').nth(arg as usize).unwrap_or("");
+        let Ok(index) = usize::try_from(arg) else {
+            return write!(f, "request {request}, argument {arg} outside address space: {why}");
+        };
+        let fault = self.text.split('\0').nth(index).unwrap_or("");
         write!(f, "request {request}, argument {arg} `{fault}`: {why}: ")?;
         for (at, part) in self.text.split('\0').enumerate() {
             if at > 0 {
                 f.write_str(" ")?;
             }
-            if at == arg as usize {
+            if at == index {
                 write!(f, ">>{part}<<")?;
             } else {
                 f.write_str(part)?;
@@ -219,7 +222,8 @@ impl core::fmt::Display for RefusedRequest<'_> {
 
 /// The recorded text of `error`'s request; empty when the record holds no such request.
 fn request_text<'b>(outputs: &OutputsRef<'b>, error: &RequestError) -> &'b str {
-    outputs.c_requests().nth(error.request as usize).unwrap_or("")
+    let Ok(index) = usize::try_from(error.request) else { return "" };
+    outputs.c_requests().nth(index).unwrap_or("")
 }
 
 /// Where a guest path is.
@@ -845,7 +849,10 @@ fn first_mentions<'a, T: Copy + Ord>(values: &[T]) -> GuardedVec<'a, (usize, T)>
 /// does, or the link refuses it by name (natives.rs `StaticNotFound`).
 pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[&str], alloc: Alloc<'a>) -> Result<Plan<'a, 'b>, PlanError<'b>> {
     let mut counts = Counts::default();
-    let count = |n: usize| u32::try_from(n).map_err(|_| PlanError::TooMany { requests: n });
+    let count = |n: usize| match u32::try_from(n) {
+        Ok(count) => Ok(count),
+        Err(_) => Err(PlanError::TooMany { requests: n }),
+    };
     // A refused compile is an error for both demanded objects and assumptions.
     with alloc = alloc {
         let mut compiles = Scratch::new();
@@ -1074,15 +1081,17 @@ pub fn pre_key_planted(
 /// supplied to clang, even when the recorded argv is unchanged.
 pub(crate) fn compiler_key(toolchain: &Toolchain<'_>, plant: impl Planted<CcKeyPlant>) -> ContentId {
     let mut hasher = Hasher::new(FORM);
-    hasher
-        .part(b"compiler")
-        .update(&[toolchain.kind as u8]);
+    let kind = match toolchain.kind {
+        CompilerKind::ShelfClang => 1,
+        CompilerKind::Cfront => 2,
+    };
+    hasher.part(b"compiler").update(&[kind]);
     if !plant.has(CcKeyPlant::SkipCompilerIdInKey) {
         hasher.part(&toolchain.compiler);
     }
     hasher.part(toolchain.sdk).part(toolchain.target.as_bytes());
     let env = crate::toolchain::DETERMINISTIC_SCRIPT_ENV;
-    hasher.update(&(env.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(env.len()).to_le_bytes());
     for (name, value) in env {
         hasher.part(name.as_bytes()).part(value.as_bytes());
     }
@@ -1091,9 +1100,19 @@ pub(crate) fn compiler_key(toolchain: &Toolchain<'_>, plant: impl Planted<CcKeyP
 
 fn compile_key(unit: &Compile<'_, '_>, source: [u8; 32], compiler: ContentId) -> ContentId {
     let mut hasher = Hasher::new(FORM);
-    hasher.part(b"compile").id(&compiler).update(&[unit.driver as u8, unit.lang as u8]);
+    let driver = match unit.driver {
+        Driver::Clang => 1,
+        Driver::ClangXx => 2,
+    };
+    let lang = match unit.lang {
+        Lang::C => 1,
+        Lang::Cxx => 2,
+        Lang::AsmCpp => 3,
+        Lang::Asm => 4,
+    };
+    hasher.part(b"compile").id(&compiler).update(&[driver, lang]);
     for paths in [unit.args.as_slice(), unit.searched.as_slice()] {
-        hasher.update(&(paths.len() as u64).to_le_bytes());
+        hasher.update(&crate::wire_len(paths.len()).to_le_bytes());
         for arg in paths {
             hasher.part(arg.as_bytes());
         }
@@ -1108,15 +1127,16 @@ fn compile_key(unit: &Compile<'_, '_>, source: [u8; 32], compiler: ContentId) ->
 pub const PATH_SET_MAGIC: &[u8; 5] = b"BCPS1";
 
 /// Encodes a path set: `reads` and `listed` sorted and without repeats.
-fn encode_path_set(reads: &[&str], listed: &[&str], out: &mut blaze_own::cap::Vec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_> {
+fn encode_path_set(reads: &[&str], listed: &[&str], out: &mut blaze_own::cap::Vec<u8>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(PATH_SET_MAGIC);
     for count in [reads.len(), listed.len()] {
-        out.extend_from_slice(&u32::try_from(count).map_err(|_| StoreFailed)?.to_le_bytes());
+        let Ok(count) = u32::try_from(count) else { return Err("too many compiler dependencies") };
+        out.extend_from_slice(&count.to_le_bytes());
     }
     for path in reads.iter().chain(listed.iter()) {
         if !path.starts_with('/') || !crate::instr::valid_guest_path(path) {
-            return Err(StoreFailed);
+            return Err("invalid compiler dependency path");
         }
         out.extend_from_slice(path.as_bytes());
         out.push(0);
@@ -1307,7 +1327,7 @@ pub fn decode_verified_file_record(bytes: &[u8], area: &dyn Area) -> VerifiedRec
 /// name) and its object's digest and length.
 pub fn archive_key(name: &str, members: &[(&str, FileRef)]) -> ContentId {
     let mut hasher = Hasher::new(FORM);
-    hasher.part(b"archive").part(name.as_bytes()).update(&(members.len() as u64).to_le_bytes());
+    hasher.part(b"archive").part(name.as_bytes()).update(&crate::wire_len(members.len()).to_le_bytes());
     for (member, file) in members {
         hasher.part(member.as_bytes()).part(&file.sha256).update(&file.len.to_le_bytes());
     }
@@ -1340,7 +1360,7 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
         let size = padded.checked_add(bytes.len()).ok_or(StoreFailed)?;
         // The decimal size occupies ten bytes. The BSD name length is
         // smaller than that size and has thirteen bytes after its prefix.
-        if size as u64 > 9_999_999_999 || header_end.checked_add(size).ok_or(StoreFailed)? >= isize::MAX as usize {
+        if crate::wire_len(size) > 9_999_999_999 || header_end.checked_add(size).ok_or(StoreFailed)? >= (usize::MAX >> 1) {
             return Err(StoreFailed);
         }
         let mut head: [u8; 60] = *b"#1/             0           0     0     644               `\n";
@@ -1361,7 +1381,7 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
 fn put_field(field: &mut [u8], mut n: usize) -> Result<(), StoreFailed> {
     let mut used = 0;
     loop {
-        *field.get_mut(used).ok_or(StoreFailed)? = b'0' + (n % 10) as u8;
+        *field.get_mut(used).ok_or(StoreFailed)? = *b"0123456789".get(n % 10).ok_or(StoreFailed)?;
         used += 1;
         n /= 10;
         if n == 0 {
@@ -1497,7 +1517,7 @@ pub fn look<'a, 'b>(
         let mut held = Scratch::new();
         loop {
             let key = vacancy.key;
-            if !store.get(key, &mut held).map_err(|_| TaskError::Store { package, what: "an object or dependency record" })? {
+            if !store.get(key, &mut held).map_err(|StoreFailed| TaskError::Store { package, what: "an object or dependency record" })? {
                 return Ok(Looked::Miss { pre, free_slot: vacancy });
             }
             if let Some(file) = decode_file_record(&held) {
@@ -1572,7 +1592,7 @@ pub fn admit<'a, 'b, 'r>(
         folders.sort_unstable();
         dedup_sorted(&mut folders);
         let mut bytes = Scratch::new();
-        encode_path_set(&files, &folders, &mut bytes).map_err(|_| refused("too many compiler dependencies"))?;
+        encode_path_set(&files, &folders, &mut bytes).map_err(refused)?;
         let set = PathSet::open(&bytes).ok_or_else(|| refused("invalid compiler dependency paths"))?;
         let key = free_slot.key;
         let same = match free_slot.destination {
@@ -1599,9 +1619,9 @@ pub fn admit<'a, 'b, 'r>(
         if same.is_none() && free_slot.depth >= PATH_SETS {
             return Err(TaskError::PathSets { package, source: unit.source });
         }
-        store.put(child.key, &encode_file_record(object)).map_err(|_| TaskError::Store { package, what: "an object" })?;
+        store.put(child.key, &encode_file_record(object)).map_err(|StoreFailed| TaskError::Store { package, what: "an object" })?;
         if same.is_none() {
-            store.put(key, &bytes).map_err(|_| TaskError::Store { package, what: "a path set" })?;
+            store.put(key, &bytes).map_err(|StoreFailed| TaskError::Store { package, what: "a path set" })?;
         }
         Ok(())
     }
@@ -1639,7 +1659,9 @@ pub fn archive<'a, 'b>(
     with alloc = alloc {
         let mut members = Scratch::with_capacity(plan.members.len());
         for unit in plan.members.iter() {
-            let unit = *unit as usize;
+            let Ok(unit) = usize::try_from(*unit) else {
+                return Err(TaskError::Store { package, what: "an archive member index exceeding the address space" });
+            };
             let Some((compile, object)) = units.get(unit).zip(objects.get(unit)) else {
                 return Err(TaskError::Store { package, what: "an archive member without a compiled object" });
             };
@@ -1647,7 +1669,7 @@ pub fn archive<'a, 'b>(
         }
         let key = archive_key(plan.name, &members);
         let mut held = Scratch::new();
-        if store.get(key, &mut held).map_err(|_| TaskError::Store { package, what: "an archive" })? {
+        if store.get(key, &mut held).map_err(|StoreFailed| TaskError::Store { package, what: "an archive" })? {
             match decode_verified_file_record(&held, area) {
                 VerifiedRecord::Present(file) => return Ok((Made { name: plan.name, file: file.file() }, false)),
                 VerifiedRecord::Evicted => {}
@@ -1656,12 +1678,12 @@ pub fn archive<'a, 'b>(
         }
         let mut bodies = Scratch::with_capacity(members.len());
         for (_, file) in members.iter() {
-            if file.len >= 9_999_999_999 || file.len > isize::MAX as u64 {
+            if file.len >= 9_999_999_999 || file.len > crate::wire_len(usize::MAX >> 1) {
                 return Err(TaskError::Store { package, what: "an object too large for an archive member" });
             }
             let mut body = Scratch::new();
-            area.read(*file, &mut body).map_err(|_| TaskError::Store { package, what: "an object's bytes" })?;
-            if body.len() as u64 != file.len {
+            area.read(*file, &mut body).map_err(|StoreFailed| TaskError::Store { package, what: "an object's bytes" })?;
+            if crate::wire_len(body.len()) != file.len {
                 return Err(TaskError::Store { package, what: "an object with a mismatched length" });
             }
             bodies.push(body);
@@ -1671,9 +1693,9 @@ pub fn archive<'a, 'b>(
             named.push((name, body.as_slice()));
         }
         let mut bytes = Scratch::new();
-        write_archive(&named, &mut bytes).map_err(|_| TaskError::Store { package, what: "an archive exceeding its format limits" })?;
-        let file = area.put(&bytes).map_err(|_| TaskError::Store { package, what: "an archive's bytes" })?;
-        store.put(key, &encode_file_record(file)).map_err(|_| TaskError::Store { package, what: "an archive" })?;
+        write_archive(&named, &mut bytes).map_err(|StoreFailed| TaskError::Store { package, what: "an archive exceeding its format limits" })?;
+        let file = area.put(&bytes).map_err(|StoreFailed| TaskError::Store { package, what: "an archive's bytes" })?;
+        store.put(key, &encode_file_record(file)).map_err(|StoreFailed| TaskError::Store { package, what: "an archive" })?;
         Ok((Made { name: plan.name, file }, true))
     }
 }
@@ -1848,10 +1870,13 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
         }
     }
     with alloc = alloc {
+        let Ok(planned) = usize::try_from(plan.planned) else {
+            return Err(TaskError::Store { package, what: "an archive plan exceeding the address space" });
+        };
         let mut objects = Scratch::with_capacity(plan.units.len());
         let mut objects_ran = 0;
         for (at, unit) in plan.units.iter().enumerate() {
-            let assumed = at >= plan.planned as usize;
+            let assumed = at >= planned;
             let today = todays.of(unit.state);
             let file = match look(package, unit, toolchain, today, area, store, alloc)? {
                 Looked::Hit(file) => file.file(),
@@ -1870,14 +1895,13 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
             };
             objects.push(file);
         }
-        let planned = plan.planned as usize;
         let mut made = GuardedVec::with_capacity(plan.archives.len());
         let mut archives_ran = 0;
         let (units, files) = plan.units.get(..planned).zip(objects.get(..planned))
             .ok_or(TaskError::Store { package, what: "an archive plan exceeding the compiled objects" })?;
         for archive_plan in plan.archives.iter() {
             let (one, ran) = archive(package, archive_plan, units, files, area, store, alloc)?;
-            archives_ran += ran as u32;
+            archives_ran += u32::from(ran);
             made.push(one);
         }
         Ok(CrateRun { made, counts: plan.counts, objects_ran, archives_ran })

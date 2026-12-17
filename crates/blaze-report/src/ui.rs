@@ -11,7 +11,7 @@
 //! - **Previous-run ledger (`RunRecord` / `RunComparison`)**: deterministic binary persistence
 //!   and run-over-run trend tables (`duration`, `cache hit %`, `memory`, `throughput/core`).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::palette::{Depth, Ground, Token, sgr};
 use crate::render::{Caps, safe};
@@ -49,6 +49,14 @@ fn decorated(text: &str, links: bool) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+// Each half and its binary scale are exact. Only the final addition rounds.
+fn display_number(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let high = u32::from_le_bytes([e, f, g, h]);
+    let low = u32::from_le_bytes([a, b, c, d]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
 /// Formats a byte count cleanly with binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 pub fn fmt_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
@@ -58,13 +66,13 @@ pub fn fmt_bytes(bytes: u64) -> String {
     if bytes < KIB {
         format!("{bytes} B")
     } else if bytes < MIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+        format!("{:.1} KiB", display_number(bytes) / display_number(KIB))
     } else if bytes < GIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+        format!("{:.1} MiB", display_number(bytes) / display_number(MIB))
     } else if bytes < TIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+        format!("{:.2} GiB", display_number(bytes) / display_number(GIB))
     } else {
-        format!("{:.2} TiB", bytes as f64 / TIB as f64)
+        format!("{:.2} TiB", display_number(bytes) / display_number(TIB))
     }
 }
 
@@ -77,7 +85,7 @@ pub fn fmt_count(n: u64) -> String {
         if i > 0 && (bytes.len() - i) % 3 == 0 {
             out.push(',');
         }
-        out.push(b as char);
+        out.push(char::from(b));
     }
     out
 }
@@ -87,11 +95,11 @@ pub fn fmt_duration_ns(ns: u64) -> String {
     if ns < 1_000 {
         format!("{ns} ns")
     } else if ns < 1_000_000 {
-        format!("{:.1} µs", ns as f64 / 1_000.0)
+        format!("{:.1} µs", display_number(ns) / 1_000.0)
     } else if ns < 1_000_000_000 {
-        format!("{:.1} ms", ns as f64 / 1_000_000.0)
+        format!("{:.1} ms", display_number(ns) / 1_000_000.0)
     } else if ns < 60_000_000_000 {
-        format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+        format!("{:.2} s", display_number(ns) / 1_000_000_000.0)
     } else {
         let secs = ns / 1_000_000_000;
         let mins = secs / 60;
@@ -102,9 +110,9 @@ pub fn fmt_duration_ns(ns: u64) -> String {
 
 /// Formats per-core throughput (`MB/s/core` or `GB/s/core`) explicitly naming core count (Rule 84).
 pub fn fmt_rate_per_core(bytes: u64, ns: u64, cores: u32) -> String {
-    let c = cores.max(1) as f64;
-    let secs = (ns.max(1) as f64) / 1_000_000_000.0;
-    let mb_per_s_core = (bytes as f64 / 1_000_000.0) / secs / c;
+    let c = f64::from(cores.max(1));
+    let secs = display_number(ns.max(1)) / 1_000_000_000.0;
+    let mb_per_s_core = (display_number(bytes) / 1_000_000.0) / secs / c;
     if mb_per_s_core >= 1000.0 {
         format!("{:.2} GB/s/core ({} cores)", mb_per_s_core / 1000.0, cores.max(1))
     } else {
@@ -117,7 +125,8 @@ pub fn fmt_delta_pct(prev: u64, cur: u64) -> String {
     if prev == 0 {
         return String::from("n/a");
     }
-    let delta = ((cur as f64 - prev as f64) / prev as f64) * 100.0;
+    let baseline = display_number(prev);
+    let delta = ((display_number(cur) - baseline) / baseline) * 100.0;
     if delta >= 0.0 {
         format!("+{delta:.1}%")
     } else {
@@ -261,13 +270,14 @@ impl Theme {
                 gutter.clone()
             };
             let pad = max_left.saturating_sub(visible_width(&safe(left)));
-            let _ = write!(
-                out,
-                "  {branch} {}{}  {}\n",
-                self.paint(Token::Path, left),
-                " ".repeat(pad),
-                self.paint(Token::Dim, right)
-            );
+            out.push_str("  ");
+            out.push_str(&branch);
+            out.push(' ');
+            out.push_str(&self.paint(Token::Path, left));
+            out.push_str(&" ".repeat(pad));
+            out.push_str("  ");
+            out.push_str(&self.paint(Token::Dim, right));
+            out.push('\n');
         }
         if let Some(hint) = action {
             let corner = self.paint(Token::Dim, "└");
@@ -294,21 +304,21 @@ impl Theme {
         if compiled > 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Number, &fmt_count(compiled as u64)),
+                self.paint(Token::Number, &fmt_count(u64::try_from(compiled).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "compiled")
             ));
         }
         if cached > 0 || compiled == 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Cached, &fmt_count(cached as u64)),
+                self.paint(Token::Cached, &fmt_count(u64::try_from(cached).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "cached")
             ));
         }
         if unkeyed > 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Warning, &fmt_count(unkeyed as u64)),
+                self.paint(Token::Warning, &fmt_count(u64::try_from(unkeyed).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "unkeyed")
             ));
         }
@@ -356,7 +366,9 @@ impl Theme {
         }
         out.push('\n');
         let rule_len: usize = widths.iter().sum::<usize>() + (cols.saturating_sub(1)) * 2;
-        let _ = writeln!(out, "  {}", self.paint(Token::Dim, &"─".repeat(rule_len)));
+        out.push_str("  ");
+        out.push_str(&self.paint(Token::Dim, &"─".repeat(rule_len)));
+        out.push('\n');
         for row in rows {
             out.push_str("  ");
             for (c, &width) in widths.iter().enumerate() {
@@ -438,7 +450,7 @@ impl RunRecord {
         if total == 0 {
             100
         } else {
-            ((u64::from(self.cached) * 100) / total) as u32
+            u32::try_from((u64::from(self.cached) * 100) / total).unwrap_or(100)
         }
     }
 }
