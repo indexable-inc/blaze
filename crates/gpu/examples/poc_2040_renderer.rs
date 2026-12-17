@@ -3119,6 +3119,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         }
     }
 
+    if !use_metal && (width != WIDTH || height != HEIGHT || samples_per_pixel != 1) {
+        return Err("--1280x720, --1920x1080 and --ssaa4 require --metal".to_owned());
+    }
+
     Ok(CliArgs {
         use_metal,
         width,

@@ -23,17 +23,12 @@
 #![blaze::host_glue]
 
 use core::fmt::{self, Write as _};
-use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::process::{Command, ExitCode};
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_export::{Entry, Exported, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::Vec};
 use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded, read as read_rec, seal};
-
-const DEADLINE: Duration = Duration::from_secs(10);
 
 struct Report<'a>(&'a Exported);
 
@@ -94,8 +89,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
+    let alloc = Alloc::of(&frame);
     let func = |name: &str| Target { space: Space::Func, symbol: Symbol::of_name(name) };
     // stp x29, x30, [sp, #-16]!; mov x29, sp; call second; call exit; ldp; ret.
     let main = rec(
@@ -150,16 +144,43 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let dir = std::env::temp_dir().join(folder.as_str());
-    let path = dir.join("export-smoke");
-    let written = std::fs::create_dir(&dir)
-        .and_then(|()| std::fs::File::create_new(&path))
-        .and_then(|mut f| f.write_all(&file).map(|()| f))
+    #[cfg(not(unix))]
+    {
+        eprintln!("export_smoke: cannot launch {} on this platform", dir.display());
+        ExitCode::FAILURE
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            eprintln!("export_smoke: creating {}: {error}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let result = launch(&dir.join("export-smoke"), &file);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            eprintln!("export_smoke: removing {}: {error}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        result
+    }
+}
+
+#[cfg(unix)]
+fn launch(path: &std::path::Path, file: &[u8]) -> ExitCode {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let written = std::fs::File::create_new(path)
+        .and_then(|mut f| f.write_all(file).map(|()| f))
         .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o755)));
     if let Err(error) = written {
         eprintln!("export_smoke: writing {}: {error}", path.display());
         return ExitCode::FAILURE;
     }
-    let mut child = match Command::new(&path).spawn() {
+    let mut child = match Command::new(path).spawn() {
         Ok(child) => child,
         Err(error) => {
             eprintln!("export_smoke: starting {}: {error}", path.display());
@@ -169,20 +190,24 @@ fn main() -> ExitCode {
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() > DEADLINE => {
-                let _ = child.kill();
-                eprintln!("export_smoke: {} ran past its {DEADLINE:?} deadline and was killed", path.display());
-                return ExitCode::FAILURE;
+                eprintln!("export_smoke: {} ran past its {DEADLINE:?} deadline", path.display());
+                break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
                 eprintln!("export_smoke: waiting for {}: {error}", path.display());
-                return ExitCode::FAILURE;
+                break None;
             }
         }
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    let Some(status) = status else {
+        if let Err(error) = child.kill().and_then(|()| child.wait()) {
+            eprintln!("export_smoke: stopping and reaping {}: {error}", path.display());
+        }
+        return ExitCode::FAILURE;
+    };
     match status.code() {
         Some(42) => {
             println!("exported file exited with status 42");

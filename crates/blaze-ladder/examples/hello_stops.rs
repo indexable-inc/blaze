@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for entry in std::fs::read_dir(&src).map_err(|e| format!("{}: {e}", src.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|x| x == "rs") {
+        if path.extension().is_some_and(|x| x == "rs") && std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
             let name = entry.file_name().into_string().map_err(|name| format!("non-UTF-8 source name: {name:?}"))?;
             sources.push((format!("src/{name}"), std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?));
         }

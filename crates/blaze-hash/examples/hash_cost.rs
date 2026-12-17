@@ -99,12 +99,10 @@ fn splitmix(word: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// `n` keys to hold and `n` disjoint keys to miss with. Each key's first word is distinct
-/// between the sets: an even word for a held key and an odd one for a miss (mixed keys keep
-/// the parity bit of their seed word, so the sets cannot meet).
+/// Even and odd seeds give disjoint sets. SplitMix permutes the full word, so mixed
+/// keys remain distinct without pinning the low hash bit of every held digest.
 fn keys<K: Key>(n: usize) -> (Vec<K>, Vec<K>) {
-    let word =
-        |at: u64| if K::SEQUENTIAL { at } else { (splitmix(at ^ 0x5eed) & !1) | (at & 1) };
+    let word = |at: u64| if K::SEQUENTIAL { at } else { splitmix(at ^ 0x5eed) };
     let held = (0..n as u64).map(|at| K::make(word(2 * at))).collect();
     let missed = (0..n as u64).map(|at| K::make(word(2 * at + 1))).collect();
     (held, missed)

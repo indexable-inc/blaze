@@ -75,7 +75,9 @@ unsafe impl Allocator for &Bump {
         if layout.align() > BUMP_ALIGN {
             return Err(AllocError);
         }
-        let start = self.top.get().checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        // Layout alignment is a nonzero power of two.
+        let mask = layout.align() - 1;
+        let start = self.top.get().checked_add(mask).ok_or(AllocError)? & !mask;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > self.layout.size() {
             return Err(AllocError);

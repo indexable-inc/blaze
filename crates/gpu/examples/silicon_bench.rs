@@ -585,27 +585,30 @@ fn run_agx_archive_benchmark(
     emit_compute_msl(&graph, Some(&dispatch_sched), kernel_name, &mut msl_src)
         .map_err(|e| format!("AGX archive bench: emit_compute_msl failed: {e}"))?;
 
-    let archive_pb = std::env::temp_dir().join("blaze_m5_agx_cache_bench.metallib");
-    let _ = std::fs::remove_file(&archive_pb);
-    let archive_path = archive_pb.to_string_lossy().into_owned();
-
-    let cold_res = metal.compile_msl_cached(&msl_src, kernel_name, &archive_path);
-    let (_cold_kernel, cold_stats) = match cold_res {
-        Ok(res) => res,
-        Err(e) => {
-            let _ = std::fs::remove_file(&archive_pb);
-            return Err(format!("MTLBinaryArchive cold compile_msl_cached failed: {e}"));
+    // Claim a fresh directory so parallel runs cannot delete or warm each other's archive.
+    let dir = std::env::temp_dir().join(format!("blaze_agx_bench_{}", std::process::id()));
+    let archive = dir.join("cache.metallib");
+    let path = archive.to_str().ok_or("MTLBinaryArchive path is not UTF-8")?;
+    std::fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let measured = (|| {
+        let (_cold_kernel, cold) = metal.compile_msl_cached(&msl_src, kernel_name, path)
+            .map_err(|e| format!("MTLBinaryArchive cold compile_msl_cached failed: {e}"))?;
+        if cold.cache_hit {
+            return Err("MTLBinaryArchive cold pass unexpectedly reported a cache hit".to_owned());
         }
-    };
-    if cold_stats.cache_hit {
-        let _ = std::fs::remove_file(&archive_pb);
-        return Err("MTLBinaryArchive cold pass unexpectedly reported cache_hit == true".to_owned());
+        let (_warm_kernel, warm) = metal.compile_msl_cached(&msl_src, kernel_name, path)
+            .map_err(|e| format!("MTLBinaryArchive warm compile_msl_cached failed: {e}"))?;
+        Ok((cold, warm))
+    })();
+    match std::fs::remove_file(&archive) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && measured.is_err() => {}
+        Err(e) => eprintln!("remove {}: {e}", archive.display()),
     }
-
-    let warm_res = metal.compile_msl_cached(&msl_src, kernel_name, &archive_path);
-    let _ = std::fs::remove_file(&archive_pb);
-    let (_warm_kernel, warm_stats) =
-        warm_res.map_err(|e| format!("MTLBinaryArchive warm compile_msl_cached failed: {e}"))?;
+    if let Err(e) = std::fs::remove_dir(&dir) {
+        eprintln!("remove {}: {e}", dir.display());
+    }
+    let (cold_stats, warm_stats) = measured?;
     if !warm_stats.cache_hit {
         return Err(
             "MTLBinaryArchive warm pass unexpectedly reported cache_hit == false".to_owned()

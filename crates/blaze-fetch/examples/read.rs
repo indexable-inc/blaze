@@ -29,8 +29,7 @@ fn main() {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
     let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Other).unwrap_or_else(|e| fail(&format!("reserving entry frame: {e}")));
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
+    let alloc = blaze_own::Alloc::of(&frame);
     let text = std::fs::read(lock_path).unwrap_or_else(|e| fail(&format!("reading {lock_path}: {e}")));
     let lock = Lock::read(&text, alloc).unwrap_or_else(|e| fail(&format!("{lock_path}: {e}")));
     let plan = plan::plan(&lock, alloc).unwrap_or_else(|e| fail(&shown(&e)));
@@ -42,7 +41,7 @@ fn main() {
     let mut maps = Vec::with_capacity(plan.units.len());
     let mut mapped_bytes = 0u64;
     for unit in plan.units.iter() {
-        let path = records.join(hex(&unit.key().0));
+        let path = records.join(format!("{:x}", unit.key()));
         let map = blaze_core::Mapping::map_file(&path).unwrap_or_else(|e| fail(&format!("{}: {e} ({})", path.display(), shown(unit))));
         mapped_bytes += map.bytes().len() as u64;
         maps.push(map);
@@ -108,7 +107,8 @@ fn main() {
         };
         let unit = &plan.units[at];
         let started = Instant::now();
-        let map = blaze_core::Mapping::map_file(&records.join(hex(&unit.key().0))).unwrap_or_else(|e| fail(&format!("{e}")));
+        let path = records.join(format!("{:x}", unit.key()));
+        let map = blaze_core::Mapping::map_file(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let view = PackView::open_source(&unit.source(), map.bytes()).unwrap_or_else(|e| fail(&shown(&e)));
         let opened = started.elapsed();
         let mut sum = 0u64;
@@ -136,10 +136,6 @@ fn shown<T: blaze_text::Show>(value: &T) -> std::string::String {
     let mut out = OwnString::new_in(std::alloc::Global);
     out.show(value);
     out.as_str().to_owned()
-}
-
-fn hex(bytes: &[u8; 32]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fail(why: &str) -> ! {

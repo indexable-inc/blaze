@@ -263,13 +263,11 @@ using alloc: Alloc<'_>
     let mut distinct = conds;
     sort_unique(&mut distinct);
     // The scope record's read list: the union of its entries' supports.
-    let mut union = Cond::FALSE;
     let mut support = guarded(CompactVec::<Var>::new());
     let mut read = guarded(CompactVec::<u16>::new());
     for &c in distinct.iter() {
         bdd.support(arena, c, &mut support)?;
         read.extend_from_iter(support.iter().map(|v| v.index()));
-        union = bdd.or(arena, union, c)?;
     }
     sort_unique(&mut read);
 

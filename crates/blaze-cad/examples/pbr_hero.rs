@@ -907,15 +907,22 @@ fn pack_textures(first: u8, scale: f64, occlusion: Option<f64>) -> PbrTextures {
 }
 
 fn main() -> Result<(), String> {
-    let arg1 = std::env::args().nth(1);
-    let arg2 = std::env::args().nth(2);
-    let (out_dir, filter) = match (arg1.as_deref(), arg2.as_deref()) {
-        (Some(f @ ("all" | "cabin" | "ship" | "lens")), None) => ("target/pbr_hero".to_string(), f.to_string()),
-        (Some(d), Some(f)) => (d.to_string(), f.to_string()),
-        (Some(d), None) => (d.to_string(), "all".to_string()),
-        (None, _) => ("target/pbr_hero".to_string(), "all".to_string()),
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let second = args.next();
+    if args.next().is_some() {
+        return Err("usage: pbr_hero [output directory] [all|cabin|ship|lens]".into());
+    }
+    let default_dir = std::ffi::OsStr::new("target/pbr_hero");
+    let scene = |arg: &std::ffi::OsStr| matches!(arg.to_str(), Some("all" | "cabin" | "ship" | "lens"));
+    let dir = first.as_deref().unwrap_or(default_dir);
+    let (out_dir, filter) = match second.as_deref() {
+        Some(arg) if scene(arg) => (dir, arg),
+        Some(arg) => return Err(format!("invalid scene {arg:?}, expected all, cabin, ship or lens")),
+        None if scene(dir) => (default_dir, dir),
+        None => (dir, std::ffi::OsStr::new("all")),
     };
-    let out_path = std::path::Path::new(&out_dir);
+    let out_path = std::path::Path::new(out_dir);
     std::fs::create_dir_all(out_path).map_err(|e| format!("create out dir: {e:?}"))?;
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -1143,7 +1150,7 @@ fn main() -> Result<(), String> {
             cabin_asset.triangles(),
             cabin_asset.glb.len() as f64 / 1024.0,
             cabin_flecs.len(),
-            t1.elapsed().as_secs_f64(),
+            (t_ren - t1).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );
@@ -1314,7 +1321,7 @@ fn main() -> Result<(), String> {
             ship_asset.triangles(),
             ship_asset.glb.len() as f64 / 1024.0,
             ship_flecs.len(),
-            t0.elapsed().as_secs_f64(),
+            (t_ren - t0).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );
@@ -1468,7 +1475,7 @@ fn main() -> Result<(), String> {
             lens_asset.triangles(),
             lens_asset.glb.len() as f64 / 1024.0,
             lens_flecs.len(),
-            t2.elapsed().as_secs_f64(),
+            (t_ren - t2).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );

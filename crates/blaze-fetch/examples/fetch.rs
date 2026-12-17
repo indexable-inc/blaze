@@ -231,8 +231,7 @@ fn main() {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
     let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Other).unwrap_or_else(|e| fail(&format!("reserving entry frame: {e}")));
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
+    let alloc = blaze_own::Alloc::of(&frame);
     let bytes = std::fs::read(lock_path).unwrap_or_else(|e| fail(&format!("reading {lock_path}: {e}")));
     let lock = Lock::read(&bytes, alloc).unwrap_or_else(|e| fail(&format!("{lock_path}: {e}")));
     let mut plan = plan::plan(&lock, alloc).unwrap_or_else(|e| fail(&shown(&e)));
@@ -244,14 +243,20 @@ fn main() {
     }
     let records = std::path::Path::new(store).join("records");
     std::fs::create_dir_all(&records).unwrap_or_else(|e| fail(&format!("making {}: {e}", records.display())));
-    // The reservations' scratch files (`<key>.part-<n>`): a crash's leftovers swept, never
-    // relied on.
+    // Only sweep scratch files left by an earlier use of this PID. Another
+    // fetch process may still be filling its mapping under the same key.
+    let pid = u64::from(std::process::id());
+    let put_suffix = format!(".put-{pid}");
     for entry in std::fs::read_dir(&records).unwrap_or_else(|e| fail(&format!("listing {}: {e}", records.display()))) {
         let entry = entry.unwrap_or_else(|e| fail(&format!("listing {}: {e}", records.display())));
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if let Some((key, _)) = name.rsplit_once(blaze_core::reserve::PART) {
-            if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && blaze_core::reserve::part_tag(&name).is_some() {
+        let scratch_key = name.strip_suffix(put_suffix.as_str()).or_else(|| {
+            let (key, _) = name.rsplit_once(blaze_core::reserve::PART)?;
+            (blaze_core::reserve::part_tag(&name)? >> 32 == pid).then_some(key)
+        });
+        if let Some(key) = scratch_key {
+            if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
                 std::fs::remove_file(entry.path()).unwrap_or_else(|e| fail(&format!("sweeping {}: {e}", entry.path().display())));
             }
         }
@@ -406,17 +411,32 @@ impl FetchIo for Io<'_> {
 
     fn lookup(&mut self, key: &ContentId) -> bool {
         footprint::phase(footprint::LOOKUP);
-        self.records.join(hex(&key.0)).is_file()
+        self.records.join(format!("{key:x}")).is_file()
     }
 
     fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
+        use std::io::Write as _;
+
         footprint::phase(footprint::PUT);
-        let path = self.records.join(hex(&key.0));
-        let temporary = self.records.join(format!("{}.part", hex(&key.0)));
+        let path = self.records.join(format!("{key:x}"));
+        let temporary = path.with_extension(format!("put-{}", std::process::id()));
+        let failed = |error: std::io::Error| {
+            eprintln!("fetch: storing {}: {error}", path.display());
+            if error.kind() == std::io::ErrorKind::StorageFull { StoreFailure::Full } else { StoreFailure::Io }
+        };
+        // A published record may already be mapped by a reader. Never let
+        // another writer open this inode, and close it before publishing.
+        let mut file = std::fs::File::create_new(&temporary).map_err(failed)?;
+        let result = file.write_all(record);
+        drop(file);
+        if let Err(error) = result.and_then(|()| std::fs::rename(&temporary, &path)) {
+            if let Err(cleanup) = std::fs::remove_file(&temporary) {
+                eprintln!("fetch: removing {}: {cleanup}", temporary.display());
+            }
+            return Err(failed(error));
+        }
         self.wrote += record.len() as u64;
-        std::fs::write(&temporary, record)
-            .and_then(|()| std::fs::rename(&temporary, &path))
-            .map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { StoreFailure::Full } else { StoreFailure::Io })
+        Ok(())
     }
 
     fn send(&mut self, ask: Ask, method: Method, url: &str, headers: &[(&str, &str)], body: &[u8], most: u64, deadline_ns: u64) {
@@ -495,14 +515,16 @@ impl FetchIo for Io<'_> {
         let body = self.kept.remove(&unit).unwrap_or_else(|| fail("a reservation with no answer kept"));
         // Freed at the end of this call.
         let _held = Held(body.len());
-        let name = FileName::new(&format!("records/{}", hex(&key.0))).expect("a name");
-        let (mut reserve, first) = Reserve::new(name, room, Tag(u64::from(unit)));
+        let name = FileName::new(&format!("records/{key:x}")).expect("a name");
+        let tag = Tag((u64::from(std::process::id()) << 32) | u64::from(unit));
+        let (mut reserve, first) = Reserve::new(name, room, tag);
         let mut done = ask(self.disk, first);
+        let mut written = 0;
         loop {
             match reserve.answer(done) {
                 Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
                     Some(len) => {
-                        self.wrote += len;
+                        written = len;
                         let effect = reserve.finish(mapping, len).unwrap_or_else(|e| fail(&e.to_string()));
                         done = ask(self.disk, effect);
                     }
@@ -515,7 +537,10 @@ impl FetchIo for Io<'_> {
                     }
                 },
                 Ok(Next::Ask(effect)) => done = ask(self.disk, effect),
-                Ok(Next::Stored) => return Reserved::Kept,
+                Ok(Next::Stored) => {
+                    self.wrote += written;
+                    return Reserved::Kept;
+                }
                 Ok(Next::Abandoned) => return Reserved::Abandoned,
                 Err(error) => {
                     eprintln!("fetch: {error}");
@@ -569,10 +594,6 @@ fn ask(disk: &mut blaze_core::Native, effect: blaze_core::Effect) -> Done {
     blaze_core::run_until_idle(disk, &mut effects, |completion, _| got = Some(completion.done))
         .unwrap_or_else(|stalled| fail(&format!("the store's driver stalled: {stalled:?}")));
     got.unwrap_or_else(|| fail("the store's driver gave no completion"))
-}
-
-fn hex(bytes: &[u8; 32]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fail(why: &str) -> ! {

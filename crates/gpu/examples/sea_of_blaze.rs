@@ -2436,9 +2436,13 @@ fn run() -> Result<(), String> {
     let mut smoke_frames: u64 = 0;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--smoke-frames" {
-            let v = args.next().ok_or("missing --smoke-frames count")?;
-            smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
+        if arg != "--smoke-frames" {
+            return Err(format!("unknown argument: {arg}"));
+        }
+        let v = args.next().ok_or("missing --smoke-frames count")?;
+        smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
+        if smoke_frames == 0 {
+            return Err("--smoke-frames must be positive".into());
         }
     }
 
@@ -2710,6 +2714,9 @@ fn run() -> Result<(), String> {
 
         let input = window.poll_events();
         if input.should_close {
+            if total_frames < smoke_frames {
+                return Err(format!("window closed after {total_frames}/{smoke_frames} smoke frames"));
+            }
             break;
         }
 

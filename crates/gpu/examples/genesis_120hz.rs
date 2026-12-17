@@ -32,10 +32,11 @@ use blaze_silicon::{
     MetalTexture2d, RtComputePass,
 };
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
-use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
+use gpu::emit::{IrEntry, IrFn, IrTy, ShaderModule, emit_msl};
 use gpu::prelude::*;
 use std::env;
 use std::process::ExitCode;
+use std::sync::Once;
 use std::time::Instant;
 
 // =============================================================================
@@ -1489,32 +1490,47 @@ pub fn overlay_hud(
 // 5b. CPU-Side Symbolic Gradient Wrappers (GPU side synthesized via emit_msl_symbolic_grad!)
 // =============================================================================
 
+fn cpu_gradient<T: Default>(
+    field: &IrFn<'_>,
+    param: &str,
+    input: EvalVal,
+    extract: impl FnOnce(EvalVal) -> Option<T>,
+    warn: &Once,
+) -> T {
+    let name = field.name;
+    match eval_symbolic_grad_fn(field, param, &[(param, input)]) {
+        Ok(value) => match extract(value) {
+            Some(grad) => return grad,
+            None => warn.call_once(|| {
+                let expected = std::any::type_name::<T>();
+                eprintln!("{name} gradient expected {expected}, got {value:?}. Using zero.");
+            }),
+        },
+        Err(e) => warn.call_once(|| {
+            eprintln!("{name} gradient failed at {input:?}: {e}. Using zero.");
+        }),
+    }
+    T::default()
+}
+
 fn grad_terrain_height_xz(xz: Vec2) -> Vec2 {
-    eval_symbolic_grad_fn(&terrain_height::IR, "xz", &[("xz", EvalVal::Vec2(xz))])
-        .ok()
-        .and_then(EvalVal::as_vec2)
-        .unwrap_or(Vec2::splat(0.0))
+    static WARN: Once = Once::new();
+    cpu_gradient(&terrain_height::IR, "xz", EvalVal::Vec2(xz), EvalVal::as_vec2, &WARN)
 }
 
 fn grad_ocean_wave_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&ocean_wave::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+    static WARN: Once = Once::new();
+    cpu_gradient(&ocean_wave::IR, "p", EvalVal::Vec3(p), EvalVal::as_vec3, &WARN)
 }
 
 fn grad_monolith_sdf_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&monolith_sdf::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+    static WARN: Once = Once::new();
+    cpu_gradient(&monolith_sdf::IR, "p", EvalVal::Vec3(p), EvalVal::as_vec3, &WARN)
 }
 
 fn grad_gravity_potential_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&gravity_potential::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+    static WARN: Once = Once::new();
+    cpu_gradient(&gravity_potential::IR, "p", EvalVal::Vec3(p), EvalVal::as_vec3, &WARN)
 }
 
 // =============================================================================
@@ -1961,9 +1977,13 @@ fn run() -> Result<(), String> {
     let mut smoke_frames: u64 = 0;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--smoke-frames" {
-            let v = args.next().ok_or("missing value for --smoke-frames")?;
-            smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
+        if arg != "--smoke-frames" {
+            return Err(format!("unknown argument '{arg}' (expected --smoke-frames N)"));
+        }
+        let v = args.next().ok_or("missing value for --smoke-frames")?;
+        smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
+        if smoke_frames == 0 {
+            return Err("--smoke-frames must be positive".to_owned());
         }
     }
 
@@ -2080,6 +2100,9 @@ fn run() -> Result<(), String> {
 
         let input = window.poll_events();
         if input.should_close {
+            if total_frames < smoke_frames {
+                return Err(format!("window closed after {total_frames}/{smoke_frames} smoke frames"));
+            }
             break;
         }
 

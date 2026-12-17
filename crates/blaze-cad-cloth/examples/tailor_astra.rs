@@ -1142,11 +1142,15 @@ fn main() -> Result<(), String> {
     let posed = pose_body_for_drape(&full_mannequin, arm_drop_rad, elbow_bend_rad, alloc)
         .map_err(|error| format!("pose body+head: {error:?}"))?;
 
-    // Measure exact A-pose shoulder-to-wrist vectors directly from the 57-joint skeleton!
-    let l_upper = find_joint_pos(&full_mannequin, &posed, "upperarm_l").unwrap_or(Vec3::new(-0.18, 1.43, 0.02));
-    let l_hand = find_joint_pos(&full_mannequin, &posed, "hand_l").unwrap_or(Vec3::new(-0.62, 1.18, -0.02));
-    let r_upper = find_joint_pos(&full_mannequin, &posed, "upperarm_r").unwrap_or(Vec3::new(0.18, 1.43, 0.02));
-    let r_hand = find_joint_pos(&full_mannequin, &posed, "hand_r").unwrap_or(Vec3::new(0.62, 1.18, -0.02));
+    // Sleeve measurements require both endpoints on the posed skeleton.
+    let joint = |name: &str| {
+        find_joint_pos(&full_mannequin, &posed, name)
+            .ok_or_else(|| format!("measure sleeves: missing posed joint {name} in {}", spacer.display()))
+    };
+    let l_upper = joint("upperarm_l")?;
+    let l_hand = joint("hand_l")?;
+    let r_upper = joint("upperarm_r")?;
+    let r_hand = joint("hand_r")?;
 
     let l_dir = (l_hand - l_upper).normalized().ok_or("invalid left arm direction")?;
     let r_dir = (r_hand - r_upper).normalized().ok_or("invalid right arm direction")?;

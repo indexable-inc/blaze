@@ -41,12 +41,12 @@ fn main() -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--caps" => {
-                caps = match args.next().as_deref() {
-                    Some("truecolor" | "rich") => Caps::RICH,
-                    Some("256") => Caps { colour: Colour::Ansi256, ..Caps::ANSI },
-                    Some("16" | "ansi") => Caps::ANSI,
-                    Some("plain") => Caps::FRAMES,
-                    Some("lines") => Caps::LINES,
+                caps = match args.next().as_deref().ok_or("--caps requires a value")? {
+                    "truecolor" | "rich" => Caps::RICH,
+                    "256" => Caps { colour: Colour::Ansi256, ..Caps::ANSI },
+                    "16" | "ansi" => Caps::ANSI,
+                    "plain" => Caps::FRAMES,
+                    "lines" => Caps::LINES,
                     other => return Err(format!("--caps takes truecolor, 256, 16, plain or lines, not {other:?}")),
                 };
             }
@@ -55,10 +55,10 @@ fn main() -> Result<(), String> {
                 width = value.parse::<u16>().map_err(|error| format!("--width {value:?}: {error}"))?;
             }
             "--bg" => {
-                bg = match args.next().as_deref() {
-                    Some("dark") => Background::Dark,
-                    Some("light") => Background::Light,
-                    Some("unknown") => Background::Unknown,
+                bg = match args.next().as_deref().ok_or("--bg requires a value")? {
+                    "dark" => Background::Dark,
+                    "light" => Background::Light,
+                    "unknown" => Background::Unknown,
                     other => return Err(format!("--bg takes dark, light or unknown, not {other:?}")),
                 };
             }

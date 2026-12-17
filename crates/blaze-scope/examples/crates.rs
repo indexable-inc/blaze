@@ -271,7 +271,7 @@ fn normalize(path: &std::path::Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(part.as_os_str()),
         }
     }
     out
