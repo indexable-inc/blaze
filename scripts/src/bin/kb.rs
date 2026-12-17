@@ -334,18 +334,14 @@ fn validate_commit_hex(commit: &str, field: &str) -> Result<(), InputError> {
 }
 
 fn is_iso_date(date: &str) -> bool {
-    let bytes = date.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    let [a, b, c, d, b'-', m1, m2, b'-', d1, d2] = date.as_bytes() else {
+        return false;
+    };
+    if ![a, b, c, d, m1, m2, d1, d2].iter().all(|digit| digit.is_ascii_digit()) {
         return false;
     }
-    if !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
-    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    let month = (*m1 - b'0') * 10 + (*m2 - b'0');
+    let day = (*d1 - b'0') * 10 + (*d2 - b'0');
     (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
@@ -1427,10 +1423,7 @@ fn normalize_query_path(raw: &str) -> String {
 }
 
 fn is_path_prefix(prefix: &str, full: &str) -> bool {
-    if prefix.is_empty() || full.len() <= prefix.len() {
-        return false;
-    }
-    full.starts_with(prefix) && full.as_bytes()[prefix.len()] == b'/'
+    !prefix.is_empty() && full.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_crate_key(raw: &str) -> String {
@@ -1454,30 +1447,26 @@ fn symbol_matches(query_sym_lower: &str, entry_sym: &str) -> bool {
 }
 
 fn push_camel_tokens(chunk: &str, out: &mut Vec<String>) {
-    let bytes = chunk.as_bytes();
-    let mut parts: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let curr = bytes[i];
-        let next = bytes.get(i + 1).copied();
+    let mut chars = chunk.chars().peekable();
+    let Some(mut prev) = chars.next() else { return };
+    let mut part = String::new();
+    part.push(prev.to_ascii_lowercase());
+    let before = out.len();
+    while let Some(curr) = chars.next() {
         let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
             || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
             || (prev.is_ascii_uppercase()
                 && curr.is_ascii_uppercase()
-                && next.is_some_and(|n| n.is_ascii_lowercase()));
+                && chars.peek().is_some_and(|n| n.is_ascii_lowercase()));
         if boundary {
-            parts.push(&chunk[start..i]);
-            start = i;
+            out.push(std::mem::take(&mut part));
         }
+        part.push(curr.to_ascii_lowercase());
+        prev = curr;
     }
-    parts.push(&chunk[start..]);
-    if parts.len() > 1 {
-        for part in &parts {
-            out.push(part.to_ascii_lowercase());
-        }
-        out.push(chunk.to_ascii_lowercase());
-    } else {
+    let split = out.len() != before;
+    out.push(part);
+    if split {
         out.push(chunk.to_ascii_lowercase());
     }
 }
@@ -1573,7 +1562,7 @@ struct Bm25Corpus {
 }
 
 impl Bm25Corpus {
-    fn build(entries: &[TableEntry]) -> Bm25Corpus {
+    fn build(entries: &[TableEntry]) -> Result<Bm25Corpus, String> {
         let mut docs = Vec::with_capacity(entries.len());
         let mut df: BTreeMap<String, usize> = BTreeMap::new();
         let mut total_len = 0usize;
@@ -1581,7 +1570,7 @@ impl Bm25Corpus {
             let text = entry_searchable_text(entry);
             let toks = tokenize_identifiers(&text);
             let len = toks.len();
-            total_len += len;
+            total_len = total_len.checked_add(len).ok_or("BM25 token count overflow")?;
             let mut tf: BTreeMap<String, usize> = BTreeMap::new();
             for tok in toks {
                 *tf.entry(tok).or_insert(0) += 1;
@@ -1596,14 +1585,13 @@ impl Bm25Corpus {
         } else {
             (total_len as f64 / docs.len() as f64).max(1.0)
         };
-        Bm25Corpus { docs, df, avgdl }
+        Ok(Bm25Corpus { docs, df, avgdl })
     }
 
-    fn score(&self, doc_idx: usize, query_terms: &[String]) -> f64 {
+    fn score(&self, doc: &Bm25Doc, query_terms: &[String]) -> f64 {
         if query_terms.is_empty() || self.docs.is_empty() {
             return 0.0;
         }
-        let doc = &self.docs[doc_idx];
         let n = self.docs.len() as f64;
         let dl = doc.len as f64;
         let mut sum = 0.0f64;
@@ -1660,7 +1648,7 @@ fn score_symbol_list(query_symbols: &[String], entry_symbols: &[String]) -> f64 
 
 fn score_entry(
     entry: &TableEntry,
-    doc_idx: usize,
+    doc: &Bm25Doc,
     corpus: &Bm25Corpus,
     query_paths: &[String],
     query_crates: &[String],
@@ -1689,7 +1677,7 @@ fn score_entry(
         }
     }
     if !query_tokens.is_empty() {
-        score += corpus.score(doc_idx, query_tokens);
+        score += corpus.score(doc, query_tokens);
     }
     score
 }
@@ -1958,15 +1946,15 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
         || !query_symbols.is_empty()
         || !query_tokens.is_empty();
 
-    let corpus = Bm25Corpus::build(&candidates);
+    let corpus = Bm25Corpus::build(&candidates)?;
     let mut hash_cache: BTreeMap<String, DiskHash> = BTreeMap::new();
     let mut filtered_hits: Vec<QueryHit> = Vec::new();
 
-    for (idx, entry) in candidates.into_iter().enumerate() {
+    for (entry, doc) in candidates.into_iter().zip(&corpus.docs) {
         let base_score = if has_filters {
             score_entry(
                 &entry,
-                idx,
+                doc,
                 &corpus,
                 &query_paths,
                 &query_crates,
@@ -2017,8 +2005,9 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
     let mut truncated_by_budget = false;
     for hit in filtered_hits {
         let tok = estimate_hit_tokens(&hit, args.format);
-        if kept.is_empty() || used_tokens + tok <= args.budget_tokens {
-            used_tokens += tok;
+        let next = used_tokens.checked_add(tok).ok_or("query token count overflow")?;
+        if kept.is_empty() || next <= args.budget_tokens {
+            used_tokens = next;
             kept.push(hit);
         } else {
             truncated_by_budget = true;
@@ -2204,13 +2193,13 @@ fn upsert_by_id<T>(
     id_of: impl Fn(&T) -> &str,
 ) -> Result<&'static str, String> {
     let target_id = id_of(&item).to_owned();
-    if let Some(pos) = entries.iter().position(|e| id_of(e) == target_id) {
+    if let Some(existing) = entries.iter_mut().find(|e| id_of(e) == target_id) {
         if !overwrite {
             return Err(format!(
                 "duplicate id {target_id:?} already exists in {table_name}.jsonl (pass \"overwrite\": true to replace)"
             ));
         }
-        entries[pos] = item;
+        *existing = item;
         Ok("updated")
     } else {
         entries.push(item);
@@ -2283,17 +2272,17 @@ fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
                 "facts/{target}: refresh produced empty path_hashes for non-host entry"
             ));
         }
-        total_hashes += refreshed_hashes.len();
+        total_hashes = total_hashes.checked_add(refreshed_hashes.len())
+            .ok_or("refresh path hash count overflow")?;
         entry.path_hashes = refreshed_hashes;
         entry.verified_commit = verified_commit.clone();
         entry.verified_date = verified_date.clone();
     }
 
     save_facts(root, &mut entries)?;
-    if target_ids.len() == 1 {
+    if let [target] = target_ids.as_slice() {
         Ok(format!(
-            "kb: refreshed facts/{} (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n",
-            target_ids[0]
+            "kb: refreshed facts/{target} (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n"
         ))
     } else {
         Ok(format!(
@@ -2310,7 +2299,7 @@ struct CheckReport {
     facts_bytes: u64,
     dead_ends_count: usize,
     baselines_count: usize,
-    stale_facts_count: usize,
+    stale_facts_count: u64,
     errors: Vec<String>,
     stale_warnings: Vec<String>,
 }
@@ -2321,7 +2310,7 @@ impl CheckReport {
             return false;
         }
         match args.effective_max_stale() {
-            Some(max_stale) => (self.stale_facts_count as u64) <= max_stale,
+            Some(max_stale) => self.stale_facts_count <= max_stale,
             None => true,
         }
     }
@@ -2343,7 +2332,7 @@ impl CheckReport {
         for warn in &self.stale_warnings {
             push_fmt_line(&mut out, format_args!("  stale: {warn}"));
         }
-        if let Some(max_stale) = args.effective_max_stale().filter(|&max| (self.stale_facts_count as u64) > max)
+        if let Some(max_stale) = args.effective_max_stale().filter(|&max| self.stale_facts_count > max)
         {
             push_fmt_line(
                 &mut out,
@@ -2408,7 +2397,7 @@ fn run_check(args: &CheckArgs) -> CheckReport {
 
     let mut hash_cache = BTreeMap::new();
     let mut stale_warnings = Vec::new();
-    let mut stale_facts_count = 0usize;
+    let mut stale_facts_count = 0u64;
     for fact in &facts.entries {
         errors.extend(validate_fact_constraints(fact, ws_crates.as_ref()));
         let tags = fact_staleness_tags(root, fact, &mut hash_cache);
@@ -2544,7 +2533,8 @@ fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
             let removed = before_crates - fact.crates.len();
             if removed > 0 {
                 crates_cleaned_entries += 1;
-                crates_removed_count += removed;
+                crates_removed_count = crates_removed_count.checked_add(removed)
+                    .ok_or("prune removed crate count overflow")?;
             }
         }
         kept.push(fact);
@@ -2878,15 +2868,17 @@ fn selftest() {
     let facts_raw = std::fs::read_to_string(TableKind::Facts.path_under(root))
         .unwrap_or_else(|e| fail(SCRIPT, &format!("read facts.jsonl: {e}")));
     let fact_lines: Vec<&str> = facts_raw.lines().collect();
-    expect(SCRIPT, fact_lines.len() == 3, "facts.jsonl has 3 lines");
+    let [first, second, third] = fact_lines.as_slice() else {
+        fail(SCRIPT, "selftest expected three lines in facts.jsonl");
+    };
     expect(
         SCRIPT,
-        fact_lines[0].contains("\"id\":\"a-cli-entry\"")
-            && fact_lines[1].contains("\"id\":\"h-macos-apfs\"")
-            && fact_lines[2].contains("\"id\":\"z-lir-valfixup\""),
+        first.contains("\"id\":\"a-cli-entry\"")
+            && second.contains("\"id\":\"h-macos-apfs\"")
+            && third.contains("\"id\":\"z-lir-valfixup\""),
         "facts.jsonl is canonically sorted by id",
     );
-    expect(SCRIPT, fact_lines[0].starts_with("{\"crates\":"), "facts.jsonl writes sorted keys");
+    expect(SCRIPT, first.starts_with("{\"crates\":"), "facts.jsonl writes sorted keys");
 
     // Duplicate ID refused by default, overwrite works.
     expect(SCRIPT, run_add(&add_a).is_err(), "duplicate id refused when overwrite=false");
@@ -3076,8 +3068,7 @@ fn selftest() {
     let de_res = run_query(&q_de).unwrap_or_else(|e| fail(SCRIPT, &format!("query de: {e}")));
     expect(
         SCRIPT,
-        de_res.hits.len() == 1
-            && de_res.hits[0].stale.iter().any(|t| t.contains("[REVIEW: anchored file changed]")),
+        matches!(de_res.hits.as_slice(), [hit] if hit.stale.iter().any(|t| t.contains("[REVIEW: anchored file changed]"))),
         &format!("dead_end must surface [REVIEW: anchored file changed], got {:?}", de_res.hits),
     );
 
@@ -3123,7 +3114,7 @@ fn selftest() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale on: {e}")));
     expect(
         SCRIPT,
-        res_stale_on.hits.len() == 1 && (res_stale_on.hits[0].score - 25.0).abs() < 0.01,
+        matches!(res_stale_on.hits.as_slice(), [hit] if (hit.score - 25.0).abs() < 0.01),
         &format!("stale fact score must be penalized x0.25 (25.0), got {:?}", res_stale_on.hits),
     );
 

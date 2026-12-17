@@ -315,7 +315,7 @@ fn ordered(packages: &[Package], chosen: &BTreeSet<String>) -> Result<Vec<String
             out.push(name.to_owned());
             for user in users.remove(name).unwrap_or_default() {
                 let count = remaining.get_mut(user).ok_or_else(|| format!("invalid dependency count for {user}"))?;
-                *count -= 1;
+                *count = count.checked_sub(1).ok_or_else(|| format!("dependency count underflow for {user}"))?;
                 if *count == 0 {
                     remaining.remove(user);
                     free.insert(user);
@@ -461,23 +461,24 @@ fn ci_trigger(file: &str) -> Option<String> {
 
 /// Only Rust files under the root src/ can retain documentation by basename.
 fn rust_mentions(dir: &Path, basename: &str) -> Result<bool, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
-        if kind.is_dir() {
-            if rust_mentions(&path, basename)? {
-                return Ok(true);
-            }
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if text.contains(basename) {
-                return Ok(true);
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if text.contains(basename) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -590,8 +591,8 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
         let mut argv = Vec::from(["make", "-C", "tools/mblaze", "stage1-check-changes"].map(str::to_owned));
         argv.push(format!("BASE={base}"));
         argv.push(format!("ITEM_CONTEXT={context}"));
-        if dirs.len() == 1 {
-            argv.push(format!("PATH_FILTER={}", dirs.first().unwrap()));
+        if let Some(dir) = dirs.first().filter(|_| dirs.len() == 1) {
+            argv.push(format!("PATH_FILTER={dir}"));
         }
         if !args.stage1_exe.is_empty() {
             argv.push(format!("STAGE1_EXE={}", args.stage1_exe));
@@ -669,7 +670,7 @@ impl RoutePlan {
 
     fn shown(&self, base: &str) -> String {
         let found = &self.found;
-        let secs: usize = self.groups().filter_map(|g| g.iter().map(|s| s.est_secs).max()).sum();
+        let secs = self.groups().filter_map(|g| g.iter().map(|s| s.est_secs).max()).fold(0usize, usize::saturating_add);
         let steps = json::list(self.steps.iter().map(|s| json!({
             "id": s.id,
             "kind": s.kind,
@@ -698,9 +699,10 @@ impl RoutePlan {
         for group in self.groups() {
             std::thread::scope(|scope| {
                 let mut jobs = Vec::new();
+                let mut result = Ok(());
                 for step in group {
                     eprintln!("[group {}] {} starting", step.parallel_group, step.id);
-                    jobs.push(scope.spawn(move || {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
                         let argv: Vec<_> = step.argv.iter().map(String::as_str).collect();
                         let ran = run(&argv, root).map_err(|e| format!("{}: {e}", step.id))?;
                         eprint!("{}{}", ran.out(), ran.err());
@@ -709,9 +711,20 @@ impl RoutePlan {
                         }
                         eprintln!("{} passed", step.id);
                         Ok(())
-                    }));
+                    }) {
+                        Ok(job) => jobs.push((&step.id, job)),
+                        Err(error) => {
+                            result = Err(format!("starting {}: {error}", step.id));
+                            break;
+                        }
+                    }
                 }
-                jobs.into_iter().try_for_each(|job| job.join().expect("route worker panicked"))
+                // Join every job even after an error so scope cannot rethrow a later panic.
+                for (id, job) in jobs {
+                    let outcome = job.join().unwrap_or_else(|_| Err(format!("{id}: route worker panicked")));
+                    result = result.and(outcome);
+                }
+                result
             })?;
         }
         Ok(())

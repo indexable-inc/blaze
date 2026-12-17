@@ -85,11 +85,11 @@ fn is_scalar(cp: u32) -> bool {
 }
 
 /// One data line: its code points (`0041` or `0041..005A`, or a sequence `0023 FE0F`) and the
-/// fields after them, trimmed, the comment taken off.
+/// first field after them, trimmed, the comment taken off.
 struct Row {
     points: Vec<u32>,
     last: u32,
-    fields: Vec<String>,
+    field: String,
 }
 
 /// The data lines of `text` (the file at `path`).
@@ -103,27 +103,26 @@ fn rows(path: &str, text: &str) -> Result<Vec<Row>, TableError> {
         let bad = || TableError::Line { path: path.to_owned(), line: at + 1, text: line.to_owned() };
         let mut parts = data.split(';').map(str::trim);
         let points = parts.next().ok_or_else(bad)?;
-        let hex = |it: &str| u32::from_str_radix(it, 16).ok().filter(|cp| *cp < MAX);
+        let hex = |it: &str| {
+            let cp = u32::from_str_radix(it, 16).map_err(|_| bad())?;
+            if cp < MAX { Ok(cp) } else { Err(bad()) }
+        };
         let (points, last) = match points.split_once("..") {
             Some((first, last)) => {
-                let (first, last) = (hex(first).ok_or_else(bad)?, hex(last).ok_or_else(bad)?);
+                let (first, last) = (hex(first)?, hex(last)?);
                 if first > last {
                     return Err(bad());
                 }
                 (vec![first], last)
             }
             None => {
-                let seq: Option<Vec<u32>> = points.split_whitespace().map(hex).collect();
-                let seq = seq.filter(|it| !it.is_empty()).ok_or_else(bad)?;
-                let last = seq[0];
+                let seq = points.split_whitespace().map(hex).collect::<Result<Vec<_>, _>>()?;
+                let last = *seq.first().ok_or_else(bad)?;
                 (seq, last)
             }
         };
-        let fields: Vec<String> = parts.map(str::to_owned).collect();
-        if fields.first().is_none_or(|field| field.is_empty()) {
-            return Err(bad());
-        }
-        out.push(Row { points, last, fields });
+        let field = parts.next().filter(|field| !field.is_empty()).ok_or_else(bad)?;
+        out.push(Row { points, last, field: field.to_owned() });
     }
     if out.is_empty() {
         return Err(TableError::Read { path: path.to_owned(), why: "no data rows".to_owned() });
@@ -149,9 +148,9 @@ impl Ucd<'_> {
             let head: String = text.lines().take(12).collect::<Vec<_>>().join("\n");
             let (major, minor) = (self.major_minor.0, self.major_minor.1);
             let named = [format!("-{}.txt", self.version), format!("Version {major}.{minor}"), format!("Version: {major}.{minor}")];
-            if !named.iter().any(|it| head.match_indices(it.as_str()).any(|(at, _)| {
-                !head[at + it.len()..].starts_with(|c: char| c.is_ascii_digit())
-            })) {
+            if !named.iter().any(|it| {
+                head.split(it.as_str()).skip(1).any(|tail| !tail.starts_with(|c: char| c.is_ascii_digit()))
+            }) {
                 let first = text.lines().next().unwrap_or("").to_owned();
                 return Err(TableError::OtherVersion { path: shown, first });
             }
@@ -164,11 +163,10 @@ impl Ucd<'_> {
         let text = self.text(name)?;
         let mut out: BTreeMap<String, Points> = BTreeMap::new();
         for row in rows(name, &text)? {
-            if row.points.len() != 1 {
+            let [first] = row.points.as_slice() else {
                 return Err(TableError::Read { path: name.to_owned(), why: format!("unexpected sequence {:?}", row.points) });
-            }
-            let value = &row.fields[0];
-            out.entry(value.clone()).or_default().add(row.points[0], row.last);
+            };
+            out.entry(row.field).or_default().add(*first, row.last);
         }
         Ok(Properties { path: name.to_owned(), values: out })
     }
@@ -265,11 +263,14 @@ impl Emit {
 /// The version as `(major, minor, update)`.
 fn version_of(given: &str) -> Result<(u8, u8, u8), TableError> {
     let bad = || TableError::Version { given: given.to_owned() };
-    let parts: Option<Vec<u8>> = given.split('.').map(|it| it.parse().ok()).collect();
-    match parts.ok_or_else(bad)?.as_slice() {
-        [a, b, c] => Ok((*a, *b, *c)),
-        _ => Err(bad()),
+    let mut parts = given.split('.');
+    let major = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let minor = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let update = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    if parts.next().is_some() {
+        return Err(bad());
     }
+    Ok((major, minor, update))
 }
 
 /// The tables' text from the UCD at `dir` of `version`.
@@ -289,8 +290,8 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     let (mut emoji_style, mut text_style) = (Points::default(), Points::default());
     for row in rows(name, &ucd.text(name)?)? {
         match row.points.as_slice() {
-            [base, 0xfe0f] if is_scalar(*base) && row.fields[0] == "emoji style" => emoji_style.add(*base, *base),
-            [base, 0xfe0e] if is_scalar(*base) && row.fields[0] == "text style" => text_style.add(*base, *base),
+            [base, 0xfe0f] if is_scalar(*base) && row.field == "emoji style" => emoji_style.add(*base, *base),
+            [base, 0xfe0e] if is_scalar(*base) && row.field == "text style" => text_style.add(*base, *base),
             _ => return Err(TableError::Read { path: name.to_owned(), why: format!("invalid variation sequence {:?}", row.points) }),
         }
     }
@@ -311,9 +312,11 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
         let cp = u32::from_str_radix(code, 16).map_err(|_| bad())?;
         *class.get_mut(cp as usize).ok_or_else(bad)? = ccc.parse().map_err(|_| bad())?;
         if !decomposition.is_empty() && !decomposition.starts_with('<') {
-            let parts: Option<Vec<u32>> = decomposition.split_whitespace().map(|it| u32::from_str_radix(it, 16).ok()).collect();
-            let parts = parts.filter(|seq| !seq.is_empty() && seq.iter().all(|it| is_scalar(*it))).ok_or_else(bad)?;
-            if !is_scalar(cp) || canonical.insert(cp, parts).is_some() {
+            let parts = decomposition.split_whitespace()
+                .map(|it| u32::from_str_radix(it, 16))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| bad())?;
+            if !is_scalar(cp) || parts.is_empty() || !parts.iter().all(|it| is_scalar(*it)) || canonical.insert(cp, parts).is_some() {
                 return Err(bad());
             }
         }
@@ -486,10 +489,10 @@ fn selftest() {
     let incomplete = Properties { path: "t".to_owned(), values: BTreeMap::new() };
     check(incomplete.require("XID_Start").is_err(), "a missing property is refused");
     let read = rows("t", text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    check(read.len() == 3, "three data lines");
-    check(read[0].points == [0x41] && read[0].last == 0x5a && read[0].fields == ["XID_Start"], "a range");
-    check(read[1].points == [0xaa] && read[1].last == 0xaa, "one code point");
-    check(read[2].points == [0x23, 0xfe0f], "a sequence");
+    let [range, single, sequence] = read.as_slice() else { fail(SCRIPT, "selftest: three data lines") };
+    check(range.points == [0x41] && range.last == 0x5a && range.field == "XID_Start", "a range");
+    check(single.points == [0xaa] && single.last == 0xaa, "one code point");
+    check(sequence.points == [0x23, 0xfe0f], "a sequence");
     check(matches!(rows("t", "zz ; X\n"), Err(TableError::Line { line: 1, .. })), "a bad line is refused naming it");
     check(set_ranges(|cp| (0x41..=0x43).contains(&cp) || cp == 0x45) == [(0x41, 0x43), (0x45, 0x45)], "ranges join");
     check(set_ranges(|cp| (0xd7fe..=0xe001).contains(&cp)) == [(0xd7fe, 0xe001)], "a range runs over the surrogates");

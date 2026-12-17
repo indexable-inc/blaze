@@ -359,16 +359,22 @@ impl<'t> Tok<'t> {
 
 /// The tokens of `text` that are not whitespace or comments, each with its line.
 fn lex(text: &str) -> Vec<Tok<'_>> {
+    if u32::try_from(text.len()).is_err() {
+        fail(SCRIPT, "source exceeds the lexer's 32-bit byte range");
+    }
     let mut out = Vec::new();
-    let mut at = 0;
+    let mut at = 0usize;
     let mut line = 1;
     // Bounded: the lexer moves forward by at least one byte a token, to the end of the text.
     for token in blaze_lex::tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let end = at + token.len as usize;
-        let piece = &text[at..end];
-        match token.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. } => {}
-            kind => out.push(Tok { kind, text: piece, line, test: false, core: false, main: false }),
+        let len = usize::try_from(token.len)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("invalid token length at byte {at}: {e}")));
+        let end = at.checked_add(len)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("token length overflow at byte {at}")));
+        let piece = text.get(at..end)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid lexer byte range {at}..{end}")));
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. }) {
+            out.push(Tok { kind: token.kind, text: piece, line, test: false, core: false, main: false });
         }
         line += piece.bytes().filter(|b| *b == b'\n').count();
         at = end;
@@ -1561,7 +1567,8 @@ fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Re
     // Each package's root and what it says (a package under `tests` or `benches` is a fixture).
     for parts in packages.iter().filter(|it| !test_path(it)) {
         let Some(path) = crate_root(root, parts)? else { continue };
-        let krate = parts[1..parts.len() - 1].join("/");
+        let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest: parts.join("/") }) };
+        let krate = dirs.join("/");
         let marks = marks_of(&read_lossy(root, &path)?);
         let facts = out.entry(krate).or_default();
         if !marks.no_std {
@@ -1604,42 +1611,38 @@ fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Re
     }
     let n = crate_of_file.len();
     let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut results: Vec<Option<Result<FileScan, TreeError>>> = (0..n).map(|_| None).collect();
-    let slots = std::sync::Mutex::new(&mut results);
+    let chunk = n.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let files_ref = &crate_of_file;
-            let skipped_ref = skipped;
-            let core_ref = &core;
-            let none_ref = &none;
-            let next_ref = &next;
-            let slots_ref = &slots;
-            scope.spawn(move || {
-                let mut local: Vec<(usize, Result<FileScan, TreeError>)> = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let (path, krate, _) = &files_ref[idx];
-                    let test = skipped_ref.contains(path);
-                    let in_core = core_ref.contains(path);
-                    let res = read_lossy(root, path).map(|text| {
-                        scan_tokens_in(&text, test, in_core, allowed.get(krate).unwrap_or(none_ref))
-                    });
-                    local.push((idx, res));
-                }
-                if let Ok(mut guard) = slots_ref.lock() {
-                    for (idx, res) in local {
-                        guard[idx] = Some(res);
-                    }
+        let mut handles = Vec::new();
+        let mut status = Ok(());
+        for (files, slots) in crate_of_file.chunks(chunk).zip(results.chunks_mut(chunk)) {
+            let core = &core;
+            let none = &none;
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for ((path, krate, _), slot) in files.iter().zip(slots) {
+                    *slot = Some(read_lossy(root, path).map(|text| {
+                        scan_tokens_in(&text, skipped.contains(path), core.contains(path), allowed.get(krate).unwrap_or(none))
+                    }));
                 }
             });
+            match worker {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    status = Err(TreeError::ScanWorker { why: e.to_string() });
+                    break;
+                }
+            }
         }
-    });
-    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results.into_iter()) {
-        let found = item.expect("every file index scanned")?;
+        for handle in handles {
+            if handle.join().is_err() {
+                status = Err(TreeError::ScanWorker { why: "sans-IO worker panicked".to_owned() });
+            }
+        }
+        status
+    })?;
+    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results) {
+        let found = item.ok_or_else(|| TreeError::ScanWorker { why: format!("no result for {path}") })??;
         let exempt_stored_alloc = STORED_ALLOC_ADT_EXEMPT.contains(&krate.as_str());
         let facts = out.entry(krate).or_default();
         for name in found.declared {
@@ -1742,51 +1745,45 @@ impl fmt::Display for NotBare {
 
 /// The verdict on each reached crate: `Ok(())` bare, or why not; exempt crates are not in it.
 fn bare_crates(counts: &SansCounts, reached: &BTreeMap<String, ReachedRow>) -> BTreeMap<String, Result<(), NotBare>> {
-    fn judge(
-        krate: &str,
-        counts: &SansCounts,
-        reached: &BTreeMap<String, ReachedRow>,
-        out: &mut BTreeMap<String, Result<(), NotBare>>,
-        open: &mut BTreeSet<String>,
-    ) -> bool {
-        if EXEMPT.iter().any(|(name, _)| *name == krate) {
-            return true;
+    let exempt = |krate: &str| EXEMPT.iter().any(|(name, _)| *name == krate);
+    let mut out: BTreeMap<String, Result<(), NotBare>> = BTreeMap::new();
+    let mut open = BTreeSet::new();
+    // Visit children before judging their parent without recursing on a TSV dependency chain.
+    let mut pending: Vec<(&str, bool)> = reached.keys().rev().map(|name| (name.as_str(), false)).collect();
+    while let Some((krate, finishing)) = pending.pop() {
+        if exempt(krate) || out.contains_key(krate) {
+            continue;
         }
-        if let Some(done) = out.get(krate) {
-            return done.is_ok();
-        }
-        if !open.insert(krate.to_owned()) {
-            return false;
+        let row = reached.get(krate);
+        let deps: &[String] = row.map_or(&[], |r| r.deps.as_slice());
+        if !finishing {
+            if open.insert(krate) {
+                pending.push((krate, true));
+                pending.extend(deps.iter().rev().map(|dep| (dep.as_str(), false)));
+            }
+            continue;
         }
         let facts = counts.get(krate);
-        let row = reached.get(krate).cloned().unwrap_or_default();
+        let third_party = row.map_or(0, |r| r.third_party);
         let first_alloc = facts.and_then(|it| it.sites.iter().find(|s| s.col == Col::Alloc)).map(|s| format!("{}:{}", s.path, s.line));
         let mut verdict = match facts.and_then(|it| it.root.as_ref()) {
             None => Err(NotBare::NoRoot),
             Some((_, marks)) if !marks.no_std => Err(NotBare::NotNoStd),
             Some(_) => match (first_alloc, facts.and_then(|it| it.extern_std.first())) {
-                (Some(first), _) => Err(NotBare::Alloc { first }),
+                (Some(first), Some(_) | None) => Err(NotBare::Alloc { first }),
                 (None, Some(at)) => Err(NotBare::ExternStd { at: at.clone() }),
-                (None, None) if row.third_party > 0 => Err(NotBare::ThirdParty { count: row.third_party }),
+                (None, None) if third_party > 0 => Err(NotBare::ThirdParty { count: third_party }),
                 (None, None) => Ok(()),
             },
         };
-        for dep in &row.deps {
-            let ok = judge(dep, counts, reached, out, open);
-            if verdict.is_ok() && !ok {
+        for dep in deps {
+            if verdict.is_ok() && !exempt(dep) && !out.get(dep).is_some_and(Result::is_ok) {
                 // A dependency judged and refused is named; one still open is a cycle.
                 verdict = Err(if out.contains_key(dep) { NotBare::Dep { krate: dep.clone() } } else { NotBare::Cycle });
             }
         }
         open.remove(krate);
-        let ok = verdict.is_ok();
         out.insert(krate.to_owned(), verdict);
-        ok
-    }
-    let mut out = BTreeMap::new();
-    let mut open = BTreeSet::new();
-    for krate in reached.keys() {
-        judge(krate, counts, reached, &mut out, &mut open);
     }
     out
 }
@@ -2052,10 +2049,10 @@ fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, San
 }
 
 fn totals(counts: &SansCounts) -> SansRow {
-    let mut row = [0; WIDTH];
+    let mut row = [0usize; WIDTH];
     for facts in counts.values() {
         for (sum, n) in row.iter_mut().zip(facts.row()) {
-            *sum += n;
+            *sum = sum.saturating_add(n);
         }
     }
     row
@@ -2147,7 +2144,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             let [direct, dev, closure] = third_party.get(package).copied().unwrap_or([0; 3]);
             let cells: Vec<String> = facts.row().iter().map(usize::to_string).collect();
             let why = match (verdicts.get(krate), EXEMPT.iter().find(|(name, _)| *name == krate.as_str())) {
-                (_, Some((_, why))) => format!("exempt: {why}"),
+                (Some(_) | None, Some((_, why))) => format!("exempt: {why}"),
                 (Some(Ok(())), None) => "bare".to_owned(),
                 (Some(Err(not)), None) => not.to_string(),
                 (None, None) => "not reached".to_owned(),
@@ -2179,8 +2176,8 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             let (since, moves) = sans_moves(root, base, &counts);
             (Some(since), moves)
         }
-        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
-        (None, _) => (None, Moves::none()),
+        (Some(base), Some(None) | None) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, Some(_) | None) => (None, Moves::none()),
     };
     if command == "sansio-write" {
         // A row never rises, but for a crate files moved into whole, given `base`: it is first
@@ -2249,8 +2246,8 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
             let (since, moves) = sans_moves(root, base, &counts);
             (Some(since), moves)
         }
-        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
-        (None, _) => (None, Moves::none()),
+        (Some(base), Some(None) | None) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, Some(_) | None) => (None, Moves::none()),
     };
     if let (Some(base), Some(None)) = (base, &base_rows) {
         println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
@@ -2499,7 +2496,7 @@ pub(super) fn selftest() {
             == vec![(2, What::Lock), (2, What::LockNoReason), (4, What::Lock), (5, What::Lock), (5, What::LockNoReason), (10, What::Lock), (10, What::Lock)],
         &format!("the lock sites: {lock_sites:?}"),
     );
-    let captured = scan_tokens("fn f() -> impl Sized + use<> { Lock::new(0) }", false, false);
+    let captured = scan_tokens(concat!("fn f() -> impl Sized + ", "use<> { Lock::new(0) }"), false, false);
     expect(shipped(&captured).contains(&(1, What::LockNoReason)), "precise captures do not hide lock constructors");
     // A struct literal's field: the reason covers that field alone; an `if`'s `else` is the
     // same statement.

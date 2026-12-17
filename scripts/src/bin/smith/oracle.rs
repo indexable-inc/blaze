@@ -190,15 +190,13 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
 
     // 3. Differential mode status divergence (e.g., JIT passed while AOT or compile-all failed).
     let any_ok = outcomes.iter().any(|o| o.status == 0);
-    let any_err = outcomes.iter().any(|o| o.status != 0);
-    if any_ok && any_err {
+    let first_failure = outcomes.iter().find(|o| o.status != 0);
+    if let (true, Some(failed)) = (any_ok, first_failure) {
         let mut detail = String::from("MODE_DIVERGENCE:");
         for out in outcomes {
             drop(write!(detail, " {}={}", out.mode.as_str(), out.status));
         }
-        if let Some(failed) = outcomes.iter().find(|o| o.status != 0) {
-            drop(write!(detail, "\n{}", failed.stderr));
-        }
+        drop(write!(detail, "\n{}", failed.stderr));
         let kind = SmithFailKind::ModeStatusDivergence;
         let cluster_id = failure_cluster_id(kind.tag(), &detail);
         let signature = normalize_failure_signature(kind.tag(), &detail);
@@ -212,8 +210,7 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
     }
 
     // 4. All modes failed -> classify as compile error vs runtime crash.
-    if any_err {
-        let first = &outcomes[0];
+    if let Some(first) = first_failure {
         let combined = format!("{}\n{}", first.stderr, first.stdout);
         let kind = if combined.contains("error[")
             || combined.contains("error:")
@@ -235,11 +232,9 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
     }
 
     // 5. All modes exited 0 -> compare `BLAZESMITH_CHECKSUM` + `DROPS` across all execution modes!
-    let digests: Vec<(RunMode, RuntimeDigest)> =
-        outcomes.iter().filter_map(|o| o.digest.map(|d| (o.mode, d))).collect();
-    if digests.len() >= 2 {
-        let (base_mode, base_digest) = digests[0];
-        for &(other_mode, other_digest) in &digests[1..] {
+    let mut digests = outcomes.iter().filter_map(|o| o.digest.map(|d| (o.mode, d)));
+    if let Some((base_mode, base_digest)) = digests.next() {
+        for (other_mode, other_digest) in digests {
             if other_digest != base_digest {
                 // Keep line 1 free of volatile hex/drop values so Stage-1/Stage-2 shrinking and
                 // signature clustering preserve the exact same `cluster_id` as unrelated code drops.
@@ -515,7 +510,7 @@ impl ShrinkOracle for DifferentialShrinkOracle<'_> {
         let verdict = evaluate_source(
             src, self.pkg_name, self.cfg, self.env, src.contains("BLAZESMITH_CHECKSUM="),
         );
-        let wall_ms = verdict.outcomes.iter().map(|o| o.wall_ms).sum();
+        let wall_ms = verdict.outcomes.iter().map(|o| o.wall_ms).fold(0u64, u64::saturating_add);
         OracleVerdict {
             reproduced: verdict.kind.is_failure(),
             cluster_id: verdict.cluster_id,
@@ -563,9 +558,17 @@ pub(crate) fn run_fuzz_campaign(
     alloc: Alloc<'_>,
 ) -> Result<FuzzCampaignReport, String> {
     let env = inherited_blaze_env();
-    let seeds: Vec<u64> =
-        (0..count).map(|i| start_seed.wrapping_add(u64::try_from(i).unwrap_or(0))).collect();
-    let mut results: Vec<FuzzSeedResult> = Vec::with_capacity(count);
+    // fan_out also allocates an ordered result slot for each seed.
+    std::alloc::Layout::array::<Option<FuzzSeedResult>>(count)
+        .map_err(|e| format!("invalid --count {count} for ordered fuzz results: {e}"))?;
+    let mut results: Vec<FuzzSeedResult> = Vec::new();
+    results.try_reserve_exact(count)
+        .map_err(|e| format!("reserve {count} fuzz results: {e}"))?;
+    let mut seeds: Vec<u64> = Vec::new();
+    seeds.try_reserve_exact(count)
+        .map_err(|e| format!("reserve {count} seeds: {e}"))?;
+    let seed_count = u64::try_from(count).map_err(|e| format!("invalid --count {count}: {e}"))?;
+    seeds.extend((0..seed_count).map(|i| start_seed.wrapping_add(i)));
 
     fan_out(
         jobs.max(1),
@@ -695,7 +698,7 @@ pub(crate) fn run_slice_batch(
 ) -> SliceBatchReport {
     let env = inherited_blaze_env();
     let indexed: Vec<(usize, &ExtractedSlice)> = slices.iter().enumerate().collect();
-    let mut outcomes: Vec<(usize, DiffVerdict)> = Vec::with_capacity(slices.len());
+    let mut outcomes = Vec::with_capacity(slices.len());
 
     fan_out(
         jobs.max(1),
@@ -703,7 +706,7 @@ pub(crate) fn run_slice_batch(
         |&(idx, slice)| {
             let pkg = format!("slice_{idx}");
             let verdict = evaluate_source(&slice.source, &pkg, oracle_cfg, &env, false);
-            (idx, verdict)
+            (slice, verdict)
         },
         |res| outcomes.push(res),
     );
@@ -711,10 +714,9 @@ pub(crate) fn run_slice_batch(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut clusterer = FailureClusterer::new();
-    for (idx, verdict) in outcomes {
+    for (slice, verdict) in outcomes {
         if verdict.kind.is_failure() {
             failed += 1;
-            let slice = &slices[idx];
             let label = format!("{}::{}", slice.source_file, slice.target_fn);
             clusterer.record(verdict.kind.tag(), &verdict.detail, &label, &slice.source);
         } else {

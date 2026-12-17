@@ -83,11 +83,7 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
             v.reverse();
             return Ok(());
         }
-        let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
-        // SAFETY: the scratch has room for `v.len()` keys and is its own allocation; a
-        // `RadixKey`'s `byte` is pure (its first promise).
-        unsafe { radix::lsd_bytes(v, scratch.ptr(), T::BYTES, T::byte) };
-        Ok(())
+        kernels::lsd(alloc, v)
     }
 }
 
@@ -133,21 +129,29 @@ pub mod kernels {
     use crate::key::RadixKey;
     use crate::radix::{self, image};
 
-    /// The insertion sort on the images (keys of at most 8 bytes).
+    /// Insertion sort on the images, comparing wider keys in full.
     pub fn insertion<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        radix::insertion(v, image::<T, u64>);
+        if const { T::BYTES <= 8 } {
+            radix::insertion(v, image::<T, u64>);
+        } else {
+            super::merge::insertion(v, &mut |a, b| a.cmp_image(b).is_lt());
+        }
     }
 
-    /// core's unstable sort on the images (keys of at most 8 bytes).
+    /// core's unstable sort on the images.
     pub fn core_on_images<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        v.sort_unstable_by_key(image::<T, u64>);
+        if const { T::BYTES <= 8 } {
+            v.sort_unstable_by_key(image::<T, u64>);
+        } else {
+            v.sort_unstable_by(T::cmp_image);
+        }
     }
 
-    /// The in-place radix sort at any length (keys of at most 8 bytes).
+    /// In-place radix sort for keys up to 8 bytes, comparison sort for wider keys.
     pub fn msd<T: RadixKey>(v: &mut [T]) {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
+        if const { T::BYTES > 8 } {
+            return core_on_images(v);
+        }
         if v.len() < 2 {
             return;
         }
@@ -155,14 +159,17 @@ pub mod kernels {
         radix::msd::<T, u64, 8>(v, digits.as_slice(), image::<T, u64>);
     }
 
-    /// The radix sort through scratch at any length (keys of at most 8 bytes).
+    /// The radix sort through scratch at any length.
     pub fn lsd<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
-        assert!(T::BYTES <= 8, "blaze_sort::kernels: a key wider than a word");
-        let digits = radix::varying(v, image::<T, u64>);
         let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
-        // SAFETY: room for `v.len()` keys in an allocation of its own; a `RadixKey`'s image
-        // is pure.
-        unsafe { radix::lsd(v, scratch.ptr(), digits.as_slice(), image::<T, u64>) };
+        if const { T::BYTES <= 8 } {
+            let digits = radix::varying(v, image::<T, u64>);
+            // SAFETY: disjoint scratch for every key and a pure image.
+            unsafe { radix::lsd(v, scratch.ptr(), digits.as_slice(), image::<T, u64>) };
+        } else {
+            // SAFETY: the same scratch guarantee and pure image bytes.
+            unsafe { radix::lsd_bytes(v, scratch.ptr(), T::BYTES, T::byte) };
+        }
         Ok(())
     }
 }
@@ -177,6 +184,8 @@ trait Index: Copy {
 impl Index for u32 {
     #[inline(always)]
     fn of(at: usize) -> u32 {
+        // sort_by_key_in selects this impl only after converting v.len()
+        // to u32, and fill_pairs enumerates indices strictly below it.
         at as u32
     }
     #[inline(always)]

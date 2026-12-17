@@ -138,9 +138,12 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
 impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Sorted by id, so that what is printed does not depend on the table's layout: the
-        // order is made in the map's own allocator, and a refusal is the print's error.
+        // order is made in the map's own allocator. Only the writer may return fmt::Error.
         let mut held: Vec<(&ContentId, &V), &A> =
-            Vec::try_with_capacity_in(self.held.len(), self.held.allocator()).map_err(|_| fmt::Error)?;
+            match Vec::try_with_capacity_in(self.held.len(), self.held.allocator()) {
+                Ok(held) => held,
+                Err(error) => return write!(f, "ContentMap({} entries, sort allocation failed: {error:?})", self.len()),
+            };
         for it in self.held.iter() {
             held.push(it);
         }

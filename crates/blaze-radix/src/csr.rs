@@ -4,8 +4,7 @@
 //! The pairs are walked twice and never stored: once to count each row (prefix-summed into
 //! `starts`), once to place each item at its row's cursor. Nothing is initialised before it is
 //! placed, and a rebuild in a [`Csr`] and a cursor buffer that have the room allocates nothing.
-//! A second walk that yields other rows than the first stops with a panic, never leaving an
-//! item unplaced.
+//! If the second walk changes the row counts, discard the partial result.
 //!
 //! Cost: two reads of each pair, one write of each item and two of each row's counter; it is
 //! the radix sort's single pass with the digit as wide as the rows.
@@ -55,8 +54,8 @@ impl<T, A: Allocator + Clone> Csr<T, A> {
 impl<T, A: Allocator + Clone> Csr<T, A> {
     /// The lists of `rows` rows from `(row, item)` pairs, each row's items in the order of their
     /// pairs, both columns in `alloc` and the walk's cursors in `scratch` (a query's frame,
-    /// say). Allocates the two columns exactly. A row at or past `rows`, or more than
-    /// `u32::MAX` pairs, is a bug and panics.
+    /// say). Allocates the two columns exactly. Invalid rows, unrepresentable counts,
+    /// allocation failure or inconsistent walks panic.
     pub fn build_in<I, S>(rows: usize, pairs: I, alloc: A, scratch: S) -> Csr<T, A>
     where
         I: IntoIterator<Item = (u32, T)>,
@@ -64,14 +63,14 @@ impl<T, A: Allocator + Clone> Csr<T, A> {
         S: Allocator,
     {
         let mut csr = Csr::new_in(alloc);
-        csr.rebuild(rows, pairs, &mut Vec::with_capacity_in(rows, scratch));
+        csr.rebuild(rows, pairs, &mut Vec::new_in(scratch));
         csr
     }
 }
 
 impl<T, A: Allocator> Csr<T, A> {
     /// [`Csr::build_in`] in place, its columns and `cursors` (left unspecified, in any allocator)
-    /// reused: no allocation once they have the room.
+    /// reused: no allocation once they have the room. See [`group_into`] for failure behavior.
     pub fn rebuild<I, B>(&mut self, rows: usize, pairs: I, cursors: &mut Vec<u32, B>)
     where
         I: IntoIterator<Item = (u32, T)>,
@@ -81,17 +80,17 @@ impl<T, A: Allocator> Csr<T, A> {
         group_into(rows, pairs, &mut self.starts, &mut self.items, cursors);
     }
 
-    /// From columns of the form [`Csr::into_parts`] gives; panics when they are not one.
+    /// From columns of the form [`Csr::into_parts`] gives. Panics on invalid columns.
     pub fn from_parts(starts: Vec<u32, A>, items: Vec<T, A>) -> Csr<T, A> {
-        let ends = starts.last().map_or(0, |&it| it as usize);
-        assert!(
-            starts.first().is_none_or(|&it| it == 0)
-                && starts.windows(2).all(|it| it[0] <= it[1])
-                && ends == items.len(),
-            "CSR starts that are not a prefix sum over {} items",
-            items.len()
-        );
-        Csr { starts, items }
+        let csr = Csr { starts, items };
+        let end = csr.starts.last().copied().unwrap_or(0);
+        if csr.starts.first().is_some_and(|&it| it != 0)
+            || !csr.starts.is_sorted()
+            || usize::try_from(end) != Ok(csr.items.len())
+        {
+            panic!("CSR starts that are not a prefix sum over {} items", csr.items.len());
+        }
+        csr
     }
 
     pub fn rows(&self) -> usize {
@@ -122,23 +121,30 @@ impl<T, A: Allocator> Csr<T, A> {
         &mut self.items
     }
 
-    /// Row `row`'s items; panics past the rows.
+    /// Row `row`'s items, panics past the rows.
     #[inline]
     pub fn row(&self, row: usize) -> &[T] {
-        &self.items[self.starts[row] as usize..self.starts[row + 1] as usize]
+        &self.items[self.range(row)]
     }
 
     /// Row `row`'s items, `None` past the rows.
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        let (&start, &end) = (self.starts.get(row)?, self.starts.get(row + 1)?);
-        Some(&self.items[start as usize..end as usize])
+        self.items.get(self.row_range(row)?)
     }
 
-    /// Where row `row`'s items are in [`Csr::items`].
+    /// Where row `row`'s items are in [`Csr::items`], panicking past the rows.
     #[inline]
     pub fn range(&self, row: usize) -> core::ops::Range<usize> {
-        self.starts[row] as usize..self.starts[row + 1] as usize
+        let Some(range) = self.row_range(row) else { panic!("invalid CSR row {row}") };
+        range
+    }
+
+    #[inline]
+    fn row_range(&self, row: usize) -> Option<core::ops::Range<usize>> {
+        let [start, end, ..] = self.starts.get(row..)? else { return None };
+        // Monotone boundaries end at items.len(), so both fit usize.
+        Some(*start as usize..*end as usize)
     }
 
     /// The starts and the items, as [`Csr::from_parts`] takes them back.
@@ -248,7 +254,8 @@ fn targets(nodes: usize) -> impl Iterator<Item = u32> + Clone {
 
 /// The counting sort under [`Csr::rebuild`], into bare columns: `starts` gets `rows + 1`
 /// entries, `items` the items in row order, `cursors` is scratch; each in any allocator (a
-/// query's frame, say).
+/// query's frame, say). Invalid rows, count overflow or allocation failure leave the
+/// previous columns intact and panic. An inconsistent second walk clears both columns and panics.
 pub fn group_into<T, I, S, V, B>(
     rows: usize,
     pairs: I,
@@ -262,22 +269,28 @@ pub fn group_into<T, I, S, V, B>(
     I: IntoIterator<Item = (u32, T)>,
     I::IntoIter: Clone,
 {
-    let boundaries = rows.checked_add(1).expect("CSR row count overflow");
+    let Some(boundaries) = rows.checked_add(1) else { panic!("CSR row count overflow") };
     let pairs = pairs.into_iter();
     cursors.clear();
+    starts.reserve_exact(boundaries.saturating_sub(starts.len()));
     cursors.reserve_exact(rows);
     cursors.resize(rows, 0);
     let mut total = 0u32;
     for (row, _) in pairs.clone() {
-        assert!((row as usize) < rows, "a CSR pair's row {row} is not below its {rows} rows");
-        total = total.checked_add(1).expect("a CSR can hold at most 2^32 - 1 items");
-        cursors[row as usize] += 1;
+        let Ok(at) = usize::try_from(row) else { panic!("CSR row {row} exceeds usize") };
+        let Some(count) = cursors.get_mut(at) else {
+            panic!("a CSR pair's row {row} is not below its {rows} rows");
+        };
+        let Some(next) = total.checked_add(1) else {
+            panic!("a CSR can hold at most 2^32 - 1 items");
+        };
+        total = next;
+        *count += 1;
     }
-    let total = total as usize;
+    let Ok(total) = usize::try_from(total) else { panic!("CSR item count exceeds usize") };
+    items.reserve_exact(total.saturating_sub(items.len()));
     starts.clear();
     items.clear();
-    starts.reserve_exact(boundaries);
-    items.reserve_exact(total);
     let mut offset = 0u32;
     for count in cursors.iter_mut() {
         starts.push(offset);
@@ -289,13 +302,14 @@ pub fn group_into<T, I, S, V, B>(
     let room = &mut pending.items.spare_capacity_mut()[..total];
     let mut placed = 0usize;
     for (row, item) in pairs {
-        let row = row as usize;
-        let at = pending.cursors[row];
+        let Ok(row) = usize::try_from(row) else { changed() };
+        let Some(cursor) = pending.cursors.get_mut(row) else { changed() };
+        let at = *cursor;
         if at >= pending.starts[row + 1] {
             changed();
         }
         room[at as usize].write(item);
-        pending.cursors[row] = at + 1;
+        *cursor = at + 1;
         placed += 1;
     }
     if placed != total {
@@ -319,15 +333,17 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
     fn drop(&mut self) {
         if core::mem::needs_drop::<T>() {
             let room = self.items.spare_capacity_mut();
-            for (&start, &end) in self.starts.iter().zip(self.cursors.iter()) {
+            // Drain before dropping values so even a panicking destructor leaves no rows.
+            for (start, &end) in self.starts.drain(..).zip(self.cursors.iter()) {
                 for slot in &mut room[start as usize..end as usize] {
                     // SAFETY: each cursor advances only after a write. Row ranges are disjoint
                     // and the vector's length is still zero, so this is the only drop.
                     unsafe { slot.assume_init_drop() };
                 }
             }
+        } else {
+            self.starts.clear();
         }
-        self.starts.clear();
     }
 }
 

@@ -2,6 +2,7 @@
 
 use core::{alloc::Allocator, marker::PhantomData, mem::size_of};
 
+use blaze_int::idx;
 use blaze_own::Vec;
 
 /// An allocator-backed bundle with one position per payload column.
@@ -47,15 +48,16 @@ impl<const N: usize> Shape<N> {
 
     /// Declare one immediate child during the scalar pass.
     pub fn add_child(&mut self) {
-        self.children = self.children.checked_add(1).expect("variant exceeds u32 children");
+        assert!(self.children < u32::MAX, "variant exceeds u32 children");
+        self.children += 1;
     }
 }
 
 #[derive(Clone, Copy)]
-struct Skip<T, const N: usize> {
+struct Skip<T, const N: usize, S = T> {
     nodes: T,
     branches: T,
-    scalars: [T; N],
+    scalars: [S; N],
 }
 
 /// A preorder tree with separate typed payload buffers and no per-node allocation.
@@ -63,7 +65,7 @@ pub struct FactoredTree<E, C, A: Allocator, const N: usize> {
     tags: Vec<u8, A>,
     skips: Vec<Skip<u16, N>, A>,
     // Sorted by branch index. Only spans exceeding the compact record use this.
-    wide_skips: Vec<(usize, Skip<u32, N>), A>,
+    wide_skips: Vec<(usize, Skip<usize, N, u32>), A>,
     columns: C,
     positions: [u32; N],
     branch_scalars: [u32; N],
@@ -95,7 +97,8 @@ fn encode<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize>(
     tree: &mut FactoredTree<E, C, A, N>,
 ) {
     inline for arm in value {
-        let tag = u8::try_from(arm.index).expect("factored trees support at most 256 variants");
+        // Construction checks the variant count before the first append.
+        let Ok(tag) = u8::try_from(arm.index) else { return };
         let payload = arm.payload;
         let node = tree.tags.len();
         let branch = tree.skips.len();
@@ -108,7 +111,7 @@ fn encode<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize>(
         tree.shapes[usize::from(tag)] = shape;
         if shape.children != 0 {
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
-                *total += count;
+                *total = total.saturating_add(count);
             }
             tree.reserve_skip();
             inline for field in payload {
@@ -116,11 +119,11 @@ fn encode<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize>(
             }
             let mut deltas = tree.positions;
             for (delta, start) in deltas.iter_mut().zip(positions) {
-                *delta -= start;
+                *delta = delta.saturating_sub(start);
             }
             tree.finish_skip(branch, Skip {
-                nodes: u32::try_from(tree.tags.len() - node).expect("subtree exceeds u32 nodes"),
-                branches: u32::try_from(tree.skips.len() - branch).expect("subtree exceeds u32 branches"),
+                nodes: tree.tags.len().saturating_sub(node),
+                branches: tree.skips.len().saturating_sub(branch),
                 scalars: deltas,
             });
         }
@@ -152,17 +155,20 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         self.skips.push(Skip { nodes: 0, branches: 0, scalars: [0; N] });
     }
 
-    fn finish_skip(&mut self, branch: usize, skip: Skip<u32, N>) {
-        let limit = u32::from(u16::MAX);
-        if skip.nodes <= limit && skip.scalars.iter().all(|&count| count <= limit) {
-            self.skips[branch] = Skip {
-                nodes: u16::try_from(skip.nodes).unwrap(),
-                branches: u16::try_from(skip.branches).unwrap(),
-                scalars: skip.scalars.map(|count| u16::try_from(count).unwrap()),
-            };
-        } else {
-            // A zero node span marks a wide record.
-            self.wide_skips.push((branch, skip));
+    fn finish_skip(&mut self, branch: usize, skip: Skip<usize, N, u32>) {
+        let narrow = || {
+            let nodes = u16::try_from(skip.nodes)?;
+            let branches = u16::try_from(skip.branches)?;
+            let mut scalars = [0; N];
+            for (dst, count) in scalars.iter_mut().zip(skip.scalars) {
+                *dst = u16::try_from(count)?;
+            }
+            Ok::<_, core::num::TryFromIntError>(Skip { nodes, branches, scalars })
+        };
+        // reserve_skip allocated this slot before any children were appended.
+        match narrow() {
+            Ok(record) => self.skips[branch] = record,
+            Err(_) => self.wide_skips.push((branch, skip)),
         }
     }
 
@@ -179,9 +185,12 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         C: ColumnSlot<T, A>,
     {
         let slot = C::SLOT;
-        self.positions[slot] = self.positions[slot].checked_add(1).expect("column exceeds u32 entries");
-        shape.scalars[slot] += 1;
+        assert!(slot < N, "column slot out of bounds");
+        assert!(self.positions[slot] < u32::MAX, "column exceeds u32 entries");
+        assert!(shape.scalars[slot] < u32::MAX, "variant exceeds u32 entries");
         self.columns.column_mut().push(value);
+        self.positions[slot] += 1;
+        shape.scalars[slot] += 1;
     }
 
     pub fn tags(&self) -> &[u8] {
@@ -199,17 +208,17 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
     /// Allocated buffer capacity in bytes, excluding allocator bookkeeping.
     pub fn heap_bytes(&self) -> usize {
         self.tags.capacity()
-            + self.skips.capacity() * size_of::<Skip<u16, N>>()
-            + self.wide_skips.capacity() * size_of::<(usize, Skip<u32, N>)>()
-            + self.columns.heap_bytes()
+            .saturating_add(self.skips.capacity().saturating_mul(size_of::<Skip<u16, N>>()))
+            .saturating_add(self.wide_skips.capacity().saturating_mul(size_of::<(usize, Skip<usize, N, u32>)>()))
+            .saturating_add(self.columns.heap_bytes())
     }
 
     /// Bytes occupied by entries in the heap buffers.
     pub fn payload_bytes(&self) -> usize {
         self.tags.len()
-            + self.skips.len() * size_of::<Skip<u16, N>>()
-            + self.wide_skips.len() * size_of::<(usize, Skip<u32, N>)>()
-            + self.columns.payload_bytes()
+            .saturating_add(self.skips.len().saturating_mul(size_of::<Skip<u16, N>>()))
+            .saturating_add(self.wide_skips.len().saturating_mul(size_of::<(usize, Skip<usize, N, u32>)>()))
+            .saturating_add(self.columns.payload_bytes())
     }
 
     /// Trim spare capacity after appending roots.
@@ -238,17 +247,19 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
     where
         C: ColumnSlot<T, A>,
     {
-        self.values::<T>().len() - self.branch_scalars[C::SLOT] as usize
+        let Some(&branches) = self.branch_scalars.get(C::SLOT) else { return 0 };
+        self.values::<T>().len().saturating_sub(idx(branches))
     }
 
     /// Map leaf payloads into caller-provided output in column order. A column with
     /// no branch payloads maps directly over its contiguous slice.
+    /// Stop when either slice runs out, leaving any extra output unchanged.
     pub fn map_leaves<T: Copy, U>(&self, output: &mut [U], map: impl Fn(T) -> U)
     where
         C: ColumnSlot<T, A>,
     {
-        assert_eq!(output.len(), self.leaf_value_count::<T>());
-        if self.branch_scalars[C::SLOT] == 0 {
+        let Some(&branches) = self.branch_scalars.get(C::SLOT) else { return };
+        if branches == 0 {
             for (out, &value) in output.iter_mut().zip(self.values::<T>()) {
                 *out = map(value);
             }
@@ -259,10 +270,10 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         let mut values = self.values::<T>();
         for &tag in self.tags() {
             let shape = &self.shapes[usize::from(tag)];
-            let (direct, remaining) = values.split_at(shape.scalars[C::SLOT] as usize);
+            let Some((direct, remaining)) = values.split_at_checked(idx(shape.scalars[C::SLOT])) else { return };
             if shape.children == 0 {
-                for &value in direct {
-                    *out.next().expect("leaf payload count matches the column") = map(value);
+                for (&value, dst) in direct.iter().zip(out.by_ref()) {
+                    *dst = map(value);
                 }
             }
             values = remaining;
@@ -319,9 +330,10 @@ impl<'a, E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredCurs
         C: ColumnSlot<T, A>,
     {
         let Some(tag) = self.peek_tag() else { return &[] };
+        let Some(&start) = self.scalars.get(C::SLOT) else { return &[] };
         let count = self.tree.shapes[usize::from(tag)].scalars[C::SLOT];
-        let start = self.scalars[C::SLOT];
-        &self.tree.values::<T>()[start as usize..(start + count) as usize]
+        let Some(end) = start.checked_add(count) else { return &[] };
+        self.tree.values::<T>().get(idx(start)..idx(end)).unwrap_or(&[])
     }
 
     pub fn child_count(&self) -> Option<u32> {
@@ -351,7 +363,7 @@ impl<'a, E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredCurs
         self.branch += usize::from(shape.children != 0);
         let mut slot = 0;
         while slot < N {
-            self.scalars[slot] += shape.scalars[slot];
+            self.scalars[slot] = self.scalars[slot].saturating_add(shape.scalars[slot]);
             slot += 1;
         }
     }
@@ -362,23 +374,22 @@ impl<'a, E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredCurs
         if self.is_at_end() || self.step_leaf() {
             return;
         }
-        let narrow = self.tree.skips[self.branch];
+        let Some(narrow) = self.tree.skips.get(self.branch) else { return };
         let skip = if narrow.nodes == 0 {
             let wide = &self.tree.wide_skips;
-            let index = wide.binary_search_by_key(&self.branch, |entry| entry.0)
-                .expect("wide branch skip exists");
+            let Ok(index) = wide.binary_search_by_key(&self.branch, |entry| entry.0) else { return };
             wide[index].1
         } else {
             Skip {
-                nodes: u32::from(narrow.nodes),
-                branches: u32::from(narrow.branches),
+                nodes: usize::from(narrow.nodes),
+                branches: usize::from(narrow.branches),
                 scalars: narrow.scalars.map(u32::from),
             }
         };
-        self.node += skip.nodes as usize;
-        self.branch += skip.branches as usize;
+        self.node = self.node.saturating_add(skip.nodes).min(self.tree.tags.len());
+        self.branch = self.branch.saturating_add(skip.branches).min(self.tree.skips.len());
         for (position, count) in self.scalars.iter_mut().zip(&skip.scalars) {
-            *position += count;
+            *position = position.saturating_add(*count);
         }
     }
 }
@@ -430,11 +441,13 @@ impl<A: Allocator + Clone> FactoredColumns<A, 2> for ExprColumns<A> {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.literals.capacity() * size_of::<i64>() + self.names.capacity() * size_of::<u32>()
+        self.literals.capacity().saturating_mul(size_of::<i64>())
+            .saturating_add(self.names.capacity().saturating_mul(size_of::<u32>()))
     }
 
     fn payload_bytes(&self) -> usize {
-        self.literals.len() * size_of::<i64>() + self.names.len() * size_of::<u32>()
+        self.literals.len().saturating_mul(size_of::<i64>())
+            .saturating_add(self.names.len().saturating_mul(size_of::<u32>()))
     }
 
     fn shrink_to_fit(&mut self) {

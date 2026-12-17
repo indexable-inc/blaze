@@ -209,8 +209,8 @@ impl<H: Eq + Sync + 'static, S: Eq + Copy + Sync + 'static> Slices<H, S> {
                 // before moving the header. A hit or a panic during lookup drops it normally.
                 let length = slice.len();
                 let (layout, offset) = Layout::new::<HeaderWithLength<H>>()
-                    .extend(Layout::array::<S>(length).expect("an interned slice's layout"))
-                    .expect("an interned slice's layout");
+                    .extend(Layout::for_value(slice))
+                    .unwrap_or_else(|error| crate::space::capacity_exhausted(error));
                 vacant.insert(layout.pad_to_align(), |to| {
                     let items = to.as_ptr().wrapping_add(offset).cast::<S>();
                     let start = to.cast::<HeaderWithLength<H>>();
@@ -257,10 +257,16 @@ struct Head {
 
 const _: () = assert!(size_of::<Head>() == MAX_ALIGN);
 
-fn record_layout(len: usize) -> Layout {
+/// Reject overlong names before hashing or joining. The arena limit also
+/// bounds the joined String's allocation below isize::MAX on 32-bit targets.
+pub(crate) fn fits_record(len: usize) -> bool {
+    u32::try_from(len).is_ok() && len <= crate::space::RESERVED - size_of::<Head>()
+}
+
+fn record_layout(bytes: &[u8]) -> Layout {
     Layout::new::<Head>()
-        .extend(Layout::array::<u8>(len).expect("an interned value's bytes"))
-        .expect("an interned value's layout")
+        .extend(Layout::for_value(bytes))
+        .unwrap_or_else(|error| crate::space::capacity_exhausted(error))
         .0
 }
 
@@ -352,8 +358,9 @@ impl Records {
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,
             Entry::Vacant(vacant) => {
-                let len = u32::try_from(bytes.len()).expect("an interned value of 4 GiB or more");
-                let layout = record_layout(bytes.len());
+                let len = u32::try_from(bytes.len())
+                    .unwrap_or_else(|_| crate::space::capacity_exhausted("symbol over 4 GiB"));
+                let layout = record_layout(bytes);
                 let (id, key) = make();
                 vacant.insert(layout, |to| {
                     self.write(to, Head { key, id, len }, bytes)
@@ -364,11 +371,11 @@ impl Records {
         unsafe { Record::at(at) }
     }
 
-    /// Writes `head` and `bytes` at `to`, fresh memory of `record_layout(bytes.len())`, and sets
+    /// Writes `head` and `bytes` at `to`, fresh memory of `record_layout(bytes)`, and sets
     /// the column's slot for an ID made here.
     fn write(&self, to: NonNull<u8>, head: Head, bytes: &[u8]) {
         let (id, at) = (head.id, to.cast::<Head>());
-        // SAFETY: `to` is fresh memory of `record_layout(len)` that `Vacant::insert` handed us,
+        // SAFETY: `to` is fresh memory of `record_layout(bytes)` that `Vacant::insert` handed us,
         // aligned for a `Head` and with room for it and `len` bytes after it, written by no one
         // else.
         unsafe { at.write(head) };

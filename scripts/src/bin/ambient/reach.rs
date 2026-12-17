@@ -263,16 +263,16 @@ impl ReachUse {
 /// The reach the word at bytes `at..end` of `text` is, read from the path before it and the
 /// `(` after it.
 fn reach_use_of(text: &str, at: usize, end: usize) -> Option<ReachUse> {
-    if !text[end..].trim_start().starts_with('(') {
+    if !text.get(end..)?.trim_start().starts_with('(') {
         return None;
     }
-    let before = text[..at].trim_end();
+    let before = text.get(..at)?.trim_end();
     let prev = before.strip_suffix("::").map(trailing_word);
     // A method (`x.now()`) or a definition (`fn system_wall_ns(`, an `extern` block's too).
     if prev.is_none() && (before.ends_with('.') || trailing_word(before) == "fn") {
         return None;
     }
-    let word = &text[at..end];
+    let word = text.get(at..end)?;
     if prev == Some("Os") && word == "process" {
         return Some(ReachUse::Call(&OS_PROCESS));
     }
@@ -285,17 +285,18 @@ fn reach_use_of(text: &str, at: usize, end: usize) -> Option<ReachUse> {
 /// The bytes of the parameter list of the `fn main` whose name ends at byte `end`: its `(` and
 /// its `)`. `None` when a body or `;` comes first.
 fn params_of(text: &str, end: usize) -> Option<(usize, usize)> {
-    let open = end + text[end..].find('(')?;
-    if text[end..open].contains(['{', ';']) {
+    let (prefix, _) = text.get(end..)?.split_once('(')?;
+    if prefix.contains(['{', ';']) {
         return None;
     }
+    let open = end + prefix.len();
     let mut depth: usize = 0;
     // Bounded: one turn per byte, to the end of the text at most.
     for (n, byte) in text.as_bytes()[open..].iter().enumerate() {
         match byte {
             b'(' => depth += 1,
             b')' => {
-                depth -= 1;
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some((open, open + n));
                 }
@@ -309,10 +310,11 @@ fn params_of(text: &str, end: usize) -> Option<(usize, usize)> {
 /// Whether the word at bytes `at..end` of `text` stands as a parameter's whole type: after
 /// `name:` (and a `&`, a `&mut`, a path), before `,` or `)`.
 fn typed_here(text: &str, at: usize, end: usize) -> bool {
-    if !text[end..].trim_start().starts_with([',', ')']) {
+    let (Some(before), Some(after)) = (text.get(..at), text.get(end..)) else { return false };
+    if !after.trim_start().starts_with([',', ')']) {
         return false;
     }
-    let mut before = text[..at].trim_end();
+    let mut before = before.trim_end();
     // Bounded: each turn takes one `segment::` off the end.
     while let Some(rest) = before.strip_suffix("::") {
         let rest = rest.trim_end();
@@ -334,10 +336,11 @@ fn typed_here(text: &str, at: usize, end: usize) -> bool {
 /// `'lifetime`, `mut`, and path segments), before `,`, `)`, or `}`. Local `struct Io` / `trait Io`
 /// types defined in the same file are ignored unless qualified with `bstd::`.
 fn borrowed_io_here(text: &str, at: usize, end: usize, has_local_io: bool) -> bool {
-    if !text[end..].trim_start().starts_with([',', ')', '}']) {
+    let (Some(before), Some(after)) = (text.get(..at), text.get(end..)) else { return false };
+    if !after.trim_start().starts_with([',', ')', '}']) {
         return false;
     }
-    let mut before = text[..at].trim_end();
+    let mut before = before.trim_end();
     let mut qualified_bstd = false;
     let mut qualified = false;
     // Bounded: each turn takes one `segment::` off the end.
@@ -363,8 +366,10 @@ fn borrowed_io_here(text: &str, at: usize, end: usize, has_local_io: bool) -> bo
         before = before[..before.len() - 3].trim_end();
     }
     let word = trailing_word(before);
-    if !word.is_empty() && before[..before.len() - word.len()].ends_with('\'') {
-        before = before[..before.len() - word.len() - 1].trim_end();
+    if !word.is_empty() {
+        if let Some(prefix) = before.strip_suffix(word).and_then(|s| s.strip_suffix('\'')) {
+            before = prefix.trim_end();
+        }
     }
     let Some(before) = before.strip_suffix('&').map(str::trim_end) else {
         return false;
@@ -540,10 +545,10 @@ fn summary(row: ReachRow) -> String {
 pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     let counts = count_reach(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let totals = |pick: fn(&(Vec<ReachSite>, Vec<ReachSite>)) -> &Vec<ReachSite>| {
-        let mut row = [0; 6];
+        let mut row = [0usize; 6];
         for it in counts.values() {
             for (sum, n) in row.iter_mut().zip(tally_reach(pick(it))) {
-                *sum += n;
+                *sum = sum.saturating_add(n);
             }
         }
         row
@@ -560,7 +565,8 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         let mut by_total: Vec<(&String, ReachRow, ReachRow)> =
             counts.iter().map(|(krate, (outside, inside))| (krate, tally_reach(outside), tally_reach(inside))).collect();
         by_total.sort_by_key(|(krate, outside, inside)| {
-            (core::cmp::Reverse(outside.iter().sum::<usize>() + inside.iter().sum::<usize>()), (*krate).clone())
+            let total = outside.iter().chain(inside.iter()).copied().fold(0usize, usize::saturating_add);
+            (core::cmp::Reverse(total), (*krate).clone())
         });
         let heads: Vec<String> =
             COLUMNS.iter().map(|it| format!("non-test {}", it.name())).chain(COLUMNS.iter().map(|it| format!("test {}", it.name()))).collect();
@@ -596,7 +602,7 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
     let mut total_out = [0usize; 6];
     for it in counts.values() {
         for (sum, n) in total_out.iter_mut().zip(tally_reach(&it.0)) {
-            *sum += n;
+            *sum = sum.saturating_add(n);
         }
     }
     let (_, rows) = load_table_rows(&REACH_POLICY, root, false);

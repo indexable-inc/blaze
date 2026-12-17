@@ -545,13 +545,11 @@ impl TestTuiSnapshot {
     }
 
     pub fn push_recent(&mut self, row: RecentTestRow) {
-        let len = usize::from(self.recent_count).min(MAX_RECENT_COMPLETED);
-        let shift_end = len.min(MAX_RECENT_COMPLETED.saturating_sub(1));
-        for i in (0..shift_end).rev() {
-            self.recent[i + 1] = self.recent[i];
-        }
-        self.recent[0] = row;
-        if len < MAX_RECENT_COMPLETED {
+        let len = usize::from(self.recent_count.saturating_add(1));
+        let mut next = row;
+        self.recent_count = 0;
+        for slot in self.recent.iter_mut().take(len) {
+            core::mem::swap(slot, &mut next);
             self.recent_count = self.recent_count.saturating_add(1);
         }
     }
@@ -611,7 +609,7 @@ impl TestTuiLayout {
 
     /// Left pane width in Wide mode: `(cols * 44 / 100).clamp(38, 60)`.
     pub fn wide_left_width(cols: u16) -> usize {
-        (usize::from(cols) * 44 / 100).clamp(38, 60)
+        (usize::from(cols).saturating_mul(44) / 100).clamp(38, 60)
     }
 }
 
@@ -987,8 +985,10 @@ impl TestTui {
             self.drawn_inline_rows = 0;
             return Some(TestTuiAction::LeaveAltScreen);
         }
+        // An empty viewport needs an OSC clear without cursor movement or row erasure.
         let rows = core::mem::replace(&mut self.drawn_inline_rows, 0);
         if rows > 0 {
+            let rows = if self.caps.cols == 0 { 0 } else { rows.min(self.caps.rows) };
             Some(TestTuiAction::EraseInline { rows })
         } else {
             None
@@ -1026,15 +1026,19 @@ fn name_tail_key(name: &str, preview: &FixedStr<TEST_NAME_BYTES>) -> u64 {
     if name.len() <= TEST_NAME_BYTES {
         return 0;
     }
-    let tail = &name.as_bytes()[preview.as_str().len()..];
-    let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+    let tail = name.bytes().skip(preview.as_str().len());
+    // FNV-1a is defined modulo 2^64.
+    let hash = tail.fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
     });
     hash.max(1)
 }
 
-/// Computes row count for the compact inline Test TUI block (`1..=5` rows, clamped to terminal height).
+/// Computes row count for the compact inline Test TUI block (up to three rows).
 pub(crate) fn compact_inline_rows(snap: &TestTuiSnapshot, term_rows: u16) -> u16 {
+    if term_rows == 0 {
+        return 0;
+    }
     let mut rows = 1u16;
     if snap.running_count > 0 || snap.jit_active {
         rows = rows.saturating_add(1);
@@ -1042,11 +1046,7 @@ pub(crate) fn compact_inline_rows(snap: &TestTuiSnapshot, term_rows: u16) -> u16
     if snap.failure_count > 0 {
         rows = rows.saturating_add(1);
     }
-    if term_rows > 0 {
-        rows.min(term_rows.saturating_sub(1).max(1))
-    } else {
-        rows
-    }
+    rows.min(term_rows.saturating_sub(1).max(1))
 }
 
 /// Encodes a [`TestTuiAction`] onto `out` (zero allocations, tmux-safe, balanced sync updates).
@@ -1056,8 +1056,13 @@ pub fn encode_test_tui_action(
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     let progress = match action {
+        TestTuiAction::EnterAltScreen(frame)
+        | TestTuiAction::DrawAltScreen(frame)
+        | TestTuiAction::DrawInline { frame, .. }
+            if frame.cols == 0 || frame.rows == 0 => return Ok(()),
         TestTuiAction::EnterAltScreen(frame) => {
-            alt_frame(out, Some(frame.prev_inline_rows), |out| render_test_rows(frame, terminal, out))?;
+            let prev_rows = frame.prev_inline_rows.min(frame.rows);
+            alt_frame(out, Some(prev_rows), |out| render_test_rows(frame, terminal, out))?;
             frame.osc_progress()
         }
         TestTuiAction::DrawAltScreen(frame) => {
@@ -1089,7 +1094,7 @@ pub(crate) fn encode_test_tui_inline(
 ) -> fmt::Result {
     let budget = usize::from(frame.cols).saturating_sub(1);
     let new_rows = compact_inline_rows(frame.snapshot, frame.rows);
-    let max_rows = new_rows.max(prev_rows);
+    let max_rows = new_rows.max(prev_rows.min(frame.rows));
     if max_rows <= 1 {
         out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
         let mut row = RowWriter::new(out, budget);
@@ -1131,6 +1136,9 @@ pub fn encode_test_tui_frame(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
+    if frame.cols == 0 || frame.rows == 0 {
+        return Ok(());
+    }
     alt_frame(out, None, |out| render_test_rows(frame, terminal, out))
 }
 
@@ -1139,7 +1147,7 @@ fn render_test_rows(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    let total_rows = usize::from(frame.rows).max(1);
+    let total_rows = usize::from(frame.rows);
     let budget = usize::from(frame.cols).saturating_sub(1);
     let layout = frame.layout();
     let wide_left = if layout == TestTuiLayout::Wide {
@@ -1153,6 +1161,8 @@ fn render_test_rows(
     });
     let (exec_order, exec_count) =
         sorted_indices::<MAX_RUNNING_TESTS, _, _>(frame.snapshot.executing(), |slot| Reverse(slot.elapsed_ms));
+    let suite_order = suite_order.get(..suite_count).ok_or(fmt::Error)?;
+    let exec_order = exec_order.get(..exec_count).ok_or(fmt::Error)?;
     let has_failures = frame.snapshot.failure_count > 0 || frame.snapshot.extra_failures > 0;
     let footer_rows = if has_failures { 3usize } else { 2usize };
 
@@ -1211,8 +1221,8 @@ fn render_test_rows(
                 budget,
                 frame,
                 terminal,
-                &suite_order[..suite_count],
-                &exec_order[..exec_count],
+                suite_order,
+                exec_order,
                 out,
             )?;
         }
@@ -1224,8 +1234,8 @@ fn render_test_rows(
                 budget,
                 frame,
                 terminal,
-                &suite_order[..suite_count],
-                &exec_order[..exec_count],
+                suite_order,
+                exec_order,
                 out,
             )?;
         }
@@ -1303,7 +1313,7 @@ fn render_header_title(
     let target = snap.target.as_str();
     if !target.is_empty() {
         let room = if show_right {
-            row.budget.saturating_sub(row.used + right_w + 3)
+            row.remaining().saturating_sub(right_w + 3)
         } else {
             row.remaining().saturating_sub(1)
         };
@@ -1315,7 +1325,7 @@ fn render_header_title(
 
     if show_right {
         let target_col = row.budget.saturating_sub(right_w);
-        if target_col >= row.used + 2 {
+        if target_col.saturating_sub(row.used) >= 2 {
             row.pad_to(target_col)?;
             row.write_painted(terminal, Token::Number, timer.as_str())?;
             row.write_painted(terminal, Token::Dim, sep)?;
@@ -1510,7 +1520,8 @@ fn render_medium_body(
     let exec_rows = if body_rows <= 3 {
         body_rows
     } else {
-        (body_rows * 60 / 100).max(3).min(body_rows.saturating_sub(2))
+        let share = (body_rows / 5) * 3 + (body_rows % 5) * 3 / 5;
+        share.max(3).min(body_rows - 2)
     };
     let suite_rows = body_rows.saturating_sub(exec_rows);
 
@@ -1671,7 +1682,7 @@ fn render_suite_row(
     row.write_painted_trunc(terminal, Token::Waiting, suite.name.as_str(), name_room.max(6), frame.unicode)?;
 
     let bar_start = row.budget.saturating_sub(right_w + 1);
-    if bar_start >= row.used + 1 {
+    if bar_start > row.used {
         row.pad_to(bar_start)?;
         let eighths = bar_eighths(suite.done(), suite.total, 100, suite.running > 0, mini_cells);
         write_progress_bar(row, terminal, frame.unicode, eighths, mini_cells, suite.failed > 0 || suite.not_run > 0)?;
@@ -1752,7 +1763,7 @@ fn render_jit_row(row: &mut RowWriter<'_>, frame: &TestTuiFrame<'_>, terminal: &
     row.write_plain(" ")?;
     row.write_painted(terminal, tag_token, tag)?;
 
-    let content_room = row.budget.saturating_sub(row.used + timer_w + 2);
+    let content_room = row.remaining().saturating_sub(timer_w + 2);
     let detail_w = str_cols(detail.as_str());
     if !sym.is_empty() && detail_w + str_cols(sep) + 8 <= content_room {
         row.write_painted(terminal, Token::Emphasis, detail.as_str())?;
@@ -1764,7 +1775,7 @@ fn render_jit_row(row: &mut RowWriter<'_>, frame: &TestTuiFrame<'_>, terminal: &
     }
 
     let timer_col = row.budget.saturating_sub(timer_w);
-    if timer_col >= row.used + 1 {
+    if timer_col > row.used {
         row.pad_to(timer_col)?;
         row.write_painted(terminal, Token::Dim, timer.as_str())?;
     }
@@ -1809,7 +1820,7 @@ fn render_running_test_row(
             }
             row.write_plain(" ")?;
             row.write_painted(terminal, tag_token, tag)?;
-            let room = row.budget.saturating_sub(row.used + dur_w + 2);
+            let room = row.remaining().saturating_sub(dur_w + 2);
             row.write_painted_trunc(terminal, Token::Code, body.as_str(), room, frame.unicode)?;
         }
         RunningSlotKind::Test => {
@@ -1817,7 +1828,7 @@ fn render_running_test_row(
             let glyph_token = if eff_ms >= SLOW_TEST_WARN_MS { Token::Warning } else { Token::Running };
             row.write_plain(" ")?;
             row.write_painted(terminal, glyph_token, glyph)?;
-            let room = row.budget.saturating_sub(row.used + dur_w + 2);
+            let room = row.remaining().saturating_sub(dur_w + 2);
             let suite = slot.suite.as_str();
             let name = slot.name.as_str();
             if !suite.is_empty() && !name.is_empty() {
@@ -1839,7 +1850,7 @@ fn render_running_test_row(
     }
 
     let timer_col = row.budget.saturating_sub(dur_w);
-    if timer_col >= row.used + 1 {
+    if timer_col > row.used {
         row.pad_to(timer_col)?;
         row.write_painted(terminal, heat, dur_label.as_str())?;
     }
@@ -1914,7 +1925,7 @@ fn render_footer_row(
         } else {
             write!(jit, "compiling{sep}{} made", snap.jit_made)?;
         }
-        let room = row.budget.saturating_sub(row.used + hint_w + 4);
+        let room = row.remaining().saturating_sub(hint_w + 4);
         row.write_painted_trunc(terminal, Token::Dim, jit.as_str(), room, frame.unicode)?;
         wrote_any = true;
     }
@@ -1927,7 +1938,7 @@ fn render_footer_row(
             if snap.not_cached == 1 { "test" } else { "tests" }
         )?;
         let needed = str_cols(nc.as_str()) + if wrote_any { str_cols(sep) } else { 0 };
-        if row.used + needed + hint_w + 3 <= row.budget {
+        if needed + hint_w + 3 <= row.remaining() {
             if wrote_any {
                 row.write_painted(terminal, Token::Dim, sep)?;
             }
@@ -1936,12 +1947,12 @@ fn render_footer_row(
         }
     }
     if !wrote_any {
-        let room = row.budget.saturating_sub(row.used + hint_w + 4);
+        let room = row.remaining().saturating_sub(hint_w + 4);
         row.write_painted_trunc(terminal, Token::Dim, "running test suites", room, frame.unicode)?;
     }
 
     let hint_col = row.budget.saturating_sub(hint_w);
-    if hint_col >= row.used + 2 {
+    if hint_col.saturating_sub(row.used) >= 2 {
         row.pad_to(hint_col)?;
         row.write_painted(terminal, Token::Dim, hint)?;
     }

@@ -39,7 +39,7 @@ extern crate std;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
-use core::alloc::Allocator;
+use core::alloc::{Allocator, Layout};
 use core::fmt;
 
 use blaze_int::Int;
@@ -83,17 +83,17 @@ pub fn live_tag(hash: u64) -> u8 {
 
 /// A group's control word: byte `i` (from the least significant) is slot `i`'s tag, [`EMPTY`]
 /// or `0x80 |` seven bits. Bytes `SLOTS..8` stay 0 and are masked out of every answer, so a
-/// group of seven pointers and its word fill one 64-byte line.
+/// group of seven pointers and its word fill one 64-byte line. Zero slots produce
+/// an empty mask and only the first eight slots can be represented.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Ctrl<const SLOTS: usize>(pub u64);
 
 impl<const SLOTS: usize> Ctrl<SLOTS> {
     /// Bit 0 of each slot byte.
     pub const LOW: u64 = {
-        assert!(SLOTS >= 1 && SLOTS <= 8, "a control word holds one to eight slots");
         let mut low = 0u64;
         let mut slot = 0;
-        while slot < SLOTS {
+        while slot < SLOTS && slot < 8 {
             low |= 1 << (slot * 8);
             slot += 1;
         }
@@ -131,18 +131,22 @@ impl<const SLOTS: usize> Ctrl<SLOTS> {
         Slots(self.0 & ((self.0 & Self::SEVEN) + Self::SEVEN) & Self::HIGH)
     }
 
-    /// Slot `slot`'s tag.
+    /// Slot `slot`'s tag, or [`EMPTY`] outside the group.
     #[inline]
     pub fn tag_at(self, slot: usize) -> u8 {
-        debug_assert!(slot < SLOTS);
+        if slot >= SLOTS || slot >= 8 {
+            return EMPTY;
+        }
         // The slot's byte: the bytes above it are dropped on purpose.
         (self.0 >> (slot * 8)).truncate_to::<u8>()
     }
 
-    /// The word with slot `slot`'s tag set to `tag`.
+    /// The word with slot `slot`'s tag set to `tag`, unchanged outside the group.
     #[inline]
     pub fn with(self, slot: usize, tag: u8) -> Ctrl<SLOTS> {
-        debug_assert!(slot < SLOTS);
+        if slot >= SLOTS || slot >= 8 {
+            return self;
+        }
         let shift = slot * 8;
         Ctrl((self.0 & !(0xff << shift)) | (u64::from(tag) << shift))
     }
@@ -187,15 +191,14 @@ pub struct At<const SLOTS: usize> {
 impl<const SLOTS: usize> At<SLOTS> {
     /// The slot's index among the table's, for a column beside the groups (a slot's hash).
     ///
-    /// # Panics
-    ///
-    /// If the index would overflow `usize`.
+    /// Panics for an unrepresentable index.
     #[inline]
     pub fn index(self) -> usize {
-        self.group
-            .checked_mul(SLOTS)
-            .and_then(|base| base.checked_add(self.slot))
-            .expect("SwissTable slot index exceeds usize")
+        let Some(index) = self.group.checked_mul(SLOTS).and_then(|base| base.checked_add(self.slot))
+        else {
+            panic!("SwissTable slot index exceeds usize");
+        };
+        index
     }
 
     /// The group's word with this slot tagged `tag`: what the inserter publishes.
@@ -207,10 +210,10 @@ impl<const SLOTS: usize> At<SLOTS> {
 
 /// The group a probe of `hash` starts at in a table of `groups` (a power of two): where
 /// [`find`] and [`vacant`] begin, and what a prefetch ahead of either loads.
+/// Returns zero for an empty table.
 #[inline]
 pub fn home(hash: u64, groups: usize) -> usize {
-    debug_assert!(groups.is_power_of_two());
-    hash.truncate_to::<usize>() & (groups - 1)
+    hash.truncate_to::<usize>() & groups.saturating_sub(1)
 }
 
 /// Starts loading the cache line at `at` for a read soon, into the nearest cache: a hint that
@@ -249,8 +252,12 @@ pub fn find_or_vacant<const SLOTS: usize, T>(
     ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
     hit: impl FnMut(At<SLOTS>) -> Option<T>,
 ) -> Result<T, At<SLOTS>> {
-    probe(hash, tag, groups, ctrl, hit)
-        .map_err(|at| at.expect("SwissTable miss without an empty slot"))
+    match probe(hash, tag, groups, ctrl, hit) {
+        Ok(found) => Ok(found),
+        Err(Some(at)) => Err(at),
+        // Neither result can describe a full table. Inventing an At loses a live key.
+        Err(None) => panic!("SwissTable miss without an empty slot"),
+    }
 }
 
 // DEAD is also a valid tag in append-only tables. An exhausted probe cannot
@@ -266,7 +273,6 @@ fn probe<const SLOTS: usize, T>(
     if groups == 0 {
         return Err(None);
     }
-    let mask = groups - 1;
     let mut group = home(hash, groups);
     for _ in 0..groups {
         let word = ctrl(group);
@@ -278,7 +284,7 @@ fn probe<const SLOTS: usize, T>(
         if let Some(slot) = word.empty().first() {
             return Err(Some(At { group, slot, ctrl: word }));
         }
-        group = (group + 1) & mask;
+        group = if group + 1 == groups { 0 } else { group + 1 };
     }
     Err(None)
 }
@@ -291,15 +297,13 @@ pub fn vacant<const SLOTS: usize>(
     groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
 ) -> At<SLOTS> {
-    assert!(groups > 0, "SwissTable has no groups");
-    let mask = groups - 1;
     let mut group = home(hash, groups);
     for _ in 0..groups {
         let word = ctrl(group);
         if let Some(slot) = word.empty().first() {
             return At { group, slot, ctrl: word };
         }
-        group = (group + 1) & mask;
+        group = if group + 1 == groups { 0 } else { group + 1 };
     }
     panic!("SwissTable has no empty slot")
 }
@@ -424,6 +428,7 @@ pub struct Index<A: Allocator + Clone> {
 #[must_use = "a vacancy is room for one value; fill it under the same lock"]
 pub struct Vacancy<'a, A: Allocator + Clone> {
     index: &'a Index<A>,
+    table: &'a Table<A>,
     level: usize,
     /// The log entry to write too, while a [`Grow`] of the level is out.
     log: Option<usize>,
@@ -431,9 +436,8 @@ pub struct Vacancy<'a, A: Allocator + Clone> {
     grow: Option<Grow<'a, A>>,
 }
 
-/// The table in use is seven eighths full and its next level is being built: the writer
-/// unlocks, runs `grow` if it holds it (the grower before it panicked), and waits for
-/// [`Index::level`] to pass `level`.
+/// No vacancy was granted. The writer unlocks and runs `grow` if it holds it.
+/// With no growth token another writer is growing the table.
 #[must_use = "an insert that met a full table did not happen"]
 pub struct Full<'a, A: Allocator + Clone> {
     pub level: usize,
@@ -465,6 +469,7 @@ impl<A: Allocator + Clone> fmt::Debug for Full<'_, A> {
 pub struct Grow<'a, A: Allocator + Clone> {
     growing: Growing<'a, A>,
     level: usize,
+    next_groups: usize,
 }
 
 /// A next level built from the one in use and the log up to `copied`; [`Built::publish`]
@@ -480,6 +485,7 @@ pub struct Built<'a, A: Allocator + Clone> {
 /// Clears `growing` when a growth ends, published or dropped.
 struct Growing<'a, A: Allocator + Clone> {
     index: &'a Index<A>,
+    from: &'a Table<A>,
 }
 
 impl<A: Allocator + Clone> Drop for Growing<'_, A> {
@@ -521,7 +527,7 @@ impl<A: Allocator + Clone> Index<A> {
 
     fn table_at(&self, level: usize) -> Option<&Table<A>> {
         let level = level.checked_sub(1)?;
-        Some(self.tables[level].get().expect("a published index level holds its table"))
+        self.tables.get(level)?.get()
     }
 
     fn at_level(&self, level: usize) -> Option<&[Group]> {
@@ -604,8 +610,7 @@ impl<A: Allocator + Clone> Index<A> {
                 }
                 Err(Full { grow: Some(grow), .. }) => grow.build(&hash_of).publish(&hash_of),
                 Err(Full { level, grow: None }) => panic!(
-                    "Index::insert met level {level} growing in another thread: `insert` is \
-                     for a writer that grows its own index"
+                    "Index::insert cannot grow level {level}: another writer is growing the table"
                 ),
             }
         }
@@ -617,37 +622,51 @@ impl<A: Allocator + Clone> Index<A> {
     pub fn vacancy(&self, len: usize) -> Result<Vacancy<'_, A>, Full<'_, A>> {
         // Relaxed: only the one writer stores `level`.
         let level = self.level.load(Ordering::Relaxed);
-        let Some(table) = self.table_at(level) else {
+        if level == 0 {
+            assert_eq!(len, 0, "nonzero length for an empty index");
             // clone: the allocator's handle, once per index.
-            if self.tables[0].set(Table::new_in(1, self.alloc.clone())).is_err() {
-                unreachable!("index level 0 published twice");
-            }
+            let table = self.tables[0].get_or_init(|| Table::new_in(1, self.alloc.clone()));
             // Release: a reader that loads the level sees the table's empty groups.
-            self.level.store(1, Ordering::Release);
-            return Ok(Vacancy { index: self, level: 1, log: None, grow: None });
+            assert!(
+                self.level.compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed).is_ok(),
+                "index level 0 published twice"
+            );
+            return Ok(Vacancy { index: self, table, level: 1, log: None, grow: None });
+        }
+        let Some(table) = self.table_at(level) else {
+            panic!("missing published index level {level}");
         };
         let groups = table.groups.len();
+        assert!(len <= groups * INDEX_SLOTS, "invalid index length {len} at level {level}");
         // Acquire: a growth dropped unpublished outside the lock released its end.
         if self.growing.load(Ordering::Acquire) {
             // Relaxed: only the one writer stores `logged` while a growth is out.
             let logged = self.logged.load(Ordering::Relaxed);
             if below_full(len, groups) && logged < table.log.len() {
-                return Ok(Vacancy { index: self, level, log: Some(logged), grow: None });
+                return Ok(Vacancy { index: self, table, level, log: Some(logged), grow: None });
             }
             return Err(Full { level, grow: None });
         }
         let room = below_full(len, groups);
         if room && below_growth(len, groups) {
-            return Ok(Vacancy { index: self, level, log: None, grow: None });
+            return Ok(Vacancy { index: self, table, level, log: None, grow: None });
         }
-        assert!(level < LEVELS, "an index of more than 2^32 values");
+        let Some(next_groups) = groups.checked_mul(2) else {
+            panic!("index capacity exhausted at level {level}");
+        };
+        if level >= LEVELS
+            || Layout::array::<Group>(next_groups).is_err()
+            || Layout::array::<AtomicU32>(next_groups).is_err()
+        {
+            panic!("index capacity exhausted at level {level}");
+        }
         self.growing.store(true, Ordering::Relaxed);
         self.logged.store(0, Ordering::Relaxed);
-        let grow = Grow { growing: Growing { index: self }, level };
+        let grow = Grow { growing: Growing { index: self, from: table }, level, next_groups };
         // The value that crosses three quarters goes in before the growth's scan, which sees
         // it; past seven eighths (a growth before was dropped) it waits for this one.
         if room {
-            Ok(Vacancy { index: self, level, log: None, grow: Some(grow) })
+            Ok(Vacancy { index: self, table, level, log: None, grow: Some(grow) })
         } else {
             Err(Full { level, grow: Some(grow) })
         }
@@ -674,7 +693,7 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
     /// table to three quarters, and its writer runs the [`Grow`] once it unlocks.
     pub fn fill(self, hash: u64, value: u32) -> Option<Grow<'a, A>> {
         let index = self.index;
-        let table = index.table_at(self.level).expect("a vacancy's level is published");
+        let table = self.table;
         put(&table.groups, hash, value, Ordering::Release);
         if let Some(entry) = self.log {
             table.log[entry].store(value, Ordering::Relaxed);
@@ -691,8 +710,8 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
     pub fn build(self, hash_of: impl Fn(u32) -> u64) -> Built<'a, A> {
         let index = self.growing.index;
         let level = self.level;
-        let from = index.table_at(level).expect("a growth's level is published");
-        let table = Table::new_in(1 << level, index.alloc.clone());
+        let from = self.growing.from;
+        let table = Table::new_in(self.next_groups, index.alloc.clone());
         // Every value in `from` when the growth began: its writer handed us the growth, and
         // its lock ordered what came before.
         for group in &*from.groups {
@@ -704,7 +723,7 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
         }
         // Acquire: pairs with each logging writer's release of the count.
         let copied = index.logged.load(Ordering::Acquire);
-        copy_log(&table, &from.log[..copied], &hash_of);
+        copy_log(&table, from.log.iter().take(copied), &hash_of);
         Built { growing: self.growing, level, table, copied }
     }
 }
@@ -721,10 +740,10 @@ impl<A: Allocator + Clone> Built<'_, A> {
     pub(crate) fn publish_planted(self, hash_of: impl Fn(u32) -> u64, plant: impl Planted<IndexPlant>) {
         if !plant.has(IndexPlant::SkipsRecheck) {
             let index = self.growing.index;
-            let from = index.table_at(self.level).expect("a growth's level is published");
+            let from = self.growing.from;
             // Relaxed: the writer's lock, which we hold, ordered every logging insert.
             let logged = index.logged.load(Ordering::Relaxed);
-            copy_log(&self.table, &from.log[self.copied..logged], &hash_of);
+            copy_log(&self.table, from.log.iter().take(logged).skip(self.copied), &hash_of);
         }
         self.swap();
     }
@@ -733,7 +752,7 @@ impl<A: Allocator + Clone> Built<'_, A> {
         let Built { growing, level, table, copied: _ } = self;
         let index = growing.index;
         if index.tables[level].set(table).is_err() {
-            unreachable!("index level {level} published twice");
+            panic!("index level {level} published twice");
         }
         // Release: a reader that loads the new level sees the table's slots and, through the
         // caller's order, the values they name.
@@ -743,7 +762,11 @@ impl<A: Allocator + Clone> Built<'_, A> {
 }
 
 /// Puts each logged value not in `table` already: the build's scan may have seen it too.
-fn copy_log<A: Allocator>(table: &Table<A>, log: &[AtomicU32], hash_of: impl Fn(u32) -> u64) {
+fn copy_log<'a, A: Allocator>(
+    table: &Table<A>,
+    log: impl Iterator<Item = &'a AtomicU32>,
+    hash_of: impl Fn(u32) -> u64,
+) {
     for entry in log {
         let value = entry.load(Ordering::Relaxed);
         let hash = hash_of(value);

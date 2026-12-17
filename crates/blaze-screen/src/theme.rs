@@ -46,16 +46,16 @@ impl Rgb {
             [b'#', rest @ ..] => rest,
             _ => bytes,
         };
-        if hex.len() != 6 {
-            return None;
-        }
-        let Some(r) = hex_byte(hex[0], hex[1]) else {
+        let &[rh, rl, gh, gl, bh, bl] = hex else {
             return None;
         };
-        let Some(g) = hex_byte(hex[2], hex[3]) else {
+        let Some(r) = hex_byte(rh, rl) else {
             return None;
         };
-        let Some(b) = hex_byte(hex[4], hex[5]) else {
+        let Some(g) = hex_byte(gh, gl) else {
+            return None;
+        };
+        let Some(b) = hex_byte(bh, bl) else {
             return None;
         };
         Some(Rgb { r, g, b })
@@ -669,9 +669,10 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn toml_value(s: &str, line: usize) -> Result<&str, ThemeParseError> {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')) {
-        Ok(&s[1..s.len() - 1])
+    if let Some(value) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Ok(value)
+    } else if let Some(value) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        Ok(value)
     } else if !s.is_empty() && !s.contains('"') && !s.contains('\'') {
         Ok(s)
     } else {

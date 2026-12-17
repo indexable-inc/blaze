@@ -165,7 +165,7 @@ impl Input for Args {
         }
         let ratchet = f.str_or_null("ratchet")?;
         match (target, &ratchet, command) {
-            (Target::Linux, Some(_), _) => {
+            (Target::Linux, Some(_), Command::Check | Command::Write) => {
                 return Err(InputError(format!(
                     "{} is given for linux, which has no list: its remainder must be empty",
                     f.at("ratchet")
@@ -174,10 +174,10 @@ impl Input for Args {
             (Target::Linux, None, Command::Write) => {
                 return Err(InputError("`write` is for macos: linux has no list to write".to_owned()));
             }
-            (Target::Macos, None, _) => {
+            (Target::Macos, None, Command::Check | Command::Write) => {
                 return Err(InputError(format!("field {} is required for macos", f.at("ratchet"))));
             }
-            (Target::Linux, None, Command::Check) | (Target::Macos, Some(_), _) => {}
+            (Target::Linux, None, Command::Check) | (Target::Macos, Some(_), Command::Check | Command::Write) => {}
         }
         Ok(Args { command, target, objects, builtins: f.str("builtins", None)?, nm: f.str("nm", None)?, ratchet })
     }

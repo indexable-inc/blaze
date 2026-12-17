@@ -406,22 +406,23 @@ fn parse_size_to_kb(text: &str) -> Option<u64> {
         Some((w, f)) => (w, f),
         None => (num_str, ""),
     };
-    let whole: u64 = whole_str.parse().ok()?;
-    let tenths: u64 = frac_str
+    let whole = u128::from(whole_str.parse::<u64>().ok()?);
+    let tenths = frac_str
         .chars()
         .next()
         .and_then(|c| c.to_digit(10))
-        .map(u64::from)
+        .map(u128::from)
         .unwrap_or(0);
-    let scaled_x10 = whole.saturating_mul(10).saturating_add(tenths);
+    // Keep the extra decimal digit through unit conversion, even at u64::MAX.
+    let scaled_x10 = whole.checked_mul(10)?.checked_add(tenths)?;
     let kb = match unit {
         "B" | "bytes" => scaled_x10 / 10_240,
         "KB" | "KiB" | "kB" => scaled_x10 / 10,
-        "MB" | "MiB" => scaled_x10.saturating_mul(1024) / 10,
-        "GB" | "GiB" => scaled_x10.saturating_mul(1024 * 1024) / 10,
+        "MB" | "MiB" => scaled_x10.checked_mul(1024)? / 10,
+        "GB" | "GiB" => scaled_x10.checked_mul(1024 * 1024)? / 10,
         _ => return None,
     };
-    Some(kb)
+    Some(u64::try_from(kb).unwrap_or(u64::MAX))
 }
 
 /// Extracts `(fuel_used, fuel_exhausted)` from compiler diagnostics / stderr output.
@@ -514,8 +515,11 @@ pub(crate) fn evaluate_envelope(
     budgets: AnomalyBudgets,
 ) -> Option<FailKind> {
     let phase = if slowest_phase.is_empty() { "unknown" } else { slowest_phase };
-    let effective_loc = loc.max(1);
-    let ms_per_kloc = elapsed_ms.saturating_mul(1000) / effective_loc;
+    let per_kloc = |value: u64| {
+        let scaled = u128::from(value).saturating_mul(1000) / u128::from(loc.max(1));
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    };
+    let ms_per_kloc = per_kloc(elapsed_ms);
 
     if timed_out {
         return Some(FailKind::Timeout { slowest_phase: phase.to_owned(), elapsed_ms });
@@ -535,7 +539,7 @@ pub(crate) fn evaluate_envelope(
         });
     }
     let peak_rss_mb = peak_rss_kb / 1024;
-    let rss_mb_per_kloc = peak_rss_mb.saturating_mul(1000) / effective_loc;
+    let rss_mb_per_kloc = per_kloc(peak_rss_mb);
     if peak_rss_mb >= budgets.min_anomaly_rss_mb && rss_mb_per_kloc > budgets.max_rss_mb_per_kloc {
         return Some(FailKind::RssAnomaly {
             slowest_phase: phase.to_owned(),
@@ -840,7 +844,7 @@ impl CorpusLedger {
                 continue;
             }
             let entry = LedgerEntry::from_json_line(line)
-                .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+                .map_err(|e| format!("{}:{}: {e}", path.display(), idx.saturating_add(1)))?;
             ledger.upsert(entry);
         }
         Ok(ledger)

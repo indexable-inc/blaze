@@ -84,6 +84,13 @@ pub(crate) fn verify_rule(
     // Structural soundness & binding guards (prevents any unchecked slot indexing in CDCL/SMT).
     let (lv, lc) = rule.lhs.bound_masks();
     let (rv, rc) = rule.rhs.bound_masks();
+    if (lv | lc | rv | rc) >> MAX_SLICE_VARS != 0 {
+        return VerifyOutcome::Rejected {
+            stage: "structural",
+            reason: "pattern slot exceeds the verification input limit".to_owned(),
+            counterexample: None,
+        };
+    }
     for cond in &rule.conds {
         if let SideCond::NonZero(slot) | SideCond::NonNegative(slot) = *cond {
             if usize::from(slot) >= MAX_SLICE_VARS || lv & (1u16 << slot) == 0 {
@@ -458,8 +465,13 @@ fn stage2_exhaustive_width(rule: &RuleEntry, width: u32) -> Result<bool, Counter
     let num_vars = rule.lhs.max_var_slot().map_or(0, |v| usize::from(v) + 1);
     let num_consts = rule.lhs.max_const_slot().map_or(0, |c| usize::from(c) + 1);
     let total_inputs = num_vars + num_consts;
-    let domain = 1u64 << width;
-    let total_cases = domain.checked_pow(total_inputs as u32);
+    let Some(domain) = 1u64.checked_shl(width) else {
+        return Ok(false);
+    };
+    let Ok(exponent) = u32::try_from(total_inputs) else {
+        return Ok(false);
+    };
+    let total_cases = domain.checked_pow(exponent);
     // Cap exhaustive search cleanly at 65,536 total states (exact for all i8 pairs & i4 triples).
     let Some(cases) = total_cases.filter(|&n| n <= 65_536) else {
         return Ok(false);
@@ -678,13 +690,21 @@ fn bitblast_pat(
     width: usize,
 ) -> Result<Vec<i32>, String> {
     match pat {
-        PatExpr::Var(v) => Ok(var_bvs[usize::from(*v)].clone()),
-        PatExpr::Const { slot, .. } => Ok(const_bvs[usize::from(*slot)].clone()),
+        PatExpr::Var(v) => var_bvs.get(usize::from(*v)).cloned()
+            .ok_or_else(|| format!("unbound variable ?{v}")),
+        PatExpr::Const { slot, .. } => const_bvs.get(usize::from(*slot)).cloned()
+            .ok_or_else(|| format!("unbound constant #{slot}")),
         PatExpr::Lit(v) => Ok(cnf.const_bv(u128::from(*v), width)),
         PatExpr::LitAllOnes => Ok(cnf.const_bv(width_mask(width as u32), width)),
         PatExpr::ConstFold { op, lhs_slot, rhs_slot } => {
-            let a = &const_bvs[usize::from(*lhs_slot)];
-            let b = &const_bvs[usize::from(*rhs_slot)];
+            let a = const_bvs.get(usize::from(*lhs_slot))
+                .ok_or_else(|| format!("unbound constant #{lhs_slot}"))?;
+            let b = if op.is_unary() {
+                a
+            } else {
+                const_bvs.get(usize::from(*rhs_slot))
+                    .ok_or_else(|| format!("unbound constant #{rhs_slot}"))?
+            };
             match op {
                 ConstFoldOp::Add => Ok(cnf.mk_add(a, b)),
                 ConstFoldOp::Sub => Ok(cnf.mk_sub(a, b)),
@@ -701,6 +721,9 @@ fn bitblast_pat(
             }
         }
         PatExpr::Op { op, args } => {
+            if args.len() != op.arity() {
+                return Err(format!("wrong number of operands for {}", op.as_str()));
+            }
             let mut kids = Vec::with_capacity(args.len());
             for a in args {
                 kids.push(bitblast_pat(a, cnf, var_bvs, const_bvs, width)?);
@@ -732,7 +755,8 @@ fn bitblast_pat(
                 SliceOp::Select => Ok(cnf.mk_bv_mux(kids[0][0], &kids[1], &kids[2])),
                 SliceOp::Shl | SliceOp::Lshr | SliceOp::Ashr => {
                     if let PatExpr::Lit(k) = args[1] {
-                        let sh = (k as usize) % width;
+                        let sh = usize::try_from(k % width as u64)
+                            .map_err(|_| "shift does not fit usize".to_owned())?;
                         let mut out = vec![cnf.lit_false; width];
                         if *op == SliceOp::Shl {
                             for i in sh..width {
@@ -767,7 +791,7 @@ struct CdclSolver {
     num_vars: usize,
     clauses: Vec<Vec<i32>>,
     assign: Vec<i8>, // 0 = unassigned, 1 = true, -1 = false
-    level: Vec<u32>,
+    level: Vec<usize>,
     reason: Vec<Option<usize>>,
     trail: Vec<i32>,
     trail_lim: Vec<usize>,
@@ -782,6 +806,7 @@ enum SatSolve {
     Sat(Vec<bool>),
     Unsat,
     BudgetExceeded,
+    InvalidTrail,
 }
 
 impl CdclSolver {
@@ -810,8 +835,8 @@ impl CdclSolver {
     }
 
     #[inline]
-    fn decision_level(&self) -> u32 {
-        self.trail_lim.len() as u32
+    fn decision_level(&self) -> usize {
+        self.trail_lim.len()
     }
 
     fn enqueue(&mut self, lit: i32, reason: Option<usize>) {
@@ -822,14 +847,12 @@ impl CdclSolver {
         self.trail.push(lit);
     }
 
-    fn backtrack(&mut self, target_level: u32) {
-        let target = target_level as usize;
-        if self.trail_lim.len() <= target {
-            return;
+    fn backtrack(&mut self, target: usize) -> Option<()> {
+        let &cut = self.trail_lim.get(target)?;
+        if cut > self.trail.len() {
+            return None;
         }
-        let cut = self.trail_lim[target];
-        while self.trail.len() > cut {
-            let lit = self.trail.pop().unwrap();
+        for lit in self.trail.drain(cut..) {
             let v = lit.unsigned_abs() as usize;
             self.assign[v] = 0;
             self.level[v] = 0;
@@ -837,6 +860,7 @@ impl CdclSolver {
         }
         self.trail_lim.truncate(target);
         self.qhead = self.trail.len();
+        Some(())
     }
 
     fn propagate(&mut self) -> Result<Option<usize>, ()> {
@@ -884,16 +908,16 @@ impl CdclSolver {
     }
 
     /// 1-UIP conflict analysis returning `(learned_clause, backtrack_level)`.
-    fn analyze_conflict(&self, mut confl: usize) -> (Vec<i32>, u32) {
+    fn analyze_conflict(&self, mut confl: usize) -> Option<(Vec<i32>, usize)> {
         let cur_lvl = self.decision_level();
         let mut seen = vec![false; self.num_vars + 1];
         let mut learned = vec![0i32]; // slot 0 reserved for asserting 1-UIP lit
         let mut counter = 0usize;
         let mut p = 0i32;
-        let mut idx = self.trail.len();
+        let mut trail = self.trail.iter().rev();
 
         loop {
-            for &lit in &self.clauses[confl] {
+            for &lit in self.clauses.get(confl)? {
                 if lit == p {
                     continue;
                 }
@@ -909,35 +933,22 @@ impl CdclSolver {
                 }
             }
             // Walk trail backwards for next seen literal at current decision level.
-            loop {
-                idx -= 1;
-                let tl = self.trail[idx];
-                if seen[tl.unsigned_abs() as usize] {
-                    p = tl;
-                    break;
-                }
-            }
+            p = *trail.find(|lit| seen[lit.unsigned_abs() as usize])?;
             let pv = p.unsigned_abs() as usize;
             seen[pv] = false;
-            counter -= 1;
+            counter = counter.checked_sub(1)?;
             if counter == 0 {
                 learned[0] = -p;
                 break;
             }
-            confl = match self.reason[pv] {
-                Some(r) => r,
-                None => {
-                    learned[0] = -p;
-                    break;
-                }
-            };
+            confl = self.reason[pv]?;
         }
 
-        let mut bt_lvl = 0u32;
+        let mut bt_lvl = 0usize;
         for &lit in learned.iter().skip(1) {
             bt_lvl = bt_lvl.max(self.level[lit.unsigned_abs() as usize]);
         }
-        (learned, bt_lvl)
+        Some((learned, bt_lvl))
     }
 
     fn solve(mut self) -> SatSolve {
@@ -954,9 +965,13 @@ impl CdclSolver {
                 if self.conflicts >= self.conflict_limit {
                     return SatSolve::BudgetExceeded;
                 }
-                let (learned, bt_lvl) = self.analyze_conflict(c_idx);
+                let Some((learned, bt_lvl)) = self.analyze_conflict(c_idx) else {
+                    return SatSolve::InvalidTrail;
+                };
                 let assert_lit = learned[0];
-                self.backtrack(bt_lvl);
+                if self.backtrack(bt_lvl).is_none() {
+                    return SatSolve::InvalidTrail;
+                }
                 let new_idx = self.clauses.len();
                 self.clauses.push(learned);
                 self.enqueue(assert_lit, Some(new_idx));
@@ -980,6 +995,9 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
             "poison-flag side conditions require SMT/Lean refinement proof".to_owned(),
         );
     }
+    if !(1..=128).contains(&width) {
+        return CdclVerdict::UnsupportedOp(format!("invalid bit-blast width {width}"));
+    }
     let w = width as usize;
     let num_vars = rule.lhs.max_var_slot().map_or(0, |v| usize::from(v) + 1);
     let num_consts = rule.lhs.max_const_slot().map_or(0, |c| usize::from(c) + 1);
@@ -993,6 +1011,13 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
         }
     }
 
+    // Each node creates at most ten literals per bit (subtraction uses two
+    // ripple adders). Include input vectors, output XORs and two fixed literals.
+    let nodes = rule.lhs.node_count().saturating_add(rule.rhs.node_count());
+    let vectors = nodes.saturating_mul(10).saturating_add(num_vars + num_consts + 1);
+    if vectors.saturating_mul(w).saturating_add(2) > i32::MAX as usize {
+        return CdclVerdict::BudgetExceeded("CDCL literal index limit exceeded".to_owned());
+    }
     let mut cnf = CnfBuilder::new();
     let var_bvs: Vec<Vec<i32>> = (0..num_vars).map(|_| cnf.fresh_bv(w)).collect();
     let const_bvs: Vec<Vec<i32>> = (0..num_consts).map(|_| cnf.fresh_bv(w)).collect();
@@ -1023,6 +1048,7 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
 
     let solver = CdclSolver::new(cnf, budget.sat_conflict_limit, budget.sat_propagation_fuel);
     match solver.solve() {
+        SatSolve::InvalidTrail => CdclVerdict::UnsupportedOp("inconsistent CDCL conflict trail".to_owned()),
         SatSolve::Unsat => CdclVerdict::Unsat,
         SatSolve::BudgetExceeded => CdclVerdict::BudgetExceeded(format!(
             "CDCL reached deterministic limit (conflicts={}, props={})",

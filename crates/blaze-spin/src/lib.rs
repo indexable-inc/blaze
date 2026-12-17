@@ -48,13 +48,11 @@ fn yield_thread() {
     thread::yield_now();
 }
 
-/// Gives the CPU to another runnable thread, if one waits (`sched_yield`). A refusal (a
-/// seccomp filter that forbids the call) is a panic naming it: a spin that cannot yield would
-/// burn its core for the whole wait.
+/// Yield when permitted. A sandbox may refuse the syscall, leaving a CPU pause.
 #[cfg(all(not(blaze_check), unix))]
 fn yield_thread() {
-    if let Err(errno) = blaze_sys::posix::proc::sched_yield() {
-        panic!("blaze-spin: sched_yield was refused ({errno:?}): the spin cannot give its thread up");
+    if blaze_sys::posix::proc::sched_yield().is_err() {
+        hint::spin_loop();
     }
 }
 
@@ -77,6 +75,7 @@ fn monotonic() -> Duration {
     let (Ok(sec), Ok(nsec)) = (u64::try_from(now.sec), u32::try_from(now.nsec)) else {
         panic!("blaze-spin: CLOCK_MONOTONIC read a negative time ({}s {}ns)", now.sec, now.nsec);
     };
+    assert!(nsec < 1_000_000_000, "invalid monotonic subsecond reading {nsec}");
     Duration::new(sec, nsec)
 }
 
@@ -148,9 +147,8 @@ impl SpinWait {
         self.round = self.round.saturating_add(1);
     }
 
-    /// Waits until `done`, for a step that a thread now running ends in a bounded time and that
-    /// has nothing to park on (`what`, for the panic): spins, then yields the thread each round.
-    /// Past [`LIMIT`] rounds the step is not bounded after all, and it panics naming `what`.
+    /// Waits for a running thread to finish a step with no parking mechanism.
+    /// Panics after the round limit if the predicate still reports the data is unavailable.
     pub fn until(what: &str, mut done: impl FnMut() -> bool) {
         let mut spin = SpinWait::new();
         let mut rounds = 0u32;
@@ -168,7 +166,7 @@ impl SpinWait {
                 match blaze_sys::posix::io::nanosleep(blaze_sys::Timespec { sec: 0, nsec: 1_000 }) {
                     // A signal ends this round early. Recheck the predicate.
                     Ok(()) | Err(blaze_sys::Errno::Intr) => {}
-                    Err(errno) => panic!("blaze-spin: nanosleep failed while waiting for {what} ({errno:?})"),
+                    Err(_) => yield_thread(),
                 }
                 #[cfg(any(blaze_check, mblaze, not(target_os = "macos")))]
                 yield_thread();

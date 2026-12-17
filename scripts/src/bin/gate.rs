@@ -171,7 +171,11 @@ fn command_of(row: &Row, scripts: &str, base: Option<&str>) -> Result<String, Ga
         if base.len() < 7 || base.len() > 64 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(GateError::Base { base: base.to_owned() });
         }
-        command.truncate(command.len() - 2);
+        let prefix = command.strip_suffix("}'").ok_or(GateError::Row {
+            line: row.line,
+            what: "a `base` row whose last word is no JSON object in single quotes",
+        })?;
+        command.truncate(prefix.len());
         if !command.trim_end().ends_with('{') {
             command.push_str(", ");
         }
@@ -238,14 +242,12 @@ fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
         .find(|(_, line)| indent(line) == 2 && !line.trim_start().starts_with('#') && line.trim_end().ends_with(':'))
         .map_or(lines.len(), |(at, _)| at);
     let mut steps: Vec<Step> = Vec::new();
-    let mut at = start + 1;
-    while at < end {
-        let line = lines[at];
+    let mut job_lines = lines.iter().copied().enumerate().take(end).skip(start + 1).peekable();
+    while let Some((at, line)) = job_lines.next() {
         if indent(line) == 6 && line.trim_start().starts_with("- ") {
             steps.push(Step { line: at + 1, name: None, run: String::new() });
         }
         let Some(step) = steps.last_mut() else {
-            at += 1;
             continue;
         };
         if indent(line) <= 8 && !line.trim_start().starts_with('#') {
@@ -256,10 +258,8 @@ fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
                 let key_indent = indent(line) + if line.trim_start().starts_with("- ") { 2 } else { 0 };
                 if matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
                     let mut body = Vec::new();
-                    at += 1;
-                    while at < end && (lines[at].trim().is_empty() || indent(lines[at]) > key_indent) {
-                        body.push(lines[at].trim());
-                        at += 1;
+                    while let Some((_, body_line)) = job_lines.next_if(|(_, next)| next.trim().is_empty() || indent(next) > key_indent) {
+                        body.push(body_line.trim());
                     }
                     step.run = body.join(if value.starts_with('>') { " " } else { "\n" });
                     continue;
@@ -270,7 +270,6 @@ fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
                 };
             }
         }
-        at += 1;
     }
     Ok(steps)
 }
@@ -302,8 +301,8 @@ fn check_workflow(text: &str) -> Result<(), GateError> {
     }
     for (at, line) in lines.iter().enumerate() {
         let mut rest = *line;
-        while let Some(found) = rest.find("$BLAZE_SCRIPTS/") {
-            rest = &rest[found + "$BLAZE_SCRIPTS/".len()..];
+        while let Some((_, after)) = rest.split_once("$BLAZE_SCRIPTS/") {
+            rest = after;
             let script: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
             if !CI_ONLY_SCRIPTS.iter().any(|(it, _)| *it == script) {
                 return Err(GateError::Script { line: at + 1, script });
@@ -371,8 +370,9 @@ fn main_with(it: &Args) {
     let state: Mutex<(usize, Vec<Option<Outcome>>)> = Mutex::new((0, (0..rows.len()).map(|_| None).collect()));
     let wall = Instant::now();
     std::thread::scope(|scope| {
+        let mut handles = Vec::new();
         for _ in 0..workers {
-            scope.spawn(|| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     if idx >= rows.len() {
@@ -388,7 +388,8 @@ fn main_with(it: &Args) {
                         Ok(None) => Some((format!("passed its {} s", row.seconds), String::new())),
                         Err(e) => Some(("did not start".to_owned(), e)),
                     };
-                    if let Ok(mut guard) = state.lock() {
+                    {
+                        let mut guard = state.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("gate results: {e}")));
                         guard.1[idx] = Some(Outcome { took, why });
                         while guard.0 < rows.len() {
                             let cur = guard.0;
@@ -401,7 +402,7 @@ fn main_with(it: &Args) {
                                 Some((what, output)) => {
                                     println!("FAIL  {:<28} {:6.1} s  ({what}; {LIST}:{})", r.name, done.took, r.line);
                                     let lines: Vec<&str> = output.lines().collect();
-                                    for line in &lines[lines.len().saturating_sub(TAIL)..] {
+                                    for line in lines.iter().skip(lines.len().saturating_sub(TAIL)) {
                                         println!("      {line}");
                                     }
                                 }
@@ -410,7 +411,11 @@ fn main_with(it: &Args) {
                         }
                     }
                 }
-            });
+            }).unwrap_or_else(|e| fail(SCRIPT, &format!("start gate worker: {e}")));
+            handles.push(worker);
+        }
+        for worker in handles {
+            worker.join().unwrap_or_else(|_| fail(SCRIPT, "gate worker panicked"));
         }
     });
     let mut failed: Vec<&str> = Vec::new();

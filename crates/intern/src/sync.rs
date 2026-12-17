@@ -3,10 +3,6 @@
 //! in a model build (docs/plan/design/model-checker.md, "The switch").
 
 #[cfg(not(blaze_check))]
-#[allow(
-    clippy::disallowed_types,
-    reason = "named only by `arena::lock::InsertLock`, which allows it"
-)]
 pub(crate) use blaze_core::lock::{Lock, LockGuard};
 #[cfg(not(blaze_check))]
 pub(crate) use core::sync::atomic;

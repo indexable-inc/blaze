@@ -361,13 +361,12 @@ impl Args {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        match (self.limit, self.source) {
-            (Some(n), _) => Some(n),
-            (None, Source::Top | Source::LocalCache) => Some(DEFAULT_TOP_LIMIT),
-            (None, Source::Harness | Source::List) => {
+        self.limit.or_else(|| match self.source {
+            Source::Top | Source::LocalCache => Some(DEFAULT_TOP_LIMIT),
+            Source::Harness | Source::List => {
                 (self.suite == Some(Suite::Crater)).then_some(DEFAULT_TOP_LIMIT)
             }
-        }
+        })
     }
 
     fn checkpoint_path(&self, validated_root: &Path) -> PathBuf {
@@ -437,17 +436,16 @@ impl Input for Args {
         let source = Source::parse(&source_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {source_raw}", f.at("source"))))?;
 
-        let limit = match f.get("limit") {
-            None | Some(Value::Null) => None,
-            Some(_) => {
-                let raw = f.int("limit", None)?;
-                if raw <= 0 {
-                    return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
-                }
-                let n = usize::try_from(raw)
-                    .map_err(|_| InputError(format!("{} out of range: {raw}", f.at("limit"))))?;
-                Some(n)
+        let limit = if matches!(f.get("limit"), None | Some(Value::Null)) {
+            None
+        } else {
+            let raw = f.int("limit", None)?;
+            if raw <= 0 {
+                return Err(InputError(format!("{} must be >= 1, not {raw}", f.at("limit"))));
             }
+            let n = usize::try_from(raw)
+                .map_err(|_| InputError(format!("{} out of range: {raw}", f.at("limit"))))?;
+            Some(n)
         };
 
         let (source, limit) = harness.top.map_or((source, limit), |top| (Source::Top, Some(top)));
@@ -595,7 +593,7 @@ fn suite_jobs(suite: Option<Suite>) -> usize {
     match suite {
         None => DEFAULT_JOBS,
         Some(Suite::Flagship) => host_cores().clamp(1, 10),
-        Some(_) => host_cores().clamp(1, MAX_JOBS),
+        Some(Suite::Crater | Suite::RustcSuites) => host_cores().clamp(1, MAX_JOBS),
     }
 }
 
@@ -659,8 +657,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     let mut jobs_set = false;
     let mut shared_store = None;
     let mut i = 0usize;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
+    while let Some(flag) = argv.get(i).map(String::as_str) {
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
             *idx += 1;
             argv.get(*idx).cloned().ok_or_else(|| format!("missing value for {name}"))
@@ -1651,10 +1648,7 @@ fn load_list_file(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, S
             Some((n.trim(), v.trim()))
         } else {
             let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next()) {
-                (Some(n), Some(v)) => Some((n, v)),
-                (None, _) | (Some(_), None) => None,
-            }
+            parts.next().zip(parts.next())
         };
         let Some((name, version)) = pair else {
             return Err(format!(
@@ -1903,8 +1897,8 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
     let bytes = stem.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b'-' && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit) {
-            let name = &stem[..idx];
-            let version = &stem[idx + 1..];
+            let name = stem.get(..idx)?;
+            let version = stem.get(idx + 1..)?;
             if valid_crate_name(name)
                 && valid_registry_token(version)
                 && SemVer::parse(version).is_some()
@@ -2024,26 +2018,17 @@ fn append_checkpoint(path: &Path, row: &CrateResult) -> Result<(), String> {
 /// Strips ANSI CSI escape sequences so error matching and signature clustering stay clean.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            i += 2;
-            while i < bytes.len() {
-                let b = bytes[i];
-                i += 1;
-                if (0x40..=0x7e).contains(&b) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
                     break;
                 }
             }
             continue;
         }
-        if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        out.push(ch);
     }
     out
 }
@@ -2395,12 +2380,12 @@ fn strip_blaze_diag_noise(s: &str) -> String {
     if let Some((_, after_body)) = cur.strip_prefix("note: `")
         .and_then(|note| note.split_once("`: body `"))
     {
-        if let Some(end_body) = after_body.find("`: ") {
-            cur = &after_body[end_body + "`: ".len()..];
+        if let Some((_, message)) = after_body.split_once("`: ") {
+            cur = message;
         }
     }
-    if let Some(range_pos) = cur.find(", range: Range {") {
-        cur = &cur[..range_pos];
+    if let Some((message, _)) = cur.split_once(", range: Range {") {
+        cur = message;
     }
     // Normalize `PTy(11)` / `PExpr(42)` / `PPat(7)` / `PStmt(3)` / `ItemKey(123)` node numbers.
     let mut out = String::with_capacity(cur.len());
@@ -2456,9 +2441,9 @@ fn normalize_panic_thread_name(s: &str) -> String {
 
 fn normalize_token(tok: &str) -> String {
     let start = tok.trim_start_matches(['(', '[', '"', '\'', '=']);
-    let prefix = &tok[..tok.len() - start.len()];
+    let prefix = tok.strip_suffix(start).unwrap_or("");
     let trimmed = start.trim_end_matches([',', ';', ')', ']', ':', '"', '\'']);
-    let suffix = &start[trimmed.len()..];
+    let suffix = start.strip_prefix(trimmed).unwrap_or("");
     let absolute = (trimmed.starts_with('/') && trimmed.len() > 1)
         || matches!(trimmed.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
     if let Some((file, _)) = trimmed.split_once(".rs:").filter(|(_, location)| {
@@ -2485,20 +2470,21 @@ fn normalize_token(tok: &str) -> String {
             return format!("{prefix}{label}:<line>{suffix}");
         }
     }
-    if trimmed.starts_with("0x")
-        && trimmed.len() >= 6
-        && trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if trimmed.strip_prefix("0x").is_some_and(|digits| {
+        digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
         return format!("{prefix}0x<hex>{suffix}");
     }
     if matches!(trimmed.len(), 32 | 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return format!("{prefix}<hash>{suffix}");
     }
-    if trimmed.match_indices(['@', '-']).any(|(i, _)| {
-        let (name, version) = trimmed.split_at(i);
+    if trimmed.match_indices(['@', '-']).any(|(i, sep)| {
+        let (Some(name), Some(version)) = (trimmed.get(..i), trimmed.get(i + sep.len()..)) else {
+            return false;
+        };
         !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            && version[1..].split_once('.').is_some_and(|(major, rest)| {
+            && version.split_once('.').is_some_and(|(major, rest)| {
                 !major.is_empty()
                     && major.bytes().all(|b| b.is_ascii_digit())
                     && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -2682,18 +2668,18 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
     match op {
         ">=" => ver.cmp_ver(&target) != std::cmp::Ordering::Less,
         ">" => match (minor, patch) {
-            (None, _) => ver.major > major,
+            (None, None | Some(_)) => ver.major > major,
             (Some(m), None) => (ver.major, ver.minor) > (major, m),
             (Some(_), Some(_)) => ver.cmp_ver(&target) == std::cmp::Ordering::Greater,
         },
         "<=" => match (minor, patch) {
-            (None, _) => ver.major <= major,
+            (None, None | Some(_)) => ver.major <= major,
             (Some(m), None) => (ver.major, ver.minor) <= (major, m),
             (Some(_), Some(_)) => ver.cmp_ver(&target) != std::cmp::Ordering::Greater,
         },
         "<" => ver.cmp_ver(&target) == std::cmp::Ordering::Less,
         "=" => match (minor, patch) {
-            (None, _) => ver.major == major,
+            (None, None | Some(_)) => ver.major == major,
             (Some(m), None) => ver.major == major && ver.minor == m,
             (Some(_), Some(_)) => ver.cmp_ver(&target) == std::cmp::Ordering::Equal,
         },
@@ -2756,12 +2742,18 @@ struct IndexVersion {
 
 /// Computes the RFC 2789 crates.io sparse-index relative path for `crate_name`.
 fn sparse_index_relpath(crate_name: &str) -> String {
+    if !valid_crate_name(crate_name) {
+        fail(SCRIPT, &format!("invalid sparse index crate name {crate_name:?}"));
+    }
     let lower = crate_name.to_ascii_lowercase();
-    match lower.len() {
-        1 => format!("1/{lower}"),
-        2 => format!("2/{lower}"),
-        3 => format!("3/{}/{lower}", &lower[..1]),
-        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    match lower.as_bytes() {
+        [] => fail(SCRIPT, "empty sparse index crate name"),
+        [_] => format!("1/{lower}"),
+        [_, _] => format!("2/{lower}"),
+        [a, _, _] => format!("3/{}/{lower}", char::from(*a)),
+        [a, b, c, d, ..] => format!(
+            "{}{}/{}{}/{lower}", char::from(*a), char::from(*b), char::from(*c), char::from(*d)
+        ),
     }
 }
 
@@ -2868,7 +2860,8 @@ impl SparseIndexCache {
         }
         let lower = crate_name.to_ascii_lowercase();
         {
-            let guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.mem.lock()
+                .map_err(|e| format!("read sparse index cache for {crate_name}: {e}"))?;
             if let Some(cached) = guard.get(&lower) {
                 return Ok(cached.clone());
             }
@@ -2911,7 +2904,8 @@ impl SparseIndexCache {
             publish_cache(&cache_file, &text)?;
         }
         {
-            let mut guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.mem.lock()
+                .map_err(|e| format!("update sparse index cache for {crate_name}: {e}"))?;
             guard.insert(lower, parsed.clone());
         }
         Ok(parsed)
@@ -3163,8 +3157,8 @@ fn extract_toml_path_value(trimmed_line: &str) -> Option<String> {
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
     let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let value = rest[..end].trim();
+    let (path, _) = rest.split_once('"')?;
+    let value = path.trim();
     if value.is_empty() {
         None
     } else {
@@ -3178,7 +3172,7 @@ fn extract_toml_path_value(trimmed_line: &str) -> Option<String> {
 /// and records any explicit `path = "..."` entries from stripped target sections so those files
 /// can also be removed from the temporary check workspace (preventing ownerless-body failures).
 fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
-    let mut out = String::with_capacity(toml_text.len() + 64);
+    let mut out = String::with_capacity(toml_text.len());
     let mut extra_paths = Vec::new();
     let mut skip_section = false;
     let mut skip_is_extra_target = false;
@@ -3513,7 +3507,7 @@ const DISABLED_TEST_CFG_ATOM: &str = "feature = \"__blaze_corpus_disabled_test\"
 /// `foo::test`, and `$test`.
 fn rewrite_cfg_predicate(pred: &str) -> String {
     let bytes = pred.as_bytes();
-    let mut out = String::with_capacity(pred.len() + 32);
+    let mut out = String::with_capacity(pred.len());
     let mut i = 0usize;
     let mut prev_sig: Option<u8> = None;
 
@@ -3575,12 +3569,10 @@ fn rewrite_cfg_predicate(pred: &str) -> String {
     out
 }
 
-/// Rewrites `cfg_attr(<pred>, <attr...>)` inner arguments: rewrites `<pred>` via
-/// [`rewrite_cfg_predicate`], and also disables nested `cfg(...)`, `cfg_attr(...)`, or bare `test`
-/// in `<attr...>` (e.g. `#[cfg_attr(not(target_arch = "wasm32"), test)]`).
-fn rewrite_cfg_attr_inner(inner: &str) -> String {
+/// Split only at top-level ASCII commas, preserving whitespace and empty arguments.
+fn cfg_attr_parts(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
-    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut parts = Vec::new();
     let mut seg_start = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -3600,69 +3592,75 @@ fn rewrite_cfg_attr_inner(inner: &str) -> String {
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
             b',' if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push((seg_start, i));
+                parts.push(&inner[seg_start..i]);
                 seg_start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    parts.push((seg_start, bytes.len()));
-
-    let mut out = String::with_capacity(inner.len() + 16);
-    for (idx, &(s, e)) in parts.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let slice = &inner[s..e];
-        if idx == 0 {
-            out.push_str(&rewrite_cfg_predicate(slice));
-        } else {
-            out.push_str(&rewrite_nested_attr_item(slice));
-        }
-    }
-    out
+    parts.push(&inner[seg_start..]);
+    parts
 }
 
-fn rewrite_nested_attr_item(item: &str) -> String {
-    let bytes = item.as_bytes();
-    let start = skip_ws_and_comments(bytes, 0);
-    if start >= bytes.len() || !is_ident_start(bytes[start]) {
-        return item.to_owned();
+/// Rewrite nested `cfg_attr` arguments without growing the call stack with source depth.
+fn rewrite_cfg_attr_inner(inner: &str) -> String {
+    enum Piece<'a> {
+        Args(&'a str),
+        Attribute(&'a str),
+        Literal(&'a str),
     }
-    let ident_end = scan_ident_end(bytes, start);
-    let ident = &item[start..ident_end];
-    let after_ident = skip_ws_and_comments(bytes, ident_end);
-
-    if ident == "test" && after_ident >= bytes.len() {
-        let mut out = String::with_capacity(item.len() + DISABLED_TEST_CFG_ATOM.len() + 8);
-        out.push_str(&item[..start]);
-        out.push_str("cfg(");
-        out.push_str(DISABLED_TEST_CFG_ATOM);
-        out.push(')');
-        out.push_str(&item[ident_end..]);
-        return out;
-    }
-    if matches!(ident, "cfg" | "cfg_attr") {
-        let Some(close) = find_matching_delim(item, after_ident, b'(', b')') else {
-            return item.to_owned();
+    let mut out = String::with_capacity(inner.len());
+    let mut pending = vec![Piece::Args(inner)];
+    while let Some(piece) = pending.pop() {
+        let item = match piece {
+            Piece::Literal(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Piece::Args(args) => {
+                let mut parts = cfg_attr_parts(args).into_iter();
+                if let Some(predicate) = parts.next() {
+                    out.push_str(&rewrite_cfg_predicate(predicate));
+                }
+                pending.extend(parts.rev().map(Piece::Attribute));
+                continue;
+            }
+            Piece::Attribute(item) => item,
         };
-        let tail = skip_ws_and_comments(bytes, close + 1);
-        if tail >= bytes.len() {
-            let arg_inner = &item[after_ident + 1..close];
-            let rewritten = if ident == "cfg" {
-                rewrite_cfg_predicate(arg_inner)
-            } else {
-                rewrite_cfg_attr_inner(arg_inner)
-            };
-            let mut out = String::with_capacity(item.len() + 16);
-            out.push_str(&item[..after_ident + 1]);
-            out.push_str(&rewritten);
-            out.push_str(&item[close..]);
-            return out;
+        out.push(',');
+        let bytes = item.as_bytes();
+        let start = skip_ws_and_comments(bytes, 0);
+        let ident_end = scan_ident_end(bytes, start);
+        let ident = &item[start..ident_end];
+        let after_ident = skip_ws_and_comments(bytes, ident_end);
+        if ident == "test" && after_ident == bytes.len() {
+            out.push_str(&item[..start]);
+            out.push_str("cfg(");
+            out.push_str(DISABLED_TEST_CFG_ATOM);
+            out.push(')');
+            out.push_str(&item[ident_end..]);
+            continue;
         }
+        if matches!(ident, "cfg" | "cfg_attr") {
+            let close = find_matching_delim(item, after_ident, b'(', b')');
+            if let Some(end) = close.filter(|&pos| {
+                skip_ws_and_comments(bytes, pos + 1) == bytes.len()
+            }) {
+                out.push_str(&item[..after_ident + 1]);
+                pending.push(Piece::Literal(&item[end..]));
+                let args = &item[after_ident + 1..end];
+                if ident == "cfg" {
+                    out.push_str(&rewrite_cfg_predicate(args));
+                } else {
+                    pending.push(Piece::Args(args));
+                }
+                continue;
+            }
+        }
+        out.push_str(item);
     }
-    item.to_owned()
+    out
 }
 
 /// Token-aware rewriter that disables `cfg(test)` predicates (`#[cfg(...)]`, `#![cfg(...)]`,
@@ -3675,7 +3673,7 @@ fn rewrite_nested_attr_item(item: &str) -> String {
 /// keeps 100% of real library/binary bodies checked while eliminating false dev-dep failures.
 fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
     let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 32);
+    let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -4330,9 +4328,12 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
     }
     let first_error = extract_first_error(combined);
     let (status, code) = classify_status(ended, combined, &first_error);
-    match (directives.expect_pass, status) {
-        (false, Status::Ok) => (Status::CompileErr, code),
-        (false, Status::CompileErr) => {
+    if directives.expect_pass {
+        return (status, code);
+    }
+    match status {
+        Status::Ok => (Status::CompileErr, code),
+        Status::CompileErr => {
             let output = strip_ansi(combined);
             if directives.error_patterns.iter().all(|pattern| output.contains(pattern)) {
                 (Status::Ok, code)
@@ -4340,8 +4341,7 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
                 (status, code)
             }
         }
-        (true, _)
-        | (false, Status::CrashSignal | Status::Timeout | Status::FetchErr | Status::SkippedPlatform) => {
+        Status::CrashSignal | Status::Timeout | Status::FetchErr | Status::SkippedPlatform => {
             (status, code)
         }
     }
@@ -4531,7 +4531,8 @@ fn check_sharded_tmpfs_budget(
     logs_dir: &Path,
     force: bool,
 ) {
-    let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = state.lock()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("read tmpfs budget: {e}")));
     guard.completed_since_check += 1;
     if !force && guard.completed_since_check < TMPFS_CHECK_INTERVAL_CRATES {
         return;
@@ -4583,7 +4584,7 @@ fn check_sharded_tmpfs_budget(
             cleanup_log_file(&p);
         }
     }
-    guard.gc_runs += 1;
+    guard.gc_runs = guard.gc_runs.saturating_add(1);
 
     let after = dir_size_bytes(&guard.root);
     if after > guard.peak_tmpfs_bytes {
@@ -5134,7 +5135,9 @@ fn wall_quantiles(results: &[CrateResult]) -> (u64, u64, u64) {
     let mut walls: Vec<_> = results.iter().map(|r| r.wall_ms).collect();
     walls.sort_unstable();
     let median = walls.get(walls.len() / 2).copied().unwrap_or(0);
-    let p95 = walls.get(walls.len() * 95 / 100).copied().unwrap_or(0);
+    // floor(95 * n / 100) without overflowing the intermediate product.
+    let p95_index = walls.len() - walls.len().div_ceil(20);
+    let p95 = walls.get(p95_index).copied().unwrap_or(0);
     let max = walls.last().copied().unwrap_or(0);
     (median, p95, max)
 }
@@ -5774,6 +5777,9 @@ fn run_corpus(mut args: Args) {
     } else {
         args.store_shards.min(worker_count)
     };
+    if shard_count == 0 {
+        fail(SCRIPT, "at least one store shard is required");
+    }
     let shard_envs: Vec<_> = (0..shard_count)
         .map(|shard_idx| {
             let shard_home = shard_home_path(&root, shard_idx, shard_count);
@@ -5834,16 +5840,15 @@ fn run_corpus(mut args: Args) {
                 }
             }
         } else {
-            let warm_msgs: Mutex<Vec<String>> = Mutex::new(Vec::with_capacity(shard_count));
             std::thread::scope(|scope| {
+                let mut warmups = Vec::with_capacity(shard_count);
                 for (shard_idx, shard_env) in shard_envs.iter().enumerate() {
                     let work_root_ref = &work_root;
                     let logs_dir_ref = &logs_dir;
-                    let warm_msgs_ref = &warm_msgs;
                     let spawn_res = std::thread::Builder::new()
                         .name(format!("corpus-warm-{shard_idx}"))
                         .spawn_scoped(scope, move || {
-                            let msg = match warm_one_shard(
+                            match warm_one_shard(
                                 args,
                                 warm_workers,
                                 work_root_ref,
@@ -5859,23 +5864,19 @@ fn run_corpus(mut args: Args) {
                                 Err(err) => {
                                     format!("{SCRIPT}: warning: warmup shard {shard_idx} {err}\n")
                                 }
-                            };
-                            let mut guard = warm_msgs_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.push(msg);
+                            }
                         });
-                    if let Err(e) = spawn_res {
-                        fail(SCRIPT, &format!("failed to spawn warmup shard {shard_idx}: {e}"));
-                    }
+                    warmups.push(spawn_res.unwrap_or_else(|e| {
+                        fail(SCRIPT, &format!("failed to spawn warmup shard {shard_idx}: {e}"))
+                    }));
+                }
+                for (shard_idx, worker) in warmups.into_iter().enumerate() {
+                    let message = worker.join().unwrap_or_else(|_| {
+                        fail(SCRIPT, &format!("warmup shard {shard_idx} panicked"))
+                    });
+                    write_stderr(&message);
                 }
             });
-            let msgs = warm_msgs
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for msg in msgs {
-                write_stderr(&msg);
-            }
         }
     }
 
@@ -5901,13 +5902,14 @@ fn run_corpus(mut args: Args) {
     if !pending.is_empty() {
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(worker_count);
-            for worker_id in 0..worker_count {
+            for (worker_id, worker_env_ref) in
+                shard_env_refs.iter().copied().cycle().take(worker_count).enumerate()
+            {
                 let pending_ref = &pending;
                 let work_root_ref = &work_root;
                 let logs_dir_ref = &logs_dir;
                 let repos_dir_ref = &repos_dir;
                 let shard_envs_ref = shard_env_refs.as_slice();
-                let worker_env_ref = shard_envs_ref[worker_id % shard_envs_ref.len()];
                 let sparse_index_ref = &sparse_index;
                 let state_ref = &state;
                 let halted_ref = &halted;
@@ -5940,7 +5942,7 @@ fn run_corpus(mut args: Args) {
                             let (done_n, summary_line) = {
                                 let mut guard = state_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("update runner state: {e}")));
                                 if checkpoint_enabled && guard.halted_reason.is_none() {
                                     if let Err(e) = append_checkpoint(&guard.checkpoint_path, &res) {
                                         guard.halted_reason = Some(e);
@@ -5989,7 +5991,7 @@ fn run_corpus(mut args: Args) {
                             {
                                 let mut pbuf = progress_buf_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("queue progress: {e}")));
                                 pbuf.push(line);
                                 if let Some(sline) = summary_line {
                                     pbuf.push(sline);
@@ -5998,7 +6000,7 @@ fn run_corpus(mut args: Args) {
                             {
                                 let mut rbuf = results_buf_ref
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(|e| fail(SCRIPT, &format!("queue results: {e}")));
                                 rbuf.push(res);
                             }
                         }
@@ -6011,8 +6013,8 @@ fn run_corpus(mut args: Args) {
             // Main thread drains progress lines to stderr so only the main thread locks stderr.
             loop {
                 let drained = {
-                    let mut pbuf =
-                        progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut pbuf = progress_buf.lock()
+                        .unwrap_or_else(|e| fail(SCRIPT, &format!("drain progress: {e}")));
                     std::mem::take(&mut *pbuf)
                 };
                 for line in drained {
@@ -6027,24 +6029,28 @@ fn run_corpus(mut args: Args) {
                 )]
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let remaining = {
-                let mut pbuf =
-                    progress_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *pbuf)
-            };
-            for line in remaining {
-                write_stderr(&line);
+            for (worker_id, worker) in workers.into_iter().enumerate() {
+                if worker.join().is_err() {
+                    fail(SCRIPT, &format!("corpus worker {worker_id} panicked"));
+                }
             }
         });
+        let remaining = progress_buf.into_inner()
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("drain progress: {e}")));
+        for line in remaining {
+            write_stderr(&line);
+        }
     }
 
-    let fresh_results = results_buf.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh_results = results_buf.into_inner()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("collect results: {e}")));
 
     // Final exact tmpfs peak measurement.
     check_sharded_tmpfs_budget(&state, &halted, &args.blaze, &shard_env_refs, &logs_dir, true);
 
     let (peak_tmpfs_bytes, gc_runs, halted_reason) = {
-        let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.lock()
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read final runner state: {e}")));
         (guard.peak_tmpfs_bytes, guard.gc_runs, guard.halted_reason.clone())
     };
 
@@ -6689,7 +6695,12 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| {
+            fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))
+        }))
+        .collect();
     match args.as_slice() {
         [one] if one == "selftest" => selftest(),
         [one] if one == "-h" || one == "--help" => {

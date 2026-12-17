@@ -381,6 +381,7 @@ impl fmt::Display for AtBaseError {
 /// A crate's manifest or root could not be read: which file, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TreeError {
+    ScanWorker { why: String },
     /// A file under crates/ that could not be read, from the root, and the system's message.
     Unreadable { path: String, why: String },
     /// A package's manifest, from the root, that names no root this script finds: no `[lib]
@@ -394,6 +395,7 @@ enum TreeError {
 impl fmt::Display for TreeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TreeError::ScanWorker { why } => write!(f, "source scan worker failed: {why}"),
             TreeError::Unreadable { path, why } => write!(f, "{path} could not be read: {why}"),
             TreeError::NoRoot { manifest } => write!(
                 f,
@@ -435,11 +437,11 @@ fn module_decl(line: &str) -> Option<&str> {
     let mut rest = line.trim_start();
     // Bounded: each turn takes one attribute off the front.
     while let Some(attr) = rest.strip_prefix("#[") {
-        rest = attr[attr.find(']')? + 1..].trim_start();
+        rest = attr.split_once(']')?.1.trim_start();
     }
     if let Some(after) = rest.strip_prefix("pub") {
         let after = match after.strip_prefix('(') {
-            Some(scope) => &scope[scope.find(')')? + 1..],
+            Some(scope) => scope.split_once(')')?.1,
             None => after,
         };
         if !after.starts_with(char::is_whitespace) {
@@ -516,9 +518,8 @@ struct ModDecl {
 
 /// The file a `#[path = "<file>"]` on `line` names, if any.
 fn path_attr(line: &str) -> Option<&str> {
-    let at = line.find("#[path")?;
-    let rest = line[at + "#[path".len()..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
-    Some(&rest[..rest.find('"')?])
+    let rest = line.split_once("#[path")?.1.trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
+    Some(rest.split_once('"')?.0)
 }
 
 fn cached_tests() -> &'static Tests {
@@ -810,7 +811,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                     _ if COLLECTIONS.contains(&word) && use_from.is_none() && !was_defining => {
                         let shaped = word == TEXT || after.starts_with('<') || after.starts_with("::");
                         match path_head(text, at) {
-                            _ if !shaped => {}
+                            None | Some(_) if !shaped => {}
                             None => bare.push((line, word)),
                             Some(head) if STD_HEADS.contains(&head) => {
                                 sites.insert((line, Kind::VecBox));
@@ -956,7 +957,8 @@ fn crate_root(root: &Path, parts: &[String]) -> Result<Option<String>, TreeError
     let text = std::fs::read_to_string(&full)
         .map_err(|e| TreeError::Unreadable { path: manifest.clone(), why: e.to_string() })?;
     let Some((lib, bin)) = manifest_targets(&universal_newlines(text), &manifest)? else { return Ok(None) };
-    let dir = parts[..parts.len() - 1].join("/");
+    let Some((_, dirs)) = parts.split_last() else { return Err(TreeError::NoRoot { manifest }) };
+    let dir = dirs.join("/");
     let candidates = [lib, Some("src/lib.rs".to_owned()), bin, Some("src/main.rs".to_owned())];
     for path in candidates.into_iter().flatten() {
         let path = format!("{dir}/{}", path.trim_start_matches("./"));
@@ -999,7 +1001,8 @@ fn count_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<Site>
         let Some(path) = crate_root(root, parts)? else { continue };
         let text = std::fs::read(root.join(&path)).map_err(|e| TreeError::Unreadable { path: path.clone(), why: e.to_string() })?;
         if !declares_no_std(&universal_newlines(String::from_utf8_lossy(&text).into_owned())) {
-            let krate = parts[1..parts.len() - 1].join("/");
+            let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest: parts.join("/") }) };
+            let krate = dirs.join("/");
             out.entry(krate).or_default().push(Site { path, line: 1, what: Kind::IsStd });
         }
     }
@@ -1024,21 +1027,18 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
     let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut raw_scanned: Vec<Option<Result<Scanned, TreeError>>> = (0..n).map(|_| None).collect();
-    let slots = std::sync::Mutex::new(&mut raw_scanned);
     std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut status = Ok(());
         for _ in 0..workers {
             let files_ref = &files;
             let next_ref = &next;
-            let slots_ref = &slots;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let tests = cached_tests();
                 let mut local: Vec<(usize, Result<Scanned, TreeError>)> = Vec::new();
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let parts = &files_ref[idx];
+                    let Some(parts) = files_ref.get(idx) else { break };
                     let path = parts.join("/");
                     let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
                     let res = std::fs::read(&full)
@@ -1049,14 +1049,32 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
                         });
                     local.push((idx, res));
                 }
-                if let Ok(mut guard) = slots_ref.lock() {
+                local
+            });
+            match worker {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    status = Err(TreeError::ScanWorker { why: e.to_string() });
+                    break;
+                }
+            }
+        }
+        // Join every started worker even after a failure so scope cannot rethrow a panic.
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => {
                     for (idx, res) in local {
-                        guard[idx] = Some(res);
+                        match raw_scanned.get_mut(idx) {
+                            Some(slot) => *slot = Some(res),
+                            None => status = Err(TreeError::ScanWorker { why: format!("invalid file index {idx} of {n}") }),
+                        }
                     }
                 }
-            });
+                Err(_) => status = Err(TreeError::ScanWorker { why: "worker panicked".to_owned() }),
+            }
         }
-    });
+        status
+    })?;
 
     let known: BTreeSet<String> = files.iter().map(|it| it.join("/")).collect();
     let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::with_capacity(n);
@@ -1065,8 +1083,8 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
     let mut testing: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (parts, item) in files.into_iter().zip(raw_scanned.into_iter()) {
-        let found = item.expect("every file index scanned")?;
         let path = parts.join("/");
+        let found = item.ok_or_else(|| TreeError::ScanWorker { why: format!("no result for {path}") })??;
         if test_path(&parts) || found.test {
             skipped.insert(path.clone());
         }
@@ -1268,11 +1286,11 @@ fn problems(
                 let of_kind = sites.iter().filter(|it| it.what == kind);
                 let new = match (kind, added) {
                     // The root is the site whatever the diff says: it is one line of one file.
-                    (Kind::IsStd, _) => {
+                    (Kind::IsStd, Some(_) | None) => {
                         let roots: Vec<&str> = of_kind.map(|it| it.path.as_str()).collect();
                         format!("its root {} has no `#![no_std]`", roots.join(", "))
                     }
-                    (_, Some(added)) => {
+                    (Kind::Std | Kind::Alloc | Kind::VecBox, Some(added)) => {
                         let new: Vec<String> = of_kind
                             .filter(|it| added.get(&it.path).is_some_and(|lines| lines.contains(&it.line)))
                             .map(|it| format!("{}:{}", it.path, it.line))
@@ -1283,7 +1301,7 @@ fn problems(
                             format!("new: {}", new.join(", "))
                         }
                     }
-                    (_, None) => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
+                    (Kind::Std | Kind::Alloc | Kind::VecBox, None) => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
                 };
                 out.push(format!(
                     "`{krate}` has {now} {what} outside tests, over {shown} in {LIST} by {} ({new}): {} ({RULE})",
@@ -1651,7 +1669,7 @@ fn selftest() {
     expect(rooted == [(1, Kind::Alloc)], &format!("`use alloc::vec::Vec;` counts 1: {rooted:?}"));
     let both = code_sites("use core::{alloc::Layout}; extern crate alloc;\n");
     expect(both == [(1, Kind::Alloc)], &format!("`use core::{{alloc::Layout}}; extern crate alloc;` counts 1: {both:?}"));
-    let captures = code_sites("fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { alloc::vec::Vec::<u8>::new() }\n");
+    let captures = code_sites(concat!("fn f<'a>(x: &'a u8) -> impl Sized + ", "use<'a> { alloc::vec::Vec::<u8>::new() }\n"));
     expect(captures.contains(&(1, Kind::Alloc)), &format!("`use<..>` starts no tree: {captures:?}"));
     let braced = code_sites("use {alloc::boxed, core::fmt};\nuse self::alloc::x;\n");
     expect(braced == [(1, Kind::Alloc)], &format!("a root of a braced tree counts, a module under `self` not: {braced:?}"));

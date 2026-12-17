@@ -349,27 +349,26 @@ fn parse_modes_slice(raw: &[String]) -> Result<Vec<RunMode>, String> {
 }
 
 fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
-    if argv.is_empty() {
+    let Some((first, flags)) = argv.split_first() else {
         return Err(format!("missing subcommand\n\n{DOC}"));
-    }
-    if argv.len() == 1 && (argv[0] == "-h" || argv[0] == "--help") {
+    };
+    if flags.is_empty() && (first == "-h" || first == "--help") {
         write_stdout(DOC);
         exit(0);
     }
-    if argv.len() == 1 && (argv[0].trim_start().starts_with('{') || argv[0] == "-") {
-        return Ok(input::parse::<CliArgs>(&argv[0], SCRIPT));
+    if flags.is_empty() && (first.trim_start().starts_with('{') || first == "-") {
+        return Ok(input::parse::<CliArgs>(first, SCRIPT));
     }
 
-    let command = Command::parse(&argv[0])
-        .ok_or_else(|| format!("unknown subcommand `{}`\n\n{DOC}", argv[0]))?;
+    let command = Command::parse(first)
+        .ok_or_else(|| format!("unknown subcommand `{first}`\n\n{DOC}"))?;
     let mut args = CliArgs::defaults(command);
 
-    let mut i = 1usize;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            argv.get(*idx)
+    let mut flags = flags.iter();
+    while let Some(arg) = flags.next() {
+        let flag = arg.as_str();
+        let mut next_val = |name: &str| -> Result<String, String> {
+            flags.next()
                 .cloned()
                 .ok_or_else(|| format!("flag `{name}` requires a value"))
         };
@@ -379,69 +378,69 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
                 exit(0);
             }
             "--seed" => {
-                let v = next_val(&mut i, "--seed")?;
+                let v = next_val("--seed")?;
                 args.seed = v.parse::<u64>().map_err(|_| format!("invalid --seed `{v}`"))?;
             }
             "--count" => {
-                let v = next_val(&mut i, "--count")?;
+                let v = next_val("--count")?;
                 args.count = v.parse::<usize>().map_err(|_| format!("invalid --count `{v}`"))?;
             }
             "--jobs" => {
-                let v = next_val(&mut i, "--jobs")?;
+                let v = next_val("--jobs")?;
                 args.jobs = v.parse::<usize>().map_err(|_| format!("invalid --jobs `{v}`"))?;
             }
             "--edition" => {
-                let v = next_val(&mut i, "--edition")?;
+                let v = next_val("--edition")?;
                 args.edition = EditionMode::parse(&v)
                     .ok_or_else(|| format!("invalid --edition `{v}` (expected 2024 or blaze-2026.11)"))?;
             }
             "--modes" => {
-                let v = next_val(&mut i, "--modes")?;
+                let v = next_val("--modes")?;
                 args.modes = parse_modes_slice(&[v])?;
             }
             "--blaze" => {
-                args.blaze = next_val(&mut i, "--blaze")?;
+                args.blaze = next_val("--blaze")?;
             }
             "--blaze-workers" => {
-                let v = next_val(&mut i, "--blaze-workers")?;
+                let v = next_val("--blaze-workers")?;
                 args.blaze_workers =
                     v.parse::<usize>().map_err(|_| format!("invalid --blaze-workers `{v}`"))?;
             }
             "--timeout-secs" => {
-                let v = next_val(&mut i, "--timeout-secs")?;
+                let v = next_val("--timeout-secs")?;
                 args.timeout_secs =
                     v.parse::<u64>().map_err(|_| format!("invalid --timeout-secs `{v}`"))?;
             }
             "--offline" => args.offline = true,
             "--become" => args.enable_become = true,
             "--shrink" => args.shrink = true,
-            "--repro-dir" => args.repro_dir = Some(PathBuf::from(next_val(&mut i, "--repro-dir")?)),
+            "--repro-dir" => args.repro_dir = Some(PathBuf::from(next_val("--repro-dir")?)),
             "--add-canary" => {
-                args.add_canary = Some(PathBuf::from(next_val(&mut i, "--add-canary")?));
+                args.add_canary = Some(PathBuf::from(next_val("--add-canary")?));
             }
-            "--canary-name" => args.canary_name = Some(next_val(&mut i, "--canary-name")?),
-            "--path" => args.path = Some(PathBuf::from(next_val(&mut i, "--path")?)),
-            "--file" => args.file = Some(PathBuf::from(next_val(&mut i, "--file")?)),
-            "--out-dir" => args.out_dir = Some(PathBuf::from(next_val(&mut i, "--out-dir")?)),
-            "--out" => args.out_file = Some(PathBuf::from(next_val(&mut i, "--out")?)),
-            "--target-item" => args.target_item = Some(next_val(&mut i, "--target-item")?),
-            "--signature" => args.signature = Some(next_val(&mut i, "--signature")?),
+            "--canary-name" => args.canary_name = Some(next_val("--canary-name")?),
+            "--path" => args.path = Some(PathBuf::from(next_val("--path")?)),
+            "--file" => args.file = Some(PathBuf::from(next_val("--file")?)),
+            "--out-dir" => args.out_dir = Some(PathBuf::from(next_val("--out-dir")?)),
+            "--out" => args.out_file = Some(PathBuf::from(next_val("--out")?)),
+            "--target-item" => args.target_item = Some(next_val("--target-item")?),
+            "--signature" => args.signature = Some(next_val("--signature")?),
             "--max-depth" => {
-                let v = next_val(&mut i, "--max-depth")?;
+                let v = next_val("--max-depth")?;
                 args.max_depth = v.parse::<u8>().map_err(|_| format!("invalid --max-depth `{v}`"))?;
             }
             "--min-lines" => {
-                let v = next_val(&mut i, "--min-lines")?;
+                let v = next_val("--min-lines")?;
                 args.min_lines =
                     v.parse::<usize>().map_err(|_| format!("invalid --min-lines `{v}`"))?;
             }
             "--max-lines" => {
-                let v = next_val(&mut i, "--max-lines")?;
+                let v = next_val("--max-lines")?;
                 args.max_lines =
                     v.parse::<usize>().map_err(|_| format!("invalid --max-lines `{v}`"))?;
             }
             "--limit" => {
-                let v = next_val(&mut i, "--limit")?;
+                let v = next_val("--limit")?;
                 args.limit = v.parse::<usize>().map_err(|_| format!("invalid --limit `{v}`"))?;
             }
             "--include-stubs" => args.include_stubs = true,
@@ -459,7 +458,6 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
                 }
             }
         }
-        i += 1;
     }
 
     args.validated()
@@ -778,7 +776,12 @@ fn sanitize_filename(raw: &str) -> String {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|arg| {
+            fail(SCRIPT, &format!("argument is not UTF-8: {arg:?}"))
+        }))
+        .collect();
     let args = match parse_cli(&argv) {
         Ok(a) => a,
         Err(err) => fail(SCRIPT, &err),

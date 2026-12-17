@@ -3,12 +3,6 @@
 
 use crate::{Symbol, symbol::Text};
 
-macro_rules! last {
-    ( $($elems:literal,)+ ) => {
-        *[ $($elems,)* ].last().unwrap()
-    };
-}
-
 impl Integer {
     #[inline]
     pub fn as_uint(sym: &Symbol) -> Option<usize> {
@@ -53,14 +47,14 @@ macro_rules! define_symbols {
         }
 
         /// How many texts each list has, in the order of [`Lists`].
-        const LIST_LENS: &[usize] = &[ $( last!($($list_idx,)+) + 1, )* ];
+        const LIST_LENS: &[usize] = &[ $( [ $($list_idx,)+ ].len(), )* ];
 
         $(
             pub enum $list_type_name {}
             impl $list_type_name {
                 /// Where the list's first text is in [`TEXTS`].
                 const BASE: usize = DECLARED + sum_before(LIST_LENS, Lists::$list_type_name as usize);
-                const LEN: usize = last!($($list_idx,)+) + 1;
+                const LEN: usize = LIST_LENS[Lists::$list_type_name as usize];
 
                 #[cold]
                 #[inline(never)]

@@ -79,7 +79,13 @@ type HeapRow = [usize; 5];
 
 impl HeapUse {
     const fn column(self) -> usize {
-        self as usize
+        match self {
+            HeapUse::Global => 0,
+            HeapUse::SharedGlobal => 1,
+            HeapUse::TestHeap => 2,
+            HeapUse::Process | HeapUse::MainProcess => 3,
+            HeapUse::Leak => 4,
+        }
     }
 
     const fn name(self) -> &'static str {
@@ -129,11 +135,11 @@ pub(super) fn entry_file(path: &str) -> bool {
 /// The heap use the word at bytes `at..end` of `text` is, read from the path before it and the
 /// `(` after it.
 fn heap_use_of(text: &str, at: usize, end: usize) -> Option<HeapUse> {
-    if !text[end..].trim_start().starts_with('(') {
+    if !text.get(end..)?.trim_start().starts_with('(') {
         return None;
     }
-    let prev = text[..at].trim_end().strip_suffix("::").map(trailing_word)?;
-    Some(match (prev, &text[at..end]) {
+    let prev = text.get(..at)?.trim_end().strip_suffix("::").map(trailing_word)?;
+    Some(match (prev, text.get(at..end)?) {
         ("Alloc", "global") => HeapUse::Global,
         ("SharedAlloc", "global") => HeapUse::SharedGlobal,
         ("testing", "heap") => HeapUse::TestHeap,
@@ -201,11 +207,21 @@ pub(super) struct RatchetSite<T> {
 /// Each crate's sites outside test code and in it, in file and line order.
 pub(super) type RatchetCounts<T> = BTreeMap<String, (Vec<RatchetSite<T>>, Vec<RatchetSite<T>>)>;
 
+impl<T> RatchetSite<T> {
+    fn count_in<const N: usize>(&self, row: &mut [usize; N], column: usize) {
+        let Some(cell) = row.get_mut(column) else {
+            fail(SCRIPT, &format!("{}:{}: invalid ratchet column {column} for width {N}", self.path, self.line))
+        };
+        // Each call counts one distinct element of the site's backing collection.
+        *cell += 1;
+    }
+}
+
 /// Counts `sites` into an `N`-column row by `column_of`.
 pub(super) fn tally_table<T, const N: usize>(sites: &[RatchetSite<T>], column_of: impl Fn(&T) -> usize) -> [usize; N] {
     let mut row = [0; N];
     for it in sites {
-        row[column_of(&it.what)] += 1;
+        it.count_in(&mut row, column_of(&it.what));
     }
     row
 }
@@ -428,7 +444,7 @@ fn count_heap_from(root: &Path, walked: &Walked) -> Result<HeapCounts, TreeError
         let kept = |what: HeapUse| match what {
             HeapUse::MainProcess if entry => None,
             HeapUse::MainProcess => Some(HeapUse::Process),
-            other => Some(other),
+            HeapUse::Global | HeapUse::SharedGlobal | HeapUse::TestHeap | HeapUse::Process | HeapUse::Leak => Some(what),
         };
         // A leaked root counts wherever it is, test code too.
         for (line, what) in &found.heap {
@@ -514,7 +530,8 @@ pub(super) fn table_files<T, const N: usize>(counts: &RatchetCounts<T>, column_o
     let mut out: ratchet::FileCounts<N> = BTreeMap::new();
     for (outside, _) in counts.values() {
         for it in outside {
-            out.entry(it.path.clone()).or_insert([0; N])[column_of(&it.what)] += 1;
+            let row = out.entry(it.path.clone()).or_insert([0; N]);
+            it.count_in(row, column_of(&it.what));
         }
     }
     out

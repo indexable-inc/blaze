@@ -114,6 +114,10 @@ struct SourceFile {
     test_lines: Vec<bool>,
 }
 
+fn source_index(value: u32) -> usize {
+    usize::try_from(value).unwrap_or_else(|_| fail(SCRIPT, &format!("source index {value} exceeds usize")))
+}
+
 #[inline]
 fn byte_to_line(text: &str, byte: usize) -> usize {
     1 + text.as_bytes()[..byte.min(text.len())].iter().filter(|b| **b == b'\n').count()
@@ -173,6 +177,9 @@ fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
         let full = parts.iter().fold(root.to_path_buf(), |p, s| p.join(s));
         let text = blaze_script::read_text_lossy(&full)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display())));
+        if u32::try_from(text.len()).is_err() {
+            fail(SCRIPT, &format!("{rel}: source exceeds 32-bit lexer offsets"));
+        }
         let found = tests.of(&text);
         if is_test_path(&parts) || found.whole {
             test_files.insert(rel.clone());
@@ -260,13 +267,17 @@ fn vocab_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, BTreeMap<
 fn duplicates<'a>(files: &[SourceFile], alloc: Alloc<'a>) -> LintOutput<'a, cap::Vec<DuplicateFinding>> {
     let mut fps = Vec::new();
     for (idx, sf) in files.iter().enumerate() {
-        let file_fps = fingerprint_file(idx as u32, &sf.text, HealthLimits::DEFAULT.min_dup_tokens, alloc);
+        let file_id = u32::try_from(idx).unwrap_or_else(|_| fail(SCRIPT, "too many files for duplicate detection"));
+        let file_fps = fingerprint_file(file_id, &sf.text, HealthLimits::DEFAULT.min_dup_tokens, alloc);
         // Fingerprints are emitted in source order. Count each newline just once.
         let mut counted = 0;
         let mut line = 0usize;
         for &fp in file_fps.iter() {
-            let start = fp.range.start as usize;
-            line += sf.text.as_bytes()[counted..start].iter().filter(|&&b| b == b'\n').count();
+            let start = source_index(fp.range.start);
+            let span = sf.text.as_bytes().get(counted..start).unwrap_or_else(|| {
+                fail(SCRIPT, &format!("{}: invalid fingerprint span {counted}..{start}", sf.rel_path))
+            });
+            line += span.iter().filter(|&&b| b == b'\n').count();
             counted = start;
             if !sf.test_lines.get(line).copied().unwrap_or(false) {
                 fps.push(fp);
@@ -292,9 +303,10 @@ fn dup_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, usize, BTre
             CloneKind::ExactClone => "exact",
             CloneKind::NearClone => "near",
         };
-        let sf = &files[f.second_file as usize];
+        let sf = files.get(source_index(f.second_file))
+            .unwrap_or_else(|| fail(SCRIPT, &format!("unknown duplicate file ID {}", f.second_file)));
         if seen.insert((f.second_file, f.second_range.start)) {
-            let line = byte_to_line(&sf.text, f.second_range.start as usize);
+            let line = byte_to_line(&sf.text, source_index(f.second_range.start));
             out.entry(sf.krate.clone()).or_default().push(Hit {
                 path: sf.rel_path.clone(),
                 line,
@@ -421,11 +433,11 @@ struct Items {
 fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: &mut BTreeSet<PathBuf>) -> Items {
     let mut tokens = Vec::new();
     let mut lines = Vec::new();
-    let mut at = 0;
+    let mut at = 0usize;
     let mut line = 1;
     for token in tokenize(&file.text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let end = at + token.len as usize;
-        let piece = &file.text[at..end];
+        let piece = file.text.get(at..).and_then(|rest| rest.get(..source_index(token.len)))
+            .unwrap_or_else(|| fail(SCRIPT, &format!("{}: invalid token at byte {at}", file.rel_path)));
         if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. }
             | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. })
         {
@@ -433,11 +445,11 @@ fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: 
             lines.push(line);
         }
         line += piece.bytes().filter(|&b| b == b'\n').count();
-        at = end;
+        at += piece.len();
     }
 
     let path = Path::new(&file.rel_path);
-    let parent = path.parent().unwrap();
+    let parent = path.parent().unwrap_or_else(|| fail(SCRIPT, &format!("no parent for {path:?}")));
     let mut dir = if sibling_modules || path.ends_with("mod.rs") {
         parent.to_owned()
     } else {
@@ -509,7 +521,9 @@ fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: 
             ["}", ..] => {
                 depth = depth.saturating_sub(1);
                 if modules.last().is_some_and(|m| m.0 == depth) {
-                    dir = modules.pop().unwrap().1;
+                    if let Some((_, enclosing)) = modules.pop() {
+                        dir = enclosing;
+                    }
                 }
             }
             [";", ..] => attr = None,
@@ -530,7 +544,7 @@ struct Cluster {
 
 /// Findings arrive heaviest first. Join components only once per edge that connects
 /// two previously separate groups, so a triangle of near matches costs two copies.
-fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) {
+fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) -> std::fmt::Result {
     let findings = duplicates(files, alloc);
     let mut by_crate = BTreeMap::<&str, u64>::new();
     let mut sections = String::new();
@@ -542,8 +556,9 @@ fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) {
             let second = (f.second_file, f.second_range.start);
             for site in [first, second] {
                 ids.entry(site).or_insert_with(|| {
+                    let id = groups.len();
                     groups.push(Cluster { members: vec![site], wasted: 0 });
-                    groups.len() - 1
+                    id
                 });
             }
             let (mut a, mut b) = (ids[&first], ids[&second]);
@@ -556,33 +571,42 @@ fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) {
             let smaller = std::mem::take(&mut groups[b]);
             // Charge the absorbed group's representative once, even when several
             // near pairs share the same second endpoint.
-            let krate = files[smaller.members[0].0 as usize].krate.as_str();
+            let representative = smaller.members.first().and_then(|&(idx, _)| files.get(source_index(idx)))
+                .unwrap_or_else(|| fail(SCRIPT, "invalid duplicate cluster representative"));
+            let krate = representative.krate.as_str();
             for &site in &smaller.members {
                 ids.insert(site, a);
             }
             groups[a].members.extend(smaller.members);
-            groups[a].wasted += smaller.wasted + u64::from(f.wasted_tokens);
-            *by_crate.entry(krate).or_default() += u64::from(f.wasted_tokens);
+            let cost = u64::from(f.wasted_tokens);
+            groups[a].wasted = groups[a].wasted.checked_add(smaller.wasted)
+                .and_then(|total| total.checked_add(cost))
+                .unwrap_or_else(|| fail(SCRIPT, "duplicate cluster token total overflow"));
+            let total = by_crate.entry(krate).or_default();
+            *total = total.checked_add(cost)
+                .unwrap_or_else(|| fail(SCRIPT, &format!("{krate}: duplicate token total overflow")));
         }
         groups.retain(|g| !g.members.is_empty());
         groups.sort_by_key(|g| std::cmp::Reverse(g.wasted));
-        writeln!(sections, "{label} duplicate clusters ({})", groups.len()).unwrap();
+        writeln!(sections, "{label} duplicate clusters ({})", groups.len())?;
         for group in groups.iter().take(20) {
-            write!(sections, "  {} wasted tokens", group.wasted).unwrap();
+            write!(sections, "  {} wasted tokens", group.wasted)?;
             for &(idx, byte) in &group.members {
-                let file = &files[idx as usize];
-                write!(sections, "  {}:{}", file.rel_path, byte_to_line(&file.text, byte as usize)).unwrap();
+                let file = files.get(source_index(idx))
+                    .unwrap_or_else(|| fail(SCRIPT, &format!("unknown duplicate file ID {idx}")));
+                write!(sections, "  {}:{}", file.rel_path, byte_to_line(&file.text, source_index(byte)))?;
             }
             sections.push('\n');
         }
     }
     let mut ranked: Vec<_> = by_crate.into_iter().collect();
     ranked.sort_by_key(|&(_, wasted)| std::cmp::Reverse(wasted));
-    writeln!(out, "Top crates by wasted tokens").unwrap();
+    writeln!(out, "Top crates by wasted tokens")?;
     for (name, wasted) in ranked.iter().take(20) {
-        writeln!(out, "  {wasted:>8}  {name}").unwrap();
+        writeln!(out, "  {wasted:>8}  {name}")?;
     }
     out.push_str(&sections);
+    Ok(())
 }
 
 fn reachable(graph: &BTreeMap<PathBuf, Items>, mut todo: Vec<PathBuf>) -> BTreeSet<PathBuf> {
@@ -612,7 +636,7 @@ fn giant_files(files: &[SourceFile], limit: usize) -> Vec<(usize, &str)> {
     giants
 }
 
-fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
+fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> Result<String, std::fmt::Error> {
     let mut files = collect_sources(root, tests);
     files.retain(|file| {
         !file.text.lines().take(5).any(|line| {
@@ -671,7 +695,7 @@ fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
     });
 
     let mut out = String::new();
-    report_duplicates(&files, alloc, &mut out);
+    report_duplicates(&files, alloc, &mut out)?;
     let mut orphans = Vec::new();
     let mut names = BTreeMap::<&str, BTreeMap<&str, Vec<(&str, usize)>>>::new();
     for file in &files {
@@ -684,34 +708,35 @@ fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
         }
     }
     orphans.sort_unstable();
-    writeln!(out, "Orphaned source files ({})", orphans.len()).unwrap();
+    writeln!(out, "Orphaned source files ({})", orphans.len())?;
     for path in orphans {
-        writeln!(out, "  {path}").unwrap();
+        writeln!(out, "  {path}")?;
     }
     let giants = giant_files(&files, limit);
-    writeln!(out, "Giant files over {limit} LOC ({})", giants.len()).unwrap();
+    writeln!(out, "Giant files over {limit} LOC ({})", giants.len())?;
     for (loc, path) in giants {
-        writeln!(out, "  {loc} LOC  {path}").unwrap();
+        writeln!(out, "  {loc} LOC  {path}")?;
     }
     let mut collisions: Vec<_> = names.into_iter().filter(|(_, crates)| crates.len() >= 2).collect();
     collisions.sort_by_key(|(_, crates)| std::cmp::Reverse(crates.len()));
-    writeln!(out, "Cross-crate public type collisions ({})", collisions.len()).unwrap();
+    writeln!(out, "Cross-crate public type collisions ({})", collisions.len())?;
     for (name, crates) in collisions {
-        write!(out, "  {name} ({} crates)", crates.len()).unwrap();
+        write!(out, "  {name} ({} crates)", crates.len())?;
         for (krate, sites) in crates {
             for (path, line) in sites {
-                write!(out, "  {krate} {path}:{line}").unwrap();
+                write!(out, "  {krate} {path}:{line}")?;
             }
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
     let (root, base) = checkout::resolve(SCRIPT, &args.root, args.base.as_deref());
     match args.command.as_str() {
-        "jank" => print!("{}", jank(&root, tests, alloc, GIANT_FILE_LOC)),
+        "jank" => print!("{}", jank(&root, tests, alloc, GIANT_FILE_LOC)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("formatting jank report: {e}")))),
         "vocab-check" | "vocab-write" => {
             let (groups, hits) = vocab_hits(&root, tests, alloc);
             let total: usize = hits.values().map(Vec::len).sum();
@@ -810,21 +835,23 @@ fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
 }
 
 fn selftest(tests: &Tests, alloc: Alloc<'_>) {
-    let tmp = TempDir::new("dups-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    run_selftest(tests, alloc).unwrap_or_else(|e| fail(SCRIPT, &format!("selftest fixture: {e}")));
+}
+
+fn run_selftest(tests: &Tests, alloc: Alloc<'_>) -> std::io::Result<()> {
+    let tmp = TempDir::new("dups-selftest-")?;
     let root = tmp.path();
-    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n").unwrap();
-    fs::create_dir_all(root.join("crates/a/src")).unwrap();
-    fs::create_dir_all(root.join("crates/b/src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n")?;
+    fs::create_dir_all(root.join("crates/a/src"))?;
+    fs::create_dir_all(root.join("crates/b/src"))?;
     fs::write(
         root.join("crates/a/Cargo.toml"),
         "[package]\nname = 'a'\n[[bin]]\nname = 'custom'\npath = 'src/custom.rs'\n",
-    )
-    .unwrap();
+    )?;
     fs::write(
         root.join("crates/b/Cargo.toml"),
         "[package]\nname = 'b'\nautobins = false\nbuild = 'src/bootstrap.rs'\n[lib]\npath = 'src/entry.rs'\n",
-    )
-    .unwrap();
+    )?;
 
     fs::write(
         root.join("crates/a/src/lib.rs"),
@@ -854,8 +881,7 @@ pub struct Shared;
 pub enum TestOnly {}
 pub struct Fake;
 "#,
-    )
-    .unwrap();
+    )?;
     fs::write(
         root.join("crates/b/src/lib.rs"),
         r#"
@@ -882,8 +908,7 @@ mod tests {
     pub fn test_env() -> &'static str { "BLAZE_ONLY_TEST" }
 }
 "#,
-    )
-    .unwrap();
+    )?;
 
     let (exact, _, dhits) = dup_hits(root, tests, alloc);
     blaze_script::expect(SCRIPT, exact == 1 && dhits.values().map(Vec::len).sum::<usize>() == 1, &format!("alpha clone detected: exact={exact}, hits={dhits:?}"));
@@ -894,10 +919,10 @@ mod tests {
         groups == 1 && vhits.get("a").is_some_and(|v| v.len() == 1) && vhits.get("b").is_some_and(|v| v.len() == 1),
         &format!("vocab cross-crate duplicate detected: groups={groups}, hits={vhits:?}"),
     );
-    fs::write(root.join("crates/a/build.rs"), "include!(\"src/build_input.rs\");").unwrap();
-    fs::write(root.join("crates/b/src/entry.rs"), "mod lib;\n").unwrap();
-    fs::write(root.join("crates/b/src/bootstrap.rs"), "").unwrap();
-    fs::write(root.join("crates/b/src/main.rs"), "").unwrap();
+    fs::write(root.join("crates/a/build.rs"), "include!(\"src/build_input.rs\");")?;
+    fs::write(root.join("crates/b/src/entry.rs"), "mod lib;\n")?;
+    fs::write(root.join("crates/b/src/bootstrap.rs"), "")?;
+    fs::write(root.join("crates/b/src/main.rs"), "")?;
     let src = root.join("crates/a/src");
     for (name, text) in [
         ("tree.rs", "mod branch;"),
@@ -921,10 +946,10 @@ mod tests {
         ("huge_tests.rs", ""),
     ] {
         let path = src.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
+        fs::create_dir_all(path.parent().ok_or_else(|| std::io::Error::other(format!("no parent for {path:?}")))?)?;
+        fs::write(path, text)?;
     }
-    let report = jank(root, tests, alloc, 1);
+    let report = jank(root, tests, alloc, 1).unwrap_or_else(|e| fail(SCRIPT, &format!("formatting jank report: {e}")));
     for control in [
         "Top crates by wasted tokens\n",
         "exact duplicate clusters (1)\n  ",
@@ -940,6 +965,7 @@ mod tests {
     }
     blaze_script::expect(SCRIPT, !report.contains("TestOnly") && !report.contains("Fake"), &report);
     println!("{SCRIPT} selftest: ok");
+    Ok(())
 }
 
 pub(crate) fn run_cli(args: &[String]) {

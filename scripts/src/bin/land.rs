@@ -470,7 +470,7 @@ fn detach(number: u64, log_path: &Path, pid_path: &Path, work_root: &Path) {
         };
         let pid_text = ran.out();
         let pid_trimmed = pid_text.trim();
-        if pid_trimmed.parse::<u32>().ok().filter(|&p| p > 0).is_none() {
+        if !pid_trimmed.parse::<u32>().is_ok_and(|p| p > 0) {
             fail(SCRIPT, &format!("waiter launcher returned invalid PID `{pid_trimmed}`"));
         }
         if let Err(e) = atomic::write(pid_path, pid_trimmed.as_bytes()) {
@@ -490,7 +490,7 @@ fn has_exit_marker(text: &str) -> bool {
 
 fn parse_exit_marker(line: &str) -> Option<i32> {
     let rest = line.strip_prefix(EXIT_PREFIX).or_else(|| line.strip_prefix(LEGACY_EXIT_PREFIX))?;
-    rest.trim().parse::<i32>().ok()
+    Some(rest.trim().parse::<i32>().unwrap_or_else(|e| fail(SCRIPT, &format!("invalid waiter outcome {line:?}: {e}"))))
 }
 
 fn start_waiter(number: u64, cwd: &Path) -> (PathBuf, PathBuf) {
@@ -540,8 +540,12 @@ fn follow_waiter(number: u64, cwd: &Path) -> ! {
         }
         // Keep offsets in file bytes even when lossy decoding replaces invalid UTF-8.
         let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1);
-        let complete = String::from_utf8_lossy(&bytes[..complete_len]);
-        position += u64::try_from(complete_len).unwrap_or_else(|e| fail(SCRIPT, &format!("log offset: {e}")));
+        let (lines, pending) = bytes.split_at_checked(complete_len)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid line boundary in {}", log_path.display())));
+        let complete = String::from_utf8_lossy(lines);
+        let consumed = u64::try_from(complete_len).unwrap_or_else(|e| fail(SCRIPT, &format!("log offset: {e}")));
+        position = position.checked_add(consumed)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("log offset overflow in {}", log_path.display())));
         let had_new = !complete.is_empty();
         for line in complete.lines() {
             if let Some(code) = parse_exit_marker(line) {
@@ -553,7 +557,7 @@ fn follow_waiter(number: u64, cwd: &Path) -> ! {
             idle += 1;
             if idle >= 3 {
                 // Flush any trailing unterminated line before failing.
-                let trailing = String::from_utf8_lossy(&bytes[complete_len..]);
+                let trailing = String::from_utf8_lossy(pending);
                 let remainder = trailing.as_ref();
                 if let Some(code) = parse_exit_marker(remainder) {
                     exit(code);

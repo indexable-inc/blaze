@@ -326,9 +326,7 @@ mod dag {
         if prefix.ends_with('_') {
             return target.starts_with(prefix);
         }
-        target.len() > prefix.len()
-            && target.starts_with(prefix)
-            && target.as_bytes()[prefix.len()] == b'/'
+        target.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
     }
 
     /// Returns `true` if two `touches` path prefixes can overlap on any file.
@@ -753,7 +751,6 @@ mod dag {
         let mut dependents: Vec<Vec<usize>> = Vec::with_capacity(n);
         let mut deps_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
         for _ in 0..n {
-            in_degree.push(0);
             dependents.push(Vec::new());
             deps_idx.push(Vec::new());
         }
@@ -785,10 +782,10 @@ mod dag {
                             .byte(b'\'')
                     }));
                 };
-                in_degree[idx] += 1;
                 dependents[dep_i].push(idx);
                 deps_idx[idx].push(dep_i);
             }
+            in_degree.push(task.deps.len());
         }
 
         // Kahn topological sort with deterministic lexicographical tie-breaking by task id.
@@ -812,8 +809,11 @@ mod dag {
             topo.push(String::from_str(file.tasks[node].id.as_str()));
             let mut newly_zero: Vec<usize> = Vec::new();
             for &nxt in dependents[node].iter() {
-                in_degree[nxt] -= 1;
-                if in_degree[nxt] == 0 {
+                let degree = &mut in_degree[nxt];
+                *degree = degree.checked_sub(1).ok_or_else(|| {
+                    err_text(|out| out.str("inconsistent dependency count for ").str(file.tasks[nxt].id.as_str()))
+                })?;
+                if *degree == 0 {
                     newly_zero.push(nxt);
                 }
             }
@@ -891,7 +891,7 @@ mod dag {
                     if state[nxt] == 1 {
                         let cut = pos_in_stack[nxt];
                         let mut cycle = Vec::new();
-                        for &node_i in &path.as_slice()[cut..] {
+                        for &node_i in path.iter().skip(cut) {
                             cycle.push(String::from_str(file.tasks[node_i].id.as_str()));
                         }
                         cycle.push(String::from_str(file.tasks[nxt].id.as_str()));
@@ -2674,12 +2674,13 @@ fn check_canonical_round_trip_serialization() {
         dag::canonicalize(&mut reparsed);
         let canon2 = dag::task_file_to_json(&reparsed);
         check_ok(canon1.as_str() == canon2.as_str(), "canonical JSON round-trips byte-identically");
-        check_ok(reparsed.tasks[0].id.as_str() == "alpha", "tasks sorted by id");
-        check_ok(reparsed.tasks[1].notes.is_none(), "empty notes stripped on canonicalize");
+        let [first, second] = reparsed.tasks.as_slice() else {
+            blaze_script::fail(SCRIPT, "expected two canonical tasks");
+        };
+        check_ok(first.id.as_str() == "alpha", "tasks sorted by id");
+        check_ok(second.notes.is_none(), "empty notes stripped on canonicalize");
         check_ok(
-            reparsed.tasks[1].touches.len() == 2
-                && reparsed.tasks[1].touches[0].as_str() == "crates/a/"
-                && reparsed.tasks[1].touches[1].as_str() == "crates/z/",
+            matches!(second.touches.as_slice(), [a, z] if a.as_str() == "crates/a/" && z.as_str() == "crates/z/"),
             "touches normalized, sorted, and deduplicated",
         );
     }

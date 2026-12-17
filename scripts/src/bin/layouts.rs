@@ -127,11 +127,10 @@ fn says_earlier(name: &str) -> bool {
 /// Whether the constants of `path` (from the root) are read: a `.rs` file under crates/ that is
 /// no test, bench or build script.
 fn scanned(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    let file = parts.last().copied().unwrap_or("");
+    let Some((dir, file)) = path.rsplit_once('/') else { return false };
     path.starts_with("crates/")
         && file.ends_with(".rs")
-        && !parts[..parts.len() - 1].iter().any(|p| SKIPPED.contains(p))
+        && !dir.split('/').any(|p| SKIPPED.contains(&p))
         && file != "tests.rs"
         && file != "build.rs"
         && !file.ends_with("_tests.rs")
@@ -143,24 +142,32 @@ fn value_end(text: &str, from: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut at = from;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'(' | b'[' | b'{' => depth += 1,
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'[' | b'{' => depth = depth.checked_add(1)?,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b';' if depth == 0 => return Some(at),
             b'"' => {
                 // A raw string's hashes come before its quote: `r#"`.
-                let hashes = text[from..at].bytes().rev().take_while(|b| *b == b'#').count();
-                let raw = at >= hashes + 1 && bytes[at - hashes - 1] == b'r';
+                let prefix = text.get(from..at)?;
+                let stem = prefix.trim_end_matches('#');
                 at += 1;
-                if raw {
-                    let close = format!("\"{}", "#".repeat(hashes));
-                    at += text[at..].find(&close)? + close.len() - 1;
+                if stem.ends_with('r') {
+                    let close = format!("\"{}", prefix.get(stem.len()..)?);
+                    at += text.get(at..)?.find(&close)? + close.len();
                 } else {
-                    while at < bytes.len() && bytes[at] != b'"' {
-                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    loop {
+                        let next = *bytes.get(at)?;
+                        at += 1;
+                        if next == b'"' {
+                            break;
+                        }
+                        if next == b'\\' {
+                            at += 1;
+                        }
                     }
                 }
+                continue;
             }
             // A character literal (`';'`, `'\''`); a lifetime has no closing quote near.
             b'\'' if bytes.get(at + 1) == Some(&b'\\') => {
@@ -196,8 +203,8 @@ fn consts(p: &Patterns, text: &str) -> BTreeMap<String, String> {
             // The type's own `;` (`[u8; 8]`) is inside brackets, so the first one outside ends it.
             let abs_end = start + whole.end();
             if let Some(end) = value_end(text, abs_end) {
-                let item = &text[abs_end..end];
-                let value = item.find('=').map_or("", |eq| &item[eq + 1..]);
+                let Some(item) = text.get(abs_end..end) else { fail(SCRIPT, "invalid layout constant boundaries") };
+                let value = item.split_once('=').map_or("", |(_, value)| value);
                 out.entry(name.as_str().to_owned())
                     .or_insert_with(|| value.split_whitespace().collect::<Vec<_>>().join(" "));
             }
@@ -412,7 +419,7 @@ fn main_with(it: &Args) {
     println!(
         "{SCRIPT}: {} layout constants, each listed: {tested} with a previous-layout test, {untested} persisted with none yet, {} not persisted",
         rows.len(),
-        rows.len() - tested - untested
+        rows.values().filter(|v| matches!(v, Verdict::NotPersisted(_))).count()
     );
 }
 

@@ -17,7 +17,7 @@
 //! one twice its size, published once full; the tables it outgrew are kept, as a reader may be
 //! probing one, so a shard's tables cost at most twice its last.
 //!
-//! Shards are a power of two of at least four times the core count, chosen once per process
+//! Shards are a power of two targeting four times the core count, chosen once per process
 //! (docs/plan/design/end-state.md D179). Readers load only the packed
 //! table pointers, which change when a table grows; writers lock a separate, padded array, so a
 //! write never dirties a line a reader loads.
@@ -59,9 +59,9 @@ const LAST_CHUNK: usize = 2 * 1024 * 1024;
 fn shard_bits() -> u32 {
     static BITS: OnceLock<u32> = OnceLock::new();
     *BITS.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .expect("intern: the core count to size interner shards (available_parallelism)")
-            .get();
+        // Parallelism is a sizing hint only. Bound each padded writer array to 65536
+        // shards even if the platform returns an implausible core count.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(1 << 14));
         (cores * 4).next_power_of_two().trailing_zeros().max(LEAST_SHARD_BITS)
     })
 }
@@ -101,14 +101,19 @@ impl Table {
     /// Read from fresh pages in place: a zero control word is every slot empty.
     #[cfg(not(blaze_check))]
     fn new(groups: usize) -> Table {
-        debug_assert!(groups.is_power_of_two());
-        Table { groups: space::zeroed(groups), hashes: space::zeroed(groups * GROUP) }
+        let slots = groups.checked_mul(GROUP)
+            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        Table { groups: space::zeroed(groups), hashes: space::zeroed(slots) }
     }
 
     /// The checker's atomics are not plain words, so a model build makes each one.
     #[cfg(blaze_check)]
     fn new(groups: usize) -> Table {
-        debug_assert!(groups.is_power_of_two());
+        let slots = groups.checked_mul(GROUP)
+            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        if Layout::array::<Group>(groups).is_err() || Layout::array::<AtomicU64>(slots).is_err() {
+            space::capacity_exhausted("probe table layout overflow");
+        }
         let group = |_| Group {
             ctrl: AtomicU64::new(0),
             values: core::array::from_fn(|_| {
@@ -119,7 +124,7 @@ impl Table {
             // alloc: a shard's table, once a doubling, over the inserts that filled the last
             groups: (0..groups).map(group).collect(),
             // alloc: as the groups
-            hashes: (0..groups * GROUP).map(|_| AtomicU64::new(0)).collect(),
+            hashes: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -141,8 +146,7 @@ impl Table {
         };
         swiss::find_or_vacant(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
             // Acquire on the tag orders the slot's writes before this load.
-            let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))
-                .expect("a published slot holds a value");
+            let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))?;
             matches(value).then_some(value)
         })
     }
@@ -280,7 +284,10 @@ impl Vacant<'_> {
                 return table;
             }
         }
-        let groups = current.map_or(FIRST_GROUPS, |table| table.groups.len() * 2);
+        let groups = current.map_or(FIRST_GROUPS, |table| {
+            table.groups.len().checked_mul(2)
+                .unwrap_or_else(|| space::capacity_exhausted("probe group count overflow"))
+        });
         let grown = Table::new(groups);
         if let Some(old) = current {
             // Relaxed: every write to the table was made by a holder of the lock we hold.
@@ -306,11 +313,6 @@ impl Vacant<'_> {
 }
 
 mod lock {
-    #![allow(
-        clippy::disallowed_types,
-        reason = "the one lock of `intern`, named and bounded as docs/plan/design/end-state.md D179 asks"
-    )]
-
     use core::ops::{Deref, DerefMut};
 
     use super::State;
@@ -382,14 +384,18 @@ impl Bump {
         let size = layout.size().max(1);
         let align = layout.align();
         if align > CHUNK_ALIGN || size > LAST_CHUNK / 4 {
-            return space::claim(Layout::from_size_align(size, align).expect("a value's layout"));
+            // claim itself reserves at least one byte for zero-sized values.
+            return space::claim(layout);
         }
-        let mut pad = self.cursor.next_multiple_of(align) - self.cursor;
+        // Only the low bits of the cursor determine padding. Both padding and
+        // size are bounded by LAST_CHUNK, and the claimed chunk bounds cursor.
+        let mut pad = (align - (self.cursor & (align - 1))) & (align - 1);
         if pad + size > self.left {
             let bytes = self.next.max(size.next_multiple_of(CHUNK_ALIGN));
-            self.next = (self.next * 2).min(LAST_CHUNK);
+            self.next = self.next.saturating_mul(2).min(LAST_CHUNK);
             self.cursor = space::claim_offset(
-                Layout::from_size_align(bytes, CHUNK_ALIGN).expect("a chunk's layout"),
+                Layout::from_size_align(bytes, CHUNK_ALIGN)
+                    .unwrap_or_else(|error| space::capacity_exhausted(error)),
             );
             self.left = bytes;
             pad = 0;
@@ -663,7 +669,7 @@ mod tests {
     #[test]
     fn shards_scale_with_cores() {
         let store = Store::new();
-        let cores = std::thread::available_parallelism().unwrap().get();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(1 << 14));
         assert!(store.shards().is_power_of_two());
         assert!(store.shards() >= cores * 4);
         assert!(store.shards() >= 1 << LEAST_SHARD_BITS);

@@ -220,8 +220,8 @@ impl Input for Args {
 
 fn crate_of(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
-    let at = parts.iter().position(|it| *it == "src").unwrap_or(parts.len() - 1);
-    if at >= 1 { parts[at - 1] } else { parts[0] }.to_owned()
+    let at = parts.iter().position(|it| *it == "src").unwrap_or_else(|| parts.len().saturating_sub(1));
+    parts.get(at.saturating_sub(1)).copied().unwrap_or(path).to_owned()
 }
 
 /// The level a file's own machinery gives its statements.
@@ -333,7 +333,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
 fn module_of(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     let at = parts.iter().position(|it| *it == "src").map_or(0, |it| it + 1);
-    let mut module: Vec<&str> = parts[at.min(parts.len())..].iter().map(|it| it.strip_suffix(".rs").unwrap_or(it)).collect();
+    let mut module: Vec<&str> = parts.into_iter().skip(at).map(|it| it.strip_suffix(".rs").unwrap_or(it)).collect();
     if module.last().is_some_and(|it| matches!(*it, "lib" | "main" | "mod")) {
         module.pop();
     }
@@ -343,10 +343,10 @@ fn module_of(path: &str) -> String {
 /// How the words of a section's item say it is held: its claim, `evidenced`, `unverified` or
 /// `none`, and its pointers or its reason.
 fn held_by(p: &Patterns, words: &str) -> (String, &'static str, Vec<String>) {
-    if let Some(at) = words.find("Evidence:") {
+    if let Some((claim, evidence)) = words.split_once("Evidence:") {
         let pointers: Vec<String> = p
             .pointer
-            .captures_iter(&words[at..])
+            .captures_iter(evidence)
             .filter_map(|c| match (c.get(1), c.get(2)) {
                 (Some(rust), _) => Some(format!("`{}`", rust.as_str())),
                 (_, Some(lean)) => Some(format!("Lean {}", lean.as_str())),
@@ -354,12 +354,12 @@ fn held_by(p: &Patterns, words: &str) -> (String, &'static str, Vec<String>) {
             })
             .collect();
         let held = if pointers.is_empty() { "none" } else { "evidenced" };
-        return (strip(&words[..at]).to_owned(), held, pointers);
+        return (strip(claim).to_owned(), held, pointers);
     }
-    if let Some(at) = words.find("Unverified:") {
-        let why = strip(words[at + "Unverified:".len()..].trim_end_matches('.'));
+    if let Some((claim, reason)) = words.split_once("Unverified:") {
+        let why = strip(reason.trim_end_matches('.'));
         let (held, reason) = if why.is_empty() { ("none", vec![]) } else { ("unverified", vec![why.to_owned()]) };
-        return (strip(&words[..at]).to_owned(), held, reason);
+        return (strip(claim).to_owned(), held, reason);
     }
     (strip(words).to_owned(), "none", vec![])
 }
@@ -622,23 +622,24 @@ fn page(found: &Found) -> String {
 
 /// What a ledger at `base` held: each listed claim's level, and each crate's open count.
 fn base_ledger(p: &Patterns, text: &str) -> Option<(BTreeMap<String, String>, BTreeMap<String, usize>)> {
-    let at = text.find("\n## Claims\n")?;
+    let (_, body) = text.split_once("\n## Claims\n")?;
     let mut levels = BTreeMap::new();
     let mut open = BTreeMap::new();
-    for line in splitlines(&text[at..]) {
+    for line in splitlines(body) {
         if let Some(row) = p.row.captures(line) {
             levels.insert(row[1].to_owned(), row[2].to_owned());
             continue;
         }
         let cells: Vec<&str> = line.split('|').map(strip).collect();
         // `| crate | none | unverified | ...`: the empty cells either side of the bars.
-        if cells.len() == RUNGS.len() + 3 && cells[1] != "crate" && !cells[1].starts_with("---") {
-            let count = |at: usize| cells[at].parse::<usize>()
+        let [_, krate, none, unverified, ..] = cells.as_slice() else { continue };
+        if cells.len() == RUNGS.len() + 3 && *krate != "crate" && !krate.starts_with("---") {
+            let count = |cell: &str| cell.parse::<usize>()
                 .unwrap_or_else(|e| fail(SCRIPT, &format!("base {LIST}: invalid count in {line:?}: {e}")));
-            let total = count(2).checked_add(count(3))
+            let total = count(none).checked_add(count(unverified))
                 .unwrap_or_else(|| fail(SCRIPT, &format!("base {LIST}: open count overflow in {line:?}")));
-            if open.insert(cells[1].to_owned(), total).is_some() {
-                fail(SCRIPT, &format!("base {LIST}: duplicate totals for {}", cells[1]));
+            if open.insert((*krate).to_owned(), total).is_some() {
+                fail(SCRIPT, &format!("base {LIST}: duplicate totals for {krate}"));
             }
         }
     }
@@ -713,18 +714,16 @@ fn find(p: &Patterns, root: &Path) -> Found {
     let mut slots: Vec<Option<Result<PerFile, String>>> = (0..n).map(|_| None).collect();
     let slots_mutex = std::sync::Mutex::new(&mut slots);
     std::thread::scope(|scope| {
+        let mut handles = Vec::new();
         for _ in 0..workers {
             let listed_ref = &listed;
             let next_ref = &next;
             let slots_ref = &slots_mutex;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let mut local: Vec<(usize, Result<PerFile, String>)> = Vec::new();
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let path = listed_ref[idx];
+                    let Some(&path) = listed_ref.get(idx) else { break };
                     let text = match std::fs::read_to_string(root.join(path)) {
                         Ok(raw) => blaze_script::universal_newlines(raw),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -759,7 +758,11 @@ fn find(p: &Patterns, root: &Path) -> Found {
                 for (idx, res) in local {
                     guard[idx] = Some(res);
                 }
-            });
+            }).unwrap_or_else(|e| fail(SCRIPT, &format!("start scan worker: {e}")));
+            handles.push(worker);
+        }
+        for worker in handles {
+            worker.join().unwrap_or_else(|_| fail(SCRIPT, "scan worker panicked"));
         }
     });
     let mut entries: Vec<Entry> = Vec::new();
@@ -817,11 +820,12 @@ fn problems(found: &Found, root: Option<&Path>) -> Vec<String> {
         }
     }
     for (path, its) in &found.controls {
+        let Some(first) = its.first() else { continue };
         if !stated.contains(path.as_str()) {
             out.push(format!(
                 "{path}: {} controls no stated invariant: open the checked test's doc comment \
                  with `/// The invariant: ...`",
-                its[0]
+                first
             ));
         }
     }
@@ -1009,22 +1013,22 @@ fn selftest(p: &Patterns) {
         &format!("a property test on the tape is tested, a model has no level: {entries:?}"),
     );
     let (plain, _) = scanned(p, "a.rs", "/// The invariant: x.\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n");
-    expect(plain[0].level == "tested", &format!("a plain test is tested: {plain:?}"));
+    expect(plain.first().is_some_and(|it| it.level == "tested"), &format!("a plain test is tested: {plain:?}"));
     let (flight, _) = scanned(
         p,
         "a.rs",
         "use blaze_sim::{Config, Flight};\n\n/// The invariant: x.\n#[test]\nfn t() { blaze_sim::check(Config::cases(64), |tape| { let mut flight = Flight::new(); }); }\n",
     );
-    expect(flight[0].level == "simulated", &format!("a test that holds a `Flight` is simulated: {flight:?}"));
+    expect(flight.first().is_some_and(|it| it.level == "simulated"), &format!("a test that holds a `Flight` is simulated: {flight:?}"));
     let (simmed, _) = scanned(p, "a.rs", "use blaze_core::sim::Sim;\n\n/// The invariant: x.\nfn t() {}\n");
-    expect(simmed[0].level == "simulated", &format!("a file on the simulation is simulated: {simmed:?}"));
+    expect(simmed.first().is_some_and(|it| it.level == "simulated"), &format!("a file on the simulation is simulated: {simmed:?}"));
     let (seeded, _) = scanned(p, "a.rs", "/// The invariant: x.\n#[bstd::test(without(Crashes))]\nfn t(cx: &Cx, io: Io) {}\n");
-    expect(seeded[0].level == "simulated", &format!("a `#[bstd::test]` is simulated: {seeded:?}"));
+    expect(seeded.first().is_some_and(|it| it.level == "simulated"), &format!("a `#[bstd::test]` is simulated: {seeded:?}"));
     let (proved, _) =
         scanned(p, "a.rs", "/// The refinement (proved: proofs/A.lean): the map is the model.\nfn t() {}\n");
     expect(
-        (proved[0].level.as_str(), proved[0].proof.as_str(), proved[0].statement.as_str())
-            == ("proved", "proofs/A.lean", "the map is the model."),
+        proved.first().map(|it| (it.level.as_str(), it.proof.as_str(), it.statement.as_str()))
+            == Some(("proved", "proofs/A.lean", "the map is the model.")),
         &format!("{proved:?}"),
     );
     let (bare, _) = scanned(p, "a.rs", "/// The invariant (proved): x.\nfn t() {}\n");

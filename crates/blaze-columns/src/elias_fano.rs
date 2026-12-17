@@ -253,41 +253,52 @@ impl<'a> EliasFanoView<'a> {
     }
 
     #[inline(always)]
-    fn select1(&self, i: usize) -> (usize, u64) {
-        ef::select_from(i, self.ones, self.high.len() / 8, |w| self.word(w)).expect("verified one rank")
+    fn select1(&self, i: usize) -> Option<(usize, u64)> {
+        if i >= self.n {
+            return None;
+        }
+        ef::select_from(i, self.ones, self.high.len() / 8, |w| self.word(w))
     }
 
     #[inline(always)]
-    fn select0(&self, bucket: usize) -> usize {
+    fn select0(&self, bucket: usize) -> Option<usize> {
         // A valid zero rank is reached before the last word's padding.
-        ef::select_from(bucket, self.zeros, self.high.len() / 8, |w| !self.word(w)).expect("verified zero rank").0
+        ef::select_from(bucket, self.zeros, self.high.len() / 8, |w| !self.word(w)).map(|(at, _)| at)
     }
 
-    /// Like indexing a slice, requires i < len().
+    /// Clamp past-end reads to the final offset (zero for an empty column).
+    /// Use `checked_get` to distinguish a missing offset.
     #[inline(always)]
     pub fn get(&self, i: usize) -> u64 {
-        assert!(i < self.n, "offset index past end");
-        self.value(self.select1(i).0, i)
+        self.checked_get(i).unwrap_or(self.universe)
     }
 
     #[inline(always)]
     pub fn checked_get(&self, i: usize) -> Option<u64> {
-        if i < self.n { Some(self.get(i)) } else { None }
+        Some(self.value(self.select1(i)?.0, i))
     }
 
-    /// Panics unless both i and i + 1 are below the length.
+    /// Adjacent offsets, or an empty span at the end if no pair remains.
     #[inline(always)]
     pub fn get_pair(&self, i: usize) -> (u64, u64) {
-        assert!(i < self.n.saturating_sub(1), "offset pair past end");
-        let (at, rest) = self.select1(i);
+        let end = (self.universe, self.universe);
+        if i >= self.n.saturating_sub(1) {
+            return end;
+        }
+        let Some((at, rest)) = self.select1(i) else {
+            return end;
+        };
         let w = at / 64;
         let next = if rest != 0 {
             w * 64 + idx(rest.trailing_zeros())
         } else {
-            (w + 1..self.high.len() / 8).find_map(|word| {
+            let Some(next) = (w + 1..self.high.len() / 8).find_map(|word| {
                 let bits = self.word(word);
                 if bits == 0 { None } else { Some(word * 64 + idx(bits.trailing_zeros())) }
-            }).expect("verified next one")
+            }) else {
+                return end;
+            };
+            next
         };
         (self.value(at, i), self.value(next, i + 1))
     }
@@ -301,18 +312,20 @@ impl<'a> EliasFanoView<'a> {
         if val >= self.universe {
             return Some((self.n - 1, self.universe));
         }
-        let bucket = (val >> self.width).truncate_to::<usize>();
-        let stop = self.select0(bucket);
-        let end = stop - bucket;
+        let Ok(bucket) = (val >> self.width).narrow::<usize>() else {
+            return None;
+        };
+        let stop = self.select0(bucket)?;
+        let end = stop.checked_sub(bucket)?;
         let last = end.checked_sub(1)?;
         if self.word((stop - 1) / 64) & (1u64 << ((stop - 1) % 64)) == 0 {
-            return Some((last, self.get(last)));
+            return Some((last, self.checked_get(last)?));
         }
         let tail = self.value(stop - 1, last);
         if tail <= val {
             return Some((last, tail));
         }
-        let start = if bucket == 0 { 0 } else { self.select0(bucket - 1) + 1 - bucket };
+        let start = if bucket == 0 { 0 } else { self.select0(bucket - 1)?.checked_sub(bucket - 1)? };
         let (mut lo, mut hi) = (start, last);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -323,7 +336,7 @@ impl<'a> EliasFanoView<'a> {
             }
         }
         let i = lo.checked_sub(1)?;
-        Some((i, if i < start { self.get(i) } else { self.value(i + bucket, i) }))
+        Some((i, if i < start { self.checked_get(i)? } else { self.value(i + bucket, i) }))
     }
 
     /// Visit each set bit once without consulting either directory.

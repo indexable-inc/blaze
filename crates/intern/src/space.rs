@@ -36,12 +36,20 @@ use crate::sync::atomic::{AtomicPtr, AtomicU64};
 
 /// Address space for every interned value and probe table of the process.
 #[cfg(target_pointer_width = "64")]
-const RESERVED: usize = 64 << 30;
+pub(crate) const RESERVED: usize = 64 << 30;
 
 /// The same on a 32-bit target (wasm32), where a reservation is memory taken whole and the
 /// whole address space is 4 GB: a budget of 512 MiB (`64 << 30` would wrap to 0 there).
 #[cfg(not(target_pointer_width = "64"))]
-const RESERVED: usize = 512 << 20;
+pub(crate) const RESERVED: usize = 512 << 20;
+
+/// The infallible interner cannot issue a partial record or reuse an ID. When a
+/// required layout or index cannot be represented, preserve the cause and stop.
+#[cold]
+#[track_caller]
+pub(crate) fn capacity_exhausted(cause: impl core::fmt::Display) -> ! {
+    panic!("intern: {cause}")
+}
 
 /// Every claim starts and ends on a 128-byte cache-line pair (Apple Silicon L1 line and x86
 /// spatial prefetcher pair), so two shards' chunks or tables never false-share a cache line.
@@ -82,7 +90,7 @@ fn space() -> &'static Space {
     static SPACE: OnceLock<Space> = OnceLock::new();
     SPACE.get_or_init(|| Space {
         region: Region::reserve_huge(RESERVED, Tag::Intern)
-            .unwrap_or_else(|error| panic!("intern: {error}")),
+            .unwrap_or_else(|error| capacity_exhausted(error)),
         cursor: PaddedCursor(AtomicUsize::new(0)),
     })
 }
@@ -93,10 +101,11 @@ fn space() -> &'static Space {
 pub(crate) fn claim_offset(layout: Layout) -> usize {
     let space = space();
     let base = space.region.base().as_ptr().addr();
-    let (at, end) = space.cursor.try_claim(base, layout)
-        .unwrap_or_else(|| panic!("intern: {layout:?} exceeds remaining space in {RESERVED} bytes"));
+    let Some((at, end)) = space.cursor.try_claim(base, layout) else {
+        capacity_exhausted(format_args!("{layout:?} exceeds remaining space in {RESERVED} bytes"));
+    };
     if let Err(error) = space.region.ensure(end) {
-        panic!("intern: {error}");
+        capacity_exhausted(error);
     }
     at
 }
@@ -138,7 +147,8 @@ unsafe impl Zeroed for Group {}
 /// `len` `T`s in fresh claimed space, every byte zero, never freed.
 #[cfg(not(blaze_check))]
 pub(crate) fn zeroed<T: Zeroed>(len: usize) -> &'static [T] {
-    let at = claim(Layout::array::<T>(len).expect("an interner table's layout")).cast::<T>();
+    let layout = Layout::array::<T>(len).unwrap_or_else(|error| capacity_exhausted(error));
+    let at = claim(layout).cast::<T>();
     // SAFETY: `claim` gives `len * size_of::<T>()` committed bytes aligned for `T`, all zero
     // (fresh pages, claimed by no one before) and never freed; zero bytes are a `T` (`Zeroed`),
     // so every element is initialized. A wrong length or alignment would read past the claim.
@@ -233,7 +243,7 @@ impl<T> Slots<T> {
     pub(crate) fn new() -> Slots<T> {
         Slots {
             slots: Region::reserve_huge(SLOTS * SLOT, Tag::Intern)
-                .unwrap_or_else(|error| panic!("intern: {error}")),
+                .unwrap_or_else(|error| capacity_exhausted(error)),
             _of: PhantomData,
         }
     }
@@ -247,11 +257,13 @@ impl<T> Slots<T> {
         Some(self.word(index))
     }
 
-    /// Slot `index`, committed first. Stops with the region's error when the kernel refuses.
+    /// Slot `index`, committed first. SLOTS * SLOT fits on each target.
     pub(crate) fn ensure(&self, index: usize) -> &AtomicPtr<T> {
-        assert!(index < SLOTS, "intern: slot {index} exceeds column capacity {SLOTS}");
+        if index >= SLOTS {
+            capacity_exhausted(format_args!("slot {index} exceeds column capacity {SLOTS}"));
+        }
         if let Err(error) = self.slots.ensure((index + 1) * SLOT) {
-            panic!("intern: {error}");
+            capacity_exhausted(error);
         }
         self.word(index)
     }
@@ -281,21 +293,31 @@ impl<T> Slots<T> {
         Slots { levels: core::array::from_fn(|_| crate::sync::OnceLock::new()) }
     }
 
-    fn level(index: usize) -> (usize, usize) {
-        let level = (index + 1).ilog2() as usize;
-        (level, index + 1 - (1 << level))
+    fn level(index: usize) -> Option<(usize, usize)> {
+        let one_based = index.checked_add(1)?;
+        let level = one_based.ilog2() as usize;
+        Some((level, one_based - (1 << level)))
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&AtomicPtr<T>> {
-        let (level, at) = Self::level(index);
-        self.levels[level].get()?.get(at)
+        let (level, at) = Self::level(index)?;
+        self.levels.get(level)?.get()?.get(at)
     }
 
     pub(crate) fn ensure(&self, index: usize) -> &AtomicPtr<T> {
-        let (level, at) = Self::level(index);
+        let Some((level, at)) = Self::level(index) else {
+            capacity_exhausted("symbol index overflow");
+        };
+        let Some(cell) = self.levels.get(level) else {
+            capacity_exhausted("symbol column level overflow");
+        };
+        let count = 1usize << level;
+        if let Err(error) = Layout::array::<AtomicPtr<T>>(count) {
+            capacity_exhausted(error);
+        }
         // alloc: the model checker's build only, once a doubling of the column
-        let slots = self.levels[level].get_or_init(|| {
-            (0..1usize << level).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect()
+        let slots = cell.get_or_init(|| {
+            (0..count).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect()
         });
         &slots[at]
     }

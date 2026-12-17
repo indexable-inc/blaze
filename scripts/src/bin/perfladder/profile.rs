@@ -396,12 +396,16 @@ pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<Str
                     }
                     body = chars.as_str();
                 } else {
-                    let end = body.find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '"' | ';' | '#'))
-                        .ok_or("incomplete KPI row")?;
-                    if end == 0 {
+                    let rest = body.trim_start_matches(|c: char| {
+                        !c.is_whitespace() && !matches!(c, '[' | ']' | '"' | ';' | '#')
+                    });
+                    if rest.is_empty() {
+                        return Err("incomplete KPI row".to_owned());
+                    }
+                    if rest.len() == body.len() {
                         return Err("missing KPI field".to_owned());
                     }
-                    body = &body[end..];
+                    body = rest;
                 }
             }
             body = body.trim_start().strip_prefix(']').ok_or("expected end of KPI row")?.trim_start();

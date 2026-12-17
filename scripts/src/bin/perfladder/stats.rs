@@ -450,16 +450,14 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
         candidates.push(fit);
     }
 
-    let mut best_idx = 0;
-    for (idx, cand) in candidates.iter().enumerate().skip(1) {
-        let best = &candidates[best_idx];
+    let (mut best, rest) = candidates.split_first().ok_or("fit_scaling: no candidate models")?;
+    for cand in rest {
         let better_aicc = cand.aicc + 1e-9 < best.aicc;
         let tie_better_bic = (cand.aicc - best.aicc).abs() <= 1e-9 && cand.bic + 1e-9 < best.bic;
         if better_aicc || tie_better_bic {
-            best_idx = idx;
+            best = cand;
         }
     }
-    let best = &candidates[best_idx];
     let best_class = best.class;
     let best_r_squared = best.r_squared;
     let best_aicc = best.aicc;
@@ -990,7 +988,7 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
     let candidate = summarize_samples(&b_vals);
     // All bootstrap and leave-one-out samples have at most this many Walsh averages.
     let n = deltas.len();
-    let capacity = n.checked_mul(n + 1)
+    let capacity = n.checked_add(1).and_then(|next| n.checked_mul(next))
         .ok_or_else(|| format!("compare_ab: Walsh pair count overflow for {n} samples"))? / 2;
     let mut walsh = Vec::new();
     walsh.try_reserve_exact(capacity)

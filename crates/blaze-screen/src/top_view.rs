@@ -116,7 +116,8 @@ pub fn parse_key_bytes(bytes: &[u8]) -> Option<(TopKey, usize)> {
             [b'[' | b'O', b'B', ..] => Some((TopKey::Down, 3)),
             [b'[', b'H', ..] => Some((TopKey::Home, 3)),
             [b'[', b'F', ..] => Some((TopKey::End, 3)),
-            _ => Some((TopKey::Quit, 1)),
+            [] => Some((TopKey::Quit, 1)),
+            _ => None,
         },
         _ => None,
     }
@@ -194,7 +195,8 @@ impl HostSnapshot {
             Some(v) => v,
             None => 0,
         };
-        if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
+        let [low, ..] = pct.to_le_bytes();
+        if pct > 100 { 100 } else { low }
     }
 }
 
@@ -432,7 +434,7 @@ impl TopView {
             }
             TopKey::Down => {
                 let count = self.snapshot.proc_count();
-                if count > 0 && self.selected + 1 < count {
+                if self.selected < count.saturating_sub(1) {
                     self.selected += 1;
                 }
                 TopAction::None
@@ -514,12 +516,16 @@ impl TopView {
         theme: &Theme,
         out: &mut dyn fmt::Write,
     ) -> fmt::Result {
-        let cols = usize::from(cols.max(20));
-        let rows = usize::from(rows.max(6));
+        if cols == 0 || rows == 0 {
+            return Ok(());
+        }
+        let cols = usize::from(cols);
+        let rows = usize::from(rows);
         let uni = self.unicode;
 
         let mut order = [0usize; MAX_TOP_PROCS];
         let proc_count = self.sorted_indices(&mut order);
+        let order = order.get(..proc_count).ok_or(fmt::Error)?;
         let selected_idx = if proc_count == 0 {
             None
         } else {
@@ -537,9 +543,25 @@ impl TopView {
         let mut row_num = 0usize;
 
         // 1. Header bar (1 row)
-        self.render_header(cols, terminal, theme, out)?;
+        if cols < 9 {
+            crate::encode::fitting(out, "top", cols)?;
+        } else {
+            self.render_header(cols, terminal, theme, out)?;
+        }
         finish_row(terminal, out, row_num + 1 < rows)?;
         row_num += 1;
+
+        // A table row needs two borders and a two-column cursor.
+        if cols < 4 {
+            while row_num < rows {
+                row_num += 1;
+                finish_row(terminal, out, row_num < rows)?;
+            }
+            if terminal.caps.color {
+                out.write_str("\x1b[0m\x1b[?2026l")?;
+            }
+            return Ok(());
+        }
 
         // 2. System telemetry strip (2 to 4 rows depending on terminal height)
         let show_detail = rows >= 14;
@@ -606,7 +628,7 @@ impl TopView {
         } else {
             for r in 0..table_rows {
                 let rank = scroll + r;
-                if let Some(proc_row) = order[..proc_count].get(rank).and_then(|&idx| self.snapshot.proc_at(idx)) {
+                if let Some(proc_row) = order.get(rank).and_then(|&idx| self.snapshot.proc_at(idx)) {
                     let is_selected = rank == self.selected.min(proc_count - 1);
                     self.render_proc_row(&layout, cols, proc_row, is_selected, terminal, theme, out)?;
                 } else {
@@ -720,11 +742,11 @@ impl TopView {
         cells: usize,
     ) -> fmt::Result {
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
-        let filled = (usize::from(pct) * cells + 50) / 100;
+        let filled = (usize::from(pct.min(100)) * cells + 50) / 100;
         let (fill, empty) = if self.unicode { ("█", "░") } else { ("#", ".") };
         for i in 0..cells {
             if i < filled {
-                let stop = u8::try_from(((i + 1) * 100) / cells).expect("percentage fits in u8");
+                let stop = u8::try_from(((i + 1) * 100) / cells).map_err(|_| fmt::Error)?;
                 theme.write_styled(out, terminal, theme.thermal_color(stop), Theme::thermal_token(stop), false, fill)?;
             } else {
                 theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty)?;
@@ -1003,7 +1025,7 @@ impl TopView {
 
         let mut cpu_s = LineBuf::<16>::new();
         let _ = write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10);
-        let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).expect("percentage fits in u8");
+        let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).map_err(|_| fmt::Error)?;
         cells.cell(
             layout.cpu_w,
             cpu_s.as_str(),
@@ -1180,7 +1202,7 @@ impl TableLayout {
         let target_w = match avail {
             0..52 => flex.max(6),
             52..92 => flex.max(10),
-            _ => (flex * 2 / 5).clamp(12, 34),
+            _ => (flex.saturating_mul(2) / 5).clamp(12, 34),
         };
         let ws_w = flex.saturating_sub(target_w);
 
@@ -1229,7 +1251,7 @@ const fn compute_scroll(selected: usize, current_scroll: usize, count: usize, vi
     let mut scroll = current_scroll;
     if sel < scroll {
         scroll = sel;
-    } else if sel >= scroll + visible {
+    } else if sel - scroll >= visible {
         scroll = sel + 1 - visible;
     }
     let max_scroll = count.saturating_sub(visible);
@@ -1378,7 +1400,7 @@ fn write_clipped(
     f: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
     width: usize,
 ) -> Result<usize, fmt::Error> {
-    if used + width > budget {
+    if width > budget.saturating_sub(used) {
         return Ok(0);
     }
     f(out)?;

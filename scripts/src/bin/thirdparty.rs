@@ -220,6 +220,8 @@ enum DepsError {
     LockDep { package: String, text: String, found: usize },
     /// A package of Cargo.lock with no source that is no manifest reached from the workspace.
     UnknownPath { name: String },
+    /// The postorder graph walk failed to finish a dependency before its parent.
+    IncompleteWalk { node: Node },
     /// The base's tree could not be read.
     Base(BaseError),
 }
@@ -227,6 +229,7 @@ enum DepsError {
 impl fmt::Display for DepsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DepsError::IncompleteWalk { node } => write!(f, "dependency walk did not finish {node:?}"),
             DepsError::Toml { at, col, what } => write!(f, "{at}:{col}: {what}"),
             DepsError::Missing { path, what } => write!(f, "{path}, {what}, is not there"),
             DepsError::Unreadable { path, why } => write!(f, "{path} could not be read: {why}"),
@@ -961,33 +964,47 @@ impl<'w> Graph<'w> {
 
     /// The third-party packages `node` is, and those its normal and build dependencies reach.
     fn reach(&mut self, node: &Node) -> Result<BTreeSet<Pkg>, DepsError> {
-        if let Some(done) = self.reached.get(node) {
-            return Ok(done.clone());
+        let mut pending = vec![(node.clone(), None::<Vec<Node>>)];
+        while let Some((current, children)) = pending.pop() {
+            if let Some(children) = children {
+                let mut out = BTreeSet::new();
+                if let Node::Third(at) = &current {
+                    out.insert(self.pkg(*at));
+                }
+                for child in children {
+                    let done = self.reached.get(&child).ok_or(DepsError::IncompleteWalk { node: child })?;
+                    out.extend(done.iter().cloned());
+                }
+                self.reached.insert(current, out);
+            } else if !self.reached.contains_key(&current) {
+                // As in a recursive walk, back edges see the empty in-progress entry.
+                self.reached.insert(current.clone(), BTreeSet::new());
+                let children = self.children(&current)?;
+                pending.push((current, Some(children.clone())));
+                pending.extend(children.into_iter().rev().map(|child| (child, None)));
+            }
         }
-        // A cycle, which cargo's graph has none of through normal and build dependencies, would
-        // read this node's set as empty rather than recurse forever.
-        self.reached.insert(node.clone(), BTreeSet::new());
-        let manifests = self.manifests;
-        let lock = self.lock;
-        let mut out = BTreeSet::new();
+        self.reached.get(node).cloned().ok_or_else(|| DepsError::IncompleteWalk { node: node.clone() })
+    }
+
+    fn children(&self, node: &Node) -> Result<Vec<Node>, DepsError> {
+        let mut out = Vec::new();
         match node {
             Node::Ours(name) => {
-                let Some(m) = manifests.get(name) else { return Err(DepsError::UnknownPath { name: name.clone() }) };
+                let Some(m) = self.manifests.get(name) else { return Err(DepsError::UnknownPath { name: name.clone() }) };
                 for dep in m.deps.iter().filter(|it| it.kind != DepKind::Dev) {
                     if let Some(next) = self.node_of_dep(m, dep)? {
-                        out.extend(self.reach(&next)?);
+                        out.push(next);
                     }
                 }
             }
             Node::Third(at) => {
-                out.insert(self.pkg(*at));
-                for text in &lock[*at].deps {
-                    let next = self.node_of_lock(lock_index(lock, text, &lock[*at].name)?)?;
-                    out.extend(self.reach(&next)?);
+                let entry = &self.lock[*at];
+                for text in &entry.deps {
+                    out.push(self.node_of_lock(lock_index(self.lock, text, &entry.name)?)?);
                 }
             }
         }
-        self.reached.insert(node.clone(), out.clone());
         Ok(out)
     }
 }
@@ -1831,8 +1848,9 @@ fn selftest() {
     // A package that moved from `direct` to `dev` (its last normal user deleted) raises nothing;
     // planted: the same rise in `dev` with `direct` where it was is refused.
     let mut moved = rows.clone();
-    let [direct, dev, closure] = rows["a"];
-    moved.insert("a".to_owned(), [direct + 1, dev.saturating_sub(1), closure]);
+    let Some(&[direct, dev, closure]) = rows.get("a") else { fail(SCRIPT, "selftest: missing fixture row a") };
+    let raised = direct.checked_add(1).unwrap_or_else(|| fail(SCRIPT, "selftest: direct count overflow"));
+    moved.insert("a".to_owned(), [raised, dev.saturating_sub(1), closure]);
     if dev > 0 {
         let said = problems(&now, &rows, Some(&moved), None);
         expect(said.is_empty(), &format!("a package moved from direct to dev: {said:?}"));

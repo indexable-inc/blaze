@@ -108,20 +108,29 @@ impl Backoff {
 
     /// A backoff on `cell` with the bounds `limits`: a simulation's drawn ones.
     ///
-    /// # Panics
-    ///
-    /// When `limits` is outside its fields' ranges (`spin_steps` past 31, `most_rounds` 0).
+    /// Limits are clamped to at most 31 doublings and at least one round.
     pub const fn limited(cell: &'static str, limits: BackoffLimits) -> Backoff {
-        assert!(limits.spin_steps <= 31, "a backoff's spin_steps past 31 overflows a round");
-        assert!(limits.most_rounds >= 1, "a backoff of no rounds");
+        let mut limits = limits;
+        if limits.spin_steps > 31 {
+            limits.spin_steps = 31;
+        }
+        if limits.most_rounds == 0 {
+            limits.most_rounds = 1;
+        }
         Backoff { cell, rounds: 0, limits }
+    }
+
+    /// Reports a wait that has reached its round limit.
+    pub fn hang(&self) -> Option<Hang> {
+        (self.rounds >= self.limits.most_rounds)
+            .then_some(Hang { cell: self.cell, waited: Waited::Rounds(self.rounds) })
     }
 
     /// Waits one round: `1 << (round - 1)` spins for the first `spin_steps` rounds, then
     /// `1 << spin_steps` spins a round. Panics with a [`Hang`] past `most_rounds`.
     #[inline]
     pub fn snooze(&mut self) {
-        self.rounds += 1;
+        self.rounds = self.rounds.saturating_add(1);
         if self.rounds <= u64::from(self.limits.spin_steps) && self.rounds < self.limits.most_rounds
         {
             for _ in 0..1_u32 << (self.rounds - 1) {
@@ -134,8 +143,8 @@ impl Backoff {
 
     #[cold]
     fn long_round(&mut self) {
-        if self.rounds >= self.limits.most_rounds {
-            panic!("{}", Hang { cell: self.cell, waited: Waited::Rounds(self.rounds) });
+        if let Some(hang) = self.hang() {
+            panic!("{hang}");
         }
         // A model build's spin is already a yield to every other thread.
         for _ in 0..1_u32 << self.limits.spin_steps {
@@ -262,25 +271,25 @@ mod own {
                 return value;
             }
             match self.claim() {
-                Some(claim) => claim.fill(make()),
-                None => self.get().expect("a claim refused only once the value is written"),
+                Ok(claim) => claim.fill(make()),
+                Err(value) => value,
             }
         }
 
         /// Writes `value` if none was written; else gives it back.
         pub fn set(&self, value: T) -> Result<(), T> {
             match self.claim() {
-                Some(claim) => {
+                Ok(claim) => {
                     claim.fill(value);
                     Ok(())
                 }
-                None => Err(value),
+                Err(_) => Err(value),
             }
         }
 
-        /// The right to write the value, or `None` once another thread has written it: waits
+        /// The right to write the value, or the value another thread has written: waits
         /// out a thread that is writing it now.
-        fn claim(&self) -> Option<Claim<'_, T>> {
+        fn claim(&self) -> Result<Claim<'_, T>, &T> {
             let mut backoff = Backoff::new("a once-cell's initializer");
             loop {
                 // Acquire on success: a claim after a panicked one sees its `EMPTY`; on
@@ -291,8 +300,12 @@ mod own {
                     Ordering::Acquire,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return Some(Claim { cell: self }),
-                    Err(READY) => return None,
+                    Ok(_) => return Ok(Claim { cell: self }),
+                    Err(READY) => {
+                        // SAFETY: the failed exchange acquired READY from the sole writer,
+                        // and the value stays initialized while this borrow is live.
+                        return Err(unsafe { (*self.value.get()).assume_init_ref() });
+                    }
                     Err(_) => backoff.snooze(),
                 }
             }

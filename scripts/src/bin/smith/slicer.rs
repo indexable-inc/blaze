@@ -178,26 +178,20 @@ pub(crate) fn parse_top_level_items(
             if item.parent.is_some() {
                 continue;
             }
-            let start = item.range.start as usize;
-            let end = item.range.end as usize;
-            if !valid_span(source, start, end) {
+            let Some(text) = item.range.get(source) else {
                 continue;
-            }
+            };
+            let Some(signature) = item.checked_in_file(item.signature) else {
+                continue;
+            };
             let kind = SliceItemKind::from_detail(item.detail);
-            let name = item.name.and_then(|rel| {
-                let abs = item.in_file(rel);
-                let ns = abs.start as usize;
-                let ne = abs.end as usize;
-                valid_span(source, ns, ne).then(|| source[ns..ne].to_owned())
-            });
-            let text = source[start..end].to_owned();
+            let name = item.name
+                .and_then(|rel| item.checked_in_file(rel))
+                .and_then(|range| range.get(source))
+                .map(str::to_owned);
             let mut is_test_item = false;
             for attr in outline.attrs(item) {
-                let abs = item.in_file(attr.range);
-                let as_ = abs.start as usize;
-                let ae = abs.end as usize;
-                if valid_span(source, as_, ae) {
-                    let attr_text = &source[as_..ae];
+                if let Some(attr_text) = item.checked_in_file(attr.range).and_then(|r| r.get(source)) {
                     if attr_text.contains("#[test]")
                         || attr_text.contains("::test]")
                         || attr_text.contains("cfg(test)")
@@ -207,9 +201,10 @@ pub(crate) fn parse_top_level_items(
                 }
             }
 
-            let sig_end = item.in_file(item.signature).end as usize;
-            let item_tokens = tokens_in_range(&tokens, start, end);
-            let sig_tokens = tokens_in_range(&tokens, start, sig_end.min(end));
+            let span = item.range.to_usize();
+            let sig_end = signature.to_usize().end.min(span.end);
+            let item_tokens = tokens_in_range(&tokens, span.start, span.end);
+            let sig_tokens = tokens_in_range(&tokens, span.start, sig_end);
             let impl_targets = if kind == SliceItemKind::Impl {
                 extract_impl_header_targets(source, sig_tokens)
             } else {
@@ -226,7 +221,7 @@ pub(crate) fn parse_top_level_items(
                 name,
                 impl_targets,
                 refs,
-                text,
+                text: text.to_owned(),
                 is_test_item,
                 is_std_use,
             });
@@ -243,14 +238,13 @@ fn collect_zir_tokens(
 ) -> Vec<ZirToken> {
     let count = raw_tokens.len().min(token_ranges.len());
     let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let range = token_ranges[i];
-        let start = range.start as usize;
-        let end = range.end as usize;
+    for (&raw, range) in raw_tokens.iter().zip(token_ranges) {
+        let span = range.as_range();
+        let (start, end) = (span.start, span.end);
         if !valid_span(source, start, end) {
             continue;
         }
-        let kind = word_kind(raw_tokens[i]);
+        let kind = word_kind(raw);
         if kind.is_trivia() {
             continue;
         }
@@ -262,7 +256,7 @@ fn collect_zir_tokens(
 fn tokens_in_range(tokens: &[ZirToken], start: usize, end: usize) -> &[ZirToken] {
     let lo = tokens.partition_point(|t| t.start < start);
     let hi = tokens.partition_point(|t| t.end <= end);
-    if lo <= hi && hi <= tokens.len() { &tokens[lo..hi] } else { &[] }
+    tokens.get(lo..hi).unwrap_or_default()
 }
 
 fn is_colon2(tokens: &[ZirToken], idx: usize) -> bool {
@@ -290,15 +284,20 @@ fn is_fat_arrow(tokens: &[ZirToken], idx: usize) -> bool {
 }
 
 fn is_preceded_by_adjacent(tokens: &[ZirToken], idx: usize, kind: SyntaxKind) -> bool {
-    idx > 0
-        && tokens[idx - 1].kind == kind
-        && tokens[idx - 1].end == tokens[idx].start
+    let Some(start) = idx.checked_sub(1) else {
+        return false;
+    };
+    let Some([prev, current, ..]) = tokens.get(start..) else {
+        return false;
+    };
+    prev.kind == kind && prev.end == current.start
 }
 
 fn is_followed_by_adjacent(tokens: &[ZirToken], idx: usize, kind: SyntaxKind) -> bool {
-    tokens
-        .get(idx + 1)
-        .is_some_and(|next| next.kind == kind && tokens[idx].end == next.start)
+    let Some([current, next, ..]) = tokens.get(idx..) else {
+        return false;
+    };
+    next.kind == kind && current.end == next.start
 }
 
 /// Extracts the target `Self` type and optional trait name from an `impl` header token stream
@@ -612,10 +611,8 @@ fn extract_file_attrs_header(source: &str, extensions: Extensions, alloc: Alloc<
     {
         let outline = zir.view().outline();
         for attr in outline.file_attrs() {
-            let s = attr.range.start as usize;
-            let e = attr.range.end as usize;
-            if valid_span(source, s, e) {
-                header.push_str(source[s..e].trim());
+            if let Some(text) = attr.range.get(source) {
+                header.push_str(text.trim());
                 header.push('\n');
             }
         }

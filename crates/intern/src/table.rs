@@ -74,7 +74,9 @@ impl Table {
     /// the caller resolves compiled-in IDs `1..first` through a compile-time PHF (`symbols::COMPILED`)
     /// before touching the overlay, avoiding startup SipHash/insert churn and dead table entries.
     pub(crate) fn new_overlay_only(shape: Shape) -> Table {
-        let first = shape.statics.checked_add(1).expect("too many compiled-in values");
+        let Some(first) = shape.statics.checked_add(1) else {
+            crate::space::capacity_exhausted("too many compiled-in values");
+        };
         Table {
             first,
             records: Records::new(first),
@@ -117,10 +119,12 @@ impl Table {
 
     fn take_id(&self) -> u32 {
         // This counter only reserves IDs. Records publishes their contents separately.
-        // Leave MAX in place even if a caller catches the exhaustion panic.
+        // Leave MAX in place on exhaustion. No valid ID can represent another value.
         let mut id = self.next.0.load(Ordering::Relaxed);
         loop {
-            let next = id.checked_add(1).expect("more than 2^32 - 2 values interned in one table");
+            let Some(next) = id.checked_add(1) else {
+                crate::space::capacity_exhausted("more than 2^32 - 2 values interned in one table");
+            };
             match self.next.0.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return id,
                 Err(actual) => id = actual,

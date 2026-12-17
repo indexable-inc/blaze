@@ -408,7 +408,9 @@ fn check_workspace(
                 let mut off = 0;
                 for (table_name, deps) in dep_tables(&file, table)? {
                     for value in deps.children() {
-                        *entries += 1;
+                        *entries = entries.checked_add(1).ok_or_else(|| {
+                            super::shape(value, &table_name, &file, "within the workspace dependency count limit")
+                        })?;
                         if !entry_problems(dir, &file, &table_name, value, &root_keys, ws_file, problems)? {
                             off += 1;
                         }

@@ -207,8 +207,7 @@ pub(crate) fn compute_cluster_id(
     };
 
     let digest = fnv1a_64(hash_input.as_bytes());
-    let short_hex = format!("{:08x}", u32::try_from(digest & 0xffff_ffff).unwrap_or(0));
-    format!("{prefix}-{short_hex}")
+    format!("{prefix}-{:08x}", digest & 0xffff_ffff)
 }
 
 fn sanitize_tag(raw: &str) -> String {
@@ -334,7 +333,7 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
                 continue;
             }
             self.in_flight.insert(id.clone());
-            self.executed_count += 1;
+            self.executed_count = self.executed_count.saturating_add(1);
             return Some(id);
         }
 
@@ -357,7 +356,7 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
                 .cloned();
             if let Some(id) = next_cyclic {
                 self.in_flight.insert(id.clone());
-                self.executed_count += 1;
+                self.executed_count = self.executed_count.saturating_add(1);
                 return Some(id);
             }
         }
@@ -543,7 +542,7 @@ pub(crate) fn rank_clusters(
                 acc.direct.first().map(|(_, id)| id.clone()).unwrap_or_default();
             let direct_failures: Vec<String> = acc.direct.into_iter().map(|(_, id)| id).collect();
             let transitive_blocked: Vec<String> = acc.blocked.into_iter().collect();
-            let blast_radius = direct_failures.len() + transitive_blocked.len();
+            let blast_radius = direct_failures.len().saturating_add(transitive_blocked.len());
             let repro_path = repro_paths.get(&cluster_id).cloned();
             BlastRadiusCluster {
                 rank: 0,
@@ -568,7 +567,7 @@ pub(crate) fn rank_clusters(
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     });
     for (idx, cluster) in clusters.iter_mut().enumerate() {
-        cluster.rank = idx + 1;
+        cluster.rank = idx.saturating_add(1);
     }
     clusters
 }

@@ -29,19 +29,13 @@ pub mod theme;
 pub mod top_view;
 
 fn copy_prefix(dst: &mut [u8], src: &str, limit: usize) -> usize {
-    let mut end = src.len().min(dst.len()).min(limit);
-    while !src.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = src.floor_char_boundary(dst.len().min(limit));
     dst[..end].copy_from_slice(&src.as_bytes()[..end]);
     end
 }
 
 fn utf8_tail(src: &str, limit: usize) -> &str {
-    let mut start = src.len().saturating_sub(limit);
-    while !src.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = src.ceil_char_boundary(src.len().saturating_sub(limit));
     &src[start..]
 }
 
