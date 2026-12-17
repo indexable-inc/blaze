@@ -2658,10 +2658,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-whole-opt"
-version = "0.0.0"
-
-[[package]]
 name = "blaze-world"
 version = "0.0.0"
 dependencies = [
