@@ -12,10 +12,7 @@ use crate::{View, func::RefId};
 mod data;
 pub use data::{Datum, DatumId, DatumReloc, Target};
 
-/// A body the evaluator can run, by its identity: the content id of the function it is, or
-/// any 32 bytes a test's [`Bodies`] chooses. Only `Bodies` reads it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct BodyId(pub [u8; 32]);
+pub use blaze_portable_pgo::table::BodyId;
 
 /// What a call runs: the callee of reference `reference` in body `from`, with its identity,
 /// or `None` for one the run does not have (refused as such). The defaulted methods answer the

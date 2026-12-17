@@ -203,8 +203,6 @@ crates/blaze-lint/src/wave2_correctness.rs	FORMAT_CHECKS	not persisted: mask of 
 crates/blaze-lir/src/legalize/mod.rs	VERSION	test previous_legalization_version_is_rejected
 crates/blaze-lir/src/lib.rs	VERSION	test previous_version_3_is_rejected
 crates/blaze-lir/src/persist.rs	SCHEMA	none
-crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
-crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
 crates/blaze-native/src/descriptor.rs	MAGIC	none
@@ -225,6 +223,10 @@ crates/blaze-pins/src/lib.rs	CARGO_VERSION	none
 crates/blaze-pins/src/lib.rs	CLANG_VERSION	none
 crates/blaze-pins/src/lib.rs	LLVM_VERSION	none
 crates/blaze-pins/src/lib.rs	RUSTC_VERSION	none
+crates/blaze-portable-pgo/src/lib.rs	PORTABLE_PGO_MAGIC	none
+crates/blaze-portable-pgo/src/lib.rs	PORTABLE_PGO_VERSION	none
+crates/blaze-portable-pgo/src/table.rs	PGO_MAGIC	test bpg1_v3_refuses_corrupt_and_invalid_bytes_loudly
+crates/blaze-portable-pgo/src/table.rs	PGO_VERSION	test bpg1_v3_refuses_corrupt_and_invalid_bytes_loudly
 crates/blaze-proc-macro/src/comptime_patch.rs	COMPTIME_PATCH_VERSION	test comptime_patch_previous_version_is_distinct
 crates/blaze-proc-macro/src/record.rs	HOST_VERSION	test an_answer_of_a_previous_host_version_is_not_read
 crates/blaze-proc-macro/src/table.rs	MAGIC	none
@@ -486,8 +488,6 @@ crates/blaze-cert/src/pcc.rs	WIRE_MAGIC	none
 crates/blaze-export/src/pe.rs	DOS_MAGIC	not persisted: PE/COFF MZ DOS header standard magic
 crates/blaze-export/src/pe.rs	PE32_PLUS_MAGIC	not persisted: PE32+ optional header standard magic
 crates/blaze-export/src/start.rs	STATIC_PIE_DESC_MAGIC	not persisted: in-binary StaticPie self-relocation descriptor magic verified by check::elf_static_pie and live execution tests
-crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_MAGIC	none
-crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_VERSION	none
 crates/blaze-coff/src/lib.rs	IMPORT_OBJECT_VERSION	not persisted: standard PE/COFF import object header version
 crates/blaze-silicon/src/rt.rs	MTL_ATTRIBUTE_FORMAT_FLOAT3	not persisted: Apple Metal vertex attribute format enum constant
 crates/blaze-spawn/src/sentry.rs	GUEST_UNAME_VERSION	not persisted: deterministic guest uname release constant
