@@ -1,5 +1,6 @@
 // Follows `src/tools/rustfmt/src/closures.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, Label};
 use crate::span::Span;
 use blaze_trace::debug;
@@ -151,7 +152,14 @@ fn veto_block(e: &ast::Expr) -> bool {
         | ast::ExprKind::Index(..)
         | ast::ExprKind::Range(..)
         | ast::ExprKind::Try(..) => true,
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
+        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Yield(..)
+        | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -217,7 +225,15 @@ fn rewrite_closure_expr(
             | ast::ExprKind::Unary(_, ref expr)
             | ast::ExprKind::Cast(ref expr, _) => allow_multi_line(expr),
 
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..)
+            | E::While(..) | E::ForLoop(..) | E::Closure(..) | E::Await(..) | E::Use(..)
+            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
+            | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+            | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Repeat(..) | E::Paren(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => false,
         }
     }
 
@@ -381,7 +397,17 @@ pub(crate) fn rewrite_last_closure(
             {
                 block.stmts.first().and_then(stmt_expr).unwrap_or(body)
             }
-            _ => body,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+            | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => body,
         };
         let (prefix, extra_offset) = rewrite_closure_fn_decl(
             binder,
@@ -461,13 +487,21 @@ fn is_block_closure_forced(context: &RewriteContext<'_>, expr: &ast::Expr) -> bo
 
 fn is_block_closure_forced_inner(expr: &ast::Expr, style_edition: StyleEdition) -> bool {
     match expr.kind {
-        ast::ExprKind::If(..) | ast::ExprKind::While(..) | ast::ExprKind::ForLoop { .. } => true,
+        ast::ExprKind::If(..) | ast::ExprKind::While(..) | ast::ExprKind::ForLoop(..) => true,
         ast::ExprKind::Loop(..) if style_edition >= StyleEdition::Edition2024 => true,
         ast::ExprKind::AddrOf(_, _, ref expr)
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => is_block_closure_forced_inner(expr, style_edition),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::Loop(..)
+        | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..)
+        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+        | E::Repeat(..) | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -486,8 +520,16 @@ fn expr_requires_semi_to_be_stmt(e: &ast::Expr) -> bool {
         | ast::ExprKind::Block(..)
         | ast::ExprKind::While(..)
         | ast::ExprKind::Loop(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::TryBlock(..) => false,
-        _ => true,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::Closure(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => true,
     }
 }

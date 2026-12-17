@@ -89,6 +89,8 @@ pub enum Why {
     Repeated,
     /// A word that is no flag: `cargo metadata` takes no positional argument.
     Positional,
+    /// A manifest must be relative or inside a served source mount.
+    ManifestPath,
 }
 
 impl core::fmt::Display for Why {
@@ -100,6 +102,7 @@ impl core::fmt::Display for Why {
             Why::FormatVersion => "a `--format-version` other than 1, the one cargo has",
             Why::Repeated => "a flag cargo takes once, given twice",
             Why::Positional => "a word that is no flag: `cargo metadata` takes no positional argument",
+            Why::ManifestPath => "a manifest path outside the served package or workspace",
         })
     }
 }
@@ -223,7 +226,15 @@ fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<
             Flag::Platform | Flag::ManifestPath | Flag::Color if value.is_empty() => return Err(Refused { at, why: Why::NoValue }),
             Flag::Platform => platforms.push(value),
             Flag::ManifestPath if manifest_path.is_some() => return Err(Refused { at, why: Why::Repeated }),
-            Flag::ManifestPath => manifest_path = Some(value),
+            Flag::ManifestPath => {
+                use blaze_expand::seen::{PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT};
+                let relative = [PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT].iter()
+                    .find_map(|root| value.strip_prefix(*root)?.strip_prefix('/')).unwrap_or(value);
+                if !crate::outputs::valid_output_name(relative.strip_prefix("./").unwrap_or(relative)) {
+                    return Err(Refused { at, why: Why::ManifestPath });
+                }
+                manifest_path = Some(value);
+            }
             Flag::Format if format_given => return Err(Refused { at, why: Why::Repeated }),
             Flag::Format if value != FORMAT_VERSION => return Err(Refused { at, why: Why::FormatVersion }),
             Flag::Format => format_given = true,

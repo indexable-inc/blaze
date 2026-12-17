@@ -14,7 +14,7 @@ pub enum PathWhy {
     Absolute,
     /// A `..` component.
     Parent,
-    /// A NUL byte (only a pax or GNU long name can hold one).
+    /// An embedded NUL byte before the end of the name.
     Nul,
     /// A `\`, which some readers take as a separator.
     Backslash,
@@ -66,7 +66,7 @@ pub enum Why {
     Path(PathWhy),
     /// A link's target is refused.
     Target(PathWhy),
-    /// A symbolic link whose target, read from the link's directory, leaves the destination.
+    /// A symbolic link whose target contains a parent step.
     TargetEscapes,
     /// A path that runs through (or is) an earlier symbolic link: writing it would follow
     /// the link.
@@ -194,7 +194,7 @@ impl fmt::Display for Why {
             Why::LinksRefused => f.write_str("a link, and this archive may hold none"),
             Why::Path(why) => write!(f, "its path {why}"),
             Why::Target(why) => write!(f, "its link target {why}"),
-            Why::TargetEscapes => f.write_str("a symbolic link whose target leaves the destination"),
+            Why::TargetEscapes => f.write_str("a symbolic link whose target contains a parent step"),
             Why::ThroughLink => f.write_str("its path runs through an earlier symbolic link"),
             Why::UnderTarget => f.write_str("a symbolic link where an earlier link's target runs"),
             Why::Duplicate => f.write_str("its path was already declared"),

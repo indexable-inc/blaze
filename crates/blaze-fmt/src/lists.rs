@@ -677,9 +677,10 @@ pub(crate) fn get_comment_end(
 // Account for extra whitespace between items. This is fiddly
 // because of the way we divide pre- and post- comments.
 pub(crate) fn has_extra_newline(post_snippet: &str, comment_end: usize) -> bool {
-    let Some((prefix, tail)) = post_snippet.split_at_checked(comment_end) else {
+    if !post_snippet.is_char_boundary(comment_end) {
         return false;
-    };
+    }
+    let (prefix, tail) = post_snippet.split_at(comment_end);
     if prefix.is_empty() {
         return false;
     }

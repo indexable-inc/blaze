@@ -290,9 +290,11 @@ impl SidecarRef {
     }
 
     fn parts(self, record: &[u8]) -> Option<SealedAccel<'_>> {
-        let (ribbon, body) = record.get(RECORD_HEADER..self.raw_len()?)?.split_at_checked(self.ribbon_len)?;
-        let (hash, body) = body.split_at_checked(self.ptrhash_len)?;
-        let (rows, learned) = body.split_at_checked(self.rows_len()?)?;
+        let body = record.get(RECORD_HEADER..self.raw_len()?)?;
+        let (ribbon, body) = (body.get(..self.ribbon_len)?, body.get(self.ribbon_len..)?);
+        let (hash, body) = (body.get(..self.ptrhash_len)?, body.get(self.ptrhash_len..)?);
+        let rows_len = self.rows_len()?;
+        let (rows, learned) = (body.get(..rows_len)?, body.get(rows_len..)?);
         Some(SealedAccel {
             ribbon: RibbonFilterRef::from_bytes(ribbon)?,
             hash,
@@ -304,7 +306,8 @@ impl SidecarRef {
 
     fn valid(self, record: &[u8]) -> bool {
         let Some(raw_len) = self.raw_len() else { return false };
-        if self.flags & !(FLAG_HAS_ROWS | FLAG_SEALED_ACCEL) != 0
+        if record.len() != self.record_len || raw_len > record.len()
+            || self.flags & !(FLAG_HAS_ROWS | FLAG_SEALED_ACCEL) != 0
             || (self.ptrhash_len != 0) != (self.flags & FLAG_HAS_ROWS != 0)
             || (self.ptrhash_len != 0 && self.repgm_len != 0)
             || ((self.ptrhash_len != 0 || self.repgm_len != 0)
@@ -958,6 +961,7 @@ mod tests {
         let mut record = SidecarBuilder::build_sealed_from_run(&run, &digest);
         let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
         assert!(layout.valid(&record));
+        assert!(!layout.valid(&record[..RECORD_HEADER - 1]));
         let hash = RECORD_HEADER + layout.ribbon_len;
         let rows = hash + layout.ptrhash_len;
         let end = layout.raw_len().unwrap();

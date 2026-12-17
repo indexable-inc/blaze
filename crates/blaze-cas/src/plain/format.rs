@@ -274,6 +274,9 @@ impl Slot {
         if found != FORMAT {
             return SlotRead::Format { found };
         }
+        if bytes[40..60] != [0; 20] {
+            return SlotRead::Torn;
+        }
         let slot = Slot {
             generation: u64_at(bytes, 8),
             log: u64_at(bytes, 16),
@@ -1893,7 +1896,12 @@ impl Manifest {
             let Some(name) = bytes.get(at + 51..at + 51 + len) else { return Err(short()) };
             let name = core::str::from_utf8(name).map_err(|error| bad("a root's name is not UTF-8", at + 51 + error.valid_up_to()))?.to_owned();
             roots.push(Root { name, key, generation, expires_ns, fifo });
-            at = (at + 51 + len).div_ceil(8) * 8;
+            let end = at + 51 + len;
+            at = end.div_ceil(8) * 8;
+            let Some(padding) = bytes.get(end..at) else { return Err(short()) };
+            if padding.iter().any(|&byte| byte != 0) {
+                return Err(bad("a root has non-zero padding", end));
+            }
         }
         if at != bytes.len() {
             return Err(bad("its fields end before its last byte", at));
@@ -2202,9 +2210,10 @@ impl ManifestDelta {
         {
             return Err(bad);
         }
-        let Some((rows, mut rest)) = bytes[DELTA_HEADER..].split_at_checked(u32_at(bytes, 56) as usize) else {
-            return Err(bad);
-        };
+        let body = &bytes[DELTA_HEADER..];
+        let len = u32_at(bytes, 56) as usize;
+        let Some(rows) = body.get(..len) else { return Err(bad) };
+        let mut rest = &body[len..];
         let added = Manifest::decode_rows(rows, most)?;
         if added.generation != generation {
             return Err(bad);
@@ -2215,7 +2224,7 @@ impl ManifestDelta {
         let mut invalid_name = None;
         let roots = Edits::decode(&mut rest, added.roots.len(), |input| {
             let len = u16::from_le_bytes(take(input)?) as usize;
-            let (name, tail) = input.split_at_checked(len)?;
+            let (name, tail) = (input.get(..len)?, input.get(len..)?);
             let name = match core::str::from_utf8(name) {
                 Ok(name) => name.to_owned(),
                 Err(error) => {
@@ -2611,6 +2620,15 @@ mod par_tests {
         });
         assert!(read(&m).is_err());
         m.roots[0].generation = 1;
+        let mut bytes = m.encode(SEGMENT_MOST).unwrap();
+        let mut head = delta_slot(1, 0, &bytes).encode();
+        head[40] = 1;
+        let crc = crc32c::crc32c(&head[..60]);
+        head[60..64].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(Slot::decode(&head), SlotRead::Torn);
+        // The four-byte name leaves one byte of canonical zero padding.
+        *bytes.last_mut().unwrap() = 1;
+        assert!(Manifest::decode(&bytes, SEGMENT_MOST).is_err());
         m.roots.push(m.roots[0].clone());
         assert!(read(&m).is_err());
         m.roots.clear();

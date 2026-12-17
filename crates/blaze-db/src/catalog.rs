@@ -576,9 +576,6 @@ fn decode_catalog_stream<A: Allocator + Copy>(
     if t_count > remaining_after_hdr / (21 + PageRef::LEN) {
         return Err(DbError::CorruptCatalog { reason: "table count exceeds catalog stream size" });
     }
-    if i_count > remaining_after_hdr / (13 + PageRef::LEN) {
-        return Err(DbError::CorruptCatalog { reason: "index count exceeds catalog stream size" });
-    }
 
     let mut tables = Vec::try_with_capacity_in(t_count, alloc)?;
     for _ in 0..t_count {
@@ -631,6 +628,11 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             .map_err(|_| DbError::AllocFailed)?;
     }
 
+    // Variable-width tables can consume the entire stream. Only bytes still
+    // available here can back an index reservation.
+    if i_count > bytes.len().saturating_sub(cursor) / (13 + PageRef::LEN) {
+        return Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" });
+    }
     let mut indexes = Vec::try_with_capacity_in(i_count, alloc)?;
     for _ in 0..i_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
@@ -728,13 +730,14 @@ fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<(PageRef, &
             reason: "catalog chunk length out of bounds",
         });
     }
-    let (chunk, padding) = raw
+    let payload = raw
         .get(CAT_HEADER_LEN..BLOCK_SIZE - CAT_TRAILER_LEN)
-        .and_then(|payload| payload.split_at_checked(chunk_len))
         .ok_or(DbError::CorruptPage {
             page: expected_pba,
             reason: "catalog chunk slice out of bounds",
         })?;
+    // The range above has exactly CAT_CHUNK_CAP bytes, checked against chunk_len.
+    let (chunk, padding) = payload.split_at(chunk_len);
     if padding.iter().any(|&b| b != 0) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero catalog padding" });
     }
@@ -869,6 +872,16 @@ mod tests {
             assert!(Catalog::load(&mut pager, root, TestHeap).is_err());
             pager.rollback_tx().unwrap();
         }
+    }
+
+    #[test]
+    fn index_count_cannot_reuse_table_bytes() {
+        let mut cat = Catalog::empty(TestHeap);
+        cat.create_table(&Table { name: "t", columns: &[] }, TestHeap).unwrap();
+        let mut stream = encode_catalog_stream(&cat, TestHeap).unwrap();
+        stream[10] = 1;
+        assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+            Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" })));
     }
 
     #[test]

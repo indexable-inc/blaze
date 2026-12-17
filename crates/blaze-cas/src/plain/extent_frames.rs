@@ -133,7 +133,7 @@ impl<'a> Frame<'a> {
         let (prefix, rest) = input.split_first_chunk::<PREFIX>()?;
         let Ok(edge) = ExtentEntry::decode(&prefix[EDGE..]) else { return None };
         let Ok(len) = usize::try_from(edge.extent.len) else { return None };
-        let (body, next) = rest.split_at_checked(len)?;
+        let (body, next) = (rest.get(..len)?, rest.get(len..)?);
         let (rows, extra) = body.as_chunks::<ROW>();
         if !extra.is_empty() {
             return None;

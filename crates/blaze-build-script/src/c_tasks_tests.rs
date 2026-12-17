@@ -445,6 +445,9 @@ fn the_archive_is_deterministic_and_reads_as_bsd() {
     let (one, two) = with alloc = alloc {
         let mut one = Scratch::new();
         let mut two = Scratch::new();
+        for name in ["../x.o", "/x.o", "a\0b.o", "C:/x.o"] {
+            assert!(write_archive(&[(name, b"abc".as_slice())], &mut one).is_err());
+        }
         write_archive(&members, &mut one).expect("representable archive");
         write_archive(&members, &mut two).expect("representable archive");
         (one, two)
@@ -976,6 +979,9 @@ fn path_sets_reject_corruption_and_bind_the_file_listing_boundary() {
         record(1, 0, b"/a"),
         record(1, 0, b"/a\0\0"),
         record(1, 0, b"relative\0"),
+        record(1, 0, b"//host/share\0"),
+        record(1, 0, b"/package/../other\0"),
+        record(1, 0, b"/package/..\\other\0"),
         record(2, 0, b"/a\0/a\0"),
         record(0, 2, b"/b\0/a\0"),
     ] {

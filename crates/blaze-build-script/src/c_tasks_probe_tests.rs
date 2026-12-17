@@ -746,7 +746,9 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // `OUT_DIR` paths with `.` and repeated `//` normalize before lookup and key construction.
     let dot_args = ["-c", "-Wall", "-o", "/target/debug/build/zstd-sys-1/out/./flag_check", "/target/debug/build/zstd-sys-1/out/.//flag_check.c"];
     assert!(is_probe("cc", &dot_args));
-    assert!(crate::c_tasks_probe::normalize_under_out_dir("/out/flag_check.c/.", "/out", alloc).is_none());
+    for path in ["/out/flag_check.c/.", "/out/../x", "/out/a\0b", "/out/C:/x"] {
+        assert!(crate::c_tasks_probe::normalize_under_out_dir(path, "/out", alloc).is_none());
+    }
     let sp_dot = Spawn { program: "cc", args: &dot_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     let canon_dot = canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_dot, files, alloc).expect("normalized OUT_DIR probe");
     assert_eq!(canon_dot.row.files.len(), 1, "normalized ./flag_check.c must resolve the OUT_DIR input digest");

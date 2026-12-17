@@ -38,6 +38,15 @@
         "crates/blaze-pack/src/pack.rs",
         "crates/blaze-pack/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Bound pack reservations and validate paths before streaming",
+      "mechanism": "Cap the initial payload hint at 1 MiB, defer streamed payload allocation until append, check slot sizes against the remaining budget and reject parent components in link targets.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs"
+      ]
     }
   ],
   "open": [],

@@ -4561,6 +4561,14 @@ fn a_startup_image_round_trips_and_reads_in_place_order() {
         Err(ImageError::Short { .. }) => {}
         got => panic!("a short image was not refused as short: {got:?}"),
     }
+    again[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    match StartupImage::decode_in(&again, &manifest, &root) {
+        Err(ImageError::Short { len, wanted }) => {
+            assert_eq!(len, again.len() as u64);
+            assert_eq!(wanted, 48 + 40 * u64::from(u32::MAX));
+        }
+        got => panic!("an impossible startup row count was not refused: {got:?}"),
+    }
     let mut reads = Vec::new_in(&root);
     image.read_order(|k| w[0].store.locate(k), &mut reads);
     assert_eq!(reads.len(), 5, "the key the store does not hold is left out");

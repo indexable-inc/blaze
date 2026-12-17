@@ -423,10 +423,10 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
     if !env_var.chars().eq(pinned_sysroot_env_chars(target)) {
         return Err(malformed("env_var"));
     }
-    if !blaze_expand::is_root_relative(rel_dir) || rel_dir.strip_prefix(".blaze/sysroots/") != Some(target) {
+    if !crate::outputs::valid_output_name(rel_dir) || target.contains(['/', ':']) || rel_dir.strip_prefix(".blaze/sysroots/") != Some(target) {
         return Err(malformed("rel_dir"));
     }
-    if !blaze_expand::is_root_relative(marker) || marker.contains(['\\', ':']) || marker.chars().any(char::is_control) {
+    if !crate::outputs::valid_output_name(marker) || marker.contains(':') || marker.chars().any(char::is_control) {
         return Err(malformed("marker"));
     }
     let raw = |field| pin_field(row, field, 0).map(|value| value.map(|(text, _)| text)).map_err(|_| malformed(field));
@@ -545,7 +545,7 @@ impl<'a> VerifiedPinnedSysroot<'a> {
 /// Typed refusal when resolving or verifying a [`Sysroot::Pinned`] (Rule 3: never fall back silently).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PinnedSysrootError<'a> {
-    /// Neither `BLAZE_SYSROOT_<TRIPLE>` nor `HOME` was set.
+    /// No valid location for the requested target.
     NoLocation { target: &'a str },
     /// The resolved sysroot path does not exist or lacks its expected marker.
     Missing { target: &'a str, path: &'a str, source: PinnedSysrootSource },
@@ -564,9 +564,9 @@ impl PinnedSysrootError<'_> {
             PinnedSysrootError::NoLocation { target } => {
                 out.push_str("missing pinned sysroot for `");
                 out.push_str(target);
-                out.push_str("`: neither `");
+                out.push_str("`: check the target, `");
                 out.extend(pinned_sysroot_env_chars(target));
-                out.push_str("` nor `HOME` is set; install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str("` and `HOME`. Install the verified sysroot at `~/.blaze/sysroots/");
                 out.push_str(target);
                 out.push_str("` or set `");
                 out.extend(pinned_sysroot_env_chars(target));
@@ -625,16 +625,22 @@ impl PinnedSysrootError<'_> {
 /// Resolves the candidate path for a [`Sysroot::Pinned`] target without performing IO:
 /// prefers a non-empty `env_override` (`BLAZE_SYSROOT_<TRIPLE>`), otherwise
 /// `<home>/.blaze/sysroots/<target>`. Refuses loudly with [`PinnedSysrootError::NoLocation`] when
-/// neither is provided.
+/// neither is provided or the target or selected path is invalid.
 pub fn resolve_pinned_sysroot_path<'t, 'a>(
     target: &'t str,
     env_override: Option<&str>,
     home: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<(GuardedString<'a>, PinnedSysrootSource), PinnedSysrootError<'t>> {
+    if !crate::outputs::valid_output_name(target) || target.contains(['/', ':']) || target.chars().any(char::is_control) {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
     if let Some(dir) = env_override {
         let trimmed = dir.trim_end_matches('/');
-        if !trimmed.is_empty() {
+        if !dir.is_empty() {
+            if !trimmed.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
+                return Err(PinnedSysrootError::NoLocation { target });
+            }
             return Ok((GuardedString::from_str_in(trimmed, alloc), PinnedSysrootSource::EnvVar));
         }
     }
@@ -642,7 +648,7 @@ pub fn resolve_pinned_sysroot_path<'t, 'a>(
         return Err(PinnedSysrootError::NoLocation { target });
     };
     let trimmed_home = home.trim_end_matches('/');
-    if trimmed_home.is_empty() {
+    if !trimmed_home.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
         return Err(PinnedSysrootError::NoLocation { target });
     }
     Ok((default_pinned_sysroot_dir(trimmed_home, target, alloc), PinnedSysrootSource::HomeDefault))
@@ -660,6 +666,11 @@ pub fn verify_pinned_sysroot<'a>(
     expected_sha256: [u8; 32],
     mut probe_sha256: impl FnMut(&str) -> Option<[u8; 32]>,
 ) -> Result<VerifiedPinnedSysroot<'a>, PinnedSysrootError<'a>> {
+    if !path.trim_end_matches('/').strip_prefix('/').is_some_and(crate::outputs::valid_output_name)
+        || !crate::outputs::valid_output_name(target) || target.contains(['/', ':']) || target.chars().any(char::is_control)
+    {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
     let Some(got) = probe_sha256(path) else {
         return Err(PinnedSysrootError::Missing { target, path, source });
     };
@@ -1074,6 +1085,7 @@ fn join_output<'a>(parts: &[&str]) -> GuardedString<'a> using alloc: Alloc<'a> {
 /// What it misses: module maps and the SDK's `.tbd` stubs a link reads, and anything libclang
 /// read inside the script's own process (bindgen); those are covered by the SDK's version in
 /// the key.
+/// Skip invalid guest paths individually and leave prior reads intact.
 pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>, alloc: Alloc<'a>) {
     let Some(deps) = text.match_indices(':').find_map(|(at, _)| {
         text.get(at + 1..).filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace))
@@ -1089,7 +1101,9 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
                         chars.next();
                         chars.next_if_eq(&'\n');
                         if !word.is_empty() {
-                            out.push(word);
+                            if crate::instr::valid_guest_path(word.as_str()) {
+                                out.push(word);
+                            }
                             word = GuardedString::new();
                         }
                     }
@@ -1101,7 +1115,9 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
                 },
                 ' ' | '\t' | '\n' | '\r' => {
                     if !word.is_empty() {
-                        out.push(word);
+                        if crate::instr::valid_guest_path(word.as_str()) {
+                            out.push(word);
+                        }
                         word = GuardedString::new();
                     }
                 }
@@ -1109,7 +1125,7 @@ pub fn depfile_reads<'a>(text: &str, out: &mut GuardedVec<'a, GuardedString<'a>>
             }
         }
     }
-    if !word.is_empty() {
+    if crate::instr::valid_guest_path(word.as_str()) {
         out.push(word);
     }
 }

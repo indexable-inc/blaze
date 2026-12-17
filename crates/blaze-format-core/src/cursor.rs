@@ -178,13 +178,12 @@ impl<'a> Reader<'a> {
     /// The next `len` bytes.
     #[inline]
     pub fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        match self.rest.split_at_checked(len) {
-            Some((taken, rest)) => {
-                self.rest = rest;
-                Ok(taken)
-            }
-            None => Err(self.short(len)),
+        if len > self.rest.len() {
+            return Err(self.short(len));
         }
+        let (taken, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        Ok(taken)
     }
 
     /// Moves past the next `len` bytes.
@@ -390,17 +389,11 @@ impl<'a> Reader<'a> {
     /// The `len` bytes after a length read from `start`; on an error, back at `start`.
     #[inline]
     fn prefixed(&mut self, start: Reader<'a>, len: u64) -> Result<&'a [u8], Error> {
-        let taken = usize::try_from(len).ok().and_then(|len| self.rest.split_at_checked(len));
-        match taken {
-            Some((taken, rest)) => {
-                self.rest = rest;
-                Ok(taken)
-            }
-            None => {
-                let len = usize::try_from(len).unwrap_or(usize::MAX);
-                Err(self.reset(start, Wanted::Bytes { len, left: self.rest.len() }))
-            }
-        }
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        self.take(len).map_err(|error| {
+            *self = start;
+            error
+        })
     }
 
     #[inline]

@@ -83,7 +83,7 @@ pub const MOST_TEXT: u64 = 256;
 /// installs; a simulation draws them down ([`TraceLimits::SHIPPED`] is the shipped instance).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TraceLimits {
-    /// The most bytes of one text field written into the rings, at least 0; the rest are cut.
+    /// Bytes kept per text field, capped at [`MOST_TEXT`]. The rest are cut.
     pub most_text: u64,
 }
 
@@ -728,29 +728,32 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
         kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => {
             Entry::Unknown { word: w0 }
         }
-        kind::ENTER => Entry::Enter { site, depth: small, tick: w1, span: w2 },
-        kind::EXIT => Entry::Exit { site, depth: small, tick: w1, span: w2 },
-        kind::OPEN => Entry::Open { site, tick: w1, parent: parent_of_word(tag, w2) },
+        kind::ENTER if tag == 0 => Entry::Enter { site, depth: small, tick: w1, span: w2 },
+        kind::EXIT if tag == 0 => Entry::Exit { site, depth: small, tick: w1, span: w2 },
+        kind::OPEN if small == 0 => Entry::Open { site, tick: w1, parent: parent_of_word(tag, w2) },
         kind::EVENT => Entry::Event { site, depth: small, tick: w1, parent: parent_of_word(tag, w2) },
-        kind::RECORD => Entry::Record { site, span: w2 },
-        kind::FIELD => Entry::Field {
+        kind::RECORD if tag == 0 && small == 0 && w1 == 0 => Entry::Record { site, span: w2 },
+        kind::FIELD if site == 0 => Entry::Field {
             index: small,
             value: match tag {
-                tag::I64 => Raw::I64(w1 as i64),
-                tag::U64 => Raw::U64(w1),
-                tag::F64 => Raw::F64(f64::from_bits(w1)),
+                tag::I64 if w2 == 0 => Raw::I64(w1 as i64),
+                tag::U64 if w2 == 0 => Raw::U64(w1),
+                tag::F64 if w2 == 0 => Raw::F64(f64::from_bits(w1)),
                 tag::BOOL if w1 <= 1 && w2 == 0 => Raw::Bool(w1 == 1),
                 tag::I128 => Raw::I128((u128::from(w2) << 64 | u128::from(w1)) as i128),
                 tag::U128 => Raw::U128(u128::from(w2) << 64 | u128::from(w1)),
-                tag::TEXT => Raw::Text { kept: w1, cut: w2 },
+                tag::TEXT if w1 <= MOST_TEXT => Raw::Text { kept: w1, cut: w2 },
                 tag => Raw::Unknown { tag },
             },
         },
-        kind::TEXT if (1..=16).contains(&tag) => {
+        kind::TEXT if small == 0 && site == 0 && (1..=16).contains(&tag) => {
             let bytes = (u128::from(w2) << 64 | u128::from(w1)).to_le_bytes();
+            if bytes[usize::from(tag)..].iter().any(|&byte| byte != 0) {
+                return Entry::Unknown { word: w0 };
+            }
             Entry::Text { len: tag, bytes }
         }
-        kind::CPU => Entry::Cpu { tick: w1, cpu_ns: w2 },
+        kind::CPU if w0 == head(kind::CPU, 0, 0, 0) => Entry::Cpu { tick: w1, cpu_ns: w2 },
         _ => Entry::Unknown { word: w0 },
     }
 }
@@ -780,7 +783,7 @@ impl Text<'_> {
 
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let room = if self.cut == 0 { self.config.limits.most_text - self.kept } else { 0 };
+        let room = if self.cut == 0 { self.config.limits.most_text.min(MOST_TEXT) - self.kept } else { 0 };
         let mut take = room.min(text.len() as u64) as usize;
         while !text.is_char_boundary(take) {
             take -= 1;
@@ -961,8 +964,21 @@ mod tests {
             let words = [head(kind::OPEN, parent_tag(parent), 0, 1), 2, parent_word(parent)];
             assert_eq!(decode(words), Entry::Open { site: 1, tick: 2, parent });
         }
-        for word in [head(kind::OPEN, 2, 0, 1), head(kind::TEXT, 17, 0, 0)] {
+        for word in [
+            head(kind::OPEN, 2, 0, 1),
+            head(kind::TEXT, 17, 0, 0),
+            head(kind::ENTER, 1, 0, 1),
+            head(kind::FIELD, tag::U64, 0, 1),
+        ] {
             assert_eq!(decode([word, 0, 0]), Entry::Unknown { word });
+        }
+        let word = head(kind::TEXT, 1, 0, 0);
+        assert_eq!(decode([word, 256, 0]), Entry::Unknown { word });
+        for (tag, low, high) in [(tag::TEXT, super::MOST_TEXT + 1, 0), (tag::U64, 0, 1)] {
+            assert_eq!(
+                decode([head(kind::FIELD, tag, 1, 0), low, high]),
+                Entry::Field { index: 1, value: Raw::Unknown { tag } }
+            );
         }
         assert_eq!(
             decode([head(kind::FIELD, tag::BOOL, 1, 0), 2, 0]),

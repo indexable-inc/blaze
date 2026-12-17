@@ -34,9 +34,8 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
     };
 
     // At this point we know that we need to escape something in `suffix`
-    let Some((prefix, suffix)) = s.split_at_checked(position) else {
-        return symbol;
-    };
+    // Every byte preceding the first escape is printable ASCII.
+    let (prefix, suffix) = s.split_at(position);
 
     // We set the capacity to the original size + 1, because the resulting string will be at least
     // one character larger than the original, because of escaping.

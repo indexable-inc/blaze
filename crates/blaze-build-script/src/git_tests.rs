@@ -307,6 +307,8 @@ fn terminal_symbolic_name_and_complete_packed_refs() {
     let row = format!("{id} refs/heads/é\n");
     mem.put(".git/packed-refs", row.as_bytes());
     assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]).unwrap(), format!("{id}\n"));
+    mem.put(".git/packed-refs", row.trim_end().as_bytes());
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::PackedRefs)));
     for tail in [row.as_str(), "bad refs/heads/other\n", "^bad\n"] {
         mem.put(".git/packed-refs", format!("{row}{tail}").as_bytes());
         assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::PackedRefs)));
@@ -425,12 +427,14 @@ fn a_delta_chain_at_the_cap_reads_and_one_past_is_refused() {
     assert!(matches!(read(&mut mem, &id), Err(Refused::DepthOver { .. })));
 }
 
-/// `objects/info/alternates` names another object folder, relative to `objects`.
+/// A relative alternate may climb to the served root, but never above it.
 #[test]
 fn an_alternate_object_folder_is_read() {
     let body = commit("1700000000", "+0000", "alt");
     let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
+    mem.put(".git/objects/info/alternates", b"../../../shared/objects\n");
+    assert!(matches!(read(&mut mem, &id), Err(Refused::Outside(GitFile::Alternates))));
     mem.put(".git/objects/info/alternates", b"../../shared/objects\n");
     let hex = hex(&id);
     mem.put(&format!("shared/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
@@ -449,9 +453,14 @@ fn a_linked_worktree_reads_its_main_repository_and_not_outside() {
     mem.put(&format!("main/.git/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
     mem.put("main/.git/HEAD", b"ref: refs/heads/main\n");
     mem.put("main/.git/worktrees/wt/HEAD", format!("{hex}\n").as_bytes());
-    mem.put("main/.git/worktrees/wt/commondir", b"../..\n");
+    mem.put("main/.git/worktrees/wt/commondir", b"../../../../..\n");
     mem.put("wt/.git", b"gitdir: /served/main/.git/worktrees/wt\n");
+    assert!(matches!(ask(&mut mem, "wt", &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Commondir))));
+    mem.put("main/.git/worktrees/wt/commondir", b"../..\n");
+    mem.put("wt/.git", b"gitdir: ../main/.git/worktrees/wt\n");
     assert_eq!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]).unwrap(), "2023-11-14T18:43:20-03:30");
+    mem.put("wt/.git", b"gitdir: /served/other/../main/.git/worktrees/wt\n");
+    assert!(matches!(ask(&mut mem, "wt", &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Gitdir))));
     mem.put("wt/.git", b"gitdir: /elsewhere/.git/worktrees/wt\n");
     assert!(matches!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]), Err(Refused::Outside(GitFile::Gitdir))));
 }

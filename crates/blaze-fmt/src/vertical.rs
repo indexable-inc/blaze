@@ -93,7 +93,9 @@ pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
         } else {
             ("", fields.len() - 1)
         };
-        let (group, rest) = fields.split_at_checked(group_index.checked_add(1)?)?;
+        let end_index = group_index.checked_add(1)?;
+        let group = fields.get(..end_index)?;
+        let rest = fields.get(end_index..)?;
         let end = if let Some(next) = rest.first() {
             one_line_width = 0;
             let gap = mk_sp(group.last()?.get_span().hi(), next.get_span().lo());

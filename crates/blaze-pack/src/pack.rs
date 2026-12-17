@@ -57,6 +57,11 @@ pub const HEADER: usize = 96;
 pub const ROW: usize = 64;
 pub const FOOTER: usize = 32;
 
+/// Maximum shipped reservation from a size hint.
+const MAX_HINT: usize = 1 << 20;
+/// Exceed blaze-fetch's 4 MiB simulation bound without requesting arbitrary wire sizes.
+const PLANTED_HINT: usize = 8 << 20;
+
 /// Minimum raw file size considered for Zstandard compression.
 const MIN_COMPRESS_LEN: usize = 64;
 /// Files up to this size compress with [`RUST_DICT`] (`Codec::ZstdRustDict`); larger files use
@@ -448,17 +453,16 @@ pub struct Builder<'a, S: Sink = Vec<u8, Alloc<'a>>> {
 }
 
 impl<'a> Builder<'a> {
-    /// A builder whose record has room for `data` bytes of files reserved at once (the caller's
-    /// best knowledge, held to the limit: a git tree's exact sum, a gzip's stated size). More
-    /// is reserved as it comes, never more than the limit.
+    /// Reserve up to 1 MiB from the caller's estimate, which may come from a gzip trailer.
+    /// Grow the record as bytes arrive.
     pub fn new(kind: Kind, source: [u8; 32], limits: Limits, data: u64, alloc: Alloc<'a>) -> Result<Builder<'a>, PackRefused> {
         Builder::with_sink(kind, source, limits, data, Vec::new_in(alloc), alloc)
     }
 }
 
 impl<'a, S: Sink> Builder<'a, S> {
-    /// A builder writing into `out` (empty), with room for `data` bytes of files asked at once
-    /// as [`Builder::new`] does; the rows and paths are kept in `alloc` until
+    /// A builder writing into `out` (empty), using the capped hint from [`Builder::new`].
+    /// The rows and paths are kept in `alloc` until
     /// [`Builder::finish`] writes them after the data.
     pub fn with_sink(kind: Kind, source: [u8; 32], limits: Limits, data: u64, out: S, alloc: Alloc<'a>) -> Result<Builder<'a, S>, PackRefused> {
         Builder::with_sink_planted(kind, source, limits, data, out, alloc, false)
@@ -481,7 +485,8 @@ impl<'a, S: Sink> Builder<'a, S> {
         let requested = if size_from_wire_plant { data } else { data.min(limits.most_bytes) };
         let room = usize::try_from(requested).map_err(|cause| PackRefused::Integer { field: "pack reservation", cause })?;
         let reservation = HEADER.checked_add(room).ok_or(PackRefused::Form { why: "pack reservation overflow" })?;
-        out.room(reservation, true)?;
+        let hint = if size_from_wire_plant { PLANTED_HINT } else { MAX_HINT };
+        out.room(reservation.min(HEADER + hint), true)?;
         out.zeros(HEADER);
         Ok(Builder {
             kind,
@@ -591,6 +596,10 @@ impl<'a, S: Sink> Builder<'a, S> {
     /// Starts a file at `path` of `size` bytes, as its archive declares it: the size is held to
     /// what is left of the limit before anything is reserved for it.
     pub fn begin(&mut self, path: &str, mode: Mode, size: u64) -> Result<(), PackRefused> {
+        self.begin_with_room(path, mode, size, 0)
+    }
+
+    fn begin_with_room(&mut self, path: &str, mode: Mode, size: u64, room: usize) -> Result<(), PackRefused> {
         self.seal_last_file()?;
         if u64::try_from(self.rows.len()).unwrap_or(u64::MAX) >= u64::from(self.limits.most_files) {
             return Err(PackRefused::FilesOver { most: self.limits.most_files });
@@ -605,8 +614,15 @@ impl<'a, S: Sink> Builder<'a, S> {
         if size > left && !self.size_from_wire_plant {
             return Err(PackRefused::BytesOver { most: self.limits.most_bytes });
         }
-        let file_size = usize::try_from(size).map_err(|cause| PackRefused::Integer { field: "file size", cause })?;
-        self.out.room(file_size, false)?;
+        if let Some(why) = tree::bad_path(path) {
+            return Err(PackRefused::Tree(TreeProblem::Path { path: Cut::of(path.as_bytes()), why }));
+        }
+        if self.size_from_wire_plant {
+            let file_size = usize::try_from(size).map_err(|cause| PackRefused::Integer { field: "file size", cause })?;
+            self.out.room(file_size.min(PLANTED_HINT).max(room), false)?;
+        } else if room != 0 {
+            self.out.room(room, false)?;
+        }
         self.paths.try_reserve(path.len()).map_err(PackRefused::Alloc)?;
         self.rows.try_reserve(1).map_err(PackRefused::Alloc)?;
         let path_at = u32::try_from(self.paths.len()).map_err(|cause| PackRefused::Integer { field: "path offset", cause })?;
@@ -655,11 +671,15 @@ impl<'a, S: Sink> Builder<'a, S> {
     }
 
     /// A file of `size` bytes, zeroed, for the caller to fill in place: its bytes are written
-    /// once, into the record.
+    /// once, into the record. Use `begin` and `append` for untrusted size hints.
     pub fn slot(&mut self, path: &str, mode: Mode, size: u64) -> Result<&mut [u8], PackRefused> {
-        self.begin(path, mode, size)?;
-        let at = self.out.len();
+        let most = self.limits.most_bytes.min((usize::MAX >> 1).widen_to::<u64>());
+        if size > most.saturating_sub(self.raw_total) {
+            return Err(PackRefused::BytesOver { most });
+        }
         let size_usize = usize::try_from(size).map_err(|cause| PackRefused::Integer { field: "file size", cause })?;
+        self.begin_with_room(path, mode, size, size_usize)?;
+        let at = self.out.len();
         self.out.zeros(size_usize);
         if let Some(row) = self.rows.last_mut() {
             row.raw_len = size;
@@ -713,7 +733,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         }
         let n_u32 = u32::try_from(self.rows.len()).map_err(|cause| PackRefused::Integer { field: "file count", cause })?;
         let paths_u64 = u64::try_from(self.paths.len()).map_err(|cause| PackRefused::Integer { field: "paths length", cause })?;
-        let header = self.out.bytes_mut().first_chunk_mut::<HEADER>()
+        let header = self.out.bytes_mut().get_mut(..HEADER)
             .ok_or(PackRefused::Form { why: "header outside buffer" })?;
         header[..8].copy_from_slice(MAGIC);
         header[8..12].copy_from_slice(&[self.kind.byte(), 0, 0, 0]);
@@ -748,26 +768,19 @@ fn mode_byte(mode: Mode) -> u8 {
     }
 }
 
-/// Resolve leading parents from the link's known directory. After a named step
-/// the target may traverse a link, so its parent is no longer known.
+/// Reject every parent step, including one at the start of a relative target.
 fn check_link(path: &str, target: &[u8], most: u16) -> Result<(), PackRefused> {
     let outside = || PackRefused::LinkOut { path: Cut::of(path.as_bytes()) };
     let target = core::str::from_utf8(target).map_err(|_| outside())?;
     if target.is_empty() || tree::bad_relative_path(target).is_some() {
         return Err(outside());
     }
-    let mut parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut resolved = parent.len();
+    let mut resolved = path.rsplit_once('/').map_or(0, |(dir, _)| dir.len());
     for part in target.split('/') {
         match part {
             "" | "." => {}
-            ".." if parent.is_empty() => return Err(outside()),
-            ".." => {
-                parent = parent.rsplit_once('/').map_or("", |(dir, _)| dir);
-                resolved = parent.len();
-            }
+            ".." => return Err(outside()),
             _ => {
-                parent = "";
                 resolved += usize::from(resolved != 0) + part.len();
                 if resolved > usize::from(most) {
                     return Err(PackRefused::PathOver { most });
@@ -1510,8 +1523,8 @@ mod bl_source_tests {
     fn verified_rows_still_require_portable_names_and_link_targets() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("d/l", Mode::Link, b"../x").expect("relative link");
-        let mut packed = builder.finish().expect("leading parent inside tree");
+        builder.file("d/l", Mode::Link, b"file").expect("relative link");
+        let mut packed = builder.finish().expect("inside tree");
         let paths = PackView::open_verified(&packed).expect("valid pack").paths_at;
         packed[HEADER..HEADER + 4].copy_from_slice(b"x/..");
         let view = PackView::open_verified(&packed).expect("targets checked on read");
@@ -1528,9 +1541,9 @@ mod bl_source_tests {
     #[test]
     fn builder_rejects_parent_steps_after_links_and_drive_targets() {
         let alloc = blaze_own::testing::heap().alloc();
-        for target in ["redirect/../x", "../C:x", "../../x", "../.Git/config", "x\ny", ""] {
+        for target in ["..", "../x", "redirect/../x", "C:x", "../../x", ".Git/config", "x\ny", "/x", "\\x", "x\0", ""] {
             let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-            builder.file("d/redirect", Mode::Link, b"..").expect("root link");
+            builder.file("d/redirect", Mode::Link, b".").expect("directory link");
             builder.file("d/l", Mode::Link, target.as_bytes()).expect("second link");
             assert!(matches!(builder.finish(), Err(PackRefused::LinkOut { .. })));
         }
@@ -1545,7 +1558,7 @@ mod bl_source_tests {
         builder.file("pkg/l", Mode::Link, b"xx").expect("target fits alone");
         assert!(matches!(builder.finish(), Err(PackRefused::PathOver { most: 5 })));
         let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
-        builder.file("pkg/l", Mode::Link, b"../xx").expect("parent removed");
+        builder.file("pkg/l", Mode::Link, b"./x").expect("relative target");
         builder.file("pkg/m", Mode::Link, b"x").expect("exact limit");
         let bytes = builder.finish().expect("targets fit");
         let view = PackView::open(&bytes).expect("reader agrees");
@@ -1590,6 +1603,20 @@ mod bl_source_tests {
             Err(PackRefused::Tree(TreeProblem::Under { path, under }))
                 if path.bytes() == "ß".as_bytes() && under.bytes() == b"ss/y"
         ));
+    }
+
+    #[test]
+    fn streamed_sizes_do_not_reserve_the_declared_payload() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = Limits { most_bytes: u64::MAX, ..SMALL };
+        let mut buf = [0u8; HEADER];
+        let mut builder = Builder::with_sink(Kind::Tree, [0; 32], limits, 0, super::Fixed::new(&mut buf), alloc)
+            .expect("header fits");
+        assert!(matches!(builder.slot("a", Mode::File, u64::MAX), Err(PackRefused::BytesOver { .. })));
+        assert!(matches!(builder.slot("a", Mode::File, 65 << 20), Err(PackRefused::RoomOver { .. })));
+        builder.begin("a", Mode::File, u64::MAX).expect("no payload yet");
+        assert!(matches!(builder.append(b"x"), Err(PackRefused::RoomOver { .. })));
+        assert!(matches!(builder.finish(), Err(PackRefused::Form { .. })));
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn names_files(args: &[String]) -> bool {
 fn split_args(args: &[String]) -> (&[String], &[String]) {
     args.iter()
         .position(|word| word == "--")
-        .and_then(|at| args.split_at_checked(at))
+        .map(|at| args.split_at(at))
         .unwrap_or((args, &[]))
 }
 

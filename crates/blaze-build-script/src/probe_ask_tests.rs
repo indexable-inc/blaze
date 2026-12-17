@@ -180,6 +180,10 @@ fn probe_ask_an_unknown_flag_is_refused_by_name() {
     assert_eq!(refused(&["--crate-type=lib", "--edition"]), Some(Refused { at: 1, why: Why::NoValue }));
     assert_eq!(refused(&["--edition=2018", "--edition=2021", "-"]), Some(Refused { at: 1, why: Why::Repeated }));
     assert_eq!(refused(&["a.rs", "-"]), Some(Refused { at: 1, why: Why::TwoInputs }));
+    assert!(classify(&["/repo/pkg/a.rs"], alloc).is_ok());
+    for path in ["../a.rs", "/package/../a.rs", "/etc/a.rs", "C:/a.rs", "a\0.rs"] {
+        assert_eq!(refused(&[path]), Some(Refused { at: 0, why: Why::UnknownFlag }));
+    }
     assert_eq!(refused(&["--crate-type=lib"]), Some(Refused { at: 1, why: Why::NoInput }));
     assert_eq!(refused(&["--emit=wasm", "-"]), Some(Refused { at: 0, why: Why::Emit }));
     assert_eq!(refused(&["--target", "@args", "-"]), Some(Refused { at: 1, why: Why::UnknownFlag }));

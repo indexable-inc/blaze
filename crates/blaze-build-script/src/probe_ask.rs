@@ -283,6 +283,13 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
         return Ok((Arg::Input(Snippet::Stdin), 1));
     }
     if !arg.starts_with('-') {
+        use blaze_expand::seen::{PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT};
+        if !crate::instr::valid_guest_path(arg)
+            || (arg.starts_with('/') && ![PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT, "/target", "/out"].iter()
+                .any(|root| arg.strip_prefix(*root).is_some_and(|rest| rest.starts_with('/'))))
+        {
+            return Err(Refused { at, why: Why::UnknownFlag });
+        }
         return Ok((Arg::Input(Snippet::File(arg)), 1));
     }
     if arg.starts_with("--") {
@@ -378,6 +385,9 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                     }
                 }
                 Flag::CrateName => single(&mut crate_name, value)?,
+                Flag::Out | Flag::OutDir | Flag::Sysroot if !crate::instr::valid_guest_path(value) => {
+                    return Err(Refused { at, why: Why::UnknownFlag });
+                }
                 Flag::Out => single(&mut out, value)?,
                 Flag::OutDir => single(&mut out_dir, value)?,
                 Flag::Target => single(&mut target, value)?,
@@ -398,7 +408,11 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                 Flag::Emit => {
                     emitted = true;
                     for kind in value.split(',') {
-                        let kind = kind.split_once('=').map_or(kind, |(kind, _)| kind);
+                        let kind = match kind.split_once('=') {
+                            Some((kind, path)) if crate::instr::valid_guest_path(path) => kind,
+                            Some(_) => return Err(Refused { at, why: Why::Emit }),
+                            None => kind,
+                        };
                         let Some(bit) = EMIT_KINDS.iter().position(|k| *k == kind) else {
                             return Err(Refused { at, why: Why::Emit });
                         };

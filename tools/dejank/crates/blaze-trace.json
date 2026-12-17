@@ -18,6 +18,16 @@
         "crates/blaze-trace/src/ring.rs",
         "crates/blaze-trace/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Validate trace fields and text padding",
+      "mechanism": "Classify malformed records or values as unknown, cap retained text at MOST_TEXT and use checked arithmetic for ring alignment.",
+      "files": [
+        "crates/blaze-trace/src/record.rs",
+        "crates/blaze-trace/src/ring.rs"
+      ]
     }
   ],
   "open": [],

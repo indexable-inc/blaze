@@ -46,6 +46,17 @@
         "crates/blaze-format-core/src/writer.rs",
         "crates/blaze-format-core/src/writer_tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Check root offsets even for zero-sized values",
+      "mechanism": "Require roots after the header and strictly before the buffer end. Check lengths before splitting and restore the cursor on failed length-prefixed reads.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
     }
   ],
   "open": [

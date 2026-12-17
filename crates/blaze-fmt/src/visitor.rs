@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use blaze_own::LocalShare;
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, token::Delimiter, visit};
 use crate::span::{BytePos, Ident, Pos, Span, symbol};
 use blaze_trace::debug;
@@ -1100,12 +1101,20 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             // missing.
             ast::ExprKind::Loop(..)
             | ast::ExprKind::While(..)
-            | ast::ExprKind::ForLoop { .. }
+            | ast::ExprKind::ForLoop(..)
             | ast::ExprKind::Let(..)
             | ast::ExprKind::If(..)
             | ast::ExprKind::Match(..) => false,
 
-            _ => {
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+            | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+            | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+            | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+            | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                 // Checking the edition as before 2024 the lack of a
                 // semicolon could impact temporary lifetimes[1].
                 //

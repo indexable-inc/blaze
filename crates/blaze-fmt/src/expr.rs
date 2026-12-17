@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use core::cmp::min;
 
+use crate::ast::ExprKind as E;
 use crate::ast::token::{Delimiter, Lit, LitKind};
 use crate::ast::{self, ForLoopKind, MatchKind, token};
 use crate::span::{BytePos, Span};
@@ -184,7 +185,7 @@ pub(crate) fn format_expr(
         }
         ast::ExprKind::Let(ref pat, ref expr, _span, _) => rewrite_let(context, shape, pat, expr),
         ast::ExprKind::If(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::While(..) => to_control_flow(expr, expr_type)
             .unknown_error()
@@ -204,7 +205,17 @@ pub(crate) fn format_expr(
                     };
                     rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)?
                 }
-                _ => anon_const.rewrite_result(context, shape)?,
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+                | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+                | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Gen(..) | E::Await(..)
+                | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+                | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+                | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..) | E::Err(..) | E::Dummy => anon_const.rewrite_result(context, shape)?,
             };
             Ok(format!("const {}", rewrite))
         }
@@ -682,7 +693,17 @@ pub(crate) fn rewrite_cond(
             };
             cond.rewrite(context, cond_shape)
         }
-        _ => to_control_flow(expr, ExprType::SubExpression).and_then(|control_flow| {
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+        | E::Match(_, _, MatchKind::Postfix)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => to_control_flow(expr, ExprType::SubExpression).and_then(|control_flow| {
             let alt_block_sep =
                 String::from("\n") + &shape.indent.block_only().to_string(context.config);
             control_flow
@@ -715,7 +736,16 @@ struct ControlFlow<'a> {
 fn extract_pats_and_cond(expr: &ast::Expr) -> (Option<&ast::Pat>, &ast::Expr) {
     match expr.kind {
         ast::ExprKind::Let(ref pat, ref cond, _, _) => (Some(pat), cond),
-        _ => (None, expr),
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => (None, expr),
     }
 }
 
@@ -767,7 +797,15 @@ fn to_control_flow(expr: &ast::Expr, expr_type: ExprType) -> Option<ControlFlow<
                 ..loop_base(block, *label)
             }
         }
-        _ => return None,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+        | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => return None,
     })
 }
 
@@ -1180,7 +1218,17 @@ impl<'a> Rewrite for ControlFlow<'a> {
                     )
                     .rewrite_result(context, shape)
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+                | E::Type(..) | E::Let(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+                | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+                | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+                | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     last_in_chain = true;
                     // When rewriting a block, the width is only used for single line
                     // blocks, passing 1 lets us avoid that.
@@ -1490,7 +1538,14 @@ pub(crate) fn is_simple_expr(expr: &ast::Expr) -> bool {
         ast::ExprKind::Repeat(ref lhs, ref rhs) => {
             is_simple_expr(lhs) && is_simple_expr(&*rhs.value)
         }
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Move(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Range(..) | E::Underscore | E::Break(..) | E::Continue(..)
+        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+        | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1511,7 +1566,7 @@ pub(crate) fn can_be_overflowed_expr(
                 || context.config.overflow_delimited_expr()
         }
         ast::ExprKind::If(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::While(..) => {
             context.config.combine_control_expr() && context.use_block_indent() && args_len == 1
@@ -1548,7 +1603,12 @@ pub(crate) fn can_be_overflowed_expr(
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => can_be_overflowed_expr(context, expr, args_len),
-        _ => false,
+        E::ConstBlock(..) | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..)
+        | E::Await(..) | E::Use(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+        | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::Repeat(..)
+        | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1559,7 +1619,15 @@ pub(crate) fn is_nested_call(expr: &ast::Expr) -> bool {
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => is_nested_call(expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Binary(..)
+        | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Yield(..)
+        | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1647,7 +1715,7 @@ fn rewrite_paren_in_multi_line(
     let post_comment = rewrite_missing_comment(post_span, nested_shape, context)?;
     let subexpr_str = subexpr.rewrite_result(context, nested_shape)?;
 
-    let mut result = String::with_capacity(subexpr_str.len() * 2);
+    let mut result = String::with_capacity(subexpr_str.len());
     result.push('(');
     if !pre_comment.is_empty() {
         result.push_str(&nested_indent.to_string_with_newline(context.config));
@@ -2361,7 +2429,15 @@ pub(crate) fn is_method_call(expr: &ast::Expr) -> bool {
         | ast::ExprKind::Cast(ref expr, _)
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr) => is_method_call(expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+        | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -2399,13 +2475,11 @@ fn parse_float_symbol(symbol: &str) -> Result<FloatSymbolParts<'_>, &'static str
     if integer_len == 0 {
         return Err("invalid float literal");
     }
-    let (integer_part, mut rest) =
-        symbol.split_at_checked(integer_len).ok_or("invalid float literal")?;
+    // digits counts only ASCII bytes, so both offsets are UTF-8 boundaries.
+    let (integer_part, mut rest) = symbol.split_at(integer_len);
     let mut fractional_part = None;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let (fraction, remaining) = after_dot
-            .split_at_checked(digits(after_dot))
-            .ok_or("invalid float literal")?;
+        let (fraction, remaining) = after_dot.split_at(digits(after_dot));
         if !fraction.is_empty() {
             fractional_part = Some(fraction);
         }

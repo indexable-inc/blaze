@@ -178,6 +178,8 @@ fn a_host_include_is_refused() {
     for (argv, bad) in [
         ("cc\0-I/Users/x\0-c\0/package/a.c", "-I/Users/x"),
         ("cc\0-I../outside", "-I../outside"),
+        ("cc\0-I..\\outside", "-I..\\outside"),
+        ("cc\0-IC:/outside", "-IC:/outside"),
         ("cc\0-Wp,-I/Users/x", "-Wp,-I/Users/x"),
         ("cc\0-Wl,-rpath,/Users/x", "-Wl,-rpath,/Users/x"),
         ("cc\0-iframework/Users/x", "-iframework/Users/x"),

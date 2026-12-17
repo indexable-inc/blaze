@@ -395,7 +395,8 @@ impl Rewrite for [ast::Attribute] {
                 rewrite_initial_doc_comments(context, attrs, shape)?;
             if doc_comment_len > 0 {
                 let doc_comment_str = doc_comment_str.unknown_error()?;
-                let (docs, rest) = attrs.split_at_checked(doc_comment_len).unknown_error()?;
+                let docs = attrs.get(..doc_comment_len).unknown_error()?;
+                let rest = attrs.get(doc_comment_len..).unknown_error()?;
                 let last = docs.last().unknown_error()?;
                 result.push_str(&doc_comment_str);
 

@@ -119,6 +119,9 @@ impl core::str::FromStr for ModifiedLines {
             let orig: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
             let rem: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
             let new_lines: usize = header.next().ok_or(())?.parse().map_err(|_| ())?;
+            if header.next().is_some() {
+                return Err(());
+            }
             let lines = lines.by_ref().take(new_lines);
             let lines: Vec<_> = lines.map(ToOwned::to_owned).collect();
             if lines.len() != new_lines {
@@ -514,6 +517,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modified_lines_rejects_malformed_chunks() {
+        assert!("1 0 1 extra\ntext\n".parse::<ModifiedLines>().is_err());
+        assert!("1 0 2\ntext\n".parse::<ModifiedLines>().is_err());
+        assert!(format!("1 0 {}\n", usize::MAX).parse::<ModifiedLines>().is_err());
+        assert!("1 0 1\ntext\n".parse::<ModifiedLines>().is_ok());
+    }
 
     #[test]
     fn diff_whole_region_replaced() {

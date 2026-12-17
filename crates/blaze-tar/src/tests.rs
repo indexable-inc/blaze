@@ -305,6 +305,10 @@ fn every_escape_is_refused() {
     let file = |name: &[u8]| raw(b'0', name, b"", b"x");
     assert_eq!(refused(&[file(b"/etc/passwd")], LIMITS), Why::Path(PathWhy::Absolute));
     assert_eq!(refused(&[file(b"../x")], LIMITS), Why::Path(PathWhy::Parent));
+    assert_eq!(refused(&[file(b"a\0../x")], LIMITS), Why::Path(PathWhy::Nul));
+    for kind in [b'1', b'2'] {
+        assert_eq!(refused(&[raw(kind, b"l", b"a\0../x", b"")], LIMITS), Why::Target(PathWhy::Nul));
+    }
     assert_eq!(refused(&[file(b"a/../../x")], LIMITS), Why::Path(PathWhy::Parent));
     assert_eq!(refused(&[file(b"a\\..\\x")], LIMITS), Why::Path(PathWhy::Backslash));
     assert_eq!(refused(&[file(b"\xff")], LIMITS), Why::Path(PathWhy::NotUtf8));
@@ -326,16 +330,20 @@ fn every_escape_is_refused() {
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), file(b"l")], LIMITS), Why::ThroughLink);
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), raw(b'2', b"m", b"l/x", b"")], LIMITS), Why::ThroughLink);
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), raw(b'1', b"h", b"l/x", b"")], LIMITS), Why::ThroughLink);
-    // A link made where an earlier link's target runs: `m -> x/y/z`, then `x/y -> ../..`.
-    assert_eq!(refused(&[raw(b'2', b"m", b"x/y/z", b""), raw(b'2', b"x/y", b"..", b"")], LIMITS), Why::UnderTarget);
-    // A link that stays inside is taken, resolved from its directory.
-    let got = read_all(&archive(&[raw(b'2', b"a/b/l", b"../c", b"")]), LIMITS, &[], NoPlant).expect("inside");
-    assert_eq!(got[0].what, "symlink a/c");
+    // A link made where an earlier link's target runs: `m -> x/y/z`, then `x/y -> .`.
+    assert_eq!(refused(&[raw(b'2', b"m", b"x/y/z", b""), raw(b'2', b"x/y", b".", b"")], LIMITS), Why::UnderTarget);
+    // Even a parent step that stays inside is refused.
+    assert_eq!(refused(&[raw(b'2', b"a/b/l", b"../c", b"")], LIMITS), Why::TargetEscapes);
+    for extension in [raw(b'K', b"n", b"", b"../x\0"), raw(b'x', b"n", b"", b"17 linkpath=../x\n")] {
+        assert_eq!(refused(&[extension, raw(b'2', b"a/b/l", b"x", b"")], LIMITS), Why::TargetEscapes);
+    }
+    let got = read_all(&archive(&[raw(b'2', b"a/b/l", b"./c", b"")]), LIMITS, &[], NoPlant).expect("inside");
+    assert_eq!(got[0].what, "symlink a/b/c");
 }
 
 #[test]
 fn symlink_aliases_guard_both_header_orders_without_lending_hard_link_identity() {
-    let link = || raw(b'2', b"Pkg/Dir/L", b"..", b"");
+    let link = || raw(b'2', b"Pkg/Dir/L", b".", b"");
     let file = |path: &[u8]| raw(b'0', path, b"", b"");
     for path in [b"pkg/dir/l/file".as_slice(), b"PKG/DIR/l", b"pkg/dir/L"] {
         assert_eq!(refused(&[link(), file(path)], LIMITS), Why::ThroughLink);
@@ -382,8 +390,7 @@ fn resolved_link_must_fit_and_stay_under_any_shared_top_folder() {
     }
     let short = Limits { most_path: 5, ..LIMITS };
     assert_eq!(refused(&[link(b"xx")], short), Why::Target(PathWhy::TooLong { len: 6, most: 5 }));
-    let got = read_all(&archive(&[link(b"../pkg2/x")]), LIMITS, &[], NoPlant).expect("different top folder");
-    assert_eq!(got[0].what, "symlink pkg2/x");
+    assert_eq!(refused(&[link(b"../pkg2/x")], LIMITS), Why::TargetEscapes);
 }
 
 #[test]
@@ -409,6 +416,13 @@ fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
 
 #[test]
 fn metadata_must_have_one_unambiguous_consumer() {
+    let short = Limits { most_path: 2, ..LIMITS };
+    let too_long = PathWhy::TooLong { len: 4, most: 2 };
+    for (kind, why) in [(b'L', Why::Path(too_long)), (b'K', Why::Target(too_long))] {
+        let header = raw(kind, b"n", b"", b"abcd");
+        let mut reader = crate::Reader::new_in(short, heap());
+        assert_eq!(reader.step(&header[..512]).expect_err("length alone exceeds bound").why, why);
+    }
     let pax = |data: &[u8]| raw(b'x', b"pax", b"", data);
     let file = || raw(b'0', b"f", b"", b"");
     for data in [b"9 path=x\n".as_slice(), b"14 linkpath=x\n", b"9 size=1\n", b"0 a=b\n"] {
@@ -457,7 +471,7 @@ fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
 
 #[test]
 fn directory_obligations_survive_header_order() {
-    let pivot = || raw(b'2', b"d/x", b"..", b"");
+    let pivot = || raw(b'2', b"d/x", b".", b"");
     let parent = || raw(b'2', b"l", b"d/x/../../file", b"");
     assert_eq!(refused(&[pivot(), parent()], LIMITS), Why::ThroughLink);
     assert_eq!(refused(&[parent(), pivot()], LIMITS), Why::TargetEscapes);
@@ -487,10 +501,10 @@ fn shared_link_prefixes_stay_distinct_across_index_growth() {
     let mut out = Vec::new_in(heap());
     let mut writer = crate::Writer::new();
     for i in (0..1024).rev() {
-        writer.entry(&format!("pkg/bin/l{i}"), Make::Symlink { target: "../lib/tool" }, &[], &mut out)
+        writer.entry(&format!("pkg/l{i}"), Make::Symlink { target: "lib/tool" }, &[], &mut out)
             .expect("sibling link");
     }
-    writer.entry("pkg/bin/l1024", Make::File { exec: false }, b"x", &mut out).expect("distinct name");
+    writer.entry("pkg/l1024", Make::File { exec: false }, b"x", &mut out).expect("distinct name");
     writer.entry("pkg/lib", Make::Symlink { target: "other" }, &[], &mut out).expect("late link");
     writer.finish(&mut out).expect("finish");
     let error = read_all(&out, LIMITS, &[511, 1, 513], NoPlant).expect_err("shared target directory");

@@ -179,10 +179,8 @@ pub fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 fn parts_equal(bytes: &[u8], parts: &[&[u8]]) -> bool {
     let mut rest = bytes;
     for part in parts {
-        match rest.split_at_checked(part.len()) {
-            Some((head, tail)) if head == *part => rest = tail,
-            Some(_) | None => return false,
-        }
+        let Some(tail) = rest.strip_prefix(*part) else { return false };
+        rest = tail;
     }
     rest.is_empty()
 }

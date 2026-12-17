@@ -108,9 +108,7 @@ pub fn snap_digest(bytes: &[u8]) -> [u8; 32] {
 
 /// File and snapshot names share one spelling relative to OUT_DIR.
 pub(crate) fn valid_output_name(name: &str) -> bool {
-    blaze_expand::is_root_relative(name)
-        && !name.contains(['\0', '\r', '\n'])
-        && !name.split('/').any(|part| matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
+    instr::valid_guest_path(name) && blaze_expand::is_root_relative(name)
 }
 
 /// One deferred request: its argv joined by NUL, and the `OUT_DIR` state it saw.
@@ -310,7 +308,7 @@ impl NoteKind {
 
     fn from_code(code: u8) -> Option<NoteKind> {
         use Malformed::*;
-        const ALL: [Malformed; 10] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags, Control];
+        const ALL: [Malformed; 11] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags, Control, RerunPath];
         match code {
             0 => Some(NoteKind::Unknown),
             n => ALL.get(usize::from(n) - 1).copied().map(NoteKind::Malformed),
@@ -869,7 +867,7 @@ pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b
             let at = cur.at;
             let kind = SearchKind::from_u8(cur.u8()?).ok_or(RecordError::Kind { at })?;
             let path = cur.field()?;
-            if path.is_empty() {
+            if !instr::valid_guest_path(path) {
                 return Err(RecordError::Kind { at });
             }
             Entry::Search(kind, path)

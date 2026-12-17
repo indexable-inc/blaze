@@ -652,8 +652,8 @@ pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
         } else {
             text.find('\x1b').unwrap_or(text.len())
         };
-        let (chunk, rest) = text.split_at_checked(len)?;
-        text = rest;
+        let chunk = text.get(..len)?;
+        text = text.get(len..)?;
         Some(chunk)
     })
 }

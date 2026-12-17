@@ -5,6 +5,7 @@ use crate::pairs::{PairParts, rewrite_pair};
 use crate::rewrite::{RewriteContext, RewriteResult};
 use crate::shape::Shape;
 
+use crate::ast::ExprKind as E;
 use crate::ast;
 
 fn needs_space_before_range(context: &RewriteContext<'_>, lhs: &ast::Expr) -> bool {
@@ -12,7 +13,16 @@ fn needs_space_before_range(context: &RewriteContext<'_>, lhs: &ast::Expr) -> bo
         ast::ExprKind::Lit(token_lit) => lit_ends_in_dot(&token_lit, context),
         ast::ExprKind::Unary(_, ref expr) => needs_space_before_range(context, expr),
         ast::ExprKind::Binary(_, _, ref rhs_expr) => needs_space_before_range(context, rhs_expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Move(..) | E::Cast(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }
 

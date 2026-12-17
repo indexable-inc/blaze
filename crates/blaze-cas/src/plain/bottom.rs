@@ -474,7 +474,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         // Both slots must fit one read, and a file may be moved in one buffer.
         let slots = 2 * u64::from(limits.super_bytes);
         if limits.super_bytes < 64 || limits.align == 0 || slots > isize::MAX as u64
-            || slots.checked_next_multiple_of(limits.align).is_none_or(|at| at > limits.device_bytes)
+            || slots.div_ceil(limits.align).checked_mul(limits.align).is_none_or(|at| at > limits.device_bytes)
         {
             return Err(BottomError::Inner {
                 device, what: "validating the device layout", why: IoError(format!("invalid limits {limits:?}")),
@@ -699,7 +699,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     /// A free run of at least `bytes` for `file`, reserved.
     fn alloc(&mut self, file: &FileName, bytes: u64) -> Result<Run, BottomError> {
-        let Some(cap) = bytes.max(self.limits.extent_floor).max(1).checked_next_multiple_of(self.limits.align) else {
+        let units = bytes.max(self.limits.extent_floor).max(1).div_ceil(self.limits.align);
+        let Some(cap) = units.checked_mul(self.limits.align) else {
             return Err(BottomError::Full { device: self.device.share(), file: file.share(), bytes });
         };
         let remaining = (self.limits.files as usize).saturating_sub(self.files.len());
@@ -870,6 +871,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 return None;
             }
             head.free.push(Run { at: DeviceAt(at), cap });
+        }
+        if r.bytes[r.at..].iter().any(|&byte| byte != 0) {
+            return None;
         }
         Some(head)
     }

@@ -373,7 +373,8 @@ fn rewrite_comment_group<'a>(
         }
     };
 
-    let (first_group, rest) = orig.split_at_checked(first_group_ending).unknown_error()?;
+    let first_group = orig.get(..first_group_ending).unknown_error()?;
+    let rest = orig.get(first_group_ending..).unknown_error()?;
     let rewritten_first_group =
         if !config.normalize_comments() && has_bare_lines && style.is_block_comment() {
             trim_left_preserve_layout(first_group, shape.indent, config).unknown_error()?
@@ -594,7 +595,7 @@ impl<'a> CommentRewrite<'a> {
         let indent_str = shape.indent.to_string_with_newline(config).to_string();
 
         let mut cr = CommentRewrite {
-            result: String::with_capacity(orig.len() * 2),
+            result: String::with_capacity(orig.len()),
             code_block_buffer: String::with_capacity(128),
             is_prev_line_multi_line: false,
             code_block_attr: None,

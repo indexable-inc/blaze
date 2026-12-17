@@ -37,6 +37,10 @@ fn metadata_ask_reads_cbindgens_line_and_refuses_what_it_does_not_read() {
     assert_eq!(refused(&["metadata", "--manifest-path", "a", "--manifest-path=b"]), Refused { at: 3, why: Why::Repeated });
     assert_eq!(refused(&["metadata", "extra"]), Refused { at: 1, why: Why::Positional });
     assert_eq!(refused(&["metadata", "--manifest-path"]), Refused { at: 1, why: Why::NoValue });
+    assert!(classify("cargo", &["metadata", "--manifest-path", "/repo/pkg/Cargo.toml"], alloc).is_ok());
+    for path in ["../Cargo.toml", "/package/../Cargo.toml", "/home/Cargo.toml", "C:/Cargo.toml"] {
+        assert_eq!(refused(&["metadata", "--manifest-path", path]), Refused { at: 1, why: Why::ManifestPath });
+    }
     assert_eq!(refused(&["metadata", "--color", "--no-deps"]), Refused { at: 1, why: Why::NoValue });
     assert_eq!(refused(&["metadata", "--color="]), Refused { at: 1, why: Why::NoValue });
     assert_eq!(refused(&["metadata", "--color=bogus"]), Refused { at: 1, why: Why::UnknownFlag });

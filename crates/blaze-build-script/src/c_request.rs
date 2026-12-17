@@ -179,7 +179,7 @@ const JOINED: &[&str] = &[
 /// Whether `path` (absolute) is `root` or under it, and climbs nowhere with `..`.
 fn under(path: &str, root: &str) -> bool {
     let inside = path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'));
-    inside && !path.split('/').any(|part| part == "..")
+    inside && path.starts_with('/') && crate::instr::valid_guest_path(path)
 }
 
 /// Whether every absolute path in `arg` is inside the guest's view: the whole argument, the
@@ -190,7 +190,9 @@ fn in_view(arg: &str, mount: &str, sysroot: &str) -> bool {
         if path.starts_with('/') {
             under(path, mount) || under(path, OUT) || under(path, sysroot)
         } else {
-            !path.split('/').any(|part| part == "..")
+            !path.starts_with('\\')
+                && !path.split(['/', '\\']).any(|part| part == "..")
+                && !matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
         }
     };
     if !ok(arg) {
@@ -229,6 +231,13 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     let mut argument_count = 0;
     let mut program: Option<(ArgAt, &str)> = None;
     let sysroot = at.sysroot.path();
+    if !(under(at.cwd, at.seen.mount()) || under(at.cwd, OUT) || under(at.cwd, sysroot))
+        || at.out_present.iter().any(|(path, _)| {
+            !path.strip_prefix(OUT).and_then(|rest| rest.strip_prefix('/')).is_some_and(crate::outputs::valid_output_name)
+        })
+    {
+        return Err(CRequestError::Request(RequestRule::Path));
+    }
     for (index, text) in argv_nul.split('\0').enumerate() {
         let place = ArgAt { index: index as u32, start: start as u32, end: (start + text.len()) as u32 };
         start += text.len() + 1;

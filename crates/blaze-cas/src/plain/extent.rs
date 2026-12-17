@@ -147,7 +147,7 @@ fn prefix_key(prefix: &[u8; PREFIX]) -> Key {
 /// trailing zeroes in the record length and CRC so canonical packing keeps them.
 pub(super) fn record_len(payload_len: u64, multi: bool) -> Option<u32> {
     let len = EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>().checked_add(payload_len)?;
-    let len = if multi { len.checked_next_multiple_of(STORE_EXTENT_ALIGNMENT)? } else { len };
+    let len = if multi { len.div_ceil(STORE_EXTENT_ALIGNMENT).checked_mul(STORE_EXTENT_ALIGNMENT)? } else { len };
     let Ok(len) = u32::try_from(len) else { return None };
     Some(len)
 }

@@ -7,8 +7,8 @@
 //! Refuse malformed headers, truncated archives, devices and entries over the caller's bounds.
 //! Paths must be relative UTF-8 without NUL, newline, backslash, drive prefixes, `.git` or parent components.
 //! Each normalized name can be declared once. Only directories may have children.
-//! With [`Links::Inside`], hard links require an earlier file. Symbolic targets may use
-//! `..` inside the destination before the first named step. No symbolic link can stand at
+//! With [`Links::Inside`], hard links require an earlier file. Symbolic targets
+//! must also omit every parent component. No symbolic link can stand at
 //! a traversed directory in either header order under ASCII case folding.
 //!
 //! With these held, writing the entries in order under one directory, every link last (as
@@ -365,6 +365,13 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 if size > u64::from(self.limits.most_meta) {
                     return Err(Why::MetaOver { size, most: self.limits.most_meta });
                 }
+                // GNU names contain at most the path and one terminating NUL.
+                // Refuse an impossible length before buffering any of it.
+                let most = self.limits.most_path;
+                if matches!(kind, b'L' | b'K') && size > u64::from(most) + 1 {
+                    let why = PathWhy::TooLong { len: size as u32, most };
+                    return Err(if kind == b'L' { Why::Path(why) } else { Why::Target(why) });
+                }
                 let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
                 // Grow only as bytes arrive. A truncated header alone must
                 // never allocate its entire claimed payload.
@@ -381,14 +388,17 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         let ustar = &h[257..263] == b"ustar\0";
         self.raw.clear();
         let overrides = self.pending.take().unwrap_or(Overrides::EMPTY);
-        match (overrides.path, ustar && h[345] != 0) {
-            (Some(long), _) => self.raw = long,
-            (None, true) => {
-                self.raw.try_extend_from_slice(cstring(&h[345..500])).map_err(Why::Alloc)?;
-                self.raw.try_extend_from_slice(b"/").map_err(Why::Alloc)?;
-                self.raw.try_extend_from_slice(cstring(&h[..100])).map_err(Why::Alloc)?;
+        let name = cstring(&h[..100]).map_err(Why::Path)?;
+        let prefix = if ustar { cstring(&h[345..500]).map_err(Why::Path)? } else { &[] };
+        match overrides.path {
+            Some(long) => self.raw = long,
+            None => {
+                if !prefix.is_empty() {
+                    self.raw.try_extend_from_slice(prefix).map_err(Why::Alloc)?;
+                    self.raw.try_extend_from_slice(b"/").map_err(Why::Alloc)?;
+                }
+                self.raw.try_extend_from_slice(name).map_err(Why::Alloc)?;
             }
-            (None, false) => self.raw.try_extend_from_slice(cstring(&h[..100])).map_err(Why::Alloc)?,
         }
         // A pax `size` stands for the header's (which holds at most 8 GiB in octal).
         let size = overrides.size.unwrap_or(header_size);
@@ -443,7 +453,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 return Err(Why::LinksRefused);
             }
             self.target.clear();
-            let written = long_link.as_deref().unwrap_or(cstring(&h[157..257]));
+            let written = long_link.as_deref().unwrap_or(cstring(&h[157..257]).map_err(Why::Target)?);
             self.target.try_extend_from_slice(written).map_err(Why::Alloc)?;
         }
         if !self.path.is_empty() {
@@ -555,9 +565,13 @@ impl<A: Allocator, P> PlantedReader<A, P> {
     }
 }
 
-/// The bytes before the first NUL.
-fn cstring(bytes: &[u8]) -> &[u8] {
-    bytes.split(|&b| b == 0).next().unwrap_or(bytes)
+/// Fixed fields may be full or NUL-padded, never two names separated by NUL.
+fn cstring(bytes: &[u8]) -> Result<&[u8], PathWhy> {
+    let name = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    if bytes[name.len()..].iter().any(|&b| b != 0) {
+        return Err(PathWhy::Nul);
+    }
+    Ok(name)
 }
 
 /// A number field: base-256 when its first byte has the top bit, else octal digits after

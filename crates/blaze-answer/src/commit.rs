@@ -501,7 +501,13 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         }
         let alloc = self.buffers.alloc;
         let was = LinearGuard::new(
-            with alloc = alloc { Self::distinct(old.into_iter().flat_map(|row| row.reads())) },
+            with alloc = alloc { Self::distinct(old.into_iter().flat_map(|row| {
+                // A zero-width list stores one base even for 2^24 - 1 reads.
+                // Only one copy participates in the reverse index.
+                let reads = row.reads();
+                let count = if row.packed().1.len() == 4 { 1 } else { reads.len() };
+                reads.take(count)
+            })) },
             |v: Vec<CellNo>| v.drop_with(alloc),
         );
         let now = LinearGuard::new(

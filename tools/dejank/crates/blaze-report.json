@@ -26,6 +26,20 @@
         "crates/blaze-report/src/tests.rs",
         "crates/blaze-report/src/ui.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Validate RunRecord framing and stage golden file updates",
+      "mechanism": "Require exactly one record with four zero reserved bytes. Check text boundaries with Stage-0-compatible operations and sync staged golden files before rename.",
+      "files": [
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
     }
   ],
   "open": [],
