@@ -523,7 +523,7 @@ mod tests {
         RootMarks::read("#![blaze::edition = \"2026.11\"]").scope(RUST_SCOPE)
     }
 
-    fn fix_with(text: &str, scope: Scope) -> (usize, alloc::string::String) {
+    fn fix_with(text: &str, scope: Scope) -> (usize, blaze_own::FixedString<4096>) {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope };
@@ -531,7 +531,7 @@ mod tests {
             .expect("redundant-auto-derive lint succeeds");
         let count = out.list.len();
         let fixed = apply_all(text, &out, alloc).expect("autofix applies cleanly");
-        let owned = alloc::string::String::from(fixed.as_str());
+        let owned = crate::tests::fixture_text(format_args!("{}", fixed.as_str()));
         with alloc = alloc {
             fixed.free();
         }
@@ -556,7 +556,7 @@ pub struct Unit;
         let (count, fixed) = fix_with(src, blaze_scope());
         assert_eq!(count, 3);
         assert_eq!(
-            fixed,
+            fixed.as_str(),
             "\
 pub struct Point {
     pub x: i32,
@@ -581,7 +581,7 @@ pub struct Score {
         let (count, fixed) = fix_with(src, blaze_scope());
         assert_eq!(count, 1);
         assert_eq!(
-            fixed,
+            fixed.as_str(),
             "\
 #[derive(Default, Ord, PartialOrd, serde::Serialize)]
 pub struct Score {
@@ -613,7 +613,7 @@ struct PrivateUnit;
 ";
         let (count, fixed) = fix_with(src, blaze_scope());
         assert_eq!(count, 0);
-        assert_eq!(fixed, src);
+        assert_eq!(fixed.as_str(), src);
     }
 
     #[test]
@@ -628,7 +628,7 @@ pub struct Handle {
         let (count, fixed) = fix_with(src, blaze_scope());
         assert_eq!(count, 1);
         assert_eq!(
-            fixed,
+            fixed.as_str(),
             "\
 #[blaze::linear]
 #[derive(Clone, Copy)]
@@ -657,7 +657,7 @@ pub struct FullOptOut {
         let (count, fixed) = fix_with(src, blaze_scope());
         assert_eq!(count, 1);
         assert_eq!(
-            fixed,
+            fixed.as_str(),
             "\
 #[no_auto(Copy, Hash)]
 #[derive(Hash, Copy)]
@@ -685,6 +685,6 @@ pub struct Point {
 ";
         let (count, fixed) = fix_with(src, RUST_SCOPE);
         assert_eq!(count, 0);
-        assert_eq!(fixed, src);
+        assert_eq!(fixed.as_str(), src);
     }
 }

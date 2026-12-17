@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 4,
+    version: 5,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };
@@ -148,7 +148,15 @@ pub(crate) fn check_word(
 /// The name of the call whose `)` is at `close`: the identifier before its `(`, a turbofish
 /// (`f::<T>(`) passed over.
 pub(super) fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
-    let open = v.opening(close)?;
+    v.path_ident(callee_index(v, close)?)
+}
+
+pub(super) fn callee_index(v: &View<'_, '_>, close: usize) -> Option<usize> {
+    segment_before(v, v.opening(close)?)
+}
+
+/// The last path segment before an argument list or the end of a bare pipe target.
+pub(super) fn segment_before(v: &View<'_, '_>, open: usize) -> Option<usize> {
     let mut at = open.checked_sub(1)?;
     if v.punct(at, b'>') {
         // `name::<..>(`: back over the generic arguments to the `::`.
@@ -157,7 +165,9 @@ pub(super) fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
         // never walk back through preceding calls, statements or enclosing groups.
         loop {
             if v.punct(at, b'>') {
-                if at > 0 && v.pair(at - 1, b'-', b'>') {
+                if v.after_pipe(at + 1) {
+                    return None;
+                } else if at > 0 && v.pair(at - 1, b'-', b'>') {
                     at -= 1;
                 } else {
                     depth += 1;
@@ -181,7 +191,7 @@ pub(super) fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
             return None;
         }
     }
-    v.path_ident(at)
+    v.path_ident(at).map(|_| at)
 }
 
 /// Whether the call ending at `close` is one whose `Err` is no error.
@@ -356,6 +366,9 @@ pub(super) fn in_match_of_not_an_error(v: &View<'_, '_>, brace: Option<usize>) -
     let Some(open) = brace else { return false };
     let from = open.saturating_sub(MOST_SCRUTINEE);
     let Some(word) = (from..open).rev().find(|&k| v.is_ident(k, "match")) else { return false };
+    if word + 1 == open {
+        return v.match_receiver_end(word).is_some_and(|last| not_an_error(v, last));
+    }
     names_not_an_error(v, word + 1, open)
 }
 
@@ -539,6 +552,8 @@ mod tests {
             "fn f() { match r { Ok(v) => v, Err(_) => return Err(E::Gone) } }",
             // `in_match_of_not_an_error`.
             "fn f() { match v.binary_search(&k) { Ok(i) => i, Err(_) => 0 } }",
+            "fn f() { v.binary_search(&k).match { Ok(i) => i, Err(_) => 0 } }",
+            "fn f() { v.binary_search(&k) |> match { Ok(i) => i, Err(_) => 0 } }",
             "fn f() { match (v.binary_search(&k)) { Ok(i) => i, Err(_) => 0 } }",
             "fn f() { match v.binary_search(&k) { Ok(i) => { g(i) }, Err(_) if b => 0, Err(_) => 1 } }",
             // A named error is read.

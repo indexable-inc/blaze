@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SwallowedErrorCause,
     name: "swallowed-error-cause",
     lint: "swallowed_error_cause",
-    version: 3,
+    version: 4,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {

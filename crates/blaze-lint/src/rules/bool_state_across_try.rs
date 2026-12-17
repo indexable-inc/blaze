@@ -216,7 +216,7 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
                 let block = blocks.last().copied().unwrap_or(body);
                 // Restoring a saved value also ends a literal write's lifetime.
                 let Some((value, last)) = literal_value(v, j + 4, end) else {
-                    let _ = latest.remove(&(block, field));
+                    let _removed = latest.remove(&(block, field));
                     j += 1;
                     continue;
                 };

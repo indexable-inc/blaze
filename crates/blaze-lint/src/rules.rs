@@ -428,7 +428,7 @@ impl<'u, 't> View<'u, 't> {
             // A generic or qualified path ends in `>`. Both `->` and `=>` start a
             // fresh type or expression, so a following `::` is absolute.
             return previous == 0 || !self.touching(previous - 1)
-                || !matches!(self.kind(previous - 1), Some(K::P(b'-' | b'=')));
+                || !matches!(self.kind(previous - 1), Some(K::P(b'-' | b'=' | b'|')));
         }
         if let Some(tok) = self.toks.get(previous).filter(|t| matches!(t.k, K::P(b')' | b']'))) {
             // An attribute can precede a statement starting with an absolute path.
@@ -463,6 +463,11 @@ impl<'u, 't> View<'u, 't> {
     #[inline]
     pub(crate) fn pair(&self, i: usize, a: u8, b: u8) -> bool {
         self.punct(i, a) && self.punct(i + 1, b) && self.touching(i)
+    }
+
+    #[inline]
+    pub(crate) fn after_pipe(&self, i: usize) -> bool {
+        i >= 2 && self.pair(i - 2, b'|', b'>')
     }
 
     /// `::` at `i`.
@@ -517,7 +522,11 @@ impl<'u, 't> View<'u, 't> {
 
     /// A pipe consumes the whole left operand. A trailing field, call or
     /// binding in a comparison does not determine that operand's type.
-    fn direct_pipe_input(&self, mut last: usize) -> bool {
+    fn direct_pipe_input(&self, last: usize) -> bool {
+        self.pipe_input_start(last).is_some()
+    }
+
+    fn pipe_input_start(&self, mut last: usize) -> Option<usize> {
         // Each step removes a suffix or moves to the previous path segment.
         loop {
             if self.punct(last, b'?') && last > 0 {
@@ -539,9 +548,9 @@ impl<'u, 't> View<'u, 't> {
                 break;
             }
         }
-        self.grouping_paren(last)
+        (self.grouping_paren(last)
             && !(last >= 2 && self.touching(last - 2) && self.punct(last - 1, b'=')
-                && matches!(self.str_at(last - 2), "=" | "!" | "<" | ">"))
+                && matches!(self.str_at(last - 2), "=" | "!" | "<" | ">"))).then_some(last)
     }
 
     /// Whether the context before `(` starts a grouped expression or tuple.
@@ -782,32 +791,36 @@ pub(crate) const STREAM_MASK: RuleMask = {
 
 /// Retains the rules' emission order while their token events interleave.
 pub(crate) struct StreamFindings {
-    by_rule: Vec<Vec<Cand>>,
+    by_rule: [Vec<Cand>; STREAM_TEMPLATES.len()],
 }
 
 impl StreamFindings {
-    fn new(enabled: bool) -> Self using alloc: Alloc<'_> {
-        let count = if enabled { STREAM_TEMPLATES.len() } else { 0 };
-        let mut by_rule = Vec::with_capacity(count);
-        for _ in 0..count {
-            by_rule.push(Vec::new());
-        }
-        Self { by_rule }
+    fn new() -> Self {
+        Self { by_rule: [const { Vec::new() }; STREAM_TEMPLATES.len()] }
     }
 
     #[inline]
-    pub(crate) fn sink<'a>(&mut self, template: Template, alloc: Alloc<'a>) -> Sink<'_, 'a> {
-        let index = STREAM_TEMPLATES.iter().position(|&ty| ty == template).expect("streaming rule template");
-        // Store buckets in reverse order so finishing can pop each owned buffer.
-        Sink { cands: &mut self.by_rule[STREAM_TEMPLATES.len() - 1 - index], alloc, template }
+    pub(crate) fn sink<'a, const ID: u16>(&mut self, alloc: Alloc<'a>) -> Sink<'_, 'a> {
+        // Resolve the bucket at compile time. An unregistered template fails
+        // at its call site. The array and lookup share the same length.
+        let (bucket, template) = const {
+            let mut rest: &[Template] = &STREAM_TEMPLATES;
+            loop {
+                let [head, tail @ ..] = rest else { panic!("unregistered streaming template") };
+                if head.id() == ID {
+                    break (STREAM_TEMPLATES.len() - rest.len(), *head);
+                }
+                rest = tail;
+            }
+        };
+        Sink { cands: &mut self.by_rule[bucket], alloc, template }
     }
 
-    fn finish(mut self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
-        while let Some(findings) = self.by_rule.pop() {
+    fn finish(self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        for findings in self.by_rule {
             cands.extend_from_slice(&findings);
             findings.free();
         }
-        self.by_rule.free();
     }
 }
 
@@ -848,10 +861,10 @@ impl<'u> Stream<'u> {
         rules.runs_any(STREAM_MASK.union(QUOTE_READERS))
     }
 
-    pub(crate) fn new(saw: u64, enabled: bool) -> Self using alloc: Alloc<'_> {
+    pub(crate) fn new(saw: u64) -> Self using alloc: Alloc<'_> {
         Self {
             saw,
-            findings: StreamFindings::new(enabled),
+            findings: StreamFindings::new(),
             query: query_option::Stream::new(),
             keys: raw_key_bytes::Stream::new(),
             waits: freestanding_bound::Stream::new(),
@@ -878,19 +891,19 @@ impl<'u> Stream<'u> {
         let Some(tok) = view.tok(i) else { return };
         let word = tok.word();
         if (view.scope.query || self.saw & SAW_QUERY != 0) && rules.runs(Rule::QueryOption) {
-            self.query.token(view, &mut self.findings.sink(Template::QueryOption, alloc), cands, i);
+            self.query.token(view, &mut self.findings.sink::<{ Template::QueryOption.id() }>(alloc), cands, i);
         }
         if self.saw & SAW_DIGEST != 0 && rules.runs(Rule::RawKeyBytes) {
-            self.keys.token(view, &mut self.findings.sink(Template::RawKeyBytes, alloc), i);
+            self.keys.token(view, &mut self.findings.sink::<{ Template::RawKeyBytes.id() }>(alloc), i);
         }
         if self.saw & SAW_DURATION != 0 && rules.runs(Rule::FreestandingBound) {
-            self.waits.token(view, &mut self.findings.sink(Template::FreestandingBound, alloc), i);
+            self.waits.token(view, &mut self.findings.sink::<{ Template::FreestandingBound.id() }>(alloc), i);
         }
         if rules.runs(Rule::SequentialFloatAccum) {
-            self.float_accum.token(view, &mut self.findings.sink(Template::SequentialFloatAccum, alloc), i);
+            self.float_accum.token(view, &mut self.findings.sink::<{ Template::SequentialFloatAccum.id() }>(alloc), i);
         }
         if tok.k == K::Ident && word == W_FN && rules.runs(Rule::AssertInsteadOfRefinement) {
-            assert_instead_of_refinement::check_at(view, &mut self.findings.sink(Template::AssertInsteadOfRefinement, alloc), i);
+            assert_instead_of_refinement::check_at(view, &mut self.findings.sink::<{ Template::AssertInsteadOfRefinement.id() }>(alloc), i);
         }
         if i >= self.macro_skip_until {
             if let Some(end) = macro_input_end(view, i).or_else(|| macro_definition_end(view, i)) {
@@ -901,24 +914,24 @@ impl<'u> Stream<'u> {
             && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
         {
             if rules.runs(Rule::UnboundedWithCapacity) && view.scope.statics & crate::allowed::ALLOW_CAPACITY == 0 {
-                unbounded_with_capacity::check_fn(view, &mut self.findings.sink(Template::UnboundedWithCapacity, alloc), i);
+                unbounded_with_capacity::check_fn(view, &mut self.findings.sink::<{ Template::UnboundedWithCapacity.id() }>(alloc), i);
             }
             if rules.runs(Rule::UnorderedMapIterInCodegen) && view.scope.statics & crate::allowed::ALLOW_UNORDERED == 0 {
                 unordered_map_iter_in_codegen::check_fn(
-                    view, &mut self.findings.sink(Template::UnorderedMapIterInCodegen, alloc), i,
+                    view, &mut self.findings.sink::<{ Template::UnorderedMapIterInCodegen.id() }>(alloc), i,
                 );
             }
             if rules.runs(Rule::UncheckedSliceCopyCast) {
-                unchecked_slice_copy_cast::check_fn(view, &mut self.findings.sink(Template::UncheckedSliceCopyCast, alloc), i);
+                unchecked_slice_copy_cast::check_fn(view, &mut self.findings.sink::<{ Template::UncheckedSliceCopyCast.id() }>(alloc), i);
             }
             if rules.runs(Rule::FailOpenBudgetBreak) {
-                fail_open_budget_break::check_fn(view, &mut self.findings.sink(Template::FailOpenBudgetBreak, alloc), i);
+                fail_open_budget_break::check_fn(view, &mut self.findings.sink::<{ Template::FailOpenBudgetBreak.id() }>(alloc), i);
             }
             if rules.runs(Rule::BoolStateAcrossTry) {
-                bool_state_across_try::check_fn(view, &mut self.findings.sink(Template::BoolStateAcrossTry, alloc), i);
+                bool_state_across_try::check_fn(view, &mut self.findings.sink::<{ Template::BoolStateAcrossTry.id() }>(alloc), i);
             }
             if rules.runs(Rule::LossyIoInDigest) {
-                lossy_io_in_digest::check_fn(view, &mut self.findings.sink(Template::LossyIoInDigest, alloc), i);
+                lossy_io_in_digest::check_fn(view, &mut self.findings.sink::<{ Template::LossyIoInDigest.id() }>(alloc), i);
             }
         }
         let stage0 = rules.runs(Rule::Stage0UnsupportedStd) && view.scope.statics & crate::allowed::ALLOW_STAGE0 == 0;
@@ -927,9 +940,9 @@ impl<'u> Stream<'u> {
         if i >= self.quoted_until && !tok.in_attr() {
             if (tok.k == K::P(b'#') || view.is_ident(i, "macro_rules")) && view.macro_policy_at(rules, i) {
                 if tok.k == K::P(b'#') {
-                    blaze_edition_proc_macro::check_at(view, &mut self.findings.sink(Template::NoMacrosInBlazeEdition, alloc), i);
+                    blaze_edition_proc_macro::check_at(view, &mut self.findings.sink::<{ Template::NoMacrosInBlazeEdition.id() }>(alloc), i);
                 } else {
-                    blaze_edition_macro_rules::check_at(view, &mut self.findings.sink(Template::NoMacrosInBlazeEdition, alloc), i);
+                    blaze_edition_macro_rules::check_at(view, &mut self.findings.sink::<{ Template::NoMacrosInBlazeEdition.id() }>(alloc), i);
                 }
             } else if tok.k == K::P(b'#') && rules.runs(Rule::ProcMacroFnLike)
                 && !rules.macro_policy(view.scope.blaze_edition)
@@ -937,14 +950,14 @@ impl<'u> Stream<'u> {
                 && view.punct(i + 1, b'[') && view.is_ident(i + 2, "proc_macro") && view.punct(i + 3, b']')
                 && !view.safety_allowed(i, Rule::ProcMacroFnLike)
             {
-                self.findings.sink(Template::ProcMacroFnLike, alloc).report(view.span(i, i + 3), 0);
+                self.findings.sink::<{ Template::ProcMacroFnLike.id() }>(alloc).report(view.span(i, i + 3), 0);
             }
             if safety && i >= self.macro_skip_until && tok.k == K::P(b';') && rules.runs(Rule::UnusedNonUnitReturn)
                 && BlazeEdition::LATEST.is_blaze_safe_by_default()
             {
                 if let Some(start) = unused_non_unit_return::statement(view, i) {
                     if !view.safety_allowed(start, Rule::UnusedNonUnitReturn) {
-                        self.findings.sink(Template::UnusedNonUnitReturn, alloc).report(view.span(start, i - 1), 0);
+                        self.findings.sink::<{ Template::UnusedNonUnitReturn.id() }>(alloc).report(view.span(start, i - 1), 0);
                     }
                 }
             }
@@ -960,14 +973,17 @@ impl<'u> Stream<'u> {
                     self.quoted_until = end + 1;
                 }
             } else if let Some(end) = macro_definition_end(view, i) {
+                if view.macro_policy_at(rules, i) {
+                    self.findings.sink::<{ Template::NoMacrosInBlazeEdition.id() }>(alloc).report(view.span(i, i + 1), 0);
+                }
                 self.quoted_until = end + 1;
-            } else if stage0 && (tok.after_dot() || tok.after_colons()) && stage0_unsupported_std::is_call(view, i) {
-                self.findings.sink(Template::Stage0UnsupportedStd, alloc).report(view.span(i, i), 0);
+            } else if stage0 && (tok.after_dot() || tok.after_colons() || view.after_pipe(i)) && stage0_unsupported_std::is_call(view, i) {
+                self.findings.sink::<{ Template::Stage0UnsupportedStd.id() }>(alloc).report(view.span(i, i), 0);
             }
             if ignored && i >= self.quoted_until && word == crate::sequences::W_LET && tok.k == K::Ident
                 && !view.safety_allowed(i, Rule::IgnoredFallibleResult) && ignored_fallible_result::check_at(view, i)
             {
-                self.findings.sink(Template::IgnoredFallibleResult, alloc).report(view.span(i, i + 1), 0);
+                self.findings.sink::<{ Template::IgnoredFallibleResult.id() }>(alloc).report(view.span(i, i + 1), 0);
             }
             if safety && i >= self.quoted_until {
                 if word == W_AS && tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast)
@@ -980,31 +996,31 @@ impl<'u> Stream<'u> {
                     && rules.runs(Rule::ForbidUnsafeByDefault) && forbid_unsafe_by_default::is_site(view, i)
                     && !view.safety_allowed(i, Rule::ForbidUnsafeByDefault)
                 {
-                    self.findings.sink(Template::ForbidUnsafeByDefault, alloc).report(view.span(i, i), 0);
+                    self.findings.sink::<{ Template::ForbidUnsafeByDefault.id() }>(alloc).report(view.span(i, i), 0);
                 }
                 if BlazeEdition::LATEST.denies_prod_panics() {
-                    if tok.after_dot() && rules.runs(Rule::UnwrapExpectInProd)
+                    if rules.runs(Rule::UnwrapExpectInProd)
                         && unwrap_expect_in_prod::is_call(view, i) && !view.safety_allowed(i, Rule::UnwrapExpectInProd)
                     {
-                        self.findings.sink(Template::UnwrapExpectInProd, alloc).report(view.span(i, i), 0);
+                        self.findings.sink::<{ Template::UnwrapExpectInProd.id() }>(alloc).report(view.span(i, i), 0);
                     }
                     if tok.k == K::P(b'[') && rules.runs(Rule::UncheckedIndexInProd)
                         && !view.safety_allowed(i, Rule::UncheckedIndexInProd)
                     {
-                        unchecked_index_in_prod::check_at(view, &mut self.findings.sink(Template::UncheckedIndexInProd, alloc), i);
+                        unchecked_index_in_prod::check_at(view, &mut self.findings.sink::<{ Template::UncheckedIndexInProd.id() }>(alloc), i);
                     }
                 }
             }
         }
         if i >= self.macro_skip_until && tok.k == K::P(b'&') && rules.runs(Rule::UncheckedAlignRound) {
-            unchecked_align_round::check_at(view, &mut self.findings.sink(Template::UncheckedAlignRound, alloc), i);
+            unchecked_align_round::check_at(view, &mut self.findings.sink::<{ Template::UncheckedAlignRound.id() }>(alloc), i);
         }
         if i >= self.macro_skip_until && i >= self.attr_skip_until
             && matches!(tok.k, K::Ident | K::Raw) && !tok.in_attr() && !tok.after_dot()
             && view.scope.statics & crate::allowed::BLAZE_OWN == 0
             && rules.runs(Rule::BrandedAllocNew) && view.path_ident(i) == Some("BrandedAlloc")
         {
-            branded_alloc_new::check_at(view, &mut self.findings.sink(Template::BrandedAllocNew, alloc), i);
+            branded_alloc_new::check_at(view, &mut self.findings.sink::<{ Template::BrandedAllocNew.id() }>(alloc), i);
         }
         if i >= self.macro_skip_until && rules.runs(Rule::UncheckedSymbolUnderscoreStrip)
             && view.scope.statics & crate::allowed::ALLOW_SYMBOL_STRIP == 0 && !tok.in_attr()
@@ -1014,7 +1030,7 @@ impl<'u> Stream<'u> {
                 && matches!(view.path_ident(i), Some("strip_prefix" | "trim_start_matches"))
             {
                 self.symbols.check_at(
-                    view, &mut self.findings.sink(Template::UncheckedSymbolUnderscoreStrip, alloc), i,
+                    view, &mut self.findings.sink::<{ Template::UncheckedSymbolUnderscoreStrip.id() }>(alloc), i,
                 );
             }
         }
@@ -1023,35 +1039,35 @@ impl<'u> Stream<'u> {
             && self.transmutes.candidate(view, i)
         {
             self.transmutes.check_at(
-                view, &mut self.findings.sink(Template::TransmuteLifetimeExtend, alloc), i,
+                view, &mut self.findings.sink::<{ Template::TransmuteLifetimeExtend.id() }>(alloc), i,
             );
         }
-        if i >= self.macro_skip_until && i >= self.attr_skip_until && tok.after_dot() && !tok.in_attr()
+        if i >= self.macro_skip_until && i >= self.attr_skip_until && (tok.after_dot() || view.after_pipe(i)) && !tok.in_attr()
             && rules.runs(Rule::UncheckedNanPartialCmpSort)
             && view.scope.statics & crate::allowed::ALLOW_PARTIAL_SORT == 0
             && matches!(view.path_ident(i), Some("sort_by" | "sort_unstable_by"))
         {
             unchecked_nan_partial_cmp_sort::check_at(
-                view, &mut self.findings.sink(Template::UncheckedNanPartialCmpSort, alloc), i,
+                view, &mut self.findings.sink::<{ Template::UncheckedNanPartialCmpSort.id() }>(alloc), i,
             );
         }
         if i >= self.macro_skip_until && rules.runs(Rule::NestedLinearScan) {
             self.scans.get_or_insert_with(nested_linear_scan::Stream::new).token(view, i);
         }
         if rules.runs(Rule::RawThreadMath) {
-            self.thread_math.token(view, &mut self.findings.sink(Template::RawThreadMath, alloc), i);
+            self.thread_math.token(view, &mut self.findings.sink::<{ Template::RawThreadMath.id() }>(alloc), i);
         }
         if rules.runs(Rule::BranchDivergentInnerLoop) {
-            self.branches.token(view, &mut self.findings.sink(Template::BranchDivergentInnerLoop, alloc), i);
+            self.branches.token(view, &mut self.findings.sink::<{ Template::BranchDivergentInnerLoop.id() }>(alloc), i);
         }
         if rules.runs(Rule::DynDispatchInHotLoop) {
-            self.dynamic.token(view, &mut self.findings.sink(Template::DynDispatchInHotLoop, alloc), i);
+            self.dynamic.token(view, &mut self.findings.sink::<{ Template::DynDispatchInHotLoop.id() }>(alloc), i);
         }
         if rules.runs(Rule::AosHotTraversal) {
-            self.aos.token(view, &mut self.findings.sink(Template::AosHotTraversal, alloc), i);
+            self.aos.token(view, &mut self.findings.sink::<{ Template::AosHotTraversal.id() }>(alloc), i);
         }
         if rules.runs(Rule::VerifiedByConstruction) {
-            self.verification.token(view, &mut self.findings.sink(Template::VerifiedByConstruction, alloc), i);
+            self.verification.token(view, &mut self.findings.sink::<{ Template::VerifiedByConstruction.id() }>(alloc), i);
         }
         // The lexer marks every name after `as`. Only imports introduce an alias there.
         if matches!(tok.k, K::Ident | K::Raw) && !tok.after_dot()
@@ -1061,36 +1077,36 @@ impl<'u> Stream<'u> {
             if safety && rules.runs(Rule::LegacyVecInBlazeEdition) && BlazeEdition::LATEST.is_blaze_safe_by_default()
                 && i >= self.quoted_until && !tok.in_attr()
                 && view.scope.statics & crate::allowed::BLAZE_OWN == 0
-                && legacy_vec_in_blaze_edition::is_site(view, i)
+                && legacy_vec_in_blaze_edition::is_site(view, i, in_use)
                 && !view.safety_allowed(i, Rule::LegacyVecInBlazeEdition)
             {
-                self.findings.sink(Template::LegacyVecInBlazeEdition, alloc).report(view.span(i, i), 0);
+                self.findings.sink::<{ Template::LegacyVecInBlazeEdition.id() }>(alloc).report(view.span(i, i), 0);
             } else if rules.runs(Rule::DuplicateContainer) {
-                duplicate_container::check_at(view, &mut self.findings.sink(Template::DuplicateContainer, alloc), i);
+                duplicate_container::check_at(view, &mut self.findings.sink::<{ Template::DuplicateContainer.id() }>(alloc), i);
             }
         }
         if tok.k == K::Ident && word == W_IF && rules.runs(Rule::ChainedStrMatch) {
-            chained_str_match::check_at(view, &mut self.findings.sink(Template::ChainedStrMatch, alloc), i);
+            chained_str_match::check_at(view, &mut self.findings.sink::<{ Template::ChainedStrMatch.id() }>(alloc), i);
         }
         if tok.k == K::Ident {
             if rules.runs(Rule::ManualWireCodec) && view.colons(i + 1) {
-                manual_wire_codec::check_at(view, &mut self.findings.sink(Template::ManualWireCodec, alloc), i);
+                manual_wire_codec::check_at(view, &mut self.findings.sink::<{ Template::ManualWireCodec.id() }>(alloc), i);
             }
             if matches!(word, W_ENUM | W_MATCH) && rules.runs(Rule::ManualStateMachine) {
-                manual_state_machine::check_at(view, &mut self.findings.sink(Template::ManualStateMachine, alloc), i, &mut self.state_skip_until);
+                manual_state_machine::check_at(view, &mut self.findings.sink::<{ Template::ManualStateMachine.id() }>(alloc), i, &mut self.state_skip_until);
             }
             if word == W_STRUCT && rules.runs(Rule::NonLinearTransfer) {
-                non_linear_transfer::check_at(view, &mut self.findings.sink(Template::NonLinearTransfer, alloc), i);
+                non_linear_transfer::check_at(view, &mut self.findings.sink::<{ Template::NonLinearTransfer.id() }>(alloc), i);
             }
         }
         if view.scope.sans_io && rules.runs(Rule::ManualCapThreading) {
-            self.capabilities.token(view, &mut self.findings.sink(Template::ManualCapThreading, alloc), i);
+            self.capabilities.token(view, &mut self.findings.sink::<{ Template::ManualCapThreading.id() }>(alloc), i);
         }
         self.functional.token(view, i, rules, &mut self.findings, alloc);
         if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow)
             && !view.marked(inherited_safety(Rule::PreferExpectOverAllow.bit()))
         {
-            prefer_expect_over_allow::check_at(view, &mut self.findings.sink(Template::PreferExpectOverAllow, alloc), i, &mut self.attr_skip_until);
+            prefer_expect_over_allow::check_at(view, &mut self.findings.sink::<{ Template::PreferExpectOverAllow.id() }>(alloc), i, &mut self.attr_skip_until);
         }
     }
 
@@ -1105,7 +1121,7 @@ impl<'u> Stream<'u> {
         self.symbols.finish(alloc);
         self.transmutes.finish(alloc);
         if let Some(scans) = self.scans {
-            scans.finish(&mut self.findings.sink(Template::NestedLinearScan, alloc));
+            scans.finish(&mut self.findings.sink::<{ Template::NestedLinearScan.id() }>(alloc));
         }
         self.findings.finish(cands);
     }
@@ -1206,7 +1222,7 @@ pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool)
             j = view.closing(j)?;
         } else if view.punct(j, b'<') {
             angles += 1;
-        } else if view.punct(j, b'>') && !(j > 0 && view.pair(j - 1, b'-', b'>')) {
+        } else if view.punct(j, b'>') && !view.after_pipe(j + 1) && !(j > 0 && view.pair(j - 1, b'-', b'>')) {
             angles = angles.saturating_sub(1);
         } else if view.is_ident(j, "fn") && view.path_ident(j + 1).is_some() {
             // A missing terminator must not borrow the next function's body.
@@ -1292,7 +1308,7 @@ pub(crate) fn macro_input_end(v: &View<'_, '_>, bang: usize) -> Option<usize> {
 /// `limit`. Its control flow belongs to a different invocation. Only accept pipes
 /// in expression position so a logical or does not hide the following operand.
 pub(crate) fn closure_end(v: &View<'_, '_>, i: usize, limit: usize) -> Option<usize> {
-    if !v.punct(i, b'|') || i >= limit {
+    if !v.punct(i, b'|') || v.pair(i, b'|', b'>') || i >= limit {
         return None;
     }
     if i > 0

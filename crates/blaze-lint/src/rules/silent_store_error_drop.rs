@@ -402,8 +402,8 @@ fn ignored_read(v: &View<'_, '_>, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
     use super::super::tests::{FILE, found, kinds, none};
+    use crate::tests::fixture_text;
     use crate::{Rule, Scope, TestBits};
 
     const R: Rule = Rule::SilentStoreErrorDrop;
@@ -415,8 +415,8 @@ mod tests {
             "open_lazy_snapshot_in", "get_pointed_code", "get_proved", "get_tagged", "get_pointed",
             "get_radix_record", "expansion_get", "from_lent", "from_lent_lazy",
         ] {
-            let bad = format!("fn f() {{ provider.{api}(k).ok() }}");
-            let good = format!("fn f() {{ let x = provider.{api}(k)?; Ok(x) }}");
+            let bad = fixture_text(format_args!("fn f() {{ provider.{api}(k).ok() }}"));
+            let good = fixture_text(format_args!("fn f() {{ let x = provider.{api}(k)?; Ok(x) }}"));
             assert_eq!(kinds(R, &bad), ["discard"], "{api}");
             none(R, &[&good]);
         }
@@ -424,8 +424,8 @@ mod tests {
             "get", "read", "map", "put", "commit", "compact", "pointed", "point", "get_into",
             "get_hinted", "get_root",
         ] {
-            let bad = format!("fn f() {{ let _ = cas.{method}(k); }}");
-            let good = format!("fn f() {{ let _ = other.{method}(k); }}");
+            let bad = fixture_text(format_args!("fn f() {{ let _ = cas.{method}(k); }}"));
+            let good = fixture_text(format_args!("fn f() {{ let _ = other.{method}(k); }}"));
             assert_eq!(kinds(R, &bad), ["discard"], "{method}");
             none(R, &[&good]);
         }

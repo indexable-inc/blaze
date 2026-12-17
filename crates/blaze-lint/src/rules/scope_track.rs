@@ -205,6 +205,9 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
     if at >= len {
         return len.saturating_sub(1);
     }
+    if view.is_ident(at, "comptime") && view.punct(at + 1, b'{') {
+        at += 1;
+    }
     if view.punct(at, b'{') {
         return view.closing(at).unwrap_or(len.saturating_sub(1));
     }
@@ -224,7 +227,7 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
     let lead = view.ident(at);
     let is_block_item = matches!(
         lead,
-        Some("fn" | "impl" | "trait" | "mod" | "struct" | "enum" | "union" | "for" | "while" | "loop" | "match" | "if")
+        Some("fn" | "impl" | "trait" | "mod" | "struct" | "enum" | "union" | "macro" | "for" | "while" | "loop" | "match" | "if")
     );
     let is_if = lead == Some("if");
 
@@ -237,6 +240,14 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
             }
             if view.punct(p, b'{') {
                 let end = view.closing(p).unwrap_or(p);
+                // Postfix match arms belong to the condition or iterator.
+                // The following body (and any else branch) is still covered.
+                if matches!(lead, Some("if" | "while" | "for" | "match"))
+                    && view.match_receiver_end(p - 1).is_some()
+                {
+                    p = end + 1;
+                    continue;
+                }
                 if !is_if || !view.is_ident(end + 1, "else") {
                     return end;
                 }
@@ -264,13 +275,29 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
             if view.punct(p, b';') {
                 return p;
             }
-            if view.punct(p, b'=') && !view.pair(p, b'=', b'=') && !view.pair(p, b'=', b'>') {
+            // Only a standalone postfix match may omit its semicolon.
+            // An initializer or assignment continues through the whole RHS.
+            if !saw_eq && !matches!(lead, Some("let" | "return" | "break" | "yield"))
+                && view.match_receiver_end(p).is_some()
+            {
+                if let Some(end) = view.closing(p + 1) {
+                    if !matches!(view.kind(end + 1), Some(K::P(b'.' | b'?' | b'[' | b'(')))
+                        && !view.pair(end + 1, b'|', b'>')
+                    {
+                        return end;
+                    }
+                }
+            }
+            if super::discarded_error::assigns(view, p)
+                && !(p > 0 && view.touching(p - 1) && matches!(view.str_at(p - 1), "=" | "!" | "<" | ">"))
+            {
                 saw_eq = true;
             }
             if !saw_eq {
                 if view.punct(p, b'<') {
                     angles = angles.saturating_add(1);
-                } else if view.punct(p, b'>') && !(p > 0 && view.pair(p - 1, b'-', b'>')) && !(p > 0 && view.pair(p - 1, b'=', b'>')) {
+                } else if view.punct(p, b'>') && !view.after_pipe(p + 1)
+                    && !(p > 0 && view.pair(p - 1, b'-', b'>')) && !(p > 0 && view.pair(p - 1, b'=', b'>')) {
                     angles = angles.saturating_sub(1);
                 } else if view.punct(p, b',') && angles == 0 {
                     return p;
@@ -297,6 +324,12 @@ pub(crate) fn path_start(view: &View<'_, '_>, mut i: usize) -> usize {
     i
 }
 
+/// A qualified pipe target may start with an absolute path separator.
+pub(crate) fn piped_path(view: &View<'_, '_>, owner: usize) -> bool {
+    let start = path_start(view, owner);
+    view.after_pipe(start) || (start >= 2 && view.colons(start - 2) && view.after_pipe(start - 2))
+}
+
 /// Finds the matching `>` for `<` at `open`, tracking nested angle brackets and delimited groups.
 pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<usize> {
     if !view.punct(open, b'<') {
@@ -311,7 +344,7 @@ pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<u
             j = view.closing(j)?;
         } else if view.punct(j, b'<') {
             angles = angles.saturating_add(1);
-        } else if view.punct(j, b'>') {
+        } else if view.punct(j, b'>') && !view.after_pipe(j + 1) {
             let arrow = j > 0 && (view.pair(j - 1, b'-', b'>') || view.pair(j - 1, b'=', b'>'));
             if !arrow {
                 angles = angles.saturating_sub(1);
@@ -338,6 +371,20 @@ pub(crate) fn is_decl_name(view: &View<'_, '_>, i: usize) -> bool {
 mod tests {
     use crate::Rule;
     use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn postfix_match_preserves_the_enclosing_expectation() {
+        let rule = Rule::UnwrapExpectInProd;
+        for src in [
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] let y = x.match { A => 0 } + r.unwrap(); s.expect(msg); }",
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] if x.match { A => true } { r.unwrap(); } s.expect(msg); }",
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] while x |> match { A => true } { r.unwrap(); } s.expect(msg); }",
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] x.match { A => r.unwrap() } s.expect(msg); }",
+            "fn f() { #[expect(blaze::unwrap_expect_in_prod)] x == y |> match { true => r.unwrap() } s.expect(msg); }",
+        ] {
+            assert_eq!(found(rule, src, FILE.in_blaze_edition()), [(rule.name(), "expect")], "{src}");
+        }
+    }
 
     #[test]
     fn conditional_attributes_do_not_grant_unconditional_suppressions() {

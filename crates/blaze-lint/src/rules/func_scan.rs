@@ -149,7 +149,7 @@ impl<'u> Stream<'u> {
         }
         let bare_word = !tok.after_dot() && !tok.after_colons();
         if rules.runs(Rule::ManualOptionResultCombinator) {
-            let mut sink = cands.sink(Template::ManualOptionResultCombinator, alloc);
+            let mut sink = cands.sink::<{ Template::ManualOptionResultCombinator.id() }>(alloc);
             self.const_context.token(view, &mut sink, i, tok, bare_word);
         }
         if !rules.runs_any(BINDING_RULES) {
@@ -199,7 +199,7 @@ impl<'u> Stream<'u> {
             K::Ident if tok.after_dot() && !tok.after_colons() => {
                 if !self.muts.rows().is_empty() && capture::PURE_COMBINATORS.contains(&view.str_at(i)) {
                     if let Some(close) = view.closing(i + 1).filter(|_| view.punct(i + 1, b'(')) {
-                        let mut sink = cands.sink(Template::ImpureCombinatorCapture, alloc);
+                        let mut sink = cands.sink::<{ Template::ImpureCombinatorCapture.id() }>(alloc);
                         capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
                     }
                 }
@@ -271,7 +271,7 @@ impl<'u> Stream<'u> {
             return;
         }
         if !vecs.is_empty() && rules.runs(Rule::TempVecBetweenLoops) {
-            let mut sink = cands.sink(Template::TempVecBetweenLoops, alloc);
+            let mut sink = cands.sink::<{ Template::TempVecBetweenLoops.id() }>(alloc);
             temp_vec::check_first_loop(view, &mut sink, vecs, self.block_depth, self.fn_depth, i, open, close);
         }
         if (flags.is_empty() && accs.is_empty() && !rules.runs(Rule::ManualMapFilterPush))
@@ -280,15 +280,15 @@ impl<'u> Stream<'u> {
             return;
         }
         if !flags.is_empty() {
-            let mut sink = cands.sink(Template::ManualAnyAllFind, alloc);
+            let mut sink = cands.sink::<{ Template::ManualAnyAllFind.id() }>(alloc);
             any_all_find::check_for_loop(view, &mut sink, flags, self.fn_depth, i, open, close);
         }
         if !vecs.is_empty() && rules.runs(Rule::ManualMapFilterPush) {
-            let mut sink = cands.sink(Template::ManualMapFilterPush, alloc);
+            let mut sink = cands.sink::<{ Template::ManualMapFilterPush.id() }>(alloc);
             map_push::check_for_loop(view, &mut sink, vecs, self.block_depth, self.fn_depth, i, open, close);
         }
         if !accs.is_empty() {
-            let mut sink = cands.sink(Template::ManualFoldReduce, alloc);
+            let mut sink = cands.sink::<{ Template::ManualFoldReduce.id() }>(alloc);
             fold::check_for_loop(view, &mut sink, accs, self.fn_depth, i, open, close);
         }
     }

@@ -537,9 +537,9 @@ impl Locals<'_> {
             let Some(var) = self.stack.pop() else { break };
             let name = text_slice(self.text, var.name_span);
             if let Some(previous) = var.previous {
-                let _ = self.active.insert(name, previous);
+                let _previous = self.active.insert(name, previous);
             } else {
-                let _ = self.active.remove(name);
+                let _removed = self.active.remove(name);
             }
         }
     }
@@ -2466,16 +2466,16 @@ impl PushPaths {
 
     fn record(&mut self, group: u32, var: usize) using alloc: Alloc<'_> {
         if let Some(vars) = self.groups.get_mut(&group) {
-            let _ = vars.insert(var);
+            let _was_new = vars.insert(var);
             if vars.len() > 1 {
-                let _ = self.interleaved.insert(group);
+                let _was_new = self.interleaved.insert(group);
             }
         } else {
             let mut vars = BTreeSet::new();
-            let _ = vars.insert(var);
-            let _ = self.groups.insert(group, vars);
+            let _was_new = vars.insert(var);
+            let _previous = self.groups.insert(group, vars);
         }
-        let _ = self.declarations.insert((var, group));
+        let _was_new = self.declarations.insert((var, group));
     }
 
     // Both joins commute. Fold the smaller set of (declaration, allocator)
@@ -2485,24 +2485,24 @@ impl PushPaths {
             core::mem::swap(self, &mut other);
         }
         for &pair in other.declarations.iter() {
-            let _ = self.declarations.insert(pair);
+            let _was_new = self.declarations.insert(pair);
         }
         for &group in other.interleaved.iter() {
-            let _ = self.interleaved.insert(group);
+            let _was_new = self.interleaved.insert(group);
         }
         while let Some((group, incoming)) = other.groups.pop_last() {
             if let Some(vars) = self.groups.get_mut(&group) {
                 for &var in incoming.iter() {
-                    let _ = vars.insert(var);
+                    let _was_new = vars.insert(var);
                 }
                 incoming.free();
                 // Both sides contain this group. In sequence, two possible
                 // receivers suffice to choose different ones across the join.
                 if matches!(join, Join::Sequence) && vars.len() > 1 {
-                    let _ = self.interleaved.insert(group);
+                    let _was_new = self.interleaved.insert(group);
                 }
             } else {
-                let _ = self.groups.insert(group, incoming);
+                let _previous = self.groups.insert(group, incoming);
             }
         }
         other.free();
@@ -2515,7 +2515,7 @@ impl PushPaths {
             }
             let _ = self.declarations.pop_last();
             if let Some(vars) = self.groups.get_mut(&group) {
-                let _ = vars.remove(&var);
+                let _removed = vars.remove(&var);
                 if vars.is_empty() {
                     if let Some(empty) = self.groups.remove(&group) {
                         empty.free();
@@ -2670,7 +2670,7 @@ impl PushWalk {
                     limit: 1,
                 });
                 for &var in vars.iter() {
-                    let _ = child.declarations.remove(&(var, group));
+                    let _removed = child.declarations.remove(&(var, group));
                 }
                 vars.free();
             }
@@ -2892,17 +2892,17 @@ fn check_callee_complexity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::tests::Rows;
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, TestBits, Unit, lint, show_message};
 
-    fn run(src: &str) -> alloc::vec::Vec<ComplexityFinding> {
+    fn run(src: &str) -> Rows<ComplexityFinding> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut out = alloc::vec::Vec::new();
         with alloc = alloc {
             let found = analyze_complexity(src);
-            out.extend_from_slice(found.as_slice());
+            let out = Rows::from_iter(found.iter().copied());
             found.free();
+            out
         }
-        out
     }
 
     #[test]
@@ -3309,10 +3309,7 @@ mod tests {
             "}\n",
         );
         let findings = run(src);
-        let quads: alloc::vec::Vec<_> = findings
-            .iter()
-            .filter(|f| f.kind == ComplexityLintKind::QuadraticLoopOp)
-            .collect();
+        let quads = Rows::from_iter(findings.iter().filter(|f| f.kind == ComplexityLintKind::QuadraticLoopOp));
         assert_eq!(quads.len(), 5, "expected 5 quadratic-loop-op findings: {quads:?}");
         assert!(text_slice(src, quads[0].range).starts_with("insert_shift("));
         assert!(text_slice(src, quads[1].range).starts_with("contains("));

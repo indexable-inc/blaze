@@ -361,7 +361,7 @@ impl<'u> Mutations<'u> {
                         let pat = if toks.get(i + 1).is_some_and(|t| t.word() == W_MUT) { i + 2 } else { i + 1 };
                         if let Some(&name) = toks.get(pat) {
                             if name.k == K::Ident && toks.get(pat + 1).is_some_and(|t| matches!(t.k, K::P(b'=' | b':'))) {
-                                let _ = facts.bindings.insert((stmt.end, tok_str(text, name), i), stmt);
+                                let _previous = facts.bindings.insert((stmt.end, tok_str(text, name), i), stmt);
                             }
                         }
                     }
@@ -374,7 +374,7 @@ impl<'u> Mutations<'u> {
                     {
                         let spelling = tok_str(text, tok);
                         let name = if tok.k == K::Raw { spelling.get(2..).unwrap_or(spelling) } else { spelling };
-                        let _ = facts.writes.insert((name, i), ());
+                        let _previous = facts.writes.insert((name, i), ());
                     }
                 }
                 K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
@@ -553,7 +553,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if reference {
             let raw = tok_str(self.text, tok);
             let name = raw.strip_prefix("r#").unwrap_or(raw);
-            let _ = state.references.insert((name, i), ());
+            let _previous = state.references.insert((name, i), ());
         }
 
         if let Some(tree) = &mut state.current {

@@ -62,7 +62,7 @@ syntax_checks! {
 }
 
 const fn bit(check: Check) -> u128 {
-    1 << check as u8
+    1 << core::intrinsics::discriminant_value(&check)
 }
 
 /// Dense activation bits for both waves of the syntax/token recognizers.
@@ -1017,7 +1017,11 @@ fn excessive_precision(v: Tokens<'_>, i: usize) -> bool {
         }
     }
     if f32 {
-        significant > 9 && (value as f32).is_finite()
+        // Round-to-nearest overflows at half a spacing above the largest finite f32.
+        let max = f64::from(f32::MAX);
+        let previous = f64::from(f32::from_bits(f32::MAX.to_bits() - 1));
+        let overflow = max + (max - previous) * 0.5;
+        significant > 9 && value.abs() < overflow
     } else {
         significant > 17 && value.is_finite()
     }

@@ -853,26 +853,27 @@ pub fn lookup_external_crate_index(external_crate: &str) -> Option<usize> {
     if len < MIN_CRATE_LEN || len > MAX_CRATE_LEN {
         return None;
     }
-    let first = bytes[0];
+    let &first = bytes.first()?;
     if !first.is_ascii_lowercase() {
         return None;
     }
-    let (start, end) = FIRST_LETTER_RANGES[usize::from(first - b'a')];
+    let &(start, end) = FIRST_LETTER_RANGES.get(usize::from(first - b'a'))?;
     if start == end {
         return None;
     }
     let start = usize::from(start);
     let end = usize::from(end);
-    BATTERY_REPLACEMENTS[start..end]
-        .binary_search_by_key(&external_crate, |entry| entry.external_crate)
-        .ok()
-        .map(|offset| start + offset)
+    let bucket = BATTERY_REPLACEMENTS.get(start..end)?;
+    match bucket.binary_search_by_key(&external_crate, |entry| entry.external_crate) {
+        Ok(offset) => Some(start + offset),
+        Err(_) => None,
+    }
 }
 
 /// Looks up `external_crate` in [`BATTERY_REPLACEMENTS`] in O(log N) with zero runtime allocation.
 #[inline]
 pub fn lookup_external_crate(external_crate: &str) -> Option<&'static BatteryReplacement> {
-    lookup_external_crate_index(external_crate).map(|idx| &BATTERY_REPLACEMENTS[idx])
+    BATTERY_REPLACEMENTS.get(lookup_external_crate_index(external_crate)?)
 }
 
 #[cfg(test)]
@@ -967,14 +968,12 @@ mod tests {
 
         let mut row = String::new();
         format_tab_row(json, &mut row).expect("format_tab_row");
-        let cols: alloc::vec::Vec<&str> = row.split('\t').collect();
-        assert_eq!(cols.len(), 6);
-        assert_eq!(cols[0], "serde_json");
-        assert_eq!(cols[1], "bstd::json");
-        assert_eq!(cols[2], "blaze_json");
-        assert_eq!(cols[3], "format");
-        assert_eq!(cols[4], "true");
-        assert!(cols[5].contains("bstd::json"));
+        let mut cols = row.split('\t');
+        for expected in ["serde_json", "bstd::json", "blaze_json", "format", "true"] {
+            assert_eq!(cols.next(), Some(expected));
+        }
+        assert!(cols.next().is_some_and(|note| note.contains("bstd::json")));
+        assert_eq!(cols.next(), None);
 
         let mut via_display = String::new();
         write!(&mut via_display, "{}", json.tab_row()).expect("Display TabRow");

@@ -100,7 +100,7 @@ impl<'u> Stream<'u> {
             if let Some(ty) = previous {
                 self.types.insert(key, ty);
             } else {
-                let _ = self.types.remove(&key);
+                let _removed = self.types.remove(&key);
             }
         }
         while self.active.last().is_some_and(|&id| self.bodies[id].end < i) {

@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedIndexInProd,
     name: "unchecked-index-in-prod",
     lint: "unchecked_index_in_prod",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-index-in-prod",
@@ -52,6 +52,11 @@ pub(crate) fn check_at(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
 
 fn index_site(v: &View<'_, '_>, i: usize) -> bool {
     let Some(prev) = i.checked_sub(1) else { return false };
+    if v.punct(prev, b'}') {
+        // An arbitrary closing brace can end the previous statement.
+        return v.opening(prev).and_then(|open| open.checked_sub(1))
+            .is_some_and(|at| v.match_receiver_end(at).is_some() || v.is_ident(at, "comptime"));
+    }
     is_index_open(v, i, 0) || matches!(v.kind(prev), Some(K::Raw | K::Lit | K::P(b'?')))
         || (prev > 0 && v.kind(prev) == Some(K::Int) && v.punct(prev - 1, b'.'))
 }
@@ -77,7 +82,9 @@ fn required_len(v: &View<'_, '_>, start: usize, end: usize) -> Option<u64> {
 fn fits_array(v: &View<'_, '_>, open: usize, close: usize, bound: Option<u64>) -> bool {
     let Some(need) = bound else { return false };
     // Generic arguments and closure parameters can introduce extra commas.
-    if (open + 1..close).any(|p| matches!(v.kind(p), Some(K::P(b'<' | b'|' | b'#')))) {
+    if (open + 1..close).any(|p| matches!(v.kind(p), Some(K::P(b'<' | b'#')))
+        || (v.punct(p, b'|') && !v.pair(p, b'|', b'>')))
+    {
         return false;
     }
     array_len(v.text, v.toks, v.match_pos, open, close).is_some_and(|n| need <= n)
@@ -157,6 +164,10 @@ mod tests {
         let rule = Rule::UncheckedIndexInProd;
         let scope = FILE.in_blaze_edition();
         for src in [
+            "comptime fn f() -> type { x.match { Some(a) => a[i], None => T } }",
+            "fn f() { x.match { Some(a) => a, None => b }[i] }",
+            "fn f() { comptime { make() }[i] }",
+            "fn f() { [x |> f()][1] }",
             "fn f(xs: &[u8]) { xs[0] }",
             "fn f() { if i < xs.len() { ys[i] } }",
             "fn f() { if i < xs.len() { xs.clear(); xs[i] } }",
@@ -174,6 +185,8 @@ mod tests {
             assert!(found(rule, src, FILE).is_empty());
         }
         for src in [
+            "fn f() { x.match { Some(a) => a |> get(i), None => None } }",
+            "fn f() { [x |> f(), y][1] }",
             "fn f(a: &[u8; 4]) { a[1..=3] }",
             "fn f(a: &[u8]) { if !a.is_empty() { a[0] } }",
             "fn f() { let a = [3, 4]; a[1] }",

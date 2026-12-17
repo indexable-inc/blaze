@@ -1,6 +1,7 @@
 {
   "crate": "blaze-lint-defs",
-  "status": "clean",
+  "status": "dirty",
+  "edition_2026_11_ready": false,
   "wave": 2,
   "last_pr": 4110,
   "fixed": [
@@ -119,9 +120,38 @@
       "summary": "Audit Rule 138 container use and preserve the public lint options API.",
       "mechanism": "Static inspection found no legacy container references or private allocator-storing containers in blaze-lint-defs. The registry uses inline FixedVec storage. LintOptions::opts publicly exposes alloc::vec::Vec<(String, Level)> and tests consume the field directly. No source changes were needed.",
       "files": []
+    },
+    {
+      "lane": "H450",
+      "severity": "P1",
+      "summary": "Audit rules 127–138, clarify macro, pipeline and legacy container help, and remove unchecked registry lookups.",
+      "mechanism": "All twelve default to Deny. Rules 127–130 and 135–136 belong to blaze::general, including the two error checks also available on Rust packages. Rules 131–134 and 137–138 belong to blaze::edition. Added explicit group and metadata assertions, checked battery, level, name and group lookups, split bounded tool names without indexing, and used slice patterns for const set construction. Removed temporary test vectors and compared set insertion and removal results. Static review only. LINT_COUNT and PHF tables are unchanged.",
+      "files": [
+        "crates/blaze-lint-defs/src/batteries.rs",
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "lane": "H450",
+      "severity": "P2",
+      "summary": "The manifest already selects blaze-2026.11. Four blaze_phf::phf_table! invocations require an external Stage-0 replacement that preserves the frozen indexes. Const tables, group ranges and infallible LintId lookups still depend on construction-time bounds and invariant assertions. LintOptions::opts owns unbounded ordered alloc::vec::Vec storage. A fixed bound would reject valid repeated flags and cap::Vec requires an allocator and drop protocol. Dynamic reference tests also use alloc collections.",
+      "files": [
+        "crates/blaze-lint-defs/src/batteries.rs",
+        "crates/blaze-lint-defs/src/clippy.rs",
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/options.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],

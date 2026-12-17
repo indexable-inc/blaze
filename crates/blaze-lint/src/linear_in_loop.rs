@@ -246,7 +246,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 if let Some(kind) = binding_kind(self.text, self.toks, self.match_pos, i) {
                     let key = (tok_str(self.text, tok), kind, state.function());
-                    let _ = state.evidence.insert(key, ());
+                    let _previous = state.evidence.insert(key, ());
                 }
             }
             K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}

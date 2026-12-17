@@ -30,10 +30,10 @@ impl LintSet {
     /// The set of `ids`, made at compile time for a pass's lints.
     pub const fn of(ids: &[LintId]) -> LintSet {
         let mut set = BitArray::<WORDS>::EMPTY;
-        let mut at = 0;
-        while at < ids.len() {
-            set = set.with_bit(ids[at].index());
-            at += 1;
+        let mut rest = ids;
+        while let [id, tail @ ..] = rest {
+            set = set.with_bit(id.index());
+            rest = tail;
         }
         LintSet(set)
     }
@@ -93,7 +93,7 @@ impl FromIterator<LintId> for LintSet {
     fn from_iter<I: IntoIterator<Item = LintId>>(ids: I) -> Self {
         let mut set = LintSet::EMPTY;
         for id in ids {
-            set.insert(id);
+            let _was_new = set.insert(id);
         }
         set
     }

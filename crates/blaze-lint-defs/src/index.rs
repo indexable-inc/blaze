@@ -248,7 +248,7 @@ blaze_phf::phf_table!(
 /// What `name` stands for in the store if it is no lint's.
 #[inline]
 pub(super) fn other(name: &[u8]) -> Option<Entry> {
-    OTHERS_BY_NAME.index(name).map(|at| OTHER_ENTRIES[at])
+    OTHER_ENTRIES.get(OTHERS_BY_NAME.index(name)?).copied()
 }
 
 /// The longest name of either table: a longer one is none of them.
@@ -286,16 +286,19 @@ impl Joined {
         let len = tool.len().saturating_add(2).saturating_add(name.len());
         let mut joined = Joined { bytes: [0; LONGEST], len: 0 };
         if len <= LONGEST {
-            joined.bytes[..tool.len()].copy_from_slice(tool.as_bytes());
-            joined.bytes[tool.len()..tool.len() + 2].copy_from_slice(b"::");
-            joined.bytes[tool.len() + 2..len].copy_from_slice(name.as_bytes());
+            let (prefix, _) = joined.bytes.split_at_mut(len);
+            let (tool_bytes, rest) = prefix.split_at_mut(tool.len());
+            let (separator, name_bytes) = rest.split_at_mut(2);
+            tool_bytes.copy_from_slice(tool.as_bytes());
+            separator.copy_from_slice(b"::");
+            name_bytes.copy_from_slice(name.as_bytes());
             joined.len = len;
         }
         joined
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.split_at(self.len).0
     }
 }
 
@@ -399,11 +402,10 @@ const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
 
 /// Whether some registered lint is `tool`'s.
 pub(super) fn has_lints_of(tool: &str, internal: bool) -> bool {
-    let list = TOOLS.0;
-    list[..TOOLS.1].iter().any(|&(first, len)| {
+    TOOLS.0.iter().take(TOOLS.1).any(|&(first, len)| {
         let first = usize::from(first);
         (first < CLIPPY_END || internal)
-            && ALL[first].name.as_bytes()[..usize::from(len)] == *tool.as_bytes()
+            && ALL.get(first).and_then(|lint| lint.name.get(..usize::from(len))) == Some(tool)
     })
 }
 
