@@ -15,9 +15,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::cmp::Ordering;
 
 use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};

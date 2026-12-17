@@ -8,7 +8,7 @@ use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::{Map, ToValue, Value};
-use blaze_own::cap::{BTreeMap, BTreeSet, String};
+use blaze_own::cap::{BTreeMap, BTreeSet};
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec as DataVec};
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
@@ -2044,7 +2044,7 @@ fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: All
     out
 }
 
-fn append_cleaned_fragment(dst: &mut String, src: &str, max_bytes: usize) using alloc: Alloc<'_> {
+fn append_cleaned_fragment(dst: &mut Text<'_>, src: &str, max_bytes: usize) {
     if !dst.is_empty() && dst.len() + 1 < max_bytes {
         dst.push(' ');
     }

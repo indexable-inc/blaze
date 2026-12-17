@@ -2,7 +2,7 @@
   "crate": "blaze-search",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4242,
+  "last_pr": 4278,
   "fixed": [
     {
       "pr": 3894,
@@ -41,6 +41,7 @@
       ]
     },
     {
+      "pr": 4050,
       "lane": "H190",
       "severity": "P1",
       "summary": "Check BSG1 ranges and bound graph and index allocations.",
@@ -53,6 +54,7 @@
       ]
     },
     {
+      "pr": 4135,
       "lane": "H267",
       "severity": "P1",
       "summary": "Keep cached PageRank consistent across direct public graph edits and replacements.",
@@ -63,6 +65,7 @@
       ]
     },
     {
+      "pr": 4135,
       "lane": "H267",
       "severity": "P2",
       "summary": "Prevent hash-table traversal order from affecting stateful external scores.",
@@ -72,6 +75,7 @@
       ]
     },
     {
+      "pr": 4175,
       "lane": "H335",
       "severity": "P2",
       "summary": "Remove casts from scoring, document indexing and Unicode folding.",
@@ -83,6 +87,7 @@
       ]
     },
     {
+      "pr": 4195,
       "lane": "H342",
       "severity": "P2",
       "summary": "Remove stored allocators from index, edge, signal and ranking buffers.",
@@ -94,6 +99,7 @@
       ]
     },
     {
+      "pr": 4242,
       "lane": "H392",
       "severity": "P2",
       "summary": "Remove stored allocators from search responses, cached authority and personalized PageRank.",
@@ -106,6 +112,7 @@
       ]
     },
     {
+      "pr": 4278,
       "lane": "H414",
       "severity": "P1",
       "summary": "Preserve the previous document on allocation refusal and remove duplicate URI and term storage.",
@@ -116,6 +123,7 @@
       ]
     },
     {
+      "pr": 4278,
       "lane": "H414",
       "severity": "P2",
       "summary": "Remove the stored allocator from the per-document signal map.",
@@ -154,6 +162,7 @@
     "H342 static review covered upsert rollback, decoder exits and scratch teardown. Public response, PageRank, BSG1 and blaze_data containers retain their allocator types.",
     "H361 static audit. No macro definitions or allow attributes. Both discarded format results write primitive values and strings to a growable in-memory explanation buffer.",
     "H392 migrated response and personalized rank ownership and propagated explanation errors. Repository search found bfind callers of compute_pagerank, fold_text_in and encode_bsg1. Those outputs and the blaze-data, JSON and tab wire types retain allocators. No blaze-std dependency or production macros.",
-    "H414 static review found no macro definitions, allow attributes or production casts. Search separates words at ->, |> and .match. No workspace callers outside blaze-search use upsert_doc or match IndexError. Added IndexError::Allocation. Kept allocator-bearing bfind and wire signatures. Tests await CI."
+    "H414 static review found no macro definitions, allow attributes or production casts. Search separates words at ->, |> and .match. No workspace callers outside blaze-search use upsert_doc or match IndexError. Added IndexError::Allocation. Kept allocator-bearing bfind and wire signatures. Tests await CI.",
+    "H446 edition_2026_11_ready=true (static review only). The engine and model already use blaze-2026.11. No source changes required."
   ]
 }

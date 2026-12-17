@@ -2,7 +2,7 @@
   "crate": "blaze-bench",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4242,
+  "last_pr": 4278,
   "fixed": [
     {
       "pr": 3894,
@@ -44,6 +44,7 @@
       ]
     },
     {
+      "pr": 4050,
       "lane": "H190",
       "severity": "P1",
       "summary": "Prevent intermediate overflow in calibration and square root estimates.",
@@ -54,6 +55,7 @@
       ]
     },
     {
+      "pr": 4223,
       "lane": "H361",
       "severity": "P2",
       "summary": "Simplify the clock probe and benchmark output disposal.",
@@ -64,6 +66,7 @@
       ]
     },
     {
+      "pr": 4242,
       "lane": "H392",
       "severity": "P2",
       "summary": "Use a checked slice split for schedule lookup.",
@@ -102,6 +105,7 @@
     "H342 confirmed fixed-size scratch storage and typed clock, statistics and silicon errors. No legacy allocator containers or dead helpers found.",
     "H361 static audit. No macro definitions or allow attributes. The Windows probe propagates clock errors and the timed loop consumes each generic output after the optimizer barrier.",
     "H392 made schedule word access checked. Fixed buffers and typed clock and statistics errors remain. No legacy containers, trivial macros or blaze-std dependency.",
-    "H414 static audit confirmed SplitMix64 and native clock signatures. Added unrun PairSchedule tests for empty, partial and full words, clamped length and out-of-range indices. No production changes."
+    "H414 static audit confirmed SplitMix64 and native clock signatures. Added unrun PairSchedule tests for empty, partial and full words, clamped length and out-of-range indices. No production changes.",
+    "H446 edition_2026_11_ready=true (static review only). The benchmark harness already uses blaze-2026.11. No source changes required."
   ]
 }
