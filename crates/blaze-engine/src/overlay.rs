@@ -1345,7 +1345,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         owed: Option<&CellTable<'a, ContentId>>,
         compared: &mut u64,
     ) -> Result<BatchRow<'a>, EngineError> {
-        debug_assert!(self.plant == Plant::None);
+        if self.plant != Plant::None {
+            return Ok(BatchRow::Point);
+        }
         let mut matches = Set::new(SetOpts { hasher: DigestState, alloc: self.work.alloc, capacity: None });
         // Only retired and owed cells can be queried. A wide reader may
         // reference millions of unrelated cells, which must not be retained.
@@ -1626,7 +1628,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         let effective = delta.with_plant(self.plant);
         let mut readers: SVec<'a, Name> = Vec::new_in(self.work.alloc);
         self.last_readers_into(effective.id, &mut readers)?;
-        canonicalize(&mut readers, Alloc::from(self.work.alloc), |&name| name_order(name));
+        canonicalize(&mut readers, Alloc::from(self.work.alloc), |&name| name_order(name))?;
         readers.dedup();
         if let Some(edits) = self.work.readers.edits_of(effective.id) {
             let stale = self.plant == Plant::ReadersStale;
@@ -1683,7 +1685,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             })?;
         }
         if self.plant == Plant::LostReaderTombstone {
-            edits.retain_added();
+            edits.retain_added()?;
         }
         self.work.readers = edits;
         Ok(())
@@ -1739,7 +1741,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                     standing.insert(NameKey(name), key);
                 }
             }
-            canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name));
+            canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;
             self.work.by_file.insert(file, None);
             return Ok(TakenFile { names, standing: Some(standing) });
         }
@@ -1760,7 +1762,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 out.push(self.name_of(*one, file)?);
             }
         }
-        canonicalize(&mut out, Alloc::from(alloc), |&name| name_order(name));
+        canonicalize(&mut out, Alloc::from(alloc), |&name| name_order(name))?;
         if !out.is_empty() {
             self.work.by_file.insert(file, None);
         }
@@ -1876,7 +1878,7 @@ mod cold_apply_tests {
     /// Deterministically builds a cold `Work` from `seed` with mixed `Some`/`None` rows,
     /// `Stage::Heads` vs other stages, mixed `Some`/`None` cells (including orphan cells whose
     /// definer row is absent or `None`), mixed files/findings, and multi-selector reader edges.
-    fn build_cold_work<'a>(seed: u64, use_paired: bool, alloc: SharedAlloc<'a>) -> Work<'a> {
+    fn build_cold_work<'a>(seed: u64, use_paired: bool, alloc: SharedAlloc<'a>) -> Result<Work<'a>, EngineError> {
         let file_kept = mk_name(Kind::FileItems, 1);
         let file_dropped = mk_name(Kind::FileItems, 2);
         let mut rows: SMap<'a, Name, Option<Row<'a>>> = BTreeMap::new_in(alloc);
@@ -1947,9 +1949,9 @@ mod cold_apply_tests {
                         let seen = cells.get(&cid).and_then(|v| *v).map_or(ABSENT, |(d, _)| d);
                         reads.push((cid, seen));
                         if use_paired {
-                            paired.write(cid, reader, true);
+                            paired.try_write(cid, reader, true)?;
                         } else {
-                            mapped.write(cid, reader, true);
+                            mapped.try_write(cid, reader, true)?;
                         }
                     }
                 }
@@ -1962,8 +1964,8 @@ mod cold_apply_tests {
         by_file.insert(file_kept, Some(file_members));
         by_file.insert(file_dropped, None);
 
-        let readers = if use_paired { paired.finish(alloc) } else { mapped.finish(alloc) };
-        Work {
+        let readers = if use_paired { paired.try_finish(alloc) } else { mapped.try_finish(alloc) }?;
+        Ok(Work {
             alloc,
             serial: Gen(1),
             plant: Plant::None,
@@ -1975,7 +1977,7 @@ mod cold_apply_tests {
             findings,
             owed_tasks: BTreeMap::new_in(alloc),
             owed_cells: BTreeMap::new_in(alloc),
-        }
+        })
     }
 
     fn apply_reference<'a>(work: Work<'a>, answer: &mut Answer<'a>) {
@@ -2036,8 +2038,8 @@ mod cold_apply_tests {
         check(Config::cases(32), |tape: &Tape| -> Result<(), Broke> {
             let seed = tape.next_u64("cold work seed");
             let use_paired = tape.coin("use compact Paired ReaderEdits");
-            let work_ref = build_cold_work(seed, use_paired, alloc);
-            let work_cold = build_cold_work(seed, use_paired, alloc);
+            let work_ref = build_cold_work(seed, use_paired, alloc).map_err(|e| broke_harness(format_args!("cold work: {e}")))?;
+            let work_cold = build_cold_work(seed, use_paired, alloc).map_err(|e| broke_harness(format_args!("cold work: {e}")))?;
 
             let mut ans_ref = Answer::new_in(alloc);
             let mut ans_cold = Answer::new_in(alloc);
@@ -2073,7 +2075,7 @@ mod cold_apply_tests {
         control(Config::cases(16), false, true, MISMATCH, |tape: &Tape, skip_cell_check: bool| -> Result<(), Broke> {
             let seed = tape.next_u64("seed");
             let empty = Answer::new_in(alloc);
-            let work = build_cold_work(seed, true, alloc);
+            let work = build_cold_work(seed, true, alloc).map_err(|e| broke_harness(format_args!("cold work: {e}")))?;
             let mut audit_ref = ReadAudit::from_answer(&empty, alloc);
             let mut audit_cold = ReadAudit::from_answer(&empty, alloc);
             audit_ref.advance(&empty, &work);
@@ -2102,7 +2104,7 @@ mod cold_apply_tests {
     }
 
     #[test]
-    fn uncertified_non_cold_answer_keeps_missing_read_audit() {
+    fn uncertified_non_cold_answer_keeps_missing_read_audit() -> Result<(), EngineError> {
         let alloc = blaze_own::testing::heap().shared();
         let mut answer = Answer::new_in(alloc);
         let existing = mk_name(Kind::Given, 1);
@@ -2111,8 +2113,9 @@ mod cold_apply_tests {
         // Simulate an uncertified decoded answer (`read_audit` is `None`, `rows` non-empty).
         assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(0) })));
 
-        let work = build_cold_work(7, true, alloc);
+        let work = build_cold_work(7, true, alloc)?;
         work.apply_to(&mut answer);
         assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(1) })));
+        Ok(())
     }
 }

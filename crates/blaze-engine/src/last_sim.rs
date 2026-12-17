@@ -572,10 +572,16 @@ impl crate::StoredPages for DagPage<'_> {
     }
 
     fn header(&self, name: Name) -> Result<Option<crate::pages::Header>, crate::pages::PagesError> {
-        Ok(match crate::pages::HeaderPages::slot(name) {
-            Some(slot) => self.headers.get(&slot).and_then(|headers| headers.get(name)),
-            None => self.content.as_ref().and_then(|page| crate::pages::Header::from_page(page, name)),
-        })
+        match crate::pages::HeaderPages::slot(name) {
+            Some(slot) => match self.headers.get(&slot) {
+                Some(headers) => headers.try_get(name),
+                None => Ok(None),
+            },
+            None => match self.content.as_ref() {
+                Some(page) => crate::pages::Header::try_from_page(page, name),
+                None => Ok(None),
+            },
+        }
     }
 
     fn finding(&self, _: Name) -> Option<u32> { None }

@@ -167,11 +167,12 @@ pub const PAGE_MAGIC: &[u8; 4] = b"BEP9";
 /// pages ([`content_page_of`]), and a change to one cell's readers rewrites only that readers
 /// page and never any content page.
 pub fn readers_slot(id: &CellId) -> Name {
-    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
     let mut subject = id.of.subject.0;
-    let mut h = word(&subject[..8]) ^ u64::from(id.of.kind.wire_byte()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    h ^= word(&id.cell.0[..8]).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= word(&id.cell.0[8..]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let (words, _) = subject.as_chunks::<8>();
+    let (cells, _) = id.cell.0.as_chunks::<8>();
+    let mut h = u64::from_le_bytes(words[0]) ^ u64::from(id.of.kind.wire_byte()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= u64::from_le_bytes(cells[0]).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= u64::from_le_bytes(cells[1]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 27;
@@ -728,19 +729,12 @@ fn put_phase(out: &mut SVec<'_, u8>, phase: Phase) {
     out.extend_from_slice(&phase.wave.to_le_bytes());
 }
 
-fn put_u32(out: &mut SVec<'_, u8>, value: usize) {
-    out.extend_from_slice(&u32::try_from(value).expect("a page's counts fit u32 (a page holds about PAGE_BYTES)").to_le_bytes());
-}
-
 fn row_is_indexed(row: &Row<'_>) -> bool {
     row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX))
 }
 
-fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>) {
-    put_row_indexed(out, name, row, row_is_indexed(row));
-}
-
-fn put_row_indexed(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, indexed: bool) {
+fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, header: &Header) {
+    let indexed = row_is_indexed(row);
     put_name(out, name);
     put_id(out, &row.key.0);
     put_phase(out, row.phase);
@@ -751,8 +745,8 @@ fn put_row_indexed(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, indexed: b
     out.extend_from_slice(&row.findings.to_le_bytes());
     // Preserve observation order. Canonically sorted reads are their own index.
     out.push(u8::from(row.inline) * INLINE | u8::from(row.failed) * FAILED | u8::from(indexed) * INDEXED);
-    put_u32(out, row.defines.len());
-    put_u32(out, row.reads.len());
+    out.extend_from_slice(&header.defines.to_le_bytes());
+    out.extend_from_slice(&header.reads.to_le_bytes());
     for (cell, digest) in row.defines.iter() {
         out.extend_from_slice(&cell.0);
         put_id(out, digest);
@@ -2320,7 +2314,7 @@ where
     // Until the whole encode succeeds, an error or unwind would discard
     // the chunk puts. Keep those chunks dirty so a retry emits them again.
     if !par_task_chunks {
-        tasks.commit_chunks(&out.encoded.task_chunks);
+        tasks.commit_chunks(&out.encoded.task_chunks)?;
     }
     Ok(out)
 }
@@ -2353,7 +2347,9 @@ impl<'k, 'm, 'a> SectionParts<'k, 'm, 'a> {
 
 /// `kept` as pages of about [`PAGE_BYTES`], paged as the last
 /// root was while its bits still fit ([`bits_kept`]); `last` is that root, whose pages
-/// are not put again.
+/// are not put again. The CLI expects an infallible result here and in the
+/// explicit-bit and planted variants. Invalid input panics at these boundaries.
+/// Use [`try_encode_par`] to propagate errors from whole-answer encoding.
 pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>) -> Encoded<'a> {
     encode_planted(kept, last, PagesPlant::None, alloc)
 }
@@ -2552,14 +2548,11 @@ where
     let answer = &kept.answer;
     let compact = (page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
     let files_kept = plant != PagesPlant::FilesDropped;
-    debug_assert!(
-        !files_kept
-            || answer.rows.iter().all(|(name, row)| {
-                row.inline
-                    || answer.by_file.get(&row.file).is_some_and(|members| members.binary_search(name).is_ok())
-            }),
-        "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
-    );
+    if cfg!(debug_assertions) && files_kept && answer.rows.iter().any(|(name, row)| {
+        !row.inline && !answer.by_file.get(&row.file).is_some_and(|members| members.binary_search(name).is_ok())
+    }) {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "non-inline row missing from file" });
+    }
     let count = 1usize << bits;
 
     let mut row_blooms_by_reader: SVec<'_, (Name, CellId, ModBloom)> =
@@ -2726,7 +2719,7 @@ where
             let old_shard_key = same_paging
                 .and_then(|r| r.page_shards.get(shard_idx).copied())
                 .unwrap_or_default();
-            let unchanged = match changes::encode_radix_shard(bits, shard_u32, slice, alloc) {
+            let unchanged = match changes::encode_radix_shard(bits, shard_u32, slice, alloc)? {
                 Some((shard_key, _)) => old_shard_key == shard_key,
                 None => old_shard_key == Key::default(),
             };
@@ -2813,7 +2806,7 @@ where
     directory.live_pages = live_pages;
     directory.compact = compact;
     directory.task_chunks = task_chunks;
-    let encoded = directory.finish_whole(pages, same_paging, puts, task_puts, records, page_deltas, plant, alloc);
+    let encoded = directory.finish_whole(pages, same_paging, puts, task_puts, records, page_deltas, plant, alloc)?;
     Ok(EncodedPar { encoded, page_crcs })
 }
 
@@ -3099,7 +3092,7 @@ pub fn decode_compact_at<'a, 'g>(
             let index = u32::try_from(index).unwrap_or(u32::MAX);
             let sealed = requested(get(key), key, index)?;
             let page = VerifiedPage::open_whole_compact(sealed, index, root.bits, tasks)?;
-            page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc, index)?;
+            page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc)?;
         }
     } else {
         for (shard_idx, &shard_key) in root.page_shards.iter().enumerate() {
@@ -3113,7 +3106,7 @@ pub fn decode_compact_at<'a, 'g>(
                 let index = u32::try_from(base_index + slot).unwrap_or(u32::MAX);
                 let sealed = requested(get(key), key, index)?;
                 let page = VerifiedPage::open_whole_compact(sealed, index, root.bits, tasks)?;
-                page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc, index)?;
+                page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc)?;
             }
         }
     }
@@ -3182,7 +3175,7 @@ pub fn decode_at<'a, 'g>(root: &Root<'_>, mut get: impl FnMut(Key) -> Got<'g>, a
             let index = u32::try_from(index).unwrap_or(u32::MAX);
             let sealed = requested(get(key), key, index)?;
             let page = VerifiedPage::open_whole(sealed, index, root.bits)?;
-            page.restore(&mut kept, &mut reader_pairs, alloc);
+            page.restore(&mut kept, &mut reader_pairs, alloc)?;
         }
     } else {
         for (shard_idx, &shard_key) in root.page_shards.iter().enumerate() {
@@ -3196,7 +3189,7 @@ pub fn decode_at<'a, 'g>(root: &Root<'_>, mut get: impl FnMut(Key) -> Got<'g>, a
                 let index = u32::try_from(base_index + slot).unwrap_or(u32::MAX);
                 let sealed = requested(get(key), key, index)?;
                 let page = VerifiedPage::open_whole(sealed, index, root.bits)?;
-                page.restore(&mut kept, &mut reader_pairs, alloc);
+                page.restore(&mut kept, &mut reader_pairs, alloc)?;
             }
         }
     }
@@ -4640,7 +4633,7 @@ mod codex_regression_tests {
                 let Some(page) = self.page_at(usize::try_from(content_page_of(name, self.root.bits)).unwrap_or(usize::MAX))? else {
                     return Ok(None);
                 };
-                let Some(row) = page.row_with_tasks(name, self.tasks) else {
+                let Some(row) = page.try_row(name, Some(self.tasks))? else {
                     return Ok(None);
                 };
                 Ok(Some(Header {

@@ -10,8 +10,16 @@
 //! - **shape**: the read names of a read-addressed record, stored at its task key, so a lookup
 //!   that knows only the key can compute the value key from today's digests.
 //!
-//! A view checks its buffer once when opened; its iterators then decode without checking again
+//! A view checks its buffer once when opened; its iterators then replay the same decoder
 //! (rule 74).
+//!
+//! # Writer limits
+//!
+//! BDR4 stores every count and byte length in a u32, including a separately
+//! supplied payload length. The CLI consumes the four write functions as
+//! infallible byte buffers. Until it can handle a refusal before publishing,
+//! an oversized field panics at the count conversion to prevent a truncated
+//! record from reaching the store.
 
 use blaze_id::ContentId;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
@@ -313,13 +321,11 @@ pub struct WholeView<'a> {
     pub out: ContentId,
     /// See [`Whole::split`].
     pub split: Option<Var>,
-    reads: &'a [u8],
-    cells: &'a [u8],
-    parts: &'a [u8],
-    paths: &'a [u8],
-    npaths: usize,
-    findings: &'a [u8],
-    nfindings: usize,
+    reads: Rows<'a, (Name, ContentId)>,
+    cells: Rows<'a, CellRead>,
+    parts: Rows<'a, Part>,
+    paths: Rows<'a, PathOf<'a>>,
+    findings: Rows<'a, Finding<'a>>,
     pub payload: &'a [u8],
 }
 
@@ -327,8 +333,8 @@ pub struct WholeView<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeView<'a> {
     pub name: Name,
-    names: &'a [u8],
-    cells: &'a [u8],
+    names: Rows<'a, Name>,
+    cells: Rows<'a, (Name, Cell)>,
 }
 
 /// `bytes` as a record of the drive's, checked whole.
@@ -354,51 +360,11 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
             let source = r.id()?;
             let out = r.id()?;
             let split = r.split()?;
-            let reads = fixed(&mut r, bytes, READ_BYTES, |r| {
-                r.name()?;
-                r.id()?;
-                Ok(())
-            })?;
-            let cells = fixed(&mut r, bytes, CELL_READ_BYTES, |r| {
-                r.name()?;
-                read_cell(r)?;
-                r.id()?;
-                Ok(())
-            })?;
-            let parts = fixed(&mut r, bytes, PART_BYTES, |r| {
-                r.name()?;
-                let tag = r.u8()?;
-                if tag > 2 {
-                    return Err(r.error(WireWhy::Tag(tag)));
-                }
-                let id = r.id()?;
-                // A file uses only the edition byte. Reject alternate encodings
-                // before WholeView::parts discards the rest of this field.
-                if tag == 1 && id.0[1..].iter().any(|&byte| byte != 0) {
-                    return Err(r.error(WireWhy::Pad));
-                }
-                r.u32().map(|_| ())
-            })?;
-            let npaths = r.count(PATH_LEAST)?;
-            let start = r.position();
-            for _ in 0..npaths {
-                r.name()?;
-                let module = r.u8()?;
-                if module > 1 {
-                    return Err(r.error(WireWhy::Tag(module)));
-                }
-                r.bytes()?;
-            }
-            let paths = &bytes[start..r.position()];
-            let nfindings = r.count(FINDING_LEAST)?;
-            let start = r.position();
-            for _ in 0..nfindings {
-                r.u16()?;
-                r.u32()?;
-                r.u32()?;
-                r.bytes()?;
-            }
-            let findings = &bytes[start..r.position()];
+            let reads = Rows::read(&mut r, bytes)?;
+            let cells = Rows::read(&mut r, bytes)?;
+            let parts = Rows::read(&mut r, bytes)?;
+            let paths = Rows::read(&mut r, bytes)?;
+            let findings = Rows::read(&mut r, bytes)?;
             let payload = match payload {
                 None => {
                     let len = r.count(1)?;
@@ -416,15 +382,12 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
                 }
             };
             r.done()?;
-            Ok(Stored::Whole(WholeView { name, source, out, split, reads, cells, parts, paths, npaths, findings, nfindings, payload }))
+            Ok(Stored::Whole(WholeView { name, source, out, split, reads, cells, parts, paths, findings, payload }))
         }
         SHAPE => {
             let name = r.name()?;
-            let names = fixed(&mut r, bytes, NAME_BYTES, |r| r.name().map(|_| ()))?;
-            let cells = fixed(&mut r, bytes, SHAPE_CELL_BYTES, |r| {
-                r.name()?;
-                read_cell(r).map(|_| ())
-            })?;
+            let names = Rows::read(&mut r, bytes)?;
+            let cells = Rows::read(&mut r, bytes)?;
             r.done()?;
             if payload.is_some_and(|payload| !payload.is_empty()) {
                 return Err(r.error(WireWhy::Trailing));
@@ -435,114 +398,181 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
     }
 }
 
-/// A list of fixed-size entries: its count, each entry checked by `check`, and its bytes.
-fn fixed<'a>(
-    r: &mut Reader<'a>,
-    bytes: &'a [u8],
-    size: usize,
-    check: impl Fn(&mut Reader<'a>) -> Result<(), WireError>,
-) -> Result<&'a [u8], WireError> {
-    let n = r.count(size)?;
-    let start = r.position();
-    for _ in 0..n {
-        check(r)?;
+/// Opening and iterating a list use the same decoder. Every row consumes at
+/// least LEAST bytes, including those whose last field is a variable-size slice.
+trait Row<'a>: Sized {
+    const LEAST: usize;
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError>;
+}
+
+impl<'a> Row<'a> for Name {
+    const LEAST: usize = NAME_BYTES;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        r.name()
     }
-    Ok(&bytes[start..r.position()])
 }
 
-/// A reader over bytes [`open`] already checked.
-fn checked(bytes: &[u8]) -> Reader<'_> {
-    Reader::raw(bytes, "drive record")
+impl<'a> Row<'a> for (Name, ContentId) {
+    const LEAST: usize = READ_BYTES;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        Ok((r.name()?, r.id()?))
+    }
 }
 
-const CHECKED: &str = "a drive record checked when it was opened";
+impl<'a> Row<'a> for (Name, Cell) {
+    const LEAST: usize = SHAPE_CELL_BYTES;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        Ok((r.name()?, read_cell(r)?))
+    }
+}
+
+impl<'a> Row<'a> for CellRead {
+    const LEAST: usize = CELL_READ_BYTES;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        Ok(CellRead { name: r.name()?, cell: read_cell(r)?, saw: r.id()? })
+    }
+}
+
+impl<'a> Row<'a> for Part {
+    const LEAST: usize = PART_BYTES;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        let name = r.name()?;
+        let locate = match r.u8()? {
+            0 => Locate::Source(r.id()?),
+            1 => {
+                let id = r.id()?;
+                if id.0[1..].iter().any(|&byte| byte != 0) {
+                    return Err(r.error(WireWhy::Pad));
+                }
+                Locate::File { edition: id.0[0] }
+            }
+            2 => Locate::Key(Key(r.id()?)),
+            tag => return Err(r.error(WireWhy::Tag(tag))),
+        };
+        Ok(Part { name, locate, place: r.u32()? })
+    }
+}
+
+impl<'a> Row<'a> for PathOf<'a> {
+    const LEAST: usize = PATH_LEAST;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        let name = r.name()?;
+        let module = match r.u8()? {
+            0 => false,
+            1 => true,
+            tag => return Err(r.error(WireWhy::Tag(tag))),
+        };
+        Ok(PathOf { name, module, path: r.bytes()? })
+    }
+}
+
+impl<'a> Row<'a> for Finding<'a> {
+    const LEAST: usize = FINDING_LEAST;
+
+    fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
+        Ok(Finding { rule: r.u16()?, start: r.u32()?, end: r.u32()?, message: r.bytes()? })
+    }
+}
+
+/// Only constructed by checking all rows. A copy is an independent cursor over
+/// the same immutable bytes, with its decoder fixed by the item type.
+#[derive(Clone, Copy, Debug)]
+struct Rows<'a, T> {
+    bytes: &'a [u8],
+    left: usize,
+    item: core::marker::PhantomData<T>,
+}
+
+impl<'a, T: Row<'a>> Rows<'a, T> {
+    fn read(r: &mut Reader<'a>, bytes: &'a [u8]) -> Result<Self, WireError> {
+        let left = r.count(T::LEAST)?;
+        let start = r.position();
+        for _ in 0..left {
+            T::read(r)?;
+        }
+        Ok(Self { bytes: &bytes[start..r.position()], left, item: core::marker::PhantomData })
+    }
+}
+
+impl<'a, T: Row<'a>> Iterator for Rows<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if self.left == 0 {
+            return None;
+        }
+        let mut r = Reader::raw(self.bytes, "drive record");
+        // Rows::read validated these immutable bytes with this decoder. Only
+        // exhausting the advertised count can end an ExactSizeIterator.
+        let item = T::read(&mut r).expect("drive record row failed replay after validation at open");
+        self.bytes = &self.bytes[r.position()..];
+        self.left -= 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<'a, T: Row<'a>> ExactSizeIterator for Rows<'a, T> {}
 
 impl<'a> WholeView<'a> {
     /// The read list, sorted by name.
     pub fn reads(&self) -> impl ExactSizeIterator<Item = (Name, ContentId)> + 'a {
-        self.reads.chunks_exact(READ_BYTES).map(|chunk| {
-            let mut r = checked(chunk);
-            (r.name().expect(CHECKED), r.id().expect(CHECKED))
-        })
+        self.reads
     }
 
     /// The part reads, sorted by (name, cell).
     pub fn cells(&self) -> impl ExactSizeIterator<Item = CellRead> + 'a {
-        self.cells.chunks_exact(CELL_READ_BYTES).map(|chunk| {
-            let mut r = checked(chunk);
-            let name = r.name().expect(CHECKED);
-            let cell = read_cell(&mut r).expect(CHECKED);
-            CellRead { name, cell, saw: r.id().expect(CHECKED) }
-        })
+        self.cells
     }
 
     pub fn parts(&self) -> impl ExactSizeIterator<Item = Part> + 'a {
-        self.parts.chunks_exact(PART_BYTES).map(|chunk| {
-            let mut r = checked(chunk);
-            let name = r.name().expect(CHECKED);
-            let tag = r.u8().expect(CHECKED);
-            let id = r.id().expect(CHECKED);
-            let locate = match tag {
-                0 => Locate::Source(id),
-                1 => Locate::File { edition: id.0[0] },
-                _ => Locate::Key(Key(id)),
-            };
-            Part { name, locate, place: r.u32().expect(CHECKED) }
-        })
+        self.parts
     }
 
     /// The path of each `Locate::File` part, in the order the task gave them.
     pub fn paths(&self) -> impl Iterator<Item = PathOf<'a>> + 'a {
-        let mut r = checked(self.paths);
-        (0..self.npaths).map(move |_| {
-            let name = r.name().expect(CHECKED);
-            let module = r.u8().expect(CHECKED) == 1;
-            PathOf { name, path: r.bytes().expect(CHECKED), module }
-        })
+        self.paths
     }
 
     pub fn findings(&self) -> Findings<'a> {
-        Findings { r: checked(self.findings), left: self.nfindings }
+        Findings { rows: self.findings }
     }
 
     pub fn finding_count(&self) -> usize {
-        self.nfindings
+        self.findings.len()
     }
 }
 
 impl<'a> ShapeView<'a> {
     pub fn names(&self) -> impl ExactSizeIterator<Item = Name> + 'a {
-        self.names.chunks_exact(NAME_BYTES).map(|chunk| checked(chunk).name().expect(CHECKED))
+        self.names
     }
 
     /// The cells its value key reads, sorted by (name, cell).
     pub fn cells(&self) -> impl ExactSizeIterator<Item = (Name, Cell)> + 'a {
-        self.cells.chunks_exact(SHAPE_CELL_BYTES).map(|chunk| {
-            let mut r = checked(chunk);
-            (r.name().expect(CHECKED), read_cell(&mut r).expect(CHECKED))
-        })
+        self.cells
     }
 }
 
 /// A record's findings, in its order.
 pub struct Findings<'a> {
-    r: Reader<'a>,
-    left: usize,
+    rows: Rows<'a, Finding<'a>>,
 }
 
 impl<'a> Iterator for Findings<'a> {
     type Item = Finding<'a>;
 
     fn next(&mut self) -> Option<Finding<'a>> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        let rule = self.r.u16().expect(CHECKED);
-        let start = self.r.u32().expect(CHECKED);
-        let end = self.r.u32().expect(CHECKED);
-        let message = self.r.bytes().expect(CHECKED);
-        Some(Finding { rule, start, end, message })
+        self.rows.next()
     }
 }
 

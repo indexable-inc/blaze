@@ -185,8 +185,10 @@ fn request(last: Answer<'static>, texts: Texts, files_b: bool, plans: Plans) -> 
     };
     let read_b = match plans {
         Plans::Dropped => ReadB::Not,
-        _ if !files_b && plans != Plans::Literal => ReadB::Served,
-        _ => ReadB::View,
+        Plans::Literal => ReadB::View,
+        Plans::Found | Plans::Skipped | Plans::Late | Plans::Twice | Plans::WhileOpen | Plans::Narrowed | Plans::Unplanned => {
+            if files_b { ReadB::View } else { ReadB::Served }
+        }
     };
     let mut engine = Engine::new_in(TOOLS, last, &Edit { files }, Everything, Plant::None, alloc())?;
     let mut buffers: StdVec<Buffer<'static>> = StdVec::from([Buffer::new_in(alloc())]);

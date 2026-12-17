@@ -1503,7 +1503,8 @@ impl<'a> TaskTable<'a> {
         alloc: SharedAlloc<'out>,
     ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
         let (keys, puts) = self.stage_dirty(alloc);
-        self.commit_chunks(&keys);
+        // stage_dirty emits exactly one key per chunk with no intervening edit.
+        self.apply_chunk_keys(&keys);
         (keys, puts)
     }
 
@@ -1528,9 +1529,21 @@ impl<'a> TaskTable<'a> {
         (keys, puts)
     }
 
-    /// Commit keys staged from this table with no intervening mutation.
-    pub(crate) fn commit_chunks(&mut self, keys: &[Key]) {
-        assert_eq!(self.chunks.len(), keys.len());
+    fn validate_chunk_keys(&self, keys: &[Key]) -> Result<(), PagesError> {
+        if self.chunks.len() != keys.len() {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "task chunk key count" });
+        }
+        Ok(())
+    }
+
+    /// Commit keys returned by the page encoder, rejecting partial results before mutation.
+    pub(crate) fn commit_chunks(&mut self, keys: &[Key]) -> Result<(), PagesError> {
+        self.validate_chunk_keys(keys)?;
+        self.apply_chunk_keys(keys);
+        Ok(())
+    }
+
+    fn apply_chunk_keys(&mut self, keys: &[Key]) {
         for (chunk, &key) in self.chunks.iter_mut().zip(keys) {
             if chunk.dirty || chunk.key == Key::default() {
                 chunk.key = key;
@@ -1862,10 +1875,13 @@ impl TaskEdit<'_, '_> {
         self.table.tombstone(name)
     }
 
-    pub(crate) fn commit(self, keys: &[Key]) {
+    pub(crate) fn commit(self, keys: &[Key]) -> Result<(), PagesError> {
         let table = &mut *self.table;
-        assert_eq!(table.chunks.len(), keys.len());
-        let base = table.base.as_deref_mut().expect("active task edit");
+        table.validate_chunk_keys(keys)?;
+        let base = table.base.as_deref_mut().ok_or(PagesError::Total {
+            page: ROOT_PAGE,
+            field: "missing task edit journal",
+        })?;
         // Complete both potentially allocating reserves while rollback is armed.
         base.names.reserve(table.name_to_id.len());
         base.cells.reserve(table.cell_to_no.len());
@@ -1880,8 +1896,9 @@ impl TaskEdit<'_, '_> {
         }
         core::mem::swap(&mut table.name_to_id, &mut base.names);
         core::mem::swap(&mut table.cell_to_no, &mut base.cells);
-        table.commit_chunks(keys);
+        table.apply_chunk_keys(keys);
         table.base = None;
+        Ok(())
     }
 }
 
@@ -1948,6 +1965,7 @@ mod tests {
             assert_eq!(edit.id_of(name(end)), None);
             assert_eq!(edit.live_count(), TASK_CHUNK_SIZE);
             assert!(edit.intern_cell_parts(TaskId(u32::MAX), cell).is_err());
+            assert!(matches!(edit.commit(&[]), Err(PagesError::Total { field: "task chunk key count", .. })));
         }
         assert_eq!(table.stage_dirty(alloc).0.as_slice(), before.as_slice());
         assert_eq!(table.chunks[0].current_key(), Some(before[0]));
@@ -1965,7 +1983,7 @@ mod tests {
         assert_eq!(no, CellNo(1));
         assert_eq!(edit.tombstone(name(end)), Some(delta));
         let keys = edit.stage_dirty(alloc).0;
-        edit.commit(&keys);
+        edit.commit(&keys).expect("commit complete task edit");
         assert_eq!(table.id_of(name(end)), None);
         assert_eq!(table.id_of(added), Some(id));
         assert_eq!(table.cell_no_of_parts(id, extra), Some(no));

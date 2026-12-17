@@ -182,7 +182,7 @@ impl<'a> Job<'a> {
     pub fn needs(&self) -> Option<&[CellId]> {
         match &self.end {
             End::Ran { ran: Ran::Need(needs), .. } => Some(needs.cells()),
-            _ => None,
+            End::Ran { ran: Ran::Done(_) | Ran::Failed(_), .. } | End::Unrun | End::Panicked => None,
         }
     }
 

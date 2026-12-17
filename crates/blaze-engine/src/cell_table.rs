@@ -122,14 +122,13 @@ impl<'a, V> CellTable<'a, V> {
         if self.slots.is_empty() {
             self.grow();
         }
-        let mut at = match self.probe::<false>(&id, tag) {
-            Ok((_, row)) => return Some(core::mem::replace(&mut self.rows[row].1, value)),
-            Err(at) => at,
+        let at = loop {
+            match self.probe::<false>(&id, tag) {
+                Ok((_, row)) => return Some(core::mem::replace(&mut self.rows[row].1, value)),
+                Err(_) if self.len() == self.slots.len() / 2 => self.grow(),
+                Err(at) => break at,
+            }
         };
-        if self.len() == self.slots.len() / 2 {
-            self.grow();
-            at = self.probe::<false>(&id, tag).expect_err("growing the cell table preserves the missing cell");
-        }
         let row = self.len();
         // Commit the row and slot together. If growing the optional order index
         // unwinds, its shorter length makes iter rebuild it from the live rows.
@@ -152,6 +151,16 @@ impl<'a, V> CellTable<'a, V> {
             return None;
         }
         let (mut hole, row) = self.probe::<false>(id, tag(id)).ok()?;
+        // Resolve both slots before mutation. Backshifting copies the updated
+        // row along with its tag even when the last cell crosses the hole.
+        let last = self.len() - 1;
+        if row != last {
+            let moved = &self.rows[last].0;
+            let (at, indexed) = self.probe::<false>(moved, tag(moved))
+                .expect("CellTable::remove: last live cell has no slot");
+            assert_eq!(indexed, last, "CellTable::remove: last cell points to a different row");
+            self.slots[at].row = row;
+        }
         let mask = self.slots.len() - 1;
         let mut next = (hole + 1) & mask;
         while self.slots[next].row != usize::MAX {
@@ -165,12 +174,6 @@ impl<'a, V> CellTable<'a, V> {
             next = (next + 1) & mask;
         }
         self.slots[hole] = Slot::EMPTY;
-        let last = self.len() - 1;
-        if row != last {
-            let moved = &self.rows[last].0;
-            let (at, _) = self.probe::<false>(moved, tag(moved)).expect("the last cell has a slot before its row moves");
-            self.slots[at].row = row;
-        }
         self.order.clear();
         Some(self.rows.remove_swap(row).1)
     }

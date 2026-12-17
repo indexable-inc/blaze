@@ -347,7 +347,7 @@ impl Fold<'static> for GenLast {
                 Some(row) => {
                     let stands_from = match self.bug {
                         Bug::SerialAtEnd => serial,
-                        _ => generations.row(row).0,
+                        Bug::None | Bug::IdenticalMoves | Bug::SawIgnoresRequest | Bug::SkipGenerationBump => generations.row(row).0,
                     };
                     let kept = GenRow {
                         key: row.key,

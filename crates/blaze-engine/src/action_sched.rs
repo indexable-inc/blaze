@@ -1360,7 +1360,7 @@ impl DropWith<Alloc<'_>> for BridgePlan {
 /// eliminate false sharing across Apple Silicon cache lines).
 #[repr(align(128))]
 struct WorkerSlot {
-    worker_id: u32,
+    worker_id: usize,
     slab: WorkerDeltaSlab,
     actions_executed: u64,
     local_lifo_hits: u64,
@@ -1513,12 +1513,11 @@ impl ActionScheduler {
                 state, active: false, productive: false, finished: false,
             };
             // The exclusive slot, not a host-supplied callback index, owns this bottom.
-            let worker_id = usize::try_from(slot.worker_id).expect("worker id came from usize");
+            let worker_id = slot.worker_id;
             let worker_alloc = shared.local();
             let mut rng = splitmix64(
                 cfg.seed
-                    ^ u64::try_from(worker_id)
-                        .unwrap_or(0)
+                    ^ u64::from(slot.slab.worker_id)
                         .wrapping_add(1)
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15),
             );
@@ -1949,7 +1948,7 @@ using alloc: Alloc<'_> {
             }
         };
         let slot = WorkerSlot {
-            worker_id: w_u32,
+            worker_id: w,
             slab,
             actions_executed: 0,
             local_lifo_hits: 0,
@@ -2275,7 +2274,8 @@ using alloc: Alloc<'_> {
         }
     };
     for slot in slots.as_mut_slice() {
-        let taken = replace_linear(&mut slot.slab, WorkerDeltaSlab::new(slot.worker_id));
+        let worker_id = slot.slab.worker_id;
+        let taken = replace_linear(&mut slot.slab, WorkerDeltaSlab::new(worker_id));
         if let Err(refused) = slabs.try_push(taken) {
             refused.value.drop_with(alloc);
             slabs.drop_with_alloc_elems(alloc);

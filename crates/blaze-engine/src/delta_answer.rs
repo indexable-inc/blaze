@@ -1405,9 +1405,7 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
                 }
             }
         }
-        crate::readers::canonicalize(view.by_file.as_mut_slice(), alloc, |&(file, name)| {
-            (crate::readers::name_order(file), crate::readers::name_order(name))
-        });
+        crate::readers::canonicalize_in_place(view.by_file.as_mut_slice());
         LinearGuard::dismiss(guard)
     }
 
@@ -1694,7 +1692,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             }
             out.push(name);
         }
-        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
+        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
         dedup_sorted_copy(&mut out);
         Ok(LinearGuard::dismiss(out))
     }
@@ -2090,7 +2088,7 @@ fn put_delta_row(out: &mut CapVec<u8>, row: &DeltaRow) -> Result<(), DeltaCodecE
     out.extend_from_slice(&row.out.0);
     out.extend_from_slice(&row.serial.0.to_le_bytes());
     // Same stage discriminant and Stage::ALL order as the base answer.
-    out.push(u8::try_from(row.phase.stage.index()).expect("Stage::ALL fits the one-byte stage field"));
+    out.push(row.phase.stage as u8);
     out.extend_from_slice(&row.phase.wave.to_le_bytes());
     put_name(out, row.file);
     out.extend_from_slice(&row.source.0);

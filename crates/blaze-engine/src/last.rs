@@ -131,10 +131,12 @@ pub struct Touched {
     pub bytes: u64,
 }
 
-/// Why the seam could not answer: the stored answer contradicts itself. Each names the thing
+/// Why the seam could not answer. Each names the thing
 /// (rule 19); the caller reports it and answers in full (a stated path, rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LastError {
+    /// The query could not build its canonical index column.
+    ReaderIndex(crate::readers::ReaderIndexOverflow),
     /// A page named by the authenticated root could not be read or verified.
     Pages(crate::pages::PagesError),
     /// The findings index names a task whose answer has no findings count.
@@ -151,6 +153,12 @@ pub enum LastError {
     CertificateCount { task: Name, column: &'static str, previous: u32 },
 }
 
+impl From<crate::readers::ReaderIndexOverflow> for LastError {
+    fn from(error: crate::readers::ReaderIndexOverflow) -> LastError {
+        LastError::ReaderIndex(error)
+    }
+}
+
 impl From<AnswerError> for LastError {
     fn from(error: AnswerError) -> LastError {
         LastError::Answer(error)
@@ -160,6 +168,7 @@ impl From<AnswerError> for LastError {
 impl fmt::Display for LastError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LastError::ReaderIndex(error) => write!(f, "{error}"),
             LastError::Pages(error) => write!(f, "{error}"),
             LastError::FindingRow { task } => write!(f, "answer's findings index names {task} without a row count"),
             LastError::Answer(error) => write!(f, "the stored answer: {error}"),

@@ -63,7 +63,7 @@ pub trait StoredPages: Sync {
         };
         if page.is_compact() {
             let tasks = compact_tasks(self)?;
-            let Some(row) = page.row_with_tasks(name, tasks) else {
+            let Some(row) = page.try_row(name, Some(tasks))? else {
                 return Ok(None);
             };
             return Ok(Some(Header {
@@ -73,7 +73,7 @@ pub trait StoredPages: Sync {
                 record: page.record_with_tasks(name, tasks),
             }));
         }
-        Ok(Header::from_page(page, name))
+        Header::try_from_page(page, name)
     }
     /// The root's findings column, including failed rows which have zero findings.
     fn finding(&self, name: Name) -> Option<u32>;
@@ -193,10 +193,7 @@ impl<'a> Answer<'a> {
         } else {
             None
         };
-        let row = match tasks {
-            Some(table) => page.row_with_tasks(name, table),
-            None => page.row(name),
-        };
+        let row = page.try_row(name, tasks).map_err(|error| self.page_refusal(error))?;
         Ok(row.map(|row| Entry::Stored(row, tasks)))
     }
 
@@ -519,11 +516,7 @@ impl<'a> LastAnswer for Answer<'a> {
         } else {
             None
         };
-        let stored = match tasks {
-            Some(t) => page.row_with_tasks(task, t),
-            None => page.row(task),
-        };
-        let Some(stored) = stored else {
+        let Some(stored) = page.try_row(task, tasks).map_err(|error| self.page_refusal(error))? else {
             return Ok(Some(None));
         };
         let mut facts = stored.facts;
@@ -635,11 +628,8 @@ impl<'a> LastAnswer for Answer<'a> {
                 None => ReadOf { found: Found::NotRead, compared: 0 },
             });
         }
-        let row = if page.is_compact() {
-            page.row_with_tasks(task, self.task_table()?)
-        } else {
-            page.row(task)
-        };
+        let tasks = if page.is_compact() { Some(self.task_table()?) } else { None };
+        let row = page.try_row(task, tasks).map_err(|error| self.page_refusal(error))?;
         Ok(match row {
             Some(row) => {
                 let (seen, compared) = row.read_of(&cell);
@@ -736,7 +726,7 @@ impl<'a> LastAnswer for Answer<'a> {
                 }
             }
         }
-        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
+        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
         crate::readers::dedup_sorted_copy(&mut out);
         if let Some(delta) = self.work.as_ref().and_then(|work| work.readers.edits_of(cell)) {
             crate::readers::merge_readers(&mut *out, delta.iter(), |v, len, value| v.resize(len, value));
@@ -831,7 +821,7 @@ impl<'a> LastAnswer for Answer<'a> {
         } else if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 out.extend_from_iter(page.file_tasks_with_tasks(file, self.task_table()?));
-                crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
+                crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
             } else {
                 out.extend_from_iter(page.file_tasks(file));
             }
@@ -878,7 +868,7 @@ impl<'a> LastAnswer for Answer<'a> {
                     };
                     out.push((name, key));
                 }
-                crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name));
+                crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name))?;
             } else {
                 let members = page.file_member_keys(file);
                 out.reserve(members.len());

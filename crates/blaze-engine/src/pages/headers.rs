@@ -19,14 +19,18 @@ pub struct Header {
 
 impl Header {
     pub fn from_page(page: &VerifiedPage<'_>, name: Name) -> Option<Self> {
-        let row = page.row(name)?;
+        Self::try_from_page(page, name).expect("invariant (verify-once): malformed stored header")
+    }
+
+    pub(crate) fn try_from_page(page: &VerifiedPage<'_>, name: Name) -> Result<Option<Self>, PagesError> {
+        let Some(row) = page.try_row(name, None)? else { return Ok(None) };
         // Both lengths originate in u32 fields of the verified page.
-        Some(Self {
+        Ok(Some(Self {
             facts: row.facts,
-            reads: u32::try_from(row.reads().len()).expect("verified page read count fits u32"),
-            defines: u32::try_from(row.defines().len()).expect("verified page definition count fits u32"),
+            reads: bep7::sat_u32(row.reads().len()),
+            defines: bep7::sat_u32(row.defines().len()),
             record: page.record(name),
-        })
+        }))
     }
 }
 
@@ -135,7 +139,7 @@ impl HeaderShardJob<'_, '_, '_> {
                 HeaderChange::Set { name, row, record } => {
                     if matched.is_some() { bi += 1; }
                     let start = payload.len();
-                    debug_assert_eq!(full(name), has_payload);
+                    if full(name) != has_payload { return Err(PagesError::Magic { page }); }
                     let count = |n| u32::try_from(n).map_err(|_| PagesError::Count { page, count: u32::MAX });
                     let header = Header {
                         facts: RowFacts::of(row),
@@ -146,7 +150,7 @@ impl HeaderShardJob<'_, '_, '_> {
                     if row.reads.len() > crate::READS_CAP {
                         return Err(PagesError::Reads { page, at: bep7::sat_u32(table.len()), count: header.reads });
                     }
-                    if has_payload { put_row(&mut payload, name, row); }
+                    if has_payload { put_row(&mut payload, name, row, &header); }
                     put_header(&mut table, name, header, start, payload.len() - start, page)?;
                 }
                 HeaderChange::Remove(_) => {
@@ -333,9 +337,9 @@ impl<'b> IndexedHeaders<'b> {
         Ok(self.lookup(name)?.map(|e| e.header))
     }
 
-    /// For callers which can only represent a missing or unusable header.
+    /// For callers relying on verified writer bytes. Only missing headers return `None`.
     pub fn get(&self, name: Name) -> Option<Header> {
-        self.try_get(name).unwrap_or(None)
+        self.try_get(name).expect("invariant (verify-once): malformed indexed header")
     }
 
     /// Validate a planner payload against its header before allocating the owned row.
@@ -346,7 +350,7 @@ impl<'b> IndexedHeaders<'b> {
     }
 
     pub fn planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Option<Row<'a>> {
-        self.try_planner_row(name, alloc).unwrap_or(None)
+        self.try_planner_row(name, alloc).expect("invariant (verify-once): malformed planner row")
     }
 }
 
@@ -626,7 +630,10 @@ impl Headers {
                 Some(headers) => headers.try_get(name),
                 None => Ok(None),
             },
-            (Headers::Current(_), None) | (Headers::Absent { .. }, _) => Ok(page()?.and_then(|page| Header::from_page(page, name))),
+            (Headers::Current(_), None) | (Headers::Absent { .. }, _) => match page()? {
+                Some(page) => Header::try_from_page(page, name),
+                None => Ok(None),
+            },
         }
     }
 
@@ -648,7 +655,10 @@ impl Headers {
                 Some(headers) => headers.try_planner_row(name, alloc),
                 None => Ok(None),
             },
-            (Headers::Current(_), None) | (Headers::Absent { .. }, _) => Ok(page()?.and_then(|page| page.row(name)).map(|row| row.to_owned(alloc))),
+            (Headers::Current(_), None) | (Headers::Absent { .. }, _) => match page()? {
+                Some(page) => Ok(page.try_row(name, None)?.map(|row| row.to_owned(alloc))),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -703,16 +713,21 @@ mod cold_fast_path_tests {
         let valid = IndexedHeaders::open_whole(sealed, index).expect("valid headers");
         assert!(valid.try_planner_row(name, alloc).expect("valid planner row").is_some());
 
-        for (at, byte) in [(9 + file, 0), (9 + ENTRY - 5, 255), (payload + file, 0), (payload + NAME, 1)] {
+        for (at, byte) in [
+            (9 + NAME + ID, 255),
+            (9 + file, 0),
+            (9 + ENTRY - 5, 255),
+            (payload + NAME + ID, 255),
+            (payload + file, 0),
+            (payload + NAME, 1),
+        ] {
             let mut bad = bytes;
             bad[at] = byte;
             let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed malformed headers");
             let shard = IndexedHeaders::open(sealed, index).expect("head still valid");
             assert!(shard.try_planner_row(name, alloc).is_err());
-            assert!(shard.planner_row(name, alloc).is_none());
             if at < payload {
                 assert!(shard.try_get(name).is_err());
-                assert!(shard.get(name).is_none());
             }
         }
     }

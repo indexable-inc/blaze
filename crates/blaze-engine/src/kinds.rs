@@ -657,7 +657,7 @@ impl KindTable {
 pub const fn stage_precedes(earlier: Stage, target: Stage) -> bool {
     match target {
         Stage::Lints => matches!(earlier, Stage::Units | Stage::Outlines),
-        _ => earlier.index() < target.index(),
+        Stage::Units | Stage::Scripts | Stage::Outlines | Stage::Names | Stage::Heads | Stage::Bodies => earlier.index() < target.index(),
     }
 }
 
@@ -666,7 +666,7 @@ pub const fn stage_precedes(earlier: Stage, target: Stage) -> bool {
 pub const fn preceding_stages_mask(target: Stage) -> u8 {
     match target {
         Stage::Lints => (1u8 << Stage::Units.index()) | (1u8 << Stage::Outlines.index()),
-        _ => (1u8 << target.index()) - 1,
+        Stage::Units | Stage::Scripts | Stage::Outlines | Stage::Names | Stage::Heads | Stage::Bodies => (1u8 << target.index()) - 1,
     }
 }
 
