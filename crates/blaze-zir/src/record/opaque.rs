@@ -88,7 +88,7 @@ pub(crate) fn valid(events: &[u32], tokens: &[u32]) -> bool {
             OpaqueEvent::FloatSplit(ends_in_dot) => {
                 if tokens
                     .get(at)
-                    .is_none_or(|&word| !crate::body::valid_word(word) || parser::word_kind(word) != SyntaxKind::FLOAT_NUMBER)
+                    .map_or(true, |&word| !crate::body::valid_word(word) || parser::word_kind(word) != SyntaxKind::FLOAT_NUMBER)
                 {
                     return false;
                 }

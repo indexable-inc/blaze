@@ -331,7 +331,7 @@ impl<'a> ZirView<'a> {
     /// `index` is a ZirInst, not an index into raw_tokens. Structural rows return "".
     /// Composite punctuation (such as `->`) returns its complete original lexeme.
     pub fn token_text(self, index: usize) -> &'a str {
-        if self.flags.get(index).is_none_or(|&flags| flags & inst_flags::TOKEN == 0) { return ""; }
+        if self.flags.get(index).map_or(true, |&flags| flags & inst_flags::TOKEN == 0) { return ""; }
         let Some(tokens) = self.inst_tokens.get(index) else { return "" };
         let Some(ranges) = self.token_ranges.get(tokens.as_range()) else { return "" };
         let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return "" };
@@ -592,7 +592,7 @@ impl<'a> ZirView<'a> {
                 return Err(bad("item signature token boundary"));
             }
             let (root_kind, size) = if at!(tags, root) == ZirTag::MacroCall as u8 {
-                if self.macro_call(ZirInst(signature.start)).is_none_or(|call| call.place != MacroPlace::Item) {
+                if self.macro_call(ZirInst(signature.start)).map_or(true, |call| call.place != MacroPlace::Item) {
                     return Err(bad("item macro root"));
                 }
                 (Some(ItemKind::MacroCall), 1)
@@ -661,7 +661,7 @@ impl<'a> ZirView<'a> {
                 let call = self.macro_call(ZirInst(inst)).ok_or(bad("macro payload"))?;
                 if tokens.start < opaque_token_end || call.path_inst.0 as usize != i
                     || call.delim > 3 || call.tok_start < tokens.start
-                    || call.tok_start.checked_add(call.tok_len).is_none_or(|end| end > tokens.end)
+                    || call.tok_start.checked_add(call.tok_len).map_or(true, |end| end > tokens.end)
                     || (call.hygiene_ctx != NONE && call.hygiene_ctx as usize >= self.hygiene.len()) {
                     return Err(bad("macro payload references"));
                 }
@@ -781,7 +781,7 @@ impl<'a> ZirView<'a> {
 /// A deferred block consumes exactly one balanced brace group. Raw token words
 /// cannot hide braces in a pre-lexed lazy token because replay needs every word.
 fn is_block(words: &[u32]) -> bool {
-    if words.first().is_none_or(|&word| parser::word_kind(word) != K::L_CURLY) {
+    if words.first().map_or(true, |&word| parser::word_kind(word) != K::L_CURLY) {
         return false;
     }
     let mut depth = 0usize;

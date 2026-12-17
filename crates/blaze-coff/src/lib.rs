@@ -450,8 +450,9 @@ impl<'a> VerifiedCoff<'a> {
 
         // Walk symbol table once: validate names, section numbers, aux counts, and mark primary indices.
         // Small objects use the same storage as a direct primary-slot bitmap.
-        let bitmap = sym_count_usize.div_ceil(8) <= PRIMARY_BLOCKS;
-        let stride = sym_count_usize.div_ceil(PRIMARY_BLOCKS).max(256)
+        let bitmap = sym_count_usize <= PRIMARY_BLOCKS * 8;
+        // Round up without adding to the symbol count. Empty tables also use the minimum stride.
+        let stride = (sym_count_usize.saturating_sub(1) / PRIMARY_BLOCKS + 1).max(256)
             .checked_next_power_of_two().ok_or(CoffError::Truncated { at: 12 })?;
         let mut primary_offsets = [0u8; PRIMARY_BLOCKS];
         let mut has_aux = false;

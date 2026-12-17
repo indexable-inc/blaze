@@ -288,7 +288,7 @@ pub fn site_of(
     // expansion's item text wrote for another crate's `$crate` (opaque, `root_mark`).
     if !absolute
         && first == "$crate"
-        && mark.is_none_or(|m| m.transparency == Transparency::Transparent)
+        && mark.map_or(true, |m| m.transparency == Transparency::Transparent)
     {
         return Err(SiteRefused::UnmarkedDollarCrate);
     }

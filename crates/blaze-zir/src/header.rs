@@ -66,9 +66,8 @@ struct Tok {
     end: usize,
 }
 
-/// Top-level token context tracked across `impl_header` and `impl_delegate_expr` so contextual
-/// `by` only triggers after a complete type or where-bound (never after `::`, `&'a`, `for<'a>`,
-/// `->`, `dyn`, or before `by::Type` / `by: Bound`).
+/// Both the trait separator `for` and contextual `by` need a complete type or bound
+/// before them. In `impl dyn for<'a> Trait<'a>`, the `for` starts a binder.
 struct TopClauseState {
     prev_top_kind: SyntaxKind,
     in_for_binder: bool,
@@ -80,7 +79,7 @@ impl TopClauseState {
         Self { prev_top_kind: IMPL_KW, in_for_binder: false, bound_lifetime: false }
     }
 
-    fn is_delegation_boundary(&self, in_where: bool) -> bool {
+    fn ends_type_or_bound(&self, in_where: bool) -> bool {
         use SyntaxKind::{BANG, SELF_TYPE_KW, UNDERSCORE};
         matches!(
             self.prev_top_kind,
@@ -293,7 +292,7 @@ pub fn impl_header<'t, 'a>(
         flags = flags.union(ImplFlags::CONST);
         at += 1;
     }
-    // The trait ends at the first `for` at depth 0; the self type at contextual `by` (when a
+    // The trait ends at a depth-0 `for` after a complete type; the self type at contextual `by` (when a
     // trait impl already has a self type), `where`, `{`, or `;`.
     let mut depth = Brackets::default();
     let mut split = None;
@@ -305,12 +304,12 @@ pub fn impl_header<'t, 'a>(
         let kind = tok.kind;
         let was_top = depth.is_top();
         if was_top {
-            if kind == FOR_KW && split.is_none() && i > at {
+            if kind == FOR_KW && split.is_none() && i > at && top_state.ends_type_or_bound(false) {
                 split = Some(i);
             } else if split.is_some()
                 && kind == IDENT
                 && word(tok) == "by"
-                && top_state.is_delegation_boundary(in_where)
+                && top_state.ends_type_or_bound(in_where)
             {
                 delegate_expr = delegation_target(
                     text, &lexed, edition, top_state.prev_top_kind == COMMA,
@@ -398,7 +397,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
                     seen_impl = true;
                 }
             } else if !seen_for {
-                if kind == FOR_KW {
+                if kind == FOR_KW && top_state.ends_type_or_bound(false) {
                     seen_for = true;
                 } else if matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
                     return None;
@@ -407,7 +406,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
                 in_where = true;
             } else if matches!(kind, L_CURLY | SEMICOLON) {
                 return None;
-            } else if kind == IDENT && word == "by" && top_state.is_delegation_boundary(in_where) {
+            } else if kind == IDENT && word == "by" && top_state.ends_type_or_bound(in_where) {
                 let mut end = offset;
                 let suffix = (i + 1..lexed.len()).filter_map(|j| {
                     let start = end;
@@ -849,6 +848,20 @@ mod tests {
             let error = with alloc = alloc { impl_header(src, Edition::E2024).unwrap_err() };
             assert_eq!(error, HeaderError::Unclosed, "{src}");
             assert_eq!(impl_delegate_expr(src, Edition::E2024), None, "{src}");
+        }
+    }
+
+    #[test]
+    fn higher_ranked_binders_do_not_split_impl_headers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, trait_, ty) in [
+            ("impl dyn for<'a> Trait<'a> {}", None, "dyn for<'a> Trait<'a>"),
+            ("impl Tr for for<'a> fn(&'a str) {}", Some("Tr"), "for<'a> fn(&'a str)"),
+            ("impl Tr for dyn for<'a> Trait<'a> {}", Some("Tr"), "dyn for<'a> Trait<'a>"),
+        ] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024).unwrap() };
+            assert_eq!(header.trait_, trait_, "{src}");
+            assert_eq!(header.self_ty, ty, "{src}");
         }
     }
 

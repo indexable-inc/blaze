@@ -106,7 +106,7 @@ pub(crate) fn names_digests<C: Compress>(
     let mut count = 0;
     for (at, item) in items.iter().enumerate() {
         let calls_macros =
-            item.parent.is_none_or(|parent| items.get(parent.at()).is_none_or(|owner| lowered_one_by_one(owner.detail)));
+            item.parent.map_or(true, |parent| items.get(parent.at()).map_or(true, |owner| lowered_one_by_one(owner.detail)));
         let mut sink = Message(|bytes: &[u8]| with alloc = alloc { scratch.extend_from_slice(bytes) });
         if let Some(attrs) = attrs.get(item.attrs.to_usize()) {
             message(&mut sink, text, edition, item, attrs, calls_macros);

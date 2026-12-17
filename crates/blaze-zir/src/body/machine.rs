@@ -199,7 +199,7 @@ const F_WHERE: u32 = 1 << 23;
 
 const NO_RANGE: Range = Range::new(NONE, NONE);
 
-/// On the coroutine stack: a plain closure, which hides the coroutine around it.
+/// A plain closure or constant expression hides the coroutine around it.
 pub(crate) const NOT_CORO: u32 = NONE - 1;
 
 /// An open node.
@@ -217,6 +217,17 @@ pub(crate) struct Frame {
     /// Kind-specific state. On PATH, the end of its compacted segment prefix, or NONE.
     pub(crate) aux: u32,
     pub(crate) flags: u32,
+}
+
+impl Frame {
+    fn coroutine_kind(&self) -> CoroutineKind {
+        match (self.flags & F_ASYNC != 0, self.flags & F_GEN != 0) {
+            (true, true) => CoroutineKind::AsyncGen,
+            (true, false) => CoroutineKind::Async,
+            (false, true) => CoroutineKind::Gen,
+            (false, false) => CoroutineKind::None,
+        }
+    }
 }
 
 /// What a closed child left.
@@ -435,7 +446,7 @@ struct MachineBuffers {
     /// (entry, break or continue expression) waiting for the entry's node to close.
     jumps: cap::Vec<(u32, u32)>,
     /// The bodies open that `.await` and `yield` see: each a coroutine's kind (its `F_ASYNC`
-    /// and `F_GEN` flags), or [`NOT_CORO`] for a plain closure, which hides the coroutine
+    /// and `F_GEN` flags), or [`NOT_CORO`] for a closure or constant that hides the coroutine
     /// around it.
     coros: cap::Vec<u32>,
     scopes: cap::Vec<u32>,
@@ -1815,9 +1826,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let saved = self.barrier;
                 self.barrier = barrier;
                 self.push_entry(Jk::Barrier, 0);
+                with alloc = self.scratch { self.buffers.0.coros.push(NOT_CORO) };
                 let Some(top) = self.buffers.0.frames.last_mut() else { return };
                 top.saved_barrier = saved;
-                top.flags = (top.flags & !F_SEMI) | F_BARRIER | F_LOOP;
+                top.flags = (top.flags & !F_SEMI) | F_BARRIER | F_LOOP | F_CORO;
             }
             ScopeNode::Block if kind == STMT_LIST => {
                 if p.flags & (F_ASYNC | F_GEN) != 0 {
@@ -1828,9 +1840,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     let saved = self.barrier;
                     self.barrier = idx(self.buffers.0.locals.len());
                     self.push_entry(Jk::Barrier, 0);
+                    with alloc = self.scratch { self.buffers.0.coros.push(NOT_CORO) };
                     let Some(top) = self.buffers.0.frames.last_mut() else { return };
                     top.saved_barrier = saved;
-                    top.flags |= F_BARRIER | F_LOOP;
+                    top.flags |= F_BARRIER | F_LOOP | F_CORO;
                 } else if p.flags & F_TRY != 0 && p.flags & F_LOOP == 0 {
                     self.push_entry(Jk::Try, 0);
                     self.set_frame_flags(F_LOOP);
@@ -1839,9 +1852,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ScopeNode::Function if depth == self.root_depth.saturating_add(1)
                 && self.mode == Mode::Body
                 && kind == BLOCK_EXPR
-                && p.flags & F_ASYNC != 0 =>
+                && p.flags & (F_ASYNC | F_GEN) != 0 =>
             {
-                with alloc = self.scratch { self.buffers.0.coros.push(F_ASYNC) };
+                with alloc = self.scratch { self.buffers.0.coros.push(p.flags & (F_ASYNC | F_GEN)) };
                 self.set_frame_flags(F_CORO);
             }
             ScopeNode::With if kind == BLOCK_EXPR => {
@@ -1975,8 +1988,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             Mode::Body => {
                 if parent_is_root {
-                    // Keep `RET_TYPE` on `FN` so `-> (r: T)` named returns and `async fn` return types
-                    // are visible; for non-async fns its inner type node is skipped below.
+                    // Keep named returns and coroutine return types. Ordinary functions
+                    // skip the inner type node below.
                     if kind == RET_TYPE && p.kind == FN {
                         return false;
                     }
@@ -1986,7 +1999,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 if p.kind == RET_TYPE
                     && is_type(kind)
                     && depth == self.root_depth.saturating_add(2)
-                    && self.buffers.0.frames.get(self.root_depth).is_some_and(|r| r.kind == FN && r.flags & F_ASYNC == 0)
+                    && self.buffers.0.frames.get(self.root_depth).is_some_and(|r| r.kind == FN && r.flags & (F_ASYNC | F_GEN) == 0)
                 {
                     return true;
                 }
@@ -4840,17 +4853,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let body = self.first(f, V::Expr);
         self.done(f);
         let body = body.map_or_else(|| self.put_expr(Expr::Missing, r), |b| ExprId(b.id));
-        let kind = match (f.flags & F_ASYNC != 0, f.flags & F_GEN != 0) {
-            (true, true) => CoroutineKind::AsyncGen,
-            (true, false) => CoroutineKind::Async,
-            (false, true) => CoroutineKind::Gen,
-            (false, false) => CoroutineKind::None,
-        };
         let c = Closure {
             params,
             ret,
             body,
-            kind,
+            kind: f.coroutine_kind(),
             source: CoroutineSource::Closure,
             capture_by_value: f.flags & F_MOVE != 0,
             konst: f.flags & F_CONST != 0,
@@ -4979,16 +4986,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let scope = ScopeId(list.node.d);
         if f.flags & (F_ASYNC | F_GEN) != 0 {
             let body = self.put_expr(Expr::Block { stmts, tail, scope, kind: BlockKind::Plain }, r);
-            let kind = match (f.flags & F_ASYNC != 0, f.flags & F_GEN != 0) {
-                (true, true) => CoroutineKind::AsyncGen,
-                (true, false) => CoroutineKind::Async,
-                (false, true) | (false, false) => CoroutineKind::Gen,
-            };
             let c = Closure {
                 params: List { start: 0, len: 0 },
                 ret: None,
                 body,
-                kind,
+                kind: f.coroutine_kind(),
                 source: CoroutineSource::Block,
                 capture_by_value: f.flags & F_MOVE != 0,
                 konst: false,
@@ -5450,6 +5452,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 if f.flags & F_ASYNC != 0 {
                     body_flags |= sig::ASYNC;
+                }
+                if f.flags & F_GEN != 0 {
+                    body_flags |= sig::GEN;
+                }
+                if f.flags & (F_ASYNC | F_GEN) != 0 {
                     self.out.head[head::TY] = ret;
                 }
                 if f.flags & F_PURE != 0 {
@@ -5475,8 +5482,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         pats.push(opt(p.pat.map(|p| p.0)));
                     }
                 }
-                let (root, pats) = if f.flags & F_ASYNC != 0 {
-                    self.async_fn(&pats, ExprId(body.id), r)
+                let (root, pats) = if f.flags & (F_ASYNC | F_GEN) != 0 {
+                    self.coroutine_fn(f.coroutine_kind(), &pats, ExprId(body.id), r)
                 } else {
                     (ExprId(body.id), self.put_ids_of(&pats))
                 };
@@ -5622,6 +5629,44 @@ mod verification_tests {
             assert!(v.ensures_ret().is_none());
             assert!(v.ensures().expect("ensures").is_empty());
             assert!(v.decreases().expect("decreases").is_empty());
+        }
+    }
+
+    #[test]
+    fn generator_bodies_keep_their_signature_and_coroutine_kind() {
+        use super::{Closure, CoroutineKind, NONE, head};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mask = sig::ASYNC | sig::GEN;
+        for (src, flags, kind) in [
+            ("gen fn f(x: u8) -> u8 { yield x; }", sig::GEN, CoroutineKind::Gen),
+            ("async gen fn f() -> u8 { yield next().await; }", mask, CoroutineKind::AsyncGen),
+        ] {
+            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).expect("signature");
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let v = body.view();
+            assert!(v.diags.is_empty(), "{src}: {:?}", v.diags);
+            assert_eq!(signature.view().head[head::FLAGS] & mask, flags);
+            assert_eq!(v.head[head::FLAGS] & mask, flags);
+            assert_ne!(v.head[head::TY], NONE);
+            assert!(matches!(v.expr(ExprId(v.head[head::ROOT])), Ok(Expr::Closure { row })
+                if matches!(v.row(row).and_then(Closure::decode), Ok(c) if c.kind == kind && c.capture_by_value)
+            ), "{src}");
+        }
+    }
+
+    #[test]
+    fn constants_hide_only_the_enclosing_coroutine() {
+        use super::DiagKind;
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "async fn f() { const { x.await }; y.await; }",
+            "async fn f() { let _ = [0; x.await]; y.await; }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let v = body.view();
+            let mut diags = v.diags();
+            assert_eq!(diags.next().expect("diagnostic").expect("row").kind, DiagKind::AwaitOutsideAsync);
+            assert!(diags.next().is_none(), "{src}");
         }
     }
 

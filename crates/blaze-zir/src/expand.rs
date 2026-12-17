@@ -66,7 +66,7 @@ fn append_metadata(
     for token in stream.tokens() {
         if let TokenKind::Literal { suffix_len, .. } = token.kind {
             let text = stream.text_of(token);
-            if text.len().checked_sub(suffix_len as usize).is_none_or(|at| !text.is_char_boundary(at)) {
+            if text.len().checked_sub(suffix_len as usize).map_or(true, |at| !text.is_char_boundary(at)) {
                 return Err(ParseError::BadExpansion("invalid expansion literal suffix"));
             }
         }
@@ -222,7 +222,7 @@ fn map_rendered_inputs(
         // A collapsed dollar/keyword pair has just one place. A caller may also supply
         // separate spans, in which case each parser word keeps its own stream token.
         let folded_root = stream.dollar_crate_len(last_token as usize) == Some(2)
-            && places.get(last + 1).is_none_or(|&(_, _, token)| token != next_token);
+            && places.get(last + 1).map_or(true, |&(_, _, token)| token != next_token);
         let end = next_token.checked_add(u32::from(folded_root)).ok_or(ParseError::TooLarge)?;
         file.token_inputs.push(RangeU32 { start, end });
 

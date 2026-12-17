@@ -388,7 +388,7 @@ fn item_word(word: &str) -> Option<NestedKind> {
 
 fn lead_word(word: &str) -> Lead {
     match word {
-        "unsafe" | "default" | "async" | "auto" | "safe" => Lead::Qualifier,
+        "unsafe" | "default" | "async" | "gen" | "auto" | "safe" => Lead::Qualifier,
         "extern" => Lead::Extern,
         "const" => Lead::Const,
         "static" => Lead::Static,
@@ -1815,7 +1815,7 @@ pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str])
             // holds its brackets): resolved at the call site, so it may write anything.
             Through::Bang if open || kind == TokenKind::Dollar => return true,
             Through::PathBang(n) if open || kind == TokenKind::Dollar => {
-                if segments.get(..n).is_none_or(|path| callee(path)) {
+                if segments.get(..n).map_or(true, |path| callee(path)) {
                     return true;
                 }
                 // `$crate::m! $args`: the `$` starts the fragment.
@@ -2985,7 +2985,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 (leaf_tokens!() | group_tokens!(), _) => {}
             }
         }
-        // `async` keeps the statement fresh for a possible `fn`. A following
+        // `async` and `gen` keep the statement fresh for a possible `fn`. A following
         // `move` belongs to the block prefix and must preserve its boundary.
         let Some(st) = block_state_mut(blocks_state, block) else {
             out.end = NestedEnd::Unbalanced;
@@ -4946,13 +4946,17 @@ mod tests {
             async move {} struct A;
             gen move {} struct B;
             async gen move {} struct C;
+            gen fn numbers() -> u8 { yield 1; }
+            async gen fn events() -> u8 { yield 2; }
         }";
         let out = with alloc = heap.alloc() { super::scan(text) };
         assert_eq!(out.end, super::NestedEnd::Whole);
-        assert_eq!(out.items.len(), 3);
+        assert_eq!(out.items.len(), 5);
         assert_eq!(out.items[0].range.of(text), "struct A;");
         assert_eq!(out.items[1].range.of(text), "struct B;");
         assert_eq!(out.items[2].range.of(text), "struct C;");
+        assert_eq!(out.items[3].range.of(text), "gen fn numbers() -> u8 { yield 1; }");
+        assert_eq!(out.items[4].range.of(text), "async gen fn events() -> u8 { yield 2; }");
     }
 
     #[test]

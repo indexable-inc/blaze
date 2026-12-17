@@ -36,6 +36,7 @@
     "Callers can score layouts and order functions without linking the exporter.",
     "Scoring and ordering share a canonical call graph that discards invalid edges and saturates duplicate weights at u64::MAX.",
     "Wave-3 H178 (#4060) eliminated unchecked indexing, overflow, and unbounded traversal risks on degenerate ExtTSP CFGs in blaze-exttsp.",
-    "H227 reserves only for valid calls and caps neighbor scratch by both vertex and canonical edge counts. Chains of at most 128 members and splits of at most eight bound repeated graph work."
+    "H227 reserves only for valid calls and caps neighbor scratch by both vertex and canonical edge counts. Chains of at most 128 members and splits of at most eight bound repeated graph work.",
+    "H251 static audit matched blaze-own allocation, cap::Vec and test heap calls against origin/main. No listed Stage-0 constructs or new issues found in edge coalescing, density products, chain bounds or deterministic join ordering."
   ]
 }

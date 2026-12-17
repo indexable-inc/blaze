@@ -27,6 +27,7 @@
     "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",
     "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning).",
     "Wave-3 H178 (#4060) hardened rustc_lexer against hostile/oversized UTF-8 and raw-string inputs with zero production panics, #![forbid(unsafe_code)], zero Stage-0 traps, and exhaustive enum matches.",
-    "H227: Restricted raw validation to ASCII r/br/cr prefixes so diagnostic byte offsets stay UTF-8 aligned. Reviewed allocation-free scanning and preserved parser-owned CRLF handling for comments, literals, shebangs and frontmatter."
+    "H227: Restricted raw validation to ASCII r/br/cr prefixes so diagnostic byte offsets stay UTF-8 aligned. Reviewed allocation-free scanning and preserved parser-owned CRLF handling for comments, literals, shebangs and frontmatter.",
+    "H251 static audit against origin/main confirmed both blaze-memchr calls, blaze-unicode version and char predicates, and test-utils expect! and Expect::assert_eq signatures. No listed Stage-0 constructs or new bounds issues found in UTF-8 token splitting, nested comments or raw delimiter counting."
   ]
 }

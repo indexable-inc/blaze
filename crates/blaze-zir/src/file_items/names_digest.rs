@@ -57,7 +57,7 @@ mod tests {
         assert!(outline.errors().is_empty(), "{:?}", outline.errors());
         for (at, item) in outline.items().iter().enumerate() {
             let calls_macros =
-                item.parent.is_none_or(|parent| lowered_one_by_one(outline.item(parent).detail));
+                item.parent.map_or(true, |parent| lowered_one_by_one(outline.item(parent).detail));
             let one = with alloc = alloc {
                 names_digest(&text, Edition::E2024 as u8, item, outline.attrs(item), calls_macros)
             };

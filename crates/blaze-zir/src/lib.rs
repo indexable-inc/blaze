@@ -431,7 +431,7 @@ impl ZirFile {
     // The expander may provide holes in any order. Order them once when finalizing
     // rendered items. Eager fragments retain the expander's original sequence.
     fn order_rendered_holes(&mut self) {
-        if self.rendered_expansion && !self.holes.is_sorted_by_key(|hole| hole.token) {
+        if self.rendered_expansion && self.holes.windows(2).any(|pair| matches!(pair, [a, b] if a.token > b.token)) {
             self.holes.sort_unstable_by_key(|hole| hole.token);
         }
     }
