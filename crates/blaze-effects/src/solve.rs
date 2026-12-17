@@ -13,7 +13,7 @@ use blaze_own::cap::{BTreeMap, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectSet};
 
-use crate::facts::Answer;
+use crate::facts::{Answer, Unseen};
 use crate::guard;
 use crate::scan::{Cause, Root, Scan, Sub, Via, Witness};
 
@@ -30,16 +30,20 @@ pub struct Summary<I> {
 }
 
 impl<I: Copy> Summary<I> {
+    /// A body unavailable for scanning still needs witnesses at packed word indices.
+    pub fn unseen(row: EffectSet, reason: Unseen) -> Self {
+        let mut summary = Self {
+            row: EffectSet::PURE,
+            witness: [None; EFFECT_BITS],
+            via: Vec::new(),
+            hops: Vec::new(),
+        };
+        summary.word(row, Witness { at: blaze_air::Span::default(), cause: Cause::Unseen(reason) });
+        summary
+    }
+
     fn word(&mut self, word: EffectSet, w: Witness<I>) -> bool {
-        let mut grew = false;
-        for (slot, (_, one)) in self.witness.iter_mut().zip(EffectSet::WORDS.iter()) {
-            if word.contains(*one) && !self.row.contains(*one) {
-                self.row = self.row.union(*one);
-                *slot = Some(w);
-                grew = true;
-            }
-        }
-        grew
+        w.record(word, &mut self.row, &mut self.witness)
     }
 }
 

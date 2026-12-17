@@ -40,6 +40,8 @@ use crate::tys::FnHeader;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct EffectSet(u16);
 
+const _: () = assert!(core::mem::size_of::<EffectSet>() <= 2);
+
 /// How many effect words there are: the bits of an [`EffectSet`], in [`EffectSet::WORDS`] order.
 pub const EFFECT_BITS: usize = 10;
 
@@ -1482,7 +1484,11 @@ pub const fn rcap_filter_check(
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{
+        CapClassId, CapClassifier, CapClassifierError, CapFilter, DeviceMode, EffectError, EffectPolyError,
+        EffectRow, EffectRowSet, EffectSet, EffectVar, FnHeader, LoweringMode, RcapSet, ReachCap,
+        check_device_eligible, check_exact_effects, check_higher_order_call, fmt, fn_ptr_coerces, rcap_filter_check,
+    };
     use crate::cx::TyCx;
     use crate::ids::{Ty, UintTy};
     use crate::print::{DefaultNames, Out, print};

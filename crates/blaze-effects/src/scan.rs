@@ -113,6 +113,28 @@ pub struct Witness<I> {
     pub cause: Cause<I>,
 }
 
+impl<I: Copy> Witness<I> {
+    /// Preserve the first site for each packed bit, including legacy capability slots.
+    pub(crate) fn record(
+        self,
+        word: EffectSet,
+        row: &mut EffectSet,
+        slots: &mut [Option<Self>; EFFECT_BITS],
+    ) -> bool {
+        let added = word.difference(*row);
+        if added.is_pure() {
+            return false;
+        }
+        for (slot, (_, one)) in slots.iter_mut().zip(EffectSet::WORDS.iter()) {
+            if added.contains(*one) {
+                *slot = Some(self);
+            }
+        }
+        *row = row.union(added);
+        true
+    }
+}
+
 /// `state` reached through parameter `param`, by hops of `mode` after the parameter's own first
 /// hop (which the root judges by the parameter's type: [`crate::check::judge`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -874,12 +896,7 @@ fn opaque(f: Fact) -> Fact {
 
 impl<I: Copy> Scan<I> {
     fn word(&mut self, word: EffectSet, w: Witness<I>) {
-        for (slot, (_, one)) in self.witness.iter_mut().zip(EffectSet::WORDS.iter()) {
-            if word.contains(*one) && !self.row.contains(*one) {
-                self.row = self.row.union(*one);
-                *slot = Some(w);
-            }
-        }
+        w.record(word, &mut self.row, &mut self.witness);
     }
 
     fn state_in<N, E>(

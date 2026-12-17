@@ -50,6 +50,8 @@ pub mod solve;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "cap")]
+pub use blaze_cap::CapSet;
 pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
 pub use check::{
     ArgViolation, Declared, EditionCheckError, Judged, RowFixAction, Step, StructuredStep, Violation,
@@ -66,3 +68,12 @@ pub use marks::{Args, EffectEdition, ItemRow, MarkError, MarksReader};
 pub use marks::{EffectCapBridge, EffectCapSummary};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
 pub use solve::{Known, SolveError, Solver, Source, Summary};
+
+// Budget the packed rows separately from optional witnesses. The enum tag may
+// reuse a niche, while the vector headers always occupy three words each.
+const _: () = assert!(core::mem::size_of::<Op>() <= 32);
+const _: () = assert!(core::mem::size_of::<Cause<u128>>() <= 48);
+const _: () = assert!(core::mem::size_of::<Scan<u128>>()
+    <= core::mem::size_of::<[Option<Witness<u128>>; EFFECT_BITS]>() + 128);
+const _: () = assert!(core::mem::size_of::<Summary<u128>>()
+    <= core::mem::size_of::<[Option<Witness<u128>>; EFFECT_BITS]>() + 64);

@@ -2,7 +2,7 @@
 //! `ProcRule`, `ResourceLimits`), canonical path/host/CIDR validation, built-in sensitive path /
 //! cloud metadata IP / secret env denials, and safe named presets.
 //!
-//! Zero stored allocators (`cap::Vec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
+//! Zero stored allocators (`cap::SmallVec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
 //! zero `core::fmt`, zero `as` casts.
 
 #![blaze::sans_io]
@@ -11,7 +11,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::{
-    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, cap::Vec,
+    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, cap::SmallVec,
 };
 use blaze_text::{Put, Show, Writes};
 
@@ -33,6 +33,8 @@ pub const CAP_DOMAIN_BITS: usize = 8;
 #[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CapSet(u16);
+
+const _: () = assert!(core::mem::size_of::<CapSet>() <= 2);
 
 impl CapSet {
     pub const NONE: Self = Self(0);
@@ -1301,6 +1303,8 @@ pub struct ResourceLimits {
     pub max_open_fds: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<ResourceLimits>() <= 24);
+
 impl ResourceLimits {
     /// Default limits for `remote_run_default` (256 MiB, 1B fuel, 16 fds).
     pub const fn remote_run_default() -> Self {
@@ -1349,13 +1353,17 @@ impl ResourceLimits {
 /// independently between policies, including during effect-based attenuation.
 #[blaze::linear]
 pub struct PolicyRules<'id, T> {
-    rules: Vec<T>,
+    rules: SmallVec<T>,
     _brand: Brand<'id>,
 }
 
+// The section limit applies before every growth, so both counters fit in u16.
+const _: () = assert!(MAX_POLICY_RULES_PER_SECTION < 1 << 16);
+const _: () = assert!(core::mem::size_of::<PolicyRules<'static, FsRule>>() <= 12);
+
 impl<'id, T: Copy> PolicyRules<'id, T> {
     const fn new() -> Self {
-        Self { rules: Vec::new(), _brand: Brand::PHANTOM }
+        Self { rules: SmallVec::new(), _brand: Brand::PHANTOM }
     }
 
     /// Inherit a section without exceeding the manifest rule limit.
@@ -1429,6 +1437,9 @@ pub struct CapabilityPolicy<'id> {
     /// Quantitative memory, fuel, and file-descriptor caps.
     pub limits: ResourceLimits,
 }
+
+// Eight 12-byte sections, 24 bytes of limits and five flags, aligned to eight.
+const _: () = assert!(core::mem::size_of::<CapabilityPolicy<'static>>() <= 128);
 
 impl<'id> CapabilityPolicy<'id> {
     /// Domain preflight only. Even the pure dependency budget permits bounded allocation
