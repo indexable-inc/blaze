@@ -90,7 +90,7 @@ const _: () = {
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x800700B7`): returned by
 /// `CreateAppContainerProfile` when the profile already exists.
-pub const HRESULT_ALREADY_EXISTS: HRESULT = 0x8007_00B7u32.cast_signed();
+pub const HRESULT_ALREADY_EXISTS: HRESULT = i32::from_ne_bytes(0x8007_00B7u32.to_ne_bytes());
 
 // ---- Raw DLL imports -------------------------------------------------------------------------
 
@@ -344,7 +344,7 @@ impl Drop for JobObject {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn win_error_from_hresult(hr: HRESULT) -> WinError {
-    let raw = hr.cast_unsigned();
+    let raw = u32::from_ne_bytes(hr.to_ne_bytes());
     if (raw & 0xFFFF_0000) == 0x8007_0000 {
         WinError(raw & 0x0000_FFFF)
     } else {

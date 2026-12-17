@@ -344,7 +344,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) -> Result<(), AllocFailure> {
         let items = items.into_iter();
         let hint = items.size_hint().0;
-        self.try_reserve(arena, if self.is_empty() { hint } else { hint.div_ceil(2) })?;
+        self.try_reserve(arena, if self.is_empty() { hint } else { crate::raw::groups_needed(hint, 2) })?;
         for (key, value) in items {
             if let Err(refused) = self.try_insert(arena, key, value) {
                 return Err(refused.why);

@@ -476,11 +476,11 @@ const fn clamp_usize_to_u32(len: usize) -> u32 {
 #[blaze::nopanic]
 const fn clamp_usize_to_i32(len: usize) -> i32 {
     let clamped = clamp_usize_to_u32(len);
-    let max = i32::MAX.cast_unsigned();
+    let max = u32::from_ne_bytes(i32::MAX.to_ne_bytes());
     if clamped > max {
         i32::MAX
     } else {
-        clamped.cast_signed()
+        i32::from_ne_bytes(clamped.to_ne_bytes())
     }
 }
 
@@ -819,10 +819,9 @@ pub fn sleep_until(deadline: crate::Timespec) -> Result<(), WinError> {
         d_sec = d_sec.saturating_sub(1);
         d_nsec = d_nsec.saturating_add(1_000_000_000);
     }
-    let ms_u64 = d_sec
-        .cast_unsigned()
+    let ms_u64 = u64::from_ne_bytes(d_sec.to_ne_bytes())
         .saturating_mul(1_000)
-        .saturating_add(d_nsec.cast_unsigned().saturating_add(999_999) / 1_000_000);
+        .saturating_add(u64::from_ne_bytes(d_nsec.to_ne_bytes()).saturating_add(999_999) / 1_000_000);
     let max_ms = u64::from(threading::INFINITE.wrapping_sub(1));
     let bounded_ms = if ms_u64 > max_ms { max_ms } else { ms_u64 };
     let [b0, b1, b2, b3, ..] = bounded_ms.to_le_bytes();
@@ -994,7 +993,7 @@ pub fn send(sock: Socket, buf: &[u8], flags: net::SEND_RECV_FLAGS) -> Result<usi
     if sent > want {
         return Err(WinError(foundation::ERROR_INVALID_DATA));
     }
-    Ok(u32_to_usize(sent.cast_unsigned()))
+    Ok(u32_to_usize(u32::from_ne_bytes(sent.to_ne_bytes())))
 }
 
 /// Receives bytes from connected socket `sock` (`recv`, capped to `i32::MAX` per call).
@@ -1010,7 +1009,7 @@ pub fn receive(sock: Socket, buf: &mut [u8], flags: net::SEND_RECV_FLAGS) -> Res
     if got > want {
         return Err(WinError(foundation::ERROR_INVALID_DATA));
     }
-    Ok(u32_to_usize(got.cast_unsigned()))
+    Ok(u32_to_usize(u32::from_ne_bytes(got.to_ne_bytes())))
 }
 
 /// Shuts down send/receive halves of `sock` (`shutdown`).

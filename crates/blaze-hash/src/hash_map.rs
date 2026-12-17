@@ -888,7 +888,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Extend<(K, V)> for Map<K, V, S, A> {
         let iter = iter.into_iter();
         // As hashbrown: half the hint once the map holds something, as many keys repeat.
         let hint = iter.size_hint().0;
-        self.reserve(if self.is_empty() { hint } else { hint.div_ceil(2) });
+        self.reserve(if self.is_empty() { hint } else { crate::raw::groups_needed(hint, 2) });
         for (key, value) in iter {
             self.insert(key, value);
         }

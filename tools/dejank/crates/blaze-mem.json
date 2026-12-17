@@ -130,6 +130,7 @@
     "Frame rollback markers track backing identity, reset epoch, marker sequence, and 16 inline cuts (including top-of-frame deallocate/shrink) with zero global heap allocation (H74).",
     "Cross-crate allocator seam verification (H74): Frame/ArenaLocal/Kept/Root alignment and ZST contracts, RegionVec commit-before-publish, and Revisions epoch-protected publication/teardown were source-verified clean.",
     "Miri-grade unsafe audit (H135): 731 unsafe sites audited across 42 files, 108 net eliminated (731 -> 623), 72 retained sites hardened with concrete SAFETY proofs covering Stacked/Tree Borrows provenance, invariance, unwind cleanup, and OS mapping/decommit error paths.",
-    "Stage-0, alignment, narrowing-cast, and panic-free sweep (H186): 15 files hardened (1 Stage-0 trap, 0 finite-enum wildcards, 8 alignment checks, 10 narrowing casts, 39 panic/indexing hazards eliminated); zero open P0/P1 defects."
+    "Stage-0, alignment, narrowing-cast, and panic-free sweep (H186): 15 files hardened (1 Stage-0 trap, 0 finite-enum wildcards, 8 alignment checks, 10 narrowing casts, 39 panic/indexing hazards eliminated); zero open P0/P1 defects.",
+    "H254 static audit of #4086 found no broken callers. Frame and Marker IDs are private u64 values. TableRefused stays u32. Checked relaxed CAS reserves disjoint ranges without wrap. TLS issuance need not follow global order. Replaced try_update, six div_ceil calls and one is_none_or. Added zero and maximum-size rounding assertions. Remaining Stage-0 patterns clear. No D180 or libSystem changes."
   ]
 }

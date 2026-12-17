@@ -267,6 +267,26 @@ pub mod cold {
         unsafe { core::mem::transmute(resolve(&SLOT, c"ioctl")) }
     }
 
+    // Keep these bindings private. Exporting the C names would interpose on
+    // unrelated async-signal-safe callers that cannot do first-use dyld work.
+    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::nopanic(trusted = "fork is always present in libSystem")]
+    pub(crate) fn fork() -> unsafe extern "C" fn() -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        // SAFETY: Darwin unistd.h declares pid_t fork(void), pid_t is int.
+        unsafe { core::mem::transmute(resolve(&SLOT, c"fork")) }
+    }
+
+    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::nopanic(trusted = "getppid is always present in libSystem")]
+    pub(crate) fn getppid() -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        // SAFETY: Darwin unistd.h declares pid_t getppid(void), pid_t is int.
+        let call: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(resolve(&SLOT, c"getppid")) };
+        // SAFETY: getppid has no preconditions and libSystem stays loaded.
+        unsafe { call() }
+    }
+
     /// Resolve before suspending another thread, which may hold the dyld lock.
     #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
     #[blaze::nopanic(trusted = "mach_vm_read_overwrite is always present in libSystem")]
@@ -418,7 +438,10 @@ pub mod cold {
                 }
             )*
             /// Every symbol of the table, for `every_cold_symbol_exists`.
-            pub const SYMBOLS: &[&CStr] = &[$(name(concat!(symbol!($name), "\0"))),*, c"openat", c"ioctl", c"mach_vm_read_overwrite"];
+            pub const SYMBOLS: &[&CStr] = &[
+                $(name(concat!(symbol!($name), "\0"))),*,
+                c"openat", c"ioctl", c"mach_vm_read_overwrite", c"fork", c"getppid",
+            ];
         };
     }
 

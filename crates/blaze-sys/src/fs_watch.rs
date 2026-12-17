@@ -842,10 +842,8 @@ mod imp {
         if timeout.sec < 0 || (timeout.sec == 0 && timeout.nsec <= 0) {
             return 0;
         }
-        let nsec = if timeout.nsec < 0 { 0u64 } else { timeout.nsec.cast_unsigned() };
-        let ms = timeout
-            .sec
-            .cast_unsigned()
+        let nsec = u64::from_ne_bytes(timeout.nsec.max(0).to_ne_bytes());
+        let ms = u64::from_ne_bytes(timeout.sec.to_ne_bytes())
             .saturating_mul(1_000)
             .saturating_add(nsec.saturating_add(999_999) / 1_000_000);
         let max_ms = u64::from(u32::MAX.wrapping_sub(1));

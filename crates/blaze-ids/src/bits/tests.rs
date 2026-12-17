@@ -17,7 +17,7 @@ mod reference {
 
     impl Bits {
         pub(super) fn new(len: usize) -> Bits {
-            Bits(vec![0; len.div_ceil(64)])
+            Bits(vec![0; if len == 0 { 0 } else { 1 + (len - 1) / 64 }])
         }
 
         pub(super) fn insert(&mut self, at: usize) -> bool {
@@ -42,7 +42,7 @@ fn filled_holds_exactly_the_bits_below_its_size() {
     for size in [0, 1, 63, 64, 65, 127, 128, 200] {
         let set = BitSet::<usize>::filled(size);
         assert_eq!(set.iter().collect::<Vec<_>>(), (0..size).collect::<Vec<_>>(), "{size}");
-        assert_eq!(set.words().len(), size.div_ceil(64));
+        assert_eq!(set.words().len(), (0..size).step_by(64).count());
         assert_eq!(set.count(), size);
         let inline = BitArray::<4>::all_below(size);
         assert_eq!(inline.iter().collect::<Vec<_>>(), (0..size).collect::<Vec<_>>(), "{size}");

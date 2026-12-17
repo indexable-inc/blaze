@@ -11,6 +11,13 @@
 
 use core::ops::Range;
 
+/// Count whole or partial units without rounding the numerator past `usize::MAX`.
+/// The unit size must be positive.
+#[inline]
+pub(crate) const fn units_for(size: usize, unit: usize) -> usize {
+    size / unit + (size % unit != 0) as usize
+}
+
 macro_rules! align_fns {
     ($t:ty, $up:ident, $checked_up:ident, $down:ident, $is_aligned:ident, $padding:ident, $range:ident) => {
         /// The smallest multiple of `align` that is at least `x`.

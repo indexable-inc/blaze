@@ -462,9 +462,9 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         }
         // `room` grows a table once `(used + 1) * 4 > slots * 3`: this many slots hold the
         // shard's part with no growth.
-        let part = capacity.div_ceil(SHARDS);
+        let part = crate::raw::groups_needed(capacity, SHARDS);
         let slots = part.checked_mul(4)
-            .and_then(|n| n.div_ceil(3).checked_next_power_of_two())
+            .and_then(|n| crate::raw::groups_needed(n, 3).checked_next_power_of_two())
             .unwrap_or_else(|| capacity_overflow(0, capacity))
             .max(SMALLEST);
         for shard in &*map.shards {
@@ -533,7 +533,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
     }
 
     /// O(1) per-shard cap check: returns `true` when `key`'s shard already holds at least its
-    /// fair share (`total_cap.div_ceil(SHARDS)`) of `total_cap`, enforcing caps like `MOST_CELLS`
+    /// fair share of `total_cap` rounded up, enforcing caps like `MOST_CELLS`
     /// or `MOST_LISTINGS` in 1 cache line instead of scanning all 256 shards.
     #[inline]
     pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
@@ -544,7 +544,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
             return true;
         }
         let shard = self.shard_of(self.hash_of(key));
-        shard.len.0.load(Ordering::Relaxed) >= total_cap.div_ceil(SHARDS)
+        shard.len.0.load(Ordering::Relaxed) >= crate::raw::groups_needed(total_cap, SHARDS)
     }
 
     #[inline]
@@ -1035,7 +1035,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     {
         let hash = self.map.hash_of(key);
         let shard = self.map.shard_of(hash);
-        if shard.current().is_none_or(|table| table.find(hash, key).is_none()) {
+        if shard.current().and_then(|table| table.find(hash, key)).is_none() {
             return Ok(None);
         }
         let horizon = self.horizon(shard);

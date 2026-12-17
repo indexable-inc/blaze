@@ -179,8 +179,14 @@ static IDS: Padded<AtomicU64> = Padded(AtomicU64::new(0));
 // A frame can reuse both the backing address and the marker sequence of an older frame.
 // Reserve disjoint IDs even after 2^32 tasks. Relaxed suffices for uniqueness.
 fn reserve_frame_ids(count: u64) -> u64 {
-    IDS.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(count))
-        .expect("frame IDs exhausted")
+    let mut start = IDS.0.load(Ordering::Relaxed);
+    loop {
+        let end = start.checked_add(count).expect("frame IDs exhausted");
+        match IDS.0.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return start,
+            Err(actual) => start = actual,
+        }
+    }
 }
 
 /// A block's header, at its first byte; its data follows.
@@ -1730,7 +1736,7 @@ impl SpanPool {
         let mut best: Option<(usize, usize)> = None;
         for (i, &span) in slots.iter().take(len).enumerate() {
             let cap = header(span).end - span.addr();
-            if cap >= need && best.is_none_or(|(_, best_cap)| cap < best_cap) {
+            if cap >= need && !best.is_some_and(|(_, best_cap)| cap >= best_cap) {
                 best = Some((i, cap));
             }
         }

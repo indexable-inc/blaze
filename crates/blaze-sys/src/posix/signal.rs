@@ -179,7 +179,7 @@ posix_int! {
     SA_NODEFER = { linux: 0x4000_0000, macos: 0x10 };
     /// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered.
     /// replaces libc::SA_RESETHAND
-    SA_RESETHAND = { linux: 0x8000_0000_u32.cast_signed(), macos: 0x4 };
+    SA_RESETHAND = { linux: i32::MIN, macos: 0x4 };
     /// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack.
     /// replaces libc::SS_DISABLE
     SS_DISABLE = { linux: crate::linux::signal::SS_DISABLE, macos: 4 };
@@ -443,7 +443,7 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_uid(&self) -> uid_t {
         // SAFETY: sender and child records both initialize the uid at offset 20.
-        unsafe { self._sifields.ints[1] }.cast_unsigned()
+        u32::from_ne_bytes(unsafe { self._sifields.ints[1] }.to_ne_bytes())
     }
 
     /// A `SIGCHLD`'s exit status or signal (offset 24).
@@ -1144,7 +1144,7 @@ unsafe extern "C" {
 #[blaze::nopanic]
 pub fn get_action(signal: c_int) -> Result<sigaction, Errno> {
     // A negative number is no signal; as a `u32` it is one the kernel refuses (`EINVAL`).
-    crate::linux::signal::get_action(signal.cast_unsigned())
+    crate::linux::signal::get_action(u32::from_ne_bytes(signal.to_ne_bytes()))
 }
 
 /// `signal`'s action set to `action`; the action before (Linux: by `rt_sigaction`, with
@@ -1166,7 +1166,7 @@ pub unsafe fn set_action(signal: c_int, action: &sigaction) -> Result<sigaction,
         return Err(Errno::Inval);
     }
     // SAFETY: the handler's contract is the caller's, passed on unchanged.
-    unsafe { crate::linux::signal::set_action(signal.cast_unsigned(), action) }
+    unsafe { crate::linux::signal::set_action(u32::from_ne_bytes(signal.to_ne_bytes()), action) }
 }
 
 /// Whether `signal` is one of glibc's own two (32, 33).
@@ -1266,7 +1266,7 @@ pub fn full_set() -> sigset_t {
 pub fn add_to_set(set: &mut sigset_t, signal: c_int) -> Result<(), Errno> {
     match signal {
         1..=64 if !is_c_library_signal(signal) => {
-            *set = set.with(signal.cast_unsigned());
+            *set = set.with(u32::from_ne_bytes(signal.to_ne_bytes()));
             Ok(())
         }
         _ => Err(Errno::Inval),
@@ -1301,7 +1301,7 @@ pub fn set_mask(how: c_int, set: &sigset_t) -> Result<sigset_t, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn raise_signal(signal: c_int) -> Result<(), Errno> {
-    crate::linux::signal::raise(signal.cast_unsigned())
+    crate::linux::signal::raise(u32::from_ne_bytes(signal.to_ne_bytes()))
 }
 
 /// `signal`'s handler set to `handler` (a handler word: [`SIG_DFL`], [`SIG_IGN`] or a
@@ -1418,7 +1418,7 @@ pub fn raise_signal(signal: c_int) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn kill(pid: pid_t, signal: c_int) -> Result<(), Errno> {
     // A negative number is no signal; as a `u32` it is one the kernel refuses (`EINVAL`).
-    crate::linux::kill(pid, signal.cast_unsigned())
+    crate::linux::kill(pid, u32::from_ne_bytes(signal.to_ne_bytes()))
 }
 
 /// `signal` sent to the process `pid` (as on Linux). Only async-signal-safe after

@@ -2461,7 +2461,7 @@ pub mod shared {
         {
             let map = Self::try_with_hasher(hasher)?;
             if capacity > 0 {
-                let per_shard = capacity.div_ceil(SHARDS);
+                let per_shard = crate::raw::groups_needed(capacity, SHARDS);
                 for shard in map.shard_slice() {
                     let mut guard = ShardGuard::lock(shard);
                     if let Err(err) = guard.map_mut().try_reserve(per_shard) {

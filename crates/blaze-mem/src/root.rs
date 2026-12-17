@@ -138,7 +138,7 @@ pub const fn class_of(size: usize) -> Option<usize> {
     // `base < size <= 2 * base`, `base` a power of two at least `SMALL_MAX`.
     let shift = usize::BITS - 1 - (size - 1).leading_zeros();
     let base = 1usize << shift;
-    let step = (size - base).div_ceil(base / STEPS);
+    let step = crate::align::units_for(size - base, base / STEPS);
     Some(SMALL_CLASSES + STEPS * (shift - SMALL_SHIFT) as usize + (step - 1))
 }
 
