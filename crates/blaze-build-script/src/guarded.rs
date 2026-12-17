@@ -187,7 +187,7 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     pub fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
-        self.compact(|value, previous| previous.is_none_or(|first| !same(value, first)));
+        self.compact(|value, previous| !previous.is_some_and(|first| same(value, first)));
     }
 
     pub fn dedup(&mut self)
@@ -304,7 +304,11 @@ impl<'a> GuardedString<'a> {
 
     /// Keep at most `len` bytes, ending at the preceding UTF-8 boundary.
     pub fn truncate(&mut self, len: usize) {
-        let end = self.as_str().floor_char_boundary(len);
+        let text = self.as_str();
+        let mut end = len.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
         self.0.0.truncate(end);
     }
 

@@ -724,7 +724,7 @@ fn plain_cfg(cfg: &str) -> bool {
         None => (cfg, None),
     };
     let ident = !name.is_empty() && name.bytes().enumerate().all(|(at, b)| b == b'_' || b.is_ascii_alphabetic() || (at > 0 && b.is_ascii_digit()));
-    ident && value.is_none_or(|v| {
+    ident && value.map_or(true, |v| {
         v.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).is_some_and(|body| !body.contains(['"', '\\']))
     })
 }

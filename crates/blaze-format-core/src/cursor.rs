@@ -195,13 +195,7 @@ impl<'a> Reader<'a> {
     /// The next `N` bytes, as an array a caller can copy or read in place.
     #[inline]
     pub fn array<const N: usize>(&mut self) -> Result<&'a [u8; N], Error> {
-        match self.rest.split_first_chunk::<N>() {
-            Some((taken, rest)) => {
-                self.rest = rest;
-                Ok(taken)
-            }
-            None => Err(self.short(N)),
-        }
+        self.take(N)?.try_into().map_err(|_| self.short(N))
     }
 
     #[inline]
@@ -237,7 +231,7 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn i8(&mut self) -> Result<i8, Error> {
-        self.u8().map(u8::cast_signed)
+        self.u8().map(|byte| byte as i8)
     }
 
     #[inline]
@@ -507,7 +501,7 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value.cast_unsigned());
+        self.push(value as u8);
     }
 
     #[inline]
@@ -571,7 +565,7 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
 
     #[inline]
     fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
+        self.resize(crate::writer::padded_len(self.len(), multiple), 0);
     }
 
     #[inline]
@@ -624,7 +618,7 @@ impl Put for alloc::vec::Vec<u8> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value.cast_unsigned());
+        self.push(value as u8);
     }
 
     #[inline]
@@ -688,7 +682,7 @@ impl Put for alloc::vec::Vec<u8> {
 
     #[inline]
     fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
+        self.resize(crate::writer::padded_len(self.len(), multiple), 0);
     }
 
     #[inline]

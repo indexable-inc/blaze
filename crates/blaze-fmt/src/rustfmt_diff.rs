@@ -205,8 +205,12 @@ mod myers {
         pub(super) new: Range<usize>,
     }
 
+    const fn ceil_half(len: usize) -> usize {
+        (len / 2) + if len % 2 != 0 { 1 } else { 0 }
+    }
+
     pub(super) fn diff<T: Eq + Hash>(old: &[T], new: &[T]) -> Vec<Op> {
-        let max_d = (old.len() + new.len()).div_ceil(2) + 1;
+        let max_d = ceil_half(old.len() + new.len()) + 1;
         let mut forward = V::new(max_d);
         let mut backward = V::new(max_d);
         let mut ops = Vec::new();
@@ -338,8 +342,18 @@ mod myers {
         forward.set(1, 0)?;
         backward.set(1, 0)?;
         // Check once after roughly one linear pass of frontier work.
-        let check_at = (rows + cols).isqrt().max(32) as isize;
-        for d in 0..=(rows + cols).div_ceil(2) as isize {
+        let size = rows + cols;
+        // Integer Newton steps descend from an upper bound to floor(sqrt(size)).
+        let mut root = 1usize << ceil_half((usize::BITS - size.leading_zeros()) as usize);
+        while root != 0 {
+            let next = (root + size / root) / 2;
+            if next >= root {
+                break;
+            }
+            root = next;
+        }
+        let check_at = root.max(32) as isize;
+        for d in 0..=ceil_half(size) as isize {
             if d == check_at {
                 if let Some(matches) = aligned_lines(old, o.clone(), new, n.clone()) {
                     return Some(Middle::Aligned(matches));

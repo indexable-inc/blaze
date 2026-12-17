@@ -37,13 +37,24 @@
         "crates/blaze-answer/src/answer.rs",
         "crates/blaze-answer/src/commit.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Use Stage-0 operations for packed sizes and simulation state",
+      "mechanism": "Round partial bytes and words up using division and remainder. Initialize the simulated cell flags with repeat(false).take(CELLS).",
+      "files": [
+        "crates/blaze-answer/src/bytes.rs",
+        "crates/blaze-answer/src/sim.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940)."
+    "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940). H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
     "Reverse postings are derived inside Commit by construction (#3822).",

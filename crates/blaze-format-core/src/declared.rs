@@ -373,7 +373,7 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
                 Ok(())
             }
             _ => Err(FormatError::Invalid {
-                at: bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64,
+                at: crate::raw::offset_in(bytes, buffer),
                 what: S::WHAT,
             }),
         }

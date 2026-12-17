@@ -62,13 +62,27 @@
         "crates/blaze-db/src/catalog.rs",
         "crates/blaze-db/src/pager.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Preserve database rollback and integer encoding on Stage-0",
+      "mechanism": "Mark failed B-tree and catalog writes rollback-only before returning the original error. Use same-width casts to preserve integer bit patterns and map_or for optional predicates.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/plan.rs",
+        "crates/blaze-db/src/record.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940). H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
     "Pager-owned TxState machine prevents post-commit rollback corruption (#3824) and partial-mutation rollback-only state prevents half-applied transactions (#3890).",

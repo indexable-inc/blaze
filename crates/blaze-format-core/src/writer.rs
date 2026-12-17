@@ -150,7 +150,14 @@ pub struct WriterOpts<P> {
 
 fn align_up(at: usize, align: usize) -> usize {
     assert!(align <= ALIGN, "a record aligned to more than {ALIGN} bytes");
-    at.next_multiple_of(align)
+    padded_len(at, align)
+}
+
+pub(crate) fn padded_len(at: usize, multiple: usize) -> usize {
+    match at % multiple {
+        0 => at,
+        rem => at + (multiple - rem),
+    }
 }
 
 impl<P: WriterIn> Writer<P> {

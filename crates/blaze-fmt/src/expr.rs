@@ -2457,7 +2457,7 @@ impl FloatSymbolParts<'_> {
     fn is_fractional_part_zero(&self) -> bool {
         // The regex `^[0_]+$`.
         self.fractional_part
-            .is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'_'))
+            .map_or(true, |s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'_'))
     }
 }
 

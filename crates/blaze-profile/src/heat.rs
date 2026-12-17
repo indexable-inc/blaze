@@ -48,7 +48,8 @@ impl ParetoConfig {
         }
         // Both remainder and numerator fit in 64 bits. At 95/100 this
         // simplifies to total - floor(total / 20).
-        Ok((total / den) * num + ((total % den) * num).div_ceil(den))
+        let scaled_remainder = (total % den) * num;
+        Ok((total / den) * num + scaled_remainder / den + if scaled_remainder % den != 0 { 1 } else { 0 })
     }
 }
 

@@ -529,7 +529,7 @@ fn mixed_slab_lends(tape: &Tape, caps: ArenaCaps, plant: LentPlant) -> Result<()
     let counts = lent.counts();
     let kept = lent.kept_arenas();
     if lent.shared_slabs() != 0 || kept != 1 || counts.freed_chunks as usize + kept != slabs
-        || counts.held_bytes != value(first).len().div_ceil(16) as u64 * 16
+        || counts.held_bytes != ceil_ratio!(value(first).len(), 16) as u64 * 16
         || held.bytes.as_ptr() != address || held.bytes != value(first).as_slice()
     {
         return Err(oracle(ArenaBroken::SlabRetention { kept, freed: counts.freed_chunks, held: counts.held_bytes }));

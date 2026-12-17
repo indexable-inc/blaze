@@ -51,7 +51,7 @@ fn linux_has_no_sysroot_pinned_yet() {
 /// macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
 #[test]
 fn linux_shelf_members_do_not_require_macos_only_files() {
-    assert!(SHELF_MEMBERS_LINUX.is_sorted());
+    assert!(SHELF_MEMBERS_LINUX.windows(2).all(|w| w[0] <= w[1]));
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.dylib" && m != "bin/ld64.lld"), None);
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.so"), Some("lib/libclang.so"));
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "bin/clang-23"), Some("bin/clang-23"));
@@ -181,7 +181,7 @@ fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
     };
     let env = c_env(&c, alloc);
     let keys: std::vec::Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(keys.is_sorted(), "c_env must remain sorted: {keys:?}");
+    assert!(keys.windows(2).all(|w| w[0] <= w[1]), "c_env must remain sorted: {keys:?}");
     let get = |name: &str| env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
     assert_eq!(get("SDKROOT"), None, "Linux c_env must not emit macOS SDKROOT");
     assert_eq!(get("MACOSX_DEPLOYMENT_TARGET"), None, "Linux c_env must not emit MACOSX_DEPLOYMENT_TARGET");
@@ -304,9 +304,9 @@ fn the_mode_decides_the_runner() {
     let pure = crate::native::Closure { runner: pure_script, no_wasm: None };
     let spawns = crate::native::Closure { runner: native, no_wasm: None };
     let no_wasm = crate::native::Closure { runner: native, no_wasm: Some(UnitId(3)) };
-    assert!(NATIVE_EVERY_MODE.is_sorted());
-    assert!(crate::native::NO_WASM_CLASS.is_sorted());
-    assert!(crate::native::TOOLCHAIN_CLASS.is_sorted());
+    assert!(NATIVE_EVERY_MODE.windows(2).all(|w| w[0] <= w[1]));
+    assert!(crate::native::NO_WASM_CLASS.windows(2).all(|w| w[0] <= w[1]));
+    assert!(crate::native::TOOLCHAIN_CLASS.windows(2).all(|w| w[0] <= w[1]));
     for mode in [Mode::Check, Mode::Build, Mode::Run] {
         assert_eq!(placement(pure, mode, "sha3-asm"), pure_script);
         assert_eq!(placement(spawns, mode, "sha3-asm"), native);

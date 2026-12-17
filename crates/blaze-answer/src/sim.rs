@@ -829,7 +829,7 @@ fn size_of_the_answer() {
         let tag = u8::try_from(c / ROWS).expect("cell tag fits in u8") + 1;
         cells.push(commit.cell(tasks[c % ROWS], Cell([tag; 16])).expect("a cell number"));
     }
-    let mut seen = StdVec::from_iter(core::iter::repeat_n(false, CELLS));
+    let mut seen = StdVec::from_iter(core::iter::repeat(false).take(CELLS));
     for (t, task) in tasks.iter().enumerate() {
         let mut distinct = StdVec::with_capacity(DISTINCT);
         while distinct.len() < DISTINCT {

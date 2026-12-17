@@ -8,7 +8,7 @@
 //! address, transaction generation, and BLAKE3 tag. Tree pages are verified on traversal.
 //!
 //! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, single-owner `&mut`
-//! actor-native (zero `Arc<Mutex>`), and zero `as` casts.
+//! actor-native (zero `Arc<Mutex>`), and uses `as` only to reinterpret same-width integer bits.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]

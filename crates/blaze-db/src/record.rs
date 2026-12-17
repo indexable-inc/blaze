@@ -422,7 +422,7 @@ pub fn decode_row<A: Allocator + Copy>(
                 let raw = read_u64_le(bytes, cursor)?;
                 cursor += 8;
                 values
-                    .try_push(Value::Int(raw.cast_signed()))
+                    .try_push(Value::Int(raw as i64))
                     .map_err(|_| DbError::AllocFailed)?;
             }
             TAG_REAL => {
@@ -553,7 +553,7 @@ pub fn append_sort_key<A: Allocator>(
         }
         ValueRef::Integer(i) => {
             out.try_push(TAG_INT).map_err(|_| DbError::AllocFailed)?;
-            let ordered = i.cast_unsigned() ^ (1u64 << 63);
+            let ordered = (i as u64) ^ (1u64 << 63);
             out.try_extend_from_slice(&ordered.to_be_bytes())?;
         }
         ValueRef::Real(r) => {
@@ -621,7 +621,7 @@ pub fn decode_sort_key_prefix<A: Allocator + Copy>(
         }
         TAG_INT => {
             let raw = read_u64_be(bytes, 1)?;
-            let i = (raw ^ (1u64 << 63)).cast_signed();
+            let i = (raw ^ (1u64 << 63)) as i64;
             Ok((Value::Int(i), 9))
         }
         TAG_REAL => Ok((Value::Real(read_sort_real(bytes)?), 9)),

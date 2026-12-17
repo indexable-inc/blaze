@@ -112,7 +112,7 @@ fn rustc_flags_carry_only_l_and_big_l() {
 #[test]
 fn output_limits_stop_a_hostile_script() {
     let mut out = b"cargo:rustc-cfg=ok\ncargo:rustc-env=BIG=".to_vec();
-    out.extend(std::iter::repeat_n(b'x', 1 << 20));
+    out.resize(out.len() + (1 << 20), b'x');
     out.extend_from_slice(b"\ncargo:rustc-cfg=after\n");
     let limits = OutputLimits::DEFAULT;
     match lines(&out, limits) {

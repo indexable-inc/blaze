@@ -97,7 +97,7 @@ fn canonical_single_record_and_multi_record_stride() {
         assert_eq!(check_segment(&bytes).unwrap(), desc);
         assert_eq!(check_segment_par(&bytes, &par, &root).unwrap(), desc);
         let index = usize::try_from(desc.index_at).unwrap();
-        assert_eq!(index, (PAGE + n).next_multiple_of(16));
+        assert_eq!(index, round_up!(PAGE + n, 16));
         let entry = Entry::decode(&bytes[index..]).unwrap();
         assert_eq!(entry.at, 128);
         assert_eq!(entry.key, key.0);
@@ -116,7 +116,7 @@ fn canonical_single_record_and_multi_record_stride() {
         assert!(matches!(ExtentLoc::from_record(&row, entry, record), Err(ExtentError::CorruptEnvelope)));
         let stride = u64::from(record_len(s.extent.len, true).unwrap());
         assert_eq!(stride % STORE_EXTENT_ALIGNMENT, 0);
-        assert_eq!(stride, u64::from(entry.len).next_multiple_of(STORE_EXTENT_ALIGNMENT));
+        assert_eq!(stride, round_up!(u64::from(entry.len), STORE_EXTENT_ALIGNMENT));
     }
     let mut s = spec(ExtentFamily::ApiShard, b"");
     s.extent.len = u64::MAX;
@@ -475,7 +475,7 @@ impl Driver for Watched<'_> {
                 }
             }
             if let Done::MappedWrite(map) = &mut completion.done {
-                self.write_base.set(map.bytes_mut().as_ptr().addr());
+                self.write_base.set(map.bytes_mut().as_ptr() as usize);
             }
         }
         n
@@ -535,7 +535,7 @@ fn producer_writes_the_mapping_or_abandons_without_publishing() {
     assert_eq!(w.get_extent(tiny.key()).unwrap().unwrap().bytes, b"x");
     w.driver().refuse = false;
     let admitted = w.write_extent(NS, s, |dest| {
-        assert_eq!(dest.as_ptr().addr(), base.get() + PAGE);
+        assert_eq!(dest.as_ptr() as usize, base.get() + PAGE);
         dest.copy_from_slice(b"bytes");
         Ok(())
     }).unwrap();

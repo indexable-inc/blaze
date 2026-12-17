@@ -19,7 +19,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906)."
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. No listed Stage-0 calls or source changes. No builds or tests ran."
   },
   "conclusions": [
     "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",

@@ -280,7 +280,7 @@ fn fit<A: Allocator + Clone>(
 
 fn stride(count: usize) -> usize {
     // ceil(sqrt(count)), rounded up to a power of two for cheap rank mapping.
-    1usize << (usize::BITS - (count - 1).leading_zeros()).div_ceil(2)
+    1usize << ceil_ratio!(usize::BITS - (count - 1).leading_zeros(), 2)
 }
 
 impl<A: Allocator + Clone> RePgm<A> {
@@ -316,7 +316,7 @@ impl<A: Allocator + Clone> RePgm<A> {
                 let next = bytes.len();
                 size = fit(
                     &mut cone,
-                    size.div_ceil(step),
+                    ceil_ratio!(size, step),
                     |i, image| u64_at(image, start + i * step * SEGMENT),
                     epsilon,
                     &mut bytes,
@@ -387,7 +387,7 @@ impl<'a> RePgmView<'a> {
                 if child.len() <= ROOT || step != stride(child.len()) {
                     return Err(Error::InvalidLayout);
                 }
-                domain = child.len().div_ceil(step);
+                domain = ceil_ratio!(child.len(), step);
             }
             if count == 0 || count > domain || (i + 1 == view.height() && count > ROOT) {
                 return Err(Error::InvalidLayout);
@@ -439,7 +439,7 @@ impl<'a> RePgmView<'a> {
                 return 0..0;
             }
             let bracket = if let Some((above, index, step)) = parent {
-                let end = above.end(index, count.div_ceil(step));
+                let end = above.end(index, ceil_ratio!(count, step));
                 layer.bracket(key, &above.line(index), end, step, self.epsilon)
             } else {
                 0..count
@@ -634,12 +634,12 @@ mod tests {
                 if lower.cmp(min).is_gt() {
                     min = lower;
                 }
-                if max.is_none_or(|bound| upper.cmp(bound).is_lt()) {
+                if max.map_or(true, |bound| upper.cmp(bound).is_lt()) {
                     max = Some(upper);
                 }
             }
         }
-        max.is_none_or(|bound| min.cmp(bound).is_le())
+        max.map_or(true, |bound| min.cmp(bound).is_le())
     }
 
     #[test]
@@ -697,7 +697,7 @@ mod tests {
                     let parent = u32_at(entries, DIRECTORY) as usize;
                     let step = u32_at(entries, DIRECTORY + 4) as usize;
                     assert_eq!(step, stride(child));
-                    assert!(step > 1 && parent <= child.div_ceil(step));
+                    assert!(step > 1 && parent <= ceil_ratio!(child, step));
                 }
             }
             metrics[i] = (bytes, height);

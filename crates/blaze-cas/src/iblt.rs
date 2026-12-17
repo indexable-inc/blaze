@@ -188,10 +188,20 @@ impl RandomMapping {
     pub fn advance(&mut self) -> Option<u64> {
         let r = self.prng.wrapping_mul(0xda942042e4dd58b5);
         self.prng = r;
-        let s = ((u128::from(r) + 1) << 62).isqrt();
+        let radicand = (u128::from(r) + 1) << 62;
+        // Integer Newton steps descend from above to the floor root. The
+        // radicand is in [2^62, 2^126], so the seed is at most 2^64.
+        let mut s = 1u128 << ceil_ratio!(u128::BITS - radicand.leading_zeros(), 2);
+        loop {
+            let next = (s + radicand / s) / 2;
+            if next >= s {
+                break;
+            }
+            s = next;
+        }
         let last = u128::from(self.last_idx);
         let numerator = (2 * last + 3) * ((1u128 << 63) - s);
-        let diff = numerator.div_ceil(2 * s).max(1);
+        let diff = ceil_ratio!(numerator, 2 * s).max(1);
         let next = match (last + diff).narrow::<u64>() {
             Ok(next) => Some(next),
             Err(Narrowed { .. }) => None,

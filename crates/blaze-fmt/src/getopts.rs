@@ -174,7 +174,7 @@ impl Options {
                     (HasArg::No, None) => Val::Given,
                     (HasArg::Yes | HasArg::Maybe, Some(value)) => Val::Arg(value),
                     // GNU getopt doesn't take a separate value for an optional long option.
-                    (HasArg::Maybe, None) if was_long || args.peek().is_none_or(|n| is_opt(n)) => {
+                    (HasArg::Maybe, None) if was_long || args.peek().map_or(true, |n| is_opt(n)) => {
                         Val::Given
                     }
                     (HasArg::Yes | HasArg::Maybe, None) => {

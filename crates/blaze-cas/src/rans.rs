@@ -114,7 +114,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     if output.is_empty() {
         return if input.is_empty() { Ok(()) } else { Err(Error::Length) };
     }
-    let present = usize::from(u16::from_le_bytes(*input.first_chunk::<2>().ok_or(Error::Length)?));
+    let present = usize::from(u16::from_le_bytes(*crate::prefix::<2>(input).ok_or(Error::Length)?));
     if present == 1 {
         if input.len() != 3 {
             return Err(Error::Length);
@@ -152,7 +152,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     let mut states = [0u32; LANES];
     let mut state_bytes = header_bytes.get(header - LANES * 4..).ok_or(Error::Length)?;
     for state in &mut states {
-        let (word, rest) = state_bytes.split_first_chunk::<4>().ok_or(Error::Length)?;
+        let (word, rest) = crate::split_prefix::<4>(state_bytes).ok_or(Error::Length)?;
         *state = u32::from_le_bytes(*word);
         state_bytes = rest;
     }
@@ -170,7 +170,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         for lane in 0..group.len() {
             let mut state = advanced[lane];
             if state < LOWER {
-                let (word, rest) = stream.split_first_chunk::<2>().ok_or(Error::Length)?;
+                let (word, rest) = crate::split_prefix::<2>(stream).ok_or(Error::Length)?;
                 state = (state << 16) | u32::from(u16::from_le_bytes(*word));
                 if state < LOWER {
                     return Err(Error::State);

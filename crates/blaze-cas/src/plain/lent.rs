@@ -285,7 +285,7 @@ impl core::error::Error for NotInPlace {}
 impl<'a> Aligned16<'a> {
     /// `bytes`, when they start at a multiple of sixteen.
     pub fn new(bytes: &'a [u8]) -> Result<Aligned16<'a>, Misaligned> {
-        let by = bytes.as_ptr().addr() % ALIGN_BYTES;
+        let by = bytes.as_ptr() as usize % ALIGN_BYTES;
         if by != 0 && !bytes.is_empty() {
             return Err(Misaligned { by, len: bytes.len() });
         }
@@ -801,7 +801,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let bytes: &[u8] = if len == 0 {
                 &[]
             } else {
-                let need = len.div_ceil(16);
+                let need = ceil_ratio!(len, 16);
                 let mut copy: Vec<Block, A> = Vec::new_in(self.alloc.clone());
                 copy.try_reserve_exact(need).map_err(|_| LentError::Arena { bytes: len })?;
                 inner.kept_held.try_reserve(1).map_err(|_| LentError::Arena { bytes: len })?;
@@ -1052,7 +1052,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let total = parts.iter().try_fold(0usize, |len, part| len.checked_add(part.len()))
             .ok_or_else(|| LentError::Arena { bytes: usize::MAX })?;
         let len = u32::try_from(total).map_err(|_| LentError::Arena { bytes: total })?;
-        let need = total.div_ceil(16).max(1);
+        let need = ceil_ratio!(total, 16).max(1);
         if let Visibility::InArena { shared } = self.visibility {
             // The CRC at the put (rule 77): taken from the worker when precomputed while bytes
             // were hot in L1/L2 cache, else computed over the parts as they are copied in, so the

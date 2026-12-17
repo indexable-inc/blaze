@@ -959,7 +959,7 @@ fn oracle_since<A: Allocator + Clone>(store: &Plain<A>, ledger: &Ledger, cut: bo
     // its first flip landed), which the open finds unnamed and says so.
     let named: BTreeSet<u64> = ledger.committed.values().map(|it| it.segment).collect();
     if !cut {
-        if let Some(it) = store.report().lost.iter().find(|it| it.segment.is_none_or(|it| named.contains(&it))) {
+        if let Some(it) = store.report().lost.iter().find(|it| it.segment.map_or(true, |it| named.contains(&it))) {
             return Err(format!("lost without a power cut: {it:?}"));
         }
     }
@@ -1152,7 +1152,7 @@ fn scenario_traced(
     if cleared && !again.store.report().lost.is_empty() {
         return Err(format!("a second open reported again after the marks were cleared: {:?}", again.store.report().lost));
     }
-    if let Some(it) = again.store.report().lost.iter().find(|it| it.segment.is_none_or(|id| !reported.contains(&id))) {
+    if let Some(it) = again.store.report().lost.iter().find(|it| it.segment.map_or(true, |id| !reported.contains(&id))) {
         return Err(format!("a second open reported a loss the first did not: {it:?}"));
     }
     oracle_since(&again.store, &ledger, crashed, durable, &reported, survived)?;

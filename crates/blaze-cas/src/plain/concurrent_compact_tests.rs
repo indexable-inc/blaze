@@ -304,7 +304,7 @@ fn verify_manifest_oracle(
         match reach_of(got_root.tag) {
             TagReach::Indexes => {
                 for idx_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&raw) = idx_chunk.first_chunk::<32>() else { continue };
+                    let Some(&raw) = crate::prefix::<32>(idx_chunk) else { continue };
                     let idx_key = Key(ContentId(raw));
                     let Some(got_idx) = reader.get(&idx_key) else {
                         return Err(broke(CasBroken::DanglingIndex { step, root: name, index: idx_key.0 }));
@@ -313,7 +313,7 @@ fn verify_manifest_oracle(
                         return Err(broke(CasBroken::BadIndexTag { step, root: name, index: idx_key.0, tag: got_idx.tag }));
                     }
                     for rec_chunk in got_idx.bytes.chunks_exact(32) {
-                        let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                        let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                         let rec_key = Key(ContentId(rec_raw));
                         let Some(got_rec) = reader.get(&rec_key) else {
                             return Err(broke(CasBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
@@ -328,7 +328,7 @@ fn verify_manifest_oracle(
             }
             TagReach::RootKeys => {
                 for rec_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                    let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                     let rec_key = Key(ContentId(rec_raw));
                     let Some(got_rec) = reader.get(&rec_key) else {
                         return Err(broke(CasBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
@@ -795,7 +795,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 };
                 let mut on_disk: std::vec::Vec<Key> = std::vec::Vec::new();
                 for chunk in got.bytes.chunks_exact(32) {
-                    if let Some(&raw) = chunk.first_chunk::<32>() {
+                    if let Some(&raw) = crate::prefix::<32>(chunk) {
                         on_disk.push(Key(ContentId(raw)));
                     }
                 }
@@ -824,7 +824,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 if let Some(got) = reader.root_named("tool.0").and_then(|rk| reader.get(&rk)) {
                     current_tool_indexes.clear();
                     for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             current_tool_indexes.push(Key(ContentId(raw)));
                         }
                     }

@@ -105,7 +105,7 @@ pub const MOST_BLOCK: u64 = 64;
 /// That `W` words with `P` of payload is a slot: `W` divides a line and `P` is `W - 1`; the
 /// head's slot holds the head, the reader's word and the frontier.
 const fn shape<const W: usize, const P: usize>() {
-    assert!(W >= 4 && LINE.is_multiple_of(W), "a slot is 4 or 8 words");
+    assert!(W >= 4 && LINE % W == 0, "a slot is 4 or 8 words");
     assert!(P + 1 == W, "a slot's payload is its words but the stamp");
 }
 
@@ -687,8 +687,8 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
         let lines = self.lines;
         let index = 1 + (n & self.mask) as usize;
         let per_line = LINE / W;
-        let slots = lines[index / per_line].0.as_chunks::<W>().0;
-        let slot = &slots[index % per_line];
+        let start = (index % per_line) * W;
+        let slot = &lines[index / per_line].0[start..start + W];
         for (word, value) in slot[1..].iter().zip(payload) {
             word.store(*value, Ordering::Relaxed);
         }

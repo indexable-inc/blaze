@@ -181,7 +181,8 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
     }
     // `\u{` hex `}`: at most 10 bytes.
     buf[..3].copy_from_slice(b"\\u{");
-    let digits = (32 - cp.leading_zeros()).div_ceil(4).max(1);
+    let bits = 32 - cp.leading_zeros();
+    let digits = (bits / 4 + if bits % 4 != 0 { 1 } else { 0 }).max(1);
     let hex = (0..digits).rev().map(|at| blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8));
     for (slot, byte) in buf.iter_mut().skip(3).zip(hex.chain(core::iter::once(b'}'))) {
         *slot = byte;

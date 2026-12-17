@@ -115,7 +115,7 @@ impl<'a> Path<'a> {
     }
 
     fn contains(self, key: &[u8]) -> bool {
-        self.lower.is_none_or(|lo| key >= lo) && self.upper.is_none_or(|hi| key < hi)
+        self.lower.map_or(true, |lo| key >= lo) && self.upper.map_or(true, |hi| key < hi)
     }
 }
 
@@ -240,7 +240,11 @@ pub fn insert<D: BlockDriver, A: Allocator + Copy>(
         return Err(DbError::RowTooLarge { len: entry_len, max: NODE_BODY_LEN });
     }
     pager.require_active()?;
-    insert_active(pager, root_pba, key, value).inspect_err(|err| pager.mark_rollback_only(*err))
+    let result = insert_active(pager, root_pba, key, value);
+    if let Err(err) = result {
+        pager.mark_rollback_only(err);
+    }
+    result
 }
 
 fn insert_active<D: BlockDriver, A: Allocator + Copy>(
@@ -416,7 +420,11 @@ pub fn delete<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == PageRef::EMPTY {
         return Ok(DeleteOutcome { root_pba: PageRef::EMPTY, deleted: false });
     }
-    delete_active(pager, root_pba, key).inspect_err(|err| pager.mark_rollback_only(*err))
+    let result = delete_active(pager, root_pba, key);
+    if let Err(err) = result {
+        pager.mark_rollback_only(err);
+    }
+    result
 }
 
 fn delete_active<D: BlockDriver, A: Allocator + Copy>(

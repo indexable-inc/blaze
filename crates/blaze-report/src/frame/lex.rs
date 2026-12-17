@@ -304,7 +304,7 @@ impl Highlighter for Rust {
                 let next_kind = next.map(|(_, kind)| kind);
                 // `name!` but not `name != x`: the `!` with no `=` right after it.
                 let bang = next_kind == Some(TokenKind::Bang)
-                    && next.is_some_and(|(it, _)| tokens.get(it + 1).is_none_or(|after| after.2 != TokenKind::Eq));
+                    && next.is_some_and(|(it, _)| tokens.get(it + 1).map_or(true, |after| after.2 != TokenKind::Eq));
                 let class = if bang {
                     macro_bang = next.map_or(usize::MAX, |(it, _)| it);
                     Class::Macro

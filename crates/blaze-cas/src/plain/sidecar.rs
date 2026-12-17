@@ -125,7 +125,7 @@ impl SidecarBuilder {
     ) -> Vec<u8, Kept> {
         let mut builder = Self::with_width(count, width);
         if count >= PAR_MIN_KEYS && par.workers() > 1 {
-            let grain = count.div_ceil(par.workers().saturating_mul(2)).max(1024);
+            let grain = ceil_ratio!(count, par.workers().saturating_mul(2)).max(1024);
             builder.keys.resize(count, [0; 32]);
             par.for_each_mut_chunks(builder.keys.as_mut_slice(), grain, |lo, keys| {
                 for (i, key) in keys.iter_mut().enumerate() {
@@ -222,13 +222,13 @@ impl SidecarBuilder {
         let raw_len = record.len();
         let crc = record_crc(&record, raw_len);
         record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-        record.resize(raw_len.next_multiple_of(ALIGN), 0);
+        record.resize(round_up!(raw_len, ALIGN), 0);
         record
     }
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
+    Some(u32::from_le_bytes(*crate::prefix::<4>(bytes.get(at..)?)?))
 }
 
 fn record_crc(record: &[u8], raw_len: usize) -> u32 {
@@ -270,7 +270,7 @@ impl SidecarRef {
         };
         layout.record_len = layout.raw_len()?.checked_add(ALIGN - 1)? & !(ALIGN - 1);
         bytes.get(offset..offset.checked_add(layout.record_len)?)?;
-        Some((ContentId(*head[8..].first_chunk::<32>()?), layout))
+        Some((ContentId(*crate::prefix::<32>(&head[8..])?), layout))
     }
 
     fn raw_len(self) -> Option<usize> {
@@ -313,7 +313,7 @@ impl SidecarRef {
             || ((self.ptrhash_len != 0 || self.repgm_len != 0)
                 && (self.entry_count == 0 || self.flags & FLAG_SEALED_ACCEL == 0))
             || record_crc(record, raw_len) != self.crc
-            || record.get(raw_len..).is_none_or(|pad| pad.iter().any(|&byte| byte != 0))
+            || record.get(raw_len..).map_or(true, |pad| pad.iter().any(|&byte| byte != 0))
         {
             return false;
         }
@@ -358,7 +358,7 @@ impl SidecarRef {
                 if !valid {
                     // Only the winner of STATE_VERIFYING reports this slot. Keep the
                     // notification on the mapping so old snapshots cannot taint a reload.
-                    let digest = ContentId(*record.get(8..)?.first_chunk::<32>()?);
+                    let digest = ContentId(*crate::prefix::<32>(record.get(8..)?)?);
                     shared.0.corrupt_slots.push((self.slot, digest));
                 }
                 valid.then_some(record)
@@ -761,7 +761,7 @@ impl SidecarIndex {
     // Only mapped local runs can be backfilled. A lazy map makes the run eligible.
     pub(super) fn mapped(&mut self, digest: &ContentId) {
         let Some(seg) = self.segments.get(&digest.0) else { return };
-        if self.layout(digest).is_none_or(|layout| seg.sealed && layout.flags & FLAG_SEALED_ACCEL == 0) {
+        if self.layout(digest).map_or(true, |layout| seg.sealed && layout.flags & FLAG_SEALED_ACCEL == 0) {
             self.missing_sidecar_segs.insert(digest.0, seg.sealed);
         }
     }
@@ -835,7 +835,7 @@ impl SidecarIndex {
     }
 
     pub(crate) fn may_contain(&self, seg: &Segment, key: &[u8; 32], trust_corrupt: bool) -> bool {
-        self.accel(seg, trust_corrupt).is_none_or(|accel| accel.may_contain(key))
+        self.accel(seg, trust_corrupt).map_or(true, |accel| accel.may_contain(key))
     }
 
     pub(crate) fn snapshot_ref(

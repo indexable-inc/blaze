@@ -215,7 +215,7 @@ impl<A: Allocator> WordTables for blaze_own::Vec<WordTable, A> {
 /// a whole number of `u32` words long and at least as aligned as one, so each item starts on
 /// a word. Its fields' meaning doesn't matter, only their bytes.
 pub const fn row_words<T: Record>() -> usize {
-    match size_of::<T>().is_multiple_of(4) && align_of::<T>() >= 4 {
+    match size_of::<T>() % 4 == 0 && align_of::<T>() >= 4 {
         true => size_of::<T>() / 4,
         false => 0,
     }
@@ -270,13 +270,13 @@ fn field_bytes<'a, F: Record>(
     offset: usize,
     buffer: &[u8],
 ) -> Result<&'a [u8], FormatError> {
-    let at = record.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64;
+    let at = crate::raw::offset_in(record, buffer);
     let at = at.saturating_add(offset as u64);
     let bytes = record
         .get(offset..)
         .and_then(|tail| tail.get(..size_of::<F>()))
         .ok_or(FormatError::Invalid { at, what: "a field past the end of its record" })?;
-    if !bytes.as_ptr().addr().is_multiple_of(align_of::<F>()) {
+    if bytes.as_ptr() as usize % align_of::<F>() != 0 {
         return Err(FormatError::OutOfBounds { at });
     }
     Ok(bytes)
@@ -284,9 +284,8 @@ fn field_bytes<'a, F: Record>(
 
 /// Whether `bytes` are where a `T` can be read: its size, at its alignment.
 fn fits<T>(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-    let at = bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64;
-    match bytes.len() == size_of::<T>() && bytes.as_ptr().addr().is_multiple_of(align_of::<T>())
-    {
+    let at = crate::raw::offset_in(bytes, buffer);
+    match bytes.len() == size_of::<T>() && bytes.as_ptr() as usize % align_of::<T>() == 0 {
         true => Ok(()),
         false => Err(FormatError::Invalid { at, what: "a record of the wrong size or alignment" }),
     }
@@ -320,7 +319,7 @@ unsafe impl Record for bool {
         match bytes {
             [0] | [1] => Ok(()),
             _ => Err(FormatError::Invalid {
-                at: bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64,
+                at: crate::raw::offset_in(bytes, buffer),
                 what: "a bool that is neither 0 nor 1",
             }),
         }
@@ -380,7 +379,7 @@ pub type Str = Slice<u8>;
 
 /// Where `field` is in `buffer`, from its start.
 fn position<F>(field: &F, buffer: &[u8]) -> Result<u64, FormatError> {
-    let (address, base) = ((field as *const F).addr(), buffer.as_ptr().addr());
+    let (address, base) = (field as *const F as usize, buffer.as_ptr() as usize);
     let at = address.wrapping_sub(base);
     match address >= base && at.checked_add(size_of::<F>()).is_some_and(|end| end <= buffer.len()) {
         true => Ok(at as u64),
@@ -424,7 +423,7 @@ fn target<T>(
     let Some(bytes) = buffer.get(start..end as usize) else {
         return Err(bad);
     };
-    match bytes.as_ptr().addr().is_multiple_of(align_of::<T>()) {
+    match bytes.as_ptr() as usize % align_of::<T>() == 0 {
         true => Ok(Destination { at: field_at, start, count: count as usize, bytes }),
         false => Err(bad),
     }
@@ -560,7 +559,7 @@ impl<O: Offset> Slice<u8, O> {
 /// `bytes`, a part of `buffer`, as text, refused when it is not UTF-8.
 fn utf8<'a>(bytes: &'a [u8], buffer: &[u8]) -> Result<&'a str, FormatError> {
     core::str::from_utf8(bytes).map_err(|_| FormatError::Invalid {
-        at: bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64,
+        at: crate::raw::offset_in(bytes, buffer),
         what: "text that is not UTF-8",
     })
 }
@@ -688,7 +687,7 @@ pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
     if buffer.len() < HEADER_LEN {
         return Err(FormatError::Header("shorter than a header"));
     }
-    if !buffer.as_ptr().addr().is_multiple_of(ALIGN) {
+    if buffer.as_ptr() as usize % ALIGN != 0 {
         return Err(FormatError::Header("not at an address aligned to 16 bytes"));
     }
     let mut magic = [0; 8];
@@ -758,7 +757,7 @@ pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, Form
         .checked_add(size_of::<R>())
         .filter(|&end| end <= buffer.len() && start >= HEADER_LEN)
         .ok_or_else(bad)?;
-    if !buffer.as_ptr().addr().wrapping_add(start).is_multiple_of(align_of::<R>()) {
+    if (buffer.as_ptr() as usize).wrapping_add(start) % align_of::<R>() != 0 {
         return Err(bad());
     }
     let _scope = check_ctx::enter(buffer, at)?;
@@ -1068,7 +1067,7 @@ mod check_ctx {
     pub(super) fn inline_columns<'a>(
         bytes: &[u8], buffer: &'a [u8], count: usize,
     ) -> Result<ScopeGuard<'a>, FormatError> {
-        let at = bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64;
+        let at = crate::raw::offset_in(bytes, buffer);
         let scope = enter_scope(buffer, at, true)?;
         if count != 0 {
             scope.charge(at, count)?;
@@ -1082,8 +1081,8 @@ mod check_ctx {
         if crate::planted::forward() || crate::planted::not_utf8() {
             return Ok(guard);
         }
-        let worker = core::ptr::addr_of!(WORKER).addr();
-        let ptr = buffer.as_ptr().addr();
+        let worker = core::ptr::addr_of!(WORKER) as usize;
+        let ptr = buffer.as_ptr() as usize;
         let len = buffer.len();
         let home = ((ptr >> 4) ^ (ptr >> 12) ^ len ^ (worker >> 12)) % SLOTS;
         // A check can reenter open on the same bytes. Waiting for the outer

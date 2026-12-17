@@ -768,7 +768,7 @@ pub struct OutputsRef<'b> {
     c_at: (usize, u32),
     /// The process trees' section ([`CTree`]): its start (after its count) and count.
     c_trees: (usize, u32),
-    c_bytes: &'b [[u8; C_BYTES_ENTRY]],
+    c_bytes: &'b [u8],
     c_blobs: usize,
     /// Where its stored files' bytes are read; `None` until [`OutputsRef::with_area`].
     area: Option<&'b dyn StoredBytes>,
@@ -982,7 +982,7 @@ impl<'b> OutputsRef<'b> {
         // blob once, even if many states refer to it by digest.
         let mut index = cur;
         let size = (n as usize).checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
-        let (c_bytes, _) = cur.take(size)?.as_chunks::<C_BYTES_ENTRY>();
+        let c_bytes = cur.take(size)?;
         let c_blobs = cur.at;
         let mut last: Option<&[u8]> = None;
         for _ in 0..n {
@@ -1075,11 +1075,12 @@ impl<'b> OutputsRef<'b> {
 
     /// The held bytes of `digest`, by a search of the sorted entries.
     pub fn c_held(&self, digest: &[u8; 32]) -> Option<&'b [u8]> {
-        let (mut lo, mut hi) = (0usize, self.c_bytes.len());
+        let (mut lo, mut hi) = (0usize, self.c_bytes.len() / C_BYTES_ENTRY);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let one = self.c_bytes.get(mid)?;
-            match one.first_chunk::<32>()?.cmp(digest) {
+            let at = mid * C_BYTES_ENTRY;
+            let one = self.c_bytes.get(at..at + C_BYTES_ENTRY)?;
+            match one.get(..32)?.cmp(digest.as_slice()) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
@@ -1294,11 +1295,11 @@ impl<'b> OutputsRef<'b> {
             env.extend_from_iter(tree.env().map(|(a, b)| (own(a), own(b))));
             out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd), env });
         }
-        for entry in self.c_bytes {
-            if let Some(digest) = entry.first_chunk::<32>() {
-                if let Some(bytes) = self.c_held(digest) {
-                    out.hold_c_bytes(*digest, bytes, alloc);
-                }
+        for entry in self.c_bytes.chunks_exact(C_BYTES_ENTRY) {
+            let mut digest = [0; 32];
+            digest.copy_from_slice(&entry[..32]);
+            if let Some(bytes) = self.c_held(&digest) {
+                out.hold_c_bytes(digest, bytes, alloc);
             }
         }
         out

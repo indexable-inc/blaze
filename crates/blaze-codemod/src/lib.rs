@@ -766,7 +766,7 @@ fn checked_close(
 ) -> Result<usize, CodemodError> {
     let close = open.matching_close;
     if close <= index || close >= end
-        || tokens.get(close).is_none_or(|tok| close_for_open(open.kind) != Some(tok.kind))
+        || !tokens.get(close).is_some_and(|tok| close_for_open(open.kind) == Some(tok.kind))
     {
         return Err(CodemodError::UnbalancedDelimiters { token_index: index });
     }
@@ -2831,7 +2831,7 @@ fn find_matching_gt(
     fuel: &mut usize,
 ) -> Result<Option<usize>, CodemodError> {
     let clamped = end_idx.min(tokens.len());
-    if tokens.get(lt_idx).is_none_or(|t| t.kind != TokenKind::Lt) {
+    if !tokens.get(lt_idx).is_some_and(|t| t.kind == TokenKind::Lt) {
         return Ok(None);
     }
     let mut depth = 1usize;
@@ -3016,9 +3016,10 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
         }
 
         // Redundant import aliases such as `use blaze_own::cap::Vec as CapVec;`.
-        let alias_followed_by_use_end = tokens.get(i + 3).is_none_or(|t| {
-            matches!(t.kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
-        });
+        let alias_followed_by_use_end = matches!(
+            tokens.get(i + 3).map(|t| t.kind),
+            None | Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
+        );
         let prev = i.checked_sub(1).filter(|&p| p >= start_idx).and_then(|p| tokens.get(p));
         let preceded_by_dot = prev.is_some_and(|p| p.kind == TokenKind::Dot);
         if i + 2 < clamped_end

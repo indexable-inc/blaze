@@ -127,7 +127,7 @@ fn ptrhash_builds_100k_bounded() {
 #[test]
 fn ptrhash_remap_decodes_across_u16_boundary() {
     for (count, width) in [(65_536u32, 2), (65_537, 3)] {
-        let buckets = (count as usize * 4).div_ceil(13);
+        let buckets = ceil_ratio!(count as usize * 4, 13);
         let remap = 8 + buckets;
         let mut bytes = vec![0; remap + count as usize / 50 * width];
         bytes[..4].copy_from_slice(&count.to_le_bytes());

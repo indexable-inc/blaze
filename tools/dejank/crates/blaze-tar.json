@@ -67,13 +67,23 @@
         "crates/blaze-tar/src/read.rs",
         "crates/blaze-tar/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Replace newer optional and rounding methods in tar tests",
+      "mechanism": "Use map_or to handle missing entries and path boundaries. Count partial 512-byte blocks explicitly when padding and scanning archives.",
+      "files": [
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] sans-IO tar reader/writer crate with clean separation from destination filesystem unpacking."
+    "notes": "Self-contained #![no_std] sans-IO tar reader/writer crate with clean separation from destination filesystem unpacking. H282 covers source-only Stage-0 compatibility changes. Source review found no workspace API mismatch."
   },
   "conclusions": [
     "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881).",

@@ -115,6 +115,25 @@
         "crates/blaze-build-script/src/toolchain.rs",
         "crates/blaze-build-script/src/toolchain/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Remove unsupported Stage-0 calls from build records, probes and inline tests",
+      "mechanism": "Use checked byte ranges and exact chunks for the borrowed C index, copy fixed fields from length-validated records, clamp truncation to a UTF-8 boundary and preserve missing-value behavior. Compare adjacent entries and fill test buffers with bounded iterators, slices or resize.",
+      "files": [
+        "crates/blaze-build-script/src/c_tasks.rs",
+        "crates/blaze-build-script/src/c_tasks_probe.rs",
+        "crates/blaze-build-script/src/fact_shim.rs",
+        "crates/blaze-build-script/src/git_objects.rs",
+        "crates/blaze-build-script/src/git_tests.rs",
+        "crates/blaze-build-script/src/guarded.rs",
+        "crates/blaze-build-script/src/outputs.rs",
+        "crates/blaze-build-script/src/probe_ask.rs",
+        "crates/blaze-build-script/src/tests.rs",
+        "crates/blaze-build-script/src/toolchain/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -131,7 +150,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO #![no_std] crate split between minimal default surface (instr, outputs, cx) and opt-in runner feature; native FileArea rehashing and direct directory runner workspace read tracking belong to crates/blaze-proc-macro."
+    "notes": "Clean sans-IO #![no_std] crate split between minimal default surface (instr, outputs, cx) and opt-in runner feature; native FileArea rehashing and direct directory runner workspace read tracking belong to crates/blaze-proc-macro. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
     "Hardcoded 32-slot C compile cache was replaced with content-keyed dependency branches (#3881).",

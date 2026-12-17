@@ -28,13 +28,24 @@
         "crates/blaze-trace/src/record.rs",
         "crates/blaze-trace/src/ring.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Use Stage-0 operations for site registration and ring slots",
+      "mechanism": "Cast the thin site pointer to usize, guard the const remainder with the minimum slot width and slice the selected slot directly.",
+      "files": [
+        "crates/blaze-trace/src/record.rs",
+        "crates/blaze-trace/src/ring.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906)."
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
     "Ring bounds/wraparound, TLS/allocator reentrancy, capture identity reuse, atomic site registration, span handle refcounting, sequence-ordered cross-thread field updates, and macro hygiene are hardened (#3895).",

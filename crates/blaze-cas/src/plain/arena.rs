@@ -209,7 +209,7 @@ impl Arena {
     /// only the final `< 16` byte tail block: returns its first block. The one writer is the
     /// `Lent`'s thread (`AppendVec::writer` stops a second).
     pub(super) fn append(&self, parts: &[&[u8]], total: usize) -> Result<u32, LentError> {
-        let need = total.div_ceil(16).max(1);
+        let need = ceil_ratio!(total, 16).max(1);
         let wanted_bytes = need.saturating_mul(16);
         let mut writer = self.blocks.writer();
         let start = self.blocks.len();
@@ -221,7 +221,7 @@ impl Arena {
         let mut rest = next.next().unwrap_or(&[]);
         // Grow the column and publish the whole record as one operation, even across parts.
         writer.try_extend_with(need, |_| {
-            if let Some((block, tail)) = rest.split_first_chunk::<16>() {
+            if let Some((block, tail)) = crate::split_prefix::<16>(rest) {
                 rest = tail;
                 return *block;
             }
@@ -248,9 +248,10 @@ impl Arena {
     pub(super) fn bytes(&self, upto: u32, block: u32, len: u32) -> Option<&[u8]> {
         let all = self.blocks.as_slice();
         let seen = &all[..(upto as usize).min(all.len())];
-        let need = (len as usize).div_ceil(16).max(1);
+        let need = ceil_ratio!(len as usize, 16).max(1);
         let start = block as usize;
-        seen.get(start..start.checked_add(need)?)?.as_flattened().get(..len as usize)
+        let blocks = seen.get(start..start.checked_add(need)?)?;
+        blaze_own::pod::as_bytes_slice(blocks).get(..len as usize)
     }
 
     /// `sorted` (entries sorted by key, of records whose blocks are published) sealed as one
