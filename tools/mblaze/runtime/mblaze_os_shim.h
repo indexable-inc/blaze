@@ -35,7 +35,15 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+/* Keep Win32 resource macros such as DIFFERENCE out of generated C. */
+#ifndef NORESOURCE
+#define NORESOURCE
+#endif
 #include <windows.h>
+/* Empty SDK annotations erase ordinary identifiers in generated code. */
+#undef IN
+#undef OUT
+#undef OPTIONAL
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>

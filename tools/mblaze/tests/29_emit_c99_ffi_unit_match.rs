@@ -1,6 +1,12 @@
 // Emit with mblaze, then compile and run the resulting C99 program with Clang.
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn getentropy(buf: *mut u8, len: usize) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn rand_s(value: *mut u32) -> i32;
 }
 
 enum Leaf {
@@ -54,8 +60,16 @@ fn main() {
     let error: Result<u32, u32> = Err(4);
     assert!(error.map_err(|_: u32| {}).is_err());
     assert!(maybe_fail(true) == 19);
-    let mut byte = 0u8;
-    assert!(unsafe { getentropy(&mut byte as *mut u8, 1) } == 0);
+    #[cfg(not(windows))]
+    {
+        let mut byte = 0u8;
+        assert!(unsafe { getentropy(&mut byte as *mut u8, 1) } == 0);
+    }
+    #[cfg(windows)]
+    {
+        let mut word = 0u32;
+        assert!(unsafe { rand_s(&mut word as *mut u32) } == 0);
+    }
     assert!(read(&Tree::Leaf(Leaf::Value(11))) == 11);
 
     let entry = row(true, "key").unwrap();

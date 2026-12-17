@@ -112,10 +112,13 @@ repository root in Command Prompt. With `CC` unset, `bootstrap.cmd` prefers
 The live harness reuses the Stage 0 compiler from the first command.
 
 ```bat
-bootstrap.cmd --stage1
+bootstrap.cmd --verify-stage0 --stage1
 target\bootstrap\stage1\blaze-bootstrap.exe --help
 bootstrap.cmd --stage1-live --mblaze-bin target\bootstrap\stage0\mblaze.exe
 ```
+
+To run just the Stage 0 suite and real-crate harness, use
+`bootstrap.cmd --stage0-only --verify-stage0`. Windows runs these checks serially.
 
 Stage 1 selects `aarch64-pc-windows-msvc` by default on a Windows ARM64 host.
 To check target resolution without an offline sysroot, run

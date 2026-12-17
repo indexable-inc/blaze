@@ -1,22 +1,27 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
-#if !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
 #include <errno.h>
-#include "temp_dir.h"
-#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include "temp_dir.h"
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 
 typedef struct Stage0Case {
@@ -446,6 +451,12 @@ static const Stage0Case CASES[] = {
         "tests/85_move_capture_drop.rs",
         "",
         0
+    },
+    {
+        "modern_core_methods",
+        "tests/modern_core_methods.rs",
+        "",
+        0
     }
 };
 
@@ -536,11 +547,22 @@ static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out
         return false;
     }
     n = fread(buf, 1u, cap - 1u, f);
-    if (ferror(f) != 0) {
+    if (fgetc(f) != EOF || ferror(f) != 0) {
         (void)fclose(f);
         return false;
     }
     (void)fclose(f);
+#ifdef _WIN32
+    /* Only captured stdout is text. Keep C99 determinism checks byte-exact. */
+    {
+        size_t src, dst = 0u;
+        for (src = 0u; src < n; src += 1u) {
+            if (buf[src] == '\r' && src + 1u < n && buf[src + 1u] == '\n') { continue; }
+            buf[dst++] = buf[src];
+        }
+        n = dst;
+    }
+#endif
     buf[n] = '\0';
     *out_len = n;
     return true;
@@ -567,6 +589,7 @@ static bool files_equal(const char *path_a, const char *path_b) {
             break;
         }
         if (na == 0u) {
+            eq = ferror(fa) == 0 && ferror(fb) == 0;
             break;
         }
         if (memcmp(ba, bb, na) != 0) {
@@ -580,9 +603,98 @@ static bool files_equal(const char *path_a, const char *path_b) {
     return eq;
 }
 
+#ifdef _WIN32
+/* Bootstrap compiles this runner with the same compiler as the test programs.
+ * Mirror its stack reserve and the Windows bridge's import libraries. */
+#if defined(_MSC_VER)
+#define LINK_FLAGS " -Wl,/STACK:67108864 -Wl,/DEFAULTLIB:bcrypt.lib -Wl,/DEFAULTLIB:synchronization.lib"
+#else
+#define LINK_FLAGS " -Wl,--stack,67108864 -lbcrypt -lsynchronization"
+#endif
+#define CASE_SUFFIX ".exe"
+/* Expose the CRT declaration of rand_s for 29_emit_c99_ffi_unit_match. */
+#define CASE_CFLAGS " -D_CRT_RAND_S"
+#define HARNESS_SUFFIX ".exe"
+#define PATH_ARG(text) "\"" text "\""
+static char temp_dir[MAX_PATH];
+
+/* Reserve a fresh directory, never reuse files left by a previous run. */
+static bool make_temp_dir(unsigned long pid) {
+    unsigned long attempt;
+#ifdef MB_TEST_TEMP_DIR
+    const char *base = MB_TEST_TEMP_DIR;
+#else
+    char base[MAX_PATH];
+    DWORD len = GetTempPathA(MAX_PATH, base);
+    if (len == 0u || len >= MAX_PATH) { return false; }
+#endif
+    if (!base[0] || strchr(base, '"') != NULL) { return false; }
+    for (attempt = 0u; attempt < 64u; attempt += 1u) {
+        int n = snprintf(temp_dir, sizeof(temp_dir), "%s%smblaze_verify_%lu_%lu",
+                         base, base[strlen(base) - 1u] == '\\' ? "" : "\\", pid, attempt);
+        if (n < 0 || (size_t)n >= sizeof(temp_dir)) { return false; }
+        if (CreateDirectoryA(temp_dir, NULL)) { return true; }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) { return false; }
+    }
+    return false;
+}
+
+/* No command interpreter. All variable paths are quoted, with embedded quotes
+ * rejected at input. extra_cflags is a compiler argument list, never a shell
+ * fragment. Keep the full process exit code, including Windows exceptions. */
+static bool spawn_cmd(char *cmd, const char *capture) {
+    STARTUPINFOA si = {0};
+    PROCESS_INFORMATION process;
+    HANDLE output = INVALID_HANDLE_VALUE;
+    DWORD status;
+    BOOL started;
+    bool ok;
+    si.cb = sizeof(si);
+    if (capture != NULL) {
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+        output = CreateFileA(capture, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (output == INVALID_HANDLE_VALUE) { return false; }
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = output;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
+    started = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &process);
+    if (output != INVALID_HANDLE_VALUE) { (void)CloseHandle(output); }
+    if (!started) { return false; }
+    (void)CloseHandle(process.hThread);
+    ok = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+         GetExitCodeProcess(process.hProcess, &status) && status == 0u;
+    (void)CloseHandle(process.hProcess);
+    return ok;
+}
+
+static bool run_cmd(char *cmd) {
+    return spawn_cmd(cmd, NULL);
+}
+#else
+#define LINK_FLAGS ""
+#define CASE_SUFFIX ".bin"
+#define CASE_CFLAGS ""
+#define HARNESS_SUFFIX ""
+#define PATH_ARG(text) text
+static const char temp_dir[] = MB_TEST_TEMP_DIR;
+
 static bool run_cmd(const char *cmd) {
     int rc = system(cmd);
     return rc == 0;
+}
+#endif
+
+static bool run_program(const char *bin, const char *capture) {
+    char cmd[4096];
+#ifdef _WIN32
+    int n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s"), bin);
+    return n >= 0 && (size_t)n < sizeof(cmd) && spawn_cmd(cmd, capture);
+#else
+    int n = snprintf(cmd, sizeof(cmd), "%s%s%s", bin, capture ? " > " : "", capture ? capture : "");
+    return n >= 0 && (size_t)n < sizeof(cmd) && run_cmd(cmd);
+#endif
 }
 
 static bool run_case(
@@ -604,22 +716,22 @@ static bool run_case(
     size_t exp_len = strlen(tc->expected_stdout);
     int n;
 
-    n = snprintf(c_path, sizeof(c_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_path, sizeof(c_path), "%s/mblaze_s0_%lu_%lu.c", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path)) { return false; }
 
-    n = snprintf(c_path_b, sizeof(c_path_b), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu_b.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_path_b, sizeof(c_path_b), "%s/mblaze_s0_%lu_%lu_b.c", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path_b)) { return false; }
 
-    n = snprintf(bin_path, sizeof(bin_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.bin", run_pid, (unsigned long)idx);
+    n = snprintf(bin_path, sizeof(bin_path), "%s/mblaze_s0_%lu_%lu" CASE_SUFFIX, temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(bin_path)) { return false; }
 
-    n = snprintf(out_path, sizeof(out_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.out", run_pid, (unsigned long)idx);
+    n = snprintf(out_path, sizeof(out_path), "%s/mblaze_s0_%lu_%lu.out", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
     char ext_flags[2048];
     if (tc->extern_mode == 1) {
         n = snprintf(ext_flags, sizeof(ext_flags),
-                     "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
+                     "--extern " PATH_ARG("ext_fmt_core=%s/tests/ext_fmt_core.rs") " "
                      "--extern blaze_align=crates/blaze-mem/src/align.rs "
                      "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
                      mblaze_dir);
@@ -726,20 +838,22 @@ static bool run_case(
     }
 
     /* 1. Verify --check mode */
-    n = snprintf(cmd, sizeof(cmd), "%s --check %s%s/%s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path);
+    n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s") " --check %s" PATH_ARG("%s/%s"), mblaze_bin, ext_flags, mblaze_dir, tc->rel_path);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze --check failed\n", tc->name);
         return false;
     }
 
     /* 2. Transpile twice & verify byte-for-byte determinism (DDC precondition) */
-    n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path);
+    n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s") " %s" PATH_ARG("%s/%s") " -o " PATH_ARG("%s"),
+                 mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 1 failed\n", tc->name);
         (void)remove(c_path);
         return false;
     }
-    n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path_b);
+    n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s") " %s" PATH_ARG("%s/%s") " -o " PATH_ARG("%s"),
+                 mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path_b);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 2 failed\n", tc->name);
         (void)remove(c_path);
@@ -755,14 +869,30 @@ static bool run_case(
     (void)remove(c_path_b);
 
     /* 3. Compile emitted C99 with strict ISO C99 warnings as errors */
+    const char *bridge = "";
+#ifdef _WIN32
+    /* blaze-spin calls the Windows scheduler through the bootstrap PAL. */
+    char bridge_path[1024];
+    if (tc->extern_mode == 7) {
+        n = snprintf(bridge_path, sizeof(bridge_path), PATH_ARG("%s/runtime/mblaze_sys_bridge.c"), mblaze_dir);
+        if (n < 0 || (size_t)n >= sizeof(bridge_path)) {
+            (void)fprintf(stderr, "FAIL [%s]: Windows bridge path too long\n", tc->name);
+            (void)remove(c_path);
+            return false;
+        }
+        bridge = bridge_path;
+    }
+#endif
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime %s -o %s",
+        PATH_ARG("%s") " -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s "
+        PATH_ARG("-I%s/runtime") CASE_CFLAGS " " PATH_ARG("%s") " %s" LINK_FLAGS " -o " PATH_ARG("%s"),
         cc_bin,
         extra_cflags,
         mblaze_dir,
         c_path,
+        bridge,
         bin_path
     );
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
@@ -773,8 +903,7 @@ static bool run_case(
     }
 
     /* 4. Execute and capture stdout */
-    n = snprintf(cmd, sizeof(cmd), "%s > %s", bin_path, out_path);
-    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+    if (!run_program(bin_path, out_path)) {
         (void)fprintf(stderr, "FAIL [%s]: execution failed\n", tc->name);
         (void)remove(c_path);
         (void)remove(bin_path);
@@ -827,21 +956,21 @@ static bool run_rung1_leaf(
     }
     (void)fclose(probe);
 
-    n = snprintf(c_a, sizeof(c_a), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_a, sizeof(c_a), "%s/mblaze_r1_%lu_leaf_%lu.c", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_a)) { return false; }
-    n = snprintf(c_b, sizeof(c_b), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu_b.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_b, sizeof(c_b), "%s/mblaze_r1_%lu_leaf_%lu_b.c", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_b)) { return false; }
-    n = snprintf(o_path, sizeof(o_path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)idx);
+    n = snprintf(o_path, sizeof(o_path), "%s/mblaze_r1_%lu_leaf_%lu.o", temp_dir, run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
 
-    n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+    n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s") " --lib %s%s -o " PATH_ARG("%s"),
                  mblaze_bin, leaf->extra_flags, leaf->path, c_a);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", leaf->path);
         (void)remove(c_a);
         return false;
     }
-    n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+    n = snprintf(cmd, sizeof(cmd), PATH_ARG("%s") " --lib %s%s -o " PATH_ARG("%s"),
                  mblaze_bin, leaf->extra_flags, leaf->path, c_b);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", leaf->path);
@@ -860,7 +989,8 @@ static bool run_rung1_leaf(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime -c %s -o %s",
+        PATH_ARG("%s") " -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s "
+        PATH_ARG("-I%s/runtime") " -c " PATH_ARG("%s") " -o " PATH_ARG("%s"),
         cc_bin,
         extra_cflags,
         mblaze_dir,
@@ -888,7 +1018,7 @@ static bool run_rung1_harness(
     char harness_path[256];
     int n;
 
-    n = snprintf(harness_path, sizeof(harness_path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_harness", run_pid);
+    n = snprintf(harness_path, sizeof(harness_path), "%s/mblaze_r1_%lu_harness" HARNESS_SUFFIX, temp_dir, run_pid);
     if (n < 0 || (size_t)n >= sizeof(harness_path)) {
         return false;
     }
@@ -897,23 +1027,23 @@ static bool run_rung1_harness(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime "
-        "%s/tests/harness_rung1.c " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_0.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_1.o "
-        MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_3.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_4.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_15.o "
-        "-o %s && %s",
+        PATH_ARG("%s") " -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s "
+        PATH_ARG("-I%s/runtime") " " PATH_ARG("%s/tests/harness_rung1.c") " "
+        PATH_ARG("%s/mblaze_r1_%lu_leaf_0.o") " " PATH_ARG("%s/mblaze_r1_%lu_leaf_1.o") " "
+        PATH_ARG("%s/mblaze_r1_%lu_leaf_3.o") " " PATH_ARG("%s/mblaze_r1_%lu_leaf_4.o") " "
+        PATH_ARG("%s/mblaze_r1_%lu_leaf_15.o") LINK_FLAGS " -o " PATH_ARG("%s"),
         cc_bin,
         extra_cflags,
         mblaze_dir,
         mblaze_dir,
-        run_pid,
-        run_pid,
-        run_pid,
-        run_pid,
-        run_pid,
-        harness_path,
+        temp_dir, run_pid,
+        temp_dir, run_pid,
+        temp_dir, run_pid,
+        temp_dir, run_pid,
+        temp_dir, run_pid,
         harness_path
     );
-    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd) || !run_program(harness_path, NULL)) {
         (void)fprintf(stderr, "FAIL [rung1:harness]: real-crate harness link/run failed\n");
         (void)remove(harness_path);
         return false;
@@ -929,17 +1059,18 @@ static void cleanup_rung1_artifacts(unsigned long run_pid, size_t leaf_count) {
     int n;
 
     for (i = 0u; i < leaf_count; i += 1u) {
-        n = snprintf(path, sizeof(path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)i);
+        n = snprintf(path, sizeof(path), "%s/mblaze_r1_%lu_leaf_%lu.o", temp_dir, run_pid, (unsigned long)i);
         if (n >= 0 && (size_t)n < sizeof(path)) {
             (void)remove(path);
         }
     }
-    n = snprintf(path, sizeof(path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_harness", run_pid);
+    n = snprintf(path, sizeof(path), "%s/mblaze_r1_%lu_harness" HARNESS_SUFFIX, temp_dir, run_pid);
     if (n >= 0 && (size_t)n < sizeof(path)) {
         (void)remove(path);
     }
 }
 
+#ifndef _WIN32
 typedef enum VerifyTaskKind {
     TASK_STAGE0_CASE = 0,
     TASK_RUNG1_LEAF = 1
@@ -961,9 +1092,10 @@ typedef struct ActiveWorker {
     pid_t pid;
     size_t task_idx;
 } ActiveWorker;
+#endif
 
 static size_t default_jobs(void) {
-#if defined(_SC_NPROCESSORS_ONLN)
+#if !defined(_WIN32) && defined(_SC_NPROCESSORS_ONLN)
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1L) {
         return 1u;
@@ -993,6 +1125,7 @@ static bool parse_jobs_arg(const char *s, size_t *out_jobs) {
     return true;
 }
 
+#ifndef _WIN32
 static bool replay_log_file(const char *path, FILE *dest, bool *had_bytes) {
     FILE *f = fopen(path, "rb");
     char buf[4096];
@@ -1265,6 +1398,8 @@ static bool run_parallel_suite(
     return true;
 }
 
+#endif
+
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
     (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..K (%lu/%lu tests, DDC-deterministic): %s\n",
@@ -1277,7 +1412,13 @@ static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    const char *mblaze_bin = "mblaze.exe";
+    unsigned long run_pid = GetCurrentProcessId();
+#else
     const char *mblaze_bin = "/tmp/mblaze";
+    unsigned long run_pid = (unsigned long)getpid();
+#endif
     const char *mblaze_dir = "tools/mblaze";
     const char *cc_bin = "cc";
     const char *extra_cflags = "";
@@ -1288,7 +1429,6 @@ int main(int argc, char **argv) {
     size_t count = sizeof(CASES) / sizeof(CASES[0]);
     size_t leaf_count = sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0]);
     size_t jobs = default_jobs();
-    unsigned long run_pid = (unsigned long)getpid();
     size_t passed = 0u;
 
     for (ai = 1; ai < argc; ai += 1) {
@@ -1318,6 +1458,18 @@ int main(int argc, char **argv) {
         pos_idx += 1;
     }
 
+#ifdef _WIN32
+    if (strchr(mblaze_bin, '"') || strchr(mblaze_dir, '"') || strchr(cc_bin, '"')) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: invalid quote in path\n");
+        return 1;
+    }
+    if (!make_temp_dir(run_pid)) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: cannot create temporary directory\n");
+        return 1;
+    }
+    /* Accept the driver's job budget. The fork-based worker pool is POSIX only. */
+    jobs = 1u;
+#endif
     if (jobs <= 1u) {
         size_t i;
         bool all_leaves_ok = true;
@@ -1336,10 +1488,18 @@ int main(int argc, char **argv) {
             rung1_ok = run_rung1_harness(mblaze_dir, cc_bin, extra_cflags, run_pid);
         }
         cleanup_rung1_artifacts(run_pid, leaf_count);
+#ifndef _WIN32
     } else {
         (void)run_parallel_suite(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
                                  run_pid, jobs, &passed, &rung1_ok);
+#endif
     }
+#ifdef _WIN32
+    if (!RemoveDirectoryA(temp_dir)) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: cannot remove %s\n", temp_dir);
+        return 1;
+    }
+#endif
 
     (void)printf("Stage-0 + Rung-1a mblaze verification: %lu/%lu tests passed, real-crate harness=%s\n",
                  (unsigned long)passed, (unsigned long)count, rung1_ok ? "PASS" : "FAIL");
