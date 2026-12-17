@@ -72,7 +72,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod field;
 mod point;

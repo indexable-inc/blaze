@@ -1142,14 +1142,14 @@ pub fn verify_backend_and_runtime_suite<'a>() -> Guarded<'a, Vec<BackendRuntimeR
     using alloc: Alloc<'a>
 {
     let mut reports = guard(Vec::with_capacity(8), alloc);
-    reports.0.push(prove_arm64_subs_nzcv_flags());
-    reports.0.push(prove_arm64_isel_identities());
-    reports.0.push(prove_regalloc_interference_safety());
-    reports.0.push(prove_store_crash_recovery_atomicity());
-    reports.0.push(prove_scheduler_zero_hang_liveness());
-    reports.0.push(verify_planted_regalloc_missing_interference());
-    reports.0.push(verify_planted_store_unsynced_gen_flip());
-    reports.0.push(verify_planted_scheduler_unbounded_wait_hang());
+    reports.get_mut().push(prove_arm64_subs_nzcv_flags());
+    reports.get_mut().push(prove_arm64_isel_identities());
+    reports.get_mut().push(prove_regalloc_interference_safety());
+    reports.get_mut().push(prove_store_crash_recovery_atomicity());
+    reports.get_mut().push(prove_scheduler_zero_hang_liveness());
+    reports.get_mut().push(verify_planted_regalloc_missing_interference());
+    reports.get_mut().push(verify_planted_store_unsynced_gen_flip());
+    reports.get_mut().push(verify_planted_scheduler_unbounded_wait_hang());
     reports
 }
 

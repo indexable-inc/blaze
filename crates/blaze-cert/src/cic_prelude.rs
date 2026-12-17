@@ -4482,7 +4482,7 @@ mod tests {
                 .verify_theorem(thm, &[])
                 .expect("every prelude theorem must verify with zero axioms");
             assert!(
-                report.used_axioms.0.is_empty(),
+                report.used_axioms.is_empty(),
                 "theorem {} unexpectedly used axioms",
                 env.name_str(thm),
             );
@@ -4546,11 +4546,11 @@ mod tests {
 
         let exported = env.export_env().expect("export_env must succeed");
         let exported_again = env.export_env().expect("second export_env must succeed");
-        assert_eq!(exported.0.as_str(), exported_again.0.as_str());
+        assert_eq!(exported.as_str(), exported_again.as_str());
 
         let mut fresh = KernelEnv::new_in(alloc());
         fresh
-            .load_export(exported.0.as_str())
+            .load_export(exported.as_str())
             .expect("fresh KernelEnv must accept exported prelude");
 
         for thm in prelude.all_theorems() {
@@ -4561,7 +4561,7 @@ mod tests {
             let report = fresh
                 .verify_theorem(fresh_id, &[])
                 .unwrap_or_else(|e| panic!("re-verification of {name} failed: {e:?}"));
-            assert!(report.used_axioms.0.is_empty());
+            assert!(report.used_axioms.is_empty());
         }
 
         // Also test standalone self-contained theorem certificate round-trip for
@@ -4579,7 +4579,7 @@ mod tests {
             let report = cert_env
                 .verify_theorem(fresh_id, &DEFAULT_ALLOWED_AXIOMS)
                 .expect("verify_theorem on standalone cert must succeed");
-            assert!(report.used_axioms.0.is_empty());
+            assert!(report.used_axioms.is_empty());
         }
     }
 }

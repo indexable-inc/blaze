@@ -65,12 +65,12 @@ impl<'a> Questions<'a> {
         let mut made = guard(CapVec::new(), alloc);
         for r in checked.reads() {
             if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
-                made.0.push(r.question);
+                made.get_mut().push(r.question);
             }
         }
-        made.0.sort_unstable();
+        made.get_mut().sort_unstable();
         Self::from_reads(
-            solve_reads.iter().copied().filter(|r| made.0.binary_search(&r.question).is_err()),
+            solve_reads.iter().copied().filter(|r| made.as_slice().binary_search(&r.question).is_err()),
         )
     }
 
@@ -82,12 +82,12 @@ impl<'a> Questions<'a> {
         // Ignore the iterator's size hint. Compact in batches so duplicates do
         // not count against the limit or force a sort after every push.
         for read in recorded {
-            reads.0.push(read);
-            if reads.0.len() == idx(MAX_QUESTIONS * 2) {
-                Self::normalize(&mut reads.0)?;
+            reads.get_mut().push(read);
+            if reads.len() == idx(MAX_QUESTIONS * 2) {
+                Self::normalize(reads.get_mut())?;
             }
         }
-        Self::normalize(&mut reads.0)?;
+        Self::normalize(reads.get_mut())?;
         Ok(Self { reads })
     }
 
@@ -107,7 +107,7 @@ impl<'a> Questions<'a> {
     }
 
     pub fn reads(&self) -> &[Read] {
-        self.reads.0.as_slice()
+        self.reads.as_slice()
     }
 
     /// The first question (in sorted order) whose answer today has another digest, or `None`

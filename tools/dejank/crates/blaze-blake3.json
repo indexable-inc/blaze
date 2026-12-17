@@ -1,5 +1,6 @@
 {
   "crate": "blaze-blake3",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 3936,
@@ -58,6 +59,16 @@
         "crates/blaze-blake3/src/many.rs",
         "crates/blaze-blake3/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove test casts and production array indexing",
+      "mechanism": "Widen counters, select pattern bytes explicitly and destructure fixed compression and tree arrays. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -78,6 +89,7 @@
     "H304 static review of all six production safety rules found no remaining violations. Nine in-source tests now check sticky stream rejection, unchanged XOF and batch buffers, checked stripe errors and first-block truncation. No compilation or tests run.",
     "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test module. The target and Miri conditions on unsafe code and SIMD dispatch are unchanged. No compilation or tests ran.",
     "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Replaced 5 macros with functions sharing round logic across scalar, paired and SIMD paths. No compilation or tests ran.",
-    "H384 static review found no map_err calls or macro definitions. No blaze-std dependency for Secret<N>. No builds or tests ran."
+    "H384 static review found no map_err calls or macro definitions. No blaze-std dependency for Secret<N>. No builds or tests ran.",
+    "H430 static review: Remove test casts and production array indexing. No local compilation or tests ran in Horde mode."
   ]
 }

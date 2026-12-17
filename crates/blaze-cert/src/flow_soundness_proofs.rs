@@ -1293,13 +1293,13 @@ pub fn verify_flow_soundness_suite<'a>() -> Guarded<'a, Vec<FlowSoundnessReport<
     using alloc: Alloc<'a>
 {
     let mut reports = guard(Vec::with_capacity(7), alloc);
-    reports.0.push(prove_constant_disjoint_soundness());
-    reports.0.push(prove_move_overlap_soundness());
-    reports.0.push(prove_nested_index_eval_order_soundness());
-    reports.0.push(prove_two_phase_borrow_soundness());
-    reports.0.push(verify_planted_moves_prefix_only_uaf());
-    reports.0.push(verify_planted_constant_disjoint_off_by_one());
-    reports.0.push(verify_planted_two_phase_write_while_reserved());
+    reports.get_mut().push(prove_constant_disjoint_soundness());
+    reports.get_mut().push(prove_move_overlap_soundness());
+    reports.get_mut().push(prove_nested_index_eval_order_soundness());
+    reports.get_mut().push(prove_two_phase_borrow_soundness());
+    reports.get_mut().push(verify_planted_moves_prefix_only_uaf());
+    reports.get_mut().push(verify_planted_constant_disjoint_off_by_one());
+    reports.get_mut().push(verify_planted_two_phase_write_while_reserved());
     reports
 }
 

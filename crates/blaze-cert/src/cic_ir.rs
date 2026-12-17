@@ -145,12 +145,38 @@ pub struct CicParam<'a> {
     pub ty: CicTy,
 }
 
+/// Parameters in declaration order, addressed by their position in the signature.
+#[derive(Debug)]
+pub struct CicParams<'a>(Guarded<'a, Vec<CicParam<'a>>>);
+
+impl<'a> CicParams<'a> {
+    pub fn get(&self, index: usize) -> Option<&CicParam<'a>> {
+        self.as_slice().get(index)
+    }
+
+    pub fn as_slice(&self) -> &[CicParam<'a>] {
+        self.0.as_slice()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, CicParam<'a>> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// IR-agnostic function or theorem with explicit preconditions (`requires`) and
 /// postconditions (`ensures`).
 #[derive(Debug)]
 pub struct CicFn<'a> {
     pub name: Guarded<'a, String>,
-    pub params: Guarded<'a, Vec<CicParam<'a>>>,
+    pub params: CicParams<'a>,
     pub ret_ty: CicTy,
     pub exprs: Guarded<'a, Vec<CicExpr>>,
     pub body: CicExprId,
@@ -192,7 +218,7 @@ impl<'a> CicFn<'a> {
     pub fn new_in(name: &str, ret_ty: CicTy, alloc: Alloc<'a>) -> Self {
         Self {
             name: with alloc = alloc { Guarded::from_str(name) },
-            params: guard(Vec::new(), alloc),
+            params: CicParams(guard(Vec::new(), alloc)),
             ret_ty,
             exprs: guard(Vec::new(), alloc),
             body: CicExprId(0),
@@ -209,9 +235,7 @@ impl<'a> CicFn<'a> {
         if id == u32::MAX {
             return id;
         }
-        with alloc = self.params.1 {
-            self.params.0.push(CicParam { name, ty });
-        }
+        self.params.0.push(CicParam { name, ty });
         id
     }
 
@@ -222,9 +246,7 @@ impl<'a> CicFn<'a> {
         if id == u32::MAX {
             return CicExprId(id);
         }
-        with alloc = self.exprs.1 {
-            self.exprs.0.push(expr);
-        }
+        self.exprs.push(expr);
         CicExprId(id)
     }
 
@@ -237,17 +259,13 @@ impl<'a> CicFn<'a> {
     /// Append a precondition expression (must evaluate to `Bool`).
     #[inline]
     pub fn add_requires(&mut self, req: CicExprId) {
-        with alloc = self.requires.1 {
-            self.requires.0.push(req);
-        }
+        self.requires.push(req);
     }
 
     /// Append a postcondition expression (may reference [`CicExpr::Result`]).
     #[inline]
     pub fn add_ensures(&mut self, ens: CicExprId) {
-        with alloc = self.ensures.1 {
-            self.ensures.0.push(ens);
-        }
+        self.ensures.push(ens);
     }
 
     /// Mark whether this item is a boolean theorem (`body` must hold for all inputs
@@ -408,14 +426,14 @@ impl<'a> CicFn<'a> {
         if !self.has_id_space() || !valid(self.ret_ty) || !self.params.as_slice().iter().all(|p| valid(p.ty)) {
             return false;
         }
-        let mut memo = guard(Vec::<Option<CheckedExpr>>::new(), self.exprs.1);
-        with alloc = self.exprs.1 {
-            memo.0.resize(self.exprs.len(), None);
+        let mut memo = guard(Vec::<Option<CheckedExpr>>::new(), self.exprs.allocator());
+        with alloc = self.exprs.allocator() {
+            memo.get_mut().resize(self.exprs.len(), None);
         }
         // Charge expanded size even on cache hits: the concrete evaluator
         // and term lowering both follow every edge of the expanded tree.
         let mut steps = MAX_EXPR_STEPS;
-        let cache = memo.0.as_mut_slice();
+        let cache = memo.get_mut().as_mut_slice();
         let outcome = matches!(self.expr(self.body), Some(CicExpr::Trap | CicExpr::Ub));
         let premise_mode = if mode == RefinementMode::Contract {
             RefinementMode::Exact
@@ -1037,8 +1055,8 @@ fn harvest_literals<'a>(funcs: &[&CicFn<'_>]) -> Guarded<'a, Vec<i128>> using al
                 CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
                 | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub => continue,
             };
-            if out.0.len() < 64 && !out.0.as_slice().contains(&n) {
-                out.0.push(n);
+            if out.len() < 64 && !out.as_slice().contains(&n) {
+                out.get_mut().push(n);
             }
         }
     }
@@ -1078,7 +1096,7 @@ fn corner_values_for_ty<'a>(
     literals: &[i128],
 ) -> Guarded<'a, Vec<EvalVal>> using alloc: Alloc<'a> {
     let mut storage = guard(Vec::new(), alloc);
-    let vals = &mut storage.0;
+    let vals = storage.get_mut();
     match ty {
         CicTy::Unit => {
             vals.push(EvalVal::Unit);
@@ -1263,7 +1281,7 @@ fn visit_test_inputs<T>(
     // 1. Check for small exhaustive Cartesian domain.
     let mut total: Option<u64> = Some(1);
     let mut size_storage = guard(Vec::with_capacity(arity), alloc);
-    let sizes = &mut size_storage.0;
+    let sizes = size_storage.get_mut();
     for p in params {
         if let Some(sz) = small_domain_size(p.ty) {
             sizes.push(sz);
@@ -1275,7 +1293,7 @@ fn visit_test_inputs<T>(
     }
     if let Some(total_count) = total.filter(|&n| n <= MAX_EXHAUSTIVE_DOMAIN) {
         let mut tuple_storage = guard(Vec::from_elem(EvalVal::Unit, arity), alloc);
-        let tuple = &mut tuple_storage.0;
+        let tuple = tuple_storage.get_mut();
         for combo in 0..total_count {
             let mut rem = combo;
             for ((slot, param), &sz) in tuple.as_mut_slice().iter_mut().zip(params).zip(sizes.as_slice()) {
@@ -1292,24 +1310,24 @@ fn visit_test_inputs<T>(
 
     // 2. Corner-case tables per parameter.
     let mut corner_storage = guard(Vec::with_capacity(arity), alloc);
-    let corners = &mut corner_storage.0;
+    let corners = corner_storage.get_mut();
     let mut max_corners = 0usize;
     for p in params {
         let c = corner_values_for_ty(p.ty, literals);
-        max_corners = max_corners.max(c.0.len());
+        max_corners = max_corners.max(c.len());
         corners.push(c);
     }
 
     let mut tuple_storage = guard(Vec::with_capacity(arity), alloc);
-    let tuple = &mut tuple_storage.0;
+    let tuple = tuple_storage.get_mut();
     for table in corners.as_slice() {
-        tuple.push(*table.0.as_slice().first()?);
+        tuple.push(*table.as_slice().first()?);
     }
 
     // 2a. Diagonal sweep over corners (hits equal-arg cases like `x == y`).
     for k in 0..max_corners {
         for (slot, table) in tuple.as_mut_slice().iter_mut().zip(corners.as_slice()) {
-            let c = table.0.as_slice();
+            let c = table.as_slice();
             *slot = *c.get(k % c.len())?;
         }
         if let Some(hit) = visitor(tuple.as_slice()) {
@@ -1321,10 +1339,10 @@ fn visit_test_inputs<T>(
     for base_idx in 0..3usize {
         for (active, active_table) in corners.as_slice().iter().enumerate() {
             for (slot, table) in tuple.as_mut_slice().iter_mut().zip(corners.as_slice()) {
-                let c = table.0.as_slice();
+                let c = table.as_slice();
                 *slot = *c.get(base_idx % c.len())?;
             }
-            for &v in active_table.0.as_slice() {
+            for &v in active_table.as_slice() {
                 *tuple.as_mut_slice().get_mut(active)? = v;
                 if let Some(hit) = visitor(tuple.as_slice()) {
                     return Some(hit);
@@ -1335,8 +1353,8 @@ fn visit_test_inputs<T>(
 
     // 2c. Pairwise Cartesian grid for 2-arg functions over first 16 corners (<= 256 cases).
     if let [first, second] = corners.as_slice() {
-        for &v0 in first.0.as_slice().iter().take(16) {
-            for &v1 in second.0.as_slice().iter().take(16) {
+        for &v0 in first.as_slice().iter().take(16) {
+            for &v1 in second.as_slice().iter().take(16) {
                 if let Some(hit) = visitor(&[v0, v1]) {
                     return Some(hit);
                 }
@@ -1349,7 +1367,7 @@ fn visit_test_inputs<T>(
     let draw_count = samples.max(64);
     for draw in 0..draw_count {
         for ((slot, param), table) in tuple.as_mut_slice().iter_mut().zip(params).zip(corners.as_slice()) {
-            *slot = sample_val(param.ty, &mut rng, table.0.as_slice(), draw);
+            *slot = sample_val(param.ty, &mut rng, table.as_slice(), draw);
         }
         if let Some(hit) = visitor(tuple.as_slice()) {
             return Some(hit);
@@ -1438,7 +1456,7 @@ pub fn falsify_fn<'a>(
         }
         None
     };
-    visit_test_inputs(func.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
+    visit_test_inputs(func.params.as_slice(), literals.as_slice(), samples, seed, visit)
 }
 
 /// Falsifier-first check on refinement `after` refines `before` (`Outcome.Refines (after args) (before args)`).
@@ -1490,7 +1508,7 @@ pub fn falsify_refinement<'a>(
         }
         None
     };
-    visit_test_inputs(before.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
+    visit_test_inputs(before.params.as_slice(), literals.as_slice(), samples, seed, visit)
 }
 
 /// Verify that at least one concrete input satisfies all `requires` clauses of `func`.
@@ -1509,7 +1527,7 @@ pub fn check_vacuity<'a>(
     let literals = harvest_literals(&[func]);
     visit_test_inputs(
         func.params.as_slice(),
-        literals.0.as_slice(),
+        literals.as_slice(),
         samples.max(256),
         seed,
         |args| requires_hold(func, args).then_some(()),
@@ -2245,11 +2263,11 @@ pub(crate) struct LoweredParams<'a> {
 
 impl LoweredParams<'_> {
     pub(crate) fn binders(&self) -> &[(u32, ExprId)] {
-        self.binders.0.as_slice()
+        self.binders.as_slice()
     }
 
     pub(crate) fn exprs(&self) -> &[ExprId] {
-        self.exprs.0.as_slice()
+        self.exprs.as_slice()
     }
 }
 
@@ -2265,8 +2283,8 @@ pub(crate) fn lower_params<'a>(
         for p in func.params.as_slice() {
             let ty = lower_ty_to_cic(env, prelude, p.ty);
             let (id, expr) = env.try_mk_fresh_fvar(ty)?;
-            binders.0.push((id, ty));
-            exprs.0.push(expr);
+            binders.get_mut().push((id, ty));
+            exprs.get_mut().push(expr);
         }
         Ok(LoweredParams { binders, exprs })
     }
@@ -2444,7 +2462,7 @@ mod tests {
         with alloc = a {
             for w in [8u8, 32, 64] {
                 let corners = corner_values_for_ty(CicTy::Int(w), &[]);
-                let grid = &corners.0.as_slice()[..16];
+                let grid = &corners.as_slice()[..16];
                 assert!(grid.contains(&EvalVal::Int(min_signed(w))));
                 assert!(grid.contains(&EvalVal::Int(-1)));
             }

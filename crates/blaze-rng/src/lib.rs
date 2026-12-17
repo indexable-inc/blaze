@@ -10,15 +10,12 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// The core module is marked `#![blaze::sans_io]`, not the crate root: a tool attribute on the
-// crate root makes `#[macro_export]` macros macro-expanded, which rustc forbids naming by
-// `$crate::` path (agents/annoyances/crate-root-tool-attribute-hides-macros.json).
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
 // The tests use growable buffers.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod rng {
     #![blaze::sans_io]
@@ -166,72 +163,33 @@ impl SplitMix64 {
         }
     }
 
-    /// Which arm [`choose!`] takes: the position in `open` of one of its `true`s, each as
-    /// likely; `None` when there is none.
-    pub fn arm(&mut self, open: &[bool]) -> Option<usize> {
-        let at = self.index(open.iter().filter(|it| **it).count());
-        open.iter().enumerate().filter(|(_, it)| **it).nth(at).map(|(arm, _)| arm)
+    /// Choose uniformly among open positions. Even an empty choice consumes a draw.
+    pub fn choose_open(&mut self, open: &[bool]) -> Option<usize> {
+        self.choose_enabled(open.iter().enumerate().filter_map(|(i, &enabled)| enabled.then_some(i)))
+    }
+
+    /// Choose a value uniformly among enabled arms, or `None` if all are closed.
+    pub fn choose_from<T: Copy>(&mut self, arms: &[(bool, T)]) -> Option<T> {
+        self.choose_enabled(arms.iter().filter_map(|&(enabled, value)| enabled.then_some(value)))
+    }
+
+    /// Run only the selected arm, returning `fallback` when none are open.
+    pub fn choose_or<T>(&mut self, open: &[bool], fallback: T, run: impl FnMut(usize) -> T) -> T {
+        self.choose_open(open).map_or(fallback, run)
+    }
+
+    fn choose_enabled<T>(&mut self, mut enabled: impl Iterator<Item = T> + Clone) -> Option<T> {
+        let at = self.index(enabled.clone().count());
+        enabled.nth(at)
     }
 }
 }
 
 pub use rng::{GAMMA, SplitMix64, mix};
 
-/// One of the arms, evaluated, drawn from `rng` (a [`SplitMix64`]): each arm whose condition
-/// holds is as likely as the others. `if cond => arm` gives an arm a condition; an arm without
-/// one always can be taken. An arm that is an `if` expression goes in braces.
-///
-/// The list is all the bookkeeping: no count beside it and no number on an arm, so two
-/// changes that each add an arm merge without renumbering. With an unconditional arm this returns its
-/// arm type `T`. With only guarded arms this returns `Option<T>`, with `None` when all are closed.
-///
-/// It is for other crates: its rules call each other through `$crate::choose!`, which rustc
-/// refuses where the call is inside blaze-rng (`macro_expanded_macro_exports_accessed_by_absolute_paths`:
-/// the crate-root `#![blaze::sans_io]` makes the crate's exported macros count as
-/// macro-expanded; annoyance crate-root-tool-attribute-hides-macros), and the recursion cannot go, since one matcher cannot tell an `if` arm from an `if`
-/// expression. Its test is tests/choose.rs.
-#[macro_export]
-macro_rules! choose {
-    // Keep the first unconditional arm as the final expression, retaining its slot
-    // in the draw order. With only guards, wrap each result and use None instead.
-    (@arms $rng:expr; []; [$($open:expr),+]; [$([$arm:expr]),+];) => {
-        $crate::choose!(@arms $rng; [::core::option::Option::None]; [$($open),+];
-            [$([::core::option::Option::Some($arm)]),+];)
-    };
-    (@arms $rng:expr; [$default:expr]; [$($open:expr),+]; [$([$($arm:expr)?]),+];) => {
-        'chosen: {
-            let open = [$($open),+];
-            let _selection = $rng.arm(&open);
-            let mut arms = 0usize..;
-            $(
-                let _position = arms.next();
-                $(
-                    if _position == _selection {
-                        break 'chosen $arm;
-                    }
-                )?
-            )+
-            break 'chosen $default;
-        }
-    };
-    (@arms $rng:expr; $default:tt; [$($open:expr),*]; [$($arm:tt),*];
-        if $can:expr => $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; $default; [$($open,)* $can]; [$($arm,)* [$next]]; $($($rest)*)?)
-    };
-    (@arms $rng:expr; []; [$($open:expr),*]; [$($arm:tt),*]; $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; [$next]; [$($open,)* true]; [$($arm,)* []]; $($($rest)*)?)
-    };
-    (@arms $rng:expr; $default:tt; [$($open:expr),*]; [$($arm:tt),*]; $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; $default; [$($open,)* true]; [$($arm,)* [$next]]; $($($rest)*)?)
-    };
-    ($rng:expr; $($arms:tt)+) => {
-        $crate::choose!(@arms $rng; []; []; []; $($arms)+)
-    };
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{vec, vec::Vec};
+    use alloc::{vec, vec::Vec};
 
     use blaze_sim::Config;
 
@@ -272,9 +230,14 @@ mod tests {
             n != 0 && self.below(u64::from(n)) == 0
         }
 
+        fn index(&mut self, len: usize) -> usize {
+            let bound = u64::try_from(len).expect("len fits u64");
+            usize::try_from(self.below(bound)).expect("draw fits usize")
+        }
+
         fn shuffle<T>(&mut self, items: &mut [T]) {
             for at in (1..items.len()).rev() {
-                let other = self.below(at as u64 + 1) as usize;
+                let other = self.index(at + 1);
                 items.swap(at, other);
             }
         }
@@ -331,9 +294,6 @@ mod tests {
         assert_eq!(rng.pick(&[9]), Some(&9));
     }
 
-    // `choose!`'s test is tests/choose.rs: an exported macro that calls itself through
-    // `$crate::choose!` is refused inside its own crate (see the macro).
-
     #[test]
     fn shuffle_permutes() {
         let mut items: Vec<u32> = (0..100).collect();
@@ -370,8 +330,14 @@ mod tests {
             let mut expected_rng = Kept(state);
             assert_eq!(rng.below(n), expected_rng.below(n));
             state = expected_rng.0;
-            assert_eq!(rng.next_u32(), (reference(&mut state) >> 32) as u32);
-            let unit = (reference(&mut state) >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+            let [_, _, _, _, a, b, c, d] = reference(&mut state).to_le_bytes();
+            assert_eq!(rng.next_u32(), u32::from_le_bytes([a, b, c, d]));
+            let [a, b, c, d, e, f, g, h] = (reference(&mut state) >> 11).to_le_bytes();
+            let hi21 = u32::from_le_bytes([e, f, g, h]);
+            let lo32 = u32::from_le_bytes([a, b, c, d]);
+            // Power-of-two scaling is exact and the sum has at most 53 significant bits.
+            let unit = f64::from(hi21) * (1.0 / 2_097_152.0)
+                + f64::from(lo32) * (1.0 / 9_007_199_254_740_992.0);
             assert_eq!(rng.unit_f64().to_bits(), unit.to_bits());
             assert_eq!(rng.state(), state);
             assert_eq!(mix(seed), reference(&mut seed.wrapping_sub(GAMMA)));
@@ -387,7 +353,7 @@ mod tests {
         });
     }
 
-    /// Simulator and model checker operations consume the same draws as the reference.
+    /// Simulator and model checker draws match the reference stream.
     #[test]
     fn matches_the_kept_copy() {
         blaze_sim::check(Config::DEFAULT, |tape| {

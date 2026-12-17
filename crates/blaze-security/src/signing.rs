@@ -17,7 +17,7 @@ use core::fmt;
 use blaze_ed25519::sha512::Sha512;
 pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
 use bstd::Secret;
-use bstd::secret::{Secret as SecretValue, Zeroize};
+use bstd::secret::{self, Zeroize};
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
@@ -51,11 +51,12 @@ struct Fe([u64; 5]);
 
 #[inline]
 const fn carry_wide(c: [u128; 5]) -> Fe {
-    let c1 = c[1] + (c[0] >> 51);
-    let c2 = c[2] + (c1 >> 51);
-    let c3 = c[3] + (c2 >> 51);
-    let c4 = c[4] + (c3 >> 51);
-    let l0 = (c[0] & MASK51_128) + (c4 >> 51) * 19;
+    let [c0, c1, c2, c3, c4] = c;
+    let c1 = c1 + (c0 >> 51);
+    let c2 = c2 + (c1 >> 51);
+    let c3 = c3 + (c2 >> 51);
+    let c4 = c4 + (c3 >> 51);
+    let l0 = (c0 & MASK51_128) + (c4 >> 51) * 19;
     let l1 = (c1 & MASK51_128) + (l0 >> 51);
     Fe([
         lo64(l0 & MASK51_128),
@@ -82,116 +83,112 @@ impl Fe {
     }
 
     const fn carried(&self) -> Fe {
-        let mut l = self.0;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[0] += (l[4] >> 51) * 19;
-        l[4] &= MASK51;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        Fe(l)
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.0;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l0 += (l4 >> 51) * 19;
+        l4 &= MASK51;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        Fe([l0, l1, l2, l3, l4])
     }
 
     fn to_bytes(&self) -> [u8; 32] {
-        let mut l = self.carried().0;
-        let mut q = (l[0] + 19) >> 51;
-        q = (l[1] + q) >> 51;
-        q = (l[2] + q) >> 51;
-        q = (l[3] + q) >> 51;
-        q = (l[4] + q) >> 51;
-        l[0] += 19 * q;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[4] &= MASK51;
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
+        let mut q = (l0 + 19) >> 51;
+        q = (l1 + q) >> 51;
+        q = (l2 + q) >> 51;
+        q = (l3 + q) >> 51;
+        q = (l4 + q) >> 51;
+        l0 += 19 * q;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l4 &= MASK51;
         let words = [
-            l[0] | (l[1] << 51),
-            (l[1] >> 13) | (l[2] << 38),
-            (l[2] >> 26) | (l[3] << 25),
-            (l[3] >> 39) | (l[4] << 12),
+            l0 | (l1 << 51),
+            (l1 >> 13) | (l2 << 38),
+            (l2 >> 26) | (l3 << 25),
+            (l3 >> 39) | (l4 << 12),
         ];
         scalar_to_32(&words)
     }
 
     const fn add(&self, rhs: &Fe) -> Fe {
-        Fe([
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
-        ])
-        .carried()
+        let [l0, l1, l2, l3, l4] = self.0;
+        let [r0, r1, r2, r3, r4] = rhs.0;
+        Fe([l0 + r0, l1 + r1, l2 + r2, l3 + r3, l4 + r4]).carried()
     }
 
     const fn sub(&self, rhs: &Fe) -> Fe {
         const P4_0: u64 = 4 * ((1u64 << 51) - 19);
         const P4_REST: u64 = 4 * ((1u64 << 51) - 1);
-        let r = rhs.carried().0;
+        let [l0, l1, l2, l3, l4] = self.0;
+        let [r0, r1, r2, r3, r4] = rhs.carried().0;
         Fe([
-            (self.0[0] + P4_0) - r[0],
-            (self.0[1] + P4_REST) - r[1],
-            (self.0[2] + P4_REST) - r[2],
-            (self.0[3] + P4_REST) - r[3],
-            (self.0[4] + P4_REST) - r[4],
+            (l0 + P4_0) - r0,
+            (l1 + P4_REST) - r1,
+            (l2 + P4_REST) - r2,
+            (l3 + P4_REST) - r3,
+            (l4 + P4_REST) - r4,
         ])
         .carried()
     }
 
     const fn mul(&self, rhs: &Fe) -> Fe {
-        let a = self.0;
-        let b = rhs.0;
-        let (b1_19, b2_19, b3_19, b4_19) = (b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
         carry_wide([
-            wide(a[0]) * wide(b[0])
-                + wide(a[4]) * wide(b1_19)
-                + wide(a[3]) * wide(b2_19)
-                + wide(a[2]) * wide(b3_19)
-                + wide(a[1]) * wide(b4_19),
-            wide(a[1]) * wide(b[0])
-                + wide(a[0]) * wide(b[1])
-                + wide(a[4]) * wide(b2_19)
-                + wide(a[3]) * wide(b3_19)
-                + wide(a[2]) * wide(b4_19),
-            wide(a[2]) * wide(b[0])
-                + wide(a[1]) * wide(b[1])
-                + wide(a[0]) * wide(b[2])
-                + wide(a[4]) * wide(b3_19)
-                + wide(a[3]) * wide(b4_19),
-            wide(a[3]) * wide(b[0])
-                + wide(a[2]) * wide(b[1])
-                + wide(a[1]) * wide(b[2])
-                + wide(a[0]) * wide(b[3])
-                + wide(a[4]) * wide(b4_19),
-            wide(a[4]) * wide(b[0])
-                + wide(a[3]) * wide(b[1])
-                + wide(a[2]) * wide(b[2])
-                + wide(a[1]) * wide(b[3])
-                + wide(a[0]) * wide(b[4]),
+            wide(a0) * wide(b0)
+                + wide(a4) * wide(b1_19)
+                + wide(a3) * wide(b2_19)
+                + wide(a2) * wide(b3_19)
+                + wide(a1) * wide(b4_19),
+            wide(a1) * wide(b0)
+                + wide(a0) * wide(b1)
+                + wide(a4) * wide(b2_19)
+                + wide(a3) * wide(b3_19)
+                + wide(a2) * wide(b4_19),
+            wide(a2) * wide(b0)
+                + wide(a1) * wide(b1)
+                + wide(a0) * wide(b2)
+                + wide(a4) * wide(b3_19)
+                + wide(a3) * wide(b4_19),
+            wide(a3) * wide(b0)
+                + wide(a2) * wide(b1)
+                + wide(a1) * wide(b2)
+                + wide(a0) * wide(b3)
+                + wide(a4) * wide(b4_19),
+            wide(a4) * wide(b0)
+                + wide(a3) * wide(b1)
+                + wide(a2) * wide(b2)
+                + wide(a1) * wide(b3)
+                + wide(a0) * wide(b4),
         ])
     }
 
     const fn square(&self) -> Fe {
-        let a = self.0;
-        let (a3_19, a4_19) = (a[3] * 19, a[4] * 19);
-        let (d0, d1, d2) = (a[0] * 2, a[1] * 2, a[2] * 2);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let (a3_19, a4_19) = (a3 * 19, a4 * 19);
+        let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
         carry_wide([
-            wide(a[0]) * wide(a[0]) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
-            wide(a[3]) * wide(a3_19) + wide(d0) * wide(a[1]) + wide(d2) * wide(a4_19),
-            wide(a[1]) * wide(a[1]) + wide(d0) * wide(a[2]) + wide(a[4] * 2) * wide(a3_19),
-            wide(a[4]) * wide(a4_19) + wide(d0) * wide(a[3]) + wide(d1) * wide(a[2]),
-            wide(a[2]) * wide(a[2]) + wide(d0) * wide(a[4]) + wide(d1) * wide(a[3]),
+            wide(a0) * wide(a0) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
+            wide(a3) * wide(a3_19) + wide(d0) * wide(a1) + wide(d2) * wide(a4_19),
+            wide(a1) * wide(a1) + wide(d0) * wide(a2) + wide(a4 * 2) * wide(a3_19),
+            wide(a4) * wide(a4_19) + wide(d0) * wide(a3) + wide(d1) * wide(a2),
+            wide(a2) * wide(a2) + wide(d0) * wide(a4) + wide(d1) * wide(a3),
         ])
     }
 
@@ -222,12 +219,14 @@ impl Fe {
 
     #[inline]
     const fn ct_select(mask: u64, if_zero: &Fe, if_one: &Fe) -> Fe {
+        let [z0, z1, z2, z3, z4] = if_zero.0;
+        let [o0, o1, o2, o3, o4] = if_one.0;
         Fe([
-            (if_zero.0[0] & !mask) | (if_one.0[0] & mask),
-            (if_zero.0[1] & !mask) | (if_one.0[1] & mask),
-            (if_zero.0[2] & !mask) | (if_one.0[2] & mask),
-            (if_zero.0[3] & !mask) | (if_one.0[3] & mask),
-            (if_zero.0[4] & !mask) | (if_one.0[4] & mask),
+            (z0 & !mask) | (o0 & mask),
+            (z1 & !mask) | (o1 & mask),
+            (z2 & !mask) | (o2 & mask),
+            (z3 & !mask) | (o3 & mask),
+            (z4 & !mask) | (o4 & mask),
         ])
     }
 }
@@ -302,7 +301,9 @@ impl ExtPoint {
         let mut z_inv = acc.z.invert();
         let x = acc.x.mul(&z_inv).to_bytes();
         let mut y = acc.y.mul(&z_inv).to_bytes();
-        y[31] |= (x[0] & 1) << 7;
+        let [x0, ..] = x;
+        let [.., y31] = &mut y;
+        *y31 |= (x0 & 1) << 7;
         z_inv.0.zeroize();
         acc.x.0.zeroize();
         acc.y.0.zeroize();
@@ -333,19 +334,21 @@ fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
     for &byte in bytes.iter().rev() {
         for bit in (0..8).rev() {
             let incoming = u64::from((byte >> bit) & 1);
-            rem = [
-                (rem[0] << 1) | incoming,
-                (rem[1] << 1) | (rem[0] >> 63),
-                (rem[2] << 1) | (rem[1] >> 63),
-                (rem[3] << 1) | (rem[2] >> 63),
+            let [r0, r1, r2, r3] = rem;
+            let shifted = [
+                (r0 << 1) | incoming,
+                (r1 << 1) | (r0 >> 63),
+                (r2 << 1) | (r1 >> 63),
+                (r3 << 1) | (r2 >> 63),
             ];
-            let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
+            let ([s0, s1, s2, s3], borrow) = sub_4(&shifted, &SCALAR_L);
+            let [r0, r1, r2, r3] = shifted;
             let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!borrow)));
             rem = [
-                (rem[0] & !mask) | (subbed[0] & mask),
-                (rem[1] & !mask) | (subbed[1] & mask),
-                (rem[2] & !mask) | (subbed[2] & mask),
-                (rem[3] & !mask) | (subbed[3] & mask),
+                (r0 & !mask) | (s0 & mask),
+                (r1 & !mask) | (s1 & mask),
+                (r2 & !mask) | (s2 & mask),
+                (r3 & !mask) | (s3 & mask),
             ];
         }
     }
@@ -354,11 +357,15 @@ fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
 
 #[inline]
 const fn scalar_from_32(b: &[u8; 32]) -> [u64; 4] {
+    let [
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+    ] = *b;
     [
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
-        u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+        u64::from_le_bytes([b16, b17, b18, b19, b20, b21, b22, b23]),
+        u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]),
     ]
 }
 
@@ -373,7 +380,7 @@ fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
 
 fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
     let mut bytes64 = Secret::<64>::zeroed();
-    SecretValue::new([0u64; 8]).expose_mut_with(|wide_sum| {
+    secret::Secret::new([0u64; 8]).expose_mut_with(|wide_sum| {
         for (i, &ki) in k.iter().enumerate() {
             let mut carry = 0u128;
             // Four product limbs and one carry fit in every row of the 8-limb sum.
@@ -411,10 +418,11 @@ pub struct Ed25519SigningKey {
 
 impl fmt::Debug for Ed25519SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [b0, b1, b2, b3, ..] = self.public_key;
         write!(
             f,
             "Ed25519SigningKey(pub={:02x}{:02x}{:02x}{:02x}..)",
-            self.public_key[0], self.public_key[1], self.public_key[2], self.public_key[3]
+            b0, b1, b2, b3
         )
     }
 }
@@ -475,7 +483,7 @@ impl Ed25519SigningKey {
         // The nonce must survive the second message pass, even for multipart input.
         let r_limbs = {
             let r_digest = Secret::new(h1.finalize_and_clear());
-            SecretValue::new(r_digest.expose_with(reduce_512_mod_l))
+            secret::Secret::new(r_digest.expose_with(reduce_512_mod_l))
         };
         let r_point = {
             let r_bytes_scalar = Secret::new(r_limbs.expose_with(scalar_to_32));
@@ -489,7 +497,7 @@ impl Ed25519SigningKey {
             h2.update(part);
         }
         let k_limbs = reduce_512_mod_l(&h2.finalize());
-        let a_limbs = SecretValue::new(self.clamped_scalar.expose_with(scalar_from_32));
+        let a_limbs = secret::Secret::new(self.clamped_scalar.expose_with(scalar_from_32));
         let s_bytes = r_limbs.expose_with(|r| {
             a_limbs.expose_with(|a| mul_add_mod_l(r, &k_limbs, a))
         });

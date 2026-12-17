@@ -275,7 +275,7 @@ impl fmt::Debug for VerifiedArtifact<'_> {
 
 impl<'a> VerifiedArtifact<'a> {
     pub fn item(&self) -> &str {
-        self.item.0.as_str()
+        self.item.as_str()
     }
 
     pub fn kind(&self) -> CertKind {
@@ -489,12 +489,12 @@ fn trim_for_sealing<'a>(cnf: &str, raw_lrat: &str) -> (Guarded<'a, String>, Lrat
 using alloc: Alloc<'a>
 {
     let mut trimmed = guard(String::with_capacity(raw_lrat.len()), alloc);
-    let stats = match trim_lrat_for_cnf(cnf, raw_lrat, |ch| trimmed.0.push(ch)) {
+    let stats = match trim_lrat_for_cnf(cnf, raw_lrat, |ch| trimmed.get_mut().push(ch)) {
         Ok(stats) => stats,
         Err(_) => {
             // Preserve malformed input for the independent verifier, never a partial trim.
-            trimmed.0.truncate(0);
-            trimmed.0.push_str(raw_lrat);
+            trimmed.get_mut().truncate(0);
+            trimmed.get_mut().push_str(raw_lrat);
             LratTrimStats::default()
         }
     };
@@ -508,8 +508,8 @@ using alloc: Alloc<'a>
     let lrat = trimmed.as_str();
     let header_a = format_scratch(alloc, format_args!("cnf_len:{}\n", cnf.len()));
     let header_b = format_scratch(alloc, format_args!("lrat_len:{}\n", lrat.len()));
-    let header_a = header_a.0.as_str();
-    let header_b = header_b.0.as_str();
+    let header_a = header_a.as_str();
+    let header_b = header_b.as_str();
     (join_wire(&[header_a, cnf, "\n", header_b, lrat, "\n"]), stats)
 }
 
@@ -521,7 +521,7 @@ fn join_wire<'a>(parts: &[&str]) -> Guarded<'a, String> using alloc: Alloc<'a> {
     };
     let mut out = guard(String::with_capacity(len), alloc);
     for &part in parts {
-        out.0.push_str(part);
+        out.get_mut().push_str(part);
     }
     out
 }
@@ -654,7 +654,7 @@ pub fn seal_k_induction_lrat<'a>(
     with alloc = alloc {
         let mut bases = guard(Vec::with_capacity(base_proofs.len().min(blaze_int::idx(K_INDUCTION_MAX_K))), alloc);
         for &(depth, cnf, lrat) in base_proofs {
-            bases.0.push(KInductionBaseProof {
+            bases.get_mut().push(KInductionBaseProof {
                 depth,
                 cnf: Guarded::from_str(cnf),
                 lrat: trim_for_sealing(cnf, lrat).0,
@@ -664,7 +664,7 @@ pub fn seal_k_induction_lrat<'a>(
         let spec_blake3 = blake3_bytes(spec_bytes);
         let impl_blake3 = blake3_bytes(impl_bytes);
         let cert_blake3 = compute_k_induction_cert_blake3(
-            k, bases.0.as_slice(), step_cnf, step_lrat.as_str(),
+            k, bases.as_slice(), step_cnf, step_lrat.as_str(),
         );
         let envelope_blake3 = compute_k_induction_envelope_blake3(
             K_INDUCTION_FORMAT_VERSION, item, effects, k, &spec_blake3, &impl_blake3, &cert_blake3,
@@ -783,7 +783,7 @@ pub fn serialize_k_induction_envelope<'a>(
     );
     for base in env.base_proofs.as_slice() {
         crate::guarded::format_into(
-            &mut out.0,
+            out.get_mut(),
             format_args!(
                 "base_depth: {}\nbase_cnf_len: {}\n{}\nbase_lrat_len: {}\n{}\n",
                 base.depth,
@@ -795,7 +795,7 @@ pub fn serialize_k_induction_envelope<'a>(
         );
     }
     crate::guarded::format_into(
-        &mut out.0,
+        out.get_mut(),
         format_args!(
             "step_cnf_len: {}\n{}\nstep_lrat_len: {}\n{}\n{KIND_END}\n",
             env.step_cnf.len(),
@@ -858,7 +858,7 @@ pub fn parse_k_induction_envelope<'a>(
         let (depth, tail) = take_number::<u32>(rest, "base_depth: ")?;
         let (cnf, tail) = take_len_block(tail, "base_cnf_len: ", "base CNF")?;
         let (lrat, tail) = take_len_block(tail, "base_lrat_len: ", "base LRAT")?;
-        base_proofs.0.push(KInductionBaseProof {
+        base_proofs.get_mut().push(KInductionBaseProof {
             depth,
             cnf: Guarded::from_str(cnf),
             lrat: Guarded::from_str(lrat),
@@ -909,10 +909,10 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'_>) -> Guarded<'a, String> usin
     let pa_hdr = format_scratch(alloc, format_args!("payload_a_len: {}\n", env.payload_a.len()));
     let pb_hdr = format_scratch(alloc, format_args!("payload_b_len: {}\n", env.payload_b.len()));
     let parts = [
-        header.0.as_str(),
-        item_hdr.0.as_str(), env.item.as_str(), "\n",
-        pa_hdr.0.as_str(), env.payload_a.as_str(), "\n",
-        pb_hdr.0.as_str(), env.payload_b.as_str(), "\n",
+        header.as_str(),
+        item_hdr.as_str(), env.item.as_str(), "\n",
+        pa_hdr.as_str(), env.payload_a.as_str(), "\n",
+        pb_hdr.as_str(), env.payload_b.as_str(), "\n",
         WIRE_END, "\n",
     ];
     join_wire(&parts)
@@ -1340,9 +1340,9 @@ mod tests {
         assert_eq!(needle.len(), replacement.len());
         let pos = wire.find(needle).expect("needle must exist in wire");
         let mut out = guard(String::with_capacity(wire.len()), alloc);
-        out.0.push_str(&wire[..pos]);
-        out.0.push_str(replacement);
-        out.0.push_str(&wire[pos + needle.len()..]);
+        out.get_mut().push_str(&wire[..pos]);
+        out.get_mut().push_str(replacement);
+        out.get_mut().push_str(&wire[pos + needle.len()..]);
         out
     }
 
@@ -1440,7 +1440,7 @@ mod tests {
             flip_one_wire_byte(wire.as_str(), "-1 0\n", "-2 0\n")
         };
         let payload_err = verify_pcc_wire(
-            tampered_payload.0.as_str(),
+            tampered_payload.as_str(),
             &EffectManifest::pure_total(),
             alloc,
         );
@@ -1451,17 +1451,17 @@ mod tests {
         let alt_ch = if first_ch == b'0' { '1' } else { '0' };
         let (env_line, flipped_hex) = with alloc = alloc {
             let mut env_line = Guarded::from_str("envelope_blake3: ");
-            env_line.0.push_str(expected_hex);
+            env_line.get_mut().push_str(expected_hex);
             let mut flipped_hex = Guarded::from_str("envelope_blake3: ");
-            flipped_hex.0.push(alt_ch);
-            flipped_hex.0.push_str(&expected_hex[1..]);
+            flipped_hex.get_mut().push(alt_ch);
+            flipped_hex.get_mut().push_str(&expected_hex[1..]);
             (env_line, flipped_hex)
         };
         let tampered_digest = with alloc = alloc {
-            flip_one_wire_byte(wire.as_str(), env_line.0.as_str(), flipped_hex.0.as_str())
+            flip_one_wire_byte(wire.as_str(), env_line.as_str(), flipped_hex.as_str())
         };
         let digest_err = verify_pcc_wire(
-            tampered_digest.0.as_str(),
+            tampered_digest.as_str(),
             &EffectManifest::pure_total(),
             alloc,
         );

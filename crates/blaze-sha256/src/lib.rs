@@ -24,10 +24,10 @@
     any(
         miri,
         not(any(
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
             all(
                 target_arch = "x86_64", target_feature = "sse2",
-                any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
             )
         ))
     ),
@@ -40,12 +40,12 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![blaze::trust(
     unsafe,
-    reason = "the processor's SHA-256 instructions (ARMv8 SHA-256, x86-64 SHA-NI) are `unsafe` intrinsics: each compression runs only where the build enables the feature for every CPU it runs on (or, in the tests, after std detected it), over loads and stores of whole 16-byte blocks in bounds"
+    reason = "the processor's SHA-256 instructions (ARMv8 SHA-256, x86-64 SHA-NI) are `unsafe` intrinsics: each compression runs only where the build enables the feature for every CPU it runs on, over loads and stores of whole 16-byte blocks in bounds"
 )]
 
-// The tests' growable buffers, `format!`, run-time feature detection and counting allocator.
+// The tests use growable buffers.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 /// Whether the build enables the ARMv8 SHA-256 instructions for every CPU it runs on.
 const AARCH64_SHA2: bool = cfg!(all(
@@ -189,10 +189,10 @@ impl Sha256 {
     all(
         not(miri),
         any(
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
             all(
                 target_arch = "x86_64", target_feature = "sse2",
-                any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
             )
         )
     ),
@@ -204,7 +204,7 @@ fn compress(state: &mut [u32; 8], blocks: &[u8]) {
     }
     #[cfg(all(
         not(miri), target_arch = "aarch64", target_endian = "little",
-        target_feature = "neon", any(test, target_feature = "sha2")
+        target_feature = "neon", target_feature = "sha2"
     ))]
     if AARCH64_SHA2 {
         // SAFETY: AARCH64_SHA2 requires both NEON and SHA-256 across the target.
@@ -212,7 +212,7 @@ fn compress(state: &mut [u32; 8], blocks: &[u8]) {
     }
     #[cfg(all(
         not(miri), target_arch = "x86_64", target_feature = "sse2",
-        any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+        target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
     ))]
     if X86_SHA_NI {
         // SAFETY: X86_SHA_NI requires SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
@@ -262,10 +262,10 @@ fn portable(state: &mut [u32; 8], blocks: &[u8]) {
 #[cfg(all(
     not(miri),
     any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
         all(
             target_arch = "x86_64", target_feature = "sse2",
-            any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+            target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
         )
     )
 ))]
@@ -278,12 +278,10 @@ fn block_lanes(block: &[u8]) -> Option<[&[u8; 16]; 4]> {
     Some([a, b, c, d])
 }
 
-// Built where the build enables the instructions, and in the tests, which run it where std
-// detects them.
 // The schedule reverses bytes in each little-endian word before the SHA rounds.
 #[cfg(all(
     not(miri), target_arch = "aarch64", target_endian = "little",
-    target_feature = "neon", any(test, target_feature = "sha2")
+    target_feature = "neon", target_feature = "sha2"
 ))]
 #[expect(unsafe_code, reason = "NEON loads and stores use exact slice widths on a SHA-256 capable CPU")]
 mod aarch64 {
@@ -391,13 +389,11 @@ mod aarch64 {
     }
 }
 
-// Built where the build enables the instructions, and in the tests, which run it where std
-// detects them.
 #[cfg(all(
     not(miri),
     target_arch = "x86_64",
     target_feature = "sse2",
-    any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+    target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
 ))]
 #[expect(unsafe_code, reason = "SSE2 loads and stores use exact slice widths on a SHA-NI capable CPU")]
 mod x86 {
@@ -408,15 +404,6 @@ mod x86 {
     };
 
     use super::K;
-
-    /// Detect the SHA-NI backend's features for direct calls in tests. SSE2 is required at build time.
-    #[cfg(test)]
-    pub(super) fn detected() -> bool {
-        std::arch::is_x86_feature_detected!("sha")
-            && std::arch::is_x86_feature_detected!("sse3")
-            && std::arch::is_x86_feature_detected!("ssse3")
-            && std::arch::is_x86_feature_detected!("sse4.1")
-    }
 
     #[inline(always)]
     fn load(bytes: &[u8; 16]) -> __m128i {

@@ -188,8 +188,8 @@ pub fn prove_world_machine<'a>(
         total_steps = total_steps.saturating_add(steps);
         total_fuel = total_fuel.saturating_add(fuel_used);
 
-        let thm_str = format_scratch(alloc, format_args!("Blaze.World.{}.{}", base_ident.0.as_str(), label));
-        let thm_name = env.intern_name(thm_str.0.as_str());
+        let thm_str = format_scratch(alloc, format_args!("Blaze.World.{}.{}", base_ident.as_str(), label));
+        let thm_name = env.intern_name(thm_str.as_str());
 
         if let Err(e) = env.check_decl(Decl::Def {
             name: thm_name,
@@ -203,7 +203,7 @@ pub fn prove_world_machine<'a>(
                     alloc,
                     format_args!(
                         "kernel rejected world obligation `{}`: {e}",
-                        thm_str.0.as_str()
+                        thm_str.as_str()
                     ),
                 ),
             };
@@ -214,7 +214,7 @@ pub fn prove_world_machine<'a>(
                     alloc,
                     format_args!(
                         "axiom audit rejected world obligation `{}`: {e}",
-                        thm_str.0.as_str()
+                        thm_str.as_str()
                     ),
                 ),
             };
@@ -228,9 +228,9 @@ pub fn prove_world_machine<'a>(
     //    single all-runs theorem and audit/export/round-trip it!
     let all_runs_str = format_scratch(
         alloc,
-        format_args!("Blaze.World.{}.invariant_all_runs", base_ident.0.as_str()),
+        format_args!("Blaze.World.{}.invariant_all_runs", base_ident.as_str()),
     );
-    let all_runs_name = env.intern_name(all_runs_str.0.as_str());
+    let all_runs_name = env.intern_name(all_runs_str.as_str());
 
     let (all_runs_ty, all_runs_proof) = match compose_all_runs_theorem(
         &mut env,

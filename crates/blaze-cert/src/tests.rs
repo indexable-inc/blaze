@@ -8,15 +8,14 @@
 //! the order the fixture's rows name them (each `=> yes` as well, so the solver agrees on every
 //! step).
 
-use std::collections::HashMap;
-use std::println;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
 use blaze_solve::assembly::{Clause, EnvId, Goal};
-use blaze_solve::eval::{Answer, Solver, Stats};
+use blaze_solve::eval::{Answer, Solver};
 use blaze_solve::facts::{Read, Stopping};
 use blaze_solve::term::{Def, Pred, Ty, TyKind, TypingMode, UintTy};
 use blaze_solve::testing::parse::{CaseA, CheckA, DeclA, parse_file};
@@ -41,7 +40,7 @@ pub(crate) struct Fx<E = NoDerivation> {
     pub(crate) world: World,
     pub(crate) case: CaseA,
     pub(crate) tys: TestTys,
-    vars: HashMap<String, Ty>,
+    vars: BTreeMap<String, Ty>,
     pub(crate) solver: Solver<'static, E>,
     pub(crate) env: EnvId,
 }
@@ -60,18 +59,18 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
     let alloc = alloc();
     let world = with alloc = alloc {
         let mut decls = guard(CapVec::<(u32, &DeclA)>::new(), alloc);
-        decls.0.extend_from_iter(prelude.decls.iter().map(|(l, d)| (*l, d)));
-        decls.0.extend_from_iter(f.decls.iter().map(|(l, d)| (*l, d)));
-        decls.0.extend_from_iter(case.decls.iter().map(|(l, d)| (*l, d)));
+        decls.get_mut().extend_from_iter(prelude.decls.iter().map(|(l, d)| (*l, d)));
+        decls.get_mut().extend_from_iter(f.decls.iter().map(|(l, d)| (*l, d)));
+        decls.get_mut().extend_from_iter(case.decls.iter().map(|(l, d)| (*l, d)));
         // Last, so every declaration before keeps its place.
-        decls.0.extend_from_iter(x.decls.iter().map(|(l, d)| (*l, d)));
-        World::build(decls.0.as_slice()).unwrap_or_else(|e| panic!("the world: {e}"))
+        decls.get_mut().extend_from_iter(x.decls.iter().map(|(l, d)| (*l, d)));
+        World::build(decls.as_slice()).unwrap_or_else(|e| panic!("the world: {e}"))
     };
     let mut tys = TestTys::new();
-    let mut vars = HashMap::new();
+    let mut vars = Default::default();
     let mut solver = Solver::with_emit_in(alloc, emit);
     let sc = Scope { params: &case.params, bound: &[] };
-    let mut cl: StdVec<Clause> = StdVec::new();
+    let mut cl: Vec<Clause> = Vec::new();
     {
         let mut a = Arena { tys: &mut tys, vars: &mut vars };
         for p in &case.env {
@@ -79,12 +78,12 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
         }
         with alloc = alloc {
             let sized = guard(CapVec::from_elem(false, case.params.len()), alloc);
-            world.names.case_sized(&mut a, case.line, sized.0.as_slice(), &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
+            world.names.case_sized(&mut a, case.line, sized.as_slice(), &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
         }
     }
     let mut reads = blaze_own::Vec::new_in(alloc);
     let env = solver.env(&mut tys, &world, &cl, &mut reads).unwrap_or_else(|s| panic!("the env: {s:?}"));
-    Fx { world, case: case.clone(), tys, vars, solver, env }
+    Fx { world, case: case.clone(), tys, vars: vars.into_iter().collect(), solver, env }
 }
 
 impl<E: Emit> Fx<E> {
@@ -93,9 +92,12 @@ impl<E: Emit> Fx<E> {
         let g = &self.case.goals[i];
         let CheckA::Goal(p) = &g.check else { panic!("line {}: not a goal", g.line) };
         let sc = Scope { params: &self.case.params, bound: &[] };
-        let mut cl: StdVec<Clause> = StdVec::new();
-        let mut a = Arena { tys: &mut self.tys, vars: &mut self.vars };
+        let mut cl: Vec<Clause> = Vec::new();
+        // Arena fixes its own map type. Move the bindings across that boundary without cloning keys.
+        let mut vars = core::mem::take(&mut self.vars).into_iter().collect();
+        let mut a = Arena { tys: &mut self.tys, vars: &mut vars };
         self.world.names.pred(&mut a, sc, g.line, p, &mut cl).unwrap_or_else(|e| panic!("line {}: {e}", g.line));
+        self.vars = vars.into_iter().collect();
         let [c] = cl.as_slice() else { panic!("line {}: a goal is one predicate", g.line) };
         assert_eq!(c.bound, 0, "line {}: the fixtures' goals are not higher-ranked", g.line);
         c.pred
@@ -172,18 +174,18 @@ pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u
         let id = match row {
             Row::By(by, nested) => with alloc = alloc {
                 let mut children = guard(CapVec::with_capacity(nested.len()), alloc);
-                children.0.extend_from_iter(nested.iter().copied().map(StepId));
+                children.get_mut().extend_from_iter(nested.iter().copied().map(StepId));
                 let mut args = guard(CapVec::with_capacity(by.args.len()), alloc);
-                args.0.extend_from_iter(by.args.iter().map(|&u| fx.uint(u)));
+                args.get_mut().extend_from_iter(by.args.iter().map(|&u| fx.uint(u)));
                 let by = match by.kind {
-                    K::Impl(l) => By::Impl { impl_: imp(l), args: args.0.as_slice() },
-                    K::Normalize(l) => By::Normalize { impl_: imp(l), args: args.0.as_slice() },
+                    K::Impl(l) => By::Impl { impl_: imp(l), args: args.as_slice() },
+                    K::Normalize(l) => By::Normalize { impl_: imp(l), args: args.as_slice() },
                     K::Env(c) => By::Env { clause: c },
                     K::Builtin(r) => By::Builtin(r),
                     K::Auto => By::Auto,
                     K::Object(i) => By::Object { bound: i },
                 };
-                b.push(&fx.tys, goal, by, children.0.as_slice())
+                b.push(&fx.tys, goal, by, children.as_slice())
             },
             Row::Back => b.back_edge(&fx.tys, goal),
         };
@@ -194,7 +196,7 @@ pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u
     }
     let mut out = guard(CapVec::new(), alloc);
     with alloc = alloc {
-        b.finish(&mut out.0).unwrap_or_else(|e| panic!("{e}"));
+        b.finish(out.get_mut()).unwrap_or_else(|e| panic!("{e}"));
     }
     out
 }
@@ -257,7 +259,7 @@ fn chain_checks_and_costs_a_line() {
     let mut fx = fixture(CHAIN, "");
     fx.all_yes();
     let mut solver = Solver::new_in(alloc());
-    // The root alone in a fresh solver, for the cost line.
+    // The root alone in a fresh solver, to confirm the solver agrees.
     let mut reads = blaze_own::Vec::new_in(alloc());
     let env = solver.env(&mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env), &mut reads).unwrap_or_else(|s| panic!("{s:?}"));
     let root = fx.goal(0);
@@ -265,22 +267,10 @@ fn chain_checks_and_costs_a_line() {
         .evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, Goal { env, pred: root, bound: 0 })
         .unwrap_or_else(|s| panic!("{s:?}"));
     assert_eq!(a, Answer::Yes);
-    let st: Stats = solver.stats();
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0, 2]), &[]);
-    let cost = fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let cost = fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(cost.rows, 4);
     assert_eq!(cost.headers, 3, "one header per impl step");
-    println!(
-        "blaze-cert cost, W<u32>: A three deep: check rows={} headers={} nodes_compared={} words_decoded={} bytes={} | solver frames={} candidates={} impl_candidates={}",
-        cost.rows,
-        cost.headers,
-        cost.nodes_compared,
-        cost.words_decoded,
-        b.0.len(),
-        st.frames,
-        st.candidates,
-        st.impl_candidates
-    );
 }
 
 #[test]
@@ -290,14 +280,14 @@ fn chain_bytes_are_deterministic() {
     // A second arena whose handles differ: a term made first shifts every later one.
     fx2.uint(UintTy::U128);
     let rows = chain_rows(&[UintTy::U32], &[0, 2]);
-    assert_eq!(bytes(&mut fx1, &rows, &[]).0, bytes(&mut fx2, &rows, &[]).0);
+    assert_eq!(bytes(&mut fx1, &rows, &[]).as_slice(), bytes(&mut fx2, &rows, &[]).as_slice());
 }
 
 #[test]
 fn control_wrong_impl_argument() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U8], &[0, 2]), &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(3), impl_: imp("ia") }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::HeaderMismatch { step: StepId(3), impl_: imp("ia") }));
 }
 
 #[test]
@@ -305,25 +295,25 @@ fn control_nested_for_wrong_clause() {
     let mut fx = fixture(CHAIN, "");
     // `T: Sized` comes first in `ia`'s clauses; row 2 proves `u32: B`.
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[2, 0]), &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(3), clause: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedMismatch { step: StepId(3), clause: 0 }));
 }
 
 #[test]
 fn control_missing_nested_step() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0]), &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(3), want: 2, have: 1 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedCount { step: StepId(3), want: 2, have: 1 }));
 }
 
 #[test]
 fn truncated_and_flipped_bytes_never_panic() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0, 2]), &[]);
-    for n in 0..b.0.len() {
-        assert!(View::read(&b.0[..n]).is_err(), "a prefix of {n} of {} bytes read as a derivation", b.0.len());
+    for n in 0..b.len() {
+        assert!(View::read(&b.as_slice()[..n]).is_err(), "a prefix of {n} of {} bytes read as a derivation", b.len());
     }
     assert!(matches!(View::read(&[]), Err(FormatError::Short { have: 0 })));
-    let view = View::read(&b.0).expect("valid chain");
+    let view = View::read(b.as_slice()).expect("valid chain");
     for id in [StepId(view.rows()), StepId(u32::MAX)] {
         assert_eq!(view.goal(id).len(), 0);
         assert_eq!(view.nested_len(id), 0);
@@ -334,9 +324,9 @@ fn truncated_and_flipped_bytes_never_panic() {
     // reserved bit of a def key it then finds missing) a check result; never a panic.
     let mut m = b;
     let mut refusals = 0usize;
-    for i in 0..m.0.len() {
-        m.0[i] ^= 0xff;
-        if let Ok(view) = View::read(&m.0) {
+    for i in 0..m.len() {
+        m.get_mut()[i] ^= 0xff;
+        if let Ok(view) = View::read(m.as_slice()) {
             let mut tys = TestTys::new();
             let mut checker = Checker::new_in(alloc());
             match checker.check(view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)) {
@@ -344,7 +334,7 @@ fn truncated_and_flipped_bytes_never_panic() {
                 Err(_) => refusals += 1,
             }
         }
-        m.0[i] ^= 0xff;
+        m.get_mut()[i] ^= 0xff;
     }
     assert!(refusals > 0, "no structurally valid mutation was refused");
 }
@@ -363,7 +353,7 @@ fn env_clause_checks() {
     fx.all_yes();
     let i = fx.env_index("Foo");
     let b = bytes(&mut fx, &[(0, by(K::Env(i), &[], &[]))], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -371,7 +361,7 @@ fn control_env_clause_not_the_goal() {
     let mut fx = fixture(ENV, "");
     let i = fx.env_index("Sized");
     let b = bytes(&mut fx, &[(0, by(K::Env(i), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::EnvMismatch { step: StepId(0), index: i }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::EnvMismatch { step: StepId(0), index: i }));
 }
 
 #[test]
@@ -413,7 +403,7 @@ goal (?F,): Callable => yes
         let f = fx.tys.mk_fn_ptr(args, h, slots).expect("goal pointer");
         fx.vars.insert(String::from("F"), f);
         let bytes = bytes(&mut fx, &[(0, by(K::Env(0), &[], &[]))], &[]);
-        let view = View::read(&bytes.0).expect("pointer derivation");
+        let view = View::read(bytes.as_slice()).expect("pointer derivation");
         let mut checker = Checker::new_in(alloc());
         let result = checker.check(view, &mut fx.tys, &fx.world, &env).map(|_| ());
         let expected = if matches { Ok(()) } else { Err(CheckError::EnvMismatch { step: StepId(0), index: 0 }) };
@@ -497,9 +487,9 @@ goal ?F: Sized => yes
         fx.vars.insert(String::from("F"), f);
         let b = bytes(&mut fx, &[(0, by(SIZED, &[], &[]))], &[]);
         if valid {
-            fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+            fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
         } else {
-            assert!(matches!(fx.check(&b.0), Err(CheckError::Solve { step: StepId(0), error: SolveError::Malformed(..) })));
+            assert!(matches!(fx.check(b.as_slice()), Err(CheckError::Solve { step: StepId(0), error: SolveError::Malformed(..) })));
         }
     }
 }
@@ -519,7 +509,7 @@ goal Box<Node>: Send => yes
     // 0 the back-edge to 2, 1 `Box<Node>: Send` by its field, 2 `Node: Send` by its field.
     let rows = [(0, Row::Back), (1, by(K::Auto, &[], &[0])), (0, by(K::Auto, &[], &[1]))];
     let b = bytes(&mut fx, &rows, &[(0, 2)]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -553,9 +543,9 @@ goal &'static Local: Sync => yes
         assert_eq!(fx.solve(goal), answer);
         let b = bytes(&mut fx, &[child, (goal, by(K::Auto, &[], &[0]))], &[]);
         if answer == Answer::Yes {
-            fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+            fx.check(b.as_slice()).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
         } else {
-            assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
+            assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
         }
     }
 }
@@ -575,7 +565,7 @@ goal *mut u8: Sync => no
     for goal in [1, 3] {
         assert_eq!(fx.solve(goal), Answer::No);
         let b = bytes(&mut fx, &[(goal - 1, by(K::Auto, &[], &[])), (goal, by(K::Auto, &[], &[0]))], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(1) }));
     }
 }
 
@@ -601,18 +591,18 @@ goal PhantomData<u8>: Unpin => yes
     let parent = by(K::Auto, &[], &[0]);
     for goal in 1..=4 {
         let b = bytes(&mut fx, &[(goal, leaf)], &[]);
-        fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+        fx.check(b.as_slice()).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
         let b = bytes(&mut fx, &[(0, leaf), (goal, parent)], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(1), want: 0, have: 1 }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedCount { step: StepId(1), want: 0, have: 1 }));
     }
     let b = bytes(&mut fx, &[(5, leaf), (6, parent)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(0) }));
     let b = bytes(&mut fx, &[(6, leaf)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
     let b = bytes(&mut fx, &[(0, leaf), (6, parent)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
     let b = bytes(&mut fx, &[(0, leaf), (7, parent)], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -630,10 +620,10 @@ goal u8: Send => yes
     let leaf = by(K::Auto, &[], &[]);
     for goal in [0, 1] {
         let b = bytes(&mut fx, &[(goal, leaf)], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(0) }));
     }
     let b = bytes(&mut fx, &[(3, leaf), (2, by(K::Auto, &[], &[0]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(1) }));
 }
 
 #[test]
@@ -659,16 +649,16 @@ goal opaque#Named: Send => yes
     // Even true goals need their explicit impl (Cell) or declared bound (Named).
     for goal in [1, 2, 5] {
         let b = bytes(&mut fx, &[(0, leaf), (goal, by(K::Auto, &[], &[0]))], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(1) }));
     }
     assert_eq!(fx.solve(3), Answer::No);
     let b = bytes(&mut fx, &[(3, leaf)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NotAuto { step: StepId(0) }));
     assert_eq!(fx.solve(4), Answer::Yes);
     let b = bytes(&mut fx, &[(4, leaf)], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let b = bytes(&mut fx, &[(4, by(K::Impl("scoped"), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("scoped") }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("scoped") }));
 }
 
 // Override facts the fixture language cannot express.
@@ -728,13 +718,13 @@ goal &'static Fixed: Send => yes
     let mut checker = Checker::new_in(alloc());
     let leaf = by(K::Auto, &[], &[]);
     let b = bytes(&mut fx, &[(0, leaf)], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
-    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
     assert!(matches!(result, Err(CheckError::NotAuto { step: StepId(0) })));
     // Fixed stays Send. Its shared reference cannot reuse that proof when Sync is unknown.
     let b = bytes(&mut fx, &[(1, leaf), (2, by(K::Auto, &[], &[0]))], &[]);
-    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
     assert!(matches!(result, Err(CheckError::NotAuto { step: StepId(1) })));
 }
@@ -752,7 +742,7 @@ goal u32: Ind => no
     );
     let rows = [(0, Row::Back), (0, by(K::Impl("loop"), &[], &[0]))];
     let b = bytes(&mut fx, &rows, &[(0, 1)]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::InductiveCycle { step: StepId(0) }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::InductiveCycle { step: StepId(0) }));
 }
 
 #[test]
@@ -771,7 +761,7 @@ goal u32: Sized => yes
     fx.all_yes();
     let rows = [(1, by(SIZED, &[], &[])), (0, by(K::Normalize("ig"), &[UintTy::U32], &[0]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -786,7 +776,7 @@ goal <u32 as Get>::Out == u32 => no
         "",
     );
     let b = bytes(&mut fx, &[(0, by(K::Normalize("ig"), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("ig") }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("ig") }));
 }
 
 #[test]
@@ -806,8 +796,8 @@ goal u32: Sized => yes
     for (goal, rule) in [(0, K::Normalize("ranked")), (1, K::Impl("ranked"))] {
         let rows = [(2, by(SIZED, &[], &[])), (goal, by(rule, &[UintTy::U32], &[0]))];
         let b = bytes(&mut fx, &rows, &[]);
-        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
-        let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
+        let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
         let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
         assert!(matches!(result, Err(CheckError::HigherRanked { step: StepId(1) })));
     }
@@ -838,7 +828,7 @@ goal closure#0<fn, fn((u8,)) -> u8, ()>: Clone => yes
     let rule = Builtin::CopyClone;
     let rows = [(1, by(K::Impl("wc"), &[], &[])), (0, by(K::Builtin(rule), &[], &[0]))];
     let b = bytes(&mut fx, &rows, &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::Builtin { step: StepId(1), rule }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::Builtin { step: StepId(1), rule }));
 }
 
 #[test]
@@ -857,7 +847,7 @@ goal K: Clone => yes
     fx.all_yes();
     let rows = [(1, by(K::Impl("kc"), &[], &[])), (0, by(K::Builtin(Builtin::CopyClone), &[], &[0, 0]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 
     // Sized through a tuple's last element and a struct's last field.
     let mut fx = fixture(
@@ -873,7 +863,7 @@ goal u32: Sized => yes
     fx.all_yes();
     let rows = [(2, by(SIZED, &[], &[])), (1, by(SIZED, &[], &[0])), (0, by(SIZED, &[], &[1]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -896,13 +886,13 @@ goal dyn Debug: Debug => yes
         .unwrap_or_else(|| panic!("no + Send"));
     let b = bytes(&mut fx, &[(0, by(K::Object(send), &[], &[]))], &[]);
     // Query, both existential headers, and principal expansion even for Send.
-    assert_eq!(fx.check(&b.0).expect("auto bound").headers, 4);
+    assert_eq!(fx.check(b.as_slice()).expect("auto bound").headers, 4);
     let b = bytes(&mut fx, &[(1, by(K::Object(0), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b.0).expect("principal").headers, 3);
+    assert_eq!(fx.check(b.as_slice()).expect("principal").headers, 3);
     // The principal is not the auto trait's bound.
     if send != 0 {
         let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[]))], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
     }
 }
 
@@ -956,7 +946,7 @@ goal <?X as Iterator>::Item == u32 => no
             } else {
                 Ok(())
             };
-            assert_eq!(fx.check(&b.0).map(|_| ()), expected, "goal {goal}, bindings {bindings:?}");
+            assert_eq!(fx.check(b.as_slice()).map(|_| ()), expected, "goal {goal}, bindings {bindings:?}");
         }
     }
     // The fixture parser trims projection arguments to the declared type arity.
@@ -967,13 +957,13 @@ goal <?X as Iterator>::Item == u32 => no
     for (goal, witness) in [(5, 1), (6, 2)] {
         assert_eq!(fx.solve(goal), Answer::Yes);
         let b = bytes(&mut fx, &[sized, (witness, parent), (goal, project)], &[]);
-        fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+        fx.check(b.as_slice()).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
     }
     assert_eq!(fx.solve(7), Answer::No);
     let b = bytes(&mut fx, &[sized, (1, parent), (7, project)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(2) }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectProjections { step: StepId(2) }));
     let b = bytes(&mut fx, &[(5, by(K::Object(1), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
 }
 
 #[test]
@@ -1000,15 +990,15 @@ goal <dyn Iterator<Item = u8, Item = u32> as Iterator>::Item == u8 => maybe
     for goal in 0..4 {
         assert_eq!(fx.solve(goal), if goal < 2 { Answer::Yes } else { Answer::No });
         let b = bytes(&mut fx, &[(goal, principal)], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }), "goal {goal}");
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }), "goal {goal}");
     }
     assert_eq!(fx.solve(4), Answer::Yes);
     let b = bytes(&mut fx, &[(4, principal)], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     for (goal, rule) in [(5, principal), (6, by(K::Object(1), &[], &[]))] {
         assert_eq!(fx.solve(goal), Answer::Maybe(Certainty::Ambiguous));
         let b = bytes(&mut fx, &[(goal, rule)], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(0) }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectProjections { step: StepId(0) }));
     }
 }
 
@@ -1042,7 +1032,7 @@ goal <dyn Loose<Item = &'static u8, Item = &'static u8> as Loose>::Item == &u8 =
         assert_eq!(fx.solve(goal + 1), answer, "projection {}", goal + 1);
         let b = bytes(&mut fx, &[(goal, parent), (goal + 1, project)], &[]);
         let expected = if equivalent { Ok(()) } else { Err(CheckError::ObjectProjections { step: StepId(1) }) };
-        assert_eq!(fx.check(&b.0).map(|_| ()), expected, "projection {}", goal + 1);
+        assert_eq!(fx.check(b.as_slice()).map(|_| ()), expected, "projection {}", goal + 1);
     }
 }
 
@@ -1071,9 +1061,9 @@ goal dyn Paths<&'static u8, &'static u8, &'static u8>: Needs<&u8> => yes
         let plain = by(K::Object(0), &[], &[]);
         let needs = by(K::Object(0), &[], &[0]);
         let b = bytes(&mut fx, &[(0, plain), (1, needs)], &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }), "{paths}");
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }), "{paths}");
         let b = bytes(&mut fx, &[(2, plain), (3, needs)], &[]);
-        fx.check(&b.0).unwrap_or_else(|e| panic!("{paths}: {e}"));
+        fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{paths}: {e}"));
     }
 }
 
@@ -1094,9 +1084,9 @@ goal dyn Paths<&'static u8, &'a u8>: Needs<&u8> => yes
     // either path, but the certificate would have to pick a lifetime for Plain.
     fx.all_yes();
     let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[]))], &[]);
-    fx.check(&b.0).expect("equivalent paths");
+    fx.check(b.as_slice()).expect("equivalent paths");
     let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[])), (1, by(K::Object(0), &[], &[0]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }));
 }
 
 #[test]
@@ -1119,7 +1109,7 @@ goal <dyn Loose<Item = ?X> as Loose>::Item == ?X => no
         assert_eq!(fx.solve(1), Answer::No);
         let rows = [(0, by(K::Object(0), &[], &[])), (1, by(K::Object(1), &[], &[0]))];
         let b = bytes(&mut fx, &rows, &[]);
-        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(1) }));
+        assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectProjections { step: StepId(1) }));
     }
 }
 
@@ -1151,8 +1141,8 @@ goal dyn Debug<?R>: Debug => yes
     let mut builder = Builder::new_in(alloc());
     builder.push(&fx.tys, pred, By::Object { bound: 0 }, &[]).expect("object step");
     let mut b = guard(CapVec::new(), alloc());
-    with alloc = alloc() { builder.finish(&mut b.0).expect("object derivation") };
-    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+    with alloc = alloc() { builder.finish(b.get_mut()).expect("object derivation") };
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
 }
 
 #[test]
@@ -1179,14 +1169,14 @@ goal u8: Send => yes
         assert_eq!(fx.solve(goal), Answer::Yes, "goal {goal}");
     }
     let b = bytes(&mut fx, &[(1, base), sized, (4, send), root], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(fx.solve(2), Answer::No);
     let b = bytes(&mut fx, &[(2, base)], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
     let b = bytes(&mut fx, &[(1, base), sized, (5, send), root], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(3), clause: 2 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedMismatch { step: StepId(3), clause: 2 }));
     let b = bytes(&mut fx, &[sized, (4, send), (0, by(K::Object(0), &[], &[0, 1]))], &[]);
-    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(2), want: 3, have: 2 }));
+    assert_eq!(fx.check(b.as_slice()), Err(CheckError::NestedCount { step: StepId(2), want: 3, have: 2 }));
 }
 
 const Q: &str = "
@@ -1204,11 +1194,11 @@ fn q_certificate() -> (Guarded<'static, CapVec<u8>>, Questions<'static>) {
     let (a, solve_reads) = fx.solve_with_reads(0);
     assert_eq!(a, Answer::Yes);
     let b = bytes(&mut fx, &[(0, by(K::Impl("q1"), &[], &[]))], &[]);
-    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
     let qs = with alloc = alloc() {
-        Questions::from_solve(solve_reads.0.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
+        Questions::from_solve(solve_reads.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
     };
     assert!(!qs.reads().is_empty(), "a solve rests on at least its impl bucket");
     assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")), "the questions stand in the world they were read in");
@@ -1243,7 +1233,7 @@ fn an_unrelated_impl_moves_none_and_still_checks() {
     let mut fx = fixture(Q, "impl@r1 R for u8");
     assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")));
     // In a fresh arena, by the rule a consumer applies.
-    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let mut tys = TestTys::new();
     let t = today(&mut checker, &qs, view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e:?}"));

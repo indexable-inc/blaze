@@ -1,5 +1,6 @@
 {
   "crate": "blaze-security",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 3936,
@@ -73,6 +74,16 @@
         "crates/blaze-security/src/signing.rs",
         "crates/blaze-security/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove unchecked production indexing in signing and transparency logs",
+      "mechanism": "Destructure field and scalar limbs, encoded bytes and public key prefixes in their original order. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-security/src/tlog.rs"
+      ]
     }
   ],
   "open": [],
@@ -93,6 +104,7 @@
     "H304 static review of all six production safety rules found no remaining violations. Capacity requests are bounded. Constant-time comparisons and secret cleanup remain in place. No compilation or tests run.",
     "H350 static review found no production as casts. All vectors already use bstd::cap::Vec, re-exported from blaze-own. Digest comparisons, signing cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
     "H357 static review of 9 source files found no allow attributes, ignored results, production as casts or legacy containers. Consolidated 3 decoding cursors around WireSlice. Kept 9 conversions to existing domain errors. No compilation or tests ran.",
-    "H384 static review found all nine lossy map_err sites resolved. The public signing methods, no_std and forbid(unsafe_code) remain intact. No builds or tests ran, including RFC 8032 vectors."
+    "H384 static review found all nine lossy map_err sites resolved. The public signing methods, no_std and forbid(unsafe_code) remain intact. No builds or tests ran, including RFC 8032 vectors.",
+    "H430 static review: Remove unchecked production indexing in signing and transparency logs. No local compilation or tests ran in Horde mode."
   ]
 }

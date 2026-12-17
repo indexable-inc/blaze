@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ed25519",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 3936,
@@ -60,6 +61,18 @@
         "crates/blaze-ed25519/src/sha512.rs",
         "crates/blaze-ed25519/src/tests/vectors.rs"
       ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove test casts and std imports",
+      "mechanism": "Use alloc and core, widen operands and extract low limbs in little-endian order for the scalar oracle. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/tests.rs",
+        "crates/blaze-ed25519/src/tests/algebra.rs",
+        "crates/blaze-ed25519/src/tests/vectors.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +93,7 @@
     "H304 static review found no remaining violations of the six production safety rules. Updated the SHA-512 length test to check modulo behavior and added a base point coordinate regression assertion. No compilation or tests run.",
     "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test suite. Field arithmetic, constant-time comparisons, SHA-512 cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
     "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Reading fixed-size signature halves removed 2 conversions to Refused::Mismatch. No compilation or tests ran.",
-    "H384 static review found that both production map_err calls retain typed decoding failures and both test mappings include diagnostics. No blaze-std dependency for Secret<N>. No builds or tests ran."
+    "H384 static review found that both production map_err calls retain typed decoding failures and both test mappings include diagnostics. No blaze-std dependency for Secret<N>. No builds or tests ran.",
+    "H430 static review: Remove test casts and std imports. No local compilation or tests ran in Horde mode."
   ]
 }
