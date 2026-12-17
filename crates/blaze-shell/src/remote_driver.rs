@@ -520,7 +520,8 @@ fn is_fresh_avatar_file(path: &Path, now: SystemTime, max_age: Duration) -> bool
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || !(MIN_IMAGE_BYTES as u64..=MAX_IMAGE_BYTES as u64).contains(&meta.len()) {
+    let valid_sizes = crate::usize_to_u64(MIN_IMAGE_BYTES)..=crate::usize_to_u64(MAX_IMAGE_BYTES);
+    if !meta.is_file() || !valid_sizes.contains(&meta.len()) {
         return false;
     }
     let Ok(modified) = meta.modified() else {

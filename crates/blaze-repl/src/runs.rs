@@ -1572,12 +1572,16 @@ pub fn analyze_ab_table(
     tbl
 }
 
+fn usize_to_u128(n: usize) -> u128 {
+    u128::try_from(n).unwrap_or(u128::MAX)
+}
+
 fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
     if diffs.is_empty() {
         return 0.0;
     }
     diffs.sort_unstable_by(f64::total_cmp);
-    let n = diffs.len() as u128;
+    let n = usize_to_u128(diffs.len());
     let count = n * (n + 1) / 2;
     let upper = walsh_at(diffs, count / 2);
     if count % 2 == 1 {
@@ -1596,9 +1600,9 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
     // Subtracting two finite samples can overflow. Isolate opposite infinities,
     // whose NaN average would break monotonicity in the negative-infinity rows.
     let first_non_neg_inf = sorted.partition_point(|&x| x == f64::NEG_INFINITY);
-    let neg = first_non_neg_inf as u128;
-    let pos = (sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY)) as u128;
-    let neg_rows = neg * (2 * sorted.len() as u128 + 1 - neg) / 2;
+    let neg = usize_to_u128(first_non_neg_inf);
+    let pos = usize_to_u128(sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY));
+    let neg_rows = neg * (2 * usize_to_u128(sorted.len()) + 1 - neg) / 2;
     let mut lo = 0_u64;
     let mut hi = u64::MAX;
     while lo < hi {
@@ -1630,7 +1634,7 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
             if end <= i {
                 break;
             }
-            count += (end - i) as u128;
+            count += usize_to_u128(end - i);
         }
         if count > rank {
             hi = mid;

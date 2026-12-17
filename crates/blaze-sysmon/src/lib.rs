@@ -119,14 +119,35 @@ impl RawMemSample {
     }
 }
 
+// Keep the leading 64 bits and a sticky low bit so discarding the tail
+// cannot turn a value above a rounding midpoint into an exact tie.
+#[blaze::pure]
+fn u128_to_f64(value: u128) -> f64 {
+    let shift = 64u32.saturating_sub(value.leading_zeros());
+    let top = value >> shift;
+    let sticky = u128::from((top << shift) != value);
+    let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
+    let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
+    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
+    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
+}
+
 // Round once after division. A process can consume more than one core.
 #[blaze::pure]
 fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
-    if total == 0 {
+    if total == 0 || active == 0 {
         return 0.0;
     }
-    let pct = (active as f64 / total as f64) * 100.0;
-    pct.clamp(0.0, f64::from(ceiling)) as f32
+    let pct = (u128_to_f64(active) / u128_to_f64(total)) * 100.0;
+    if pct >= f64::from(ceiling) {
+        return ceiling;
+    }
+    // 100 / 2^128 exceeds f32::MIN_POSITIVE, so the result is normal.
+    // Rebase the exponent and round away 29 fraction bits, ties to even.
+    let bits = pct.to_bits() - ((1023u64 - 127) << 52);
+    let odd = (bits >> 29) & 1;
+    let rounded = (bits + (1 << 28) - 1 + odd) >> 29;
+    f32::from_bits(u32::try_from(rounded).unwrap_or(f32::MAX.to_bits()))
 }
 
 /// Raw per-process counters collected by the host driver for one snapshot.

@@ -22,6 +22,15 @@
       "files": [
         "crates/blaze-sysmon/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove casts from counter percentages.",
+      "mechanism": "Convert u128 counters to binary64 before division and round clamped percentages to binary32 with ties to even.",
+      "files": [
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -47,6 +56,7 @@
     "H217 static audit found no targeted Stage-0 syntax. The monitor consumes snapshots and owns no children or descriptors.",
     "H244 static audit confirmed blaze-own container, allocator, linear ownership and test APIs match. No targeted Stage-0 constructs were found.",
     "H267 verified ordered snapshot maps, total float comparisons and PID tie-breaks in process and folder views. No fallible I/O state or targeted Stage-0 traps found.",
-    "H302 checked history, ancestry and process tree access, capped initial allocations and bounded metric conversions."
+    "H302 checked history, ancestry and process tree access, capped initial allocations and bounded metric conversions.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
   ]
 }

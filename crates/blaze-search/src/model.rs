@@ -11,7 +11,19 @@ impl DocId {
     /// Zero-based index into document tables.
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        #[cfg(target_pointer_width = "64")]
+        let bytes = {
+            let [a, b, c, d] = self.0.to_le_bytes();
+            [a, b, c, d, 0, 0, 0, 0]
+        };
+        #[cfg(target_pointer_width = "32")]
+        let bytes = self.0.to_le_bytes();
+        #[cfg(target_pointer_width = "16")]
+        let bytes = {
+            let [a, b, ..] = self.0.to_le_bytes();
+            [a, b]
+        };
+        usize::from_le_bytes(bytes)
     }
 }
 

@@ -43,6 +43,16 @@
       "files": [
         "crates/blaze-meter/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove casts from counter access and reporting.",
+      "mechanism": "Map Count and Call variants to their indices exhaustively, read tally addresses with addr() and zero-extend heap counters to preserve const heap_kept.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
     }
   ],
   "open": [
@@ -67,6 +77,7 @@
     "H217 found no targeted Stage-0 constructs or shell execution. Linux perf opens both descriptors with CLOEXEC. Successful groups remain open after thread exit until process exit because native thread locals lack destructors. The earlier P2 limitation remains: live wait and lock rows use modular deltas, so reports cannot reconstruct a full counter wrap within one interval.",
     "H244 static audit confirmed Linux and macOS counter signatures. Aligned Linux guards with blaze-sys support for x86_64 and aarch64 and replaced pointer addr() for Stage-0 compatibility.",
     "H267 fixed report ties and reviewed perf error cleanup and Stage-0 calls. Live bounded tallies retain their documented order-dependent eviction policy.",
-    "H302 checked counter, report and OS buffer access and bounded conversions of OS readings."
+    "H302 checked counter, report and OS buffer access and bounded conversions of OS readings.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
   ]
 }

@@ -245,6 +245,7 @@ mod macos_app {
     };
     use blaze_shell::blocks::{BlockBody, BlockId, BlockStore};
     use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction, shell_literal};
+    use blaze_shell::finite_f32 as ui_coord;
     use blaze_shell::font::{FontBook, Metrics};
     use blaze_shell::host::{
         ExternalEnd, InteractiveSpawn, RunOpts, RunWatch, RustCellMeta, run_command_line,
@@ -2648,12 +2649,6 @@ mod macos_app {
             .duration_since(UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
             .unwrap_or(0)
-    }
-
-    // Keep AppKit coordinates finite when crossing into the single-precision renderer.
-    fn ui_coord(value: f64) -> f32 {
-        if value.is_nan() { return 0.0; }
-        value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
     }
 
     fn ui_units(value: f64) -> u32 {

@@ -363,6 +363,30 @@
         "crates/blaze-shell/src/git_meta_driver.rs",
         "crates/blaze-shell/src/sysmon_driver.rs"
       ]
+    },
+    {
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove production numeric, character and raw-pointer casts.",
+      "mechanism": "Use explicit integer conversions, shared IEEE-754 rounding and saturation, const palette conversion and ptr::from_ref for PTY window sizes. Round monitor counts once by combining exact halves and preserving discarded bits in a sticky bit.",
+      "files": [
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/keys.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/lib.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/pty.rs",
+        "crates/blaze-shell/src/remote_driver.rs",
+        "crates/blaze-shell/src/render.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs",
+        "crates/blaze-shell/src/sysmon_view.rs",
+        "crates/blaze-shell/src/term_server.rs",
+        "crates/blaze-shell/src/theme.rs",
+        "crates/blaze-shell/src/view.rs",
+        "crates/blaze-shell/src/yazi.rs"
+      ]
     }
   ],
   "open": [],
@@ -378,6 +402,7 @@
     "H217 reviewed PTY and subprocess ownership, quoting, terminal framing, control parsing and Stage-0 syntax by inspection.",
     "H244 reviewed all 36 source files against workspace dependency signatures on origin/main, including bgit, platform-specific code and inline tests. Static verification only. No shell public API changes.",
     "H267 static audit fixed ordering ties, pane traversal, cancellation and PTY cleanup, and cache publication and retry paths. No targeted Stage-0 traps found.",
-    "H302 static audit across all 36 production files removed production panic sites, unchecked indexing/slicing, and narrowing numeric casts, bounded allocations, cache borrows, and recursion depths, and verified deterministic ordering, exhaustive enum matches, and Stage-0 compatibility."
+    "H302 static audit across all 36 production files removed production panic sites, unchecked indexing/slicing, and narrowing numeric casts, bounded allocations, cache borrows, and recursion depths, and verified deterministic ordering, exhaustive enum matches, and Stage-0 compatibility.",
+    "H335 removed 54 production casts. A multiline source scan found only test-module casts remaining. Static verification only."
   ]
 }

@@ -118,13 +118,13 @@ fn dirty_count(status: &crate::prompt::GitStatusSummary) -> u32 {
 fn symbol_display_width(sym: &str, h: f32) -> f32 {
     let key = sym.strip_prefix("sym:").unwrap_or(sym);
     if let Some(reg) = crate::term_server::lookup_global_symbol(key) {
-        return (reg.width_cells.max(1) as f32 * h).max(h);
+        return (f32::from(reg.width_cells.max(1)) * h).max(h);
     }
     if let Some(reg) = sym.chars().next()
         .filter(|ch| ch.len_utf8() == sym.len())
-        .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
+        .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
     {
-        return (reg.width_cells.max(1) as f32 * h).max(h);
+        return (f32::from(reg.width_cells.max(1)) * h).max(h);
     }
     crate::view::symbol_badge_width(sym, h)
 }
@@ -143,16 +143,16 @@ fn draw_symbol_or_emoji(
 ) -> f32 {
     let key = sym.strip_prefix("sym:").unwrap_or(sym);
     if let Some(reg) = crate::term_server::lookup_global_symbol(key) {
-        let w = (reg.width_cells.max(1) as f32 * h).max(h);
+        let w = (f32::from(reg.width_cells.max(1)) * h).max(h);
         let eff_tint = if reg.monochrome { tint } else { None };
         scene.custom_symbol(x, y, w, h, reg.name, eff_tint, alpha, clip_id);
         return w;
     }
     if let Some(reg) = sym.chars().next()
         .filter(|ch| ch.len_utf8() == sym.len())
-        .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
+        .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
     {
-        let w = (reg.width_cells.max(1) as f32 * h).max(h);
+        let w = (f32::from(reg.width_cells.max(1)) * h).max(h);
         let eff_tint = if reg.monochrome { tint } else { None };
         scene.custom_symbol(x, y, w, h, reg.name, eff_tint, alpha, clip_id);
         return w;
@@ -783,7 +783,7 @@ impl Spring {
         }
         let w = Self::OMEGA * t;
         let k = 1.0 - (1.0 + w) * (-w).exp();
-        self.from + (self.to - self.from) * k.clamp(0.0, 1.0) as f32
+        self.from + (self.to - self.from) * crate::finite_f32(k.clamp(0.0, 1.0))
     }
 
     /// True while the spring has not yet settled at its target.
@@ -2435,7 +2435,7 @@ fn with_cached_open_preview<R>(
             };
             let alloc = Alloc::global();
             let doc = with alloc = alloc {
-                blaze_preview::build_preview(fname, bytes, bytes.len() as u64, open_limits)
+                blaze_preview::build_preview(fname, bytes, crate::usize_to_u64(bytes.len()), open_limits)
             };
             Scoped::new(doc, alloc)
         };
@@ -4305,7 +4305,7 @@ fn layout_table(
                                     .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
                                 {
                                     let sh = m.icon_md();
-                                    let sw = (sym.width_cells.max(1) as f32 * sh).max(sh);
+                                    let sw = (f32::from(sym.width_cells.max(1)) * sh).max(sh);
                                     let tint = if sym.monochrome { Some(color) } else { None };
                                     scene.custom_symbol(
                                         rx,
@@ -4900,8 +4900,8 @@ fn layout_command_output(
     let stdout_len = out.stdout_len();
     let stderr_len = out.stderr_len();
     let dur_s = format_duration_ns(out.duration.0.max(0).unsigned_abs());
-    let out_b = crate::dust_driver::format_bytes_compact(stdout_len as u64);
-    let err_b = crate::dust_driver::format_bytes_compact(stderr_len as u64);
+    let out_b = crate::dust_driver::format_bytes_compact(crate::usize_to_u64(stdout_len));
+    let err_b = crate::dust_driver::format_bytes_compact(crate::usize_to_u64(stderr_len));
 
     // Surface compact stream metadata (`err 552 B`, `out 1.2 KiB · err 552 B`) without repeating
     // the `exit N` badge that already appears in the block header above.
@@ -6370,7 +6370,7 @@ fn draw_terminal_rows(
             // Registered Blaze Terminal API custom symbol (`U+E100..=U+EFFF`): renders crisp
             // Retina SVG, in-memory font glyph slice, PNG, or composite text directly in the grid!
             if let Some(sym) = crate::term_server::lookup_global_codepoint(cp) {
-                let sym_w = (m.cw * sym.width_cells.max(1) as f32).max(m.cw);
+                let sym_w = (m.cw * f32::from(sym.width_cells.max(1))).max(m.cw);
                 let sym_h = m.ch;
                 let tint = if sym.monochrome { Some(color) } else { None };
                 let [_, _, _, alpha] = color;
@@ -6428,12 +6428,12 @@ fn draw_custom_terminal_glyph(
         match cp {
             0x2580 => emit_frac(0.0, 0.0, 1.0, 0.5, 1.0),                 // ▀ Upper half
             0x2581..=0x2587 => {
-                let frac = (cp - 0x2580) as f32 / 8.0;                    // ▁..▇ Lower 1/8..7/8
+                let frac = layout_count(crate::u32_to_usize(cp - 0x2580)) / 8.0; // ▁..▇ Lower 1/8..7/8
                 emit_frac(0.0, 1.0 - frac, 1.0, 1.0, 1.0);
             }
             0x2588 => emit_frac(0.0, 0.0, 1.0, 1.0, 1.0),                 // █ Full block
             0x2589..=0x258F => {
-                let frac = (0x2590 - cp) as f32 / 8.0;                    // ▉..▏ Left 7/8..1/8
+                let frac = layout_count(crate::u32_to_usize(0x2590 - cp)) / 8.0; // ▉..▏ Left 7/8..1/8
                 emit_frac(0.0, 0.0, frac, 1.0, 1.0);
             }
             0x2590 => emit_frac(0.5, 0.0, 1.0, 1.0, 1.0),                 // ▐ Right half
@@ -10322,25 +10322,16 @@ fn parent_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
 
 #[inline]
 fn layout_u32(value: f32) -> u32 {
-    if value.is_nan() || value <= 0.0 {
-        0
-    } else if value >= 4_294_967_296.0 {
-        u32::MAX
-    } else {
-        value as u32
-    }
+    u32::try_from(layout_usize(value)).unwrap_or(u32::MAX)
 }
 
 #[inline]
 fn layout_i32(value: f32) -> i32 {
-    if value.is_nan() {
-        0
-    } else if value <= -2_147_483_648.0 {
-        i32::MIN
-    } else if value >= 2_147_483_648.0 {
-        i32::MAX
+    let magnitude = i64::from(layout_u32(value.abs()));
+    if value.is_sign_negative() {
+        i32::try_from(-magnitude).unwrap_or(i32::MIN)
     } else {
-        value as i32
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
     }
 }
 

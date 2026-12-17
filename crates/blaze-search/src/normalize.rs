@@ -114,54 +114,35 @@ impl ScriptKind {
     /// Classifies a Unicode scalar value into its coarse script.
     #[inline]
     pub const fn classify_char(ch: char) -> Self {
-        let cp = ch as u32;
-        if cp <= 0x007F {
-            if (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) {
-                return ScriptKind::Latin;
-            }
-            return ScriptKind::Other;
-        }
-        if (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7)
-            || (cp >= 0x1E00 && cp <= 0x1EFF)
-            || (cp >= 0xFB00 && cp <= 0xFB06)
-            || (cp >= 0xFF21 && cp <= 0xFF3A)
-            || (cp >= 0xFF41 && cp <= 0xFF5A)
-        {
-            ScriptKind::Latin
-        } else if (cp >= 0x4E00 && cp <= 0x9FFF)
-            || (cp >= 0x3400 && cp <= 0x4DBF)
-            || (cp >= 0xF900 && cp <= 0xFAFF)
-            || (cp >= 0x20000 && cp <= 0x2FA1F)
-        {
-            ScriptKind::Han
-        } else if (cp >= 0x3040 && cp <= 0x30FF)
-            || (cp >= 0x31F0 && cp <= 0x31FF)
-            || (cp >= 0xFF65 && cp <= 0xFF9F)
-        {
-            ScriptKind::Kana
-        } else if (cp >= 0xAC00 && cp <= 0xD7AF)
-            || (cp >= 0x1100 && cp <= 0x11FF)
-            || (cp >= 0x3130 && cp <= 0x318F)
-        {
-            ScriptKind::Hangul
-        } else if (cp >= 0x0400 && cp <= 0x052F)
-            || (cp >= 0x2DE0 && cp <= 0x2DFF)
-            || (cp >= 0xA640 && cp <= 0xA69F)
-        {
-            ScriptKind::Cyrillic
-        } else if (cp >= 0x0600 && cp <= 0x06FF)
-            || (cp >= 0x0750 && cp <= 0x077F)
-            || (cp >= 0x08A0 && cp <= 0x08FF)
-            || (cp >= 0xFB50 && cp <= 0xFDFF)
-            || (cp >= 0xFE70 && cp <= 0xFEFF)
-        {
-            ScriptKind::Arabic
-        } else if (cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF) {
-            ScriptKind::Greek
-        } else if (cp >= 0x0900 && cp <= 0x097F) || (cp >= 0xA8E0 && cp <= 0xA8FF) {
-            ScriptKind::Devanagari
-        } else {
-            ScriptKind::Other
+        match ch {
+            '\u{00D7}' | '\u{00F7}' => Self::Other,
+            'A'..='Z' | 'a'..='z'
+            | '\u{00C0}'..='\u{024F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{FB00}'..='\u{FB06}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}' => Self::Latin,
+            '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}' => Self::Han,
+            '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}' => Self::Kana,
+            '\u{AC00}'..='\u{D7AF}'
+            | '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}' => Self::Hangul,
+            '\u{0400}'..='\u{052F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}' => Self::Cyrillic,
+            '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}' => Self::Arabic,
+            '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => Self::Greek,
+            '\u{0900}'..='\u{097F}' | '\u{A8E0}'..='\u{A8FF}' => Self::Devanagari,
+            _ => Self::Other,
         }
     }
 }

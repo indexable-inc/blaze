@@ -38,7 +38,7 @@ pub(crate) fn read_limited(path: impl AsRef<Path>, limit: u64) -> std::io::Resul
     }
     let mut bytes = Vec::new();
     file.by_ref().take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == limit && file.read(&mut [0u8; 1])? != 0 {
+    if crate::usize_to_u64(bytes.len()) == limit && file.read(&mut [0u8; 1])? != 0 {
         return Err(too_large());
     }
     Ok(bytes)
@@ -1731,8 +1731,8 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                 let mut st_buf = [0; 4];
                 let st_str = r.status.encode_utf8(&mut st_buf);
                 // Round to the nearest cell without losing precision on large diffs.
-                let added = r.insertions as u128;
-                let removed = r.deletions as u128;
+                let added = u128::from(crate::usize_to_u64(r.insertions));
+                let removed = u128::from(crate::usize_to_u64(r.deletions));
                 let scale = (added + removed).max(24);
                 let cells = |count: u128| usize::try_from((count * 24 + scale / 2) / scale).unwrap_or(24);
                 let plus_n = cells(added).min(24);

@@ -479,15 +479,17 @@ impl core::fmt::Display for RenderError {
 
 /// Minimal zero-dependency valid PNG encoder (RGBA8, uncompressed stored zlib blocks).
 fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let error = RenderError::OffscreenTarget { width: width as usize, height: height as usize };
-    let row_bytes = (width as usize).checked_mul(4).ok_or(error)?;
+    let w = crate::u32_to_usize(width);
+    let h = crate::u32_to_usize(height);
+    let error = RenderError::OffscreenTarget { width: w, height: h };
+    let row_bytes = w.checked_mul(4).ok_or(error)?;
     if row_bytes == 0 || height == 0 || rgba.len() > MAX_FRAME_BYTES
-        || row_bytes.checked_mul(height as usize) != Some(rgba.len())
+        || row_bytes.checked_mul(h) != Some(rgba.len())
     {
         return Err(error);
     }
     let mut raw = Vec::new();
-    raw.try_reserve_exact(rgba.len().checked_add(height as usize).ok_or(error)?)
+    raw.try_reserve_exact(rgba.len().checked_add(h).ok_or(error)?)
         .map_err(|_| error)?;
     for row in rgba.chunks_exact(row_bytes) {
         raw.push(0); // filter type 0 (None)

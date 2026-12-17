@@ -39,29 +39,75 @@ pub mod zoxide;
 
 use blaze_sys::posix::proc::{WaitFlags, wait_pid};
 
+/// Widen file limits in const contexts where From is unavailable.
+pub(crate) const fn usize_to_u64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "32")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    u64::from_le_bytes(bytes)
+}
+
+pub(crate) fn u32_to_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 /// Truncate a nonnegative extent, saturating at the machine's index limit.
 pub(crate) fn pixel_count(value: impl Into<f64>) -> usize {
     let value = value.into();
-    if value.is_nan() || value <= 0.0 {
-        0
-    } else if value >= usize::MAX as f64 {
-        usize::MAX
-    } else {
-        value as usize
+    if value.is_nan() || value < 1.0 {
+        return 0;
     }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= u64::from(usize::BITS) {
+        return usize::MAX;
+    }
+    // Restore the implicit one and shift the binary point to discard the fraction.
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let count = if exponent >= 52 {
+        significand << (exponent - 52)
+    } else {
+        significand >> (52 - exponent)
+    };
+    usize::try_from(count).unwrap_or(usize::MAX)
 }
 
 /// Keep invalid or overflowing metrics out of the renderer.
-pub(crate) fn finite_f32(value: f64) -> f32 {
+pub fn finite_f32(value: f64) -> f32 {
     if value.is_nan() {
         return 0.0;
     }
-    value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    let bits = value.to_bits();
+    let sign = if value.is_sign_negative() { 1u32 << 31 } else { 0 };
+    if value.abs() >= f64::from(f32::MAX) {
+        return f32::from_bits(sign | f32::MAX.to_bits());
+    }
+    let exponent = (bits >> 52) & 0x7ff;
+    // Below 2^-150 even the nearest subnormal rounds to signed zero.
+    if exponent < 873 {
+        return f32::from_bits(sign);
+    }
+    // Drop 29 bits for normals, up to 53 for subnormals. At an exact
+    // midpoint only an odd retained significand rounds up.
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift = 29 + 897u64.saturating_sub(exponent);
+    let half = 1u64 << (shift - 1);
+    let odd = (significand >> shift) & 1;
+    let rounded = (significand + half - 1 + odd) >> shift;
+    // The restored leading bit supplies one exponent unit, including carries.
+    let magnitude = (exponent.saturating_sub(897) << 23) + rounded;
+    f32::from_bits(sign | u32::try_from(magnitude).unwrap_or(f32::MAX.to_bits()))
 }
 
 /// All integer coordinates through 2^24 are represented exactly by f32.
 pub(crate) fn count_f32(value: usize) -> f32 {
-    value.min(1 << f32::MANTISSA_DIGITS) as f32
+    let count = value.min(1 << f32::MANTISSA_DIGITS);
+    let [a, b, c, d, ..] = count.to_le_bytes();
+    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
 }
 
 /// The worker closure owns this guard even when thread creation fails and
