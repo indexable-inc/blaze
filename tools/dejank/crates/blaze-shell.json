@@ -325,6 +325,44 @@
         "crates/blaze-shell/src/sysmon_driver.rs",
         "crates/blaze-shell/src/term_server.rs"
       ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P1",
+      "summary": "Close stopped process groups and reap unresponsive PTY children.",
+      "mechanism": "Pin capture leaders until both streams close, terminate the group on failed capture or stopped runs before reaping, and escalate a dropped PTY after hangup grace.",
+      "files": [
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/lib.rs",
+        "crates/blaze-shell/src/pty.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Make completion, pane, agent and cache decisions reproducible.",
+      "mechanism": "Resolve tied history counts, agent rankings and eviction times by identity. Rank finite CPU readings ahead of nonfinite readings within each agent status. Order pane and folder traversal and sort session environment entries.",
+      "files": [
+        "crates/blaze-shell/src/agent_hub.rs",
+        "crates/blaze-shell/src/agent_probe.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/remote_driver.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Preserve working cache files and retry transient read and worker startup errors.",
+      "mechanism": "Write complete CLI specs, avatar indexes and app icons to exclusive sibling files before rename. Leave failed icon writes eligible for retry. Attempt starter temporary file cleanup once. Reject nonregular configuration paths and retain prior settings on metadata or read errors, treating a missing file at metadata lookup as absent. Mark the folder sampler started only after spawn succeeds.",
+      "files": [
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/config.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -338,6 +376,7 @@
     "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989).",
     "H190 bounded scans in agent, Git, prompt, zoxide, yazi, find, layout, editor, diagnostic, help and sysmon paths. No P0 or P1 findings remain.",
     "H217 reviewed PTY and subprocess ownership, quoting, terminal framing, control parsing and Stage-0 syntax by inspection.",
-    "H244 reviewed all 36 source files against workspace dependency signatures on origin/main, including bgit, platform-specific code and inline tests. Static verification only. No shell public API changes."
+    "H244 reviewed all 36 source files against workspace dependency signatures on origin/main, including bgit, platform-specific code and inline tests. Static verification only. No shell public API changes.",
+    "H267 static audit fixed ordering ties, pane traversal, cancellation and PTY cleanup, and cache publication and retry paths. No targeted Stage-0 traps found."
   ]
 }

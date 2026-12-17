@@ -864,6 +864,7 @@ mod macos_app {
         state.env.for_each(&mut |k, v| {
             env.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
         });
+        env.sort_unstable();
         env
     }
 
@@ -1261,7 +1262,7 @@ mod macos_app {
     /// folder-process monitor knows which processes belong to which `blaze-shell` pane/TUI.
     fn collect_shell_pane_pids(
         wm: &TileManager<'_>,
-        panes: &std::collections::HashMap<PaneId, ShellApp>,
+        panes: &std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> Vec<blaze_sysmon::ShellPanePid> {
         let mut out = Vec::new();
         let mut pane_num = 0u32;
@@ -2679,7 +2680,7 @@ mod macos_app {
     /// The focused pane's text size: what key and pointer handling measure its text with.
     fn focused_font_points(
         wm: &TileManager<'static>,
-        panes: &std::collections::HashMap<PaneId, ShellApp>,
+        panes: &std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> f64 {
         panes
             .get(&wm.focused_pane())
@@ -2688,7 +2689,7 @@ mod macos_app {
     }
 
     /// The icon atlas resolution that keeps the most zoomed pane's icons sharp.
-    fn icon_atlas_scale(panes: &std::collections::HashMap<PaneId, ShellApp>, scale: f64) -> f64 {
+    fn icon_atlas_scale(panes: &std::collections::BTreeMap<PaneId, ShellApp>, scale: f64) -> f64 {
         let largest = panes.values().map(|p| p.font_points).fold(FONT_POINTS, f64::max);
         scale * (largest / FONT_POINTS)
     }
@@ -2702,7 +2703,7 @@ mod macos_app {
     }
 
     fn sync_pty_sizes(
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         tile_layout: &TileLayout<'_>,
         fonts: &mut FontBook,
         scale: f64,
@@ -2768,7 +2769,7 @@ mod macos_app {
 
     fn build_window_scene(
         wm: &TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         vw: f32,
         vh: f32,
         fonts: &mut FontBook,
@@ -3131,7 +3132,7 @@ mod macos_app {
         origin: PaneId,
         wm: &mut TileManager<'static>,
         tile_layout: &TileLayout<'_>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> Result<PaneId, AltScreenMoveError> {
         if !wm.active_tab_panes().iter().any(|&p| p == origin) {
             return Err(AltScreenMoveError::OriginNotInActiveTab);
@@ -3197,7 +3198,7 @@ mod macos_app {
     /// pane of the window is kept (its prompt is live) instead of quitting.
     fn close_finished_dedicated_panes(
         wm: &mut TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> bool {
         if !panes.values().any(|p| p.dedicated_tui.is_some() && p.active_pty.is_none()) {
             return false;
@@ -3261,7 +3262,7 @@ mod macos_app {
         action: PaletteAction,
         wm: &mut TileManager<'static>,
         tile_layout: &TileLayout<'_>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         zoom_changed: &mut bool,
         pty_sizes_dirty: &mut bool,
         sidebar: &mut SidebarMotion,
@@ -3661,7 +3662,7 @@ mod macos_app {
         layer: &CAMetalLayer,
         renderer: &Renderer,
         wm: &TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         fonts: &mut FontBook,
         icon_atlas: &mut IconAtlas,
         image_atlas: &mut ImageAtlas,
@@ -3926,7 +3927,7 @@ mod macos_app {
         layer.setDrawableSize(drawable_size(size, scale));
 
         let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
-        let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
+        let mut panes: std::collections::BTreeMap<PaneId, ShellApp> = std::collections::BTreeMap::new();
         let mut first_pane = ShellApp::new_in(cli.cwd.as_deref());
         startup.mark("first pane");
         let first_metrics = fonts.metrics(first_pane.font_points);

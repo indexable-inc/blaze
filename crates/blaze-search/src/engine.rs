@@ -614,8 +614,6 @@ pub struct SearchEngine<A: Allocator + Clone> {
     total_field_lengths: [u64; FieldKind::COUNT],
     pub graph: EntityGraph<A>,
     pub ledger: SignalLedger<A>,
-    authority: Vec<f32, A>,
-    authority_dirty: bool,
     alloc: A,
 }
 
@@ -639,8 +637,6 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             total_field_lengths: [0; FieldKind::COUNT],
             graph: EntityGraph::new_in(alloc.clone()),
             ledger: SignalLedger::new_in(alloc.clone()),
-            authority: Vec::new_in(alloc.clone()),
-            authority_dirty: true,
             alloc,
         }
     }
@@ -738,7 +734,6 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     field_lengths: [0; FieldKind::COUNT],
                     indexed_terms: Vec::new_in(self.alloc.clone()),
                 });
-                self.authority_dirty = true;
             }
         };
 
@@ -814,14 +809,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     #[inline]
     pub fn add_edge(&mut self, edge: Edge) {
         self.graph.add_edge(edge);
-        self.authority_dirty = true;
     }
 
     /// Adds a bounded co-change group and marks cached PageRank authority dirty.
     #[inline]
     pub fn add_cochange_group(&mut self, docs: &[DocId], weight: f32) {
         self.graph.add_cochange_group(docs, weight);
-        self.authority_dirty = true;
     }
 
     /// Records a raw behavioral signal event in the ledger.
@@ -846,21 +839,21 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     /// Recomputes cached global PageRank authority across all indexed documents.
     /// An empty result above the graph's working budget caches uniform authority (1.0).
     pub fn recompute_authority(&mut self) {
-        self.authority = self.graph.compute_pagerank(
+        self.graph.authority = self.graph.compute_pagerank(
             self.docs.len(),
             DEFAULT_PAGERANK_DAMPING,
             DEFAULT_PAGERANK_ITERS,
             DEFAULT_PAGERANK_EPS,
         );
-        self.authority_dirty = false;
+        self.graph.authority_doc_count = Some(self.docs.len());
     }
 
     /// Returns the cached global PageRank authority for `doc_id` (recomputing lazily if dirty).
     pub fn authority_of(&mut self, doc_id: DocId) -> f32 {
-        if self.authority_dirty {
+        if self.graph.authority_doc_count != Some(self.docs.len()) {
             self.recompute_authority();
         }
-        self.authority.get(doc_id.index()).copied().unwrap_or(1.0)
+        self.graph.authority.get(doc_id.index()).copied().unwrap_or(1.0)
     }
 
     /// Checks whether `rec` passes the query's optional facet filters.
@@ -910,7 +903,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 DEFAULT_PAGERANK_EPS,
             ))
         } else {
-            if self.authority_dirty {
+            if self.graph.authority_doc_count != Some(doc_count) {
                 self.recompute_authority();
             }
             None
@@ -1108,7 +1101,13 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
 
         if let Some(scorer) = query.external_scorer {
+            // A callback can observe call order even through an immutable Fn.
+            let mut ordered = Vec::with_capacity_in(candidates.len(), self.alloc.clone());
             for (&doc_id, cand) in candidates.iter_mut() {
+                ordered.push((doc_id, cand));
+            }
+            ordered.sort_unstable_by_key(|entry| entry.0);
+            for (doc_id, cand) in ordered {
                 let s = scorer(doc_id);
                 if s.is_finite() {
                     cand.external_raw += s;
@@ -1118,7 +1117,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         let authority_slice = match ppr_override.as_ref() {
             Some(v) => v.as_slice(),
-            None => self.authority.as_slice(),
+            None => self.graph.authority.as_slice(),
         };
 
         // Score all candidates and accumulate facet counts across all matches.

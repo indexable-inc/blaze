@@ -1335,6 +1335,11 @@ fn run_child(
     let Some(mut child) = exited else {
         return Err(ExternalError::Wait { program: program.to_owned(), pid, errno: None });
     };
+    // EOF does not prove that descendants honored the stop. The unreaped
+    // leader still pins the group ID, even if all writers have closed.
+    if stop.is_some_and(|s| s.signal != SIGKILL) {
+        signal_group(program, pid, SIGKILL)?;
+    }
     let status = child.wait().map_err(|e| ExternalError::Wait {
         program: program.to_owned(), pid, errno: e.raw_os_error(),
     })?;

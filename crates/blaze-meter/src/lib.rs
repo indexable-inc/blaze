@@ -53,6 +53,7 @@
 extern crate std;
 
 use core::cell::Cell;
+use core::cmp::Reverse;
 use core::fmt;
 
 #[cfg(test)]
@@ -363,6 +364,12 @@ pub struct WaitRow {
     pub ns: u64,
 }
 
+impl WaitRow {
+    fn rank(&self) -> (Reverse<u64>, &'static str, Option<u64>) {
+        (Reverse(self.ns), self.on, self.id)
+    }
+}
+
 /// Where a stretch's waiting went (D171, waits that account themselves): every bstd wait, on
 /// its way out, charges its time to the worker it is on, here, by what it waited on. A fixed
 /// table: the [`WAIT_ROWS`] names with the most time, and `other` for the rest. A new name
@@ -487,14 +494,13 @@ impl Waited {
     /// `row` placed by rank among the kept rows (kept in rank order), the row it pushes past
     /// [`WAIT_ROWS`], or itself, into `other`.
     fn keep(&mut self, row: WaitRow) {
-        let ranks_above = |a: &WaitRow, b: &WaitRow| a.ns > b.ns || (a.ns == b.ns && (a.on, a.id) < (b.on, b.id));
         let mut moving = row;
         for slot in self.rows.iter_mut() {
             let Some(kept) = slot.as_mut() else {
                 *slot = Some(moving);
                 return;
             };
-            if ranks_above(&moving, kept) {
+            if moving.rank() < kept.rank() {
                 moving = core::mem::replace(kept, moving);
             }
         }
@@ -516,7 +522,7 @@ impl Waited {
 
     /// The named row that waited longest.
     pub fn longest(&self) -> Option<WaitRow> {
-        self.rows.iter().flatten().copied().max_by_key(|row| row.ns)
+        self.rows.iter().flatten().copied().min_by_key(WaitRow::rank)
     }
 }
 
@@ -524,7 +530,7 @@ impl fmt::Display for Waited {
     /// `waited: 41.8 s on names of crate X, 2.1 s on store, 0.3 s other`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut rows = self.rows;
-        rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.map_or(0, |row| row.ns)));
+        rows.sort_unstable_by_key(|row| (row.is_none(), row.as_ref().map(WaitRow::rank)));
         f.write_str("waited:")?;
         let mut first = true;
         for row in rows.iter().flatten() {
@@ -601,7 +607,7 @@ pub struct LockRow {
     /// given up).
     pub unseen_holder: u64,
     /// The holder that made it wait longest, within one replacement: a new holder takes the
-    /// row when one wait behind it is longer than all the old one caused.
+    /// row when one wait behind it exceeds the previous total. Ties favor the earlier task name.
     pub top: Option<HolderRow>,
 }
 
@@ -764,10 +770,10 @@ impl Locks {
         out
     }
 
-    /// The named rows, longest total wait first.
+    /// The named rows, longest total wait first, then by lock name.
     pub fn by_wait(&self) -> [Option<LockRow>; LOCK_ROWS] {
         let mut rows = self.rows;
-        rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.map_or(0, |row| row.ns)));
+        rows.sort_unstable_by_key(|row| (row.is_none(), row.map(|it| (Reverse(it.ns), it.lock))));
         rows
     }
 
@@ -781,13 +787,10 @@ impl Locks {
 fn top_of(have: Option<HolderRow>, new: Option<HolderRow>, add: fn(u64, u64) -> u64, generation: &mut u64) -> Option<HolderRow> {
     match (have, new) {
         (Some(have), Some(new)) if have.doing == new.doing => {
-            let (longest_hold_ns, whole) = match new.longest_hold_ns > have.longest_hold_ns {
-                true => (new.longest_hold_ns, new.whole),
-                false => (have.longest_hold_ns, have.whole),
-            };
+            let (longest_hold_ns, whole) = (new.longest_hold_ns, new.whole).max((have.longest_hold_ns, have.whole));
             Some(HolderRow { doing: have.doing, caused_ns: add(have.caused_ns, new.caused_ns), longest_hold_ns, whole })
         }
-        (Some(have), Some(new)) if new.caused_ns > have.caused_ns => {
+        (Some(have), Some(new)) if (Reverse(new.caused_ns), new.doing) < (Reverse(have.caused_ns), have.doing) => {
             *generation = generation.wrapping_add(1);
             Some(new)
         }

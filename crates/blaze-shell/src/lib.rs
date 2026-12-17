@@ -166,6 +166,7 @@ fn capture_command(
     use std::io::{self, ErrorKind, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -176,15 +177,15 @@ fn capture_command(
     stderr.set_nonblocking(true)?;
     command.stdout(Stdio::from(OwnedFd::from(out_writer)));
     command.stderr(Stdio::from(OwnedFd::from(err_writer)));
+    command.process_group(0);
     let mut process = command.spawn()?;
     drop(process.stdin.take());
-    let mut child = PendingChild(Some(process), ChildScope::Process);
+    let mut child = PendingChild(Some(process), ChildScope::Group);
     drop(command); // Release our copies of both writers before waiting for EOF.
 
     let mut streams = [Some(stdout), Some(stderr)];
     let mut data = [Vec::new(), Vec::new()];
     let mut buf = [0u8; 16384];
-    let mut status = None;
     let result = (|| {
         loop {
             if start.elapsed() >= timeout {
@@ -215,11 +216,10 @@ fn capture_command(
                     Err(e) => return Err(e),
                 }
             }
-            if status.is_none() {
-                status = child.poll(WaitFlags::NO_HANG)?;
-            }
-            if let Some(exit) = status {
-                if streams.iter().all(Option::is_none) {
+            // Keep the leader waitable while descendants hold either writer.
+            // On timeout or overflow its PID still identifies our group.
+            if streams.iter().all(Option::is_none) {
+                if let Some(exit) = child.poll(WaitFlags::NO_HANG)? {
                     return Ok(exit);
                 }
             }
@@ -230,6 +230,9 @@ fn capture_command(
     })();
     if let Some(process) = &mut child.0 {
         drop(streams);
+        if let Err(e) = signal_group(process.id(), blaze_sys::posix::signal::SIGKILL) {
+            eprintln!("blaze-shell: failed stopping capture group {}: {e:?}", process.id());
+        }
         if let Err(e) = process.kill() {
             let id = process.id();
             eprintln!("blaze-shell: failed stopping child {id}: {e}");

@@ -112,6 +112,24 @@
       "files": [
         "crates/blaze-repl/src/pipeline.rs"
       ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P1",
+      "summary": "Reject unbalanced pipeline delimiters before publishing bindings.",
+      "mechanism": "Match delimiters during bounded tokenization before dispatch and on both snapshot paths. Skip and count whole bindings with invalid host-supplied closure bodies on save so they cannot prevent restore. Free temporary buffers on mismatches or premature EOF.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Make bottleneck ranking deterministic for repeated phases.",
+      "mechanism": "Compare recoverable time and wall time descending, then the entire row in phase-first order. Remove the unused score-only sort.",
+      "files": [
+        "crates/blaze-repl/src/runs.rs"
+      ]
     }
   ],
   "open": [],
@@ -126,6 +144,7 @@
     "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",
     "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain.",
     "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate.",
-    "H244 static review found no signature mismatches in allocator, data, JSON, TAB, API, BLAKE3 or hex calls. The Stage-0 sweep replaced three is_none_or calls in pipeline budget checks."
+    "H244 static review found no signature mismatches in allocator, data, JSON, TAB, API, BLAKE3 or hex calls. The Stage-0 sweep replaced three is_none_or calls in pipeline budget checks.",
+    "H267 reviewed staging, rollback, snapshots, output order and Stage-0 calls. Delimiter errors now precede dispatch and restore, and tied bottleneck rows have a total ordering."
   ]
 }

@@ -29,6 +29,10 @@ pub fn authority_boost(pagerank: f32) -> f32 {
 /// Sparse directed weighted relationship graph over [`DocId`]s.
 pub struct EntityGraph<A: Allocator + Clone> {
     edges: Vec<Edge, A>,
+    // Keep the cache with the public, replaceable graph. The same edges can
+    // yield different ranks for different document counts.
+    pub(crate) authority: Vec<f32, A>,
+    pub(crate) authority_doc_count: Option<usize>,
     max_cochange_group: usize,
     alloc: A,
 }
@@ -38,6 +42,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             edges: Vec::new_in(alloc.clone()),
+            authority: Vec::new_in(alloc.clone()),
+            authority_doc_count: None,
             max_cochange_group: MAX_COCHANGE_GROUP,
             alloc,
         }
@@ -64,6 +70,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     /// Removes all edges.
     #[inline]
     pub fn clear(&mut self) {
+        self.authority_doc_count = None;
         self.edges.clear();
     }
 
@@ -72,6 +79,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         if edge.src == edge.dst || !edge.weight.is_finite() || edge.weight <= 0.0 {
             return;
         }
+        self.authority_doc_count = None;
         self.edges.push(edge);
     }
 
@@ -93,6 +101,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         if pair_weight == 0.0 {
             return;
         }
+        self.authority_doc_count = None;
         for (i, &src) in capped.iter().enumerate() {
             for &dst in capped.iter().skip(i + 1) {
                 if src != dst {

@@ -214,7 +214,7 @@ pub fn parse_run_last_table(
 ) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
     let spans = parse_all_spans(telemetry, false);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false, false);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false);
     spans.drop_with_alloc_elems(alloc);
     tbl.push_plan_step("Scan(runs.last, cols=10)");
     tbl
@@ -227,7 +227,7 @@ pub fn parse_run_spans_table(
 ) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
     let spans = parse_all_spans(telemetry, true);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true, false);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true);
     spans.drop_with_alloc_elems(alloc);
     tbl.push_plan_step("Scan(runs.spans, cols=11)");
     tbl
@@ -340,30 +340,12 @@ pub fn rank_bottlenecks_table(
         rows.push(row);
     }
 
-    // Sort descending by `max_recoverable_ms` (col 9), tie-break `wall_ms` (col 1) desc, `phase` (col 0) asc.
+    // Rank by recoverable time and wall time descending, then phase and remaining
+    // metrics ascending. Joined tables can contain several rows for one phase.
     sort_linear_by(rows.as_mut_slice(), |a, b| {
-        let ra = cell_as_f64(a.as_slice().get(9)).unwrap_or(0.0);
-        let rb = cell_as_f64(b.as_slice().get(9)).unwrap_or(0.0);
-        match rb.total_cmp(&ra) {
-            Ordering::Equal => {
-                let wa = cell_as_f64(a.as_slice().get(1)).unwrap_or(0.0);
-                let wb = cell_as_f64(b.as_slice().get(1)).unwrap_or(0.0);
-                match wb.total_cmp(&wa) {
-                    Ordering::Equal => {
-                        let pa = a.as_slice().first();
-                        let pb = b.as_slice().first();
-                        match (pa, pb) {
-                            (Some(x), Some(y)) => x.cmp_order(y),
-                            (None, None | Some(_)) | (Some(_), None) => Ordering::Equal,
-                        }
-                    }
-                    Ordering::Less => Ordering::Less,
-                    Ordering::Greater => Ordering::Greater,
-                }
-            }
-            Ordering::Less => Ordering::Less,
-            Ordering::Greater => Ordering::Greater,
-        }
+        b[9].cmp_order(&a[9])
+            .then_with(|| b[1].cmp_order(&a[1]))
+            .then_with(|| a.as_slice().cmp(b.as_slice()))
     });
 
     let mut out = TableValue::new(columns, rows);
@@ -454,7 +436,6 @@ fn build_bottleneck_table_from_spans(
     spans: &CompactVec<ParsedSpan>,
     cores: f64,
     include_group: bool,
-    sort_desc: bool,
 ) -> TableValue using alloc: Alloc<'_> {
     let mut columns = CompactVec::with_capacity(if include_group { 11 } else { 10 });
     columns.push(CompactString::from_str("phase"));
@@ -493,15 +474,6 @@ fn build_bottleneck_table_from_spans(
         row.push(CellValue::Bool(sp.cold_fast_leak));
         row.push(CellValue::Float(round2(m.max_recoverable_ms)));
         rows.push(row);
-    }
-
-    if sort_desc {
-        let rec_col = columns.len().saturating_sub(1);
-        sort_linear_by(rows.as_mut_slice(), |a, b| {
-            let ra = cell_as_f64(a.as_slice().get(rec_col)).unwrap_or(0.0);
-            let rb = cell_as_f64(b.as_slice().get(rec_col)).unwrap_or(0.0);
-            rb.total_cmp(&ra)
-        });
     }
 
     TableValue::new(columns, rows)

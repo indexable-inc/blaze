@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
 use blaze_own::Alloc;
 pub use blaze_shell_config::{
@@ -61,24 +61,53 @@ fn publish_starter(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    // Leave a concurrent creator's entry intact.
+    publish_file(path, Publication::Create, |file| {
+        write(file)?;
+        file.sync_all()
+    })
+}
+
+pub(crate) fn replace_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    publish_file(path, Publication::Replace, |file| file.write_all(bytes))
+}
+
+enum Publication {
+    Create,
+    Replace,
+}
+
+fn publish_file(
+    path: &Path,
+    mode: Publication,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (temp, mut file) = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".config.toml.{}.{id}.tmp", std::process::id()));
-        match fs::File::create_new(&temp) {
+        let temp = path.with_file_name(format!(".blaze-shell.{}.{id}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => break (temp, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     };
-    let written = write(&mut file).and_then(|()| file.sync_all());
+    let written = write(&mut file);
     drop(file);
-    // Publish complete bytes in one step, leaving a concurrent creator's entry intact.
-    let published = written.and_then(|()| match fs::hard_link(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    });
+    let published = match (written, mode) {
+        (Err(err), Publication::Create | Publication::Replace) => Err(err),
+        (Ok(()), Publication::Create) => match fs::hard_link(&temp, path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        },
+        (Ok(()), Publication::Replace) => match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => Err(err),
+        },
+    };
     match (published, fs::remove_file(&temp)) {
         (Err(err), Err(cleanup)) => Err(io::Error::new(
             err.kind(),
@@ -93,8 +122,7 @@ fn publish_starter(
 /// `(path, mtime, len)` so edits hot-reload immediately with zero lock contention.
 pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
     struct CacheEntry {
-        mtime_ns: u128,
-        len: u64,
+        stamp: Option<(SystemTime, u64)>,
         cfg: Rc<UserConfig<'static>>,
     }
     thread_local! {
@@ -106,37 +134,43 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
     if !path.is_absolute() {
         return Rc::new(UserConfig::empty_in(Alloc::global()));
     }
-    let (mtime_ns, len) = match fs::metadata(&path).ok() {
-        Some(m) => {
-            let mt = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            (mt, m.len())
+    let alloc = Alloc::global();
+    let read_failed = |err: io::Error| {
+        eprintln!("blaze-shell: cannot load {}: {err}", path.display());
+        CACHE.with(|c| c.borrow().get(&path)
+            .map(|entry| Rc::clone(&entry.cfg))
+            .unwrap_or_else(|| Rc::new(UserConfig::empty_in(alloc))))
+    };
+    let stamp = match fs::metadata(&path) {
+        Ok(m) if !m.is_file() => {
+            return read_failed(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
         }
-        None => (0, 0),
+        Ok(m) => match m.modified() {
+            Ok(time) => Some((time, m.len())),
+            Err(err) => return read_failed(err),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return read_failed(err),
     };
 
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .get(&path)
-            .filter(|e| e.mtime_ns == mtime_ns && e.len == len)
+            .filter(|e| e.stamp == stamp)
             .map(|e| Rc::clone(&e.cfg))
     }) {
         return hit;
     }
 
-    let alloc = Alloc::global();
     const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-    let parsed = match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
-        Ok(s) => UserConfig::parse_in(&s, alloc),
-        Err(err) => {
-            if err.kind() != io::ErrorKind::NotFound {
-                eprintln!("blaze-shell: cannot load {}: {err}", path.display());
-            }
-            UserConfig::empty_in(alloc)
-        }
+    let parsed = match stamp {
+        None => UserConfig::empty_in(alloc),
+        Some(_) => match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
+            Ok(s) => UserConfig::parse_in(&s, alloc),
+            // Even NotFound can be transient between stat and open. Never
+            // associate a failed read with the previously observed stamp.
+            Err(err) => return read_failed(err),
+        },
     };
     let rc = Rc::new(parsed);
     CACHE.with(|c| {
@@ -144,7 +178,7 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
         if map.len() > 8 {
             map.clear();
         }
-        map.insert(path, CacheEntry { mtime_ns, len, cfg: Rc::clone(&rc) });
+        map.insert(path, CacheEntry { stamp, cfg: Rc::clone(&rc) });
     });
     rc
 }
@@ -152,6 +186,7 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn only_absolute_xdg_config_overrides_home() {

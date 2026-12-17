@@ -50,7 +50,7 @@ use crate::runs::{
     analyze_ab_table, detect_changepoints_table, parse_kpis_table, parse_run_last_table,
     parse_run_spans_table, rank_bottlenecks_table,
 };
-use crate::syntax::{Tok, TokKind, TokenIter, tokenize};
+use crate::syntax::{Tok, TokKind, TokenIter};
 
 /// Magic header for versioned `.blzrepl` persistent session snapshots.
 pub const SNAPSHOT_MAGIC: &str = "BLZREPL1";
@@ -916,10 +916,39 @@ fn pipeline_tokens<'s>(
     src: &'s str,
 ) -> Result<CompactVec<Tok<'s>>, PipelineError> using alloc: Alloc<'_> {
     const MAX_TOKENS: usize = 65_536;
-    if src.len() > MAX_TOKENS && TokenIter::new(src).nth(MAX_TOKENS).is_some() {
-        return Err(PipelineError::new_in("pipeline token limit exceeded"));
+    // Closure bodies are captured as source and evaluated later. Reject incomplete
+    // input before it can replace a binding or dispatch an earlier action.
+    let mut toks = CompactVec::new();
+    let mut open = CompactVec::new();
+    for tok in TokenIter::new(src) {
+        if toks.len() == MAX_TOKENS {
+            open.free();
+            toks.free();
+            return Err(PipelineError::new_in("pipeline token limit exceeded"));
+        }
+        match tok.kind {
+            TokKind::OpenDelim => open.push(tok.text),
+            TokKind::CloseDelim => {
+                if !matches!(
+                    (open.pop(), tok.text),
+                    (Some("("), ")") | (Some("["), "]") | (Some("{"), "}")
+                ) {
+                    open.free();
+                    toks.free();
+                    return Err(PipelineError::new_in("mismatched pipeline delimiter"));
+                }
+            }
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
+        }
+        toks.push(tok);
     }
-    Ok(tokenize(src))
+    let complete = open.is_empty();
+    open.free();
+    if !complete {
+        toks.free();
+        return Err(PipelineError::new_in("unclosed pipeline delimiter"));
+    }
+    Ok(toks)
 }
 
 // ---------------------------------------------------------------------------
@@ -4108,7 +4137,7 @@ pub fn encode_session_snapshot_json(
             skipped_ephemeral += 1;
             continue;
         }
-        let Some(encoded) = encode_pipeline_value(&b.value, catalog, alloc, 0) else {
+        let Some(encoded) = encode_pipeline_value(&b.value, catalog, 0) else {
             skipped_ephemeral += 1;
             continue;
         };
@@ -4256,12 +4285,11 @@ pub fn decode_session_snapshot_json(
     }
 }
 
-fn encode_pipeline_value<B: Allocator + Clone>(
+fn encode_pipeline_value<'a>(
     val: &PipelineValue,
     catalog: &WorkspaceCatalog,
-    alloc: B,
     depth: usize,
-) -> Option<Value<B>> {
+) -> Option<Value<Alloc<'a>>> using alloc: Alloc<'a> {
     if depth >= MAX_PIPELINE_DEPTH {
         return None;
     }
@@ -4293,7 +4321,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "list", &alloc);
             let mut list = DataVec::with_capacity_in(items.len(), alloc.clone());
             for item in items.iter() {
-                list.push(encode_pipeline_value(item, catalog, alloc.clone(), depth + 1)?);
+                list.push(encode_pipeline_value(item, catalog, depth + 1)?);
             }
             m.insert(DataString::from_str_in("items", alloc), Value::List(list));
         }
@@ -4308,7 +4336,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut fm, "k", f.key.as_str(), &alloc);
                 fm.insert(
                     DataString::from_str_in("v", alloc.clone()),
-                    encode_pipeline_value(&f.value, catalog, alloc.clone(), depth + 1)?,
+                    encode_pipeline_value(&f.value, catalog, depth + 1)?,
                 );
                 flist.push(Value::Map(fm));
             }
@@ -4341,6 +4369,15 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             m.insert(DataString::from_str_in("rows", alloc), Value::List(rows));
         }
         PipelineValue::Closure(cl) => {
+            // Hosts can insert closures without parsing them. Skip the whole
+            // binding if any nested body would prevent restoring the snapshot.
+            match pipeline_tokens(cl.body_src.as_str()) {
+                Ok(toks) => toks.free(),
+                Err(err) => {
+                    err.free();
+                    return None;
+                }
+            }
             put_str(&mut m, "kind", "closure", &alloc);
             let mut params = DataVec::with_capacity_in(cl.params.len(), alloc.clone());
             for p in cl.params.iter() {
@@ -4354,7 +4391,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
                 put_str(&mut cm, "name", cap.name.as_str(), &alloc);
                 cm.insert(
                     DataString::from_str_in("value", alloc.clone()),
-                    encode_pipeline_value(&cap.value, catalog, alloc.clone(), depth + 1)?,
+                    encode_pipeline_value(&cap.value, catalog, depth + 1)?,
                 );
                 caps.push(Value::Map(cm));
             }
@@ -4551,6 +4588,14 @@ fn decode_pipeline_value<'a>(
                 // Validate all field cursors BEFORE allocating linear buffers (zero leak on `?`).
                 let params_v: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("params")?;
                 let body_s: DataString<Alloc<'_>> = f.take("body_src")?;
+                match pipeline_tokens(body_s.as_str()) {
+                    Ok(toks) => toks.free(),
+                    Err(err) => {
+                        let cause = c.invalid("closure.body_src", &err);
+                        err.free();
+                        return Err(cause);
+                    }
+                }
                 let cap_list_opt = match f.cursor_opt("captures")? {
                     Some(cc) => Some(cc.list()?),
                     None => None,

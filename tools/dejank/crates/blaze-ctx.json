@@ -81,6 +81,16 @@
         "crates/blaze-ctx/src/search.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P1",
+      "summary": "Prevent duplicate crate or note IDs from replacing a readable cache with one the loader rejects.",
+      "mechanism": "Share the loader's canonical ID validation with CLI cache encoding and return a publication error before writing any bytes.",
+      "files": [
+        "crates/blaze-ctx/src/tree.rs",
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs"
+      ]
     }
   ],
   "open": [
@@ -107,6 +117,7 @@
     "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989).",
     "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain.",
     "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation.",
-    "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests."
+    "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests.",
+    "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement."
   ]
 }

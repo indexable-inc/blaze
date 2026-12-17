@@ -2358,18 +2358,69 @@ fn builtin_save<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PathRole {
+    Removal,
+    Other,
+}
+
 fn resolve_arg_path<'a>(
     eval: &mut Evaluator<'a, '_>,
     val: &Value<'a>,
     span: Span,
+    role: PathRole,
 ) -> Result<Scoped<'a, String>, Control<'a>> {
     let alloc = eval.alloc();
     let raw = require_string(val, "path", span, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.as_ref();
     let home = eval.state().get_env("HOME");
     let path = resolve_path(cwd, raw.as_str(), home, span, alloc)?;
+    if let PathRole::Removal = role {
+        // Normalization hides a final dot or parent from the host's removal guard.
+        let reserved = |s: &str| matches!(s.trim_end_matches('/').rsplit('/').next(), Some("" | "." | ".."));
+        if reserved(raw.as_str()) || reserved(path.as_str())
+            || (raw.as_str().trim_end_matches('/') == "~" && home.is_some_and(reserved))
+        {
+            return Err(type_err("refusing to remove or move root, . or ..", span, alloc));
+        }
+    }
     eval.charge_bytes(path.len(), span)?;
     Ok(path)
+}
+
+fn request_fs<'a>(
+    eval: &mut Evaluator<'a, '_>,
+    op: FsOp<'a>,
+    span: Span,
+) -> Result<Value<'a>, Control<'a>> {
+    let Answer::Ok = eval.request(Request::FsOp(op), span)? else {
+        return Err(Control::Error(ShellError::new(
+            ErrorKind::Io, span, "unexpected host answer for filesystem operation", eval.alloc(),
+        )));
+    };
+    Ok(Value::Nothing)
+}
+
+fn request_paths<'a>(
+    eval: &mut Evaluator<'a, '_>,
+    args: &EvalArgs<'a>,
+    span: Span,
+    role: PathRole,
+    op: impl Fn(Scoped<'a, String>) -> FsOp<'a>,
+) -> Result<Value<'a>, Control<'a>> {
+    // Host effects cannot be undone. Validate every operand before the first request.
+    let alloc = eval.alloc();
+    let mut paths = Scoped::new(Vec::new(), alloc);
+    for (value, at) in args.pos.iter() {
+        let path = resolve_arg_path(eval, value, *at, role)?;
+        with alloc = alloc { paths.push((path, *at)); }
+    }
+    eval.check_request_batch(paths.len(), span)?;
+    paths.reverse();
+    while let Some((path, at)) = paths.pop() {
+        request_fs(eval, op(path), at)?;
+    }
+    Ok(Value::Nothing)
 }
 
 fn builtin_cp<'a>(
@@ -2378,14 +2429,13 @@ fn builtin_cp<'a>(
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
-    if args.pos.len() < 2 {
+    if args.pos.len() != 2 {
         return Err(arity_err("cp", "expected <src> <dst>", span, alloc));
     }
     let recursive = args.has_flag("recursive", "r");
-    let src = resolve_arg_path(eval, &args.pos[0].0, args.pos[0].1)?;
-    let dst = resolve_arg_path(eval, &args.pos[1].0, args.pos[1].1)?;
-    let _ = eval.request(Request::FsOp(FsOp::Cp { src, dst, recursive }), span)?;
-    Ok(Value::Nothing)
+    let src = resolve_arg_path(eval, &args.pos[0].0, args.pos[0].1, PathRole::Other)?;
+    let dst = resolve_arg_path(eval, &args.pos[1].0, args.pos[1].1, PathRole::Other)?;
+    request_fs(eval, FsOp::Cp { src, dst, recursive }, span)
 }
 
 fn builtin_mv<'a>(
@@ -2394,13 +2444,12 @@ fn builtin_mv<'a>(
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
-    if args.pos.len() < 2 {
+    if args.pos.len() != 2 {
         return Err(arity_err("mv", "expected <src> <dst>", span, alloc));
     }
-    let src = resolve_arg_path(eval, &args.pos[0].0, args.pos[0].1)?;
-    let dst = resolve_arg_path(eval, &args.pos[1].0, args.pos[1].1)?;
-    let _ = eval.request(Request::FsOp(FsOp::Mv { src, dst }), span)?;
-    Ok(Value::Nothing)
+    let src = resolve_arg_path(eval, &args.pos[0].0, args.pos[0].1, PathRole::Removal)?;
+    let dst = resolve_arg_path(eval, &args.pos[1].0, args.pos[1].1, PathRole::Other)?;
+    request_fs(eval, FsOp::Mv { src, dst }, span)
 }
 
 fn builtin_rm<'a>(
@@ -2415,14 +2464,7 @@ fn builtin_rm<'a>(
     let recursive = args.has_flag("recursive", "r");
     let force = args.has_flag("force", "f");
     let permanent = args.has_flag("permanent", "P");
-    for (v, s) in args.pos.iter() {
-        let path = resolve_arg_path(eval, v, *s)?;
-        let _ = eval.request(
-            Request::FsOp(FsOp::Rm { path, recursive, force, permanent }),
-            *s,
-        )?;
-    }
-    Ok(Value::Nothing)
+    request_paths(eval, &args, span, PathRole::Removal, |path| FsOp::Rm { path, recursive, force, permanent })
 }
 
 fn builtin_mkdir<'a>(
@@ -2435,11 +2477,7 @@ fn builtin_mkdir<'a>(
         return Err(arity_err("mkdir", "expected at least one directory path", span, alloc));
     }
     let parents = args.has_flag("parents", "p");
-    for (v, s) in args.pos.iter() {
-        let path = resolve_arg_path(eval, v, *s)?;
-        let _ = eval.request(Request::FsOp(FsOp::Mkdir { path, parents }), *s)?;
-    }
-    Ok(Value::Nothing)
+    request_paths(eval, &args, span, PathRole::Other, |path| FsOp::Mkdir { path, parents })
 }
 
 fn builtin_touch<'a>(
@@ -2451,11 +2489,7 @@ fn builtin_touch<'a>(
     if args.pos.is_empty() {
         return Err(arity_err("touch", "expected at least one file path", span, alloc));
     }
-    for (v, s) in args.pos.iter() {
-        let path = resolve_arg_path(eval, v, *s)?;
-        let _ = eval.request(Request::FsOp(FsOp::Touch { path }), *s)?;
-    }
-    Ok(Value::Nothing)
+    request_paths(eval, &args, span, PathRole::Other, |path| FsOp::Touch { path })
 }
 
 fn builtin_sleep<'a>(
@@ -2557,7 +2591,7 @@ fn builtin_which<'a>(
 fn builtin_ps<'a>(eval: &mut Evaluator<'a, '_>, span: Span) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
     let ans = eval.request(Request::ProcessList, span)?;
-    let Answer::Processes(procs) = ans else {
+    let Answer::Processes(mut procs) = ans else {
         return Err(Control::Error(ShellError::new(
             ErrorKind::Io,
             span,
@@ -2566,6 +2600,14 @@ fn builtin_ps<'a>(eval: &mut Evaluator<'a, '_>, span: Span) -> Result<Value<'a>,
         )));
     };
     eval.charge_cells(6, procs.len(), span)?;
+    procs.sort_unstable_by(|a, b| {
+        a.pid.cmp(&b.pid)
+            .then_with(|| a.ppid.cmp(&b.ppid))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.status.cmp(&b.status))
+            .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct))
+            .then_with(|| a.mem.cmp(&b.mem))
+    });
     let mut table = Table::from_col_names(&["pid", "ppid", "name", "status", "cpu", "mem"], alloc);
     table.set_col_display("name", crate::value::ColDisplay::Process);
     table.set_col_display("status", crate::value::ColDisplay::Status);

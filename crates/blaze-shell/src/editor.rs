@@ -2417,7 +2417,7 @@ impl Editor {
                     *counts.entry(pair[1].as_str()).or_insert(0) += 1;
                 }
             }
-            if let Some((best, _)) = counts.into_iter().max_by_key(|&(_, n)| n) {
+            if let Some((best, _)) = counts.into_iter().max_by_key(|&(name, n)| (n, core::cmp::Reverse(name))) {
                 return Some(best[cur.len()..].to_owned());
             }
         }

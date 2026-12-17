@@ -62,6 +62,7 @@
     "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics.",
     "H190 verified the 128-level JSON and TAB depth limits and preallocations based on materialized data. The audit found no Stage-0 traps or wildcard drift and required no source edits. No P0 or P1 findings remain.",
     "H217 aligned the canonical request size cap with RPC stdin and tightened decoded text validation. No Stage-0 traps, local enum wildcards, process handling or stream readers were found.",
-    "H244 static review found no signature mismatches in allocator, data, JSON or TAB calls or in blaze-cli consumers. The Stage-0 sweep required no source changes."
+    "H244 static review found no signature mismatches in allocator, data, JSON or TAB calls or in blaze-cli consumers. The Stage-0 sweep required no source changes.",
+    "H267 verified deterministic JSON and TAB encoding, ordered argument lists and local decoding state. No unordered output, persistent mutations or targeted Stage-0 traps found."
   ]
 }
