@@ -6,9 +6,9 @@
       "short": "6d20fab337",
       "full": "6d20fab3375a4610b2df7058221780456f2da89f"
     },
-    "total_workspace_crates": 200,
-    "total_ledgers": 240,
-    "workspace_crates_with_ledger": 200,
+    "total_workspace_crates": 199,
+    "total_ledgers": 239,
+    "workspace_crates_with_ledger": 199,
     "workspace_crates_missing_ledger": {
       "count": 0,
       "crates": []
@@ -59,17 +59,16 @@
       ]
     },
     "ledgers_clean": 226,
-    "clean_pct": 94.17,
-    "ledgers_dirty_total": 14,
+    "clean_pct": 94.56,
+    "ledgers_dirty_total": 13,
     "ledgers_dirty_placement_only": {
-      "count": 7,
+      "count": 6,
       "crates": [
         "blaze-build",
         "blaze-c-front",
         "blaze-frost",
         "blaze-kernel",
         "blaze-new",
-        "blaze-whole-opt",
         "paths"
       ]
     },
@@ -1399,7 +1398,6 @@
       "blaze-unwind",
       "blaze-url",
       "blaze-verify",
-      "blaze-whole-opt",
       "blaze-world",
       "blaze-zir",
       "blaze-zstd",
@@ -1424,7 +1422,7 @@
     },
     "clean_with_open_p0_p1": [],
     "placement_nonoptimal": {
-      "count": 9,
+      "count": 8,
       "crates": [
         "blaze-build",
         "blaze-c-front",
@@ -1433,7 +1431,6 @@
         "blaze-hashcons",
         "blaze-kernel",
         "blaze-new",
-        "blaze-whole-opt",
         "paths"
       ],
       "actions": {
@@ -1444,13 +1441,12 @@
         "blaze-hashcons": "Move identity operations to blaze-ids and map operations to blaze-std (merge 12).",
         "blaze-kernel": "Decide integration or archival. Separate trusted verification from solvers if integrated.",
         "blaze-new": "Wire into the CLI and isolate manifest and VCS operations, or retire (merge 15).",
-        "blaze-whole-opt": "Unify layout policy with blaze-std and wire a compiler consumer or retire (merge 13).",
         "paths": "Move syntax tests to test_utils::repo_root, retain blaze-paths for validated paths and retire paths (merge 11)."
       }
     },
     "other_statuses": [],
     "workspace_ledgers_clean": 186,
-    "workspace_ledgers_dirty": 14,
+    "workspace_ledgers_dirty": 13,
     "source_audit": {
       "method": "Raw fixed-string occurrences via rg -o -F with default ignores, including comments, strings, tests and fixtures. Count outer and inner allow separately, macro names with !( and dot methods with (. crates_star_src covers crates/*/src/**/*.rs, crates_recursive_src covers crates/**/src/**/*.rs and root_member_src includes the scripts packages. Raw tools counts use the recorded HEAD version of architecture.json, before this snapshot was written.",
       "crates_and_tools": {
@@ -1566,7 +1562,7 @@
       }
     },
     "ledger_reconciliation": [
-      "All root members have ledgers. Six dirty ledgers have P0 or P1 findings. Seven more need placement decisions and blaze-machine awaits the race.rs review. The two additional placement decisions concern clean blaze-emit and blaze-hashcons.",
+      "All root members have ledgers. Six dirty ledgers have P0 or P1 findings. Six more need placement decisions and blaze-machine awaits the race.rs review. The two additional placement decisions concern clean blaze-emit and blaze-hashcons.",
       "CLI and engine share the pages::encode_par migration at crates/blaze-cli/src/engine_answer.rs:4691. CLI also needs guest completion frames before enabling CompletionV1. Engine retired the reader wrappers in #4035.",
       "Scope added scoped encoders in #4122. The four names_ref.get() calls remain in crates/blaze-cli/src/names.rs. The branded teardown migrations through #4140 leave the blaze-own allocator lifetime and identity P0 open. The WHPX P1 now belongs to a dirty ledger.",
       "Placement-only means nonoptimal placement without a P0 or P1. P2 entries remain visible separately. Proposed splits outside placement_nonoptimal are independent architectural reviews.",
@@ -1577,9 +1573,9 @@
     "open_ledger_items": {
       "P0": 2,
       "P1": 5,
-      "P2": 56,
+      "P2": 54,
       "P3": 10,
-      "scope": "All open entries, counting the CLI and engine records separately. Dirty ledgers contain all P0 and P1 entries and ten P2 entries."
+      "scope": "All open entries, counting the CLI and engine records separately. Dirty ledgers contain all P0 and P1 entries and eight P2 entries."
     },
     "dirty_p2": [
       {
@@ -1625,13 +1621,6 @@
         ]
       },
       {
-        "crate": "blaze-whole-opt",
-        "items": [
-          "H245 unified site selection within blaze-whole-opt. blaze-std still defines its own const policy and no compiler consumer applies the plans. Architecture merge #13 remains open.",
-          "ValidRange endpoints, packing biases, integer facts, guard values and deltas use i64. For blaze-ty i128 domains, check both endpoints and all constants with i64::try_from before planning. On failure omit the packing proof or use ArgFact::Unknown. Never clamp a domain to fit. Widening requires a coordinated API change, wider packed-word support and boundary tests."
-        ]
-      },
-      {
         "crate": "paths",
         "items": [
           "Retire crates/paths after moving 8 project_root() calls in 3 syntax test files to repo_root(). Remove the sole direct consumer in test-utils, both workspace entries, harness references and four ratchet rows. Refresh both lockfiles."
@@ -1639,13 +1628,13 @@
       }
     ],
     "placement_optimal": 231,
-    "placement_optimal_pct": 96.25,
+    "placement_optimal_pct": 96.65,
     "clean_and_optimal": 224
   },
   "workspace_summary": {
-    "total_crate_dirs": 237,
-    "workspace_members_count": 200,
-    "root_members_under_crates": 198,
+    "total_crate_dirs": 236,
+    "workspace_members_count": 199,
+    "root_members_under_crates": 197,
     "non_member_dirs": [
       "crates/bgit",
       "crates/blaze-bstd-convert",
@@ -1689,10 +1678,10 @@
     ],
     "orphan_dirs": [],
     "apps_workspace_members": 84,
-    "tracked_in_dejank_count": 240,
+    "tracked_in_dejank_count": 239,
     "unsynced_count": 0,
-    "total_crates_rs_loc": 4479753,
-    "rs_files": 6980,
+    "total_crates_rs_loc": 4475220,
+    "rs_files": 6974,
     "top_15_crates_by_loc": [
       {
         "crate": "blaze-cli",
@@ -1838,7 +1827,6 @@
       "blaze-tool-size",
       "blaze-tool-top",
       "blaze-tts",
-      "blaze-whole-opt",
       "scripts",
       "scripts-release"
     ],
@@ -1857,7 +1845,6 @@
       "blaze-site-wasm",
       "blaze-state",
       "blaze-tts",
-      "blaze-whole-opt",
       "blaze-cad-poly",
       "blaze-ecs-wasm",
       "blaze-fmt",
@@ -1949,17 +1936,17 @@
     "non_member_dirs_without_manifest": [
       "crates/harness"
     ],
-    "total_packages_under_crates": 283,
+    "total_packages_under_crates": 282,
     "root_members_missing_ledger": 0,
     "nested_fixture_manifests": 281,
     "nested_fixture_packages": 278,
-    "root_members_with_ledger": 200,
+    "root_members_with_ledger": 199,
     "non_workspace_ledgers": 40,
-    "tracked_under_crates_count": 237,
+    "tracked_under_crates_count": 236,
     "workspace_crates_missing_ledger": []
   },
   "methodology": {
-    "snapshot": "Tracked files at the recorded commit. Static analysis only. Ranked proposals and ledger obligations are separate. Completed splits use destination paths and sizes. Source scans use the scopes in convergence_summary.source_audit.",
+    "snapshot": "Tracked files at the recorded commit. Static analysis only. Ranked proposals and ledger obligations are separate. Completed splits use destination paths and sizes. Source scans use the scopes in convergence_summary.source_audit. H453 removes the retired package and ledger from inventory and counts. Raw source audits retain their recorded baseline.",
     "membership": "Cargo.toml [workspace] members crates/* plus scripts and scripts-release, minus exact excludes. All 38 excluded direct packages belong to apps/Cargo.toml. The 39th excluded directory, crates/harness, groups 40 app members and seven vendor packages. Apps also lists six tools/astlog packages. The cef-dll-sys registry patch at apps/Cargo.toml:253-254 is outside direct path edges.",
     "coverage": "Root members use expanded manifest paths and package names matched to ledger filenames. Dirty placement-only requires false placement and no open P0 or P1. Other dirty ledgers with no P0 or P1 have their own group. Placement is independent of clean status. Inventory quotes ledger placement verbatim, including historical sizes. Ranked split sizes use current files. Harness has a rollup ledger. Uncovered nested harness packages and fixtures are separate from root coverage. The allocator scan includes literal lint fixtures. Unsynced individual packages outside the root count uncovered apps and vendor packages, including tools/astlog. The harness ledger matches crates/harness/harness. Only mblaze has no inventory row.",
     "loc": "Physical newline bytes as wc -l across every regular *.rs file including comments, generated sources, fixtures and tests. src_loc and tests_loc use literal subtrees. Inline tests stay in src. Directory and fixture rollups overlap package rows and must not be added again.",
@@ -13171,40 +13158,6 @@
       "placement_review": "retain"
     },
     {
-      "crate": "blaze-whole-opt",
-      "path": "crates/blaze-whole-opt",
-      "workspace": "root",
-      "role": "Whole-Program Cross-Boundary Data-Layout Synthesizer (Hot/Cold Splitting, Automatic SoA Promotion, Range-Driven Bit-Packing), Custom Internal Register-ABI Synthesizer (weighted conflict/affinity coloring preserving AAPCS64/SysV64/Win64 ExternC), and Cross-Boundary Constant, Range & Capability Specializer with code-size budget and blaze-tab reporting (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party deps)",
-      "loc": 4533,
-      "src_loc": 4533,
-      "tests_loc": 0,
-      "dependencies": [],
-      "dev_only": [],
-      "binary": false,
-      "lib": true,
-      "callers": [],
-      "in_degree": 0,
-      "out_degree": 0,
-      "all_in_degree": 0,
-      "all_out_degree": 0,
-      "workspace_in_degree": 0,
-      "workspace_out_degree": 0,
-      "src_files_referencing": {},
-      "ledger_status": "dirty",
-      "ledger_placement": {
-        "optimal": false,
-        "split_candidates": [],
-        "notes": "H225 verified 0 Cargo.toml crate dependencies on blaze-whole-opt and 0 Rust source callers. Outside this crate the only manifest reference is Cargo.toml:525 (workspace dependency declaration). tools/ratchets/orphans.txt:28 records the exception. The only external Rust mentions are comments in crates/blaze-std/src/logical_table.rs:8,14,138,141,157,183,282,288,363,487,608 and crates/blaze-std/src/soa_reflect.rs:9.\n\nH245 implements the core-only selector in layout_policy.rs. choose_layout_from_pgo and synthesize_layout share the same site decision, exposed in LayoutPlan.table_layout. The planner aggregates saturated per-field traffic and uses validated packing widths. Its separate cost candidates retain configurable defaults of 10% peak and 16 rows. A candidate can still be feasible when the site policy prefers AoS.\n\nOption A — wire. Re-export the policy from blaze-std in place of the independent logical_table.rs implementation and exercise both public entry points together. Require layout-free proofs and validate feasibility before applying any plan. Integrate through CompileSession and key plans by inputs and policy version. Compare optimized execution against baseline and remove the orphan entry once consumption is real.\n\nOption B — retire (recommended absent a committed compiler consumer). 1. Recheck dependents and retain the blaze-std selector, exports and tests. 2. Rewrite the listed comments to describe actual behavior. Remove crates/blaze-whole-opt, Cargo.toml:525 and tools/ratchets/orphans.txt:28, then regenerate Cargo.lock. 3. Refresh the architecture inventory and close merge #13 and this ledger. Verify no stale references remain, run workspace dependency and orphan checks and rerun logical table tests."
-      },
-      "placement_review": {
-        "splits": [],
-        "merges": [
-          13
-        ],
-        "invariants": []
-      }
-    },
-    {
       "crate": "blaze-world",
       "path": "crates/blaze-world",
       "workspace": "root",
@@ -19396,7 +19349,7 @@
         "crates/blaze-whole-opt"
       ],
       "loc": 4533,
-      "canonical_home": "blaze-whole-opt",
+      "canonical_home": "blaze-std",
       "caller_count": 0,
       "callers": [],
       "source_packages": [
@@ -19409,9 +19362,9 @@
           "src_reference_files_by_caller": {}
         }
       ],
-      "action": "The whole-opt selector and layout synthesis now share layout_policy.rs (#4103). Unify the remaining blaze-std policy and integrate a compiler consumer or retire the orphan. Preserve i128 bounds when considering i64 packing proofs.",
-      "status": "in_progress",
-      "ref": "#4103"
+      "action": "H453 retired the orphan after confirming zero manifest dependencies and zero Rust callers. The existing layout selector remains in crates/blaze-std/src/logical_table.rs.",
+      "status": "done",
+      "ref": "#4103, H453"
     },
     {
       "rank": 14,
@@ -23082,11 +23035,6 @@
       "crate": "blaze-tts",
       "loc": 6096,
       "review": "Prefer an app-owned example unless the synthesis API has consumers outside the repository."
-    },
-    {
-      "crate": "blaze-whole-opt",
-      "loc": 4533,
-      "review": "Resolve overlap with bstd layout policy. See merge 13."
     },
     {
       "crate": "blaze-cad-poly",

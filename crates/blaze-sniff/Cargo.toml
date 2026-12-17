@@ -2,7 +2,7 @@
 name = "blaze-sniff"
 workspace = "../../apps"
 version = "0.0.0"
-edition = "2024"
+edition = "blaze-2026.11"
 publish = false
 
 [lib]
