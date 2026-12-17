@@ -685,7 +685,7 @@ fn is_value_ident_use(view: &View<'_, '_>, k: usize) -> bool {
 
 /// True when `[` at `k` is an indexing bracket `<expr>[...]` (not an array literal, slice type,
 /// attribute, or macro invocation).
-fn is_index_open(view: &View<'_, '_>, k: usize, floor: usize) -> bool {
+pub(super) fn is_index_open(view: &View<'_, '_>, k: usize, floor: usize) -> bool {
     if k <= floor {
         return false;
     }

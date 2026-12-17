@@ -7,7 +7,7 @@ use crate::engine::K;
 use crate::rules::{View, prefer_expect_over_allow::has_non_empty_reason};
 use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
 
-/// The lexer has already paired delimiters. Index only units with allow/expect tokens,
+/// The lexer has already paired delimiters. Index only units with allow/expect/allow_unsafe tokens,
 /// and allocate only for recognized suppressions. Attribute starts are monotone, so
 /// each rule paints each covered token at most once, even with nested duplicate masks.
 pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc: Alloc<'_> {
@@ -36,7 +36,11 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
             if view.tok(open + 1).is_some_and(|tok| tok.word() == W_CFG_ATTR) {
                 continue;
             }
-            let mut bits = RuleMask::EMPTY;
+            let mut bits = if open + 2 == close && view.is_ident(open + 1, "allow_unsafe") {
+                Rule::ForbidUnsafeByDefault.bit()
+            } else {
+                RuleMask::EMPTY
+            };
             lint_attrs(view, open + 1, close, false, |expect, from, to| {
                 let documented = expect && from == open + 3 && has_non_empty_reason(view, from, to);
                 let mut j = from;
@@ -47,6 +51,8 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
                         if let Some(word) = view.ident(name) {
                             let selected = if qualified {
                                 Rule::lint_bits(word)
+                            } else if word == "unsafe_code" {
+                                Rule::ForbidUnsafeByDefault.bit()
                             } else {
                                 Rule::from_lint(word).map_or(RuleMask::EMPTY, Rule::bit)
                             };

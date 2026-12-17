@@ -73,3 +73,15 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
         sink.report(view.span(i, span_end.unwrap_or(at)), 0);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn casts_skip_quoted_tokens_but_check_evaluated_arguments() {
+    use super::tests::{FILE, found};
+
+    let src = "fn f() { stringify!(x as u32); dbg!(x as u8); }";
+    assert_eq!(
+        found(Rule::BlazeEditionAsCast, src, FILE.in_blaze_edition()),
+        [("blaze-edition-as-cast", "as u8")],
+    );
+}

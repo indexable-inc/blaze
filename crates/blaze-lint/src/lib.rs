@@ -622,6 +622,12 @@ pub enum Rule {
     Stage0UnsupportedStd = 129,
     /// Code generation depends on hash table iteration order.
     UnorderedMapIterInCodegen = 130,
+    /// A production call to an unwrap or expect method in a Blaze edition.
+    UnwrapExpectInProd = 131,
+    /// A production index or slice without a bounds proof in a Blaze edition.
+    UncheckedIndexInProd = 132,
+    /// An unsafe block or declaration without an explicit opt-in in a Blaze edition.
+    ForbidUnsafeByDefault = 133,
 }
 
 impl Rule {
@@ -870,7 +876,8 @@ impl Rule {
             | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
             | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
             | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort
-            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen => {
+            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
+            | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1253,6 +1260,9 @@ pub enum Template {
     UnboundedWithCapacity = 1128,
     Stage0UnsupportedStd = 1129,
     UnorderedMapIterInCodegen = 1130,
+    UnwrapExpectInProd = 1131,
+    UncheckedIndexInProd = 1132,
+    ForbidUnsafeByDefault = 1133,
 }
 
 impl Template {
@@ -1391,7 +1401,8 @@ impl Template {
             | Template::NestedLinearScan
             | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
             | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
-            | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen => {
+            | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
+            | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -2098,12 +2109,19 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub(crate) const BLAZE_EDITION_MASK: RuleMask = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+    /// Blaze-only safety defaults whose levels can be overridden by attributes.
+    pub(crate) const SAFETY_MASK: RuleMask = RuleSet::only(&[
+        Rule::BlazeEditionAsCast,
+        Rule::UnwrapExpectInProd,
+        Rule::UncheckedIndexInProd,
+        Rule::ForbidUnsafeByDefault,
+    ]).enabled;
     /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
     /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
-    /// [`Self::BLAZE_EDITION_MASK`], [`Rule::BlazeEditionAsCast`], and
+    /// [`Self::BLAZE_EDITION_MASK`], [`Self::SAFETY_MASK`], and
     /// [`Rule::RedundantAutoDerive`].
     pub(crate) const BLAZE_EDITION_ONLY_MASK: RuleMask =
-        Self::BLAZE_EDITION_MASK.union(Rule::BlazeEditionAsCast.bit()).union(Rule::RedundantAutoDerive.bit());
+        Self::BLAZE_EDITION_MASK.union(Self::SAFETY_MASK).union(Rule::RedundantAutoDerive.bit());
     /// Bitmask of [`Rule::COMPLEXITY_DENY`].
     pub(crate) const COMPLEXITY_DENY_MASK: RuleMask = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
 
@@ -2141,7 +2159,12 @@ impl RuleSet {
     /// The same set with its Blaze edition gates made consistent with the active edition.
     pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
         let enabled = if blaze_edition {
-            self.enabled.union(Self::BLAZE_EDITION_MASK)
+            let gates = self.enabled.union(Self::BLAZE_EDITION_MASK);
+            if edition::BlazeEdition::LATEST.is_blaze_safe_by_default() {
+                gates.union(Self::SAFETY_MASK).union(Rule::PreferExpectOverAllow.bit())
+            } else {
+                gates
+            }
         } else {
             self.enabled.without(Self::BLAZE_EDITION_ONLY_MASK)
         };
@@ -2187,7 +2210,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 8");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 9");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2283,7 +2306,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 60] = [
+    pub const EDITION: [Rule; 63] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2344,6 +2367,9 @@ impl Step {
         Rule::UnboundedWithCapacity,
         Rule::Stage0UnsupportedStd,
         Rule::UnorderedMapIterInCodegen,
+        Rule::UnwrapExpectInProd,
+        Rule::UncheckedIndexInProd,
+        Rule::ForbidUnsafeByDefault,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2420,7 +2446,10 @@ impl Step {
                 .with(Rule::UncheckedNanPartialCmpSort)
                 .with(Rule::UnboundedWithCapacity)
                 .with(Rule::Stage0UnsupportedStd)
-                .with(Rule::UnorderedMapIterInCodegen),
+                .with(Rule::UnorderedMapIterInCodegen)
+                .with(Rule::UnwrapExpectInProd)
+                .with(Rule::UncheckedIndexInProd)
+                .with(Rule::ForbidUnsafeByDefault),
         }
     }
 
@@ -2456,6 +2485,9 @@ impl Step {
             .with(Rule::UnboundedWithCapacity, edition_error)
             .with(Rule::Stage0UnsupportedStd, edition_error)
             .with(Rule::UnorderedMapIterInCodegen, edition_error)
+            .with(Rule::UnwrapExpectInProd, edition_error)
+            .with(Rule::UncheckedIndexInProd, edition_error)
+            .with(Rule::ForbidUnsafeByDefault, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)

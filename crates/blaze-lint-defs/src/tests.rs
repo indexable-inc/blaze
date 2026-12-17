@@ -69,10 +69,11 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 353);
-    assert_eq!(index::LINT_COUNT, 1466);
+    assert_eq!(blaze_lints().len(), 356);
+    assert_eq!(index::LINT_COUNT, 1469);
     assert_eq!(core::mem::size_of::<LintSet>(), 23 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
+    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 368);
     assert_eq!(groups().len(), 32);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
@@ -126,16 +127,23 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::blaze_edition_deref_impl", false),
         ("blaze::blaze_edition_manual_future", false),
         ("blaze::blaze_edition_as_cast", false),
+        ("blaze::unwrap_expect_in_prod", false),
+        ("blaze::unchecked_index_in_prod", false),
+        ("blaze::forbid_unsafe_by_default", false),
         ("blaze::redundant_auto_derive", true),
     ];
     assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {
         assert!(warns.iter().any(|(name, _)| *name == it.name), "`{}` says when it warns", it.name);
     }
-    // `deny` by default: they fire only where the code asked for them (`#[blaze::checkfree]`,
+    // Deny by default, including edition policy and explicit contracts (`#[blaze::checkfree]`,
     // `#[blaze::nopanic]`, `#[blaze::noalloc]`, `#[blaze::nonblocking]`, `#[blaze::pure]`, a
     // `#[blaze::expect(..)]`, `#![blaze::effects]` or `#![blaze::capabilities]`).
     let deny = [
+        "blaze::blaze_edition_as_cast",
+        "blaze::unwrap_expect_in_prod",
+        "blaze::unchecked_index_in_prod",
+        "blaze::forbid_unsafe_by_default",
         "blaze::checkfree",
         "blaze::nopanic",
         "blaze::noalloc",
@@ -1224,7 +1232,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
 #[test]
 fn correctness_lint_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 13] = [
+    const IDS: [LintId; 17] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
@@ -1238,6 +1246,10 @@ fn correctness_lint_ids_round_trip_through_the_store() {
         LintId::named("blaze::unbounded_with_capacity"),
         LintId::named("blaze::stage0_unsupported_std"),
         LintId::named("blaze::unordered_map_iter_in_codegen"),
+        LintId::named("blaze::blaze_edition_as_cast"),
+        LintId::named("blaze::unwrap_expect_in_prod"),
+        LintId::named("blaze::unchecked_index_in_prod"),
+        LintId::named("blaze::forbid_unsafe_by_default"),
     ];
     let store = Store::default();
     for id in IDS {

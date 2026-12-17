@@ -360,21 +360,18 @@ impl RootMarks {
             let rule = Rule::ALL[at];
             if rule.is_blaze_edition_gate() {
                 levels[at] = if self.blaze_edition { Level::Error } else { Level::Off };
-            } else if matches!(rule, Rule::BlazeEditionAsCast) {
-                if !self.blaze_edition {
-                    levels[at] = Level::Off;
-                } else {
-                    levels[at] = match self.levels.of(rule) {
-                        Some(LevelSet::Allow) => Level::Off,
-                        Some(LevelSet::Warn) => Level::Advice,
-                        Some(LevelSet::Deny | LevelSet::Forbid) | None => Level::Error,
-                    };
-                }
+            } else if RuleSet::SAFETY_MASK.contains(rule) && !self.blaze_edition {
+                levels[at] = Level::Off;
             } else {
                 match self.levels.of(rule) {
                     Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,
                     Some(LevelSet::Warn) => levels[at] = Level::Advice,
                     Some(LevelSet::Allow) => levels[at] = Level::Off,
+                    None if self.blaze_edition && (
+                        RuleSet::SAFETY_MASK.contains(rule)
+                        || (matches!(rule, Rule::WildcardEnumMatch) && BlazeEdition::LATEST.denies_finite_enum_wildcards())
+                        || (matches!(rule, Rule::PreferExpectOverAllow) && BlazeEdition::LATEST.is_blaze_safe_by_default())
+                    ) => levels[at] = Level::Error,
                     None => {}
                 }
             }
@@ -395,6 +392,9 @@ impl RootMarks {
         };
         match head {
             "no_std" if peek_is(sig, TokenKind::CloseBracket) => self.no_std = true,
+            "allow_unsafe" if peek_is(sig, TokenKind::CloseBracket) => {
+                self.levels = self.levels.set(Rule::ForbidUnsafeByDefault.bit(), LevelSet::Allow);
+            }
             "blaze" => match blaze_path(sig) {
                 Some("sans_io") if peek_is(sig, TokenKind::CloseBracket) => self.sans_io = true,
                 Some("driver") if peek_is(sig, TokenKind::CloseBracket) => self.driver = true,
@@ -636,6 +636,10 @@ fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> RuleMask {
                     direct |= Rule::PreferExpectOverAllow.lint() == Some(name);
                 }
             }
+        } else if at_start && kind == TokenKind::Ident && word == "unsafe_code"
+            && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)))
+        {
+            bits = bits.union(Rule::ForbidUnsafeByDefault.bit());
         } else if at_start && kind == TokenKind::Ident && word == "reason" && peek_is(sig, TokenKind::Eq) {
             sig.next();
             if let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() {
@@ -693,7 +697,23 @@ fn trust_unsafe(sig: &mut Peekable<Sig<'_>>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnHeads, RootMarks, Rule};
+    use super::{LevelSet, OwnHeads, RootMarks, Rule};
+
+    #[test]
+    fn only_direct_unsafe_opt_ins_are_inherited_and_forbid_stands() {
+        let rule = Rule::ForbidUnsafeByDefault;
+        for attr in ["#![allow_unsafe(extra)]", "#![allow(other::unsafe_code)]", "#![cfg_attr(test, allow_unsafe)]"] {
+            assert_eq!(RootMarks::read(attr).levels.of(rule), None);
+        }
+        let root = RootMarks::read("#![forbid(unsafe_code)]").inherited();
+        for attr in ["#![allow_unsafe]", "#![allow(dead_code, unsafe_code)]"] {
+            let local = RootMarks::read(attr);
+            assert_eq!(local.inherited().under(RootMarks::NONE).levels.of(rule), Some(LevelSet::Allow));
+            let child = root.under(local);
+            assert_eq!(child.levels.of(rule), Some(LevelSet::Forbid));
+            assert!(child.levels.refused(rule));
+        }
+    }
 
     #[test]
     fn malformed_trust_never_grants_crate_wide_exemption() {

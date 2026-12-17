@@ -29,9 +29,10 @@
 //! [`Scope::marks`] and so in every unit's key.
 
 use blaze_own::{Alloc, cap::Vec};
+use edition::BlazeEdition;
 
 use crate::engine::{Cand, K, Plan, Tok};
-use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT};
+use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_AS, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT, W_UNSAFE};
 use crate::{Arg, Rule, RuleMask, RuleSet, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
@@ -81,6 +82,9 @@ pub(crate) mod unchecked_nan_partial_cmp_sort;
 pub(crate) mod unbounded_with_capacity;
 pub(crate) mod stage0_unsupported_std;
 pub(crate) mod unordered_map_iter_in_codegen;
+mod unwrap_expect_in_prod;
+mod unchecked_index_in_prod;
+mod forbid_unsafe_by_default;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -176,6 +180,9 @@ pub(crate) const MODULES: &[&Module] = &[
     &unbounded_with_capacity::RULE,
     &stage0_unsupported_std::RULE,
     &unordered_map_iter_in_codegen::RULE,
+    &unwrap_expect_in_prod::RULE,
+    &unchecked_index_in_prod::RULE,
+    &forbid_unsafe_by_default::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -289,7 +296,34 @@ pub(crate) const WIRE_CODEC_IMPL: FileMarks = FileMarks(1 << 3);
 /// A local trust grant inherited by a split child, distinct from a proof.
 pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 15);
 
-const _: () = assert!(FILE_MARKS.len() <= 15, "file marks must leave the inherited trust bit free");
+// Suppressions on a parent item must survive when a nested item becomes its own
+// unit. FileMarks already participates in the child's ScopeKey.
+const SAFETY_SUPPRESSIONS: [Rule; 5] = [
+    Rule::BlazeEditionAsCast,
+    Rule::UnwrapExpectInProd,
+    Rule::UncheckedIndexInProd,
+    Rule::ForbidUnsafeByDefault,
+    Rule::PreferExpectOverAllow,
+];
+const SAFETY_START: usize = 15 - SAFETY_SUPPRESSIONS.len();
+const _: () = {
+    assert!(FILE_MARKS.len() <= SAFETY_START, "file marks overlap inherited suppressions");
+    let required = RuleSet::SAFETY_MASK.union(Rule::PreferExpectOverAllow.bit());
+    let mapped = RuleSet::only(&SAFETY_SUPPRESSIONS).enabled_bits();
+    assert!(required.without(mapped).is_empty() && mapped.without(required).is_empty());
+};
+
+pub(crate) const fn inherited_safety(mask: RuleMask) -> FileMarks {
+    let mut bits = 0;
+    let mut at = 0;
+    while at < SAFETY_SUPPRESSIONS.len() {
+        if mask.contains(SAFETY_SUPPRESSIONS[at]) {
+            bits |= 1 << (SAFETY_START + at);
+        }
+        at += 1;
+    }
+    FileMarks(bits)
+}
 
 /// Which [`FILE_MARKS`] a file's own top carries, a bit each (never its crate root's: an
 /// escape hatch does not spread).
@@ -473,6 +507,13 @@ impl<'u, 't> View<'u, 't> {
     pub(crate) fn marked(&self, mark: FileMarks) -> bool {
         self.scope.marks.has(mark)
     }
+
+    #[inline]
+    fn safety_allowed(&self, i: usize, rule: Rule) -> bool {
+        let mark = inherited_safety(rule.bit());
+        (mark != FileMarks::NONE && self.marked(mark))
+            || self.local_allows.get(i).is_some_and(|mask| mask.contains(rule))
+    }
 }
 
 /// Where a module rule's findings go: candidates of its one template, filtered by test code
@@ -554,10 +595,6 @@ pub(crate) fn edition_token(
             sink.template = Template::BlazeEditionManualFuture;
             blaze_edition_manual_future::check_at(view, &mut sink, i);
         }
-        Some("as") if tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast) => {
-            sink.template = Template::BlazeEditionAsCast;
-            blaze_edition_as_cast::check_at(view, &mut sink, i, in_use);
-        }
         Some("struct") if tok.k == K::Ident && rules.runs(Rule::RedundantAutoDerive) => {
             crate::redundant_auto_derive::check_at(view, cands, fix_buf, i);
         }
@@ -605,7 +642,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 36] = [
+const STREAM_TEMPLATES: [Template; 39] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -642,6 +679,9 @@ const STREAM_TEMPLATES: [Template; 36] = [
     Template::UnboundedWithCapacity,
     Template::Stage0UnsupportedStd,
     Template::UnorderedMapIterInCodegen,
+    Template::UnwrapExpectInProd,
+    Template::UncheckedIndexInProd,
+    Template::ForbidUnsafeByDefault,
 ];
 
 const STREAM_MASK: RuleMask = {
@@ -705,14 +745,14 @@ pub(crate) struct Stream<'u> {
     transmutes: transmute_lifetime_extend::Stream<'u>,
     scans: Option<nested_linear_scan::Stream<'u>>,
     macro_skip_until: usize,
-    stage0_skip_until: usize,
+    quoted_until: usize,
     state_skip_until: usize,
     attr_skip_until: usize,
 }
 
 impl<'u> Stream<'u> {
     pub(crate) const fn enabled(rules: &RuleSet) -> bool {
-        rules.runs_any(STREAM_MASK)
+        rules.runs_any(STREAM_MASK) || rules.runs(Rule::BlazeEditionAsCast)
     }
 
     pub(crate) fn new(saw: u64, enabled: bool) -> Self using alloc: Alloc<'_> {
@@ -734,13 +774,13 @@ impl<'u> Stream<'u> {
             transmutes: transmute_lifetime_extend::Stream::new(),
             scans: None,
             macro_skip_until: 0,
-            stage0_skip_until: 0,
+            quoted_until: 0,
             state_skip_until: 0,
             attr_skip_until: 0,
         }
     }
 
-    pub(crate) fn token(&mut self, rules: &RuleSet, view: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize)
+    pub(crate) fn token(&mut self, rules: &RuleSet, view: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize, in_use: bool)
     using alloc: Alloc<'_> {
         let Some(tok) = view.tok(i) else { return };
         let word = tok.word();
@@ -788,9 +828,9 @@ impl<'u> Stream<'u> {
                 lossy_io_in_digest::check_fn(view, &mut self.findings.sink(Template::LossyIoInDigest, alloc), i);
             }
         }
-        if i >= self.stage0_skip_until && !tok.in_attr() && rules.runs(Rule::Stage0UnsupportedStd)
-            && view.scope.statics & crate::allowed::ALLOW_STAGE0 == 0
-        {
+        let stage0 = rules.runs(Rule::Stage0UnsupportedStd) && view.scope.statics & crate::allowed::ALLOW_STAGE0 == 0;
+        let safety = view.scope.blaze_edition && rules.runs_any(RuleSet::SAFETY_MASK);
+        if i >= self.quoted_until && !tok.in_attr() && (stage0 || safety) {
             // Assertions and formatting macros evaluate their arguments. Keep
             // skipping quoted tokens, including stringify! nested inside them.
             if let Some(end) = macro_input_end(view, i) {
@@ -798,12 +838,38 @@ impl<'u> Stream<'u> {
                     | "debug_assert_eq" | "debug_assert_ne" | "format" | "format_args" | "write" | "writeln"
                     | "print" | "println" | "eprint" | "eprintln" | "panic" | "dbg" | "vec"))
                 {
-                    self.stage0_skip_until = end + 1;
+                    self.quoted_until = end + 1;
                 }
             } else if let Some(end) = macro_definition_end(view, i) {
-                self.stage0_skip_until = end + 1;
-            } else if (tok.after_dot() || tok.after_colons()) && stage0_unsupported_std::is_call(view, i) {
+                self.quoted_until = end + 1;
+            } else if stage0 && (tok.after_dot() || tok.after_colons()) && stage0_unsupported_std::is_call(view, i) {
                 self.findings.sink(Template::Stage0UnsupportedStd, alloc).report(view.span(i, i), 0);
+            }
+            if safety && i >= self.quoted_until {
+                if word == W_AS && tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast)
+                    && BlazeEdition::LATEST.is_blaze_safe_by_default() && !view.safety_allowed(i, Rule::BlazeEditionAsCast)
+                {
+                    let mut sink = Sink { cands, template: Template::BlazeEditionAsCast, alloc };
+                    blaze_edition_as_cast::check_at(view, &mut sink, i, in_use);
+                }
+                if word == W_UNSAFE && BlazeEdition::LATEST.forbids_unsafe_by_default()
+                    && rules.runs(Rule::ForbidUnsafeByDefault) && forbid_unsafe_by_default::is_site(view, i)
+                    && !view.safety_allowed(i, Rule::ForbidUnsafeByDefault)
+                {
+                    self.findings.sink(Template::ForbidUnsafeByDefault, alloc).report(view.span(i, i), 0);
+                }
+                if BlazeEdition::LATEST.denies_prod_panics() {
+                    if tok.after_dot() && rules.runs(Rule::UnwrapExpectInProd)
+                        && unwrap_expect_in_prod::is_call(view, i) && !view.safety_allowed(i, Rule::UnwrapExpectInProd)
+                    {
+                        self.findings.sink(Template::UnwrapExpectInProd, alloc).report(view.span(i, i), 0);
+                    }
+                    if tok.k == K::P(b'[') && rules.runs(Rule::UncheckedIndexInProd)
+                        && !view.safety_allowed(i, Rule::UncheckedIndexInProd)
+                    {
+                        unchecked_index_in_prod::check_at(view, &mut self.findings.sink(Template::UncheckedIndexInProd, alloc), i);
+                    }
+                }
             }
         }
         if i >= self.macro_skip_until && tok.k == K::P(b'&') && rules.runs(Rule::UncheckedAlignRound) {
@@ -884,7 +950,9 @@ impl<'u> Stream<'u> {
             self.capabilities.token(view, &mut self.findings.sink(Template::ManualCapThreading, alloc), i);
         }
         self.functional.token(view, i, rules, &mut self.findings, alloc);
-        if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
+        if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow)
+            && !view.marked(inherited_safety(Rule::PreferExpectOverAllow.bit()))
+        {
             prefer_expect_over_allow::check_at(view, &mut self.findings.sink(Template::PreferExpectOverAllow, alloc), i, &mut self.attr_skip_until);
         }
     }
