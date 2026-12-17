@@ -1187,7 +1187,7 @@ fn fetch_github_candidates_live<'a>(
         }
     };
 
-    let mut out = OwnVec::with_capacity_in(parsed.0.len(), alloc);
+    let mut out = OwnVec::new_in(alloc);
     for item in parsed.0.as_slice() {
         let mut value = OwnString::from_str_in("github:", alloc);
         value.push_str(item.insert.as_str());

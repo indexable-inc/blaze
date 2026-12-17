@@ -519,7 +519,7 @@ fn extract_text_from_content_stream<'a>(
             _ => {
                 // Regular token: number or operator.
                 let tok_len = rest.iter().take_while(|&&ch| is_pdf_regular(ch)).count();
-                let (tok, after) = rest.split_at(tok_len);
+                let (tok, after) = rest.split_at_checked(tok_len).ok_or(PdfWarning::MalformedStream)?;
                 rest = after;
 
                 if let Some(num) = parse_pdf_number_int(tok) {
@@ -728,7 +728,7 @@ fn parse_tj_array<'d, 'a>(
                     rest = tail;
                     continue;
                 }
-                let (tok, after) = rest.split_at(len);
+                let (tok, after) = rest.split_at_checked(len).ok_or(PdfWarning::MalformedStream)?;
                 rest = after;
                 if matches!(parse_pdf_number_int(tok), Some(kern) if kern <= -120) {
                     append_separator(out, ' ', max_bytes)?;

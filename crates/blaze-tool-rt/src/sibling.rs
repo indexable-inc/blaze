@@ -370,7 +370,8 @@ pub fn normalize_tool_argv<'a, 'b>(
         .first()
         .is_some_and(|first| accepted_subs.contains(first));
     with alloc = alloc {
-        let mut out = Scratch::with_capacity(tail.len() + if already_has_sub { 1 } else { 2 });
+        let prefix = if already_has_sub { 1 } else { 2 };
+        let mut out = Scratch::with_capacity(tail.len().saturating_add(prefix));
         out.push("blaze");
         if !already_has_sub {
             out.push(default_sub);

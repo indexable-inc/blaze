@@ -49,19 +49,32 @@
         "crates/blaze-tool-repl/src/repl_command.rs",
         "crates/blaze-tool-repl/src/repl_driver.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Check stdin limits and bound initial allocations.",
+      "mechanism": "Convert frame and cell read limits with TryFrom, cap workspace reservations and grow argument and row buffers as needed.",
+      "files": [
+        "crates/blaze-tool-repl/src/host.rs",
+        "crates/blaze-tool-repl/src/main.rs",
+        "crates/blaze-tool-repl/src/repl_command.rs",
+        "crates/blaze-tool-repl/src/repl_driver.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "REPL host/driver crate over sans-IO blaze-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "REPL host/driver crate over sans-IO blaze-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948). H331 reviewed REPL input and workspace limits."
   },
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-repl (#3948).",
     "Subprocess I/O, workspace confinement, JSON session framing, catalog completeness, and turn accounting verified clean (#3924, #3948).",
     "Wave-4 H176 production panic-free and Stage-0 audit closed remaining REPL command/driver panics (#4048).",
     "H216 covered sibling IO, workspace discovery and session staging. No P0 or P1 findings remain.",
-    "H252 reviewed sibling pipes, workspace globbing, session ownership and locked publication against current APIs. No signature mismatches or listed Stage-0 issues found by inspection."
+    "H252 reviewed sibling pipes, workspace globbing, session ownership and locked publication against current APIs. No signature mismatches or listed Stage-0 issues found by inspection.",
+    "H331 static review covered all six production safety rules. No compilation was run."
   ]
 }

@@ -346,7 +346,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
 
     let frame = cx.frame();
     let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
-        blaze_own::Vec::with_capacity_in(args.len(), frame);
+        blaze_own::Vec::with_capacity_in(args.len().min(64), frame);
     raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
     let norm = normalize_tool_argv("mcp", &["mcp"], raw.as_slice(), erased.handle());

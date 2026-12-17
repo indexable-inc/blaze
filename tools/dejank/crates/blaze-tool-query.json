@@ -55,13 +55,22 @@
       "files": [
         "crates/blaze-tool-query/src/query_command.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Bound query string reservations.",
+      "mechanism": "Limit input-derived initial capacities for query text and request bodies.",
+      "files": [
+        "crates/blaze-tool-query/src/query_command.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean query/auth CLI driver over blaze-query and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "Clean query/auth CLI driver over blaze-query and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. Bound query string reservations."
   },
   "conclusions": [
     "Auth logout, option ordering, response validation, and help/version behavior hardened in H41 (#3924).",

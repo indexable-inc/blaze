@@ -199,7 +199,9 @@ impl FleetSampler {
             }
         }
         host.set_core_busy_pct(pcts.get(..n).ok_or_else(invalid_count)?);
-        previous.copy_from_slice(current);
+        for (dst, &ticks) in previous.iter_mut().zip(current) {
+            *dst = ticks;
+        }
         self.prev_core_count = n;
         self.has_prev_cores = true;
 
@@ -521,11 +523,13 @@ pub(crate) fn build_snapshot_value<'a>(
     host.insert(String::from_str_in("load_5m", alloc), Value::Float(f64::from(l5) / 100.0));
     host.insert(String::from_str_in("load_15m", alloc), Value::Float(f64::from(l15) / 100.0));
 
-    let total_read_bps = snap.iter_procs().fold(0u64, |acc, p| acc.saturating_add(p.io_read_bps));
-    let total_write_bps = snap.iter_procs().fold(0u64, |acc, p| acc.saturating_add(p.io_write_bps));
+    let (proc_count, total_read_bps, total_write_bps) = snap.iter_procs().fold(
+        (0u64, 0u64, 0u64),
+        |(n, read, write), p| (n + 1, read.saturating_add(p.io_read_bps), write.saturating_add(p.io_write_bps)),
+    );
 
     let mut summary = Map::new_in(alloc);
-    summary.insert(String::from_str_in("procs", alloc), Value::Int(Int::from_u64(snap.proc_count() as u64)));
+    summary.insert(String::from_str_in("procs", alloc), Value::Int(Int::from_u64(proc_count)));
     summary.insert(
         String::from_str_in("total_cpu_pct", alloc),
         Value::Float(f64::from(snap.total_cpu_pct_x10()) / 10.0),

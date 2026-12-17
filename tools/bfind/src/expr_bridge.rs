@@ -1465,7 +1465,7 @@ fn eval_range_leaf(rf: RangeFilter, ctx: &DocEvalContext<'_, '_>) -> bool {
             ctx.video
                 .and_then(|v| v.duration_secs)
                 .is_some_and(|secs| (0.0..18_446_744_073_709_551_616.0).contains(&secs)
-                    && r.matches(secs as u64))
+                    && r.matches(crate::whole_units(secs)))
         }
         RangeFilter::Resolution(r) => {
             let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));

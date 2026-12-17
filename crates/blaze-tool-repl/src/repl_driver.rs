@@ -538,7 +538,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             if let Some(rc) = staged.rendered.as_ref().filter(|_| is_stateful) {
                 let turn = rc.turn;
                 let bound_var = staged.new_binding.as_ref().map(|b| String::from_str(b.name.as_str()));
-                let mut used_vars = Vec::with_capacity(staged.var_uses.len());
+                let mut used_vars = Vec::new();
                 for u in staged.var_uses.iter() {
                     used_vars.push(String::from_str(u.name.as_str()));
                 }
@@ -935,7 +935,7 @@ fn ensure_dirs<'a>(
     root: &Dir<ReadWrite>,
     rel: &str,
 ) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
-    let mut prefix = guard(String::with_capacity(rel.len()), alloc);
+    let mut prefix = guard(String::new(), alloc);
     for seg in rel.split('/') {
         if seg.is_empty() {
             continue;

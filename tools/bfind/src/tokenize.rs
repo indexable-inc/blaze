@@ -5,6 +5,8 @@
 
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 
+use crate::usize_to_f32;
+
 pub use bfind_expr::{byte_rarity, fold_ascii, pick_rarest_byte_index, to_ascii_lowercase_in};
 
 /// Returns true if `b` is an ASCII alphanumeric byte (word character for identifiers).
@@ -698,12 +700,12 @@ pub fn match_name_term_cased(
             return TokenMatch { kind: MatchKind::ExactToken, coverage: 1.0 };
         }
         if slice.len() > term.len() && starts_with(slice, term) {
-            let cov = term.len() as f32 / slice.len() as f32;
+            let cov = usize_to_f32(term.len()) / usize_to_f32(slice.len());
             if best.kind < MatchKind::PrefixToken || (best.kind == MatchKind::PrefixToken && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::PrefixToken, coverage: cov };
             }
         } else if slice.len() > term.len() && find_sub(slice, term).is_some() {
-            let cov = term.len() as f32 / slice.len() as f32;
+            let cov = usize_to_f32(term.len()) / usize_to_f32(slice.len());
             if best.kind < MatchKind::Substring || (best.kind == MatchKind::Substring && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::Substring, coverage: cov };
             }
@@ -714,7 +716,7 @@ pub fn match_name_term_cased(
     //    AND cross-style compound identifiers (`ThisIsCool` <-> `this_is_cool` <-> `THIS_IS_COOL` <-> `this-is-cool`).
     if best.kind < MatchKind::ExactToken && term.len() >= 2 {
         if let Some(pos) = find_sub(name_bytes, term) {
-            let cov = (term.len() as f32 / name_bytes.len().max(1) as f32).min(1.0);
+            let cov = (usize_to_f32(term.len()) / usize_to_f32(name_bytes.len().max(1))).min(1.0);
             let left_ok = is_token_start_boundary(name_bytes, pos);
             let Some(right_end) = pos.checked_add(term.len()) else { return best };
             let right_ok = is_token_end_boundary(name_bytes, right_end);
@@ -738,7 +740,7 @@ pub fn match_name_term_cased(
                 } else {
                     MatchKind::ExactToken
                 };
-                let cov = (span.len() as f32 / stem.len().max(1) as f32).min(1.0);
+                let cov = (usize_to_f32(span.len()) / usize_to_f32(stem.len().max(1))).min(1.0);
                 if kind > best.kind || (kind == best.kind && cov > best.coverage) {
                     best = TokenMatch { kind, coverage: cov };
                 }
@@ -783,7 +785,7 @@ fn subsequence_coverage_cased(haystack: &[u8], needle: &[u8], case_sensitive: bo
             if ni == needle.len() {
                 let span = hi.checked_sub(first_pos)?.checked_add(1)?;
                 if span <= needle.len().saturating_mul(3).saturating_add(4) {
-                    return Some((needle.len() as f32 / span as f32).min(1.0));
+                    return Some((usize_to_f32(needle.len()) / usize_to_f32(span)).min(1.0));
                 }
                 return None;
             }

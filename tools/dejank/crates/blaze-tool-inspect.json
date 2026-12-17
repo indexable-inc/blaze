@@ -42,13 +42,22 @@
       "files": [
         "crates/blaze-tool-inspect/src/inspect_command.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Bound context and path reservations.",
+      "mechanism": "Limit initial capacities for path strings and context references.",
+      "files": [
+        "crates/blaze-tool-inspect/src/inspect_command.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean inspection CLI crate; Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "Clean inspection CLI crate; Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. Bound context and path reservations."
   },
   "conclusions": [
     "Bounded reads, error propagation, and UTF-8 safety landed in H41 (#3924).",

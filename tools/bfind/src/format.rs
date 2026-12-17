@@ -138,8 +138,9 @@ impl Rgb {
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: u8, b: u8| -> u8 {
-            let v = (a as f32) + ((b as f32) - (a as f32)) * t;
-            v.clamp(0.0, 255.0) as u8
+            let a = f32::from(a);
+            let v = a + (f32::from(b) - a) * t;
+            u8::try_from(crate::whole_units(f64::from(v))).unwrap_or(u8::MAX)
         };
         Self {
             r: mix(self.r, other.r),
@@ -1188,14 +1189,15 @@ fn outcome_to_value<'a>(
     insert_text(&mut root, "root", meta.root_display, alloc);
     insert_u64(&mut root, "elapsed_ms", meta.elapsed_ms, alloc);
     insert_text(&mut root, "index_freshness", meta.index_freshness.as_str(), alloc);
-    insert_u64(&mut root, "total_matches", outcome.all_ranked.len() as u64, alloc);
+    insert_u64(&mut root, "total_matches", u64::try_from(outcome.all_ranked.len()).unwrap_or(u64::MAX), alloc);
     insert_u64(
         &mut root,
         "shown_matches",
-        (outcome.top_dirs.len() + outcome.top_results.len()) as u64,
+        u64::try_from(outcome.top_dirs.len().saturating_add(outcome.top_results.len()))
+            .unwrap_or(u64::MAX),
         alloc,
     );
-    insert_u64(&mut root, "total_projects", outcome.total_projects as u64, alloc);
+    insert_u64(&mut root, "total_projects", u64::try_from(outcome.total_projects).unwrap_or(u64::MAX), alloc);
     insert_u64(&mut root, "files_scanned", stats.total_files_scanned, alloc);
     insert_u64(&mut root, "dirs_scanned", stats.total_dirs_scanned, alloc);
     insert_u64(&mut root, "files_read", stats.total_files_read, alloc);
@@ -1287,9 +1289,9 @@ fn top_facet_list<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Value<SharedAlloc<'a>> {
     let mut pairs: OwnVec<(&str, u64), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = pairs.try_reserve(map.len());
+    let _ = pairs.try_reserve(map.len().min(4096));
     for (k, &cnt) in map.iter() {
-        let _ = pairs.try_push((k.as_str(), cnt));
+        pairs.push((k.as_str(), cnt));
     }
     pairs
         .as_mut_slice()
@@ -1323,11 +1325,11 @@ fn hit_to_value<'a>(hit: &RankedHit<'_>, alloc: SharedAlloc<'a>) -> Value<Shared
     write_tags(hit.tags, &mut tbuf);
     insert_text(&mut m, "match", tbuf.as_str(), alloc);
     if let Some(first) = hit.snippets.first() {
-        insert_u64(&mut m, "line", first.line_no as u64, alloc);
+        insert_u64(&mut m, "line", u64::from(first.line_no), alloc);
         insert_text(&mut m, "snippet", first.text.as_str(), alloc);
     }
     if hit.folded_similar > 0 {
-        insert_u64(&mut m, "folded_similar", hit.folded_similar as u64, alloc);
+        insert_u64(&mut m, "folded_similar", u64::from(hit.folded_similar), alloc);
     }
     Value::Map(m)
 }
@@ -1337,8 +1339,10 @@ fn round2(x: f32) -> f64 {
     if !x.is_finite() {
         return 0.0;
     }
-    let scaled = if x >= 0.0 { (x * 100.0 + 0.5) as i64 } else { (x * 100.0 - 0.5) as i64 };
-    scaled as f64 / 100.0
+    // Match saturating i64 truncation. Both endpoints round to ±2^63 in f64.
+    const LIMIT: f32 = 9_223_372_036_854_775_808.0;
+    let scaled = (x * 100.0 + if x >= 0.0 { 0.5 } else { -0.5 }).clamp(-LIMIT, LIMIT);
+    f64::from(scaled - scaled % 1.0) / 100.0
 }
 
 fn write_tags(tags: MatchTags, out: &mut OwnString<SharedAlloc<'_>>) {

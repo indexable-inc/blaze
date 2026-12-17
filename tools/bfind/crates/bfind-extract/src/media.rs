@@ -238,7 +238,7 @@ fn parse_next_bmff_box(input: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
         return None;
     }
     let clamped_total = total_size.min(input.len());
-    let (box_bytes, remaining) = input.split_at(clamped_total);
+    let (box_bytes, remaining) = input.split_at_checked(clamped_total)?;
     let payload = box_bytes.get(header_len..)?;
     Some((fourcc, payload, remaining))
 }
@@ -275,6 +275,14 @@ fn unwrap_meta_box(payload: &[u8]) -> Option<&[u8]> {
     None
 }
 
+// Both halves convert exactly, so only their sum rounds.
+fn ticks_f64(ticks: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = ticks.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
 fn parse_mvhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
     let Some(&version) = payload.first() else {
         return;
@@ -295,7 +303,7 @@ fn parse_mvhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
         _ => return,
     };
     if timescale > 0 {
-        meta.duration_secs = Some((duration as f64) / (timescale as f64));
+        meta.duration_secs = Some(ticks_f64(duration) / f64::from(timescale));
     }
 }
 
@@ -508,7 +516,7 @@ pub fn extract_webm_metadata<'a>(
     }
 
     if let Some(dur) = raw_duration {
-        meta.duration_secs = Some(dur * (timestamp_scale_ns as f64) / 1_000_000_000.0);
+        meta.duration_secs = Some(dur * ticks_f64(timestamp_scale_ns) / 1_000_000_000.0);
     }
 
     Ok(meta)
@@ -521,7 +529,7 @@ fn parse_next_ebml_element(input: &[u8]) -> Option<(u32, &[u8], &[u8])> {
         Some(n) => n.min(after_size.len()),
         None => after_size.len(),
     };
-    let (payload, remaining) = after_size.split_at(payload_len);
+    let (payload, remaining) = after_size.split_at_checked(payload_len)?;
     Some((id, payload, remaining))
 }
 
@@ -1109,6 +1117,13 @@ fn append_stripped_cue_line(
 // 64-dim Perceptual Visual Descriptor (RGBA8 -> L2-normalized [f32; 64])
 // ============================================================================
 
+fn pixel_count_f32(count: u32) -> f32 {
+    let [a, b, c, d] = count.to_le_bytes();
+    let lo = u16::from_le_bytes([a, b]);
+    let hi = u16::from_le_bytes([c, d]);
+    f32::from(hi) * 65_536.0 + f32::from(lo)
+}
+
 /// Compute a 64-dim L2-normalized perceptual feature descriptor from an RGBA8 frame:
 /// - Dims `0..32`: 32-bin joint RGB color histogram (`4 R × 4 G × 2 B`).
 /// - Dims `32..48`: 4×4 spatial grid mean luminance.
@@ -1176,7 +1191,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
         .zip(spatial_sum.iter().zip(spatial_cnt.iter()))
     {
         if cnt > 0 {
-            *dst = (sum / (cnt as f32)) * 0.25;
+            *dst = (sum / pixel_count_f32(cnt)) * 0.25;
         }
     }
 
@@ -1187,7 +1202,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
         .zip(grid16_sum.iter().zip(grid16_cnt.iter()))
     {
         if cnt > 0 {
-            *dst = sum / (cnt as f32);
+            *dst = sum / pixel_count_f32(cnt);
         }
     }
 

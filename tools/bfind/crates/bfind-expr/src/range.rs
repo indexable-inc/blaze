@@ -238,12 +238,12 @@ fn parse_generic_range<T: Copy + Ord>(
 }
 
 /// Splits `s` into a leading numeric prefix (`[0-9._]`) and a trailing unit suffix.
-fn split_number_and_unit(s: &str) -> (&str, &str) {
+fn split_number_and_unit(s: &str) -> Option<(&str, &str)> {
     let idx = s
         .char_indices()
         .find(|&(_, ch)| !(ch.is_ascii_digit() || ch == '.' || ch == '_'))
         .map_or(s.len(), |(i, _)| i);
-    s.split_at(idx)
+    s.split_at_checked(idx)
 }
 
 /// Parses a non-negative unsigned decimal number multiplied by `unit_scale` using pure integer math
@@ -321,7 +321,7 @@ fn eq_ci(a: &str, b: &str) -> bool {
 
 /// Parses a single size atom (e.g. `500b`, `10kb`, `1.5mb`, `2gb`) into bytes.
 pub fn parse_size_bytes(raw: &str) -> Option<u64> {
-    let (num, unit) = split_number_and_unit(raw.trim());
+    let (num, unit) = split_number_and_unit(raw.trim())?;
     let scale: u64 = if unit.is_empty() || eq_ci(unit, "b") || eq_ci(unit, "byte") || eq_ci(unit, "bytes") {
         1
     } else if eq_ci(unit, "k") || eq_ci(unit, "kb") || eq_ci(unit, "kib") {
@@ -360,7 +360,7 @@ pub fn parse_seconds_atom(raw: &str, allow_calendar_units: bool) -> Option<u64> 
         };
     }
 
-    let (num, unit) = split_number_and_unit(s);
+    let (num, unit) = split_number_and_unit(s)?;
     let scale: u64 = if unit.is_empty() || eq_ci(unit, "s") || eq_ci(unit, "sec") || eq_ci(unit, "secs") {
         1
     } else if eq_ci(unit, "m") || eq_ci(unit, "min") || eq_ci(unit, "mins") {
@@ -403,7 +403,7 @@ pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
     if eq_ci(s, "8k") {
         return Some(4320);
     }
-    let (num, unit) = split_number_and_unit(s);
+    let (num, unit) = split_number_and_unit(s)?;
     if unit.is_empty() || eq_ci(unit, "p") || eq_ci(unit, "px") {
         return parse_u32_digits(num);
     }
@@ -412,7 +412,7 @@ pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
 
 /// Parses a pixel dimension atom (`1920`, `1920px`, `1080p`).
 fn parse_dimension_atom(raw: &str) -> Option<u32> {
-    let (num, unit) = split_number_and_unit(raw.trim());
+    let (num, unit) = split_number_and_unit(raw.trim())?;
     if unit.is_empty() || eq_ci(unit, "px") || eq_ci(unit, "p") {
         parse_u32_digits(num)
     } else {

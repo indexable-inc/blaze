@@ -62,7 +62,7 @@ pub(crate) fn command(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len(), frame);
+    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len().min(64), frame);
     argv.extend(args.each());
     let erased = Erased::new(frame);
     let frame_alloc = erased.handle();

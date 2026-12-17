@@ -50,10 +50,9 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
             }
             return Err(err.into());
         }
-        if raw.as_slice().len() != SLOT_BYTES {
-            return Err(CliError::Text { what: "blaze top: invalid live slot length" });
-        }
-        let slot = LiveSlot::decode(raw.as_slice())
+        let record = <&[u8; SLOT_BYTES]>::try_from(raw.as_slice())
+            .map_err(|_| CliError::Text { what: "blaze top: invalid live slot length" })?;
+        let slot = LiveSlot::decode(record)
             .ok_or(CliError::Text { what: "blaze top: invalid live slot record" })?;
         if !valid_slot_name(name, slot.pid) {
             return Err(CliError::Text { what: "blaze top: invalid live slot PID or filename" });
@@ -69,8 +68,7 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
         } else {
             // Recheck before unlinking. A reused PID can already have
             // published a new record while we queried the old identity.
-            let mut original = [0u8; SLOT_BYTES];
-            original.copy_from_slice(raw.as_slice());
+            let original = *record;
             if directory.reap_if_unchanged(cx, &rel, &original, &mut raw)? {
                 reaped += 1;
             }

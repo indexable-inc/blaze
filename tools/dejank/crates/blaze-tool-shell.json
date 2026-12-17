@@ -32,19 +32,29 @@
       "files": [
         "crates/blaze-tool-shell/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Avoid reserving candidates for an entire response.",
+      "mechanism": "Grow the output vector as suggestions are accepted.",
+      "files": [
+        "crates/blaze-tool-shell/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean shell completion/man-page driver crate; Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "Clean shell completion/man-page driver crate; Wave-3 H91 seam audit complete (#3924, #3948). H331 reviewed completion candidate allocation."
   },
   "conclusions": [
     "Shell escaping, cursor/Unicode bounds, cache validation, and TOML discovery hardened in H41 (#3924).",
     "Guest passthrough completion and dash-prefixed path protection closed in H91 (#3948); zero open P0/P1 findings.",
     "Wave-4 H176 production panic-free and Stage-0 audit confirmed all four source files already clean with zero findings (#4048).",
     "H216 covered completion installation and workspace suggestions. No P0 or P1 findings remain.",
-    "H252 reviewed all four Rust files against the CLI, filesystem, TOML, HTTP, package index and runtime APIs. No signature mismatches or Stage-0 incompatibilities found by inspection."
+    "H252 reviewed all four Rust files against the CLI, filesystem, TOML, HTTP, package index and runtime APIs. No signature mismatches or Stage-0 incompatibilities found by inspection.",
+    "H331 static review covered all six production safety rules. No compilation was run."
   ]
 }
