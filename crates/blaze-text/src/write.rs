@@ -1,9 +1,9 @@
 //! [`Writes`]: the chainable writers, on every [`Put`].
 
-use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple};
+use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple, column_padding};
 use crate::float::Float;
 use crate::int::{Digits, Integer, decimal, nibbles, radix_pow2_into, table};
-use crate::put::{Count, Put};
+use crate::put::Put;
 use crate::show::Show;
 
 /// The writers. Each appends to the sink and returns it, so a line reads left to right:
@@ -368,10 +368,10 @@ pub trait Writes: Put {
     /// `value` right-aligned in a column of `width` characters, as `{:>width}`.
     #[inline]
     fn right<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        self.repeat(' ', width.saturating_sub(count.chars));
-        value.show(self);
+        if let Some(pad) = column_padding(self, value, width, false) {
+            self.repeat(' ', pad);
+            value.show(self);
+        }
         self
     }
 
@@ -379,22 +379,21 @@ pub trait Writes: Put {
     /// after it, as in `core`.
     #[inline]
     fn center<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        let pad = width.saturating_sub(count.chars);
-        self.repeat(' ', pad / 2);
-        value.show(self);
-        self.repeat(' ', pad - pad / 2);
+        if let Some(pad) = column_padding(self, value, width, true) {
+            self.repeat(' ', pad / 2);
+            value.show(self);
+            self.repeat(' ', pad - pad / 2);
+        }
         self
     }
 
     /// `value` left-aligned in a column of `width` characters, as `{:<width}`.
     #[inline]
     fn left<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        value.show(self);
-        self.repeat(' ', width.saturating_sub(count.chars));
+        if let Some(pad) = column_padding(self, value, width, true) {
+            value.show(self);
+            self.repeat(' ', pad);
+        }
         self
     }
 }

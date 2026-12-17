@@ -154,7 +154,7 @@ pub fn read_with_verification(
     // These sections are consecutive. Independently bounding them permits aliases into
     // the header or tree, and an inner tree could extend into the next parse.
     if head[10] != 0 || head[11] != 0 || rows != HEAD * 4 || rows_end != Some(messages)
-        || messages_end.checked_next_multiple_of(8) != Some(tree_at)
+        || aligned_end(messages_end) != Some(tree_at)
         || tree_at.checked_add(tree_len) != Some(len) || len % 8 != 0
     {
         return Err(wrong("invalid parse record layout"));
@@ -337,8 +337,12 @@ pub fn read_with_verification(
     Ok(Parse::with_outline(tree, errors, edition, outline, extensions, verification))
 }
 
+fn aligned_end(len: usize) -> Option<usize> {
+    len.checked_add(7).map(|end| end & !7)
+}
+
 fn pad(out: &mut Vec<u8>) {
-    let end = out.len().checked_next_multiple_of(8).expect("parse padding exceeds address space");
+    let end = aligned_end(out.len()).expect("parse padding exceeds address space");
     out.resize(end, 0);
 }
 

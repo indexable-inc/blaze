@@ -18,7 +18,7 @@
 //! Three bit problems over the flow, solved at block grain (one row per block entry, a block's
 //! statements walked in order), each joined by union:
 //! - maybe storage-live, forward: `StorageLive` gens, `StorageDead` kills; the arguments, and a
-//!   local with no storage statement anywhere in the body, are live from entry;
+//!   local with no `StorageLive` anywhere in the body, are live from entry;
 //! - maybe borrowed, forward: a loan or raw address of a place whose base is local `l` and whose
 //!   projections hold no `Deref` gens `l` (a borrow through a pointer borrows memory outside the
 //!   local's storage); `StorageDead(l)` kills;
@@ -125,10 +125,10 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
     let blocks_u64 = u64::try_from(flow.blocks.len()).unwrap_or(u64::MAX);
     let limit = blocks_u64.saturating_mul(u64::from(flow.locals)).saturating_add(1);
 
-    // Maybe storage-live on entry: the arguments, and every local no storage statement names.
+    // A lone StorageDead ends an implicit entry lifetime, even on a cancel edge.
     let mut named = zeroed(words, alloc);
     for row in flow.stmts.iter() {
-        if let StmtKind::StorageLive(l) | StmtKind::StorageDead(l) = row.kind {
+        if let StmtKind::StorageLive(l) = row.kind {
             bits::put(&mut named, l.index(), true);
         }
     }
@@ -490,7 +490,14 @@ fn live_step<A: Allocator>(flow: &Flow<A>, init: &Inits<A>, s: Stmt, row: &mut [
                 bits::put(row, local(p), true);
             }
         }
-        StmtKind::Activate(l) => bits::put(row, local(flow.loan(l).place), true),
+        StmtKind::Activate(l) => {
+            let loan = flow.loan(l);
+            bits::put(row, local(loan.place), true);
+            // Activation uses the reserved reference as well as its referent (loans.rs).
+            if let StmtKind::Assign { dest, .. } = flow.stmt(loan.at).kind {
+                bits::put(row, local(dest), true);
+            }
+        }
         StmtKind::Switch { on, .. } => bits::put(row, local(on), true),
         // Live across a suspension where the mention dereferences it (loans.rs `uses_and_def`).
         StmtKind::Mention(p) => {

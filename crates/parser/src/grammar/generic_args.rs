@@ -59,80 +59,76 @@ pub(crate) fn generic_arg<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 }
 
 fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    match p.current() {
-        LIFETIME_IDENT if !p.nth_at(1, T![+]) => lifetime_arg(p),
-        // blaze, under `#![blaze::records]`: `type T = Vec<{ a: u8, b: u8 }>;`
-        T!['{'] if types::at_record_type_arg(p) => type_arg(p),
-        T!['{'] | T![true] | T![false] | T![-] => const_arg(p),
-        k if k.is_literal() => const_arg(p),
+    let kind = p.current();
+    if kind == LIFETIME_IDENT && !p.nth_at(1, T![+]) {
+        lifetime_arg(p);
+    } else if kind == T!['{'] && types::at_record_type_arg(p) {
+        type_arg(p);
+    } else if matches!(kind, T!['{'] | T![true] | T![false] | T![-]) || kind.is_literal() {
+        const_arg(p);
+    } else if kind == IDENT && !p.current_edition().at_least_2018() && types::is_dyn_weak(p) {
+        // test edition_2015_dyn_prefix_inside_generic_arg 2015
+        // type A = Foo<dyn T>;
+        p.with_generic_closer(true, type_arg);
+    } else if PATH_NAME_REF_KINDS.contains(kind) {
         // test generic_arg_bounds
         // type Plain = Foo<Item, Item::Item, Item: Bound, Item = Item>;
         // type GenericArgs = Foo<Item<T>, Item::<T>, Item<T>: Bound, Item::<T>: Bound, Item<T> = Item, Item::<T> = Item>;
         // type ParenthesizedArgs = Foo<Item(T), Item::(T), Item(T): Bound, Item::(T): Bound, Item(T) = Item, Item::(T) = Item>;
         // type RTN = Foo<Item(..), Item(..), Item(..): Bound, Item(..): Bound, Item(..) = Item, Item(..) = Item>;
 
-        // test edition_2015_dyn_prefix_inside_generic_arg 2015
-        // type A = Foo<dyn T>;
-        T![ident] if !p.current_edition().at_least_2018() && types::is_dyn_weak(p) => {
-            p.with_generic_closer(true, type_arg);
-        }
         // test macro_inside_generic_arg
         // type A = Foo<syn::Token![_]>;
-        k if PATH_NAME_REF_KINDS.contains(k) => {
-            let m = p.start();
-            name_ref_mod_path(p);
-            paths::opt_path_type_args(p);
-            match p.current() {
-                T![=] => {
-                    p.bump_any();
-                    if types::TYPE_FIRST.contains(p.current()) || types::at_record_type_arg(p) {
-                        // test assoc_type_eq
-                        // type T = StreamingIterator<Item<'a> = &'a T>;
-                        p.with_generic_closer(true, types::type_);
-                    } else if p.at_ts(GENERIC_ARG_RECOVERY_SET) {
-                        // Although `const_arg()` recovers as expected, we want to
-                        // handle those here to give the following message because
-                        // we don't know whether this associated item is a type or
-                        // const at this point.
+        let m = p.start();
+        name_ref_mod_path(p);
+        paths::opt_path_type_args(p);
+        if p.eat(T![=]) {
+            if types::TYPE_FIRST.contains(p.current()) || types::at_record_type_arg(p) {
+                // test assoc_type_eq
+                // type T = StreamingIterator<Item<'a> = &'a T>;
+                p.with_generic_closer(true, types::type_);
+            } else if p.at_ts(GENERIC_ARG_RECOVERY_SET) {
+                // Although `const_arg()` recovers as expected, we want to
+                // handle those here to give the following message because
+                // we don't know whether this associated item is a type or
+                // const at this point.
 
-                        // test_err recover_from_missing_assoc_item_binding
-                        // fn f() -> impl Iterator<Item = , Item = > {}
-                        p.error("missing associated item binding");
-                    } else {
-                        // test assoc_const_eq
-                        // fn foo<F: Foo<N=3>>() {}
-                        // const TEST: usize = 3;
-                        // fn bar<F: Foo<N={TEST}>>() {}
-                        const_arg(p);
-                    }
-                    m.complete(p, ASSOC_TYPE_ARG);
-                }
-                // test assoc_type_bound
-                // type T = StreamingIterator<Item<'a>: Clone>;
-                // type T = StreamingIterator<Item(T): Clone>;
-                T![:] if !p.at(T![::]) => {
-                    generic_params::bounds(p);
-                    m.complete(p, ASSOC_TYPE_ARG);
-                }
-                // Turned out to be just a normal path type (mirror `path_or_macro_type`)
-                _ => {
-                    let m = m.complete(p, PATH_SEGMENT).precede(p).complete(p, PATH);
-                    let m = paths::type_path_for_qualifier(p, m);
-                    let m = if p.at(T![!]) && !p.at(T![!=]) {
-                        let m = m.precede(p);
-                        items::macro_call_after_excl(p);
-                        m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_TYPE)
-                    } else {
-                        m.precede(p).complete(p, PATH_TYPE)
-                    };
-                    p.with_generic_closer(true, |p| {
-                        types::finish_path_type(p, m, true).precede(p).complete(p, TYPE_ARG);
-                    });
-                }
+                // test_err recover_from_missing_assoc_item_binding
+                // fn f() -> impl Iterator<Item = , Item = > {}
+                p.error("missing associated item binding");
+            } else {
+                // test assoc_const_eq
+                // fn foo<F: Foo<N=3>>() {}
+                // const TEST: usize = 3;
+                // fn bar<F: Foo<N={TEST}>>() {}
+                const_arg(p);
             }
+            m.complete(p, ASSOC_TYPE_ARG);
+        } else if p.at(T![:]) && !p.at(T![::]) {
+            // test assoc_type_bound
+            // type T = StreamingIterator<Item<'a>: Clone>;
+            // type T = StreamingIterator<Item(T): Clone>;
+            generic_params::bounds(p);
+            m.complete(p, ASSOC_TYPE_ARG);
+        } else {
+            // Normal path type (mirror `path_or_macro_type`).
+            let m = m.complete(p, PATH_SEGMENT).precede(p).complete(p, PATH);
+            let m = paths::type_path_for_qualifier(p, m);
+            let m = if p.at(T![!]) && !p.at(T![!=]) {
+                let m = m.precede(p);
+                items::macro_call_after_excl(p);
+                m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_TYPE)
+            } else {
+                m.precede(p).complete(p, PATH_TYPE)
+            };
+            p.with_generic_closer(true, |p| {
+                types::finish_path_type(p, m, true).precede(p).complete(p, TYPE_ARG);
+            });
         }
-        _ if p.at_ts(types::TYPE_FIRST) => p.with_generic_closer(true, type_arg),
-        _ => return false,
+    } else if p.at_ts(types::TYPE_FIRST) {
+        p.with_generic_closer(true, type_arg);
+    } else {
+        return false;
     }
     true
 }
@@ -148,41 +144,32 @@ fn lifetime_arg<S: Sink>(p: &mut Parser<'_, S>) {
 pub(super) fn const_arg_expr<S: Sink>(p: &mut Parser<'_, S>) {
     // The tests in here are really for `const_arg`, which wraps the content
     // CONST_ARG.
-    match p.current() {
+    if p.at(T!['{']) {
         // test const_arg_block
         // type T = S<{90 + 2}>;
-        T!['{'] => {
-            expressions::block_expr(p);
-        }
+        expressions::block_expr(p);
+    } else if p.current().is_literal() || matches!(p.current(), T![true] | T![false]) {
         // test const_arg_literal
         // type T = S<"hello", 0xdeadbeef>;
-        k if k.is_literal() => {
-            expressions::literal(p);
-        }
+
         // test const_arg_bool_literal
         // type T = S<true>;
-        T![true] | T![false] => {
-            expressions::literal(p);
-        }
+        expressions::literal(p);
+    } else if p.at(T![-]) {
         // test const_arg_negative_number
         // type T = S<-92>;
-        T![-] => {
-            let lm = p.start();
-            p.bump(T![-]);
-            expressions::literal(p);
-            lm.complete(p, PREFIX_EXPR);
-        }
-        _ if paths::is_path_start(p) => {
-            // This shouldn't be hit by `const_arg`
-            let lm = p.start();
-            paths::expr_path(p);
-            lm.complete(p, PATH_EXPR);
-        }
-        _ => {
-            // test_err recover_from_missing_const_default
-            // struct A<const N: i32 = , const M: i32 =>;
-            p.err_recover("expected a generic const argument", GENERIC_ARG_RECOVERY_SET);
-        }
+        let lm = p.start();
+        p.bump(T![-]);
+        expressions::literal(p);
+        lm.complete(p, PREFIX_EXPR);
+    } else if paths::is_path_start(p) {
+        let lm = p.start();
+        paths::expr_path(p);
+        lm.complete(p, PATH_EXPR);
+    } else {
+        // test_err recover_from_missing_const_default
+        // struct A<const N: i32 = , const M: i32 =>;
+        p.err_recover("expected a generic const argument", GENERIC_ARG_RECOVERY_SET);
     }
 }
 

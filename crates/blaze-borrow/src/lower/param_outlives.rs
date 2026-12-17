@@ -864,7 +864,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                     return self.refuse(Form::SigColumnType, e);
                                 };
                                 let Ok(n) = usize::try_from(n) else { return self.refuse(Form::Bound, e) };
-                                let Some((child, rest)) = rs.split_at_checked(n) else { return self.refuse(Form::SigUnaligned, e) };
+                                if n > rs.len() {
+                                    return self.refuse(Form::SigUnaligned, e);
+                                }
+                                let (child, rest) = rs.split_at(n);
                                 stack.push((x, ArgumentSlots::Clause(child)));
                                 children = ArgumentSlots::Clause(rest);
                             }

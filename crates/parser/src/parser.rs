@@ -90,19 +90,19 @@ pub(super) fn closed_curlies(inp: Tokens<'_>) -> Vec<u64> {
     let mut closed = vec![0u64; inp.len().div_ceil(64)];
     let mut available = 0usize;
     for at in (0..inp.len()).rev() {
-        match inp.kind(at) {
-            EOF => available = 0,
-            T!['}'] => available += 1,
-            T!['{'] => {
-                if inp.contextual_kind(at) != SyntaxKind::LAZY_BODY {
-                    if available == 0 {
-                        continue;
-                    }
-                    available -= 1;
+        let kind = inp.kind(at);
+        if kind == EOF {
+            available = 0;
+        } else if kind == T!['}'] {
+            available += 1;
+        } else if kind == T!['{'] {
+            if inp.contextual_kind(at) != SyntaxKind::LAZY_BODY {
+                if available == 0 {
+                    continue;
                 }
-                closed[at >> 6] |= 1u64 << (at & 63);
+                available -= 1;
             }
-            _ => (),
+            closed[at >> 6] |= 1u64 << (at & 63);
         }
     }
     closed
@@ -499,8 +499,18 @@ impl<'t, S: Sink> Parser<'t, S> {
         let (mut paren, mut brack, mut brace, mut angle) = (0usize, 0usize, 0usize, 0usize);
         while pos < limit {
             let kind = self.inp.kind(pos);
-            let at_top = paren == 0 && brack == 0 && brace == 0 && angle == 0;
-            if at_top {
+            // An unclosed angle in one malformed method must not cause a scan
+            // through every later method. Real delimiters cannot cross these ends.
+            let outside = paren == 0 && brack == 0 && brace == 0;
+            if kind == EOF
+                || (kind == T![')'] && paren == 0)
+                || (kind == T![']'] && brack == 0)
+                || (kind == T!['}'] && brace == 0)
+                || (kind == T![;] && outside)
+            {
+                break;
+            }
+            if outside && angle == 0 {
                 if kind == T![:] {
                     if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![:] {
                         pos += 2;
@@ -508,24 +518,33 @@ impl<'t, S: Sink> Parser<'t, S> {
                     }
                     break;
                 }
-                if matches!(kind, T![,] | T![')'] | T![;] | T!['}'] | EOF) {
+                if kind == T![,] {
                     break;
                 }
             }
-            match kind {
-                T!['('] => paren += 1,
-                T![')'] => paren = paren.saturating_sub(1),
-                T!['['] => brack += 1,
-                T![']'] => brack = brack.saturating_sub(1),
-                T!['{'] => brace += 1,
-                T!['}'] => brace = brace.saturating_sub(1),
-                T![-] | T![=] if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![>] => {
-                    pos += 2;
-                    continue;
+            if kind == T!['('] {
+                paren += 1;
+            } else if kind == T![')'] {
+                paren = paren.saturating_sub(1);
+            } else if kind == T!['['] {
+                brack += 1;
+            } else if kind == T![']'] {
+                brack = brack.saturating_sub(1);
+            } else if kind == T!['{'] {
+                brace += 1;
+            } else if kind == T!['}'] {
+                brace = brace.saturating_sub(1);
+            } else if matches!(kind, T![-] | T![=]) && self.inp.is_joint(pos)
+                && self.inp.kind(pos + 1) == T![>]
+            {
+                pos += 2;
+                continue;
+            } else if outside {
+                if kind == T![<] {
+                    angle += 1;
+                } else if kind == T![>] {
+                    angle = angle.saturating_sub(1);
                 }
-                T![<] if paren == 0 && brack == 0 && brace == 0 => angle += 1,
-                T![>] if paren == 0 && brack == 0 && brace == 0 => angle = angle.saturating_sub(1),
-                _ => {}
             }
             pos += 1;
         }
@@ -581,16 +600,18 @@ impl<'t, S: Sink> Parser<'t, S> {
             if pos >= limit {
                 return None;
             }
-            match self.inp.kind(pos) {
-                T!['}'] => return Some((pos + 1) - self.pos),
-                SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | T![mut] | T![,] | T![-] => pos += 1,
-                T![.] if pos + 1 < limit
-                    && self.inp.is_joint(pos)
-                    && self.inp.kind(pos + 1) == T![.] =>
-                {
-                    pos += 2;
-                }
-                _ => return None,
+            let kind = self.inp.kind(pos);
+            if kind == T!['}'] {
+                return Some((pos + 1) - self.pos);
+            }
+            if matches!(kind, SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | T![mut] | T![,] | T![-]) {
+                pos += 1;
+            } else if kind == T![.] && pos + 1 < limit
+                && self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![.]
+            {
+                pos += 2;
+            } else {
+                return None;
             }
         }
         None
@@ -744,42 +765,52 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.nth_at(0, kind)
     }
 
+    // EOF never occurs inside a composite. Recognition and consumption use the same parts.
+    fn composite(kind: SyntaxKind) -> [SyntaxKind; 3] {
+        static PARTS: [[SyntaxKind; 3]; SyntaxKind::__LAST as usize + 1] = {
+            let mut parts = [[EOF; 3]; SyntaxKind::__LAST as usize + 1];
+            parts[T![-=] as usize] = [T![-], T![=], EOF];
+            parts[T![->] as usize] = [T![-], T![>], EOF];
+            parts[T![::] as usize] = [T![:], T![:], EOF];
+            parts[T![!=] as usize] = [T![!], T![=], EOF];
+            parts[T![..] as usize] = [T![.], T![.], EOF];
+            parts[T![*=] as usize] = [T![*], T![=], EOF];
+            parts[T![/=] as usize] = [T![/], T![=], EOF];
+            parts[T![&&] as usize] = [T![&], T![&], EOF];
+            parts[T![&=] as usize] = [T![&], T![=], EOF];
+            parts[T![%=] as usize] = [T![%], T![=], EOF];
+            parts[T![^=] as usize] = [T![^], T![=], EOF];
+            parts[T![+=] as usize] = [T![+], T![=], EOF];
+            parts[T![<<] as usize] = [T![<], T![<], EOF];
+            parts[T![<=] as usize] = [T![<], T![=], EOF];
+            parts[T![==] as usize] = [T![=], T![=], EOF];
+            parts[T![=>] as usize] = [T![=], T![>], EOF];
+            parts[T![>=] as usize] = [T![>], T![=], EOF];
+            parts[T![>>] as usize] = [T![>], T![>], EOF];
+            parts[T![|=] as usize] = [T![|], T![=], EOF];
+            parts[T![||] as usize] = [T![|], T![|], EOF];
+            parts[T![|>] as usize] = [T![|], T![>], EOF];
+            parts[T![?:] as usize] = [T![?], T![:], EOF];
+            parts[T![...] as usize] = [T![.], T![.], T![.]];
+            parts[T![..=] as usize] = [T![.], T![.], T![=]];
+            parts[T![<<=] as usize] = [T![<], T![<], T![=]];
+            parts[T![>>=] as usize] = [T![>], T![>], T![=]];
+            parts
+        };
+        PARTS[kind as usize]
+    }
+
     pub(crate) fn nth_at(&self, n: usize, kind: SyntaxKind) -> bool {
-        match kind {
-            T![-=] => self.at_composite2(n, T![-], T![=]),
-            T![->] => self.at_composite2(n, T![-], T![>]),
-            T![::] => self.at_composite2(n, T![:], T![:]),
-            T![!=] => self.at_composite2(n, T![!], T![=]),
-            T![..] => self.at_composite2(n, T![.], T![.]),
-            T![*=] => self.at_composite2(n, T![*], T![=]),
-            T![/=] => self.at_composite2(n, T![/], T![=]),
-            T![&&] => self.at_composite2(n, T![&], T![&]),
-            T![&=] => self.at_composite2(n, T![&], T![=]),
-            T![%=] => self.at_composite2(n, T![%], T![=]),
-            T![^=] => self.at_composite2(n, T![^], T![=]),
-            T![+=] => self.at_composite2(n, T![+], T![=]),
-            T![<<] => self.at_composite2(n, T![<], T![<]),
-            T![<=] => self.at_composite2(n, T![<], T![=]),
-            T![==] => self.at_composite2(n, T![=], T![=]),
-            T![=>] => self.at_composite2(n, T![=], T![>]),
-            T![>=] => self.at_composite2(n, T![>], T![=]),
-            T![>>] => self.at_composite2(n, T![>], T![>]),
-            T![|=] => self.at_composite2(n, T![|], T![=]),
-            T![||] => self.at_composite2(n, T![|], T![|]),
-            T![|>] => self.at_composite2(n, T![|], T![>]),
-            // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
-            T![?:] => {
-                self.at_composite2(n, T![?], T![:])
-                    && !self.at_composite3(n, T![?], T![:], T![:])
-            }
-
-            T![...] => self.at_composite3(n, T![.], T![.], T![.]),
-            T![..=] => self.at_composite3(n, T![.], T![.], T![=]),
-            T![<<=] => self.at_composite3(n, T![<], T![<], T![=]),
-            T![>>=] => self.at_composite3(n, T![>], T![>], T![=]),
-
-            _ => self.nth(n) == kind,
+        let [first, second, third] = Self::composite(kind);
+        if first == EOF {
+            return self.nth(n) == kind;
         }
+        if third != EOF {
+            return self.at_composite3(n, first, second, third);
+        }
+        // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
+        self.at_composite2(n, first, second)
+            && (kind != T![?:] || !self.at_composite3(n, first, second, T![:]))
     }
 
     /// Consume the next token if `kind` matches.
@@ -787,33 +818,8 @@ impl<'t, S: Sink> Parser<'t, S> {
         if kind == EOF || !self.at(kind) {
             return false;
         }
-        let n_raw_tokens = match kind {
-            T![-=]
-            | T![->]
-            | T![::]
-            | T![!=]
-            | T![..]
-            | T![*=]
-            | T![/=]
-            | T![&&]
-            | T![&=]
-            | T![%=]
-            | T![^=]
-            | T![+=]
-            | T![<<]
-            | T![<=]
-            | T![==]
-            | T![=>]
-            | T![>=]
-            | T![>>]
-            | T![|=]
-            | T![||]
-            | T![|>]
-            | T![?:] => 2,
-
-            T![...] | T![..=] | T![<<=] | T![>>=] => 3,
-            _ => 1,
-        };
+        let [first, _, third] = Self::composite(kind);
+        let n_raw_tokens = if first == EOF { 1 } else if third == EOF { 2 } else { 3 };
         self.do_bump(kind, n_raw_tokens);
         true
     }
@@ -986,24 +992,21 @@ impl<'t, S: Sink> Parser<'t, S> {
             let mut inner = Vec::new(); // alloc: an error path, one marker a nested pair
             self.bump_any();
             loop {
-                match self.current() {
-                    T!['{'] if self.at_contextual_kw(SyntaxKind::LAZY_BODY) => {
-                        self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
-                    }
-                    T!['{'] => {
-                        inner.push(self.start());
-                        self.bump_any();
-                    }
-                    T!['}'] => {
-                        self.bump_any();
-                        match inner.pop() {
-                            Some(pair) => {
-                                pair.complete(self, ERROR);
-                            }
-                            None => break,
+                if self.at(T!['{']) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
+                    self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
+                } else if self.at(T!['{']) {
+                    inner.push(self.start());
+                    self.bump_any();
+                } else if self.at(T!['}']) {
+                    self.bump_any();
+                    match inner.pop() {
+                        Some(pair) => {
+                            pair.complete(self, ERROR);
                         }
+                        None => break,
                     }
-                    _ => self.bump_any(),
+                } else {
+                    self.bump_any();
                 }
             }
         } else {
@@ -1204,6 +1207,18 @@ mod tests {
     }
 
     #[test]
+    fn unclosed_generic_does_not_scan_later_trait_methods() {
+        let tokens = input(&[
+            SyntaxKind::IDENT, T![<], SyntaxKind::IDENT, T![')'], T![;],
+            T![fn], SyntaxKind::IDENT, T!['('], SyntaxKind::IDENT, T![:],
+        ]);
+        let parser = Parser::new(&tokens);
+        let mut scan = TraitParamScan::default();
+        assert!(!parser.trait2015_param_is_pattern(&mut scan));
+        assert_eq!(scan.boundary, 3);
+    }
+
+    #[test]
     fn missing_commas_share_one_scan_per_trait_parameter_range() {
         let tokens = input(&[
             SyntaxKind::IDENT, SyntaxKind::IDENT, T![,],
@@ -1235,6 +1250,16 @@ mod tests {
         assert_eq!(parser.token_index(), 1);
         parser.err_and_bump("bad group");
         assert_eq!(parser.token_index(), 4);
+
+        let tree = crate::grammar::reparser::<EventSink>(SyntaxKind::TOKEN_TREE, Some(T!['{']), None)
+            .expect("braced token tree reparser");
+        let mut parser = Parser::new_outline(Tokens::new(&words, false));
+        tree(&mut parser);
+        assert_eq!(parser.token_index(), 1);
+        tree(&mut parser);
+        assert_eq!(parser.token_index(), 4);
+        assert!(parser.at(T![;]));
+        assert!(parser.finish().1.is_empty());
 
         // Input::push also accepts an explicit EOF. A close after it cannot
         // be reached by bump_any, so it must not certify the open before it.

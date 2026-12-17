@@ -50,6 +50,25 @@ const CLOSE: SyntaxKind = SyntaxKind(13);
 /// A kind past the word's 10 bits, so its kind is in the side table.
 const FAR: SyntaxKind = SyntaxKind(1500);
 
+#[test]
+fn deep_debug_keeps_depth_without_quadratic_padding() {
+    let mut builder = FlatTreeBuilder::new();
+    for _ in 0..512 {
+        builder.start_node(GROUP);
+    }
+    builder.token(WORD, "é");
+    for _ in 0..512 {
+        builder.finish_node();
+    }
+    let tree = Arc::new(builder.finish());
+    let cursor = Cursor::new_flat_root(Arc::clone(&tree));
+    let shown = format!("{cursor:#?}");
+    assert_eq!(shown, format!("{:#?}", View::root(&tree)));
+    assert_eq!(shown.lines().count(), 513);
+    assert!(shown.lines().last().unwrap().starts_with("[depth 512] "));
+    assert_eq!(cursor.to_string(), "é");
+}
+
 /// A group's text: `[`, words, spaces and groups, `]`.
 fn group_text(rng: &mut SplitMix64, depth: u32, out: &mut String) {
     out.push('[');
@@ -469,7 +488,8 @@ fn a_lazy_node_is_entered_only_when_walked_into() {
         assert!(lazy.is_lazy());
         assert_eq!(lazy.text().as_bytes()[0], b'[');
     }
-    // Reading a lazy node's own kind, range, text and siblings parses nothing.
+    // Reading text, including plain cursor display, parses nothing.
+    assert_eq!(Cursor::new_flat_root(Arc::clone(&tree)).to_string(), root.text());
     assert!(tree.lazies().all(|it| !tree.is_parsed(it)));
     let _ = root.descendants().count();
     assert!(tree.lazies().all(|it| tree.is_parsed(it)));

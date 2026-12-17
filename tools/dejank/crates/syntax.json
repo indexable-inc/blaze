@@ -96,6 +96,18 @@
         "crates/syntax/src/view/node_ext.rs",
         "crates/syntax/src/view/token_ext.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Avoid repeated import ancestor walks and remove Stage-0 API gaps",
+      "mechanism": "Cache enclosing use-list prefixes during preorder validation, check image alignment with checked addition and a mask, and split numeric tokens only on UTF-8 boundaries. Static review only.",
+      "files": [
+        "crates/syntax/src/ast/token_ext.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/tests.rs",
+        "crates/syntax/src/validation.rs"
+      ]
     }
   ],
   "open": [],

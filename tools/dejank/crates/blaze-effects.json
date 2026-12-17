@@ -77,6 +77,16 @@
       "files": [
         "crates/blaze-effects/src/marks.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Include deferred cleanup edges in divergence inference",
+      "mechanism": "Static audit of call, closure, suspension, drop and CFG propagation found that reachability followed Defer but cycle detection omitted it. Include deferred targets in the iterative DFS and add cyclic and acyclic AIR fixtures. No requested Stage-0 patterns found.",
+      "files": [
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
     }
   ],
   "open": [],

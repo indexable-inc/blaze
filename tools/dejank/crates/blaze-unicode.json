@@ -27,6 +27,15 @@
         "crates/blaze-unicode/src/grapheme.rs",
         "crates/blaze-unicode/src/nfd.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P2",
+      "summary": "Preserve checked grapheme boundaries on Stage-0",
+      "mechanism": "Use str::get for both UTF-8 slices at the cluster boundary. Static review only.",
+      "files": [
+        "crates/blaze-unicode/src/grapheme.rs"
+      ]
     }
   ],
   "open": [],

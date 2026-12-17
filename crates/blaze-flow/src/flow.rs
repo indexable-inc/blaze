@@ -506,7 +506,9 @@ impl<A: Allocator> Flow<A> {
                         up.local == row.local && up.depth.checked_add(1) == Some(row.depth)
                     }),
             };
-            if !valid || matches!(row.proj, Some(Proj::Fields(m)) if m as usize >= self.field_masks.len()) {
+            if !valid || (row.of_shared_ref && row.proj != Some(Proj::Deref))
+                || matches!(row.proj, Some(Proj::Fields(m)) if m as usize >= self.field_masks.len())
+            {
                 return Err(Bound::InvalidFlow { table: "places" });
             }
         }
@@ -1137,8 +1139,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         )
     }
 
-    /// As [`Self::project`], the new row marked `mark` (a place is interned by its parent and
-    /// projection: the mark is a fact of those, so a second ask finds the first row).
+    /// As [`Self::project`], accumulating facts even if an unmarked use interned the place first.
     pub fn project_in(&mut self, parent: Place, proj: Proj, mark: PlaceMark) -> Place {
         let Some(&up) = self.flow.places.get(parent.index()) else {
             self.error.get_or_insert(FlowError::InvalidStageA);
@@ -1146,18 +1147,29 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         };
         let id = Place(self.next_id(self.flow.places.len()));
         let flow = &mut self.flow;
-        *self.projections.entry((parent, proj)).or_insert_with(|| {
+        let place = *self.projections.entry((parent, proj)).or_insert_with(|| {
             flow.places.push(PlaceRow {
                 local: up.local,
                 parent: Some(parent),
                 proj: Some(proj),
                 depth: up.depth.saturating_add(1),
-                of_drop_type: mark == PlaceMark::DropField,
-                of_slice: mark == PlaceMark::SliceElement,
-                of_shared_ref: mark == PlaceMark::SharedDeref,
+                of_drop_type: false,
+                of_slice: false,
+                of_shared_ref: false,
             });
             id
-        })
+        });
+        let Some(row) = flow.places.get_mut(place.index()) else {
+            self.error.get_or_insert(FlowError::InvalidStageA);
+            return place;
+        };
+        match mark {
+            PlaceMark::DropField => row.of_drop_type = true,
+            PlaceMark::SliceElement => row.of_slice = true,
+            PlaceMark::SharedDeref => row.of_shared_ref = true,
+            PlaceMark::None => {}
+        }
+        place
     }
 
     pub fn origin(&mut self, placeholder: bool) -> Origin {

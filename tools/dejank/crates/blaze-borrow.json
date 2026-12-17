@@ -63,6 +63,27 @@
         "crates/blaze-borrow/src/lower/tests/coroutine_tests.rs",
         "crates/blaze-borrow/src/relate.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Bound pending type visits, detect trait objects inside OutRef and remove Stage-0 slice API dependencies",
+      "mechanism": "Charge body slot and position walks before enqueueing children. Traverse OutRef during object coercion detection. Use guarded splits and checked ranges, and enumerate fixture variants. Statically reviewed scope exits, activation, freeze and variance. No compilation.",
+      "files": [
+        "crates/blaze-borrow/src/lower/await_call.rs",
+        "crates/blaze-borrow/src/lower/closure.rs",
+        "crates/blaze-borrow/src/lower/generic_call.rs",
+        "crates/blaze-borrow/src/lower/grain.rs",
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/param_outlives.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests/state_recipe.rs",
+        "crates/blaze-borrow/src/lower/tests/region_fixture.rs",
+        "crates/blaze-borrow/src/lower/tests/test_support.rs",
+        "crates/blaze-borrow/src/relate.rs",
+        "crates/blaze-borrow/src/tests.rs"
+      ]
     }
   ],
   "open": [

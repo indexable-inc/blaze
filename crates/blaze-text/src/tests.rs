@@ -1009,6 +1009,31 @@ fn builders_match_core_builders_plain_and_pretty() {
 }
 
 #[test]
+fn padded_debug_keeps_the_depth_limit_and_counts_utf8_columns() {
+    struct Padded;
+    impl crate::DebugForm for Padded {
+        fn debug_form(&self, out: &mut dyn Put) {
+            if out.pretty() {
+                out.debug_tuple("P", |t| t.field_with(|o| {
+                    o.left("é\n", 3).center("🦀\n", 4).right(&crate::Dbg(self), 1);
+                }));
+            } else {
+                out.right(&crate::Dbg(self), 1);
+            }
+        }
+    }
+    assert_eq!(text(|out| _ = out.debug(&Padded)), "<debug depth limit>");
+    let pretty = text(|out| _ = out.debug_pretty(&Padded));
+    assert!(pretty.contains("<debug depth limit>"));
+    let mut measured = Count::new();
+    measured.debug_pretty(&Padded);
+    assert_eq!((measured.bytes, measured.chars), (pretty.len(), pretty.chars().count()));
+    let mut count = Count::new();
+    count.left("é", 2).center("🦀", 3);
+    assert_eq!((count.bytes, count.chars), (9, 5));
+}
+
+#[test]
 fn pretty_debug_matches_core_on_every_shape() {
     // Structs, tuple structs, a unit struct, tuples (one field, several, `()`), `Option` and
     // `Result`, enums by their own form through the builders, arrays and slices (empty too),

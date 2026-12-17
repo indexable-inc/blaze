@@ -145,7 +145,7 @@ fn the_awaitee_is_saved_and_the_pin_is_not() {
         .iter()
         .filter_map(|s| match s.identity {
             Identity::Temp(_, r) => Some(r),
-            _ => None,
+            Identity::Return | Identity::Arg(_) | Identity::Binding(_) => None,
         })
         .collect();
     assert!(roles.contains(&Role::Awaitee), "the future is held across its own suspension: {:?}", recipe.saved);

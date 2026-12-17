@@ -23,8 +23,9 @@ pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
     // * Add validation of doc comments are being attached to nodes
 
     let mut chains = Vec::new();
+    let mut prefixes = Vec::new();
     for node in root.descendants() {
-        validate_node(node, errors, &mut chains);
+        validate_node(node, errors, &mut chains, &mut prefixes);
     }
 }
 
@@ -40,6 +41,7 @@ pub(crate) fn validate_outline(
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate_outline").entered();
     let mut lazies = lazies.iter().peekable();
     let mut chains = Vec::new();
+    let mut prefixes = Vec::new();
     let mut preorder = root.preorder();
     while let Some(event) = preorder.next() {
         let WalkEvent::Enter(node) = event else { continue };
@@ -53,7 +55,7 @@ pub(crate) fn validate_outline(
                 continue;
             }
         }
-        validate_node(node, errors, &mut chains);
+        validate_node(node, errors, &mut chains, &mut prefixes);
     }
 }
 
@@ -62,6 +64,7 @@ fn validate_node<'t>(
     node: Node<'t>,
     errors: &mut Vec<SyntaxError>,
     chains: &mut Vec<(Node<'t>, bool)>,
+    prefixes: &mut Vec<(Node<'t>, bool)>,
 ) {
     use crate::SyntaxKind as K;
     macro_rules! dispatch {
@@ -83,7 +86,7 @@ fn validate_node<'t>(
         RECORD_EXPR_FIELD => RecordExprField(it) => validate_numeric_name(it.name_ref(), errors),
         VISIBILITY => Visibility(it) => validate_visibility(it, errors),
         RANGE_EXPR => RangeExpr(it) => validate_range_expr(it, errors),
-        PATH_SEGMENT => PathSegment(it) => validate_path_keywords(it, errors),
+        PATH_SEGMENT => PathSegment(it) => validate_path_keywords(it, errors, prefixes),
         REF_TYPE => RefType(it) => validate_object_bounds(it.ty(), errors),
         PTR_TYPE => PtrType(it) => validate_object_bounds(it.ty(), errors),
         FN_PTR_TYPE => FnPtrType(it) => validate_object_bounds(it.ret_type().and_then(|ret| ret.ty()), errors),
@@ -310,7 +313,11 @@ fn validate_range_expr(expr: ast::RangeExpr<'_>, errors: &mut Vec<SyntaxError>) 
     }
 }
 
-fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<SyntaxError>) {
+fn validate_path_keywords<'t>(
+    segment: ast::PathSegment<'t>,
+    errors: &mut Vec<SyntaxError>,
+    prefixes: &mut Vec<(Node<'t>, bool)>,
+) {
     let Some(path) = segment.syntax().parent().and_then(ast::Path::cast) else {
         errors.push(SyntaxError::new("Path segment outside a path", segment.syntax().text_range()));
         return;
@@ -325,7 +332,7 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
             ));
         }
     } else if let Some(token) =
-        segment.crate_token().filter(|_| !is_path_start || use_prefix(path).is_some())
+        segment.crate_token().filter(|_| !is_path_start || has_use_prefix(path, prefixes))
     {
         errors.push(SyntaxError::new(
             "The `crate` keyword is only allowed as the first segment of a path",
@@ -333,7 +340,16 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
         ));
     }
 
-    fn use_prefix(mut path: ast::Path<'_>) -> Option<ast::Path<'_>> {
+    fn has_use_prefix<'a>(mut path: ast::Path<'a>, prefixes: &mut Vec<(Node<'a>, bool)>) -> bool {
+        // Siblings in nested pathless lists share the same prefix search. Keep only
+        // enclosing lists in preorder, with the innermost shared list on top.
+        let range = path.syntax().text_range();
+        while prefixes.last().is_some_and(|(list, _)| !list.text_range().contains_range(range)) {
+            prefixes.pop();
+        }
+        let cached = prefixes.last().copied();
+        let start = prefixes.len();
+        let mut found = false;
         for node in path.syntax().ancestors().skip(1) {
             match_ast! {
                 match node {
@@ -341,16 +357,29 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
                         // Even a top-level path exists within a `UseTree` so we must explicitly
                         // allow our path but disallow anything else
                         if tree_path != path {
-                            return Some(tree_path);
+                            found = true;
+                            break;
                         }
                     },
-                    ast::UseTreeList(_) => continue,
+                    ast::UseTreeList(_) => {
+                        if let Some((list, result)) = cached {
+                            if node == list {
+                                found = result;
+                                break;
+                            }
+                        }
+                        prefixes.push((node, false));
+                    },
                     ast::Path(parent) => path = parent,
-                    _ => return None,
+                    _ => break,
                 }
             };
         }
-        None
+        prefixes[start..].reverse();
+        for (_, result) in &mut prefixes[start..] {
+            *result = found;
+        }
+        found
     }
 }
 

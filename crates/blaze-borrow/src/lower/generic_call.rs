@@ -70,7 +70,10 @@ fn schedule_output<A: Allocator + Copy>(
         PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..)
         | PNode::Pat(..) | PNode::Tuple(_) | PNode::Adt(..) => {
             let n = usize::try_from(heads.own(decl).ok()?.get()).ok()?;
-            let (regions, rest) = (*slots).split_at_checked(n)?;
+            if n > slots.len() {
+                return None;
+            }
+            let (regions, rest) = (*slots).split_at(n);
             *slots = rest;
             for &r in regions {
                 out.push(map(r)?);
@@ -493,7 +496,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
             };
             let Ok(n) = usize::try_from(own) else { return Ok(false) };
-            let Some((regions, rest)) = dslots.split_at_checked(n) else { return Ok(false) };
+            if n > dslots.len() {
+                return Ok(false);
+            }
+            let (regions, rest) = dslots.split_at(n);
             let Some(pos) = pos_off.checked_add(own) else { return Ok(false) };
             for (slot, &r) in (pos_off..pos).zip(regions) {
                 bindings.region(r, slot);

@@ -374,7 +374,7 @@ impl Record<'_> {
             }
             // The span is inside a byte slice, whose size is at most isize::MAX.
             let end = start + count * width;
-            next = end.checked_next_multiple_of(8).ok_or(self.wrong("tree alignment overflow"))?;
+            next = end.checked_add(7).ok_or(self.wrong("tree alignment overflow"))? & !7;
             if next > self.at + self.len
                 || bytes.get(end..next).is_none_or(|pad| pad.iter().any(|&b| b != 0))
             {

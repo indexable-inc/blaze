@@ -422,7 +422,7 @@ fn a_borrow_held_across_an_await_is_accepted() {
 fn rc_not_in(interior: &[PTy], rc: Option<PTy>) -> Result<(), String> {
     match rc {
         Some(rc) if interior.contains(&rc) => Err(String::from("Rc<i32> must not be in the interior: it was moved before the await")),
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 

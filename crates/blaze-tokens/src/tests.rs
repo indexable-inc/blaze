@@ -244,6 +244,9 @@ fn every_column_round_trips() {
     let view = t.slice(TokenRange::new(2, 70));
     assert_eq!(view.offset(), 2);
     assert_eq!(view.len(), 68);
+    let mut debug = Text::new();
+    core::fmt::write(&mut debug, format_args!("{view:?}")).unwrap();
+    assert_eq!(debug, "Tokens { offset: 2, len: 68 }");
     for i in 0..view.len() {
         assert_eq!(view.word(i), t.word(i + 2));
         assert_eq!(view.is_joined(i), t.is_joined(i + 2), "the view's joined bit {i}");

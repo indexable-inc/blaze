@@ -354,6 +354,17 @@ fn rust_files_under(dir: &Path, acc: &mut Vec<PathBuf>) {
 }
 
 #[test]
+fn crate_prefix_in_nested_use_lists() {
+    let text = "use {{crate::a, crate::b}, m::{{crate::c, crate::d}}, crate::e};";
+    let errors = SourceFile::parse(text, Edition::CURRENT).errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (error, path) in errors.iter().zip(["crate::c", "crate::d"]) {
+        assert_eq!(error.to_string(), "The `crate` keyword is only allowed as the first segment of a path");
+        assert_eq!(usize::from(error.range().start()), text.find(path).unwrap());
+    }
+}
+
+#[test]
 fn doc_comment_on_literal_expr() {
     let parse = SourceFile::parse("fn f() { ///\n0..0; }", parser::Edition::CURRENT);
     assert!(parse.errors().is_empty());

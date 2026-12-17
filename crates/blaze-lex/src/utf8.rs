@@ -127,7 +127,7 @@ pub(crate) fn first_invalid_scalar(bytes: &[u8]) -> Option<usize> {
         for k in 2..width {
             match bytes.get(at + k) {
                 Some(&next) if (0x80..=0xBF).contains(&next) => {}
-                _ => return Some(at),
+                Some(_) | None => return Some(at),
             }
         }
         at += width;

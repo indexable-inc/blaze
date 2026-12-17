@@ -98,8 +98,8 @@ impl<'a> Iterator for Graphemes<'a> {
             };
             before = after;
         }
-        let (cluster, rest) = self.rest.split_at_checked(end)?;
-        self.rest = rest;
+        let cluster = self.rest.get(..end)?;
+        self.rest = self.rest.get(end..)?;
         Some(cluster)
     }
 }

@@ -134,17 +134,20 @@ fn item_or_macro_here<S: Sink>(
     }
 
     m.abandon(p);
-    match p.current() {
-        T!['{'] => error_block(p, "expected an item"),
-        T!['}'] if !stop_on_r_curly => {
-            let e = p.start();
-            p.error("unmatched `}`");
-            p.bump(T!['}']);
-            e.complete(p, ERROR);
-        }
-        EOF | T!['}'] => p.error("expected an item"),
-        T![let] => error_let_stmt(p, "expected an item"),
-        _ => p.err_and_bump("expected an item"),
+    let kind = p.current();
+    if kind == T!['{'] {
+        error_block(p, "expected an item");
+    } else if kind == T!['}'] && !stop_on_r_curly {
+        let e = p.start();
+        p.error("unmatched `}`");
+        p.bump(T!['}']);
+        e.complete(p, ERROR);
+    } else if matches!(kind, EOF | T!['}']) {
+        p.error("expected an item");
+    } else if kind == T![let] {
+        error_let_stmt(p, "expected an item");
+    } else {
+        p.err_and_bump("expected an item");
     }
 }
 
@@ -259,44 +262,36 @@ pub(super) fn opt_item<S: Sink>(
     // test default_item
     // default impl T for Foo {}
     if p.at_contextual_kw(T![default]) {
-        match p.nth(1) {
-            T![fn] | T![type] | T![const] | T![impl] => {
-                p.bump_remap(T![default]);
-                has_mods = true;
-            }
+        let next = p.nth(1);
+        if matches!(next, T![fn] | T![type] | T![const] | T![impl])
+            || (next == IDENT && p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2))
+        {
+            p.bump_remap(T![default]);
+            has_mods = true;
+        } else if next == T![unsafe] && matches!(p.nth(2), T![impl] | T![fn]) {
             // test default_unsafe_item
             // default unsafe impl T for Foo {
             //     default unsafe fn foo() {}
             // }
-            T![unsafe] if matches!(p.nth(2), T![impl] | T![fn]) => {
-                p.bump_remap(T![default]);
-                p.bump(T![unsafe]);
-                has_mods = true;
-            }
+            p.bump_remap(T![default]);
+            p.bump(T![unsafe]);
+            has_mods = true;
+        } else if next == T![async]
+            && (p.nth_at(2, T![fn]) || (p.nth_at(2, T![unsafe]) && p.nth_at(3, T![fn])))
+        {
             // test default_async_fn
             // impl T for Foo {
             //     default async fn foo() {}
             // }
-            T![async]
-                if p.nth_at(2, T![fn]) || (p.nth_at(2, T![unsafe]) && p.nth_at(3, T![fn])) =>
-            {
-                p.bump_remap(T![default]);
-                p.bump(T![async]);
+            p.bump_remap(T![default]);
+            p.bump(T![async]);
 
-                // test default_async_unsafe_fn
-                // impl T for Foo {
-                //     default async unsafe fn foo() {}
-                // }
-                p.eat(T![unsafe]);
-
-                has_mods = true;
-            }
-            IDENT if p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2) =>
-            {
-                p.bump_remap(T![default]);
-                has_mods = true;
-            }
-            _ => (),
+            // test default_async_unsafe_fn
+            // impl T for Foo {
+            //     default async unsafe fn foo() {}
+            // }
+            p.eat(T![unsafe]);
+            has_mods = true;
         }
     }
 
@@ -304,41 +299,41 @@ pub(super) fn opt_item<S: Sink>(
     eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
 
     // items
-    match p.current() {
-        T![fn] => fn_(p, m, is_in_trait),
-
+    let kind = p.current();
+    if kind == T![fn] {
+        fn_(p, m, is_in_trait);
+    } else if kind == T![mod] && is_unsafe_mod {
         // test unsafe_mod
         // unsafe mod m {}
         // pub unsafe mod n;
-        T![mod] if is_unsafe_mod => mod_item(p, m),
-
-        T![const] if p.nth(1) != T!['{'] && !at_comptime_block(p) => consts::konst(p, m),
-        T![static] if matches!(p.nth(1), IDENT | T![_] | T![mut]) => consts::static_(p, m),
-
-        T![trait] => traits::trait_(p, m),
-        T![impl] => traits::impl_(p, m),
-
-        T![type] if p.nth(1) == T![const] => consts::konst(p, m),
-        T![type] => type_alias(p, m),
-
+        mod_item(p, m);
+    } else if kind == T![const] && p.nth(1) != T!['{'] && !at_comptime_block(p) {
+        consts::konst(p, m);
+    } else if kind == T![static] && matches!(p.nth(1), IDENT | T![_] | T![mut]) {
+        consts::static_(p, m);
+    } else if kind == T![trait] {
+        traits::trait_(p, m);
+    } else if kind == T![impl] {
+        traits::impl_(p, m);
+    } else if kind == T![type] && p.nth(1) == T![const] {
+        consts::konst(p, m);
+    } else if kind == T![type] {
+        type_alias(p, m);
+    } else if kind == T!['{'] && has_extern {
         // test extern_block
         // unsafe extern "C" {}
         // extern {}
-        T!['{'] if has_extern => {
-            extern_item_list(p);
-            m.complete(p, EXTERN_BLOCK);
+        extern_item_list(p);
+        m.complete(p, EXTERN_BLOCK);
+    } else if has_visibility || has_mods {
+        if has_mods {
+            p.error("expected fn, trait or impl");
+        } else {
+            p.error("expected an item");
         }
-
-        _ if has_visibility || has_mods => {
-            if has_mods {
-                p.error("expected fn, trait or impl");
-            } else {
-                p.error("expected an item");
-            }
-            m.complete(p, ERROR);
-        }
-
-        _ => return Err(m),
+        m.complete(p, ERROR);
+    } else {
+        return Err(m);
     }
     Ok(())
 }
@@ -356,55 +351,56 @@ fn at_const_closure<S: Sink>(p: &Parser<'_, S>) -> bool {
 
 fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marker> {
     let la = p.nth(1);
-    match p.current() {
-        T![extern] if la == T![crate] => extern_crate(p, m),
-        T![use] => use_item::use_(p, m),
-        T![mod] => mod_item(p, m),
-
+    let kind = p.current();
+    if kind == T![extern] && la == T![crate] {
+        extern_crate(p, m);
+    } else if kind == T![use] {
+        use_item::use_(p, m);
+    } else if kind == T![mod] {
+        mod_item(p, m);
+    } else if kind == T![type] && la == T![const] {
         // test type_const
         // type const FOO: i32 = 2;
-        T![type] if la == T![const] => consts::konst(p, m),
-        T![type] => type_alias(p, m),
-        T![struct] => adt::strukt(p, m),
-        T![enum] => adt::enum_(p, m),
-        IDENT if p.at_contextual_kw(T![union]) && p.nth(1) == IDENT => adt::union(p, m),
-        IDENT
-            if p.at_contextual_kw(T![machine])
-                && p.nth(1) == IDENT
-                && matches!(p.nth(2), T!['{'] | T![<]) =>
-        {
-            machine_def(p, m)
-        }
-
-        T![macro] => macro_def(p, m),
-        // check if current token is "macro_rules" followed by "!" followed by an identifier
-        IDENT if p.at_contextual_kw(T![macro_rules]) && p.nth_at(1, BANG) && p.nth_at(2, IDENT) => {
-            macro_rules(p, m)
-        }
-
-        T![const]
-            if (la == IDENT || la == T![_] || la == T![mut])
-                && !(p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2)) =>
-        {
-            consts::konst(p, m)
-        }
-        T![static] if (la == IDENT || la == T![_] || la == T![mut]) => consts::static_(p, m),
-
-        IDENT
-            if p.at_contextual_kw(T![builtin])
-                && p.nth_at(1, T![#])
-                && p.nth_at_contextual_kw(2, T![global_asm]) =>
-        {
-            p.bump_remap(T![builtin]);
-            p.bump(T![#]);
-            p.bump_remap(T![global_asm]);
-            // test global_asm
-            // builtin#global_asm("")
-            expressions::parse_asm_expr(p, m);
-        }
-
-        _ => return Err(m),
-    };
+        consts::konst(p, m);
+    } else if kind == T![type] {
+        type_alias(p, m);
+    } else if kind == T![struct] {
+        adt::strukt(p, m);
+    } else if kind == T![enum] {
+        adt::enum_(p, m);
+    } else if kind == IDENT && p.at_contextual_kw(T![union]) && la == IDENT {
+        adt::union(p, m);
+    } else if kind == IDENT
+        && p.at_contextual_kw(T![machine])
+        && la == IDENT
+        && matches!(p.nth(2), T!['{'] | T![<])
+    {
+        machine_def(p, m);
+    } else if kind == T![macro] {
+        macro_def(p, m);
+    } else if kind == IDENT && p.at_contextual_kw(T![macro_rules]) && la == BANG && p.nth_at(2, IDENT) {
+        macro_rules(p, m);
+    } else if kind == T![const]
+        && matches!(la, IDENT | T![_] | T![mut])
+        && !(p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2))
+    {
+        consts::konst(p, m);
+    } else if kind == T![static] && matches!(la, IDENT | T![_] | T![mut]) {
+        consts::static_(p, m);
+    } else if kind == IDENT
+        && p.at_contextual_kw(T![builtin])
+        && la == T![#]
+        && p.nth_at_contextual_kw(2, T![global_asm])
+    {
+        p.bump_remap(T![builtin]);
+        p.bump(T![#]);
+        p.bump_remap(T![global_asm]);
+        // test global_asm
+        // builtin#global_asm("")
+        expressions::parse_asm_expr(p, m);
+    } else {
+        return Err(m);
+    }
     Ok(())
 }
 
@@ -572,16 +568,16 @@ fn macro_rules<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 
     name(p);
 
-    match p.current() {
+    if matches!(p.current(), T!['['] | T!['(']) {
         // test macro_rules_non_brace
         // macro_rules! m ( ($i:ident) => {} );
         // macro_rules! m [ ($i:ident) => {} ];
-        T!['['] | T!['('] => {
-            token_tree(p);
-            p.expect(T![;]);
-        }
-        T!['{'] => token_tree(p),
-        _ => p.error("expected `{`, `[`, `(`"),
+        token_tree(p);
+        p.expect(T![;]);
+    } else if p.at(T!['{']) {
+        token_tree(p);
+    } else {
+        p.error("expected `{`, `[`, `(`");
     }
     m.complete(p, MACRO_RULES);
 }
@@ -597,9 +593,10 @@ fn macro_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
         token_tree(p);
     } else if p.at(T!['(']) {
         token_tree(p);
-        match p.current() {
-            T!['{'] | T!['['] | T!['('] => token_tree(p),
-            _ => p.error("expected `{`, `[`, `(`"),
+        if p.current().is_l_delimiter() {
+            token_tree(p);
+        } else {
+            p.error("expected `{`, `[`, `(`");
         }
     } else {
         p.error("unmatched `(`");
@@ -866,47 +863,58 @@ fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 pub(super) fn macro_call_after_excl<S: Sink>(p: &mut Parser<'_, S>) -> BlockLike {
     p.expect(T![!]);
 
-    match p.current() {
-        T!['{'] => {
+    if p.at(T!['{']) {
+        token_tree(p);
+        BlockLike::Block
+    } else {
+        if matches!(p.current(), T!['('] | T!['[']) {
             token_tree(p);
-            BlockLike::Block
-        }
-        T!['('] | T!['['] => {
-            token_tree(p);
-            BlockLike::NotBlock
-        }
-        _ => {
+        } else {
             p.error("expected `{`, `[`, `(`");
-            BlockLike::NotBlock
         }
+        BlockLike::NotBlock
     }
 }
 
 pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
-    let closing = |kind| match kind {
-        T!['{'] => Some(T!['}']),
-        T!['('] => Some(T![')']),
-        T!['['] => Some(T![']']),
-        _ => None,
+    let closing = |kind: SyntaxKind| {
+        if kind == T!['{'] {
+            Some(T!['}'])
+        } else if kind == T!['('] {
+            Some(T![')'])
+        } else if kind == T!['['] {
+            Some(T![']'])
+        } else {
+            None
+        }
     };
     let Some(mut closing_paren_kind) = closing(p.current()) else {
         p.error("expected `{`, `[`, `(`");
         return;
     };
     let m = p.start();
+    // Depth recovery can enter a token tree at an outline body. Its closing
+    // brace is already inside this token, so never wait for another one.
+    if p.at(T!['{']) && p.at_contextual_kw(LAZY_BODY) {
+        p.bump_lazy(BLOCK_EXPR, 1);
+        m.complete(p, TOKEN_TREE);
+        return;
+    }
     p.bump_any();
 
     // Fast path: flat token tree (no nested delimiters) avoids touching the scratch shelf.
     while !p.at(EOF) && !p.at(closing_paren_kind) {
-        match p.current() {
-            T!['{'] | T!['('] | T!['['] => break,
-            T!['}'] => {
-                p.error("unmatched `}`");
-                m.complete(p, TOKEN_TREE);
-                return;
-            }
-            T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
-            _ => p.bump_any(),
+        let kind = p.current();
+        if kind.is_l_delimiter() {
+            break;
+        } else if kind == T!['}'] {
+            p.error("unmatched `}`");
+            m.complete(p, TOKEN_TREE);
+            return;
+        } else if matches!(kind, T![')'] | T![']']) {
+            p.err_and_bump("unmatched brace");
+        } else {
+            p.bump_any();
         }
     }
     if !matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
@@ -920,6 +928,12 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
         loop {
             while !p.at(EOF) && !p.at(closing_paren_kind) {
                 if let Some(close) = closing(p.current()) {
+                    if p.at(T!['{']) && p.at_contextual_kw(LAZY_BODY) {
+                        let body = p.start();
+                        p.bump_lazy(BLOCK_EXPR, 1);
+                        body.complete(p, TOKEN_TREE);
+                        continue;
+                    }
                     stack.push(current_marker);
                     stack.push(u32::from(u16::from(closing_paren_kind)));
                     closing_paren_kind = close;
@@ -927,11 +941,13 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
                     p.bump_any();
                     continue;
                 }
-                match p.current() {
-                    // Leave the brace for the nearest enclosing braced group.
-                    T!['}'] => break,
-                    T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
-                    _ => p.bump_any(),
+                // Leave the brace for the nearest enclosing braced group.
+                if p.at(T!['}']) {
+                    break;
+                } else if matches!(p.current(), T![')'] | T![']']) {
+                    p.err_and_bump("unmatched brace");
+                } else {
+                    p.bump_any();
                 }
             }
             if stack.is_empty() {

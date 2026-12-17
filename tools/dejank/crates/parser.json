@@ -122,6 +122,33 @@
         "crates/parser/src/token_set.rs",
         "crates/parser/src/unescape.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Bound outline access and avoid repeated parser lookahead",
+      "mechanism": "Reject invalid lazy block offsets and preserve collapsed bodies in token trees. Cache nested angle matches across contract clauses. Stop Rust 2015 trait parameter scans at unmatched closers or top-level semicolons even after an unclosed angle. Replace finite-enum wildcard arms with explicit dispatch.",
+      "files": [
+        "crates/parser/src/grammar.rs",
+        "crates/parser/src/grammar/attributes.rs",
+        "crates/parser/src/grammar/expressions.rs",
+        "crates/parser/src/grammar/expressions/atom.rs",
+        "crates/parser/src/grammar/generic_args.rs",
+        "crates/parser/src/grammar/generic_params.rs",
+        "crates/parser/src/grammar/items.rs",
+        "crates/parser/src/grammar/items/adt.rs",
+        "crates/parser/src/grammar/items/use_item.rs",
+        "crates/parser/src/grammar/patterns.rs",
+        "crates/parser/src/grammar/types.rs",
+        "crates/parser/src/grammar/verify.rs",
+        "crates/parser/src/lexed_str/members.rs",
+        "crates/parser/src/lexed_str/scan.rs",
+        "crates/parser/src/outline.rs",
+        "crates/parser/src/parser.rs",
+        "crates/parser/src/split.rs",
+        "crates/parser/src/tests.rs",
+        "crates/parser/src/tests/row_poly.rs"
+      ]
     }
   ],
   "open": [],
@@ -137,7 +164,8 @@
     "Downstream follow-up (outside H93 scope): thread crate edition into blaze_lex::skip_body_with (SkipOptions) in crates/blaze-zir/src/split.rs and crates/blaze-zir/src/chunk_split.rs instead of edition-unaware skip_body.",
     "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque literals and review ZIR's independent token-digest encoding for malformed-source parity with parser::token_key.",
     "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952).",
-    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration."
+    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
+    "H215 static review only. Reviewed recursion guards and iterative recovery. Compilation and runtime checks remain pending."
   ],
-  "lane": "H183"
+  "lane": "H215"
 }

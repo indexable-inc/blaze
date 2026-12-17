@@ -1501,6 +1501,13 @@ fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable) -> Option<Span> using all
                 let term = body.statements[idx(row.stmts.end) - 1].kind;
                 air_stmt_succs(body.cases, term, |id, _| next.push(idx(id)));
             }
+            // Defer is a nonterminator. Its cleanup can return to the
+            // registering block even when the terminator has no successors.
+            for stmt in &body.statements[row.stmts.range()] {
+                if let StmtKind::Defer(target) = stmt.kind {
+                    next.push(target.index());
+                }
+            }
         }
         succs.push(next);
     }

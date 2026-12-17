@@ -34,7 +34,7 @@ impl<'a> Layout<'a> {
     fn pad(&mut self, align: usize) -> Result<u64, FormatError> {
         let at = u64::try_from(self.end).map_err(|_| FormatError::Header("record offset overflow"))?;
         let invalid = || FormatError::Invalid { at, what: "missing or nonzero record padding" };
-        let end = self.end.checked_next_multiple_of(align).ok_or_else(invalid)?;
+        let end = blaze_format::zero_copy::align_up(self.end, align).map_err(|_| invalid())?;
         let padding = self.buffer.get(self.end..end).ok_or_else(invalid)?;
         if padding.iter().any(|&byte| byte != 0) {
             return Err(invalid());

@@ -19,12 +19,13 @@
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 
+use blaze_format::zero_copy::align_up;
 use blaze_format::{ALIGN, FormatError, HEADER_LEN, Record, Slice, Writer};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, Int, LinearGuard};
 
-use crate::scratch::ScratchVec;
+use crate::scratch::{ScratchVec, scratch_map};
 
 use crate::column::{
     Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_increasing, check_text,
@@ -585,7 +586,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
             if len == 0 {
                 return pos;
             }
-            pos.checked_next_multiple_of(align_of::<T>())
+            align_up(pos, align_of::<T>())
                 .unwrap_or(usize::MAX)
                 .saturating_add(len.saturating_mul(size_of::<T>()))
         }
@@ -665,7 +666,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         pos = push_col::<Text>(pos, path_segments);
         pos = push_col::<ContentId>(pos, vis_keys_bound);
         pos = push_col::<ModuleScopeRoot>(pos, 1);
-        pos.checked_next_multiple_of(ALIGN).unwrap_or(usize::MAX)
+        align_up(pos, ALIGN).unwrap_or(usize::MAX)
     }
 
     /// The [`ModuleScope`] record of this scope, in `alloc`. The bindings are sorted by
@@ -718,19 +719,21 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         let mut strings = Strings::new_in(alloc);
         let mut paths = PathTable::new_in(alloc);
         let mut vis_keys: ScratchVec<'b, ContentId> = ScratchVec::new_in(alloc);
-        let intern_vis = |vis: Visibility, table: &mut ScratchVec<'b, ContentId>| -> Result<(VisibilityTag, u16), BuildError> {
+        // Only the vector sets serialization order. Index first occurrences across all three columns.
+        let mut vis_index = scratch_map::<ContentId, u16>(alloc);
+        let mut intern_vis = |vis: Visibility, table: &mut ScratchVec<'b, ContentId>| -> Result<(VisibilityTag, u16), BuildError> {
             let (tag, key) = vis.to_record();
             if tag == VisibilityTag::Public && key == ZERO {
                 return Ok((tag, NO_VIS_KEY));
             }
-            if let Some(pos) = table.iter().position(|k| *k == key) {
-                let idx = u16::try_from(pos).map_err(|_| BuildError::TooLarge { table: "ModuleScope vis_keys" })?;
+            if let Some(&idx) = vis_index.0.get(&key) {
                 return Ok((tag, idx));
             }
             let idx = u16::try_from(table.len()).ok().filter(|&n| n < NO_VIS_KEY)
                 .ok_or(BuildError::TooLarge { table: "ModuleScope vis_keys" })?;
             with alloc = alloc {
                 table.push(key);
+                vis_index.0.insert(key, idx);
             }
             Ok((tag, idx))
         };

@@ -2396,12 +2396,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let arity = ByFacts(self.facts);
         let mut stack = TyStack::new(root, self.alloc);
         let mut n = 0u64;
-        let mut steps = 0u32;
+        // Budget queued nodes too, as in body_slots_in. Each push costs one
+        // visit even when the child already has a cached count.
+        let mut remaining = (MOST_POSITIONS - 1) as usize;
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             if let Some(cached) = self.npos_cached(t) {
                 n += u64::from(cached);
                 continue;
@@ -2419,11 +2417,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             match node {
-                PNode::Ref(_, i) | PNode::OutRef(i) => stack.push(i),
-                PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) => stack.push(i),
-                PNode::Array(i, _) => stack.push(i),
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) => stack.extend_from_slice(self.list(l, e)?),
-                PNode::Adt(_, l) => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i)
+                | PNode::Pat(i, _) | PNode::Array(i, _) => {
+                    let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                    remaining = left;
+                    stack.push(i);
+                }
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) | PNode::Adt(_, l) => {
+                    let kids = self.list(l, e)?;
+                    let Some(left) = remaining.checked_sub(kids.len()) else { return self.refuse(Form::Bound, e) };
+                    remaining = left;
+                    stack.extend_from_slice(kids);
+                }
                 // Not descended into (as before P0): one position each, counted above.
                 PNode::Opaque(_, _) | PNode::Alias { .. } | PNode::Dynamic(_) => {}
                 // A closure of this body is its captures (the Reference, "Closure types": "A
@@ -2439,6 +2444,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     // closure.rs `sig_slots`).
                     n += u64::from(self.owner_sig_count(ordinal as usize, e)?);
                     for f in grain::capture_fields(ck, ce) {
+                        let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                        remaining = left;
                         if f.how != blaze_typeck::CaptureKind::ByValue {
                             n += 1;
                         }
@@ -2454,10 +2461,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // reference, then the captured type's own.
                 PNode::Future(fe, out, _) => {
                     if <R::Grain as grain::Grain>::SLOTS {
+                        let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                        remaining = left;
                         stack.push(out);
                     }
                     let ck: &'c Checked<'c> = self.ck;
                     for f in grain::capture_fields(ck, fe) {
+                        let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                        remaining = left;
                         if f.how != blaze_typeck::CaptureKind::ByValue {
                             n += 1;
                         }
@@ -7707,7 +7718,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return not_object();
             };
             // The zipped position belongs to both lists.
-            let Some((prefix, [f, ftail @ ..])) = flist.split_at_checked(i) else { return not_object() };
+            let (prefix, [f, ftail @ ..]) = flist.split_at(i) else { return not_object() };
             let Some([t, ttail @ ..]) = tlist.get(i..) else { return not_object() };
             if ftail != ttail {
                 return not_object();
@@ -8133,10 +8144,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match self.node(cur, e)? {
                 PNode::Dynamic(_) => return Ok(true),
-                PNode::Ref(_, i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Array(i, _) | PNode::Pat(i, _) => stack.push(i),
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Array(i, _) | PNode::Pat(i, _) => stack.push(i),
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend_from_slice(self.list(l, e)?),
                 PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
-                | PNode::Never | PNode::OutRef(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Never | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
                 | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
                 | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
                 | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {}
@@ -10174,7 +10185,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for &bound in self.head_list(list, e)? {
             let Ok(bc) = crate::RegionTypes::count(&heads, bound) else { return Ok(false) };
             let bn = bc.len();
-            let Some((bslots, after)) = rest.split_at_checked(bn) else { return Ok(false) };
+            if bn > rest.len() { return Ok(false); }
+            let (bslots, after) = rest.split_at(bn);
             rest = after;
             let predicate = self.head_node(bound, e)?;
             if let PNode::ExTrait(tr, params) = predicate {
@@ -10192,7 +10204,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if !facts.is_fn_trait(tr) || name != out_name { continue }
                 let Ok(tc) = crate::RegionTypes::count(&heads, term) else { return Ok(false) };
                 let Some(split) = bslots.len().checked_sub(tc.len()) else { return self.refuse(Form::Malformed, e) };
-                let Some((input, output)) = bslots.split_at_checked(split) else { return self.refuse(Form::Malformed, e) };
+                let (input, output) = bslots.split_at(split);
                 let params = self.head_list(params, e)?;
                 if params.len() > 1 || (params.is_empty() && !input.is_empty()) {
                     return self.refuse(Form::Malformed, e);
@@ -10230,7 +10242,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return self.refuse(Form::Bound, e);
                 }
                 let Ok(own) = crate::RegionTypes::own(&heads, t) else { return self.refuse(Form::CalleeValueUnknown, e) };
-                let Some((here, rest)) = col.split_at_checked(own.len()) else { return self.refuse(Form::Malformed, e) };
+                if own.len() > col.len() { return self.refuse(Form::Malformed, e); }
+                let (here, rest) = col.split_at(own.len());
                 for &r in here {
                     if let Region::Late { binder, .. } = r {
                         if outer_binder.replace(binder).is_some_and(|prev| prev != binder) {
@@ -11237,7 +11250,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let mut rest = kids_slots;
             for (idx, &kid) in kids.iter().enumerate() {
                 let Ok(kc) = crate::RegionTypes::count(heads, kid) else { return Ok(None) };
-                let Some((kslots, next)) = rest.split_at_checked(kc.len()) else { return Ok(None) };
+                if kc.len() > rest.len() { return Ok(None); }
+                let (kslots, next) = rest.split_at(kc.len());
                 rest = next;
                 if idx == pi {
                     return self.extract_callable_from_head(kid, kslots, heads, want, e);
@@ -11265,7 +11279,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let Some(mut rest) = slots.get(1..) else { return Ok(None) };
                 for &pred in pred_list {
                     let Ok(pc) = crate::RegionTypes::count(heads, pred) else { return Ok(None) };
-                    let Some((pslots, next)) = rest.split_at_checked(pc.len()) else { return Ok(None) };
+                    if pc.len() > rest.len() { return Ok(None); }
+                    let (pslots, next) = rest.split_at(pc.len());
                     rest = next;
                     let PNode::ExTrait(tr, al) = self.head_node(pred, e)? else { continue };
                     if !facts.is_fn_trait(tr) { continue }
@@ -11273,7 +11288,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     let PNode::Tuple(in_list) = self.head_node(*tuple, e)? else { continue };
                     if self.head_list(in_list, e)?.len() != arity { continue }
                     let Ok(own) = crate::RegionTypes::own(heads, pred) else { return Ok(None) };
-                    let Some((_, in_slots)) = pslots.split_at_checked(own.len()) else { return Ok(None) };
+                    let Some(in_slots) = pslots.get(own.len()..) else { return Ok(None) };
                     if found.replace((in_list, in_slots)).is_some() { return Ok(None) }
                 }
             }
@@ -11486,7 +11501,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for _ in 0..8 {
             match self.head_node(ty, e)? {
                 PNode::Ref(_, inner) | PNode::OutRef(inner) => {
-                    let Some((_, rest)) = slots.split_at_checked(1) else { return Ok(None) };
+                    let Some(rest) = slots.get(1..) else { return Ok(None) };
                     ty = inner;
                     slots = rest;
                 }
@@ -11520,11 +11535,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if target_idx >= kids.len() {
             return Ok(None);
         }
-        let Some((_, mut rest)) = slots.split_at_checked(own.len()) else { return Ok(None) };
+        let Some(mut rest) = slots.get(own.len()..) else { return Ok(None) };
         for k in 0..kids.len() {
             let Some(kid) = kids.get(k) else { return Ok(None) };
             let Ok(kc) = heads.count(kid) else { return Ok(None) };
-            let Some((kslots, next_rest)) = rest.split_at_checked(kc.len()) else { return Ok(None) };
+            if kc.len() > rest.len() { return Ok(None); }
+            let (kslots, next_rest) = rest.split_at(kc.len());
             if k == target_idx {
                 return Ok(Some((kid, kslots)));
             }
@@ -11594,7 +11610,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             if let PNode::FnPtr(list, hdr) = node {
                 // Never descend into fn pointers: their binder can shift a nested duplicate.
                 let Ok(count) = crate::RegionTypes::count(heads, cur) else { return Ok(None) };
-                let Some((cur_slots, after)) = rest.split_at_checked(count.len()) else { return self.refuse(Form::Malformed, e) };
+                if count.len() > rest.len() { return self.refuse(Form::Malformed, e); }
+                let (cur_slots, after) = rest.split_at(count.len());
                 rest = after;
                 if header != Some(hdr) || want_slots != count.get() {
                     continue;
@@ -11624,7 +11641,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // A callable inside an object's predicates belongs to that
                 // object's binder, even when the object itself does not match.
                 let Ok(count) = crate::RegionTypes::count(heads, cur) else { return Ok(None) };
-                let Some((cur_slots, after)) = rest.split_at_checked(count.len()) else { return self.refuse(Form::Malformed, e) };
+                if count.len() > rest.len() { return self.refuse(Form::Malformed, e); }
+                let (cur_slots, after) = rest.split_at(count.len());
                 rest = after;
                 if header.is_none() && (!<R::Grain as grain::Grain>::SLOTS || count.get() == want_slots)
                     && self.dyn_preds_match(preds, want_kids, e)?

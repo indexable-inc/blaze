@@ -2158,7 +2158,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 continue;
             }
             let i_own = self.sig_types.own(i).map_err(|u| self.count_err(u))?;
-            let Some((_, mut rest)) = col.split_at_checked(i_own.len()) else {
+            let Some(mut rest) = col.get(i_own.len()..) else {
                 return Ok(None);
             };
             for k in 0..tkids.len() {
@@ -2166,9 +2166,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     return Ok(None);
                 };
                 let kc = self.sig_types.count(ik).map_err(|u| self.count_err(u))?;
-                let Some((kcol, next_rest)) = rest.split_at_checked(kc.len()) else {
+                if kc.len() > rest.len() {
                     return Ok(None);
-                };
+                }
+                let (kcol, next_rest) = rest.split_at(kc.len());
                 rest = next_rest;
                 let Some(slot) = stack.get_mut(sp) else {
                     return Err(self.malformed(t, Bad::StepBound));

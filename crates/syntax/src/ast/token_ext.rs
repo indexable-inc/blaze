@@ -419,8 +419,8 @@ impl ast::CString {
 
 pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {
     let (number, suffix) = split_number(text);
-    let (prefix, digits) = number.split_at_checked(Radix::from_text(number).prefix_len())
-        .unwrap_or(("", number));
+    // A nonzero prefix length requires two matching ASCII bytes.
+    let (prefix, digits) = number.split_at(Radix::from_text(number).prefix_len());
     (prefix, digits, suffix)
 }
 
@@ -441,7 +441,7 @@ pub(crate) fn split_number(text: &str) -> (&str, &str) {
         return (text, "");
     }
     let Ok(at) = usize::try_from(suffix_start) else { return (text, "") };
-    text.split_at_checked(at).unwrap_or((text, ""))
+    if text.is_char_boundary(at) { text.split_at(at) } else { (text, "") }
 }
 
 impl ast::IntNumber {

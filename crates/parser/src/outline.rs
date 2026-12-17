@@ -17,7 +17,7 @@ use crate::{
     T, Tokens,
 };
 
-/// The kinds [`lazy_block_len`]'s `match` has an arm for. Every other token, most of a body,
+/// The kinds [`lazy_block_len`] watches. Every other token, most of a body,
 /// only moves the scan on, unless it is the one right after an attribute.
 const WATCHED: [bool; SyntaxKind::__LAST as usize + 1] = {
     let mut watched = [false; SyntaxKind::__LAST as usize + 1];
@@ -42,7 +42,7 @@ const WATCHED: [bool; SyntaxKind::__LAST as usize + 1] = {
 /// checked by the same rules from the bytes: one token.
 pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<u32> {
     let input = input.into();
-    if input.kind(start) != T!['{'] {
+    if start >= input.len() || input.kind(start) != T!['{'] {
         return None;
     }
     if input.contextual_kind(start) == SyntaxKind::LAZY_BODY {
@@ -66,41 +66,42 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
         }
         let next = input.kind(at + 1);
         let attribute_before = core::mem::replace(&mut after_attribute, false);
-        match kind {
-            EOF => return None,
-            // A nested outline token already includes its matching close, just as
-            // it does for the reverse walk in `parser::closed_curlies`.
-            T!['{'] => {
-                if input.contextual_kind(at) != SyntaxKind::LAZY_BODY {
-                    depth += 1;
-                }
+        if kind == EOF {
+            return None;
+        }
+        if kind == T!['{'] {
+            // A nested outline token already includes its matching close.
+            if input.contextual_kind(at) != SyntaxKind::LAZY_BODY {
+                depth += 1;
             }
-            T!['}'] => {
-                if attribute_before {
-                    return None;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return u32::try_from(at + 1 - start).ok();
-                }
+        } else if kind == T!['}'] {
+            if attribute_before {
+                return None;
             }
-            T!['['] => brackets += 1,
-            T![']'] => {
-                brackets = brackets.saturating_sub(1);
-                let top = if brackets < 64 { 1u64 << brackets } else { 0 };
-                if attributes & top != 0 {
-                    attributes &= !top;
-                    after_attribute = true;
-                }
+            depth -= 1;
+            if depth == 0 {
+                return u32::try_from(at + 1 - start).ok();
             }
-            T![#] if next == T!['['] => match brackets {
-                0..64 => attributes |= 1 << brackets,
-                _ => return None,
-            },
-            T![#] | T![<] if matches!(next, T!['{'] | T!['}']) => return None,
-            OUTER_DOC_COMMENT => after_attribute = true,
-            IDENT if input.contextual_kind(at) == T![builtin] && next == T![#] => return None,
-            _ => (),
+        } else if kind == T!['['] {
+            brackets += 1;
+        } else if kind == T![']'] {
+            brackets = brackets.saturating_sub(1);
+            let top = if brackets < 64 { 1u64 << brackets } else { 0 };
+            if attributes & top != 0 {
+                attributes &= !top;
+                after_attribute = true;
+            }
+        } else if kind == T![#] && next == T!['['] {
+            if brackets >= 64 {
+                return None;
+            }
+            attributes |= 1 << brackets;
+        } else if matches!(kind, T![#] | T![<]) && matches!(next, T!['{'] | T!['}']) {
+            return None;
+        } else if kind == OUTER_DOC_COMMENT {
+            after_attribute = true;
+        } else if kind == IDENT && input.contextual_kind(at) == T![builtin] && next == T![#] {
+            return None;
         }
         at += 1;
     }
@@ -122,9 +123,10 @@ mod tests {
         input.push(T!['}'], Edition::CURRENT);
         assert_eq!(lazy_block_len(&input, 1), Some(1));
         assert_eq!(lazy_block_len(&input, 0), Some(3));
+        assert_eq!(lazy_block_len(&input, usize::MAX), None);
     }
 
-    /// [`lazy_block_len`] as it was before [`WATCHED`]: every token through the `match`.
+    /// Reference scan without [`WATCHED`], using an unbounded attribute stack.
     fn reference(input: &Input, start: usize) -> Option<u32> {
         let input = Tokens::from(input);
         if input.kind(start) != T!['{'] {
@@ -137,31 +139,34 @@ mod tests {
         loop {
             let (kind, next) = (input.kind(at), input.kind(at + 1));
             let attribute_before = core::mem::replace(&mut after_attribute, false);
-            match kind {
-                EOF => return None,
-                T!['{'] => depth += 1,
-                T!['}'] => {
-                    if attribute_before {
-                        return None;
-                    }
-                    depth -= 1;
-                    if depth == 0 {
-                        return u32::try_from(at + 1 - start).ok();
-                    }
+            if kind == EOF {
+                return None;
+            } else if kind == T!['{'] {
+                depth += 1;
+            } else if kind == T!['}'] {
+                if attribute_before {
+                    return None;
                 }
-                T!['['] => brackets += 1,
-                T![']'] => {
-                    brackets = brackets.saturating_sub(1);
-                    if attributes.last() == Some(&brackets) {
-                        attributes.pop();
-                        after_attribute = true;
-                    }
+                depth -= 1;
+                if depth == 0 {
+                    return u32::try_from(at + 1 - start).ok();
                 }
-                T![#] if next == T!['['] => attributes.push(brackets),
-                T![#] | T![<] if matches!(next, T!['{'] | T!['}']) => return None,
-                OUTER_DOC_COMMENT => after_attribute = true,
-                IDENT if input.contextual_kind(at) == T![builtin] && next == T![#] => return None,
-                _ => (),
+            } else if kind == T!['['] {
+                brackets += 1;
+            } else if kind == T![']'] {
+                brackets = brackets.saturating_sub(1);
+                if attributes.last() == Some(&brackets) {
+                    attributes.pop();
+                    after_attribute = true;
+                }
+            } else if kind == T![#] && next == T!['['] {
+                attributes.push(brackets);
+            } else if matches!(kind, T![#] | T![<]) && matches!(next, T!['{'] | T!['}']) {
+                return None;
+            } else if kind == OUTER_DOC_COMMENT {
+                after_attribute = true;
+            } else if kind == IDENT && input.contextual_kind(at) == T![builtin] && next == T![#] {
+                return None;
             }
             at += 1;
         }

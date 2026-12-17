@@ -23,24 +23,23 @@ fn use_tree<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
 
 fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
     let m = p.start();
-    match p.current() {
+    if p.at(T![*]) {
         // test use_tree_star
         // use *;
         // use std::{*};
-        T![*] => p.bump(T![*]),
+        p.bump(T![*]);
+    } else if p.at(T![::]) && p.nth(2) == T![*] {
         // test use_tree_abs_star
         // use ::*;
         // use std::{::*};
-        T![:] if p.at(T![::]) && p.nth(2) == T![*] => {
-            p.bump(T![::]);
-            p.bump(T![*]);
-        }
-        T!['{'] => use_tree_list(p),
-        T![:] if p.at(T![::]) && p.nth(2) == T!['{'] => {
-            p.bump(T![::]);
-            use_tree_list(p);
-        }
-
+        p.bump(T![::]);
+        p.bump(T![*]);
+    } else if p.at(T!['{']) {
+        use_tree_list(p);
+    } else if p.at(T![::]) && p.nth(2) == T!['{'] {
+        p.bump(T![::]);
+        use_tree_list(p);
+    } else if paths::is_use_path_start(p) {
         // test use_tree_path
         // use ::std;
         // use std::collections;
@@ -48,40 +47,35 @@ fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
         // use self::m;
         // use super::m;
         // use crate::m;
-        _ if paths::is_use_path_start(p) => {
-            paths::use_path(p);
-            match p.current() {
-                // test use_tree_alias
-                // use std as stdlib;
-                // use Trait as _;
-                T![as] => opt_rename(p),
-                T![:] if p.at(T![::]) => {
-                    p.bump(T![::]);
-                    match p.current() {
-                        // test use_tree_path_star
-                        // use std::*;
-                        T![*] => p.bump(T![*]),
-                        // test use_tree_path_use_tree
-                        // use std::{collections};
-                        T!['{'] => use_tree_list(p),
-                        _ => p.error("expected `{` or `*`"),
-                    }
-                }
-                _ => (),
-            }
-        }
-        _ => {
-            m.abandon(p);
-            let msg = "expected one of `*`, `::`, `{`, `self`, `super` or an identifier";
-            if top_level {
-                p.err_recover(msg, ITEM_RECOVERY_SET);
+        paths::use_path(p);
+        if p.at(T![as]) {
+            // test use_tree_alias
+            // use std as stdlib;
+            // use Trait as _;
+            opt_rename(p);
+        } else if p.eat(T![::]) {
+            if p.at(T![*]) {
+                // test use_tree_path_star
+                // use std::*;
+                p.bump(T![*]);
+            } else if p.at(T!['{']) {
+                // test use_tree_path_use_tree
+                // use std::{collections};
+                use_tree_list(p);
             } else {
-                // if we are parsing a nested tree, we have to eat a token to
-                // main balanced `{}`
-                p.err_and_bump(msg);
+                p.error("expected `{` or `*`");
             }
-            return false;
         }
+    } else {
+        m.abandon(p);
+        let msg = "expected one of `*`, `::`, `{`, `self`, `super` or an identifier";
+        if top_level {
+            p.err_recover(msg, ITEM_RECOVERY_SET);
+        } else {
+            // Consume a token in a nested tree to keep the braces balanced.
+            p.err_and_bump(msg);
+        }
+        return false;
     }
     m.complete(p, USE_TREE);
     true

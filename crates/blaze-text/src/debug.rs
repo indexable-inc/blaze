@@ -46,7 +46,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Arc, BTreeMap, BTreeSet, Box, FixedString, Rc, String, Vec, VecDeque};
 
 use crate::plant::TextPlant;
-use crate::put::Put;
+use crate::put::{Count, Put};
 use crate::write::Writes;
 
 /// A type's own debug form, used in place of the one reflection reads: for a type whose
@@ -147,6 +147,10 @@ struct Nested<'a> {
 }
 
 impl Put for Nested<'_> {
+    fn put_count(&mut self, count: Count, newlines: usize, ends_line: bool) -> bool {
+        self.inner.put_count(count, newlines, ends_line)
+    }
+
     fn debug_depth(&self) -> usize {
         self.depth
     }
@@ -654,6 +658,23 @@ impl<'a> Indent<'a> {
 }
 
 impl Put for Indent<'_> {
+    fn put_count(&mut self, mut count: Count, newlines: usize, ends_line: bool) -> bool {
+        if count.bytes == 0 {
+            return true;
+        }
+        // A final newline leaves its indentation for the next nonempty run.
+        let lines = newlines.saturating_sub(usize::from(ends_line))
+            .saturating_add(usize::from(self.on_newline));
+        let spaces = lines.saturating_mul(4);
+        count.bytes = count.bytes.saturating_add(spaces);
+        count.chars = count.chars.saturating_add(spaces);
+        if !self.inner.put_count(count, newlines, ends_line) {
+            return false;
+        }
+        self.on_newline = ends_line;
+        true
+    }
+
     fn put_str(&mut self, text: &str) {
         for line in text.split_inclusive('\n') {
             if self.on_newline {
@@ -693,6 +714,10 @@ pub(crate) struct Pretty<'a> {
 }
 
 impl Put for Pretty<'_> {
+    fn put_count(&mut self, count: Count, newlines: usize, ends_line: bool) -> bool {
+        self.inner.put_count(count, newlines, ends_line)
+    }
+
     #[inline]
     fn put_str(&mut self, text: &str) {
         self.inner.put_str(text);
@@ -716,6 +741,52 @@ impl Put for Pretty<'_> {
     fn pretty(&self) -> bool {
         true
     }
+}
+
+#[derive(Default)]
+struct Column {
+    count: Count,
+    newlines: usize,
+    ends_line: bool,
+}
+
+impl Put for Column {
+    fn put_str(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.count.put_str(text);
+            self.newlines = self.newlines.saturating_add(text.bytes().filter(|&b| b == b'\n').count());
+            self.ends_line = text.ends_with('\n');
+        }
+    }
+
+    fn put_count(&mut self, count: Count, newlines: usize, ends_line: bool) -> bool {
+        if count.bytes != 0 {
+            self.newlines = self.newlines.saturating_add(newlines);
+            self.ends_line = ends_line;
+        }
+        self.count.put_count(count, newlines, ends_line)
+    }
+}
+
+/// Keep the current reflection depth and layout when measuring a padded value.
+/// Counting sinks already have the whole column's size, so replaying nested
+/// columns would double the work at every level.
+pub(crate) fn column_padding<P: Put + ?Sized, T: crate::Show + ?Sized>(
+    out: &mut P, value: &T, width: usize, trailing_pad: bool,
+) -> Option<usize> {
+    let mut column = Column::default();
+    let mut sink = Nested { inner: &mut column, depth: out.debug_depth() };
+    if out.pretty() {
+        value.show(&mut Pretty { inner: &mut sink });
+    } else {
+        value.show(&mut sink);
+    }
+    let Column { mut count, newlines, ends_line } = column;
+    let pad = width.saturating_sub(count.chars);
+    let ends_line = ends_line && !(trailing_pad && pad != 0);
+    count.chars = count.chars.max(width);
+    count.bytes = count.bytes.saturating_add(pad);
+    if out.put_count(count, newlines, ends_line) { None } else { Some(pad) }
 }
 
 /// `Name { a: 1, b: 2 }`, from [`Writes::debug_struct`]:

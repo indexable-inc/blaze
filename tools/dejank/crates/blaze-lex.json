@@ -56,6 +56,17 @@
         "crates/blaze-lex/src/skip.rs",
         "crates/blaze-lex/src/utf8.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Prevent scalar raw-string delimiter counter overflow",
+      "mechanism": "Count raw string, byte string and C string hashes in usize until the final u8 conversion. Match optional bytes explicitly.",
+      "files": [
+        "crates/blaze-lex/src/lexer.rs",
+        "crates/blaze-lex/src/lexer/first.rs",
+        "crates/blaze-lex/src/utf8.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,7 +82,8 @@
     "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque tokens matching blaze-lex/opaque.rs.",
     "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs to bounded FileTokens::item_range (#3927) and audit fixed edition table sizing.",
     "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952).",
-    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration."
+    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
+    "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending."
   ],
-  "lane": "H183"
+  "lane": "H215"
 }

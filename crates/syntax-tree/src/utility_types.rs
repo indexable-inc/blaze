@@ -247,8 +247,13 @@ pub(crate) fn debug_tree<N: fmt::Debug, T: fmt::Debug>(
     for event in events {
         match event {
             WalkEvent::Enter(element) => {
-                for _ in 0..level {
-                    write!(f, "  ")?;
+                // A chain would otherwise emit quadratic whitespace. Keep its exact depth.
+                if level > 64 {
+                    write!(f, "[depth {level}] ")?;
+                } else {
+                    for _ in 0..level {
+                        f.write_str("  ")?;
+                    }
                 }
                 match element {
                     NodeOrToken::Node(node) => writeln!(f, "{node:?}")?,
