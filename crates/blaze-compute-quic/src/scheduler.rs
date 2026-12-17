@@ -29,7 +29,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use crate::protocol::{
     Digest, HaveBlobsOffer, MAX_SLICE_TASKS, MAX_SUBTREE_BLOBS, ProtocolError, ResponseVerifier,
     SignedSliceResponse, TaskResultRecord, TaskSliceRequest, TaskSpec, VerifyError, WantBlobsReply,
-    WireFrame, verify_slice_response_planted,
+    WireFrame, ct_eq_32, verify_slice_response_planted,
 };
 use crate::unmanaged::{
     remove_shift, retain_copy, sorted_map_get, sorted_map_try_insert,
@@ -157,7 +157,8 @@ impl<'a> DropWith<Alloc<'a>> for TaskSubmission {
 pub enum ClusterEvent {
     /// Periodic clock advance to evaluate deadlines and straggler hedging.
     Tick,
-    /// Registers a new healthy peer into the heterogeneous pool.
+    /// The transport reports a ready session. For remote peers, emit only after
+    /// the authenticated QUIC handshake completes.
     PeerJoined(PeerDescriptor),
     /// Marks a peer disconnected and re-queues any orphaned tasks.
     PeerDisconnected { peer_id: PeerId },
@@ -652,6 +653,7 @@ impl ComputeCluster {
         }
 
         let queued = replace_linear(&mut self.undelivered, Vec::new());
+        let queued_len = queued.len();
         let mut actions = LinearGuard::new(queued, |v| v.drop_with_alloc_elems(alloc));
         if let Err(err) = self.advance(now_ms, event, verifier, plant, &mut actions) {
             // A later allocation can fail after an earlier slice was published.
@@ -660,7 +662,51 @@ impl ComputeCluster {
                 .drop_with_alloc_elems(alloc);
             return Err(err);
         }
+        // The next event may disconnect a peer, retire a slice or fail the
+        // cluster before previously committed sends have reached the driver.
+        if queued_len != 0 {
+            let mut kept = 0usize;
+            for read in 0..actions.len() {
+                if read >= queued_len || actions.get(read).is_some_and(|a| self.action_still_live(a)) {
+                    if kept != read {
+                        actions.swap(kept, read);
+                    }
+                    kept = kept.saturating_add(1);
+                }
+            }
+            for _ in kept..actions.len() {
+                if let Some(stale) = actions.pop() {
+                    stale.drop_with(alloc);
+                }
+            }
+        }
         Ok(LinearGuard::dismiss(actions))
+    }
+
+    fn action_still_live(&self, action: &ClusterAction) -> bool {
+        let (peer, id) = match action {
+            ClusterAction::SendFrame { peer_id, frame } => match frame {
+                WireFrame::HaveBlobsOffer(offer) => (*peer_id, offer.slice_id),
+                WireFrame::TaskSliceRequest(req) => (*peer_id, req.slice_id),
+                WireFrame::BlobChunk(_) | WireFrame::WantBlobsReply(_)
+                | WireFrame::SignedSliceResponse(_) => return false,
+            },
+            ClusterAction::ShipBlob { peer_id, slice_id, .. } => (*peer_id, *slice_id),
+            ClusterAction::CancelSlice { .. } | ClusterAction::QuarantinePeer { .. }
+            | ClusterAction::TaskCompleted { .. } | ClusterAction::ClusterCompleted
+            | ClusterAction::ClusterFailed(_) => return true,
+        };
+        self.outcome == ClusterOutcome::Running
+            && self.peer_state(peer) == Some(PeerState::Healthy)
+            && self.slice_position(id).and_then(|pos| self.slices.get(pos)).is_some_and(|slice| {
+                slice.peer_id == peer && match &slice.phase {
+                    SlicePhase::AwaitingWantBlobs { .. } => matches!(action,
+                        ClusterAction::SendFrame { frame: WireFrame::HaveBlobsOffer(_), .. }),
+                    SlicePhase::Running => matches!(action,
+                        ClusterAction::SendFrame { frame: WireFrame::TaskSliceRequest(_), .. }
+                        | ClusterAction::ShipBlob { .. }),
+                }
+            })
     }
 
     fn advance<V: ResponseVerifier, P: Planted<ClusterPlant>>(
@@ -759,8 +805,6 @@ impl ComputeCluster {
         if peer.state != PeerState::Healthy {
             return Ok(());
         }
-        // The last disconnect can synchronously emit ClusterFailed.
-        actions.try_reserve(1)?;
         peer.state = PeerState::Disconnected;
         peer.known_blobs.clear();
         peer.in_flight = 0;
@@ -1225,7 +1269,7 @@ impl ComputeCluster {
             if let Some(&task_idx) = self.task_index.get(&record.task_id) {
                 if let Some(existing) = self.tasks.get(task_idx).and_then(|t| t.completed.as_ref())
                 {
-                    if existing.output_digest != record.output_digest {
+                    if !ct_eq_32(&existing.output_digest, &record.output_digest) {
                         quarantine_reason = Some(QuarantineReason::NonDeterministicOutput {
                             task_id: record.task_id,
                             expected: existing.output_digest,
@@ -1376,16 +1420,15 @@ impl ComputeCluster {
             return Ok(());
         }
         let peer_id = peer.desc.peer_id;
-        actions.try_reserve(2)?;
         peer.state = PeerState::Quarantined;
         peer.known_blobs.clear();
         peer.quarantine_reason = Some(reason);
         peer.in_flight = 0;
 
         self.stats.peers_quarantined = self.stats.peers_quarantined.saturating_add(1);
-        actions.push(ClusterAction::QuarantinePeer { peer_id, reason });
-
         self.evict_peer_slices(peer_id);
+        actions.try_reserve(2)?;
+        actions.push(ClusterAction::QuarantinePeer { peer_id, reason });
 
         if self.check_all_peers_failed(Some(peer_id), actions)? {
             return Ok(());

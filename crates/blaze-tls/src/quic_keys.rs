@@ -244,38 +244,43 @@ impl QuicPacketKeys {
     }
 
     /// Compute RFC 9001 §5.3 packet nonce (`iv XOR padded_be(packet_number)`).
+    /// Reject packet numbers outside the QUIC 62-bit range.
     #[inline]
-    #[must_use]
-    pub fn packet_nonce(&self, packet_number: u64) -> [u8; 12] {
+    pub fn packet_nonce(&self, packet_number: u64) -> Result<[u8; 12], RecordError> {
+        if packet_number >= (1u64 << 62) {
+            return Err(RecordError::SequenceOverflow);
+        }
         let mut nonce = self.iv;
         let pn = packet_number.to_be_bytes();
         for (dst, byte) in nonce.iter_mut().skip(4).zip(pn) {
             *dst ^= byte;
         }
-        nonce
+        Ok(nonce)
     }
 
     /// Encrypt `payload` in place with `aad` (unprotected QUIC packet header) and `packet_number`,
     /// returning the 16-byte AEAD authentication tag.
-    #[must_use]
-    pub fn seal_in_place(
+    /// Callers MUST supply a unique 62-bit packet number for this key.
+    ///
+    /// Rejects out-of-range packet numbers before writing.
+    pub fn try_seal_in_place(
         &self,
         packet_number: u64,
         aad: &[u8],
         payload: &mut [u8],
-    ) -> [u8; AEAD_TAG_LEN] {
-        let nonce = self.packet_nonce(packet_number);
-        match &self.key {
+    ) -> Result<[u8; AEAD_TAG_LEN], RecordError> {
+        let nonce = self.packet_nonce(packet_number)?;
+        Ok(match &self.key {
             PacketKey::Aes128(k) => Aes128Gcm::new(k.0).seal_in_place(nonce, aad, payload),
             PacketKey::Aes256(k) => Aes256Gcm::new(k.0).seal_in_place(nonce, aad, payload),
             PacketKey::ChaCha20(k) => {
                 ChaCha20Poly1305::new(k.0).seal_in_place(nonce, aad, payload)
             }
-        }
+        })
     }
 
     /// Authenticate and decrypt `payload` in place with `aad`, `packet_number`, and `tag`.
-    /// On failure, wipes `payload` to zeros and returns [`RecordError::DecryptionFailed`].
+    /// Wipes `payload` on packet number overflow or authentication failure.
     pub fn open_in_place(
         &self,
         packet_number: u64,
@@ -283,7 +288,10 @@ impl QuicPacketKeys {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> Result<(), RecordError> {
-        let nonce = self.packet_nonce(packet_number);
+        let nonce = self.packet_nonce(packet_number).map_err(|err| {
+            zeroize_bytes(payload);
+            err
+        })?;
         let res = match &self.key {
             PacketKey::Aes128(k) => Aes128Gcm::new(k.0).open_in_place(nonce, aad, payload, tag),
             PacketKey::Aes256(k) => Aes256Gcm::new(k.0).open_in_place(nonce, aad, payload, tag),
@@ -562,8 +570,9 @@ fn hash_stable_transport_params(tp: &[u8]) -> Option<[u8; 32]> {
         let Ok(size) = usize::try_from(len) else {
             return None;
         };
-        let (val, rest) = remaining.get(id_n.checked_add(len_n)?..)?.split_at_checked(size)?;
-        remaining = rest;
+        let data = remaining.get(id_n.checked_add(len_n)?..)?;
+        let val = data.get(..size)?;
+        remaining = data.get(size..)?;
         if !matches!(id, 0x00 | 0x02 | 0x0f | 0x10) {
             h.update(&id.to_be_bytes());
             h.update(&len.to_be_bytes());
@@ -610,9 +619,13 @@ fn seal_server_ticket(
     let alpn_len = u8::try_from(spec.alpn.len()).ok()?;
     const FIXED: usize = 12 + 8 + 2 + 8 + 4 + 4 + 32 + 1 + 1 + AES_GCM_TAG_LEN;
     let total = FIXED.checked_add(spec.psk.len())?.checked_add(spec.alpn.len())?;
-    let (prefix, suffix) = out.get_mut(..total)?.split_at_mut_checked(12)?;
+    if total < 12 {
+        return None;
+    }
+    let (prefix, suffix) = out.get_mut(..total)?.split_at_mut(12);
     copy_prefix(prefix, &spec.aead_nonce).ok()?;
-    let (plain, tag_out) = suffix.split_at_mut_checked(suffix.len().checked_sub(AES_GCM_TAG_LEN)?)?;
+    let plain_len = suffix.len().checked_sub(AES_GCM_TAG_LEN)?;
+    let (plain, tag_out) = suffix.split_at_mut(plain_len);
     let mut w = Writer::new(plain);
     w.push_slice(&spec.replay_nonce).ok()?;
     w.push_u16(spec.suite.wire_code()).ok()?;
@@ -653,9 +666,9 @@ fn open_server_ticket(ticket_key: &[u8; 32], blob: &[u8]) -> Option<OpenedServer
     if !(MIN_TICKET_BLOB_LEN..=MAX_OPAQUE_TICKET_LEN).contains(&blob.len()) {
         return None;
     }
-    let (nonce, rest) = blob.split_at_checked(12)?;
+    let (nonce, rest) = blob.split_at(12);
     let nonce12: [u8; 12] = nonce.try_into().ok()?;
-    let (encrypted, tag_bytes) = rest.split_at_checked(rest.len().checked_sub(AES_GCM_TAG_LEN)?)?;
+    let (encrypted, tag_bytes) = rest.split_at(rest.len().checked_sub(AES_GCM_TAG_LEN)?);
     let tag: [u8; AES_GCM_TAG_LEN] = tag_bytes.try_into().ok()?;
     let mut scratch = ZeroizeArray([0u8; MAX_OPAQUE_TICKET_LEN]);
     let plain = copy_prefix(&mut scratch.0, encrypted).ok()?;
@@ -1452,9 +1465,7 @@ impl QuicTlsClient {
                 }
                 let dk = self.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
                 let sk = self.hybrid_x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let (ct_bytes, x_bytes) = peer_share
-                    .split_at_checked(MLKEM768_CT_LEN)
-                    .ok_or(HandshakeError::InvalidKeyShare)?;
+                let (ct_bytes, x_bytes) = peer_share.split_at(MLKEM768_CT_LEN);
                 let ct = MlKem768Ciphertext::from_bytes(ct_bytes)
                     .map_err(|_| HandshakeError::InvalidKeyShare)?;
                 let pk: [u8; 32] =
@@ -2152,7 +2163,8 @@ impl QuicTlsServer {
                     let age_window_ok = client_age_ms.abs_diff(server_age_ms) <= 60_000;
                     chosen_suite = opened.suite;
                     allow_early_for_ticket =
-                        parsed.has_early_data && age_window_ok && opened.tp_hash == self.local_tp_hash;
+                        parsed.has_early_data && age_window_ok
+                            && ct_eq_bytes(&opened.tp_hash, &self.local_tp_hash).declassify_bool();
                     accepted_psk = Some(opened);
                 }
             }
@@ -2164,8 +2176,7 @@ impl QuicTlsServer {
         let mut server_share = [0u8; MAX_SERVER_SHARE_LEN];
         let mut shared_secret = ZeroizeArray([0u8; 64]);
         let (share_len, ss_len) = server_key_agreement(
-            parsed.group,
-            parsed.peer_key_share,
+            &parsed,
             &entropy,
             &mut server_share,
             &mut shared_secret.0,
@@ -2357,8 +2368,8 @@ impl QuicTlsServer {
                     .ok_or(HandshakeError::BufferTooSmall)?,
                 tp_hash: self.local_tp_hash,
             };
-            let mut blob = [0u8; MAX_OPAQUE_TICKET_LEN];
-            let blob_len = seal_server_ticket(&self.config.ticket_key, &spec, &mut blob)
+            let mut blob = ZeroizeArray([0u8; MAX_OPAQUE_TICKET_LEN]);
+            let blob_len = seal_server_ticket(&self.config.ticket_key, &spec, &mut blob.0)
                 .ok_or(HandshakeError::MalformedMessage("invalid server ticket fields"))?;
             let mut nst = [0u8; 448];
             let mut w = Writer::new(&mut nst);
@@ -2370,7 +2381,7 @@ impl QuicTlsServer {
             w.push_slice(&self.ticket_nonce)?;
             let blen = u16::try_from(blob_len).map_err(|_| HandshakeError::BufferTooSmall)?;
             w.push_u16(blen)?;
-            w.push_slice(blob.get(..blob_len).ok_or(HandshakeError::BufferTooSmall)?)?;
+            w.push_slice(blob.0.get(..blob_len).ok_or(HandshakeError::BufferTooSmall)?)?;
             // Extensions: early_data(0x002A) with max_early_data_size = 0xFFFF_FFFF (RFC 9001 §4.6.1).
             w.push_u16(8)?;
             w.push_u16(EXT_EARLY_DATA)?;
@@ -2388,6 +2399,8 @@ impl QuicTlsServer {
 
 impl Drop for QuicTlsServer {
     fn drop(&mut self) {
+        zeroize_bytes(&mut self.ticket_nonce);
+        zeroize_bytes(&mut self.ticket_aead_nonce);
         self.hs_buf.zeroize();
     }
 }
@@ -2451,6 +2464,32 @@ mod tests {
 
     const TICKET_KEY: [u8; 32] = [7; 32];
     const ISSUED: u64 = 100;
+
+    #[test]
+    fn packet_protection_enforces_62_bit_packet_numbers() {
+        let secret = SecretBytes::from_slice(&[5; 32]);
+        let keys = QuicPacketKeys::from_secret(CipherSuite::TlsAes128GcmSha256, &secret);
+        let max = (1u64 << 62) - 1;
+        let mut payload = *b"data";
+        let tag = keys.try_seal_in_place(max, b"header", &mut payload).unwrap();
+        let ciphertext = payload;
+        keys.open_in_place(max, b"header", &mut payload, &tag).unwrap();
+        assert_eq!(&payload, b"data");
+
+        for pn in [1u64 << 62, u64::MAX] {
+            assert_eq!(
+                keys.try_seal_in_place(pn, b"header", &mut payload),
+                Err(RecordError::SequenceOverflow),
+            );
+            assert_eq!(&payload, b"data");
+            let mut received = ciphertext;
+            assert_eq!(
+                keys.open_in_place(pn, b"header", &mut received, &tag),
+                Err(RecordError::SequenceOverflow),
+            );
+            assert_eq!(received, [0; 4]);
+        }
+    }
 
     fn client(
         name: &str,

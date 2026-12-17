@@ -1,7 +1,7 @@
 {
   "crate": "blaze-quic",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4057,
   "fixed": [
     {
@@ -45,6 +45,19 @@
         "crates/blaze-quic/src/varint.rs",
         "crates/blaze-quic/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Enforce QUIC amplification, reset and key update constraints",
+      "mechanism": "Budgeted server datagrams and single-use refusals against three times the unvalidated input. Routed reset candidates by digest and verified the full token after packet processing failed. Tightened handshake and ACK requirements for key updates and checked stream ranges, credit and counts.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +70,7 @@
     "Forged QUIC Retry packets are rejected by construction via RFC 9001 §5.8 AES-128-GCM Retry Integrity Tag verification before any state mutation, verified against RFC 9001 Appendix A.4 (#3957).",
     "TLS alerts map losslessly into QUIC CRYPTO_ERROR (0x0100 + alert), QUIC enforces mandatory ALPN (0x0178), and pre-confirmation CONNECTION_CLOSE transmits across available encryption levels (#3957).",
     "Server 0-RTT key retention until first authenticated 1-RTT packet and active_connection_id_limit resumption checks enforce RFC 9001 §4.9.3 and RFC 9000 §7.4.1 (#3957).",
-    "All production modules hold zero panics/asserts/unwraps/expects, zero unchecked indexing/slicing, bounded windows/buffers/tables with fallible allocation rollback, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All production modules hold zero panics/asserts/unwraps/expects, zero unchecked indexing/slicing, bounded windows/buffers/tables with fallible allocation rollback, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 accounts for ACKs, probes and closes within the pre-validation send limit."
   ]
 }

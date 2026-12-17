@@ -275,19 +275,17 @@ impl RecordCipher {
 
         let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
         let (nonce, next_seq) = self.next_nonce()?;
-        let (wire_header, payload) = out.get_mut(..total_len)
-            .and_then(|wire| wire.split_first_chunk_mut::<RECORD_HEADER_LEN>())
-            .ok_or(RecordError::OutputBufferFull)?;
-        let (body, tag) = payload.split_last_chunk_mut::<AEAD_TAG_LEN>()
-            .ok_or(RecordError::OutputBufferFull)?;
+        let wire = out.get_mut(..total_len).ok_or(RecordError::OutputBufferFull)?;
+        let (wire_header, payload) = wire.split_at_mut(RECORD_HEADER_LEN);
+        let (body, tag) = payload.split_at_mut(inner_len);
         let (kind, content) = body.split_last_mut().ok_or(RecordError::OutputBufferFull)?;
         if content.len() != plaintext.len() {
             return Err(RecordError::OutputBufferFull);
         }
-        *wire_header = header;
+        wire_header.copy_from_slice(&header);
         content.copy_from_slice(plaintext);
         *kind = content_type.to_u8();
-        *tag = engine.seal_in_place(nonce, &header, body);
+        tag.copy_from_slice(&engine.seal_in_place(nonce, &header, body));
         self.seq = next_seq;
         Ok(total_len)
     }
@@ -311,8 +309,11 @@ impl RecordCipher {
             });
         }
         let len = payload.len();
-        let (body, tag) = payload.split_last_chunk_mut::<AEAD_TAG_LEN>()
+        let body_len = len.checked_sub(AEAD_TAG_LEN)
             .ok_or(RecordError::TruncatedCiphertext { len })?;
+        let (body, tag) = payload.split_at_mut(body_len);
+        let tag: &[u8; AEAD_TAG_LEN] = (&*tag).try_into()
+            .map_err(|_| RecordError::TruncatedCiphertext { len })?;
         if body.is_empty() {
             return Err(RecordError::TruncatedCiphertext { len });
         }
@@ -372,13 +373,12 @@ pub fn write_plaintext_record(
     })?;
     let [v_hi, v_lo] = legacy_version.to_be_bytes();
     let [l_hi, l_lo] = len_u16.to_be_bytes();
-    let (header, content) = out.get_mut(..total)
-        .and_then(|wire| wire.split_first_chunk_mut::<RECORD_HEADER_LEN>())
-        .ok_or(RecordError::OutputBufferFull)?;
+    let wire = out.get_mut(..total).ok_or(RecordError::OutputBufferFull)?;
+    let (header, content) = wire.split_at_mut(RECORD_HEADER_LEN);
     if content.len() != payload.len() {
         return Err(RecordError::OutputBufferFull);
     }
-    *header = [content_type.to_u8(), v_hi, v_lo, l_hi, l_lo];
+    header.copy_from_slice(&[content_type.to_u8(), v_hi, v_lo, l_hi, l_lo]);
     content.copy_from_slice(payload);
     Ok(total)
 }
@@ -394,9 +394,11 @@ pub fn inspect_record(
     encrypted: bool,
     max_plaintext: usize,
 ) -> Result<Option<(ContentType, [u8; RECORD_HEADER_LEN], usize)>, RecordError> {
-    let Some((&header, payload)) = buf.split_first_chunk::<RECORD_HEADER_LEN>() else {
+    let Some(payload) = buf.get(RECORD_HEADER_LEN..) else {
         return Ok(None);
     };
+    let mut header = [0u8; RECORD_HEADER_LEN];
+    header.copy_from_slice(&buf[..RECORD_HEADER_LEN]);
     let [kind, v_hi, v_lo, l_hi, l_lo] = header;
     let ct = ContentType::from_u8(kind).ok_or(RecordError::InvalidContentType(kind))?;
     let legacy_version = u16::from_be_bytes([v_hi, v_lo]);
@@ -430,4 +432,30 @@ pub fn inspect_record(
         return Ok(None);
     }
     Ok(Some((ct, header, payload_len)))
+}
+
+#[cfg(test)]
+#[test]
+fn record_sequence_exhaustion_leaves_buffers_untouched() {
+    let suite = CipherSuite::TlsAes128GcmSha256;
+    let mut send = RecordCipher::from_raw(suite, &[7; 16], [8; 12]);
+    let mut recv = RecordCipher::from_raw(suite, &[7; 16], [8; 12]);
+    send.seq = u64::MAX - 1;
+    recv.seq = send.seq;
+    let mut wire = [0; RECORD_HEADER_LEN + 2 + AEAD_TAG_LEN];
+    let kind = ContentType::ApplicationData;
+    assert_eq!(send.seal_record(kind, b"x", 1, &mut wire), Ok(wire.len()));
+    let saved = wire;
+    assert_eq!(send.seal_record(kind, b"y", 1, &mut wire), Err(RecordError::SequenceOverflow));
+    assert_eq!(wire, saved);
+    let (head, payload) = wire.split_at_mut(RECORD_HEADER_LEN);
+    let header = (&*head).try_into().unwrap();
+    assert_eq!(recv.open_record(header, payload, 1), Ok((kind, 1)));
+    let mut replay = saved;
+    assert_eq!(
+        recv.open_record(header, &mut replay[RECORD_HEADER_LEN..], 1),
+        Err(RecordError::SequenceOverflow)
+    );
+    assert_eq!(replay, saved);
+    assert_eq!((send.seq, recv.seq), (u64::MAX, u64::MAX));
 }

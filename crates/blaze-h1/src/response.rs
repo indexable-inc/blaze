@@ -626,7 +626,7 @@ impl<A: Allocator> Response<A> {
             }
             let (name, raw) = field_parts(line)?;
             let colon = start.checked_add(name.len()).ok_or(Why::HeaderLine)?;
-            // field_byte permits only SP and HTAB among ASCII whitespace.
+            // read_line permits only SP and HTAB among ASCII whitespace in the value.
             let trimmed = raw.trim_ascii_start();
             let lead = raw.len().checked_sub(trimmed.len()).ok_or(Why::HeaderLine)?;
             let v0 = colon.checked_add(1).and_then(|n| n.checked_add(lead)).ok_or(Why::HeaderLine)?;
@@ -718,7 +718,8 @@ impl<A: Allocator> Response<A> {
     }
 }
 
-/// Append through the first CRLF, inspecting only new bytes and at most one saved CR.
+/// Append through the first CRLF. Only HTAB is allowed among ASCII controls within a line.
+/// Inspect only new bytes and at most one saved CR.
 /// Never search the rest of a large input after the section budget runs out.
 fn read_line<A: Allocator>(
     buf: &mut Vec<u8, A>,
@@ -744,6 +745,10 @@ fn read_line<A: Allocator>(
             return Ok(true);
         }
         cr = byte == b'\r';
+        if !cr && !field_byte(byte) {
+            *at = at.checked_add(i).ok_or(over)?;
+            return Err(malformed);
+        }
     }
     if input.len() > room {
         *at = at.checked_add(room).ok_or(over)?;
@@ -763,7 +768,7 @@ fn field_parts(line: &[u8]) -> Result<(&[u8], &[u8]), Why> {
     let colon = line.iter().position(|&b| b == b':').ok_or(Why::HeaderLine)?;
     let name = line.get(..colon).ok_or(Why::HeaderLine)?;
     let raw = line.get(colon..).and_then(|s| s.strip_prefix(b":")).ok_or(Why::HeaderLine)?;
-    if !core::str::from_utf8(name).is_ok_and(is_token) || !raw.iter().copied().all(field_byte) {
+    if !core::str::from_utf8(name).is_ok_and(is_token) {
         return Err(Why::HeaderLine);
     }
     Ok((name, raw))
@@ -810,11 +815,7 @@ fn chunk_size(line: &[u8]) -> Result<u64, Why> {
                         break tail;
                     }
                     let pair = quoted.strip_prefix(b"\\").unwrap_or(quoted);
-                    let (&byte, tail) = pair.split_first().ok_or(Why::ChunkSize)?;
-                    if !field_byte(byte) {
-                        return Err(Why::ChunkSize);
-                    }
-                    quoted = tail;
+                    quoted = pair.get(1..).ok_or(Why::ChunkSize)?;
                 },
             };
         }
@@ -825,13 +826,10 @@ fn chunk_size(line: &[u8]) -> Result<u64, Why> {
 /// `HTTP/1.x NNN reason`: the version, and the status.
 fn status_line(line: &[u8]) -> Result<(Version, u16), Why> {
     let rest = line.strip_prefix(b"HTTP/1.").ok_or(Why::StatusLine)?;
-    let [minor @ (b'0' | b'1'), b' ', a @ b'1'..=b'5', b, c, b' ', tail @ ..] = rest else {
+    let [minor @ (b'0' | b'1'), b' ', a @ b'1'..=b'5', b, c, b' ', ..] = rest else {
         return Err(Why::StatusLine);
     };
     let code = digits(&[*a, *b, *c]).ok_or(Why::StatusLine)?;
-    if !tail.iter().copied().all(field_byte) {
-        return Err(Why::StatusLine);
-    }
     let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
     Ok((version, u16::try_from(code).map_err(|_| Why::StatusLine)?))
 }

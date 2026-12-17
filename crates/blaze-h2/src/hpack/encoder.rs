@@ -57,6 +57,7 @@ impl<'a> Encoder<'a> {
     /// An encoder whose table is at most `own_max` bytes, starting at the RFC's default
     /// SETTINGS_HEADER_TABLE_SIZE (4096) until the peer's SETTINGS say otherwise.
     pub fn new(own_max: u32, strings: Strings, alloc: Alloc<'a>) -> Encoder<'a> {
+        let own_max = own_max.min(super::MAX_TABLE_SIZE);
         let start = own_max.min(4096);
         let mut encoder = Encoder {
             table: Table::new(Side::Encoder, 4096, alloc),
@@ -74,6 +75,7 @@ impl<'a> Encoder<'a> {
     /// An encoder whose table both ends already agree is `max` bytes, with no size update owed:
     /// the starting point of RFC 7541 Appendix C.5 and C.6 ("using a header table size of 256").
     pub fn agreed(max: u32, strings: Strings, alloc: Alloc<'a>) -> Encoder<'a> {
+        let max = max.min(super::MAX_TABLE_SIZE);
         Encoder { table: Table::new(Side::Encoder, max, alloc), own_max: max, pending_min: None, pending_final: None, strings }
     }
 

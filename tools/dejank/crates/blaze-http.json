@@ -1,7 +1,7 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4057,
   "fixed": [
     {
@@ -93,6 +93,18 @@
         "crates/blaze-http/src/roots.rs",
         "crates/blaze-http/src/tls.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Validate HTTP/3 body lengths and CONNECT framing before delivery",
+      "mechanism": "Reused HTTP/1 authority validation, checked HTTP/3 ticket and DER bounds and certificate lifetime arithmetic, and charged the full declared DATA length against the remaining body limit before delivery. CONNECT now validates the original framing fields before opening a successful tunnel.",
+      "files": [
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/proxy.rs"
+      ]
     }
   ],
   "open": [],
@@ -105,6 +117,7 @@
     "HTTP/1.1 client offers http/1.1 ALPN, rejects protocol mismatch before releasing requests, and requires authenticated TLS close_notify for close-delimited HTTPS responses (#3957).",
     "Persisted HTTP/3 resumption tickets bind server name and trust policy hash (H3T1), preventing cross-policy certificate-check bypass on resumption (#3957).",
     "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
-    "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller."
   ]
 }

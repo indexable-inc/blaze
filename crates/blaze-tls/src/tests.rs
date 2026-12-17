@@ -1885,6 +1885,29 @@ mod client_hello {
     }
 
     #[test]
+    fn server_requires_key_shares_in_advertised_group_order() {
+        use crate::handshake::EXT_SUPPORTED_GROUPS;
+
+        let signature = (EXT_SIGNATURE_ALGORITHMS, &[0, 2, 8, 7][..]);
+        let raw = hello(&[X25519], &[signature]);
+        let mut server = TlsServerConnection::new(
+            &test_server_config(),
+            ServerEntropy::from_seed([9; 64]),
+        );
+        let wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, &raw);
+        assert_eq!(server.read_tls(&wire).unwrap(), wire.len());
+        assert_eq!(
+            server.process_new_packets().unwrap_err(),
+            TlsError::Handshake(HandshakeError::MissingExtension(EXT_SUPPORTED_GROUPS))
+        );
+        let other = (EXT_SUPPORTED_GROUPS, &[0, 2, 0xfe, 0xfe][..]);
+        rejects(&hello(&[X25519], &[signature, other]), HandshakeError::InvalidKeyShare);
+        let groups = (EXT_SUPPORTED_GROUPS, &[0, 4, 0xfe, 0xfe, 0, 29][..]);
+        rejects(&hello(&[X25519, 0xfefe], &[signature, groups]), HandshakeError::InvalidKeyShare);
+        assert!(parse(&hello(&[0xfefe, X25519], &[signature, groups])).is_ok());
+    }
+
+    #[test]
     fn certificate_server_requires_signature_algorithms() {
         let raw = hello(&[X25519], &[]);
         let parsed = parse(&raw).unwrap();

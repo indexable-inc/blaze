@@ -153,8 +153,10 @@ impl<'a> DerCursor<'a> {
             if num_octets == 0 || num_octets > 4 {
                 return Err(X509Error::InvalidDerLength);
             }
-            let (len_bytes, tail) =
-                rest.split_at_checked(num_octets).ok_or(X509Error::UnexpectedEof)?;
+            if num_octets > rest.len() {
+                return Err(X509Error::UnexpectedEof);
+            }
+            let (len_bytes, tail) = rest.split_at(num_octets);
             // Canonical DER: no leading zero octet in long-form length.
             if len_bytes.first() == Some(&0) {
                 return Err(X509Error::InvalidDerLength);
@@ -173,7 +175,10 @@ impl<'a> DerCursor<'a> {
             (val, tail)
         };
 
-        let (value, tail) = after_len.split_at_checked(len).ok_or(X509Error::UnexpectedEof)?;
+        if len > after_len.len() {
+            return Err(X509Error::UnexpectedEof);
+        }
+        let (value, tail) = after_len.split_at(len);
         let consumed = start.len().checked_sub(tail.len()).ok_or(X509Error::InvalidDerLength)?;
         let whole = start.get(..consumed).ok_or(X509Error::UnexpectedEof)?;
         self.bytes = tail;
@@ -791,7 +796,7 @@ fn civil_to_unix_secs(
     hour: u32,
     min: u32,
     sec: u32,
-) -> Result<u64, X509Error> {
+) -> Result<i64, X509Error> {
     if !(1..=12).contains(&month) {
         return Err(X509Error::InvalidValidityTime);
     }
@@ -823,22 +828,16 @@ fn civil_to_unix_secs(
         .and_then(|n| n.checked_add(doe))
         .and_then(|n| n.checked_sub(719_468))
         .ok_or(invalid)?;
-    if days < 0 {
-        // Pre-1970 timestamps clamp cleanly to 0 for validity start comparisons.
-        return Ok(0);
-    }
-    u64::try_from(days)
-        .map_err(|_| invalid)?
-        .checked_mul(24)
-        .and_then(|n| n.checked_add(u64::from(hour)))
+    days.checked_mul(24)
+        .and_then(|n| n.checked_add(i64::from(hour)))
         .and_then(|n| n.checked_mul(60))
-        .and_then(|n| n.checked_add(u64::from(min)))
+        .and_then(|n| n.checked_add(i64::from(min)))
         .and_then(|n| n.checked_mul(60))
-        .and_then(|n| n.checked_add(u64::from(sec)))
+        .and_then(|n| n.checked_add(i64::from(sec)))
         .ok_or(invalid)
 }
 
-fn parse_x509_time(cursor: &mut DerCursor<'_>) -> Result<u64, X509Error> {
+fn parse_x509_time(cursor: &mut DerCursor<'_>) -> Result<i64, X509Error> {
     let (tag, mut value, _) = cursor.read_tlv()?;
     let invalid = X509Error::InvalidValidityTime;
     let year = match tag {
@@ -876,6 +875,9 @@ fn parse_basic_constraints(bytes: &[u8]) -> Result<BasicConstraints, X509Error> 
         is_ca = seq.read_bool()?;
     }
     if seq.peek_tag() == Some(TAG_INTEGER) {
+        if !is_ca {
+            return Err(X509Error::InvalidExtension("pathLenConstraint requires CA"));
+        }
         path_len = Some(seq.read_small_uint_u8()?);
     }
     seq.expect_empty()?;
@@ -952,6 +954,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
     if not_before > not_after {
         return Err(X509Error::InvalidValidityTime);
     }
+    // Only the start can be clamped to the unsigned clock's epoch. An earlier
+    // expiration would otherwise make an expired certificate valid at second zero.
+    let not_before = u64::try_from(not_before.max(0)).map_err(|_| X509Error::InvalidValidityTime)?;
+    let not_after = u64::try_from(not_after).map_err(|_| X509Error::InvalidValidityTime)?;
 
     // subject (raw DER SEQUENCE)
     let (_, subject_raw) = tbs.read_sequence()?;
@@ -988,7 +994,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
 
         while !ext_list.is_empty() {
             let full = X509Error::InvalidExtension("too many extensions");
-            let (seen, free) = seen_oids.split_at_mut_checked(seen_count).ok_or(full)?;
+            if seen_count >= seen_oids.len() {
+                return Err(full);
+            }
+            let (seen, free) = seen_oids.split_at_mut(seen_count);
             let slot = free.first_mut().ok_or(full)?;
             let (mut ext, _) = ext_list.read_sequence()?;
             let oid = ext.read_oid()?;
@@ -1059,7 +1068,7 @@ pub fn dns_pattern_matches(pattern_raw: &[u8], target: &str) -> bool {
     let Ok(pattern) = core::str::from_utf8(pattern_raw) else {
         return false;
     };
-    if pattern.len() > 253 || !valid_dns_labels(target) {
+    if pattern.len() > 253 || !valid_dns_labels(target) || target.parse::<IpAddr>().is_ok() {
         return false;
     }
 
@@ -1085,32 +1094,30 @@ pub fn check_san_matches(san_raw: Option<&[u8]>, server_name: &ServerName) -> Re
         return Err(X509Error::HostnameMismatch);
     };
     let mut cursor = DerCursor::new(raw);
+    let mut matched = false;
     while !cursor.is_empty() {
         let (tag, value, _) = cursor.read_tlv()?;
+        if tag == 0x87 && !matches!(value.len(), 4 | 16) {
+            return Err(X509Error::InvalidExtension("invalid iPAddress SAN length"));
+        }
         match (tag, server_name) {
             // [2] IMPLICIT IA5String (dNSName)
             (0x82, ServerName::DnsName { .. }) => {
                 if let Some(target) = server_name.as_dns_str() {
-                    if dns_pattern_matches(value, target) {
-                        return Ok(());
-                    }
+                    matched |= dns_pattern_matches(value, target);
                 }
             }
             // [7] IMPLICIT OCTET STRING (iPAddress)
             (0x87, ServerName::IpAddress(IpAddr::V4(v4))) => {
-                if value == v4.octets() {
-                    return Ok(());
-                }
+                matched |= value == v4.octets();
             }
             (0x87, ServerName::IpAddress(IpAddr::V6(v6))) => {
-                if value == v6.octets() {
-                    return Ok(());
-                }
+                matched |= value == v6.octets();
             }
             (_, ServerName::DnsName { .. } | ServerName::IpAddress(IpAddr::V4(_) | IpAddr::V6(_))) => {}
         }
     }
-    Err(X509Error::HostnameMismatch)
+    if matched { Ok(()) } else { Err(X509Error::HostnameMismatch) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,4 +1376,29 @@ pub fn verify_server_chain(
         &mut sig_budget,
     )?;
     OwnedPublicKey::from_borrowed(leaf.public_key)
+}
+
+#[cfg(test)]
+#[test]
+fn validity_calendar_and_inclusive_endpoints() {
+    let mut before_epoch = DerCursor::new(b"\x17\x0d691231235959Z");
+    assert_eq!(parse_x509_time(&mut before_epoch), Ok(-1));
+    assert!(civil_to_unix_secs(2000, 2, 29, 23, 59, 59).is_ok());
+    for (year, month, day, hour, minute, second) in [
+        (2100, 2, 29, 0, 0, 0),
+        (2024, 13, 1, 0, 0, 0),
+        (2024, 4, 31, 0, 0, 0),
+        (2024, 1, 1, 24, 0, 0),
+        (2024, 1, 1, 0, 60, 0),
+        (2024, 1, 1, 0, 0, 60),
+    ] {
+        assert_eq!(
+            civil_to_unix_secs(year, month, day, hour, minute, second),
+            Err(X509Error::InvalidValidityTime)
+        );
+    }
+    assert!(check_validity(10, 20, 9).is_err());
+    assert!(check_validity(10, 20, 10).is_ok());
+    assert!(check_validity(10, 20, 20).is_ok());
+    assert!(check_validity(10, 20, 21).is_err());
 }

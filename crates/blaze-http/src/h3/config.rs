@@ -240,9 +240,10 @@ impl<'a> Tickets<'a> {
         }
         let bytes = ticket.bytes.as_slice();
         let (context, raw): (&[u8], &[u8]) = match bytes.strip_prefix(b"H3T1") {
-            Some(rest) => rest.split_at_checked(32).ok_or_else(|| {
-                config_error(alloc, format_args!("truncated HTTP/3 ticket context"))
-            })?,
+            Some(rest) if rest.len() >= 32 => rest.split_at(32),
+            Some(_) => {
+                return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context")));
+            }
             None => (&[], bytes),
         };
         if raw.len() > MAX_SERIALIZED_TICKET_LEN {
@@ -458,7 +459,8 @@ pub fn check_pinned(der: &[u8], pins: &[[u8; 32]], now_s: u64) -> Result<(), Pin
     if !facts.p256 {
         return Err(PinRefused::NotP256);
     }
-    let valid_s = facts.not_after_s.saturating_sub(facts.not_before_s);
+    let valid_s = facts.not_after_s.checked_sub(facts.not_before_s)
+        .ok_or(PinRefused::NotDer(DerWhy::TimeRange))?;
     if valid_s > MOST_VALID.as_secs() {
         return Err(PinRefused::ValidTooLong { valid_s });
     }
@@ -570,10 +572,10 @@ mod der {
             (usize::from(first), rest)
         } else {
             let n = usize::from(first & 0x7f);
-            if !(1..=4).contains(&n) {
+            if !(1..=4).contains(&n) || n > rest.len() {
                 return Err(DerWhy::LengthForm);
             }
-            let (encoded, tail) = rest.split_at_checked(n).ok_or(DerWhy::LengthForm)?;
+            let (encoded, tail) = rest.split_at(n);
             let lead = *encoded.first().ok_or(DerWhy::LengthForm)?;
             if lead == 0 || (n == 1 && lead < 128) {
                 return Err(DerWhy::LengthForm);
@@ -583,7 +585,10 @@ mod der {
             }).ok_or(DerWhy::LengthForm)?;
             (len, tail)
         };
-        let (contents, tail) = rest.split_at_checked(len).ok_or(DerWhy::PastParent)?;
+        if len > rest.len() {
+            return Err(DerWhy::PastParent);
+        }
+        let (contents, tail) = rest.split_at(len);
         Ok((tag, contents, tail))
     }
 
@@ -641,17 +646,20 @@ mod der {
                     .ok_or(DerWhy::TimeRange)
             })
         };
-        let (year, rest) = match tag {
-            UTC_TIME => {
-                let (prefix, rest) = text.split_at_checked(2).ok_or(DerWhy::TimeCut)?;
-                let yy = digits(prefix)?;
-                (yy.checked_add(if yy < 50 { 2000 } else { 1900 }).ok_or(DerWhy::TimeRange)?, rest)
-            }
-            GENERALIZED_TIME => {
-                let (prefix, rest) = text.split_at_checked(4).ok_or(DerWhy::TimeCut)?;
-                (digits(prefix)?, rest)
-            }
+        let width = match tag {
+            UTC_TIME => 2,
+            GENERALIZED_TIME => 4,
             _ => return Err(DerWhy::TimeKind),
+        };
+        if width > text.len() {
+            return Err(DerWhy::TimeCut);
+        }
+        let (prefix, rest) = text.split_at(width);
+        let year = digits(prefix)?;
+        let year = if tag == UTC_TIME {
+            year.checked_add(if year < 50 { 2000 } else { 1900 }).ok_or(DerWhy::TimeRange)?
+        } else {
+            year
         };
         if rest.len() != 11 || rest.last() != Some(&b'Z') {
             return Err(DerWhy::TimeForm);

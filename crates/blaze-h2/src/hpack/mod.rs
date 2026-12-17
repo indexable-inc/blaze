@@ -24,6 +24,9 @@ pub use decoder::{Decoded, Decoder};
 pub use encoder::{Encoder, Strings};
 pub use int::{get_int, put_int};
 
+/// Local memory ceiling per dynamic table, independent of peer SETTINGS.
+pub(crate) const MAX_TABLE_SIZE: u32 = 64 << 10;
+
 /// Why a field block could not be decoded: a COMPRESSION_ERROR (RFC 9113 section 4.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HpackFault {

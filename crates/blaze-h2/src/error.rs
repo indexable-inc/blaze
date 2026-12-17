@@ -144,6 +144,8 @@ pub enum Rule {
     ContinuationsOverCap { most: u16 },
     /// More RST_STREAM frames from the peer than our budget allows: the rapid reset.
     RapidReset { most: u16 },
+    /// Control or empty DATA frames exhausted the connection's rate budget.
+    ControlFlood { most: u16 },
     /// More SETTINGS and PING acknowledgements owed and not yet transmitted than our cap.
     AcksOverCap { most: u16 },
     /// Queuing a WINDOW_UPDATE would exceed the outgoing byte budget.
@@ -184,6 +186,7 @@ impl Rule {
             Rule::HeaderBlockOverCap { .. }
             | Rule::ContinuationsOverCap { .. }
             | Rule::RapidReset { .. }
+            | Rule::ControlFlood { .. }
             | Rule::AcksOverCap { .. }
             | Rule::OutputOverCap { .. }
             | Rule::ResetsOverCap { .. }
@@ -226,6 +229,7 @@ impl fmt::Display for Rule {
             Rule::HeaderBlockOverCap { most } => write!(f, "a field block past the {most} encoded bytes we allow"),
             Rule::ContinuationsOverCap { most } => write!(f, "more than {most} CONTINUATION frames in one block"),
             Rule::RapidReset { most } => write!(f, "more than {most} RST_STREAM frames from the peer in the window"),
+            Rule::ControlFlood { most } => write!(f, "control or empty DATA frames exhausted the {most}-frame budget"),
             Rule::AcksOverCap { most } => write!(f, "more than {most} SETTINGS or PING acknowledgements owed"),
             Rule::OutputOverCap { most } => write!(f, "a WINDOW_UPDATE would exceed the {most}-byte output limit"),
             Rule::ResetsOverCap { most } => write!(f, "more than {most} RST_STREAM frames owed to the peer"),

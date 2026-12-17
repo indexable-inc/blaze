@@ -727,7 +727,7 @@ fn seal_plaintext_chunks(
         if fit == 0 {
             break;
         }
-        let (chunk, rest) = remaining.split_at_checked(fit).ok_or(TlsError::BufferFull)?;
+        let (chunk, rest) = remaining.split_at(fit);
         let written = cipher.seal_record(
             ContentType::ApplicationData,
             chunk,

@@ -120,7 +120,7 @@ fn decode_key(encoded: &str, key: &mut List<'_, u8>) -> Result<bool, AllocFailur
 
 fn key_field<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
     let bytes = *key;
-    let (&[a, b, c, d], rest) = bytes.split_at_checked(4)? else { return None };
+    let &[a, b, c, d, ref rest @ ..] = bytes else { return None };
     let Ok(len) = usize::try_from(u32::from_be_bytes([a, b, c, d])) else { return None };
     let field = rest.get(..len)?;
     *key = rest.get(len..)?;

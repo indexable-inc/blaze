@@ -189,6 +189,9 @@ impl Limits {
         within("conn_window", u64::from(self.conn_window), u64::from(DEFAULT_WINDOW), u64::from(MAX_31))?;
         within("frame_size", u64::from(self.frame_size), u64::from(DEFAULT_FRAME), u64::from(MOST_FRAME))?;
         within("header_block", u64::from(self.header_block), 1, u64::from(u32::MAX))?;
+        let table_cap = u64::from(crate::hpack::MAX_TABLE_SIZE);
+        within("hpack_table", u64::from(self.hpack_table), 0, table_cap)?;
+        within("hpack_encoder_table", u64::from(self.hpack_encoder_table), 0, table_cap)?;
         within("continuations", u64::from(self.continuations), 1, u64::from(u16::MAX))?;
         within("pending_acks", u64::from(self.pending_acks), 1, u64::from(u16::MAX))?;
         within("pending_resets", u64::from(self.pending_resets), 1, u64::from(u16::MAX))?;

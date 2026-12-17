@@ -839,22 +839,8 @@ impl<'a> Handshake<'a> {
                         rest = tail;
                         taken = taken.saturating_add(1);
                     }
-                    // RFC 9112 §6.3: successful CONNECT ignores both framing fields. Keep
-                    // their syntax and size subject to the normal parser's validation.
-                    if self.input.get(9) == Some(&b'2') {
-                        for line in self.input.split_mut(|&b| b == b'\n').skip(1) {
-                            let name = line.split(|&b| b == b':').next().unwrap_or_default();
-                            if name.eq_ignore_ascii_case(b"content-length")
-                                || name.eq_ignore_ascii_case(b"transfer-encoding")
-                            {
-                                let first = line.first_mut().ok_or(TunnelWhy::ConnectAnswer(blaze_h1::Error {
-                                    at: u64::from(taken),
-                                    why: blaze_h1::Why::HeaderLine,
-                                }))?;
-                                *first = b'x';
-                            }
-                        }
-                    }
+                    // Validate framing fields as received. On 2xx the tunnel starts
+                    // immediately after the head, regardless of any declared length.
                     let mut head = blaze_h1::Response::new_in(crate::client::ANSWER, false, self.alloc);
                     head.feed_head(&self.input).map_err(TunnelWhy::ConnectAnswer)?;
                     self.input.clear();

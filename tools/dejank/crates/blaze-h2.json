@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4057,
   "fixed": [
     {
@@ -50,6 +50,22 @@
         "crates/blaze-h2/src/tests/attacks.rs",
         "crates/blaze-h2/src/tests/frames.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Bound HTTP/2 control traffic, flow-control windows and HPACK memory",
+      "mechanism": "Added refillable budgets for resets and for control or empty DATA frames, checked window increments against the 31-bit maximum and bounded frame splits. Capped dynamic tables at 64 KiB and decoded lists at 256 fields, and checked the order of paired table size updates.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/error.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/encoder.rs",
+        "crates/blaze-h2/src/hpack/mod.rs",
+        "crates/blaze-h2/src/settings.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +77,7 @@
   "conclusions": [
     "HPACK dynamic-table shrink enforcement, redundant integer rejection, and bounded queues close HPACK bomb and Rapid Reset/control-frame DoS vectors (#3913).",
     "Exhaustive stream state transitions and strict pseudo-header/Content-Length validation enforce RFC 9113 conformance (#3913).",
-    "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 limits control floods and caps HPACK metadata independently of header bytes."
   ]
 }

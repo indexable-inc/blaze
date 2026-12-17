@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4057,
   "fixed": [
     {
@@ -62,6 +62,23 @@
         "crates/blaze-tls/src/tests.rs",
         "crates/blaze-tls/src/x509.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H229",
+      "severity": "P0",
+      "summary": "Validate TLS key shares, Finished inputs, record sequences and certificate constraints",
+      "mechanism": "Checked key shares against advertised group order and duplicates, validated Finished hash lengths, compared digests in constant time and wiped expected MAC bytes. Checked record sequence exhaustion before buffer writes and enforced 62-bit QUIC packet numbers. Tightened X.509 calendar, validity, CA and IP SAN checks and added test-only boundary cases.",
+      "files": [
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/key_schedule.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
     }
   ],
   "open": [],
@@ -75,6 +92,7 @@
     "Cross-crate crypto seam verified (#3936): key_schedule.rs binds SHA-256 (blaze-sha256) and SHA-384 (blaze-ed25519::sha512) with 48-byte max digest bounds, delegates Finished checks to blaze-pqc::ct_eq_bytes, and delegates Ed25519 verification in handshake.rs/x509.rs to blaze-ed25519.",
     "RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AES-128-GCM compute/verify, RFC 8446 alert preservation, and strict QUIC ALPN/extension validation are wired and tested (#3957).",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero unsafe blocks and zero dependency on non-cryptographic blaze-rng (#3936, #3982).",
-    "All production TLS, QUIC key-schedule, and X.509 modules hold zero panics/asserts, zero direct indexing, bounded HKDF/reassembly/chain limits, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
+    "All production TLS, QUIC key-schedule, and X.509 modules hold zero panics/asserts, zero direct indexing, bounded HKDF/reassembly/chain limits, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
+    "H229 rejects exhausted record sequences without touching buffers and preserves inclusive certificate validity endpoints."
   ]
 }
