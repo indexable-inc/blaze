@@ -138,7 +138,7 @@ pub fn line_bounds_with_newline(s: &str, idx: usize) -> Span {
     }
 }
 
-/// Byte offset of first non-blank character on the line containing `idx` (or line end if blank).
+/// Byte offset of first non-blank character on the line containing `idx` (or line start if blank).
 pub fn first_non_blank(s: &str, idx: usize) -> usize {
     let lb = line_bounds(s, idx);
     let Some(line) = s.get(lb.start..lb.end) else { return lb.start };

@@ -339,6 +339,72 @@ fn delete_empty_final_line_round_trips_utf8_cursor() {
 }
 
 #[test]
+fn counted_objects_clamp_stale_utf8_offsets() {
+    for (text, cursor, scope, key, count, expected) in [
+        ("猫 犬 鳥", 1, ObjectScope::Around, 'w', 2, "猫 犬 "),
+        ("猫! 犬?", usize::MAX, ObjectScope::Inner, 's', 1, "犬?"),
+        ("猫! 犬?", 1, ObjectScope::Inner, 's', usize::MAX, "猫! 犬?"),
+    ] {
+        let (span, _) = BuiltinObjects.resolve(text, cursor, scope, key, count).unwrap();
+        assert_eq!(text.get(span.start..span.end), Some(expected));
+    }
+}
+
+#[test]
+fn visual_paste_preserves_destination_separator() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫\n犬", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "GyyggVp");
+    assert_eq!(buf.text(), "犬\n犬");
+    assert_eq!(vim.cursor(), 0);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "GVp");
+    assert_eq!(buf.text(), "犬\n猫");
+    assert_eq!(vim.cursor(), "犬\n".len());
+}
+
+#[test]
+fn visual_paste_replaces_selected_empty_final_line() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫\n犬\n", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "yyjVGp");
+    assert_eq!(buf.text(), "猫\n猫");
+    assert_eq!(vim.register().text.as_str(), "犬\n\n");
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "Vp");
+    assert_eq!(buf.text(), "猫\n犬\n");
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "VGy");
+    assert_eq!(vim.register().text.as_str(), "犬\n\n");
+}
+
+#[test]
+fn visual_objects_and_counted_arrows_select_exact_characters() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫 犬鳥", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "Viwy");
+    assert_eq!(vim.register().text.as_str(), "猫");
+    assert_eq!(vim.register().kind, MotionKind::Charwise);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "v2");
+    vim.feed(KeyEvent::key(KeyCode::Right), &mut buf, &BuiltinObjects);
+    assert_eq!(vim.cursor(), "猫 ".len());
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "d");
+    assert_eq!(buf.text(), "鳥");
+}
+
+#[test]
+fn normal_edit_reclamps_after_host_truncation() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫犬", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "$");
+    buf.replace_range("猫".len(), buf.text().len(), "");
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "rλ");
+    assert_eq!(buf.text(), "λ");
+    assert_eq!(vim.cursor(), 0);
+}
+
+#[test]
 fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
     const KEYS: &[char] = &[
         'h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', '%', '{', '}', 'g', 'G',
@@ -388,6 +454,11 @@ fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
             }
             if !t.is_char_boundary(vim.cursor()) {
                 return Err(Broken::Oracle("cursor landed off UTF-8 char boundary"));
+            }
+            if vim.mode() == Mode::Normal
+                && crate::buffer::clamp_normal_cursor(t, vim.cursor()) != vim.cursor()
+            {
+                return Err(Broken::Oracle("normal cursor passed last character of nonempty line"));
             }
             if let Some(vis) = vim.visual_selection(t) {
                 if vis.start > vis.end || vis.end > t.len() {

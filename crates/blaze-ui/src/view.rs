@@ -20,7 +20,7 @@ use crate::error::UiError;
 use crate::slug::{FontInstanceMeta, SlugFontTable, SlugGlyphMeta};
 use crate::slug_shader::{SiteInst, site_kind};
 use crate::style::{Align, Direction, Justify, LayoutStyle, PaintStyle, Sizing};
-use crate::types::{Edges, Rgba, Theme, Vec2};
+use crate::types::{Edges, Rect, Rgba, Theme, Vec2};
 
 const ZERO_V4: Vec4 = Vec4::splat(0.0);
 const ZERO_U4: UVec4 = UVec4::splat(0);
@@ -30,6 +30,8 @@ pub struct ViewScope<'w, 'a, A: Allocator + Copy + 'static> {
     world: &'w mut World<'a>,
     parent: Option<Entity>,
     next_order: u32,
+    // Layout itself is iterative, but nested builder callbacks use the native stack.
+    remaining_depth: u8,
     alloc: A,
 }
 
@@ -37,13 +39,15 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     /// Start a root-level SwiftUI ECS scope (entities spawned here have no parent).
     #[inline]
     pub fn root(world: &'w mut World<'a>, alloc: A) -> Self {
-        Self { world, parent: None, next_order: 0, alloc }
+        Self { world, parent: None, next_order: 0, remaining_depth: 64, alloc }
     }
 
     /// Start a SwiftUI ECS scope attaching all spawned children to `parent`.
     #[inline]
     pub fn under(world: &'w mut World<'a>, parent: Entity, alloc: A) -> Self {
-        Self { world, parent: Some(parent), next_order: 0, alloc }
+        let mut scope = Self::root(world, alloc);
+        scope.parent = Some(parent);
+        scope
     }
 
     /// Allocator used by this builder.
@@ -67,17 +71,26 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         Ok(ent)
     }
 
+    fn stack<F>(&mut self, layout: LayoutStyle, build: F) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a>
+    where
+        F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
+    {
+        let remaining = self.remaining_depth.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
+        let ent = self.spawn_entity(layout, WidgetKind::Container)?;
+        let mut child_scope = ViewScope::under(self.world, ent, self.alloc);
+        child_scope.remaining_depth = remaining;
+        build(&mut child_scope)?;
+        Ok(ViewNode { world: self.world, entity: ent })
+    }
+
     /// Vertical stack (`SwiftUI.VStack`): lays out `ChildOf` children top-to-bottom with `gap`.
     pub fn v_stack<F>(&mut self, gap: f32, build: F) -> Result<ViewNode<'_, 'a>, UiError>
     using alloc: Alloc<'a>
     where
         F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
     {
-        let layout = LayoutStyle::column().gap(gap).align(Align::Start);
-        let ent = self.spawn_entity(layout, WidgetKind::Container)?;
-        let mut child_scope = ViewScope::under(self.world, ent, self.alloc);
-        build(&mut child_scope)?;
-        Ok(ViewNode { world: self.world, entity: ent })
+        self.stack(LayoutStyle::column().gap(gap).align(Align::Start), build)
     }
 
     /// Horizontal stack (`SwiftUI.HStack`): lays out `ChildOf` children left-to-right with `gap`.
@@ -86,11 +99,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     where
         F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
     {
-        let layout = LayoutStyle::row().gap(gap).align(Align::Center);
-        let ent = self.spawn_entity(layout, WidgetKind::Container)?;
-        let mut child_scope = ViewScope::under(self.world, ent, self.alloc);
-        build(&mut child_scope)?;
-        Ok(ViewNode { world: self.world, entity: ent })
+        self.stack(LayoutStyle::row().gap(gap).align(Align::Center), build)
     }
 
     /// Overlay stack (`SwiftUI.ZStack`): overlays `ChildOf` children inside the same content box.
@@ -103,10 +112,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         layout.dir = Direction::Stack;
         layout.align = Align::Start;
         layout.justify = Justify::Start;
-        let ent = self.spawn_entity(layout, WidgetKind::Container)?;
-        let mut child_scope = ViewScope::under(self.world, ent, self.alloc);
-        build(&mut child_scope)?;
-        Ok(ViewNode { world: self.world, entity: ent })
+        self.stack(layout, build)
     }
 
     /// Flexible spacer (`SwiftUI.Spacer`): expands to absorb remaining main-axis space.
@@ -164,9 +170,12 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         table: &SlugFontTable<A>,
     ) -> Result<ViewNode<'_, 'a>, UiError>
     using alloc: Alloc<'a> {
-        let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
+        let measured_w = measure_ui_slug_text(table, content, size, family, weight, opsz)?;
+        if !(size * 1.24).is_finite() || color.0.iter().any(|v| !v.is_finite()) {
+            return Err(UiError::CapacityExceeded);
+        }
         let owned = OwnString::try_from_str_in(content, self.alloc)?;
-        let measured_w = measure_ui_slug_text(table, content, size, family, weight, opsz);
+        let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
         self.world.set(ent, LabelText(owned))?;
         self.world.set_copy(ent, TextStyle { size, family, weight, opsz, color })?;
         self.world.set_copy(ent, IntrinsicSize(Vec2::new(measured_w, size * 1.24)))?;
@@ -181,9 +190,13 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
         adv_em: f32,
     ) -> Result<ViewNode<'_, 'a>, UiError>
     using alloc: Alloc<'a> {
-        let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
-        let w = (adv_em * size).max(0.0);
+        let advance = adv_em * size;
         let h = size * 1.24;
+        if size < 0.0 || !advance.is_finite() || !h.is_finite() {
+            return Err(UiError::CapacityExceeded);
+        }
+        let w = advance.max(0.0);
+        let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
         self.world.set(ent, ShapedText { glyphs, size, adv_em })?;
         self.world.set_copy(ent, IntrinsicSize(Vec2::new(w, h)))?;
         Ok(ViewNode { world: self.world, entity: ent })
@@ -348,32 +361,44 @@ pub fn measure_ui_slug_text<A: Allocator + Copy>(
     family: u32,
     wght: u32,
     opsz: f32,
-) -> f32 {
-    let Some(inst) = table.find_instance(family, wght, opsz).copied() else {
-        return crate::virtual_list::usize_to_f32(text.chars().count()) * size * 0.52;
-    };
-    let mut width = 0.0;
-    for ch in text.chars() {
-        let (_, advance) = slug_cell(table, &inst, family, ch);
-        width += advance * size;
+) -> Result<f32, UiError> {
+    if !size.is_finite() || size < 0.0 || !opsz.is_finite() {
+        return Err(UiError::CapacityExceeded);
     }
-    width
+    let width = if let Some(inst) = table.find_instance(family, wght, opsz) {
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let (_, advance) = slug_cell(table, inst, family, ch);
+            width += advance * size;
+        }
+        width
+    } else {
+        crate::virtual_list::usize_to_f32(text.chars().count()) * (size * 0.52)
+    };
+    if !width.is_finite() {
+        return Err(UiError::CapacityExceeded);
+    }
+    Ok(width)
 }
 
-fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba) -> SiteInst {
+fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba) -> Result<SiteInst, UiError> {
     let pad = 1.0 / size.max(1.0);
     let x0 = meta.bbox[0] - pad;
     let y0 = meta.bbox[1] - pad;
     let x1 = meta.bbox[2] + pad;
     let y1 = meta.bbox[3] + pad;
-    SiteInst {
-        rect: vec4(x + x0 * size, baseline - y1 * size, (x1 - x0) * size, (y1 - y0) * size),
+    let rect = Rect::new(x + x0 * size, baseline - y1 * size, (x1 - x0) * size, (y1 - y0) * size);
+    if !rect.is_valid() || meta.band_tf.iter().any(|v| !v.is_finite()) {
+        return Err(UiError::InvalidGlyphTable);
+    }
+    Ok(SiteInst {
+        rect: vec4(rect.x, rect.y, rect.w, rect.h),
         a: vec4(x0, y1, x1 - x0, y0 - y1),
         color: vec4(color.0[0], color.0[1], color.0[2], color.0[3]),
         fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
         band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
         gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
-    }
+    })
 }
 
 /// Extract Rust GPU Slug + SDF [`SiteInst`] quads directly from a laid-out SwiftUI ECS tree
@@ -393,6 +418,9 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
             continue;
         };
         let r = cr.rect;
+        if !r.is_valid() || !cr.content_rect.is_valid() {
+            return Err(UiError::InvalidEntity(ent));
+        }
         if r.is_empty() {
             continue;
         }
@@ -437,7 +465,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
         // 2. HarfBuzz-shaped Slug vector text (`ShapedText<A>`)
         if let Some(shaped) = world.get::<ShapedText<A>>(ent)? {
             let size = shaped.size;
-            if !size.is_finite() || !shaped.adv_em.is_finite() {
+            if size < 0.0 || !(size * shaped.adv_em).is_finite() {
                 return Err(UiError::InvalidEntity(ent));
             }
             let baseline_y = cr.content_rect.y + size * 0.90;
@@ -452,7 +480,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                 if !gx.is_finite() || g.color.0.iter().any(|v| !v.is_finite()) {
                     return Err(UiError::InvalidEntity(ent));
                 }
-                insts.try_push(slug_quad(meta, gx, baseline_y, size, g.color))
+                insts.try_push(slug_quad(meta, gx, baseline_y, size, g.color)?)
                     .map_err(|e| UiError::Alloc(e.why))?;
                 glyph_count = glyph_count.saturating_add(1);
             }
@@ -461,7 +489,9 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
 
         // 3. Plain UTF-8 `Text` entity (`LabelText<A>` + `TextStyle`)
         if let (Some(label), Some(ts)) = (world.get::<LabelText<A>>(ent)?, world.get::<TextStyle>(ent)?.copied()) {
-            if !ts.size.is_finite() || !ts.opsz.is_finite() || ts.color.0.iter().any(|v| !v.is_finite()) {
+            if !ts.size.is_finite() || ts.size < 0.0 || !ts.opsz.is_finite()
+                || ts.color.0.iter().any(|v| !v.is_finite())
+            {
                 return Err(UiError::InvalidEntity(ent));
             }
             let Some(inst) = table.find_instance(ts.family, ts.weight, ts.opsz).copied() else {
@@ -475,15 +505,28 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                 if let Some(glyph) = meta {
                     if glyph.drawable {
                         let x = cr.content_rect.x + offset;
-                        insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color))
+                        insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color)?)
                             .map_err(|e| UiError::Alloc(e.why))?;
                         glyph_count = glyph_count.saturating_add(1);
                     }
                 }
                 offset += advance * size;
+                if !offset.is_finite() {
+                    return Err(UiError::InvalidEntity(ent));
+                }
             }
         }
     }
 
     Ok(glyph_count)
+}
+
+#[test]
+fn slug_measurement_and_quad_refuse_overflow() {
+    let table = SlugFontTable::empty_in(blaze_own::testing::heap().alloc());
+    assert!(measure_ui_slug_text(&table, "x", f32::NAN, 0, 400, 14.0).is_err());
+    assert!(measure_ui_slug_text(&table, "xx", f32::MAX, 0, 400, 14.0).is_err());
+    let meta = SlugGlyphMeta { bbox: [0.0, 0.0, 2.0, 1.0], ..SlugGlyphMeta::default() };
+    assert!(slug_quad(meta, 0.0, 0.0, 10.0, Rgba::WHITE).is_ok());
+    assert!(slug_quad(meta, 0.0, 0.0, f32::MAX, Rgba::WHITE).is_err());
 }

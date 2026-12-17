@@ -287,6 +287,55 @@ fn lagrange_interpolation_and_validation() {
 }
 
 #[test]
+fn rfc9591_appendix_e1_ed25519() {
+    let pk = GroupElement::from_bytes(
+        b"\x15\xd2\x1c\xcd\x7e\xe4\x29\x59\x56\x2f\xc8\xaa\x63\x22\x4c\x88\
+          \x51\xfb\x3e\xc8\x5a\x3f\xaf\x66\x04\x0d\x38\x0f\xb9\x73\x86\x73",
+    ).expect("group key");
+    let shares = [
+        b"\x92\x9d\xcc\x59\x04\x07\xaa\xe7\xd3\x88\x76\x1c\xdd\xb0\xc0\xdb\
+          \x6f\x56\x27\xae\xa8\xe2\x17\xf4\xa0\x33\xf2\xec\x83\xd9\x35\x09",
+        b"\xa9\x1e\x66\xe0\x12\xe4\x36\x4a\xc9\xaa\xa4\x05\xfc\xaf\xd3\x70\
+          \x40\x2d\x98\x59\xf7\xb6\x68\x5c\x07\xee\xd7\x6b\xf4\x09\xe8\x0d",
+        b"\xd3\xcb\x09\x0a\x07\x5e\xb1\x54\xe8\x2f\xdb\x4b\x3c\xb5\x07\xf1\
+          \x10\x04\x09\x05\x46\x8b\xb9\xc4\x6d\xa8\xbd\xea\x64\x3a\x9a\x02",
+    ];
+    let [p1, p2, p3] = [1u16, 2, 3].map(|id| {
+        let share = SigningShare::from_bytes(shares[usize::from(id - 1)]).expect("share");
+        KeyPackage::new(pid(id), share, pk, 2, 3).expect("key package")
+    });
+    let roster = [&p1, &p2, &p3].map(|key| crate::VerifyingShareEntry {
+        identifier: key.identifier(),
+        verifying_share: key.verifying_share(),
+    });
+    let public = PublicKeyPackage::new(pk, &roster, 2).expect("public package");
+    let (n1, c1) = commit(
+        &p1,
+        b"\x0f\xd2\xe3\x9e\x11\x1c\xdc\x26\x6f\x6c\x0f\x4d\x0f\xd4\x5c\x94\
+          \x77\x61\xf1\xf5\xd3\xcb\x58\x3d\xfc\xb9\xbb\xaf\x8d\x4c\x9f\xec\
+          \x69\xcd\x85\xf6\x31\xd5\xf7\xf2\x72\x1e\xd5\xe4\x05\x19\xb1\x36\
+          \x6f\x34\x0a\x87\xc2\xf6\x85\x63\x63\xdb\xdc\xda\x34\x8a\x75\x01",
+    ).expect("P1 commitments");
+    let (n3, c3) = commit(
+        &p3,
+        b"\x86\xd6\x4a\x26\x00\x59\xe4\x95\xd0\xfb\x4f\xcc\x17\xea\x3d\xa7\
+          \x45\x23\x91\xba\xa4\x94\xd4\xb0\x03\x21\x09\x8e\xd2\xa0\x06\x2f\
+          \x13\xe6\xb2\x5a\xfb\x2e\xba\x51\x71\x6a\x9a\x7d\x44\x13\x0c\x0d\
+          \xba\xe0\x00\x4a\x9e\xf8\xd7\xb5\x55\x0c\x8a\x0e\x07\xc6\x17\x75",
+    ).expect("P3 commitments");
+    let package = SigningPackage::new(&[c3, c1], b"test").expect("sorted commitments");
+    let s1 = sign(n1, &p1, &package).expect("P1");
+    let s3 = sign(n3, &p3, &package).expect("P3");
+    assert_eq!(
+        aggregate(&package, &[s3, s1], &public).expect("aggregate"),
+        *b"\x36\x28\x26\x29\xc3\x83\xbb\x82\x0a\x88\xb7\x1c\xae\x93\x7d\x41\
+          \xf2\xf2\xad\xfc\xc3\xd0\x2e\x55\x50\x7e\x2f\xb9\xe2\xdd\x3c\xbe\
+          \xbd\x9d\x2b\x08\x44\xe4\x9a\xe0\xf3\xfa\x93\x51\x61\xe1\x41\x9a\
+          \xab\x7b\x47\xd2\x1a\x37\xeb\xea\xe1\xf1\x7d\x49\x87\xb3\x16\x0b"
+    );
+}
+
+#[test]
 fn rfc9591_hash_domain_separation_and_rfc8032_h2_match() {
     assert_eq!(CONTEXT_STRING, b"FROST-ED25519-SHA512-v1");
 
@@ -465,6 +514,10 @@ fn cheater_detection_and_adversarial_fault_rejection() {
 
     // 1. Tampered signature share identifies the exact culprit ParticipantId.
     let (n1, c1) = commit(kp1, &make_entropy(1, 30)).expect("c1");
+    assert_eq!(
+        SigningPackage::new(&[c1], msg),
+        Err(FrostError::InsufficientSigners { required: 2, actual: 1 })
+    );
     let (n2, c2) = commit(kp2, &make_entropy(2, 30)).expect("c2");
     let (n3, c3) = commit(kp3, &make_entropy(3, 30)).expect("c3");
     let pkg = SigningPackage::new(&[c1, c2, c3], msg).expect("pkg");

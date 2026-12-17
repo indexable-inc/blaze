@@ -34,6 +34,7 @@ enum GenCliError {
     Walk(WalkError<core::convert::Infallible>),
     Out(OutError),
     Site(SiteGenError),
+    Utf8(&'static str, core::str::Utf8Error),
     Usage(&'static str),
 }
 
@@ -45,6 +46,7 @@ impl fmt::Display for GenCliError {
             GenCliError::Walk(e) => write!(f, "{e}"),
             GenCliError::Out(e) => write!(f, "{e}"),
             GenCliError::Site(e) => write!(f, "{e}"),
+            GenCliError::Utf8(file, e) => write!(f, "invalid UTF-8 in {file}: {e}"),
             GenCliError::Usage(msg) => f.write_str(msg),
         }
     }
@@ -95,10 +97,10 @@ fn copy_tree<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     src_prefix: &str,
-    dst_prefix: &str,
+    dst: &Dir<ReadWrite>,
     alloc: Alloc<'a>,
 ) -> Result<usize, GenCliError> {
-    let Ok(src_path) = Path::new(src_prefix) else { return Ok(0) };
+    let src_path = Path::new(src_prefix)?;
     if root.stat(cx, &src_path)?.is_none() {
         return Ok(0);
     }
@@ -136,23 +138,19 @@ fn copy_tree<'a>(
         }
     }
 
+    rel_files.as_mut_slice().sort_unstable();
     let mut copied = 0usize;
     let mut buf = Bytes::new_in(cx.frame(), "static copy");
-    let mut dst_str = OwnString::new_in(alloc);
     for p in rel_files.as_slice() {
         let s = p.as_str();
         let tail = s
             .strip_prefix(src_prefix)
             .and_then(|t| t.strip_prefix('/'))
-            .unwrap_or(s);
-        dst_str.clear();
-        dst_str.push_str(dst_prefix);
-        dst_str.push('/');
-        dst_str.push_str(tail);
-        let dst_p = Path::new(dst_str.as_str())?;
+            .ok_or(GenCliError::Usage("static asset outside source directory"))?;
+        let dst_p = Path::new(tail)?;
         buf.clear();
         root.read_all(cx, p, &mut buf)?;
-        root.publish_unsynced(cx, &dst_p, Content::bytes(buf.as_slice()), Unsynced::No)?;
+        dst.publish_unsynced(cx, &dst_p, Content::bytes(buf.as_slice()), Unsynced::No)?;
         copied += 1;
     }
     Ok(copied)
@@ -193,6 +191,8 @@ fn main(
         }
     }
 
+    let dist = root.subdir(&Path::new(out_dir).map_err(GenCliError::from)?);
+    let meta = root.subdir(&Path::new(gen_dir).map_err(GenCliError::from)?);
     let yc_bytes = read_asset(cx, &root, "crates/blaze-site/assets/yc.svg", false, alloc)?;
     let sig_bytes = read_asset(cx, &root, "crates/blaze-site/assets/signature.svg", false, alloc)?;
     let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false, alloc)?;
@@ -206,35 +206,33 @@ fn main(
     }
 
     let inputs = BuildInputs {
-        yc_svg: core::str::from_utf8(yc_bytes.as_slice()).unwrap_or("").trim(),
-        signature_svg: core::str::from_utf8(sig_bytes.as_slice()).unwrap_or("").trim(),
-        tweets_json: core::str::from_utf8(tweets_bytes.as_slice()).unwrap_or("{}"),
-        github_json: core::str::from_utf8(github_bytes.as_slice()).unwrap_or("{}"),
-        brand_json: core::str::from_utf8(brand_bytes.as_slice()).unwrap_or("{}"),
+        yc_svg: core::str::from_utf8(yc_bytes.as_slice())
+            .map_err(|e| GenCliError::Utf8("yc.svg", e))?.trim(),
+        signature_svg: core::str::from_utf8(sig_bytes.as_slice())
+            .map_err(|e| GenCliError::Utf8("signature.svg", e))?.trim(),
+        tweets_json: core::str::from_utf8(tweets_bytes.as_slice())
+            .map_err(|e| GenCliError::Utf8("tweets.json", e))?,
+        github_json: core::str::from_utf8(github_bytes.as_slice())
+            .map_err(|e| GenCliError::Utf8("github.json", e))?,
+        brand_json: core::str::from_utf8(brand_bytes.as_slice())
+            .map_err(|e| GenCliError::Utf8("brand.json", e))?,
         shim_js_bytes: shim_bytes.as_slice(),
         wasm_bytes: wasm_bytes.as_slice(),
     };
 
     let generated = generate_site(&inputs, alloc).map_err(GenCliError::from)?;
-    let mut joined = OwnString::new_in(alloc);
     for file in generated.as_slice() {
-        joined.clear();
-        joined.push_str(if file.is_gen_meta { gen_dir } else { out_dir });
-        joined.push('/');
-        joined.push_str(file.rel_path.as_str());
-        let p = Path::new(joined.as_str()).map_err(GenCliError::from)?;
-        root.publish_unsynced(cx, &p, Content::bytes(file.bytes.as_slice()), Unsynced::No)
+        let dir = if file.is_gen_meta { &meta } else { &dist };
+        let p = Path::new(file.rel_path.as_str()).map_err(GenCliError::from)?;
+        dir.publish_unsynced(cx, &p, Content::bytes(file.bytes.as_slice()), Unsynced::No)
             .map_err(GenCliError::from)?;
     }
 
     // Publish the exact --wasm bytes hashed above after copying any bundled default.
-    let copied = copy_tree(cx, &root, "site/static", out_dir, alloc)?;
+    let copied = copy_tree(cx, &root, "site/static", &dist, alloc)?;
     if wasm_override.is_some() {
-        joined.clear();
-        joined.push_str(out_dir);
-        joined.push_str("/blaze_site.wasm");
-        let p = Path::new(joined.as_str()).map_err(GenCliError::from)?;
-        root.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)
+        let p = Path::new("blaze_site.wasm").map_err(GenCliError::from)?;
+        dist.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)
             .map_err(GenCliError::from)?;
     }
     for &(src, dst_leaf) in &[
@@ -244,12 +242,8 @@ fn main(
     ] {
         let data = read_asset(cx, &root, src, false, alloc)?;
         if !data.is_empty() {
-            joined.clear();
-            joined.push_str(out_dir);
-            joined.push('/');
-            joined.push_str(dst_leaf);
-            let p = Path::new(joined.as_str()).map_err(GenCliError::from)?;
-            root.publish_unsynced(cx, &p, Content::bytes(data.as_slice()), Unsynced::No)
+            let p = Path::new(dst_leaf).map_err(GenCliError::from)?;
+            dist.publish_unsynced(cx, &p, Content::bytes(data.as_slice()), Unsynced::No)
                 .map_err(GenCliError::from)?;
         }
     }

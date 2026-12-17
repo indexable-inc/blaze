@@ -498,7 +498,11 @@ impl<'a> VimMachine<'a> {
         buf: &mut B,
         objects: &O,
     ) -> Outcome {
-        self.cursor = clamp_boundary(buf.text(), self.cursor);
+        // A host edit can leave a Normal cursor at EOF or on a line separator.
+        self.cursor = match self.mode {
+            Mode::Normal => clamp_normal_cursor(buf.text(), self.cursor),
+            Mode::Insert | Mode::Visual | Mode::VisualLine => clamp_boundary(buf.text(), self.cursor),
+        };
         if self.mode == Mode::Insert {
             if let Some(expected) = self.expected_insert.take() {
                 // Shell completions and host-only typing can bypass feed(). Replaying
@@ -660,7 +664,8 @@ impl<'a> VimMachine<'a> {
                                 rep.push(ch);
                             }
                             buf.replace_range(self.cursor, end, rep.as_str());
-                            self.cursor = prev_char(buf.text(), self.cursor + rep.len());
+                            let last = prev_char(buf.text(), self.cursor + rep.len());
+                            self.cursor = clamp_normal_cursor(buf.text(), last);
                         }
                         self.finish_recording();
                         return Outcome::Handled { mutated: true, yanked: false };
@@ -1331,9 +1336,11 @@ impl<'a> VimMachine<'a> {
             if let KeyCode::Char(obj_key) = key.code {
                 if let Some((span, kind)) = objects.resolve(buf.text(), self.cursor, scope, obj_key, count) {
                     if !span.is_empty() && buf.text().get(span.start..span.end).is_some() {
-                        if kind == MotionKind::Linewise {
-                            self.mode = Mode::VisualLine;
-                        }
+                        self.mode = match kind {
+                            MotionKind::Charwise => Mode::Visual,
+                            MotionKind::Linewise => Mode::VisualLine,
+                        };
+                        self.desired_col = None;
                         self.visual_anchor = Some(span.start);
                         self.cursor = prev_char(buf.text(), span.end);
                     }
@@ -1369,11 +1376,12 @@ impl<'a> VimMachine<'a> {
         }
 
         let KeyCode::Char(ch) = key.code else {
+            let delta = signed_count(self.take_count());
             match key.code {
-                KeyCode::Left => self.move_horiz(buf.text(), -1),
-                KeyCode::Right => self.move_horiz(buf.text(), 1),
-                KeyCode::Up => self.move_vert(buf.text(), -1),
-                KeyCode::Down => self.move_vert(buf.text(), 1),
+                KeyCode::Left => self.move_horiz(buf.text(), -delta),
+                KeyCode::Right => self.move_horiz(buf.text(), delta),
+                KeyCode::Up => self.move_vert(buf.text(), -delta),
+                KeyCode::Down => self.move_vert(buf.text(), delta),
                 KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace
                 | KeyCode::Delete | KeyCode::Home | KeyCode::End | KeyCode::Tab => {}
             }
@@ -1446,9 +1454,19 @@ impl<'a> VimMachine<'a> {
             }
             'y' => {
                 if let Some(span) = self.visual_span_for_op(buf.text()) {
+                    let final_empty = sel_kind == MotionKind::Linewise
+                        && span.start < span.end
+                        && buf.text().ends_with('\n')
+                        && self.visual_selection(buf.text()).is_some_and(|s| s.end == buf.text().len());
                     self.visual_anchor = None;
                     self.mode = Mode::Normal;
-                    return self.apply_operator(Operator::Yank, span, sel_kind, buf);
+                    let outcome = self.apply_operator(Operator::Yank, span, sel_kind, buf);
+                    if final_empty {
+                        with alloc = self.storage.alloc {
+                            self.storage.register.text.push('\n');
+                        }
+                    }
+                    return outcome;
                 }
                 Outcome::Handled { mutated: false, yanked: false }
             }
@@ -1478,31 +1496,46 @@ impl<'a> VimMachine<'a> {
                 if self.storage.register.text.is_empty() {
                     return Outcome::Handled { mutated: false, yanked: false };
                 }
-                if let Some(span) = self.visual_span_for_op(buf.text()) {
-                    let paste_len = self.storage.register.text.len();
+                if let Some(span) = self.visual_selection(buf.text()) {
+                    // Replace only the selected line contents. Keep its separator
+                    // even when the register came from an unterminated last line.
+                    let linewise = sel_kind == MotionKind::Linewise;
+                    let strip_separator = linewise
+                        && self.storage.register.kind == MotionKind::Linewise
+                        && self.storage.register.text.as_str().ends_with('\n');
+                    let paste_len = self.storage.register.text.len() - usize::from(strip_separator);
                     let text = buf.text();
-                    let Some(selected) = text.get(span.start..span.end) else {
+                    // A newline inside this span belongs to the selection, even
+                    // when the last selected line is the empty line at EOF.
+                    let end = span.end;
+                    let separator = linewise && text.as_bytes().get(end) == Some(&b'\n');
+                    let Some(selected) = text.get(span.start..end + usize::from(separator)) else {
                         return Outcome::Handled { mutated: false, yanked: false };
                     };
-                    let retained = text.len() - selected.len();
+                    let retained = text.len() - (end - span.start);
                     if isize::try_from(retained.saturating_add(paste_len)).is_err() {
                         return Outcome::Handled { mutated: false, yanked: false };
                     }
                     self.push_undo_raw(buf.text());
                     let alloc = self.storage.alloc;
-                    let replaced = with alloc = alloc {
-                        String::from_str(selected)
-                    };
-                    let paste = replace_linear(&mut self.storage.register.text, replaced);
-                    self.storage.register.kind = sel_kind;
-                    let paste = LinearGuard::new(paste, move |text| text.drop_with(alloc));
-                    buf.replace_range(span.start, span.end, paste.as_str());
+                    let paste = replace_linear(&mut self.storage.register.text, String::new());
+                    let mut paste = LinearGuard::new(paste, move |text| text.drop_with(alloc));
+                    with alloc = alloc {
+                        self.storage.register.set(selected, sel_kind);
+                        if linewise && !separator && selected.ends_with('\n') {
+                            self.storage.register.text.push('\n');
+                        }
+                    }
+                    paste.truncate(paste_len);
+                    buf.replace_range(span.start, end, paste.as_str());
                     self.visual_anchor = None;
                     self.mode = Mode::Normal;
-                    self.cursor = clamp_normal_cursor(
-                        buf.text(),
-                        prev_char(buf.text(), span.start + paste_len),
-                    );
+                    self.desired_col = None;
+                    self.cursor = if linewise {
+                        first_non_blank(buf.text(), span.start)
+                    } else {
+                        clamp_normal_cursor(buf.text(), prev_char(buf.text(), span.start + paste_len))
+                    };
                     return Outcome::Handled { mutated: true, yanked: true };
                 }
                 Outcome::Handled { mutated: false, yanked: false }
@@ -1835,7 +1868,7 @@ impl<'a> VimMachine<'a> {
             }
             Operator::Indent | Operator::Dedent => {
                 let ls = line_bounds(text, span.start).start;
-                let le = line_bounds(text, span.end.saturating_sub(1).max(ls)).end;
+                let le = line_bounds(text, prev_char(text, span.end).max(ls)).end;
                 let Some(slice) = text.get(ls..le) else {
                     self.cancel_recording();
                     return Outcome::Handled { mutated: false, yanked: false };

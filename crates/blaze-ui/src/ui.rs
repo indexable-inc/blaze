@@ -831,9 +831,8 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         dock_bounds: Option<Rect>,
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        if !width.is_finite() || !height.is_finite() || !dpr.is_finite() || !time.is_finite()
-            || dock_bounds.is_some_and(|bounds| !bounds.is_valid())
-        {
+        let viewport = crate::draw::checked_viewport(width, height, dpr, time)?;
+        if dock_bounds.is_some_and(|bounds| !bounds.is_valid()) {
             return Err(UiError::InvalidEntity(self.root));
         }
         let reactive_evals = self.flush_reactive()?;
@@ -847,7 +846,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             }
         }
 
-        let vp_key = (width.max(1.0), height.max(1.0), dpr.max(1.0));
+        let vp_key = (viewport.size[0], viewport.size[1], viewport.dpr);
         if vp_key != self.last_vp || dock_bounds != self.last_dock_bounds {
             self.last_vp = vp_key;
             self.last_dock_bounds = dock_bounds;
@@ -861,7 +860,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             && self.dirty_layout_roots.is_empty()
             && self.dirty_paint.is_empty()
         {
-            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time);
+            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time)?;
             self.last_stats = FrameStats {
                 full_layout: false,
                 full_extract: false,
@@ -877,7 +876,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
         // Fast path 1: Localized layout boundaries + in-place GPU slab patching!
         if !self.full_layout_dirty && !self.full_extract_dirty {
-            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time);
+            self.draw.begin_incremental_frame(vp_key.0, vp_key.1, vp_key.2, time)?;
             let mut layout_visited: u32 = 0;
 
             if !self.dirty_layout_roots.is_empty() {
@@ -969,7 +968,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         }
 
         // Full layout + retained full extract pass.
-        self.extract_epoch = self.extract_epoch.saturating_add(1);
+        self.extract_epoch = self.extract_epoch.checked_add(1).ok_or(UiError::CapacityExceeded)?;
         let ep = self.extract_epoch;
         let vp = Rect::new(0.0, 0.0, vp_key.0, vp_key.1);
         self.draw.begin_frame(vp.w, vp.h, vp_key.2, time)?;
@@ -1095,6 +1094,7 @@ mod tests {
             assert_eq!(ui.theme, original);
             let previous = ui.last_vp;
             assert!(ui.render_frame(40.0, 40.0, f32::INFINITY, 0.0, None).is_err());
+            assert!(ui.render_frame(f32::MAX, 40.0, 2.0, 0.0, None).is_err());
             assert_eq!(ui.last_vp, previous);
         }
     }

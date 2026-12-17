@@ -17,7 +17,7 @@ use blaze_int::idx;
 use blaze_own::Vec as OwnVec;
 
 use crate::error::UiError;
-use crate::types::f64_to_f32;
+use crate::types::{MAX_GPU_VALUE, f64_to_f32};
 use crate::virtual_list::usize_to_f32;
 
 /// Largest distance (ems) a cubic's quadratic replacements may stray from it at the same parameter.
@@ -44,6 +44,10 @@ pub const BZG1_NO_OUTLINE: u32 = 0xffff_ffff;
 pub struct Quad(pub [[f32; 2]; 3]);
 
 impl Quad {
+    fn valid(&self) -> bool {
+        self.0.iter().flatten().all(|v| v.abs() <= MAX_GPU_VALUE)
+    }
+
     #[inline]
     pub const fn line(a: [f32; 2], b: [f32; 2]) -> Self {
         Self([a, b, b])
@@ -135,12 +139,27 @@ pub fn cubic_quads<A: Allocator + Copy>(
     tol: f64,
     alloc: A,
 ) -> Result<OwnVec<[[f64; 2]; 3], A>, UiError> {
+    if !tol.is_finite() || tol <= 0.0 || !c.iter().flatten().all(|v| v.abs() <= f64::from(MAX_GPU_VALUE)) {
+        return Err(UiError::InvalidGlyphTable);
+    }
     let dx = c[3][0] - 3.0 * c[2][0] + 3.0 * c[1][0] - c[0][0];
     let dy = c[3][1] - 3.0 * c[2][1] + 3.0 * c[1][1] - c[0][1];
-    let err = 0.048_112_522_432_468_81 * sqrt_f64(dx * dx + dy * dy);
-    let ratio = err / tol.max(1e-12);
+    // Squared worst-case deviation is |d|² / (432 n⁶). Avoid narrowing
+    // the norm to f32, and refuse a tolerance beyond the subdivision budget.
+    // Normalize before squaring so tiny curves cannot underflow alongside
+    // their tolerance. An infinite ratio exceeds every allowed subdivision.
+    let dx = dx / tol;
+    let dy = dy / tol;
+    let err_sq = (dx * dx + dy * dy) / 432.0;
     let mut n: usize = 1;
-    while n < 64 && f64::from(u32::try_from(n * n * n).unwrap_or(u32::MAX)) < ratio {
+    loop {
+        let limit = f64::from(u32::try_from(n * n * n).map_err(|_| UiError::CapacityExceeded)?);
+        if err_sq <= limit * limit {
+            break;
+        }
+        if n == 64 {
+            return Err(UiError::CapacityExceeded);
+        }
         n += 1;
     }
 
@@ -173,19 +192,11 @@ pub fn cubic_quads<A: Allocator + Copy>(
     Ok(out)
 }
 
-fn narrow_pt(p: [f64; 2]) -> [f32; 2] {
-    [f64_to_f32(p[0]), f64_to_f32(p[1])]
-}
-
-fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 || !x.is_finite() {
-        return 0.0;
+fn narrow_pt(p: [f64; 2]) -> Result<[f32; 2], UiError> {
+    if !p.iter().all(|v| v.abs() <= f64::from(MAX_GPU_VALUE)) {
+        return Err(UiError::InvalidGlyphTable);
     }
-    let mut g = f64::from(gpu::math::sqrt(f64_to_f32(x).max(1e-30)));
-    for _ in 0..4 {
-        g = 0.5 * (g + x / g);
-    }
-    g
+    Ok([f64_to_f32(p[0]), f64_to_f32(p[1])])
 }
 
 /// Path builder converting `move/line/quad/cubic/close` into closed contours of [`Quad`]s.
@@ -209,6 +220,7 @@ impl<A: Allocator + Copy> PathBuilder<A> {
     }
 
     pub fn move_to(&mut self, p: [f64; 2]) -> Result<(), UiError> {
+        narrow_pt(p)?;
         self.close()?;
         self.start = p;
         self.at = p;
@@ -218,7 +230,7 @@ impl<A: Allocator + Copy> PathBuilder<A> {
     pub fn line_to(&mut self, p: [f64; 2]) -> Result<(), UiError> {
         if p != self.at {
             self.cur
-                .try_push(Quad::line(narrow_pt(self.at), narrow_pt(p)))
+                .try_push(Quad::line(narrow_pt(self.at)?, narrow_pt(p)?))
                 .map_err(|r| UiError::Alloc(r.why))?;
             self.at = p;
         }
@@ -227,7 +239,7 @@ impl<A: Allocator + Copy> PathBuilder<A> {
 
     pub fn quad_to(&mut self, c: [f64; 2], p: [f64; 2]) -> Result<(), UiError> {
         self.cur
-            .try_push(Quad([narrow_pt(self.at), narrow_pt(c), narrow_pt(p)]))
+            .try_push(Quad([narrow_pt(self.at)?, narrow_pt(c)?, narrow_pt(p)?]))
             .map_err(|r| UiError::Alloc(r.why))?;
         self.at = p;
         Ok(())
@@ -237,7 +249,7 @@ impl<A: Allocator + Copy> PathBuilder<A> {
         let quads = cubic_quads([self.at, c1, c2, p], TOLERANCE, self.alloc)?;
         for q in quads.as_slice() {
             self.cur
-                .try_push(Quad([narrow_pt(q[0]), narrow_pt(q[1]), narrow_pt(q[2])]))
+                .try_push(Quad([narrow_pt(q[0])?, narrow_pt(q[1])?, narrow_pt(q[2])?]))
                 .map_err(|r| UiError::Alloc(r.why))?;
         }
         self.at = p;
@@ -274,6 +286,9 @@ impl<A: Allocator + Copy> Outline<A> {
     ) -> Result<Option<Self>, UiError> {
         let mut area = 0.0f64;
         for c in contours.as_slice() {
+            if !c.as_slice().iter().all(Quad::valid) {
+                return Err(UiError::InvalidGlyphTable);
+            }
             area += signed_area(c.as_slice());
         }
         if area < 0.0 {
@@ -332,9 +347,7 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     let count = u32::try_from(outline.curves.len()).map_err(|_| UiError::CapacityExceeded)?;
     let slots = count.checked_mul(CURVE_SLOTS).ok_or(UiError::CapacityExceeded)?;
     curve_base.checked_add(slots).ok_or(UiError::CapacityExceeded)?;
-    if count == 0 || outline.curves.as_slice().iter().any(|q| {
-        q.0.iter().flatten().any(|v| !v.is_finite())
-    }) {
+    if count == 0 || !outline.curves.as_slice().iter().all(Quad::valid) {
         return Err(UiError::InvalidGlyphTable);
     }
     let n = outline.curves.len().div_ceil(4).min(MAX_BANDS);
@@ -381,6 +394,7 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
     let w = x1 - x0;
     let h = y1 - y0;
     if !(1..=MAX_BANDS).contains(&nh) || !(1..=MAX_BANDS).contains(&nv)
+        || !bbox.iter().all(|v| v.abs() <= MAX_GPU_VALUE)
         || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
     {
         return Err(UiError::InvalidGlyphTable);
@@ -819,8 +833,16 @@ pub fn slug_render_cpu(
 ) -> f32 {
     let max_v = gdata[1];
     let max_h = gdata[2];
-    let bx_f = gpu::math::floor(render[0] * band_tf[0] + band_tf[2]).clamp(0.0, f32::from(u16::try_from(max_v).unwrap_or(0)));
-    let by_f = gpu::math::floor(render[1] * band_tf[1] + band_tf[3]).clamp(0.0, f32::from(u16::try_from(max_h).unwrap_or(0)));
+    let x = render[0] * band_tf[0] + band_tf[2];
+    let y = render[1] * band_tf[1] + band_tf[3];
+    if idx(max_v) >= MAX_BANDS || idx(max_h) >= MAX_BANDS || !x.is_finite() || !y.is_finite()
+        || !embolden.is_finite() || !ppem.iter().all(|v| v.is_finite() && *v > 0.0)
+        || !render.iter().all(|v| v.abs() <= MAX_GPU_VALUE)
+    {
+        return 0.0;
+    }
+    let bx_f = gpu::math::floor(x).clamp(0.0, usize_to_f32(idx(max_v)));
+    let by_f = gpu::math::floor(y).clamp(0.0, usize_to_f32(idx(max_h)));
     let bx = f32_to_u32_small(bx_f);
     let by = f32_to_u32_small(by_f);
     let band = |index: u32| -> Option<&[u32]> {
@@ -834,7 +856,12 @@ pub fn slug_render_cpu(
     let (Some(hlist), Some(vlist)) = (band(by), band(vertical)) else { return 0.0 };
     let curve = |slot: u32| -> Option<([f32; 4], [f32; 4])> {
         let pair = curves.get(idx(slot)..)?;
-        Some((*pair.first()?, *pair.get(1)?))
+        let a = *pair.first()?;
+        let b = *pair.get(1)?;
+        if !a.iter().chain(b.iter()).all(|v| v.abs() <= MAX_GPU_VALUE) {
+            return None;
+        }
+        Some((a, b))
     };
 
     let mut xcov = 0.0f32;
@@ -891,6 +918,9 @@ pub fn slug_render_cpu(
         }
     }
 
+    if !xcov.is_finite() || !ycov.is_finite() {
+        return 0.0;
+    }
     let w_cov = (xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0);
     w_cov.max(xcov.abs().min(ycov.abs())).clamp(0.0, 1.0)
 }
@@ -901,6 +931,19 @@ fn f32_to_u32_small(v: f32) -> u32 {
         r += 1;
     }
     r
+}
+
+#[test]
+fn invalid_points_and_unachievable_tolerance_are_refused() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut path = PathBuilder::new_in(alloc);
+    assert_eq!(path.move_to([f64::NAN, 0.0]), Err(UiError::InvalidGlyphTable));
+    assert_eq!(path.line_to([0.0, f64::MAX]), Err(UiError::InvalidGlyphTable));
+    let c = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    assert!(matches!(cubic_quads(c, 1e-12, alloc), Err(UiError::CapacityExceeded)));
+    let tiny = [[0.0, 0.0], [1e-200, 0.0], [0.0, 1e-200], [1e-200, 1e-200]];
+    assert!(matches!(cubic_quads(tiny, 1e-220, alloc), Err(UiError::CapacityExceeded)));
+    assert!(cubic_quads(c, TOLERANCE, alloc).is_ok());
 }
 
 #[test]

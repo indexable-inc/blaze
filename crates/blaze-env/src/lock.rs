@@ -41,18 +41,24 @@ pub fn is_valid_env_key(key: &str) -> bool {
     (first.is_ascii_alphabetic() || first == b'_')
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !key.starts_with("_blaze_")
+        && !key.starts_with("BASH_")
         && !key.starts_with("DYLD_")
         && !key.starts_with("LD_")
         && !matches!(key,
             "PATH" | "path" | "fish_user_paths" | "fish_function_path" | "fish_complete_path"
             | "BLAZE_ENV_CACHE" | "_BLAZE_ENV_STATE" | "BLAZE_HOME" | "PROMPT_COMMAND"
             | "BASH_ENV" | "ENV" | "BASHOPTS" | "SHELLOPTS" | "PS0" | "PS1" | "PS2"
-            | "PS3" | "PS4" | "PROMPT" | "RPROMPT" | "IFS" | "ZDOTDIR" | "CDPATH"
+            | "PS3" | "PS4" | "PROMPT" | "PROMPT2" | "PROMPT3" | "PROMPT4"
+            | "RPROMPT" | "RPROMPT2" | "RPS1" | "RPS2" | "PSVAR" | "psvar"
+            | "SPROMPT" | "TIMEFMT" | "IFS" | "ZDOTDIR" | "CDPATH"
             | "FPATH" | "fpath" | "cdpath" | "GLOBIGNORE" | "BASH_XTRACEFD"
             | "HOME" | "PWD" | "OLDPWD" | "RANDOM" | "SRANDOM" | "SECONDS" | "LINENO"
             | "HISTSIZE" | "HISTFILE" | "HISTFILESIZE" | "MAILCHECK" | "TMOUT" | "OPTIND"
             | "COLUMNS" | "LINES" | "SHLVL" | "UID" | "EUID" | "PPID" | "BASHPID"
             | "prev_exit" | "_idx" | "chpwd_functions" | "precmd_functions" | "preexec_functions"
+            | "periodic_functions" | "zshaddhistory_functions" | "zshexit_functions"
+            | "zsh_directory_name_functions" | "SAVEHIST" | "TIMEOUT" | "KEYTIMEOUT"
+            | "PERIOD" | "DIRSTACKSIZE" | "HISTCMD" | "GID" | "EGID"
         )
 }
 
@@ -68,7 +74,6 @@ impl EnvVar<'_> {
     }
 }
 
-#[cfg(any(feature = "commands", test))]
 pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
@@ -92,9 +97,10 @@ impl<'a> LockedPkg<'a> {
     /// Checks Rule-74 attestation/digest invariants for a locked entry (no all-zero hashes,
     /// non-empty canonical identifiers, relative store path with no `..` traversal).
     pub fn validate(&self) -> Result<(), EnvError> {
-        if [self.name, self.exact_version].iter().any(|field| {
-            field.is_empty() || field.contains('|') || field.chars().any(char::is_control)
-        }) {
+        if !is_safe_relative_path(self.name) || self.name.contains('|')
+            || self.exact_version.is_empty() || self.exact_version.contains('|')
+            || self.exact_version.chars().any(char::is_control)
+        {
             return Err(EnvError::MalformedWireLine {
                 line: 0,
                 what: "empty or invalid package name or exact_version",
@@ -255,6 +261,9 @@ impl<'a> VerifiedEnvLock<'a> {
                 what: "lockfile env vars",
                 limit: MAX_LOCK_VARS,
             });
+        }
+        if lock.manifest_digest.is_zero() {
+            return Err(EnvError::MalformedWireLine { line: 4, what: "zero manifest digest" });
         }
         lock.blaze_pin.validate()?;
         if lock.blaze_pin.name != "blaze" {

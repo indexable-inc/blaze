@@ -121,7 +121,10 @@ pub fn compute_shell_delta<'a>(
     {
         return Err(EnvError::MalformedWireLine { line: 0, what: "wrong shell lock layer" });
     }
-    if !opts.blaze_home.starts_with('/') || opts.blaze_home.contains([':', '\0']) {
+    let base = opts.blaze_home.trim_end_matches('/');
+    if opts.blaze_home != "/"
+        && !base.strip_prefix('/').is_some_and(crate::lock::is_safe_relative_path)
+    {
         return Err(EnvError::MalformedWireLine { line: 0, what: "invalid absolute Blaze home for PATH" });
     }
     let cache_key = compute_env_cache_key(
@@ -167,8 +170,10 @@ pub fn compute_shell_delta<'a>(
         with alloc = arena.alloc() { desired_paths.append(bin) }?;
     }
     let mut path_remove = ArenaGuard::new();
-    let base = opts.blaze_home.trim_end_matches('/');
     for &old in opts.prev_state.applied_path_entries.as_slice() {
+        if !old.strip_prefix('/').is_some_and(crate::lock::is_safe_relative_path) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid previous PATH entry" });
+        }
         let retained = old.strip_prefix(base).and_then(|suffix| suffix.strip_prefix('/'))
             .is_some_and(|path| paths.as_slice().binary_search_by_key(&path, |p| p.0).is_ok());
         if !retained {
@@ -188,12 +193,27 @@ pub fn compute_shell_delta<'a>(
     }
     desired_vars.as_mut_slice().sort_unstable_by_key(|v| v.key);
 
-    // 4. Exports: any desired var that is new OR whose value changed (including restoring global value!).
-    let mut exports: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
+    // Validate the prior snapshot before using it for binary searches. A duplicate
+    // key could otherwise suppress an export depending on which row was found.
     let mut prior = with alloc = arena.alloc() {
         ArenaGuard::try_from_slice(opts.prev_state.applied_vars.as_slice())
     }?;
     prior.as_mut_slice().sort_unstable_by_key(|v| v.key);
+    let mut unsets: ArenaGuard<'a, &'a str> = ArenaGuard::new();
+    let mut previous_key = None;
+    for &var in prior.as_slice() {
+        var.validate()?;
+        if previous_key == Some(var.key) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "duplicate previous environment key" });
+        }
+        previous_key = Some(var.key);
+        if desired_vars.as_slice().binary_search_by_key(&var.key, |v| v.key).is_err() {
+            with alloc = arena.alloc() { unsets.append(var.key) }?;
+        }
+    }
+
+    // Export new and changed variables, including restored global values.
+    let mut exports: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
     for &var in desired_vars.as_slice() {
         let prev_val = match prior.as_slice().binary_search_by_key(&var.key, |v| v.key) {
             Ok(index) => prior.as_slice().get(index).map(|entry| entry.value),
@@ -203,16 +223,6 @@ pub fn compute_shell_delta<'a>(
             with alloc = arena.alloc() { exports.append(var) }?;
         }
     }
-
-    // 5. Unsets: any previously applied var no longer in `desired_vars`.
-    let mut unsets: ArenaGuard<'a, &'a str> = ArenaGuard::new();
-    for &prev_var in opts.prev_state.applied_vars.as_slice() {
-        let still_desired = desired_vars.as_slice().binary_search_by_key(&prev_var.key, |v| v.key).is_ok();
-        if !still_desired && is_valid_env_key(prev_var.key) {
-            with alloc = arena.alloc() { unsets.append(prev_var.key) }?;
-        }
-    }
-    unsets.as_mut_slice().sort_unstable();
 
     Ok(ShellDelta {
         cache_key,
@@ -438,4 +448,27 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
             out.str("set -gx BLAZE_ENV_CACHE '").show(&delta.cache_key).str("'\n");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reject_invalid_shell_paths_and_ambiguous_previous_keys() {
+    let frame = blaze_mem::Frame::with_reserve(2 << 20, blaze_mem::Tag::Other).expect("test frame");
+    let arena = frame.arena();
+    let mut prev = AppliedEnvState::empty();
+    for blaze_home in ["", "relative", "/tmp/../etc", "/tmp/./store", "/tmp\n/store"] {
+        let opts = EnvDeltaOpts { blaze_home, global_lock: None, active_repo_lock: None, prev_state: &prev };
+        assert!(compute_shell_delta(&opts, arena).is_err());
+    }
+    with alloc = arena.alloc() {
+        prev.applied_vars.append(EnvVar { key: "EDITOR", value: "one" }).expect("first");
+        prev.applied_vars.append(EnvVar { key: "EDITOR", value: "two" }).expect("second");
+    }
+    let opts = EnvDeltaOpts {
+        blaze_home: "/home/dev/.blaze/",
+        global_lock: None,
+        active_repo_lock: None,
+        prev_state: &prev,
+    };
+    assert!(compute_shell_delta(&opts, arena).is_err());
 }

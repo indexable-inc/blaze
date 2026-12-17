@@ -94,7 +94,7 @@ pub(crate) fn render_doc_page<'a>(
     let mut cites = Citations::new(ALL_REFS, alloc);
     let mut picker_seq = 0usize;
     for &child in sw.world.parent_children_slice(page_ent) {
-        render_block(sw, child, served, &mut cites, &mut picker_seq, &mut doc.buf, alloc)?;
+        render_block(sw, child, served, &mut cites, &mut picker_seq, &mut doc.buf, alloc, 0)?;
     }
 
     doc.raw("</main>\n");
@@ -277,7 +277,11 @@ fn render_page_meta<'a>(
 
     out.push_str("<p class=\"meta\">");
     if let Some(st) = status_kind {
-        let _ = write!(out, "<span class=\"status {}\">{}</span>", st.css_class, st.label);
+        out.push_str("<span class=\"status ");
+        write_escaped(out, st.css_class);
+        out.push_str("\">");
+        write_escaped(out, st.label);
+        out.push_str("</span>");
     }
     if !deps.is_empty() {
         if status_kind.is_some() {
@@ -363,6 +367,8 @@ fn append_block_citations<'a>(
     Ok(())
 }
 
+const MAX_BLOCK_DEPTH: usize = 32;
+
 fn render_block<'a>(
     sw: &SiteWorld<'a>,
     ent: Entity,
@@ -371,7 +377,11 @@ fn render_block<'a>(
     picker_seq: &mut usize,
     out: &mut OwnString<Alloc<'a>>,
     alloc: Alloc<'a>,
+    depth: usize,
 ) -> Result<(), SiteGenError> {
+    if depth >= MAX_BLOCK_DEPTH {
+        return Err(SiteGenError::InvalidData { what: "document block nesting exceeds 32 levels" });
+    }
     let Some(&block) = sw.world.get::<Block>(ent)? else {
         return Ok(());
     };
@@ -432,7 +442,7 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str("</a></h2>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</section>\n");
         }
@@ -443,21 +453,21 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str(" <span class=\"status status-open\">Open</span></h3>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</div>\n");
         }
         Block::Ul => {
             out.push_str("<ul>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</ul>\n");
         }
         Block::Ol => {
             out.push_str("<ol>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</ol>\n");
         }
@@ -468,11 +478,16 @@ fn render_block<'a>(
             write_escaped(out, label);
             out.push_str("</span>");
             let kids = sw.world.parent_children_slice(ent);
+            let mut has_selection = false;
+            for &kid in kids {
+                if matches!(sw.world.get::<Block>(kid)?, Some(Block::Pick { picked: true, .. })) {
+                    has_selection = true;
+                    break;
+                }
+            }
             for (idx, &kid) in kids.iter().enumerate() {
                 if let Some(Block::Pick { label: p_label, picked }) = sw.world.get::<Block>(kid)? {
-                    let checked = *picked || (idx == 0 && kids.iter().all(|&k| {
-                        !matches!(sw.world.get::<Block>(k).ok().flatten(), Some(Block::Pick { picked: true, .. }))
-                    }));
+                    let checked = *picked || (idx == 0 && !has_selection);
                     let _ = write!(out, "<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" });
                     write_escaped(out, p_label);
                     out.push_str("</span></label>");
@@ -482,7 +497,7 @@ fn render_block<'a>(
             for &kid in kids {
                 out.push_str("<div class=\"panel\">");
                 for &grand in sw.world.parent_children_slice(kid) {
-                    render_block(sw, grand, served, cites, picker_seq, out, alloc)?;
+                    render_block(sw, grand, served, cites, picker_seq, out, alloc, depth + 1)?;
                 }
                 out.push_str("</div>\n");
             }

@@ -31,6 +31,9 @@ pub fn extract_dock_chrome<'a, A: Allocator + Copy + 'static>(
     draw: &mut DrawList<A>,
 ) -> Result<(), UiError>
 using alloc: Alloc<'a> {
+    if !pointer_x.is_finite() || !pointer_y.is_finite() {
+        return Err(UiError::CapacityExceeded);
+    }
     draw.set_overlay(false);
 
     // 1. Draw each dock leaf chrome (background, crisp 1px border, header bar, tabs, expand icon).
@@ -278,6 +281,9 @@ fn extract_single_entity<'a, A: Allocator + Copy + 'static>(
     draw: &mut DrawList<A>,
 ) -> Result<(), UiError>
 using alloc: Alloc<'a> {
+    if !cr.rect.is_valid() || !cr.content_rect.is_valid() || !time.is_finite() {
+        return Err(UiError::InvalidEntity(entity));
+    }
     draw.set_overlay(cr.layer > 0);
     draw.push_clip_id(cr.clip_id)?;
 
@@ -465,7 +471,8 @@ using alloc: Alloc<'a> {
                     let drawn_w = draw.text_max_width(tx, ty, st.text.as_str(), style.text_size, ink, avail)?;
                     if is_foc {
                         // Crisp blinking caret (~1.6 Hz)
-                        let phase = time - gpu::math::floor(time * 1.6) / 1.6;
+                        let phase = time % 0.625;
+                        let phase = if phase < 0.0 { phase + 0.625 } else { phase };
                         if phase < 0.38 {
                             draw.fill_rect(
                                 Rect::new(tx + drawn_w + 1.0, cr.rect.y + 5.0, 1.5, (cr.rect.h - 10.0).max(6.0)),
@@ -572,11 +579,15 @@ using alloc: Alloc<'a> {
 
     // Subtle scrollbar thumb for scrollable containers whose content overflows vertically.
     if let Some(scroll) = world.get::<ScrollOffset>(entity)?.copied() {
+        if !scroll.y.is_finite() || !scroll.content_h.is_finite() {
+            return Err(UiError::InvalidEntity(entity));
+        }
         if scroll.content_h > cr.content_rect.h + 2.0 && cr.content_rect.h > 20.0 {
             let frac = (cr.content_rect.h / scroll.content_h).clamp(0.08, 1.0);
             let thumb_h = (cr.content_rect.h * frac).max(18.0);
             let max_scroll = (scroll.content_h - cr.content_rect.h).max(1.0);
-            let thumb_y = cr.content_rect.y + (scroll.y / max_scroll) * (cr.content_rect.h - thumb_h);
+            let progress = scroll.y.clamp(0.0, max_scroll) / max_scroll;
+            let thumb_y = cr.content_rect.y + progress * (cr.content_rect.h - thumb_h);
             draw.rounded_rect(
                 Rect::new(cr.rect.right() - 5.0, thumb_y, 3.0, thumb_h),
                 1.5,

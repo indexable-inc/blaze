@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tts",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4055,
+  "wave": 3,
+  "last_pr": 4079,
   "fixed": [
     {
       "pr": 3916,
@@ -51,6 +51,7 @@
     "UTF-8 slicing follows ASCII boundaries; phoneme/frame expansion and WAV header/payload arithmetic are checked before allocation (#3916).",
     "Vocoder inverse FFT is O(N log N) per frame with CPU reference and dispatch backend sharing validated kernels (#3916).",
     "Preserves #![no_std] and top-level vocoder signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H202 replaced split_at_mut_checked in crates/blaze-tts/src/gpu_vocoder.rs with the Stage-0 split_at_mut. Each exact FFT block has twice the split length."
+    "H202 replaced split_at_mut_checked in crates/blaze-tts/src/gpu_vocoder.rs with the Stage-0 split_at_mut. Each exact FFT block has twice the split length.",
+    "H221 static audit. Direct word conversion now checks input length before scanning. Hardened formant interpolation, PCM conversion, RMS, constant-row normalization, quantization scales and vocoder inputs against extreme and subnormal values. Downloaded samples are sanitized and limited. Reviewed filter and oscillator controls, kernel dimensions, FFT indexing, WAV layout arithmetic and sample clamping."
   ]
 }

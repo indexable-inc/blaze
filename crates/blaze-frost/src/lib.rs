@@ -20,7 +20,7 @@
 //! - [`dealer`]: Deterministic trusted-dealer key generation and secret splitting for tests and
 //!   offline ceremonies.
 //! - [`signing`]: 2-round FROST threshold signing with single-use consumed-by-value
-//!   [`SigningNonces`] (making nonce reuse impossible by construction), per-share verification
+//!   [`SigningNonces`] (callers must supply fresh entropy per commitment), per-share verification
 //!   with exact cheater blame ([`FrostError::InvalidSignatureShare`]), and final RFC 8032
 //!   cross-verification via [`blaze_ed25519::verify`].
 

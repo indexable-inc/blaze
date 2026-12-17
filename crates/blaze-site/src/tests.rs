@@ -252,6 +252,26 @@ fn projects_live_ecs_world_into_semantic_html_for_non_webgpu_browsers() {
 }
 
 #[test]
+fn projection_uses_svg_presentation_attributes_and_escaped_links() {
+    let a = alloc();
+    with alloc = a {
+        let mut site = BlazeSite::new_in(a).expect("site");
+        site.load_page_json(br#"{
+            "blocks": [{"kind":"title","words":[{"image":"helix"},{"text":"A&B","link":0}]}],
+            "links": [{"href":"/docs?a=1&b=2"}]
+        }"#).expect("load");
+        let mut html = OwnString::new_in(a);
+        site.project_html(&mut html).expect("project");
+        let s = html.as_str();
+        assert!(!s.contains(" style="));
+        assert!(s.contains("fill-rule=\"evenodd\""));
+        assert!(s.contains("href=\"/docs?a=1&amp;b=2\""));
+        assert!(s.contains("A&amp;B"));
+        site.drop_with(a);
+    }
+}
+
+#[test]
 fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
     use blaze_ecs::{ChildOf, Entity, Relation, World};
     use blaze_own::Vec as OwnVec;

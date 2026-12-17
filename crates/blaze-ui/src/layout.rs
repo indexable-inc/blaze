@@ -91,6 +91,9 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
         if !world.is_alive(root) || world.has_tag_typed::<Hidden>(root)? {
             return Ok(0);
         }
+        if !bounds.is_valid() || !draw.advance_ratio.is_finite() {
+            return Err(UiError::InvalidEntity(root));
+        }
 
         // Phase 0: BFS-style iterative tree flattening using O(1) `world.children_slice`.
         let root_style = get_layout_style(world, root)?;
@@ -181,7 +184,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
             };
 
             let leaf_size = measure_leaf_intrinsic(world, entity, draw)?;
-            if !leaf_size.x.is_finite() || !leaf_size.y.is_finite() {
+            if !leaf_size.x.is_finite() || !leaf_size.y.is_finite() || leaf_size.x < 0.0 || leaf_size.y < 0.0 {
                 return Err(UiError::InvalidEntity(entity));
             }
             let mut content_w = leaf_size.x;
@@ -233,6 +236,9 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 Sizing::Fixed(v) => v,
                 Sizing::Auto | Sizing::Flex(_) => content_h + style.padding.vertical(),
             };
+            if !raw_w.is_finite() || !raw_h.is_finite() {
+                return Err(UiError::CapacityExceeded);
+            }
             let clamped = Vec2::new(
                 raw_w.clamp(style.min_w, style.max_w),
                 raw_h.clamp(style.min_h, style.max_h),
@@ -416,12 +422,17 @@ fn place_children(
             main_size(s.width, child.intrinsic.x)
         } else {
             cross_size(s.width, child.intrinsic.x, content.w, stretch)
-        }.clamp(s.min_w, s.max_w);
+        };
         let h = if !abs && style.dir == Direction::Column {
             main_size(s.height, child.intrinsic.y)
         } else {
             cross_size(s.height, child.intrinsic.y, content.h, stretch)
-        }.clamp(s.min_h, s.max_h);
+        };
+        if !w.is_finite() || !h.is_finite() {
+            return Err(UiError::CapacityExceeded);
+        }
+        let w = w.clamp(s.min_w, s.max_w);
+        let h = h.clamp(s.min_h, s.max_h);
         child.clip_id = if s.overlay { 0 } else { clip };
         if let Some(p) = s.abs_pos {
             child.rect = Rect::new(rect.x + p.x, rect.y + p.y, w, h);

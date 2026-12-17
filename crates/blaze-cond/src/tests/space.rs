@@ -22,6 +22,13 @@ fn cubes_intern_only_their_distinct_suffixes() {
     assert!(bdd.eval(cube, |_| true));
     assert_eq!(Cover::new().compute(arena, &mut bdd, Cond::TRUE, Cond::FALSE, u32::MAX),
         Err(CondError::CoverCap { most: u32::MAX }));
+    let x = bdd.var(arena, Var::new(2)).unwrap();
+    let mut cover = Cover::new();
+    // The high branch has produced the empty cube before its prefix is attached.
+    assert_eq!(cover.compute(arena, &mut bdd, x, x, 3), Err(CondError::CoverCap { most: 3 }));
+    assert!(cover.is_empty());
+    assert_eq!(cover.compute(arena, &mut bdd, x, x, 4), Ok(x));
+    assert_eq!(cover.cube(0).next(), Some((Var::new(2), true)));
 }
 
 #[test]
@@ -41,6 +48,8 @@ fn a_space_cannot_intern_an_out_of_domain_variable() {
     assert_eq!(import(arena, &mut empty, &space, &bytes), Err(ImportError::Cond(error)));
     assert_eq!(empty.nodes(), 1);
     assert_eq!(space.target_of(&[(Var::new(0), true), (Var::new(0), true)]), Some("host"));
+    assert_eq!(space.target_of(&[(Var::new(0), false), (Var::new(0), true)]), None);
+    assert_eq!(space.target_of(&[(Var::new(0), true), (Var::new(1), false)]), None);
     assert!(space.describe(&[(Var::new(1), true)], &mut String::new()).is_err());
 }
 
@@ -206,6 +215,17 @@ fn malformed_predicates_are_refused_by_place() {
     assert_eq!(cfg::lone_atom("true"), Ok(None));
     assert_eq!(cfg::holds("all(a, any(), all(),)", |_| true), Ok(false));
     assert_eq!(cfg::holds("all(a, not(b), all())", |atom| atom.name == "a"), Ok(true));
+    for text in ["_", "1bad", "all(💥)", "bad\u{200b}name", "bad-name", "a\u{a0}b"] {
+        assert!(err(text).is_some(), "{text}");
+        assert_eq!(cfg::holds(text, |_| true).err(), err(text));
+        assert_eq!(cfg::lone_atom(text).err(), err(text));
+    }
+    assert_eq!(cfg::lone_atom("_α2"), Ok(Some(Atom::flag("_α2"))));
+    assert_eq!(cfg::holds("all(α, α, not(α))", |_| true), Ok(false));
+    let nested = |n| format!("{}true{}", "not(".repeat(n), ")".repeat(n));
+    assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH), |_| false), Ok(true));
+    assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH + 1), |_| false),
+        Err(ParseError::TooDeep { at: cfg::MOST_DEPTH * 4 }));
 }
 
 #[test]
@@ -253,6 +273,7 @@ fn cfg_string_errors_name_the_source_byte() {
     for (text, error) in [
         ("x=\"\\", ParseError::InvalidEscape { at: 3 }),
         ("x=\"a\r\"", ParseError::BareCarriageReturn { at: 4 }),
+        ("x=\"\\\n \r\"", ParseError::BareCarriageReturn { at: 6 }),
         ("x=r\"a\r\"", ParseError::BareCarriageReturn { at: 5 }),
         ("x=\"a\\\"", ParseError::UnterminatedString { at: 2 }),
         ("x=r##\"a\"#", ParseError::UnterminatedString { at: 2 }),

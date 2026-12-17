@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kit",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4079,
   "fixed": [
     {
       "pr": 3914,
@@ -51,6 +51,7 @@
   },
   "conclusions": [
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
-    "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local."
+    "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",
+    "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership."
   ]
 }
