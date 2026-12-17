@@ -115,11 +115,26 @@ pub(crate) struct Frame<'a> {
     pub(crate) len: usize,
 }
 
-/// Why a stream's bytes are not frames: the HTTP/3 code the connection closes with, and why.
+/// A framing failure with a connection close code determined by its cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameError {
-    pub(crate) code: u64,
     pub(crate) why: FrameWhy,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FrameError>() == 24);
+
+impl FrameError {
+    pub(crate) fn code(self) -> u64 {
+        match self.why {
+            FrameWhy::Http2Frame { .. } => code::H3_FRAME_UNEXPECTED,
+            FrameWhy::TooLong { .. } | FrameWhy::SettingsTooMany => code::H3_EXCESSIVE_LOAD,
+            FrameWhy::SettingsCutInId | FrameWhy::SettingsCutInValue => code::H3_FRAME_ERROR,
+            FrameWhy::InvalidFlag { .. }
+            | FrameWhy::SettingsHttp2 { .. }
+            | FrameWhy::SettingsRepeated { .. } => code::H3_SETTINGS_ERROR,
+        }
+    }
 }
 
 /// What about a frame broke HTTP/3 (RFC 9114, 7).
@@ -167,7 +182,7 @@ impl fmt::Display for FrameWhy {
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (HTTP/3 error {:#x})", self.why, self.code)
+        write!(f, "{} (HTTP/3 error {:#x})", self.why, self.code())
     }
 }
 
@@ -182,14 +197,14 @@ pub(crate) fn reserved(ty: u64) -> bool {
 pub(crate) fn next(bytes: &[u8]) -> Result<Option<Frame<'_>>, FrameError> {
     let Some((ty, a)) = varint::get(bytes) else { return Ok(None) };
     if reserved(ty) {
-        return Err(FrameError { code: code::H3_FRAME_UNEXPECTED, why: FrameWhy::Http2Frame { ty } });
+        return Err(FrameError { why: FrameWhy::Http2Frame { ty } });
     }
     read_payload(bytes, ty, a)
 }
 
 fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, FrameError> {
     let Some((len, b)) = bytes.get(a..).and_then(varint::get) else { return Ok(None) };
-    let too_long = FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::TooLong { ty, len } };
+    let too_long = FrameError { why: FrameWhy::TooLong { ty, len } };
     if len > MOST_FRAME {
         return Err(too_long);
     }
@@ -283,29 +298,28 @@ pub(crate) const MOST_SETTINGS: usize = 64;
 
 /// The settings in a SETTINGS frame's payload.
 pub(crate) fn parse_settings(payload: &[u8]) -> Result<Settings, FrameError> {
-    let fail = |code, why| FrameError { code, why };
     let mut settings = Settings::default();
     // The ids seen in this frame, to refuse a repeat.
     let mut seen = FixedVec::<u64, MOST_SETTINGS>::new();
     let mut rest = payload;
     while !rest.is_empty() {
-        let cut_id = fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInId);
-        let cut_value = fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInValue);
+        let cut_id = FrameError { why: FrameWhy::SettingsCutInId };
+        let cut_value = FrameError { why: FrameWhy::SettingsCutInValue };
         let (id, a) = varint::get(rest).ok_or(cut_id)?;
         rest = rest.get(a..).ok_or(cut_id)?;
         let (value, b) = varint::get(rest).ok_or(cut_value)?;
         rest = rest.get(b..).ok_or(cut_value)?;
         if matches!(id, 0x00 | 0x02..=0x05) {
-            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::SettingsHttp2 { id }));
+            return Err(FrameError { why: FrameWhy::SettingsHttp2 { id } });
         }
         if seen.contains(&id) {
-            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::SettingsRepeated { id }));
+            return Err(FrameError { why: FrameWhy::SettingsRepeated { id } });
         }
         if seen.push(id).is_err() {
-            return Err(fail(code::H3_EXCESSIVE_LOAD, FrameWhy::SettingsTooMany));
+            return Err(FrameError { why: FrameWhy::SettingsTooMany });
         }
         if matches!(id, ENABLE_CONNECT_PROTOCOL | H3_DATAGRAM | ENABLE_WEBTRANSPORT) && value > 1 {
-            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::InvalidFlag { id, value }));
+            return Err(FrameError { why: FrameWhy::InvalidFlag { id, value } });
         }
         match id {
             QPACK_MAX_TABLE_CAPACITY => settings.qpack_max_table_capacity = value,
@@ -401,12 +415,12 @@ mod tests {
 
         // A GREASE id (0x21 + 0x1f) is ignored.
         assert_eq!(must_ok(parse_settings(&[0x40, 0x40, 0x05]), "parse settings"), Settings::default());
-        assert_eq!(must_err(parse_settings(&[0x02, 0x00]), "invalid settings").code, code::H3_SETTINGS_ERROR);
+        assert_eq!(must_err(parse_settings(&[0x02, 0x00]), "invalid settings").code(), code::H3_SETTINGS_ERROR);
         assert_eq!(
-            must_err(parse_settings(&[0x33, 0x01, 0x33, 0x01]), "invalid settings").code,
+            must_err(parse_settings(&[0x33, 0x01, 0x33, 0x01]), "invalid settings").code(),
             code::H3_SETTINGS_ERROR
         );
-        assert_eq!(must_err(parse_settings(&[0x33]), "invalid settings").code, code::H3_FRAME_ERROR);
+        assert_eq!(must_err(parse_settings(&[0x33]), "invalid settings").code(), code::H3_FRAME_ERROR);
     }
 
     #[test]
@@ -420,10 +434,9 @@ mod tests {
         assert_eq!(parse_settings(payload.as_slice()), Ok(Settings::default()), "a full table still reads");
         varint::put(&mut payload, 0x100 + most);
         varint::put(&mut payload, 0);
-        assert_eq!(
-            parse_settings(payload.as_slice()),
-            Err(FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::SettingsTooMany })
-        );
+        let error = must_err(parse_settings(payload.as_slice()), "overfull settings table");
+        assert_eq!(error, FrameError { why: FrameWhy::SettingsTooMany });
+        assert_eq!(error.code(), code::H3_EXCESSIVE_LOAD);
     }
 
     #[test]
@@ -458,10 +471,10 @@ mod tests {
             let mut payload = Scratch::new(testing::heap().shared());
             varint::put(&mut payload, id);
             varint::put(&mut payload, 2);
-            assert_eq!(must_err(parse_settings(payload.as_slice()), "invalid settings").code, code::H3_SETTINGS_ERROR);
+            assert_eq!(must_err(parse_settings(payload.as_slice()), "invalid settings").code(), code::H3_SETTINGS_ERROR);
         }
         for ty in [2u8, 6, 8, 9] {
-            assert_eq!(must_err(next(&[ty, 0]), "invalid frame").code, code::H3_FRAME_UNEXPECTED);
+            assert_eq!(must_err(next(&[ty, 0]), "invalid frame").code(), code::H3_FRAME_UNEXPECTED);
             assert_eq!(must_some(must_ok(next_capsule(&[ty, 0]), "read capsule"), "complete capsule").0, u64::from(ty));
         }
     }
@@ -471,7 +484,7 @@ mod tests {
         let mut out = Scratch::new(testing::heap().shared());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
-        assert_eq!(must_err(next(out.as_slice()), "invalid frame").code, code::H3_EXCESSIVE_LOAD);
-        assert_eq!(must_err(next_capsule(out.as_slice()), "oversized capsule").code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(must_err(next(out.as_slice()), "invalid frame").code(), code::H3_EXCESSIVE_LOAD);
+        assert_eq!(must_err(next_capsule(out.as_slice()), "oversized capsule").code(), code::H3_EXCESSIVE_LOAD);
     }
 }

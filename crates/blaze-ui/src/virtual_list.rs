@@ -56,6 +56,9 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     }
 }
 
+// Even a usize::MAX-row list ends at index usize::MAX - 1.
+const UNBOUND: usize = usize::MAX;
+
 // Row buffers and the entity pool share one allocator.
 struct RowStorage<A: Allocator + Copy> {
     alloc: A,
@@ -63,8 +66,11 @@ struct RowStorage<A: Allocator + Copy> {
     heights: Vec<f32>,
     fenwick: Vec<f64>,
     /// Last bound logical item index per pool slot (skips re-binding unchanged rows!).
-    bound_item: Vec<Option<usize>>,
+    bound_item: Vec<usize>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RowStorage<Alloc<'static>>>() == 80);
 
 impl<A: Allocator + Copy> Drop for RowStorage<A> {
     fn drop(&mut self) {
@@ -277,7 +283,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 act,
             )?;
             with alloc = row_storage.handle() { self.pool.try_push(row) }.map_err(|r| UiError::Alloc(r.why))?;
-            with alloc = row_storage.handle() { self.rows.bound_item.try_push(None) }
+            with alloc = row_storage.handle() { self.rows.bound_item.try_push(UNBOUND) }
                 .map_err(|r| UiError::Alloc(r.why))?;
         }
         Ok(())
@@ -314,7 +320,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                     // Visibility changes the paint order and GPU slot membership.
                     ui.mark_full_dirty();
                 }
-                let prev = self.rows.bound_item.get(slot_i).copied().flatten();
+                let prev = self.rows.bound_item.get(slot_i).copied();
                 if prev != Some(item_idx) {
                     lbl_buf.clear();
                     sub_buf.clear();
@@ -323,7 +329,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                     let c2 = ui.set_sub_text(row_ent, sub_buf.as_str())?;
                     let _ = ui.world.set_copy_if_changed(row_ent, ActionTag(action))?;
                     if let Some(b) = self.rows.bound_item.get_mut(slot_i) {
-                        *b = Some(item_idx);
+                        *b = item_idx;
                     }
                     if c1 || c2 {
                         updated += 1;
@@ -332,7 +338,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             } else if !ui.world.has_tag_typed::<Hidden>(row_ent)? {
                 ui.world.add_tag_typed::<Hidden>(row_ent)?;
                 if let Some(b) = self.rows.bound_item.get_mut(slot_i) {
-                    *b = None;
+                    *b = UNBOUND;
                 }
                 ui.mark_full_dirty();
             }
@@ -343,8 +349,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     /// Force re-binding a single logical item `item_idx` if it is currently visible in the pool.
     pub fn invalidate_item(&mut self, item_idx: usize) {
         for slot in self.rows.bound_item.as_mut_slice() {
-            if *slot == Some(item_idx) {
-                *slot = None;
+            if *slot == item_idx {
+                *slot = UNBOUND;
             }
         }
     }

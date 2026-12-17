@@ -34,8 +34,11 @@ fn bit_enabled(bits: Option<&CapBitCol>, row: usize) -> bool {
 #[derive(Clone, Copy)]
 pub struct FetchIds {
     ids: [ComponentId; 4],
-    len: usize,
+    len: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FetchIds>() == 20);
 
 impl FetchIds {
     #[inline]
@@ -66,7 +69,7 @@ impl FetchIds {
     /// Slice of resolved component IDs in query tuple order.
     #[inline]
     pub fn as_slice(&self) -> &[ComponentId] {
-        self.ids.get(..self.len).unwrap_or(&[])
+        self.ids.get(..usize::from(self.len)).unwrap_or(&[])
     }
 }
 

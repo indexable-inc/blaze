@@ -2366,10 +2366,6 @@ impl<'a, E: Emit> Solver<'a, E> {
             }
         }
         for n in news {
-            if let Some(why) = n.why {
-                self.count_refused(why);
-                continue;
-            }
             let mut const_holds = false;
             let mut local_read = false;
             for &id in self.inputs.reads_of(&n.entry) {
@@ -2417,13 +2413,13 @@ impl<'a, E: Emit> Solver<'a, E> {
             let put = src.put_shared_goal(key, SharedGoal {
                 ans,
                 required_depth: n.entry.required_depth,
-                overflow: n.overflow,
+                overflow: n.entry.overflow,
                 reads: rs.as_slice(),
                 reads_digest,
             });
             if self.dbsp_active
                 && matches!(put, Ok(true))
-                && !n.overflow
+                && !n.entry.overflow
                 && ans.is_some_and(|ans| ans.certainty == Certainty::Yes && Responses::identity_words(ans.words))
             {
                 if let Some(id) = self.intern_goal_input(n.input) {
@@ -3617,7 +3613,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                     Some(Refuse::Scope) => *scope += 1,
                     Some(Refuse::Full) => *full += 1,
                     None => with alloc = self.alloc {
-                        self.share_new.push(NewGoal { input: f.input, entry, overflow: f.overflow, why: None });
+                        self.share_new.push(NewGoal { input: f.input, entry });
                     },
                 }
             }

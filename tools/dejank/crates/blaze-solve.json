@@ -210,6 +210,22 @@
         "crates/blaze-solve/src/tests/for_fields.rs",
         "crates/blaze-solve/src/tests/mod.rs"
       ]
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact interned inputs, auto-trait summaries, congruence nodes, queued goals and solver logs.",
+      "mechanism": "Derive pool starts from the preceding row's end offsets. Pack completion into the field index's spare high bit and represent groundness and concreteness with one enum. Read overflow from the cache entry and omit the refusal reason already counted before enqueueing. Use CompactVec and SmallVec for bounded columns.",
+      "files": [
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/readlog.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
     }
   ],
   "open": [
@@ -387,6 +403,7 @@
     "H296 found no listed Stage-0 traps or dependency and consumer signature mismatches in static review against origin/main. The public solver API is unchanged. Outside this crate, blaze-cert by_alias_bound lacks equivalent member arity checks. No compilation or tests ran.",
     "H375 static review. Migrated private solver buffers and scratch storage to cap::Vec with explicit teardown. Replaced numeric casts and lossy error mappings while retaining public vector signatures. No compilation or tests ran.",
     "H419 static review only. Migrated Inputs::{words,success,overflow,on_stack,nested_pool,reads_pool}, Decode::slots, Fulfill::goal, Responses::apply goal output, prefilter::header_may_match and candidate buffers to cap storage. Solver evaluation and tests use alias::{assemble,assemble_alias_bounds,merge}, builtin::{assemble,assemble_object}, structural::{assemble_auto,assemble_wf}, trait_goals::{assemble,assemble_deferred_global_env,assemble_impls,merge}, coherence::unknowable and assembly::filter_specialized_impls with these buffers. Removed Cx::list/list_range, Responses::make, Fulfill::select_from, filter_width and stats_fields!. Canon::list, goal_input and Responses::apply are internal. Coherence orphan_check and permitted now take impl Log, with explicit allocation for orphan_check in testing/run.rs and tests/coherence.rs. Cx::{add,add_from,add_bound,add_bound_from,add_via} return Result<(), SolveError> to assembly, alias, async_fn, builtin, coherence, eval, structural and trait_goals. Canonical encoding, decoding, response pools, memo growth, environment construction, fold traversal, coherence queues and wake lists propagate allocation refusal. Propagated typed allocation failures and made ReadLog::export fallible. No ignored Result or allow attribute found in production. No builds or tests ran.",
-    "H419 adversarial review. Reserve pending goal and probe result buffers fallibly. Preflight marker storage for already-ground keys and export reads before committing inference. Discard speculative reads on refusal or a decisive stall-only answer. No stale external call sites found by source search. No compilation or tests ran."
+    "H419 adversarial review. Reserve pending goal and probe result buffers fallibly. Preflight marker storage for already-ground keys and export reads before committing inference. Discard speculative reads on refusal or a decisive stall-only answer. No stale external call sites found by source search. No compilation or tests ran.",
+    "H531 Under the default 64-bit rustc layout (not(mblaze)), byte sizes shrink as follows. Inputs 496 -> 424, interned word range 8 -> 4 per input, auto_summary::Row 24 -> 12, auto_summary::State 8 -> 4, SummaryColumns 120 -> 80, Parsed 12 -> 8, Form 40 -> 28, NewGoal 40 -> 36, SegmentColumns 72 -> 48, MaybeColumns 72 -> 36 and TraceColumns 96 -> 48. Entry stays at 32 bytes. Public APIs and wire formats are unchanged. Static review only. No builds or tests ran."
   ]
 }

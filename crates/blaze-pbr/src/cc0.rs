@@ -224,8 +224,9 @@ pub fn synthesize_cc0_pack<'a>(
     };
     *rgb = (*rgb).map(unit);
 
+    // At most 4096² heights, so both length and capacity fit in u32.
     let mut height = LinearGuard::new(
-        with alloc = scratch { cap::Vec::<f64>::try_with_capacity(n) }?,
+        with alloc = scratch { cap::CompactVec::<f64>::try_with_capacity(n) }?,
         move |v| v.drop_with(scratch),
     );
     fn release(#[blaze::consumes] (maps, alloc): (PackTextures, Alloc<'_>)) {
@@ -251,11 +252,9 @@ pub fn synthesize_cc0_pack<'a>(
             let s = eval_procedural_sample(kind, u, v);
             with alloc = scratch { height.try_push(s.height) }.map_err(|r| r.why)?;
 
-            let [r, g, b] = s.albedo.map(|channel| quantize_u8(linear_to_srgb(channel)));
-            let orm = [quantize_u8(s.ao), quantize_u8(s.roughness), quantize_u8(s.metallic), 255];
             with alloc = alloc {
-                maps.albedo.pixels.try_extend_from_slice(&[r, g, b, 255])?;
-                maps.orm.pixels.try_extend_from_slice(&orm)?;
+                maps.albedo.pixels.try_extend_from_slice(&s.albedo)?;
+                maps.orm.pixels.try_extend_from_slice(&s.orm)?;
             }
         }
     }
@@ -298,12 +297,22 @@ pub fn synthesize_cc0_pack<'a>(
     Ok(pack)
 }
 
+// Only height feeds further arithmetic. Both colour maps are ready to append.
 struct Sample {
-    albedo: [f64; 3],
-    roughness: f64,
-    metallic: f64,
-    ao: f64,
     height: f64,
+    albedo: [u8; 4],
+    orm: [u8; 4],
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Sample>() == 16);
+
+impl Sample {
+    fn encode(albedo: [f64; 3], height: f64, orm: [f64; 3]) -> Self {
+        let [r, g, b] = albedo.map(|channel| quantize_u8(linear_to_srgb(channel)));
+        let [ao, roughness, metallic] = orm.map(quantize_u8);
+        Self { height, albedo: [r, g, b, 255], orm: [ao, roughness, metallic, 255] }
+    }
 }
 
 /// Seamless tileable 2D noise mapped onto a 4D torus-projected 3D loop so edges wrap with zero seam.
@@ -364,7 +373,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let roughness = (0.48 + 0.26 * (1.0 - grain) + 0.12 * (1.0 - h_tone) + 0.18 * (1.0 - seam)).clamp(0.26, 0.96);
             let ao = (0.24 + 0.76 * seam) * (0.88 + 0.12 * grain);
             let height = 0.14 * seam_v + 0.06 * lap_slope + 0.03 * bevel + 0.020 * grain;
-            Sample { albedo, roughness, metallic: 0.0, ao, height }
+            Sample::encode(albedo, height, [ao, roughness, 0.0])
         }
         ProceduralKind::MilledWood { base_rgb: [red, green, blue], roughness } => {
             // Continuous flowing solid hardwood grain (ideal for structural posts, beams, mullions & doors).
@@ -382,7 +391,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let r_out = (roughness + (1.0 - grain) * 0.22).clamp(0.22, 0.92);
             let ao = 0.86 + 0.14 * grain;
             let height = 0.028 * grain;
-            Sample { albedo, roughness: r_out, metallic: 0.0, ao, height }
+            Sample::encode(albedo, height, [ao, r_out, 0.0])
         }
         ProceduralKind::SlateShingles { base_rgb: [red, green, blue], rows, cols } => {
             let nr = f64::from(rows.max(2));
@@ -419,7 +428,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let roughness = (0.36 + 0.30 * (1.0 - cleft) + 0.16 * (1.0 - chip) + 0.22 * (1.0 - lap) + 0.12 * moss_w).clamp(0.20, 0.96);
             let ao = (0.22 + 0.78 * lap) * (0.70 + 0.30 * drip_shadow) * (0.84 + 0.16 * cleft);
             let height = 0.36 * (1.0 - rv) * edge_u + 0.055 * cleft + 0.12 * lap;
-            Sample { albedo, roughness, metallic: 0.04, ao, height }
+            Sample::encode(albedo, height, [ao, roughness, 0.04])
         }
         ProceduralKind::AshlarStone { base_rgb: [red, green, blue], rows, cols } => {
             let nr = f64::from(rows.max(2));
@@ -449,7 +458,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let roughness = (0.92 - 0.18 * rock * block - 0.08 * speckle * block).clamp(0.52, 0.98);
             let ao = (0.34 + 0.66 * block) * (0.86 + 0.14 * rock);
             let height = 0.26 * block + 0.075 * rock * block + 0.018 * speckle * block;
-            Sample { albedo, roughness, metallic: 0.0, ao, height }
+            Sample::encode(albedo, height, [ao, roughness, 0.0])
         }
         ProceduralKind::HullPlating { base_rgb: [red, green, blue], metallic, roughness, panels } => {
             let np = f64::from(panels.max(1));
@@ -482,7 +491,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let ao = (0.45 + 0.55 * seam) * (1.0 - 0.28 * rivet);
             // Smooth satin aerospace sheet metal: crisp CNC seams & recessed rivets without lumpy peel!
             let height = 0.22 * seam - 0.10 * rivet + 0.004 * peel;
-            Sample { albedo, roughness: r_out, metallic, ao, height }
+            Sample::encode(albedo, height, [ao, r_out, metallic])
         }
         ProceduralKind::BrushedMetal { base_rgb: [red, green, blue], roughness } => {
             let streaks = tile_fbm(u, v, 1.5, 28.0, 3);
@@ -494,7 +503,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 (blue * tone).clamp(0.02, 0.98),
             ];
             let r_out = (roughness + (streaks - 0.5) * 0.14 + (micro - 0.5) * 0.04).clamp(0.06, 0.85);
-            Sample { albedo, roughness: r_out, metallic: 0.95, ao: 0.94 + 0.06 * streaks, height: 0.025 * streaks }
+            Sample::encode(albedo, 0.025 * streaks, [0.94 + 0.06 * streaks, r_out, 0.95])
         }
         ProceduralKind::CarbonWeave { base_rgb: [red, green, blue], roughness } => {
             let freq = 24.0;
@@ -519,7 +528,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             ];
             let r_out = (roughness + (1.0 - profile) * 0.22).clamp(0.14, 0.78);
             let ao = 0.65 + 0.35 * profile;
-            Sample { albedo, roughness: r_out, metallic: 0.22, ao, height: 0.075 * profile }
+            Sample::encode(albedo, 0.075 * profile, [ao, r_out, 0.22])
         }
         ProceduralKind::WroughtIron { base_rgb: [red, green, blue], roughness } => {
             let hammer = tile_fbm(u, v, 8.0, 8.0, 4);
@@ -531,12 +540,12 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 (blue * tone * 1.04).clamp(0.015, 0.8),
             ];
             let r_out = (roughness + (0.5 - hammer) * 0.22 + (0.5 - scale) * 0.12).clamp(0.24, 0.90);
-            Sample { albedo, roughness: r_out, metallic: 0.88, ao: 0.78 + 0.22 * hammer, height: 0.09 * hammer + 0.03 * scale }
+            Sample::encode(albedo, 0.09 * hammer + 0.03 * scale, [0.78 + 0.22 * hammer, r_out, 0.88])
         }
         ProceduralKind::AgedCopper { base_rgb: [red, green, blue], patina } => {
             let blotch = tile_fbm(u, v, 5.0, 5.0, 4);
             let fine = tile_fbm(u, v, 18.0, 18.0, 3);
-            let ox = ((blotch * 0.75 + fine * 0.25 - 0.42) * 2.4).clamp(0.0, 1.0) * patina.clamp(0.0, 1.0);
+            let ox = ((blotch * 0.75 + fine * 0.25 - 0.42) * 2.4).clamp(0.0, 1.0) * patina;
             let [mix_r, mix_g, mix_b] = [0.14, 0.36, 0.28];
             let metal_tone = 0.84 + 0.28 * fine;
             let albedo = [
@@ -546,7 +555,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             ];
             let metallic = (0.94 * (1.0 - ox * 0.85)).clamp(0.05, 0.98);
             let roughness = (0.28 + 0.56 * ox + (0.5 - fine) * 0.12).clamp(0.16, 0.92);
-            Sample { albedo, roughness, metallic, ao: 0.86 + 0.14 * (1.0 - ox), height: 0.04 * fine + 0.03 * ox }
+            Sample::encode(albedo, 0.04 * fine + 0.03 * ox, [0.86 + 0.14 * (1.0 - ox), roughness, metallic])
         }
         ProceduralKind::TreeBark { base_rgb: [red, green, blue] } => {
             // Deep vertical conifer bark ridges and warm reddish inner fissures.
@@ -561,7 +570,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 (green * tone).clamp(0.01, 0.85),
                 (blue * tone * 0.90).clamp(0.01, 0.85),
             ];
-            Sample { albedo, roughness: (0.94 - 0.12 * ridge).clamp(0.70, 0.98), metallic: 0.0, ao: 0.25 + 0.75 * fissure, height: 0.26 * ridge }
+            let roughness = (0.94 - 0.12 * ridge).clamp(0.70, 0.98);
+            Sample::encode(albedo, 0.26 * ridge, [0.25 + 0.75 * fissure, roughness, 0.0])
         }
         ProceduralKind::PineFoliage { base_rgb: [red, green, blue] } => {
             let clusters = tile_fbm(u, v, 9.0, 9.0, 4);
@@ -573,7 +583,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 (green * tone * (0.95 + 0.18 * tip)).clamp(0.01, 0.80),
                 (blue * tone * 0.88).clamp(0.01, 0.70),
             ];
-            Sample { albedo, roughness: (0.76 - 0.18 * tip).clamp(0.42, 0.92), metallic: 0.0, ao: 0.32 + 0.68 * tip, height: 0.18 * clusters + 0.08 * needles }
+            let roughness = (0.76 - 0.18 * tip).clamp(0.42, 0.92);
+            Sample::encode(albedo, 0.18 * clusters + 0.08 * needles, [0.32 + 0.68 * tip, roughness, 0.0])
         }
         ProceduralKind::WeatheredRock { base_rgb: [red, green, blue], moss } => {
             // Multi-scale ridged fracture granite with fine mica speckle & organic alpine moss.
@@ -581,7 +592,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let ridge = 1.0 - (tile_fbm(u, v, 7.5, 7.5, 4) * 2.0 - 1.0).abs();
             let crack = ((ridge - 0.42) / 0.48).clamp(0.0, 1.0);
             let grain = tile_fbm(u, v, 24.0, 24.0, 3);
-            let moss_n = ((tile_fbm(u, v, 5.5, 5.5, 3) - 0.48) * 2.6).clamp(0.0, 1.0) * moss.clamp(0.0, 1.0);
+            let moss_n = ((tile_fbm(u, v, 5.5, 5.5, 3) - 0.48) * 2.6).clamp(0.0, 1.0) * moss;
             let tone = (0.48 + 0.68 * strata) * (0.55 + 0.45 * crack) * (0.86 + 0.28 * grain);
             let [mix_r, mix_g, mix_b] = [0.075, 0.125, 0.052];
             let albedo = [
@@ -592,7 +603,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let roughness = (0.90 - 0.18 * grain + 0.08 * moss_n).clamp(0.58, 0.98);
             let ao = (0.28 + 0.72 * crack) * (0.80 + 0.20 * strata);
             let height = 0.22 * strata + 0.14 * crack + 0.03 * grain;
-            Sample { albedo, roughness, metallic: 0.0, ao, height }
+            Sample::encode(albedo, height, [ao, roughness, 0.0])
         }
     }
 }

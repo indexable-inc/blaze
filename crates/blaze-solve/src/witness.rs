@@ -14,8 +14,8 @@
 //! set, not of the order they were assembled in (impls declared in another order give the
 //! same choice).
 
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::{SmallVec, Vec};
+use blaze_own::{Alloc, DropWith, LenIdx};
 
 use crate::guarded::{Guarded, guard};
 
@@ -281,11 +281,17 @@ pub struct Trace<'a> {
 
 #[blaze::linear]
 struct TraceColumns {
-    goals: Vec<TracedGoal>,
-    cands: Vec<TracedCand>,
-    merges: Vec<TracedMerge>,
-    roots: Vec<TracedRoot>,
+    goals: SmallVec<TracedGoal>,
+    cands: SmallVec<TracedCand>,
+    merges: SmallVec<TracedMerge>,
+    roots: SmallVec<TracedRoot>,
 }
+
+const _: () = assert!(crate::index(MAX_TRACED_GOALS) <= u16::MAX_USIZE);
+const _: () = assert!(crate::index(MAX_TRACED_GOALS * MAX_TRACED_CANDS) <= u16::MAX_USIZE);
+const _: () = assert!(MAX_TRACED_ROWS <= u16::MAX_USIZE);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TraceColumns>() == 48);
 
 impl<'a> DropWith<Alloc<'a>> for TraceColumns {
     #[blaze::consumes]
@@ -300,7 +306,12 @@ impl<'a> DropWith<Alloc<'a>> for TraceColumns {
 impl<'a> Trace<'a> {
     pub fn new_in(ask: TraceAsk, alloc: Alloc<'a>) -> Trace<'a> {
         let ask = TraceAsk { goals: ask.goals.min(MAX_TRACED_GOALS), cands: ask.cands.min(MAX_TRACED_CANDS), ..ask };
-        let columns = TraceColumns { goals: Vec::new(), cands: Vec::new(), merges: Vec::new(), roots: Vec::new() };
+        let columns = TraceColumns {
+            goals: SmallVec::new(),
+            cands: SmallVec::new(),
+            merges: SmallVec::new(),
+            roots: SmallVec::new(),
+        };
         Trace { ask, columns: guard(columns, alloc), dropped: 0 }
     }
 

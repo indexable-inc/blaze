@@ -35,7 +35,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use crate::MeshLimits;
 use crate::geom::{D3, P3, cross, distance, dot, sub, unit, wide};
 use crate::plant::HullPlant;
-use crate::vecs::{V, at, filled, len32, push};
+use crate::vecs::{TreeSpan, V, at, filled, len32, push};
 use crate::weld::least_first;
 
 #[blaze::args]
@@ -149,16 +149,25 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 struct Face {
+    n: D3,
+    d: f64,
+    far_dist: f64,
+    /// Retired faces release all three vertex IDs. Live IDs are strictly below NONE.
     v: [u32; 3],
     /// The face across edge `k` (`v[k]` to `v[k + 1]`).
     nbr: [u32; 3],
-    n: D3,
-    d: f64,
-    alive: bool,
-    /// The head of this face's outside list (through `next`), its farthest point and distance.
+    /// The head of this face's outside list (through `next`) and its farthest point.
     first: u32,
     far: u32,
-    far_dist: f64,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Face>() == 72);
+
+impl Face {
+    fn alive(&self) -> bool {
+        self.v != [NONE; 3]
+    }
 }
 
 /// Contiguous face ranges keep the first-visible-face tie break. For each
@@ -168,9 +177,11 @@ struct PlaneRange {
     lo: D3,
     hi: D3,
     min_d: f64,
-    after: usize,
-    leaf: core::ops::Range<u32>,
+    span: TreeSpan,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PlaneRange>() == 64);
 
 impl PlaneRange {
     fn build(
@@ -179,7 +190,7 @@ impl PlaneRange {
         let root = nodes.len();
         let group = faces.get(at(start)..at(end)).ok_or(invalid)?;
         let face = group.first().ok_or(invalid)?;
-        let mut node = Self { lo: face.n, hi: face.n, min_d: face.d, after: 0, leaf: start..end };
+        let mut node = Self { lo: face.n, hi: face.n, min_d: face.d, span: TreeSpan::leaf(start..end) };
         for face in group {
             for ((lo, hi), x) in node.lo.iter_mut().zip(&mut node.hi).zip(face.n) {
                 *lo = (*lo).min(x);
@@ -189,13 +200,13 @@ impl PlaneRange {
         }
         push(nodes, node)?;
         if end - start > 8 && depth < u32::BITS {
-            nodes.as_mut_slice().get_mut(root).ok_or(invalid)?.leaf = 0..0;
             let mid = start + (end - start) / 2;
             Self::build(nodes, faces, start, mid, depth + 1, invalid)?;
             Self::build(nodes, faces, mid, end, depth + 1, invalid)?;
+            // A split leaves at least four faces on either side, so nodes never outnumber faces.
+            let after = u32::try_from(nodes.len()).map_err(|_| HullError::TooManyFaces)?;
+            nodes.as_mut_slice().get_mut(root).ok_or(invalid)?.span = TreeSpan::branch(after);
         }
-        let after = nodes.len();
-        nodes.as_mut_slice().get_mut(root).ok_or(invalid)?.after = after;
         Ok(())
     }
 
@@ -232,7 +243,7 @@ impl State<'_, '_> {
         let [i, j, k] = v;
         let a = self.p(i)?;
         let n = unit(cross(sub(self.p(j)?, a), sub(self.p(k)?, a)))?;
-        Some(Face { v, nbr: [NONE; 3], n, d: dot(n, a), alive: true, first: NONE, far: NONE, far_dist: 0.0 })
+        Some(Face { n, d: dot(n, a), far_dist: 0.0, v, nbr: [NONE; 3], first: NONE, far: NONE })
     }
 
     /// `p` onto the outside list of the first of `faces` it is above by more than `eps`.
@@ -327,7 +338,7 @@ pub fn convex_hull_planted<'a>(
     let mut ranges = V::new_in(s);
     let mut step = 0u32;
     loop {
-        while st.faces.as_slice().get(at(cursor)).is_some_and(|f| !f.alive || f.first == NONE) {
+        while st.faces.as_slice().get(at(cursor)).is_some_and(|f| !f.alive() || f.first == NONE) {
             cursor = cursor.checked_add(1).ok_or(HullError::TooManyFaces)?;
         }
         let Some(face) = st.faces.as_slice().get(at(cursor)) else {
@@ -432,7 +443,7 @@ pub fn convex_hull_planted<'a>(
         let mut remaining = n;
         for &f in visible.as_slice().iter() {
             let face = st.faces.as_mut_slice().get_mut(at(f)).ok_or(invalid)?;
-            face.alive = false;
+            face.v = [NONE; 3];
             let mut p = face.first;
             while p != NONE {
                 if remaining == 0 || p >= n {
@@ -448,8 +459,8 @@ pub fn convex_hull_planted<'a>(
                         let mut i = 0;
                         while let Some(node) = ranges.as_slice().get(i) {
                             if node.upper(q) <= eps {
-                                i = node.after;
-                            } else if st.assign(p, node.leaf.clone()).ok_or(invalid)? {
+                                i = node.span.after(i);
+                            } else if st.assign(p, node.span.ids()).ok_or(invalid)? {
                                 break;
                             } else {
                                 i += 1;
@@ -547,7 +558,7 @@ fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, inval
 fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> Result<Hull, HullError> {
     let n = len32(st.pts.len());
     let mut new_index = filled(at(n), NONE, s)?;
-    for f in st.faces.as_slice().iter().filter(|f| f.alive) {
+    for f in st.faces.as_slice().iter().filter(|f| f.alive()) {
         for &v in &f.v {
             *new_index.as_mut_slice().get_mut(at(v)).ok_or(HullError::Numerical { step, eye: v })? = 0;
         }
@@ -563,7 +574,7 @@ fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> 
             crate::vecs::append(alloc, &mut hull.sources, len32(v))?;
         }
     }
-    for f in st.faces.as_slice().iter().filter(|f| f.alive) {
+    for f in st.faces.as_slice().iter().filter(|f| f.alive()) {
         let [a, b, c] = f.v;
         let index = |v| new_index.as_slice().get(at(v)).copied().ok_or(HullError::Numerical { step, eye: v });
         crate::vecs::append(alloc, &mut hull.triangles, least_first([index(a)?, index(b)?, index(c)?]))?;

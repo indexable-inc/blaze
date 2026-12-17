@@ -531,6 +531,50 @@ fn fuzz_der_cursor_and_x509_regression_seeds() {
 }
 
 #[test]
+fn inline_roots_keep_distinct_ranges_at_capacity() {
+    use crate::x509::{INLINE_MAX_ROOTS, RootStore};
+
+    let key = Ed25519SigningKey::from_seed(&[0x31; 32]);
+    let mut roots = RootCertStore::empty();
+    assert!(roots.is_empty());
+    assert!(roots.anchor(0).is_none());
+    for serial in 1u8..=16 {
+        let der = build_ed25519_cert_der(&key, &key, serial, b"Root", b"Root", true, None);
+        let index = roots.len();
+        must_ok(roots.add_der(der.as_slice()), "valid root");
+        let anchor = must_some(roots.anchor(index), "new root");
+        assert_eq!(anchor.cert_sha256, blaze_sha256::digest(der.as_slice()));
+    }
+    let extra = build_ed25519_cert_der(&key, &key, 17, b"Root", b"Root", true, None);
+    assert_eq!(roots.add_der(extra.as_slice()), Err(X509Error::RootStoreFull));
+    assert_eq!(roots.anchor_count(), INLINE_MAX_ROOTS);
+    assert!(roots.anchor(INLINE_MAX_ROOTS).is_none());
+}
+
+#[test]
+fn handshake_tables_reject_overflow_without_losing_entries() {
+    use crate::handshake::SeenExtensions;
+
+    let mut protocols = AlpnList::empty();
+    assert!(protocols.is_empty());
+    assert!(!protocols.push(b""));
+    for token in [b"h1", b"h2", b"h3", b"h4"] {
+        assert!(protocols.push(token));
+    }
+    assert!(!protocols.push(b"h5"));
+    assert_eq!(protocols.len(), 4);
+    assert!(protocols.contains(b"h4"));
+    assert!(protocols.get(4).is_none());
+
+    let mut seen = SeenExtensions::new();
+    for ty in 0..64 {
+        must_ok(seen.insert(ty, "full"), "unique extension");
+    }
+    assert_eq!(seen.insert(64, "full"), Err(HandshakeError::MalformedMessage("full")));
+    assert_eq!(seen.insert(0, "full"), Err(HandshakeError::UnexpectedExtension(0)));
+}
+
+#[test]
 fn fuzz_x509_certificate_parser_corpus_mutations() {
     let root_key = Ed25519SigningKey::from_seed(&[0x31; 32]);
     let leaf_key = Ed25519SigningKey::from_seed(&[0x32; 32]);

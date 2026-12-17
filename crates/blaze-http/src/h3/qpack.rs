@@ -15,6 +15,7 @@ use super::huffman::{self, HuffmanError};
 
 /// The most fields one section may hold.
 pub(crate) const MOST_FIELDS: usize = 128;
+const FIELD_OVERHEAD: usize = 32;
 
 /// RFC 9204's static table (Appendix A), index by index.
 pub(crate) const STATIC: [(&str, &str); 99] = [
@@ -252,13 +253,17 @@ impl QpackError {
 }
 
 /// One name or value of a decoded section: borrowed from the block (a literal written as it
-/// is) or the static table, or at `at..at + len` of the section's own decoded text (a literal
+/// is) or the static table, or at `start..end` of the section's own decoded text (a literal
 /// written with Huffman).
 #[derive(Clone, Copy, Debug)]
 enum Text<'b> {
     Borrowed(&'b str),
-    Decoded { at: usize, len: usize },
+    Decoded { start: u16, end: u16 },
 }
+
+// The range fits beside the null data pointer of the borrowed variant.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Text<'static>>() == 16);
 
 impl<'b> Text<'b> {
     fn of<'s>(self, decoded: &'s str) -> Option<&'s str>
@@ -267,7 +272,7 @@ impl<'b> Text<'b> {
     {
         match self {
             Text::Borrowed(text) => Some(text),
-            Text::Decoded { at, len } => decoded.get(at..at.checked_add(len)?),
+            Text::Decoded { start, end } => decoded.get(usize::from(start)..usize::from(end)),
         }
     }
 }
@@ -277,17 +282,22 @@ impl<'b> Text<'b> {
 /// holds. Two allocations a section at most (its lines, and its Huffman text when it has any),
 /// none a field.
 pub(crate) struct Section<'b, 'a> {
-    lines: cap::Vec<(Text<'b>, Text<'b>)>,
+    grant: SharedAlloc<'a>,
+    lines: cap::SmallVec<(Text<'b>, Text<'b>)>,
     /// Every Huffman-coded string, decoded, back to back: each a whole UTF-8 string, so each
     /// [`Text::Decoded`]'s range is on character boundaries.
-    decoded: cap::String,
-    grant: SharedAlloc<'a>,
+    decoded: cap::SmallString,
 }
+
+// At least one 32-byte field charge precedes any decoded text.
+const _: () = assert!(MOST_FRAME <= 65_536 && FIELD_OVERHEAD > 0 && MOST_FIELDS <= 65_535);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Section<'static, 'static>>() == 32);
 
 impl Drop for Section<'_, '_> {
     fn drop(&mut self) {
-        let lines = replace_linear(&mut self.lines, cap::Vec::new());
-        let decoded = replace_linear(&mut self.decoded, cap::String::new());
+        let lines = replace_linear(&mut self.lines, cap::SmallVec::new());
+        let decoded = replace_linear(&mut self.decoded, cap::SmallString::new());
         (lines, decoded).drop_with(self.grant.local());
     }
 }
@@ -339,7 +349,7 @@ pub(crate) fn decode<'b, 'a>(
         remaining: limit,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
         scratch: Scratch::new(alloc),
-        section: Section { lines: cap::Vec::new(), decoded: cap::String::new(), grant: alloc },
+        section: Section { grant: alloc, lines: cap::SmallVec::new(), decoded: cap::SmallString::new() },
     };
     while at < block.len() {
         let line = strings.section.lines.len();
@@ -348,7 +358,7 @@ pub(crate) fn decode<'b, 'a>(
         }
         // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
         // Charge each part before allocating space for the next.
-        strings.charge(32)?;
+        strings.charge(FIELD_OVERHEAD)?;
         let first = *block.get(at).ok_or(QpackError::CutInteger)?;
         let field = if first & 0b1000_0000 != 0 {
             if first & 0b0100_0000 == 0 {
@@ -453,6 +463,9 @@ struct Strings<'b, 'a> {
     section: Section<'b, 'a>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Strings<'static, 'static>>() == 88);
+
 impl<'b, 'a> Strings<'b, 'a> {
     fn charge(&mut self, bytes: usize) -> Result<(), QpackError> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(QpackError::SectionTooLarge)?;
@@ -479,11 +492,16 @@ impl<'b, 'a> Strings<'b, 'a> {
         huffman::decode(raw, &mut self.scratch, self.remaining).map_err(QpackError::Huffman)?;
         self.charge(self.scratch.len())?;
         let text = str::from_utf8(self.scratch.as_slice()).map_err(invalid)?;
-        let start = self.section.decoded.len();
+        let Ok(start) = u16::try_from(self.section.decoded.len()) else {
+            return Err(QpackError::SectionTooLarge);
+        };
         with alloc = self.section.grant.local() {
             self.section.decoded.try_push_str(text).map_err(QpackError::Allocation)?;
         }
-        Ok(Text::Decoded { at: start, len: text.len() })
+        let Ok(end) = u16::try_from(self.section.decoded.len()) else {
+            return Err(QpackError::SectionTooLarge);
+        };
+        Ok(Text::Decoded { start, end })
     }
 }
 

@@ -35,43 +35,32 @@ pub struct Item<'a> {
     pub event: Event<'a>,
 }
 
-/// What an open container takes next: one state, in place of a map flag and a key flag.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Due {
-    /// A list's next item.
-    Item,
-    /// A map's next key.
-    Key,
-    /// The value of the map's key just read.
-    Value,
-}
-
-impl Due {
-    /// The state of a container opened as a map (`map`) or a list.
-    fn opened(map: bool) -> Due {
-        if map { Due::Key } else { Due::Item }
-    }
-
-    fn is_map(self) -> bool {
-        self != Due::Item
-    }
-
-    /// The state after an item (a list's) or a value (a map's) was taken.
-    fn after_item(self) -> Due {
-        match self {
-            Due::Item => Due::Item,
-            Due::Key | Due::Value => Due::Key,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Frame {
-    /// Items (a map's: entries) still to come.
+    /// Entries still to come. Only a value consumes an entry, never its key.
     left: usize,
-    due: Due,
-    /// The previous key's encoded bytes, as a range; empty before the first.
+    /// Encoded key range. Lists use (0, 0). A new map starts with an empty
+    /// range after its head, which always occupies at least one byte.
     prev: (usize, usize),
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame>() == 24);
+
+impl Frame {
+    fn opened(left: usize, map: bool, at: usize) -> Self {
+        Self { left, prev: if map { (at, at) } else { (0, 0) } }
+    }
+
+    fn is_map(&self) -> bool {
+        self.prev.1 != 0
+    }
+
+    /// Even the empty key has a head. Its value advances the cursor by at
+    /// least one byte, including for empty containers. Failed steps roll back.
+    fn key_due(&self, at: usize) -> bool {
+        self.is_map() && (self.prev.0 == self.prev.1 || self.prev.1 < at)
+    }
 }
 
 /// Keep teardown local to the frames so it never borrows the input or output.
@@ -92,27 +81,20 @@ impl<A: Allocator> Drop for Stack<A> {
     }
 }
 
-/// Where a stream is in its one value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Nothing read or written yet.
-    Before,
-    /// The value has begun (it may also have ended: the stack says).
-    Begun,
-}
-
 /// Bytes to events, one at a time, within [`Limits`]. A pull reader over the whole input (the
 /// input is one record already in memory), not a `feed`/`finish` codec: see the crate's docs.
 pub struct Decoder<'a, A: Allocator> {
     reader: Reader<'a>,
-    limits: Limits,
+    most_depth: usize,
     values_left: usize,
     /// One byte per unread head, including keys and siblings in all ancestors.
     heads_due: usize,
     payload_left: usize,
     stack: Stack<A>,
-    place: Place,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Decoder<'static, &'static blaze_own::Inline<1024>>>() == 88);
 
 /// `(new, prev)` keys' encodings compared: the rule's refusal if `new` is not after `prev`.
 fn key_order(bytes: &[u8], start: usize, end: usize, prev: (usize, usize)) -> Result<(), &'static str> {
@@ -136,12 +118,11 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         }
         Ok(Decoder {
             reader: Reader::new(input),
-            limits,
+            most_depth: limits.most_depth,
             values_left: Limits::MOST_VALUES - 1, // the root
             heads_due: 1,
             payload_left: limits.most_bytes.min(Limits::SHIPPED.most_bytes),
             stack: Stack::new(alloc),
-            place: Place::Before,
         })
     }
 
@@ -158,15 +139,15 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     pub fn next(&mut self) -> Result<Option<Item<'a>>, Error> {
         let at = self.reader.at;
         match self.stack.frames.as_slice().last() {
-            Some(top) if top.left == 0 && top.due != Due::Value => {
-                let map = top.due.is_map();
+            Some(top) if top.left == 0 => {
+                let map = top.is_map();
                 self.stack.frames.pop();
                 let event = if map { Event::EndMap } else { Event::EndList };
                 return Ok(Some(Item { at, event }));
             }
-            Some(top) if top.due == Due::Key => return self.key().map(Some),
+            Some(top) if top.key_due(at) => return self.key().map(Some),
             Some(_) => {}
-            None if self.place == Place::Begun => {
+            None if at != 0 => {
                 self.reader.end()?;
                 return Ok(None);
             }
@@ -181,9 +162,6 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             let error = Error { at, why: why::END_IN_VALUE };
             let top = self.stack.frames.get_mut_at(index).ok_or(error)?;
             top.left = top.left.checked_sub(1).ok_or(error)?;
-            top.due = top.due.after_item();
-        } else {
-            self.place = Place::Begun;
         }
         Ok(Some(item))
     }
@@ -209,7 +187,6 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         self.payload_left -= key.len();
         self.heads_due -= 1;
         top.prev = (start, end);
-        top.due = Due::Value;
         Ok(Item { at: start, event: Event::Key(key) })
     }
 
@@ -236,7 +213,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     }
 
     fn open(&mut self, start: usize, len: usize, map: bool) -> Result<(), Error> {
-        if self.stack.frames.len() >= self.limits.most_depth {
+        if self.stack.frames.len() >= self.most_depth {
             self.reader.at = start;
             return self.fail(start, why::TOO_DEEP);
         }
@@ -254,7 +231,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             self.reader.at = start;
             return self.fail(start, if map { why::MAP_PAST_INPUT } else { why::ARRAY_PAST_INPUT });
         }
-        let frame = Frame { left: len, due: Due::opened(map), prev: (0, 0) };
+        let frame = Frame::opened(len, map, self.reader.at);
         let erased = Erased::new(&self.stack.storage);
         let pushed = with alloc = erased.handle() { self.stack.frames.try_push(frame) };
         if pushed.is_err() {
@@ -483,10 +460,10 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         let Some((head, payload)) = event.parts() else {
             let map = matches!(event, Event::EndMap);
             let Some(top) = self.stack.frames.as_slice().last() else { return self.fail(StreamWhat::Unbalanced) };
-            if top.due.is_map() != map {
+            if top.is_map() != map {
                 return self.fail(StreamWhat::Unbalanced);
             }
-            if top.left != 0 || top.due == Due::Value {
+            if top.left != 0 {
                 return self.fail(StreamWhat::TooFew);
             }
             self.stack.frames.pop();
@@ -497,7 +474,7 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         let start = self.out.len();
         if matches!(event, Event::Key(_)) {
             let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
-            if top.due != Due::Key {
+            if !top.key_due(start) {
                 return self.fail(StreamWhat::KeyNotDue);
             }
             if top.left == 0 {
@@ -511,13 +488,12 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
                 return self.fail(what);
             }
             top.prev = (start, end);
-            top.due = Due::Value;
             return Ok(());
         }
 
         // Reserve a child frame before committing bytes or consuming a parent slot.
         if let Some(top) = self.stack.frames.as_slice().last() {
-            if top.due == Due::Key {
+            if top.key_due(start) {
                 return self.fail(StreamWhat::KeyDue);
             }
             if top.left == 0 {
@@ -531,12 +507,11 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         head.append(self.out, payload);
         if let Some(top) = self.stack.frames.as_mut_slice().last_mut() {
             top.left -= 1;
-            top.due = top.due.after_item();
         }
         if let Event::StartList { len } | Event::StartMap { len } = *event {
             let map = matches!(event, Event::StartMap { .. });
             with alloc = erased.handle() {
-                self.stack.frames.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
+                self.stack.frames.push(Frame::opened(len, map, self.out.len()));
             }
         }
         self.written = Written::after(self.stack.frames.is_empty());

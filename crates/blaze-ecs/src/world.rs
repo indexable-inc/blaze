@@ -61,17 +61,48 @@ use super::typed::{
     prefab_init_for, short_type_name,
 };
 
+// Removing a storage trait does not migrate previously attached pairs.
+// Keep the sparse bit in the same word as the live/pair discriminant.
+#[derive(Clone, Copy)]
+enum SlotState {
+    Dead,
+    Live { has_sparse_pairs: bool },
+    Pair { component: ComponentId, has_sparse_pairs: bool },
+}
+
+impl SlotState {
+    fn alive(self) -> bool {
+        !matches!(self, Self::Dead)
+    }
+
+    fn pair_component(self) -> Option<ComponentId> {
+        match self {
+            Self::Dead | Self::Live { .. } => None,
+            Self::Pair { component, .. } => Some(component),
+        }
+    }
+
+    fn has_sparse_pairs(self) -> bool {
+        match self {
+            Self::Dead => false,
+            Self::Live { has_sparse_pairs } | Self::Pair { has_sparse_pairs, .. } => has_sparse_pairs,
+        }
+    }
+}
+
 #[blaze::linear]
 struct EntitySlot {
-    generation: u32,
-    alive: bool,
-    pair_component: Option<ComponentId>,
-    // Removing a storage trait does not migrate previously attached pairs.
-    has_sparse_pairs: bool,
-    table_id: TableId,
-    row: usize,
     name: Option<CapString>,
+    row: usize,
+    state: SlotState,
+    generation: u32,
+    table_id: TableId,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SlotState>() == 8);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<EntitySlot>() == 48);
 
 impl<C: crate::guarded::Release> DropWith<C> for EntitySlot {
     #[inline]
@@ -87,37 +118,32 @@ impl<C: crate::guarded::Release> DropWith<C> for EntitySlot {
 /// Internal options bundle for [`World::register_component_inner`] (eliminates argument sprawl).
 struct ComponentRegisterOpts {
     schema_id: Option<u64>,
-    on_instantiate: OnInstantiate,
-    is_sparse: bool,
-    can_toggle: bool,
     enable_copy_col: Option<fn(&mut dyn AnyColumn)>,
     enable_reflect_col: Option<fn(&mut dyn AnyColumn)>,
     enable_codec_col: Option<fn(&mut dyn AnyColumn)>,
     enable_copy_sparse: Option<fn(&mut dyn AnySparseColumn)>,
     enable_reflect_sparse: Option<fn(&mut dyn AnySparseColumn)>,
     enable_codec_sparse: Option<fn(&mut dyn AnySparseColumn)>,
-    can_copy: bool,
-    reflected: bool,
     type_reflect: Option<&'static TypeReflect>,
     schema_fn: Option<for<'b> fn(Alloc<'b>) -> Result<Value<Alloc<'b>>, AllocFailure>>,
     validate_value_fn: Option<for<'b> fn(&Value<Alloc<'b>>, Alloc<'b>) -> Result<(), ReflectError>>,
+    is_sparse: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ComponentRegisterOpts>() == 96);
 
 impl ComponentRegisterOpts {
     const fn plain() -> Self {
         Self {
             schema_id: None,
-            on_instantiate: OnInstantiate::Copy,
             is_sparse: false,
-            can_toggle: false,
             enable_copy_col: None,
             enable_reflect_col: None,
             enable_codec_col: None,
             enable_copy_sparse: None,
             enable_reflect_sparse: None,
             enable_codec_sparse: None,
-            can_copy: false,
-            reflected: false,
             type_reflect: None,
             schema_fn: None,
             validate_value_fn: None,
@@ -128,7 +154,6 @@ impl ComponentRegisterOpts {
         let mut opts = Self::plain();
         opts.enable_reflect_col = Some(enable_reflect_any::<T>);
         opts.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
-        opts.reflected = true;
         opts.type_reflect = T::type_reflect();
         opts.schema_fn = Some(schema_bridge::<T>);
         opts.validate_value_fn = Some(validate_reflected_value::<T>);
@@ -138,7 +163,6 @@ impl ComponentRegisterOpts {
     fn with_copy<T: Copy + 'static>(mut self) -> Self {
         self.enable_copy_col = Some(enable_copy_any::<T>);
         self.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
-        self.can_copy = true;
         self
     }
 }
@@ -946,9 +970,9 @@ impl<'a> World<'a> {
             type_id: tid,
             size: core::mem::size_of::<T>(),
             schema_id: opts.schema_id,
-            on_instantiate: opts.on_instantiate,
+            on_instantiate: OnInstantiate::Copy,
             is_sparse: opts.is_sparse,
-            can_toggle: opts.can_toggle,
+            can_toggle: false,
             make_column: make_column_plain::<T>,
             make_sparse: make_sparse_plain::<T>,
             enable_copy_col: opts.enable_copy_col,
@@ -957,8 +981,8 @@ impl<'a> World<'a> {
             enable_copy_sparse: opts.enable_copy_sparse,
             enable_reflect_sparse: opts.enable_reflect_sparse,
             enable_codec_sparse: opts.enable_codec_sparse,
-            can_copy: opts.can_copy,
-            reflected: opts.reflected,
+            can_copy: opts.enable_copy_col.is_some(),
+            reflected: opts.enable_reflect_col.is_some(),
             type_reflect: opts.type_reflect,
             schema_fn: opts.schema_fn,
             validate_value_fn: opts.validate_value_fn,
@@ -1055,7 +1079,7 @@ impl<'a> World<'a> {
     #[inline]
     pub fn entity_by_slot(&self, slot: u32) -> Option<Entity> {
         let entry = self.slots.get(u32_to_usize(slot))?;
-        if entry.alive { Some(Entity::from_parts(slot, entry.generation)) } else { None }
+        if entry.state.alive() { Some(Entity::from_parts(slot, entry.generation)) } else { None }
     }
 
     // -------------------------------------------------------------------------
@@ -1074,7 +1098,7 @@ impl<'a> World<'a> {
         }
         let slot =
             self.slots.get(u32_to_usize(entity.slot())).ok_or(EcsError::DeadEntity(entity))?;
-        if slot.alive && slot.generation == entity.generation() {
+        if slot.state.alive() && slot.generation == entity.generation() {
             Ok(slot)
         } else {
             Err(EcsError::DeadEntity(entity))
@@ -1107,8 +1131,7 @@ impl<'a> World<'a> {
                 .ok_or(EcsError::EntityCapacityExceeded)?;
             let entity = Entity::from_parts(slot_idx, slot.generation);
             empty_table.entities.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
-            slot.alive = true;
-            slot.has_sparse_pairs = false;
+            slot.state = SlotState::Live { has_sparse_pairs: false };
             slot.table_id = TableId(0);
             slot.row = row;
             if let Some(old_name) = take_option(&mut slot.name) {
@@ -1126,9 +1149,7 @@ impl<'a> World<'a> {
                 &mut self.slots,
                 EntitySlot {
                     generation,
-                    alive: true,
-                    pair_component: None,
-                    has_sparse_pairs: false,
+                    state: SlotState::Live { has_sparse_pairs: false },
                     table_id: TableId(0),
                     row,
                     name: None,
@@ -2086,7 +2107,7 @@ impl<'a> World<'a> {
             }
             let _ = self.table_mut(inst_src_tid)?.swap_remove_drop_row(inst_src_row)?;
             let slot = self.slots.get_mut_at(u32_to_usize(inst.slot())).ok_or(EcsError::DeadEntity(inst))?;
-            slot.alive = false;
+            slot.state = SlotState::Dead;
             self.free_slots.try_push(inst.slot()).map_err(|r| EcsError::Alloc(r.why))?;
             self.live_count -= 1;
             return Err(err);
@@ -2413,7 +2434,7 @@ impl<'a> World<'a> {
                 }
                 name.free();
             }
-            slot.alive = false;
+            slot.state = SlotState::Dead;
             slot.table_id = TableId(0);
             slot.row = 0;
             // The final generation permanently retires this slot. Recycling it
@@ -2874,13 +2895,13 @@ impl<'a> World<'a> {
     }
 
     pub(crate) fn is_pair_relation(&self, entity: Entity) -> bool {
-        self.live_slot(entity).is_ok_and(|slot| slot.pair_component.is_some())
+        self.live_slot(entity).is_ok_and(|slot| slot.state.pair_component().is_some())
     }
 
     /// Live builtins and backing relations for data-bearing pairs belong to the world.
     pub fn is_reserved(&self, entity: Entity) -> bool {
         self.live_slot(entity).is_ok_and(|slot| {
-            u32_to_usize(entity.slot()) < Builtins::NAMES.len() || slot.pair_component.is_some()
+            u32_to_usize(entity.slot()) < Builtins::NAMES.len() || slot.state.pair_component().is_some()
         })
     }
 
@@ -2895,7 +2916,7 @@ impl<'a> World<'a> {
         self.add_tag_immediate(ent, self.builtins.dont_fragment)?;
         let _ = self.pair_rel_by_comp.try_insert(cid, ent).map_err(|r| EcsError::Alloc(r.why))?;
         let slot = self.slots.get_mut_at(u32_to_usize(ent.slot())).ok_or(EcsError::DeadEntity(ent))?;
-        slot.pair_component = Some(cid);
+        slot.state = SlotState::Pair { component: cid, has_sparse_pairs: slot.state.has_sparse_pairs() };
         Ok(ent)
     }
 
@@ -3520,8 +3541,14 @@ impl<'a> World<'a> {
         let mut list = guard(cap::Vec::<Entity>::new(), alloc);
         list.0.try_push(target).map_err(|r| EcsError::Alloc(r.why))?;
         let slot = self.slots.get_mut_at(u32_to_usize(rel.slot())).ok_or(EcsError::DeadEntity(rel))?;
+        let sparse = match &mut slot.state {
+            SlotState::Dead => return Err(EcsError::DeadEntity(rel)),
+            SlotState::Live { has_sparse_pairs } | SlotState::Pair { has_sparse_pairs, .. } => {
+                has_sparse_pairs
+            }
+        };
         insert_linear_val(&mut self.sparse_pairs, (entity, rel), dismiss(list))?;
-        slot.has_sparse_pairs = true;
+        *sparse = true;
         Ok(true)
     }
 
@@ -3563,7 +3590,7 @@ impl<'a> World<'a> {
         if is_sparse {
             let removed = self.remove_sparse_pair(entity, rel, target);
             if removed {
-                if let Some(cid) = self.live_slot(rel)?.pair_component {
+                if let Some(cid) = self.live_slot(rel)?.state.pair_component() {
                     if let Some(col) = self.pair_data.get_mut(&(cid, target)) {
                         col.remove_entity(entity);
                     }
@@ -4113,7 +4140,7 @@ impl<'a> World<'a> {
     }
 
     pub(crate) fn is_sparse_rel(&self, rel: Entity) -> bool {
-        self.live_slot(rel).is_ok_and(|slot| slot.has_sparse_pairs)
+        self.live_slot(rel).is_ok_and(|slot| slot.state.has_sparse_pairs())
             || self.entity_has_tag_raw(rel, self.builtins.dont_fragment)
             || self.entity_has_tag_raw(rel, self.builtins.union_rel)
     }
@@ -5047,19 +5074,20 @@ impl<'a> World<'a> {
         // handles stable for existing pair filters.
         for slot in self.slots.as_slice().iter().skip(dst.slots.len()) {
             let index = usize_to_u32(dst.slots.len()).ok_or(EcsError::EntityCapacityExceeded)?;
-            let generation = if slot.alive && slot.pair_component.is_none() {
+            let pair_component = slot.state.pair_component();
+            let generation = if slot.state.alive() && pair_component.is_none() {
                 slot.generation.saturating_add(1)
             } else {
                 slot.generation
             };
             push_linear(&mut dst.slots, EntitySlot {
-                generation, alive: false, pair_component: None, has_sparse_pairs: false,
+                generation, state: SlotState::Dead,
                 table_id: TableId(0), row: 0, name: None,
             })?;
-            if slot.generation != u32::MAX || slot.pair_component.is_some() {
+            if slot.generation != u32::MAX || pair_component.is_some() {
                 dst.free_slots.try_push(index).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            if let Some(cid) = slot.pair_component {
+            if let Some(cid) = pair_component {
                 dst.pair_relation_entity_for_comp(cid)?;
             }
         }
@@ -5590,7 +5618,7 @@ impl<'a> World<'a> {
         let mut prefabs = OwnVec::new_in(alloc);
 
         for (slot_idx, slot) in self.slots.as_slice().iter().enumerate() {
-            if !slot.alive {
+            if !slot.state.alive() {
                 continue;
             }
             let raw_slot = usize_to_u32(slot_idx).ok_or(EcsError::EntityCapacityExceeded)?;
@@ -5870,7 +5898,7 @@ impl<'a> World<'a> {
     pub fn verify_invariants(&self) -> Result<(), EcsError> {
         let mut live_seen = 0usize;
         for (slot_idx, slot) in self.slots.as_slice().iter().enumerate() {
-            if !slot.alive {
+            if !slot.state.alive() {
                 continue;
             }
             live_seen += 1;

@@ -23,8 +23,8 @@
 //! that needs a row not kept ends at [`Leaf::NotKept`], named, never a guess.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, Vec};
+use blaze_own::cap::SmallVec;
+use blaze_own::{Alloc, DropWith, LenIdx, Vec};
 
 use crate::guarded::{Guarded, guard};
 
@@ -179,13 +179,18 @@ pub(crate) struct MaybeLog<'a> {
 
 #[blaze::linear]
 struct MaybeColumns {
-    rows: CapVec<Row>,
+    rows: SmallVec<Row>,
     /// The cause of each candidate response of the frames on the stack, by the response's
     /// index in the solver's `dones`; popped at its frame's merge.
-    cands: CapVec<(u32, Choice, Cause)>,
+    cands: SmallVec<(u32, Choice, Cause)>,
     /// Per stack index, the candidate's note ([`Note`]).
-    notes: CapVec<Note>,
+    notes: SmallVec<Note>,
 }
+
+const _: () = assert!(MAX_WHY_ROWS <= u16::MAX_USIZE);
+const _: () = assert!(MAX_WHY_DEPTH * 4 <= u16::MAX_USIZE);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MaybeColumns>() == 36);
 
 impl<'a> DropWith<Alloc<'a>> for MaybeColumns {
     #[blaze::consumes]
@@ -200,7 +205,7 @@ impl<'a> MaybeLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MaybeLog<'a> {
         MaybeLog {
             index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            columns: guard(MaybeColumns { rows: CapVec::new(), cands: CapVec::new(), notes: CapVec::new() }, alloc),
+            columns: guard(MaybeColumns { rows: SmallVec::new(), cands: SmallVec::new(), notes: SmallVec::new() }, alloc),
         }
     }
 

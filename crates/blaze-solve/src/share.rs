@@ -304,9 +304,10 @@ pub(crate) struct Audit<'a> {
 pub(crate) struct NewGoal {
     pub input: u32,
     pub entry: crate::search::Entry,
-    pub overflow: bool,
-    pub why: Option<Refuse>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<NewGoal>() == 36);
 
 /// An impl relation and shared goal cache for one incremental fact scope.
 ///

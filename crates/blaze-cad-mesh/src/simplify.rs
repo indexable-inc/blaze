@@ -447,8 +447,6 @@ struct Work<'s, 'v> {
     corr: V<'s, Corr>,
     pieces: V<'s, Piece>,
     own: V<'s, (u32, u32)>,
-    live_corr: u32,
-    live_pieces: u32,
     /// `TAU` and `ALLOWANCE` times the input's largest coordinate, metres.
     tau: f64,
     allowance: f64,
@@ -457,19 +455,23 @@ struct Work<'s, 'v> {
     head: V<'s, u32>,
     next: V<'s, u32>,
     prev: V<'s, u32>,
+    /// Live spot IDs are strictly below NONE. Retired slots hold [NONE; 3].
     tri: V<'s, [u32; 3]>,
-    alive: V<'s, bool>,
     mark: V<'s, bool>,
     parts: &'v [PartId],
     roles: &'v [MaterialRole],
-    live: u32,
     /// Per-vertex spatial feature-zone constraints (empty when `DecimateOpts::zones` is empty).
-    has_zones: bool,
     zone_limit: V<'s, f64>,
     zone_min_cos_sq: V<'s, f64>,
     zone_weight: V<'s, f64>,
     zone_pinned: V<'s, bool>,
+    live: u32,
+    live_corr: u32,
+    live_pieces: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Work<'static, 'static>>() == 576);
 
 /// The candidate queue, with the counter only the planted tie-break reads.
 #[blaze::linear]
@@ -534,6 +536,15 @@ struct Facts {
 }
 
 impl Work<'_, '_> {
+    fn alive(&self, t: u32) -> Result<bool, AllocFailure> {
+        let [first, ..] = item(self.tri.as_slice(), at(t))?;
+        Ok(first != NONE)
+    }
+
+    fn has_zones(&self) -> bool {
+        !self.zone_limit.is_empty()
+    }
+
     fn live_corners(&self, s: u32, out: &mut V<'_, u32>) -> Result<bool, AllocFailure> {
         out.clear();
         let mut c = item(self.head.as_slice(), at(s))?;
@@ -541,7 +552,7 @@ impl Work<'_, '_> {
             if c == NONE {
                 break;
             }
-            if item(self.alive.as_slice(), at(c / 3))? {
+            if self.alive(c / 3)? {
                 push(out, c)?;
             }
             c = item(self.next.as_slice(), at(c))?;
@@ -557,7 +568,7 @@ impl Work<'_, '_> {
                 break;
             }
             let t = c / 3;
-            if item(self.alive.as_slice(), at(t))? {
+            if self.alive(t)? {
                 let k = c % 3;
                 let tri = item(self.tri.as_slice(), at(t))?;
                 push(out, (item(&tri, at((k + 1) % 3))?, t, item(self.mark.as_slice(), at(t * 3 + k))?))?;
@@ -606,7 +617,7 @@ impl Work<'_, '_> {
 
     #[inline]
     fn edge_limit(&self, a: u32, b: u32) -> f64 {
-        if !self.has_zones {
+        if !self.has_zones() {
             return f64::INFINITY;
         }
         let limit = |v| self.zone_limit.as_slice().get(at(v)).copied().unwrap_or(0.0);
@@ -616,13 +627,13 @@ impl Work<'_, '_> {
     #[inline]
     fn edge_max(&self, a: u32, b: u32, values: &[f64], unzoned: f64) -> f64 {
         let value = |v| values.get(at(v)).copied().unwrap_or(f64::INFINITY);
-        if self.has_zones { value(a).max(value(b)) } else { unzoned }
+        if self.has_zones() { value(a).max(value(b)) } else { unzoned }
     }
 
     #[inline]
     fn edge_pinned(&self, a: u32, b: u32) -> bool {
         let pinned = |v| self.zone_pinned.as_slice().get(at(v)).copied().unwrap_or(true);
-        self.has_zones && (pinned(a) || pinned(b))
+        self.has_zones() && (pinned(a) || pinned(b))
     }
 }
 
@@ -800,8 +811,7 @@ pub fn decimate_planted<'a>(
             largest = largest.max(f64::from(x).abs());
         }
     }
-    let has_zones = !opts.zones.is_empty();
-    let (zone_limit, zone_min_cos_sq, zone_weight, zone_pinned) = if has_zones {
+    let (zone_limit, zone_min_cos_sq, zone_weight, zone_pinned) = if !opts.zones.is_empty() {
         let mut zl = filled(at(n), f64::INFINITY, s)?;
         let mut zc = filled(at(n), 0.0f64, s)?;
         let mut zw = filled(at(n), 1.0f64, s)?;
@@ -864,12 +874,10 @@ pub fn decimate_planted<'a>(
         next,
         prev,
         tri,
-        alive: filled(at(triangles), true, s)?,
         mark,
         parts: view.parts(),
         roles: view.roles(),
         live: triangles,
-        has_zones,
         zone_limit,
         zone_min_cos_sq,
         zone_weight,
@@ -1109,7 +1117,7 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
     let mut new_index = filled(at(n), NONE, s)?;
     let mut out: MeshVecs<'s> = MeshVecs::new(s);
     for t in 0..triangles {
-        if item(w.alive.as_slice(), at(t))? {
+        if w.alive(t)? {
             for &v in &item(w.tri.as_slice(), at(t))? {
                 *entry(new_index.as_mut_slice(), at(v))? = 0;
             }
@@ -1124,7 +1132,7 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
     }
     let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::new_in(s);
     for t in 0..triangles {
-        if item(w.alive.as_slice(), at(t))? {
+        if w.alive(t)? {
             let v = item(w.tri.as_slice(), at(t))?;
             let [a, b, c] = v;
             let mapped = [item(new_index.as_slice(), at(a))?, item(new_index.as_slice(), at(b))?, item(new_index.as_slice(), at(c))?];
@@ -1290,7 +1298,7 @@ fn evaluate_stars(
         return None;
     }
     let mut cost = if cost > 0.0 { cost } else { 0.0 };
-    if w.has_zones {
+    if w.has_zones() {
         let weight = w.edge_max(a, b, w.zone_weight.as_slice(), 1.0);
         if weight > 1.0 {
             // Bias critical/pinned edges behind equal-cost non-critical edges so flat faces
@@ -1494,7 +1502,7 @@ fn remap(
     if plant.has(DecimatePlant::MeasuresEverything) {
         // Planted: the map looks through every live triangle's pieces, not the region's slots.
         for slot in 0..len32(w.own.len()) {
-            if item(w.alive.as_slice(), at(slot))? {
+            if w.alive(slot)? {
                 let (first, count) = item(w.own.as_slice(), at(slot))?;
                 for pi in first..first + count {
                     corners += u64::from(item(w.pieces.as_slice(), at(pi))?.len);
@@ -2461,19 +2469,19 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
                     }
                 }
             }
-            *entry(w.alive.as_mut_slice(), at(t))? = false;
+            *entry(w.tri.as_mut_slice(), at(t))? = [NONE; 3];
             w.live -= 1;
         }
     }
     for &c in lists.ring_b.as_slice().iter() {
         let t = c / 3;
-        if item(w.alive.as_slice(), at(t))? {
+        if w.alive(t)? {
             *entry(entry(w.tri.as_mut_slice(), at(t))?, at(c % 3))? = keep;
         }
     }
     for &(n_gone, n_keep, third, m) in lists.fixes.as_slice().iter() {
         for o in [n_gone, n_keep] {
-            if o != NONE && item(w.alive.as_slice(), at(o))? {
+            if o != NONE && w.alive(o)? {
                 if let Some(c) = w.side(o, keep, third) {
                     *entry(w.mark.as_mut_slice(), at(c))? = m;
                 }
@@ -2483,7 +2491,7 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     // One ring of the survivors of both, in the exact order of `ring_b` then `ring_a`.
     let mut h = NONE;
     for &c in lists.ring_b.as_slice().iter().rev().chain(lists.ring_a.as_slice().iter().rev()) {
-        if item(w.alive.as_slice(), at(c / 3))? {
+        if w.alive(c / 3)? {
             *entry(w.next.as_mut_slice(), at(c))? = h;
             *entry(w.prev.as_mut_slice(), at(c))? = NONE;
             if h != NONE {
@@ -2496,7 +2504,7 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     *entry(w.head.as_mut_slice(), at(gone))? = NONE;
     *entry(w.pos.as_mut_slice(), at(keep))? = plan.p;
     *entry(w.quad.as_mut_slice(), at(keep))? = plan.q;
-    if w.has_zones {
+    if w.has_zones() {
         let (k, g) = (at(keep), at(gone));
         *entry(w.zone_limit.as_mut_slice(), k)? = item(w.zone_limit.as_slice(), k)?.min(item(w.zone_limit.as_slice(), g)?);
         *entry(w.zone_min_cos_sq.as_mut_slice(), k)? = item(w.zone_min_cos_sq.as_slice(), k)?.max(item(w.zone_min_cos_sq.as_slice(), g)?);

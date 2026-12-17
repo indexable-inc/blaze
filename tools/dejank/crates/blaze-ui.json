@@ -165,6 +165,16 @@
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-ui/src/workbench.rs"
       ]
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact sibling sorting and virtual row bindings and remove the layout paint stack.",
+      "mechanism": "Sort ChildOrder and sibling index pairs in a CompactVec and read entities from the original slice. Walk parent links and child ranges for preorder and derive the paint sequence from paint_order.len(). Reserve usize::MAX for unbound rows because indices are strictly below total_items.",
+      "files": [
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/virtual_list.rs"
+      ]
     }
   ],
   "open": [
@@ -196,6 +206,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production as casts. Public vector types and their direct builders retain blaze_own::Vec. PathBuilder.cur and done transfer into finish(), saved_paint and combined_paint transfer into LayoutEngine.paint_order, and tabs_of returns its output vector directly. No compilation or tests ran.",
     "H405 migrated UI, dock, layout, canvas, shaping, Slug and test vectors to cap::Vec with owner teardown or guards. PathBuilder finishes directly into Outline. Patch and binding pushes propagate allocation failures. Site callers use slices and explicit allocation. External blaze-shell uses only unchanged shader APIs. Guarded test contexts, counters and relation targets on unwind, copied glyphs before spawning, reused fallible event draining and removed is_some_and. Static review only.",
-    "H442 static audit only. The site uses the #4274 slice and allocation APIs. Shell shader interfaces and raw and typed resource slots are preserved."
+    "H442 static audit only. The site uses the #4274 slice and allocation APIs. Shell shader interfaces and raw and typed resource slots are preserved.",
+    "H531 Under the default 64-bit rustc layout (not(mblaze)), LayoutEngine<Alloc> 104 -> 72 bytes, replacing the 56-byte LayoutScratch with 24 bytes of inline allocator and ordering storage. Sibling keys 24 -> 8 bytes, pending DFS indices 8 -> 0 bytes each. RowStorage<Alloc> stays 80 bytes with bound items 16 -> 8 bytes each. Public APIs and GPU layouts unchanged. Static review only. No builds or tests ran."
   ]
 }

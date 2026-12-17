@@ -1332,16 +1332,18 @@ fn box_dot(lo: Vec3, hi: Vec3, u: Vec3) -> f64 {
 #[derive(Clone, Copy)]
 struct MinNode {
     lb: f64,
-    side: f64,
     b: Aabb3,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MinNode>() == 56);
 
 impl MinNode {
     /// Order by smallest `lb`, breaking ties by smallest `side` (depth-first straight to a flat
     /// bottom face so finding `z_min` takes `O(log(H / tol))` pops instead of scanning the face).
     #[inline]
     fn better_than(&self, other: &Self) -> bool {
-        self.lb < other.lb || (self.lb == other.lb && self.side < other.side)
+        self.lb < other.lb || (self.lb == other.lb && self.b.longest_side() < other.b.longest_side())
     }
 }
 
@@ -1407,7 +1409,7 @@ fn min_along(
     scratch: Alloc<'_>,
 ) -> Result<MinExtent, ModelError> {
     let mut heap: VecGuard<'_, MinNode> = VecGuard::new(scratch);
-    min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), side: root.longest_side(), b: root })?;
+    min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), b: root })?;
     let mut ub = f64::INFINITY;
     while let Some(node) = min_heap_pop(&mut heap)? {
         if ub.is_finite() && ub - node.lb <= tol {
@@ -1433,7 +1435,8 @@ fn min_along(
                 return Ok(MinExtent::Found(node.lb));
             }
         }
-        if (ub.is_finite() && node.side <= tol * 0.25) || node.side <= 1e-9 {
+        let side = node.b.longest_side();
+        if (ub.is_finite() && side <= tol * 0.25) || side <= 1e-9 {
             continue;
         }
         for k in split(&node.b)?.as_slice() {
@@ -1445,7 +1448,7 @@ fn min_along(
             if iv.lo() > 0.0 {
                 continue;
             }
-            min_heap_push(&mut heap, MinNode { lb: klb, side: k.longest_side(), b: *k })?;
+            min_heap_push(&mut heap, MinNode { lb: klb, b: *k })?;
         }
     }
     if ub.is_finite() { Ok(MinExtent::Found(ub)) } else { Ok(MinExtent::Empty) }

@@ -387,7 +387,7 @@ fn sysroot_provider(
     c: &UnitCrate<'_>,
     side: Side,
     cfg: &[(&str, Option<&str>)],
-) -> Option<(usize, CrateItemKey)> {
+) -> Option<usize> {
     if side != Side::Target || unit.kind != UnitKind::Lib || unit.build_script.is_some()
         || !FOUNDATIONAL_PROVIDERS.contains(&(unit.name.as_str(), c.name))
     {
@@ -402,7 +402,7 @@ fn sysroot_provider(
     {
         return None;
     }
-    Some((at, row.key))
+    Some(at)
 }
 
 #[derive(Clone, Copy)]
@@ -410,6 +410,9 @@ enum Placed {
     Toolchain(u32),
     Pending(u32),
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Option<Placed>>() == 8);
 
 /// Keyed crate order produced from `listed`, shared by [`world`] and [`world_from_list`].
 struct Keyed<'w> {
@@ -442,18 +445,15 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
 
     let mut opened_by_unit = BTreeMap::new_in(alloc);
     for (at, row) in tc.iter().enumerate() {
-        opened_by_unit.insert(row.unit, (at, row.key));
+        opened_by_unit.insert(row.unit, at);
     }
     let mut crate_of: GuardedVec<'w, Option<Placed>> = GuardedVec::with_capacity(n);
-    let mut key_of: GuardedVec<'w, Option<CrateItemKey>> = GuardedVec::with_capacity(n);
     for c in list.crates.iter().take(first) {
         let not_opened = WorldError::ToolchainCrateNotOpened { krate: c.name };
         let ListOrigin::Toolchain { unit, .. } = c.origin else { return Err(not_opened) };
-        let &(at, key) = opened_by_unit.get(&unit).ok_or(not_opened)?;
+        let &at = opened_by_unit.get(&unit).ok_or(not_opened)?;
         crate_of.push(Some(Placed::Toolchain(world_index(at, "toolchain")?)));
-        key_of.push(Some(key));
     }
-    key_of.resize(n, None);
 
     let mut waiting: GuardedVec<'w, u32> = GuardedVec::with_capacity(n);
     let mut dependents: GuardedVec<'w, GuardedVec<'w, u32>> = GuardedVec::with_capacity(n);
@@ -494,7 +494,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         let side = if list.macro_side(at) { Side::Macro } else { Side::Target };
         let missing = || missing_unit(c.name, "pending crate", side == Side::Macro);
         // Both placements release the same edges. No dependent can pop until
-        // this iteration publishes its key and placement or returns an error.
+        // this iteration publishes its placement or returns an error.
         keyed += 1;
         for &d in dependents.get(at).ok_or_else(missing)?.iter() {
             let remaining = waiting.get_mut(index(d)).ok_or_else(missing)?;
@@ -505,8 +505,14 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         }
         deps.clear();
         for &(name, d) in c.deps.iter() {
-            let dep = key_of.get(d).copied().ok_or_else(|| missing_unit(c.name, "dependency", side == Side::Macro))?;
-            deps.push((name, dep.ok_or(WorldError::Cycle { krate: c.name })?));
+            // The placement identifies the canonical key, including shared providers.
+            let absent = || missing_unit(c.name, "dependency", side == Side::Macro);
+            let dep = crate_of.get(d).copied().ok_or_else(absent)?;
+            let key = match dep.ok_or(WorldError::Cycle { krate: c.name })? {
+                Placed::Toolchain(i) => tc.get(index(i)).ok_or_else(absent)?.key,
+                Placed::Pending(i) => pending.get(index(i)).ok_or_else(absent)?.key,
+            };
+            deps.push((name, key));
         }
         deps.sort_unstable_by_key(|(name, key)| (*name, key.0.0));
         deps.dedup();
@@ -555,8 +561,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                 };
                 let is_member = matches!(member, Some((true, _)));
                 if !is_member {
-                    if let Some((provider, key)) = sysroot_provider(tc, unit, c, side, cfg) {
-                        *key_of.get_mut(at).ok_or_else(missing)? = Some(key);
+                    if let Some(provider) = sysroot_provider(tc, unit, c, side, cfg) {
                         *crate_of.get_mut(at).ok_or_else(missing)? = Some(Placed::Toolchain(world_index(provider, "toolchain")?));
                         continue;
                     }
@@ -589,7 +594,6 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
             }
             ListOrigin::Toolchain { .. } => (side_toolchain_key(c, cfg, &deps, &mut key_bytes)?, Script::None),
         };
-        *key_of.get_mut(at).ok_or_else(missing)? = Some(key);
         let placed = match by_key.get(&key.0.0) {
             Some(&p) => {
                 let first = pending.get_mut(index(p)).ok_or_else(missing)?;
@@ -609,7 +613,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         *crate_of.get_mut(at).ok_or_else(missing)? = Some(Placed::Pending(placed));
     }
     if keyed != n - first {
-        let (stuck, _) = list.crates.iter().zip(key_of.iter()).skip(first).find(|(_, key)| key.is_none())
+        let (stuck, _) = list.crates.iter().zip(crate_of.iter()).skip(first).find(|(_, place)| place.is_none())
             .ok_or_else(|| missing_unit("crate list", "unkeyed crate", false))?;
         return Err(WorldError::Cycle { krate: stuck.name });
     }

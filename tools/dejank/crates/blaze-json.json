@@ -5,6 +5,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Shrink the JSON pull reader by 24 bytes on 64-bit targets.",
+      "mechanism": "Retain only the depth and number limits after construction. Reuse the cursor for the terminal error offset and infer top-level completion from AfterValue with an empty stack. Pin both layouts and cover a terminal error at whitespace inside a literal.",
+      "files": [
+        "crates/blaze-json/src/read.rs",
+        "crates/blaze-json/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3925,
       "lane": "H43",
       "severity": "P1",
@@ -106,6 +116,7 @@
     "notes": "Compact, self-contained #![no_std] JSON codec; Wave-2 hardening complete in H43 (#3925) and cross-crate seam verified clean in H92 (#3947)."
   },
   "conclusions": [
+    "H531 static audit on 64-bit targets: State goes from 40 to 32 bytes and Reader with blaze_own::Alloc from 264 to 240. The constructor checks the byte limit and read_in handles duplicate keys. Public signatures and JSON encoding are unchanged. No builds or tests ran.",
     "Parser terminality, bounded numeric scanning, typed float conversion, Base64 alphabet escaping, and overflow-safe pretty indentation are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92).",
     "Wave-3 H188 audit tightened JSON pre-allocation and exhaustiveness and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",

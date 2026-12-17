@@ -60,6 +60,9 @@ pub struct SurfacePbr {
     pub ior: f64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SurfacePbr>() == 144);
+
 impl SurfacePbr {
     pub const DEFAULT: SurfacePbr = SurfacePbr {
         base_colour: [0.5, 0.5, 0.5],

@@ -242,6 +242,19 @@
         "crates/blaze-cad/src/tests.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact silhouette adjacency, fidelity witnesses, branch-and-bound heaps and checkpoint spans.",
+      "mechanism": "Index only valid normals with dense u32 offsets. Borrow feature targets and keep one winning point with the existing maxima. Derive side length from bounds and store a second box only for dual-octree searches. Derive checkpoint starts from the preceding pool ends.",
+      "files": [
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
     }
   ],
   "open": [
@@ -298,6 +311,7 @@
     "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
     "H364 reviewed allocation failures, conversions and test macro replacements. Static review only. No builds or tests ran.",
     "H399 found no blocking outside calls. blaze-std/src/cad.rs only re-exports items. Preserved the example call patterns for hull, cost, cabin, mirror, pbr_hero and power_cell in crates/blaze-cad/examples. FiniteF32, FiniteF64 and IntNarrowExt adoption awaits blaze-std dependency wiring and resolution of the optional CAD facade dependency cycle. Static source and caller inspection plus jq validation only. No local builds, checks or tests.",
-    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change.",
+    "H531 Default 64-bit rustc layout (not(mblaze)), in bytes. HalfEdge 32 -> 28, normal slot 32 -> 24 with degenerate faces omitted, FeatureAcc 320 -> 104, MinNode 64 -> 56, single-box MinEntry 104 -> 56 (dual stays 104), CheckpointSpan 20 -> 12. Private scratch and transaction records only. Static review only. No builds or tests ran."
   ]
 }

@@ -86,13 +86,17 @@ fn with_axis(v: Vec3, axis: usize, val: f64) -> Vec3 {
 }
 
 #[derive(Clone, Copy)]
-struct MinEntry {
+struct MinEntry<T> {
     key: f64,
-    a: Aabb3,
-    b: Aabb3,
+    cell: T,
 }
 
-fn min_heap_push(h: &mut VecGuard<'_, MinEntry>, entry: MinEntry) -> Result<(), ModelError> {
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MinEntry<Aabb3>>() == 56);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MinEntry<(Aabb3, Aabb3)>>() == 104);
+
+fn min_heap_push<T>(h: &mut VecGuard<'_, MinEntry<T>>, entry: MinEntry<T>) -> Result<(), ModelError> {
     if entry.key.is_nan() {
         return Err(InspectError::Argument {
             arg: "branch-and-bound key", value: entry.key, accepted: "an ordered bound",
@@ -113,7 +117,7 @@ fn min_heap_push(h: &mut VecGuard<'_, MinEntry>, entry: MinEntry) -> Result<(), 
     Ok(())
 }
 
-fn min_heap_pop(h: &mut VecGuard<'_, MinEntry>) -> Option<MinEntry> {
+fn min_heap_pop<T>(h: &mut VecGuard<'_, MinEntry<T>>) -> Option<MinEntry<T>> {
     let n = h.as_slice().len();
     if n == 0 {
         return None;
@@ -162,11 +166,11 @@ fn exact_axis_extent(
     sc: &mut Scratch<'_>,
 ) -> Result<Option<f64>, ModelError> {
     let alloc = sc.alloc();
-    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
+    let mut heap = VecGuard::new(alloc);
     let key_of = |b: &Aabb3| -> f64 {
         if find_max { -axis_val(b.hi, axis) } else { axis_val(b.lo, axis) }
     };
-    min_heap_push(&mut heap, MinEntry { key: key_of(root), a: *root, b: Aabb3::EMPTY })?;
+    min_heap_push(&mut heap, MinEntry { key: key_of(root), cell: *root })?;
 
     let mut best = if find_max { f64::NEG_INFINITY } else { f64::INFINITY };
     let mut found_any = false;
@@ -186,8 +190,8 @@ fn exact_axis_extent(
         }
 
         // Probe the centre and the extreme face centre (axis-aligned primitives converge in 1 step).
-        let c = cur.a.center();
-        let face_coord = if find_max { axis_val(cur.a.hi, axis) } else { axis_val(cur.a.lo, axis) };
+        let c = cur.cell.center();
+        let face_coord = if find_max { axis_val(cur.cell.hi, axis) } else { axis_val(cur.cell.lo, axis) };
         let face_pt = with_axis(c, axis, face_coord);
         for probe in [face_pt, c] {
             if eval_point(tape, probe, sc)? <= 1e-12 {
@@ -205,7 +209,7 @@ fn exact_axis_extent(
             }
         }
 
-        for q in octants(&cur.a) {
+        for q in octants(&cur.cell) {
             let q_ext = if find_max { axis_val(q.hi, axis) } else { axis_val(q.lo, axis) };
             if found_any {
                 let can_improve = if find_max { q_ext > best + tol } else { q_ext < best - tol };
@@ -215,7 +219,7 @@ fn exact_axis_extent(
             }
             let (iv, _) = eval_box_with(tape, &q, sc, NoPlant)?;
             if iv.lo() <= 0.0 {
-                min_heap_push(&mut heap, MinEntry { key: key_of(&q), a: q, b: Aabb3::EMPTY })?;
+                min_heap_push(&mut heap, MinEntry { key: key_of(&q), cell: q })?;
             }
         }
     }
@@ -461,27 +465,27 @@ fn find_interior_overlap(
         return Ok(None);
     }
     let alloc = sc.alloc();
-    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
+    let mut heap = VecGuard::new(alloc);
     let (ia, _) = eval_box_with(ta, overlap, sc, NoPlant)?;
     let (ib, _) = eval_box_with(tb, overlap, sc, NoPlant)?;
     let lb0 = ia.lo().max(ib.lo());
     if lb0 >= -tol_m {
         return Ok(None);
     }
-    min_heap_push(&mut heap, MinEntry { key: lb0, a: *overlap, b: Aabb3::EMPTY })?;
+    min_heap_push(&mut heap, MinEntry { key: lb0, cell: *overlap })?;
 
     while let Some(cur) = min_heap_pop(&mut heap) {
         if cur.key >= -tol_m {
             return Ok(None);
         }
         budget.spend_box("contact overlap")?;
-        let c = cur.a.center();
+        let c = cur.cell.center();
         let va = eval_point(ta, c, sc)?;
         let vb = eval_point(tb, c, sc)?;
         if va < -tol_m && vb < -tol_m {
             return Ok(Some(c));
         }
-        for q in octants(&cur.a) {
+        for q in octants(&cur.cell) {
             let (qa, _) = eval_box_with(ta, &q, sc, NoPlant)?;
             if qa.lo() >= -tol_m {
                 continue;
@@ -489,7 +493,7 @@ fn find_interior_overlap(
             let (qb, _) = eval_box_with(tb, &q, sc, NoPlant)?;
             let qlb = qa.lo().max(qb.lo());
             if qlb < -tol_m {
-                min_heap_push(&mut heap, MinEntry { key: qlb, a: q, b: Aabb3::EMPTY })?;
+                min_heap_push(&mut heap, MinEntry { key: qlb, cell: q })?;
             }
         }
     }
@@ -508,9 +512,9 @@ fn closest_points_between(
     sc: &mut Scratch<'_>,
 ) -> Result<(f64, Vec3, Vec3), ModelError> {
     let alloc = sc.alloc();
-    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
+    let mut heap = VecGuard::new(alloc);
     let lb0 = ba0.gap(bb0);
-    min_heap_push(&mut heap, MinEntry { key: lb0, a: *ba0, b: *bb0 })?;
+    min_heap_push(&mut heap, MinEntry { key: lb0, cell: (*ba0, *bb0) })?;
 
     let mut best_d = f64::INFINITY;
     let mut best_a = ba0.center();
@@ -536,16 +540,17 @@ fn closest_points_between(
 
         // Test closest points of the two boxes (exact in 1 step for touching/axis-aligned boxes!)
         // and surface-projected witnesses.
-        let ca = clamp_point_to_box(cur.b.center(), &cur.a);
-        let cb = clamp_point_to_box(ca, &cur.b);
+        let (left, right) = cur.cell;
+        let ca = clamp_point_to_box(right.center(), &left);
+        let cb = clamp_point_to_box(ca, &right);
         try_witness(ca, cb, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
         let pa = project_to_surface(ta, ca, sc)?;
-        let pb = project_to_surface(tb, clamp_point_to_box(pa, &cur.b), sc)?;
+        let pb = project_to_surface(tb, clamp_point_to_box(pa, &right), sc)?;
         try_witness(pa, pb, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
-        let pa2 = cur.a.center();
-        let pb2 = cur.b.center();
+        let pa2 = left.center();
+        let pb2 = right.center();
         try_witness(pa2, pb2, &mut best_d, &mut best_a, &mut best_b, sc)?;
 
         if best_d.is_finite() && best_d - cur.key <= tol_m {
@@ -553,8 +558,8 @@ fn closest_points_between(
         }
 
         // Split the larger of the two boxes along all 3 axes.
-        let split_a = cur.a.longest_side() >= cur.b.longest_side();
-        let parent = if split_a { cur.a } else { cur.b };
+        let split_a = left.longest_side() >= right.longest_side();
+        let parent = if split_a { left } else { right };
         for child in octants(&parent) {
             let (iv, _) = if split_a {
                 eval_box_with(ta, &child, sc, NoPlant)?
@@ -564,10 +569,10 @@ fn closest_points_between(
             if iv.lo() > 0.0 {
                 continue;
             }
-            let (a, b) = if split_a { (child, cur.b) } else { (cur.a, child) };
+            let (a, b) = if split_a { (child, right) } else { (left, child) };
             let key = a.gap(&b);
             if !best_d.is_finite() || key + tol_m < best_d {
-                min_heap_push(&mut heap, MinEntry { key, a, b })?;
+                min_heap_push(&mut heap, MinEntry { key, cell: (a, b) })?;
             }
         }
     }

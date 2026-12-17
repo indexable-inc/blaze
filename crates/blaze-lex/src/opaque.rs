@@ -1,11 +1,6 @@
-//! Shared by the body skipper and parser. Each supplies its own exact Rust
-//! cursor for expression tokens, so neither lexer needs to depend on the other.
+//! The body skipper supplies its exact Rust cursor for expression tokens.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Kind {
-    Interpolated,
-    Regex,
-}
+use core::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
@@ -17,10 +12,12 @@ pub(crate) enum Error {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Literal {
-    pub(crate) kind: Kind,
     pub(crate) len: usize,
     pub(crate) error: Option<Error>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Literal>() == 16);
 
 fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     if !bytes.starts_with(b"re") {
@@ -41,10 +38,10 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     while let Some(offset) = bytes.get(at..)?.iter().position(|&b| b == b'"') {
         at += offset + 1;
         if bytes.get(at..)?.starts_with(hashes) {
-            return Some(Literal { kind: Kind::Regex, len: at + hashes.len(), error });
+            return Some(Literal { len: at + hashes.len(), error });
         }
     }
-    Some(Literal { kind: Kind::Regex, len: bytes.len(), error: error.or(Some(Error::Unterminated)) })
+    Some(Literal { len: bytes.len(), error: error.or(Some(Error::Unterminated)) })
 }
 
 // One frame per f-string. Ordinary brace nesting only increments a counter
@@ -52,8 +49,11 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
 #[derive(Clone, Copy)]
 enum Frame {
     Text,
-    Expression(usize),
+    Expression(NonZeroUsize),
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame>() == 8);
 
 const MAX_STRINGS: usize = 128;
 
@@ -66,7 +66,6 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
         return if regex { regex_literal(bytes) } else { None };
     }
     let incomplete = |error| Some(Literal {
-        kind: Kind::Interpolated,
         len: bytes.len(),
         error: Some(error),
     });
@@ -93,24 +92,27 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
                 b'"' => {
                     at += 1;
                     if top == 0 {
-                        return Some(Literal { kind: Kind::Interpolated, len: at, error });
+                        return Some(Literal { len: at, error });
                     }
                     top -= 1;
                 }
                 b'{' | b'}' if bytes.get(at + 1) == Some(&byte) => at += 2,
                 b'{' => {
-                    *frame = Frame::Expression(1);
+                    *frame = Frame::Expression(NonZeroUsize::MIN);
                     at += 1;
                 }
                 _ => at += 1,
             },
             Frame::Expression(depth) => match byte {
                 b'{' => {
-                    *frame = Frame::Expression(depth + 1);
+                    let Some(next) = depth.checked_add(1) else {
+                        return incomplete(Error::DepthLimit);
+                    };
+                    *frame = Frame::Expression(next);
                     at += 1;
                 }
                 b'}' => {
-                    *frame = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
+                    *frame = NonZeroUsize::new(depth.get() - 1).map_or(Frame::Text, Frame::Expression);
                     at += 1;
                 }
                 // Match outer token recovery. The parser splits k#ident even

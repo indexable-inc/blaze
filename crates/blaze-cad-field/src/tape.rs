@@ -271,13 +271,17 @@ pub(crate) struct Table {
 pub(crate) const GRID_BLOCK: usize = 4;
 pub(crate) const GRID_SUPER: usize = GRID_BLOCK * GRID_BLOCK;
 
-/// Coarse min-max summary metadata for one [`Table`] (zeros for `Path2`).
+/// Both summary levels are contiguous, with shapes determined by the validated grid.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GridSummary {
-    pub b1_start: u32,
-    pub b1_dims: [u32; 3],
-    pub b2_start: u32,
-    pub b2_dims: [u32; 3],
+    pub start: u32,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<GridSummary>() == 4);
+
+pub(crate) fn blocks_per_axis(size: usize) -> usize {
+    size / GRID_BLOCK + usize::from(size % GRID_BLOCK != 0)
 }
 
 /// One register instruction (16 bytes): the SSA instruction with registers for indices.
@@ -837,15 +841,14 @@ fn finish<'a>(
     let mut grid_summaries = crate::work_vec::<GridSummary>(tables.len()).map_err(FinishError::Alloc)?;
     for (at, tb) in tables.iter().enumerate() {
         if tb.kind != TableKind::Grid3 {
-            grid_summaries.try_push(GridSummary { b1_start: 0, b1_dims: [0; 3], b2_start: 0, b2_dims: [0; 3] }).map_err(|err| FinishError::Alloc(err.why))?;
+            grid_summaries.try_push(GridSummary { start: 0 }).map_err(|err| FinishError::Alloc(err.why))?;
             continue;
         }
         let bad = FinishError::Grid(wide(at));
         let gn = crate::eval::grid_dims(&tb.head, idx(tb.len)).ok_or(bad)?;
         let vals = data.get(idx(tb.start)..).and_then(|tail| tail.get(..idx(tb.len))).ok_or(bad)?;
-        let blocks = |size: usize| size / GRID_BLOCK + usize::from(size % GRID_BLOCK != 0);
         let [nx, ny, nz] = gn;
-        let b1 = gn.map(blocks);
+        let b1 = gn.map(blocks_per_axis);
         let [bx, by, bz] = b1;
         // Each dimension is >= 2 and ceil(n/4) <= n/2, so each
         // summary level uses at most 1/8 of its disjoint u32-sized rows.
@@ -869,7 +872,7 @@ fn finish<'a>(
                 }
             }
         }
-        let [sx, sy, sz] = b1.map(blocks);
+        let [sx, sy, sz] = b1.map(blocks_per_axis);
         let b2_start = grid_blocks.len();
         let b2_len = sx * sy * sz;
         grid_blocks.try_reserve(b2_len).map_err(FinishError::Alloc)?;
@@ -890,16 +893,8 @@ fn finish<'a>(
                 }
             }
         }
-        let count = |n: usize| match u32::try_from(n) {
-            Ok(count) => Ok(count),
-            Err(_) => Err(bad),
-        };
-        grid_summaries.try_push(GridSummary {
-            b1_start: count(b1_start)?,
-            b1_dims: [count(bx)?, count(by)?, count(bz)?],
-            b2_start: count(b2_start)?,
-            b2_dims: [count(sx)?, count(sy)?, count(sz)?],
-        }).map_err(|err| FinishError::Alloc(err.why))?;
+        let start = u32::try_from(b1_start).map_err(|_| bad)?;
+        grid_summaries.try_push(GridSummary { start }).map_err(|err| FinishError::Alloc(err.why))?;
     }
     let Parts { instrs, pool, tables, data, root } = LinearGuard::dismiss(parts);
     let release: for<'b> fn(TapeBuffers<'b>) = |buffers| {

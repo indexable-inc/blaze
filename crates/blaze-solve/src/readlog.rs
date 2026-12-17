@@ -17,7 +17,7 @@
 //! evaluation alone (rule 25); a writer that wants another order sorts once where it writes.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, DropWith};
 
 use crate::guarded::{Guarded, guard};
@@ -32,14 +32,18 @@ pub struct SegLog<'a> {
     columns: Guarded<'a, SegmentColumns>,
 }
 
+/// `SegLog::push` checks both the id and the log position with `error::row`.
 #[blaze::linear]
 struct SegmentColumns {
-    log: CapVec<u32>,
+    log: CompactVec<u32>,
     /// Per position: the previous live position of its id, or `NONE`.
-    prev: CapVec<u32>,
+    prev: CompactVec<u32>,
     /// Per id: its latest live position, or `NONE`.
-    last: CapVec<u32>,
+    last: CompactVec<u32>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SegmentColumns>() == 48);
 
 impl<'a> DropWith<Alloc<'a>> for SegmentColumns {
     #[blaze::consumes]
@@ -52,7 +56,7 @@ impl<'a> DropWith<Alloc<'a>> for SegmentColumns {
 
 impl<'a> SegLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> SegLog<'a> {
-        let columns = SegmentColumns { log: CapVec::new(), prev: CapVec::new(), last: CapVec::new() };
+        let columns = SegmentColumns { log: CompactVec::new(), prev: CompactVec::new(), last: CompactVec::new() };
         SegLog { columns: guard(columns, alloc) }
     }
 

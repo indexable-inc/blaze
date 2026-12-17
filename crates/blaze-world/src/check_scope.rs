@@ -526,14 +526,26 @@ struct DependencyClosure<'a> {
     ends: ScopeVec<'a, usize>,
     components: ScopeVec<'a, usize>,
     bits: ScopeVec<'a, (usize, u64)>,
-    rows: ScopeVec<'a, (usize, usize)>,
+    // Components are emitted in reverse order, sharing each boundary.
+    row_bounds: ScopeVec<'a, usize>,
     #[cfg(test)]
     order: ScopeVec<'a, usize>,
 }
 
+// Each ScopeVec holds a Vec, its Alloc and a release function pointer.
+#[cfg(all(target_pointer_width = "64", not(mblaze), not(test)))]
+const _: () = assert!(core::mem::size_of::<DependencyClosure<'static>>() == 200);
+#[cfg(all(target_pointer_width = "64", not(mblaze), test))]
+const _: () = assert!(core::mem::size_of::<DependencyClosure<'static>>() == 240);
+
 fn segment<'s, T>(items: &'s [T], ends: &[usize], at: usize) -> Option<&'s [T]> {
     let [start, end, ..] = ends.get(at..)? else { return None };
     items.get(*start..*end)
+}
+
+fn component_words<'s>(bits: &'s [(usize, u64)], bounds: &[usize], component: usize) -> Option<&'s [(usize, u64)]> {
+    let [end, start, ..] = bounds.get(component..)? else { return None };
+    bits.get(*start..*end)
 }
 
 impl<'a> DependencyClosure<'a> {
@@ -628,12 +640,18 @@ impl<'a> DependencyClosure<'a> {
         }
         let components_count = component_ends.as_slice().len() - 1;
         let mut bits = ScopeVec::try_with_capacity(0)?;
-        let mut rows = filled(components_count, (0usize, 0usize))?;
+        // Reuse the crate-count + 1 allocation, including spare slots for cycles,
+        // until WorkspaceScopes finishes consuming this temporary closure.
+        let mut row_bounds = component_ends;
         let mut row = WordSet::new(count)?;
         #[cfg(test)]
         let mut order = ScopeVec::try_with_capacity(count)?;
         for component in (0..components_count).rev() {
-            let Some(group) = segment(members.as_slice(), component_ends.as_slice(), component) else { return Ok(Err(component)) };
+            let Some(group) = segment(members.as_slice(), row_bounds.as_slice(), component) else { return Ok(Err(component)) };
+            // This member boundary is now dead. It becomes the end of the previous
+            // output row and the start of this one before any dependency is read.
+            let Some(bound) = row_bounds.values_mut().get_mut(component + 1) else { return Ok(Err(component)) };
+            *bound = bits.as_slice().len();
             if row.clear().is_none() {
                 return Ok(Err(component));
             }
@@ -650,23 +668,21 @@ impl<'a> DependencyClosure<'a> {
                 for &dep in deps {
                     let Some(&other) = components.as_slice().get(dep) else { return Ok(Err(dep)) };
                     if component != other {
-                        let Some(&(start, end)) = rows.as_slice().get(other) else { return Ok(Err(dep)) };
-                        let Some(words) = bits.as_slice().get(start..end) else { return Ok(Err(dep)) };
+                        let Some(words) = component_words(bits.as_slice(), row_bounds.as_slice(), other) else { return Ok(Err(dep)) };
                         if row.union(words).is_none() {
                             return Ok(Err(dep));
                         }
                     }
                 }
             }
-            let start = bits.as_slice().len();
             for &word in row.touched.as_slice().iter() {
                 let Some(&value) = row.bits.as_slice().get(word) else { return Ok(Err(component)) };
                 bits.values_mut().try_push((word, value)).map_err(|refused| refused.why)?;
             }
-            let Some(span) = rows.values_mut().get_mut(component) else { return Ok(Err(component)) };
-            *span = (start, bits.as_slice().len());
         }
-        Ok(Ok(Self { edges, ends, components, bits, rows, #[cfg(test)] order }))
+        let Some(end) = row_bounds.values_mut().get_mut(0) else { return Ok(Err(0)) };
+        *end = bits.as_slice().len();
+        Ok(Ok(Self { edges, ends, components, bits, row_bounds, #[cfg(test)] order }))
     }
 
     fn reach_owner<'n, G: CrateGraph<'n>>(&self, graph: &G, owner: usize, reached: &mut WordSet<'_>) -> Result<Side, ScopeError<'n>> using alloc: Alloc<'_> {
@@ -687,8 +703,7 @@ impl<'a> DependencyClosure<'a> {
 
     fn extend(&self, at: usize, reached: &mut WordSet<'_>) -> Option<bool> using alloc: Alloc<'_> {
         let component = *self.components.as_slice().get(at)?;
-        let &(start, end) = self.rows.as_slice().get(component)?;
-        reached.union(self.bits.as_slice().get(start..end)?)
+        reached.union(component_words(self.bits.as_slice(), self.row_bounds.as_slice(), component)?)
     }
 }
 
@@ -754,6 +769,9 @@ mod tests {
         };
         // 255 singleton components plus one cycle spanning three words.
         assert_eq!(closure.bits.as_slice().len(), 258);
+        assert_eq!(closure.row_bounds.as_slice().len(), 257);
+        assert_eq!(closure.row_bounds.as_slice().first(), Some(&258));
+        assert_eq!(closure.row_bounds.as_slice().last(), Some(&0));
         let Ok(workspace) = WorkspaceScopes::new(&graph, alloc) else { panic!("workspace") };
         let Ok(root) = workspace.get(0, false) else { panic!("scope") };
         assert!(root.crates().eq([0, 64, 128, 256]));

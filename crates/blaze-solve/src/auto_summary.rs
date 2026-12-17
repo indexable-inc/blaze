@@ -28,7 +28,7 @@
 //! it, and polymorphic recursion overflows where it did.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::cap::Vec;
+use blaze_own::cap::{CompactVec, SmallVec, Vec};
 use blaze_own::{Alloc, DropWith};
 
 use crate::guarded::{Guarded, guard};
@@ -43,13 +43,17 @@ use crate::tys::Tys;
 /// opaque (rule 18).
 pub const MAX_NEST: usize = 32;
 
-/// One summary's ranges into the pools.
-#[derive(Clone, Copy, Debug)]
+/// Exclusive ends in the append-only pools. Each summary starts at the previous
+/// row's ends, with zero for the first row.
+#[derive(Clone, Copy, Debug, Default)]
 struct Row {
-    params: (u32, u32),
-    opaque: (u32, u32),
-    reads: (u32, u32),
+    params: u32,
+    opaque: u32,
+    reads: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Row>() == 12);
 
 /// The summaries of one solver.
 pub struct Summaries<'a> {
@@ -59,13 +63,16 @@ pub struct Summaries<'a> {
 
 #[blaze::linear]
 struct SummaryColumns {
-    rows: Vec<Row>,
-    params: Vec<u32>,
-    opaque: Vec<u32>,
-    reads: Vec<u32>,
-    /// The ADTs being summarized, outermost first.
-    stack: Vec<Def>,
+    rows: CompactVec<Row>,
+    params: CompactVec<u32>,
+    opaque: CompactVec<u32>,
+    reads: CompactVec<u32>,
+    /// The ADTs being summarized, outermost first, bounded by MAX_NEST.
+    stack: SmallVec<Def>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SummaryColumns>() == 80);
 
 impl<'a> DropWith<Alloc<'a>> for SummaryColumns {
     #[blaze::consumes]
@@ -90,23 +97,24 @@ impl<'a> Summaries<'a> {
         Summaries {
             by: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             columns: guard(SummaryColumns {
-                rows: Vec::new(),
-                params: Vec::new(),
-                opaque: Vec::new(),
-                reads: Vec::new(),
-                stack: Vec::new(),
+                rows: CompactVec::new(),
+                params: CompactVec::new(),
+                opaque: CompactVec::new(),
+                reads: CompactVec::new(),
+                stack: SmallVec::new(),
             }, alloc),
         }
     }
 
     pub fn get(&self, row: u32) -> Option<Summary<'_>> {
-        let r = self.columns.0.rows.get(crate::index(row))?;
-        // Both components are bounded by error::row (less than u32::MAX / 2).
-        let range = |(a, l): (u32, u32)| crate::index(a)..crate::index(a + l);
+        let columns = &self.columns.0;
+        let i = crate::index(row);
+        let end = columns.rows.get(i)?;
+        let start = columns.rows.get(..i)?.last().copied().unwrap_or_default();
         Some(Summary {
-            params: self.columns.0.params.get(range(r.params))?,
-            opaque: self.columns.0.opaque.get(range(r.opaque))?,
-            reads: self.columns.0.reads.get(range(r.reads))?,
+            params: columns.params.get(crate::index(start.params)..crate::index(end.params))?,
+            opaque: columns.opaque.get(crate::index(start.opaque)..crate::index(end.opaque))?,
+            reads: columns.reads.get(crate::index(start.reads)..crate::index(end.reads))?,
         })
     }
 }
@@ -137,17 +145,20 @@ pub fn summary<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def, trait_: Def)
         params.0.sort_unstable();
         params.0.dedup();
         let a = &mut cx.scratch.auto;
-        let p = (crate::error::row(a.columns.0.params.len())?, crate::error::row(params.0.len())?);
-        let o = (crate::error::row(a.columns.0.opaque.len())?, crate::error::row(opaque.0.len())?);
         let ids = cx.reads.seg.from(crate::index(sub));
-        let rd = (crate::error::row(a.columns.0.reads.len())?, crate::error::row(ids.len())?);
+        // Each addend is below u32::MAX / 2, even when the end exceeds that bound.
+        let ends = Row {
+            params: crate::error::row(a.columns.0.params.len())? + crate::error::row(params.0.len())?,
+            opaque: crate::error::row(a.columns.0.opaque.len())? + crate::error::row(opaque.0.len())?,
+            reads: crate::error::row(a.columns.0.reads.len())? + crate::error::row(ids.len())?,
+        };
         let row = crate::error::row(a.columns.0.rows.len())?;
         with alloc = a.columns.1 {
             let columns = &mut a.columns.0;
             columns.params.extend_from_slice(&params.0);
             columns.opaque.extend_from_slice(&opaque.0);
             columns.reads.extend_from_slice(ids);
-            columns.rows.push(Row { params: p, opaque: o, reads: rd });
+            columns.rows.push(ends);
         };
         a.by.insert((d, trait_), row);
         cx.scratch.stats.auto_summaries += 1;
@@ -191,11 +202,16 @@ enum Visit {
     Exit(Ty),
 }
 
+/// Field indices come from error::row, leaving the high bit free for completion.
 #[derive(Clone, Copy)]
-enum State {
-    Active(u32),
-    Done(u32),
+struct State(u32);
+
+impl State {
+    const DONE: u32 = 1 << 31;
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<State>() == 4);
 
 struct FieldWalk<'a> {
     stack: Guarded<'a, Vec<Visit>>,
@@ -224,13 +240,13 @@ impl<'a> FieldWalk<'a> {
         while let Some(visit) = self.stack.0.pop() {
             match visit {
                 Visit::Exit(t) => {
-                    self.seen.insert(t, State::Done(self.field));
+                    self.seen.insert(t, State(self.field | State::DONE));
                 }
                 Visit::Enter(t) => match self.seen.get(&t).copied() {
-                    Some(State::Active(j)) if j == self.field => return Err(crate::builtin::malformed()),
-                    Some(State::Done(j)) if j == self.field => {}
-                    Some(State::Active(_) | State::Done(_)) | None => {
-                        self.seen.insert(t, State::Active(self.field));
+                    Some(State(j)) if j == self.field => return Err(crate::builtin::malformed()),
+                    Some(State(j)) if j == (self.field | State::DONE) => {}
+                    Some(_) | None => {
+                        self.seen.insert(t, State(self.field));
                         with alloc = self.stack.1 { self.stack.0.push(Visit::Exit(t)) };
                         return Ok(Some(t));
                     }

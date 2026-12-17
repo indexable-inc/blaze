@@ -268,57 +268,65 @@ impl Drop for ClientEntropy {
 #[derive(Clone, Debug)]
 pub struct AlpnList {
     items: [[u8; MAX_ALPN_LEN]; MAX_ALPN_PROTOCOLS],
+    // TLS forbids empty tokens, so zero marks an unused slot.
     lens: [u8; MAX_ALPN_PROTOCOLS],
-    count: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<AlpnList>() == 132);
 
 impl AlpnList {
     #[must_use]
     pub const fn empty() -> Self {
-        Self { items: [[0u8; MAX_ALPN_LEN]; MAX_ALPN_PROTOCOLS], lens: [0; MAX_ALPN_PROTOCOLS], count: 0 }
+        Self { items: [[0u8; MAX_ALPN_LEN]; MAX_ALPN_PROTOCOLS], lens: [0; MAX_ALPN_PROTOCOLS] }
     }
 
     /// Add an ALPN protocol token (e.g. `b"http/1.1"`, `b"h2"`). Returns `false` if invalid or full.
     pub fn push(&mut self, proto: &[u8]) -> bool {
-        if proto.is_empty() || proto.len() > MAX_ALPN_LEN || self.count >= MAX_ALPN_PROTOCOLS {
+        if proto.is_empty() || proto.len() > MAX_ALPN_LEN {
             return false;
         }
         let Ok(len_u8) = u8::try_from(proto.len()) else {
             return false;
         };
-        let Some(dst) = self.items.get_mut(self.count).and_then(|row| row.get_mut(..proto.len())) else {
+        let slot = self.len();
+        let Some(dst) = self.items.get_mut(slot).and_then(|row| row.get_mut(..proto.len())) else {
             return false;
         };
-        let Some(len) = self.lens.get_mut(self.count) else {
+        let Some(len) = self.lens.get_mut(slot) else {
             return false;
         };
         dst.copy_from_slice(proto);
         *len = len_u8;
-        self.count = self.count.saturating_add(1);
         true
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
+        matches!(self.lens.first(), None | Some(&0))
     }
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.count
+        let mut used = self.lens.as_slice();
+        while let Some((&0, rest)) = used.split_last() {
+            used = rest;
+        }
+        used.len()
     }
 
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<&[u8]> {
-        if idx >= self.count {
+        let len = *self.lens.get(idx)?;
+        if len == 0 {
             return None;
         }
-        self.items.get(idx)?.get(..usize::from(*self.lens.get(idx)?))
+        self.items.get(idx)?.get(..usize::from(len))
     }
 
     #[must_use]
     pub fn contains(&self, proto: &[u8]) -> bool {
-        for i in 0..self.count {
+        for i in 0..self.len() {
             if self.get(i) == Some(proto) {
                 return true;
             }
@@ -567,8 +575,11 @@ impl<'a> Reader<'a> {
 /// Track every extension, including unknown types, or reject the entire message.
 pub(crate) struct SeenExtensions {
     types: [u16; 64],
-    len: usize,
+    len: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SeenExtensions>() == 130);
 
 impl SeenExtensions {
     pub(crate) const fn new() -> Self {
@@ -576,14 +587,14 @@ impl SeenExtensions {
     }
 
     pub(crate) fn contains(&self, ty: u16) -> bool {
-        self.types.iter().take(self.len).any(|&seen| seen == ty)
+        self.types.iter().take(usize::from(self.len)).any(|&seen| seen == ty)
     }
 
     pub(crate) fn insert(&mut self, ty: u16, overflow: &'static str) -> Result<(), HandshakeError> {
         if self.contains(ty) {
             return Err(HandshakeError::UnexpectedExtension(ty));
         }
-        *self.types.get_mut(self.len).ok_or(HandshakeError::MalformedMessage(overflow))? = ty;
+        *self.types.get_mut(usize::from(self.len)).ok_or(HandshakeError::MalformedMessage(overflow))? = ty;
         self.len = self.len.saturating_add(1);
         Ok(())
     }
@@ -961,7 +972,7 @@ impl HandshakeMachine {
             w.push_u16(EXT_ALPN)?;
             let ext_len_at = w.reserve_u16()?;
             let list_len_at = w.reserve_u16()?;
-            for i in 0..self.alpn_offered.count {
+            for i in 0..self.alpn_offered.len() {
                 let proto = self.alpn_offered.get(i).ok_or(HandshakeError::InvalidAlpn)?;
                 w.push_vec_u8(proto)?;
             }

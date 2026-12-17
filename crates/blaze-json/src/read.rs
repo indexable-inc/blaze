@@ -171,19 +171,24 @@ enum State {
     Key,
     /// After a whole value.
     AfterValue,
-    /// The top value is whole.
-    Done,
-    Failed(Error),
+    /// Terminal. The reader's cursor now holds the diagnostic offset.
+    Failed(What),
 }
 
 /// JSON text to [`Event`]s; see the module documentation.
 pub struct Reader<'t, S: Allocator> {
     text: &'t str,
     at: usize,
-    limits: Limits,
+    most_depth: usize,
+    most_number_len: usize,
     stack: Stack<S>,
     state: State,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<State>() == 32);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reader<'static, blaze_own::Alloc<'static>>>() == 240);
 
 impl<'t, S: Allocator> Reader<'t, S> {
     /// A reader over `bytes`, refused when they are past the size limit or not UTF-8. Nesting
@@ -200,7 +205,14 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Ok(text) => text,
             Err(error) => return Err(Error { at: error.valid_up_to(), what: What::Utf8 }),
         };
-        Ok(Reader { text, at: 0, limits, stack: Stack::new_in(scratch), state: State::Value })
+        Ok(Reader {
+            text,
+            at: 0,
+            most_depth: limits.most_depth,
+            most_number_len: limits.most_number_len,
+            stack: Stack::new_in(scratch),
+            state: State::Value,
+        })
     }
 
     /// The text, as UTF-8.
@@ -237,7 +249,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
         let result = self.advance();
         if let Err(error) = result {
-            self.state = State::Failed(error);
+            self.at = error.at;
+            self.state = State::Failed(error.what);
         }
         result
     }
@@ -249,15 +262,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
             }
             let at = self.at;
             match self.state {
-                State::Failed(error) => return Err(error),
-                State::Done => {
-                    return match self.peek() {
-                        None => Ok(None),
-                        Some(_) => Err(self.unexpected(at, Expected::End)),
-                    };
-                }
+                State::Failed(what) => return Err(Error { at, what }),
                 State::AfterValue => match (self.stack.top(), self.peek()) {
-                    (None, None | Some(_)) => self.state = State::Done,
+                    (None, None) => return Ok(None),
+                    (None, Some(_)) => return Err(self.unexpected(at, Expected::End)),
                     (Some(true), Some(b',')) => {
                         self.at += 1;
                         self.state = State::Key;
@@ -309,12 +317,12 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     fn open(&mut self, map: bool) -> Result<(), Error> {
-        if self.stack.depth() == self.limits.most_depth {
-            return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
+        if self.stack.depth() == self.most_depth {
+            return Err(self.err(self.at, What::TooDeep { most: self.most_depth }));
         }
         self.stack.push(map).ok_or(Error {
             at: self.at,
-            what: What::TooDeep { most: self.limits.most_depth },
+            what: What::TooDeep { most: self.most_depth },
         })?;
         self.at += 1;
         self.state = match map {
@@ -393,7 +401,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if negative {
             i += 1;
         }
-        let most = self.limits.most_number_len;
+        let most = self.most_number_len;
         let digits = |i: usize| {
             let consumed = i.checked_sub(start).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
             let remaining = most.saturating_sub(consumed);

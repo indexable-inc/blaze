@@ -28,25 +28,25 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     modifier_end: usize,
     /// Where every step of the parse goes.
     sink: S,
-    /// Nodes started and errors made since the last token was consumed. A loop that consumes
-    /// nothing still starts a node or makes an error each turn (or asks to bump at `EOF`), so
-    /// counting those, and not every kind test, catches it.
-    steps: u32,
-    /// Missing delimiters at the same token share a diagnostic during iterative recovery.
-    last_unwind_error_pos: Option<usize>,
-    /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
-    /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
-    depth: u32,
-    /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
-    outline: bool,
     /// Compact bitset of `{` tokens closed by a `}` ([`Parser::curly_closes`]), shared by chunk workers.
     closed_curlies: Option<Cow<'t, [u64]>>,
     /// The last group scanned for `with(...)`. Its end is `paren_base + paren_closes.len()`.
     paren_base: usize,
     paren_closes: Vec<usize>,
+    /// Nodes started and errors made since the last token was consumed. A loop that consumes
+    /// nothing still starts a node or makes an error each turn (or asks to bump at `EOF`), so
+    /// counting those, and not every kind test, catches it.
+    steps: u32,
+    /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
+    /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
+    depth: u16,
+    /// Missing delimiters share one diagnostic until the cursor moves.
+    unwind_reported: bool,
+    /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
+    outline: bool,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
     /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
-        /// whole file or expansion, where `T is` was never valid; false for a macro fragment
+    /// whole file or expansion, where `T is` was never valid; false for a macro fragment
     /// (`$t:ty`), so a `macro_rules!` matcher takes exactly the tokens it took before.
     bare_pattern_types: bool,
     /// Whether a type here may be an error union `A | B` (`#![blaze::error_unions]`): whether
@@ -73,11 +73,16 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     in_cast: bool,
     /// A bare refinement can end at the enclosing generic argument's `>`.
     pub(crate) generic_closer: bool,
-    /// Nesting depth inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
+    /// Whether inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
     /// enabling checked identifier interpolation (`{f.name}`, `set_{f.name}`) strictly inside
     /// `comptime for` associated items.
-    comptime_for_depth: u32,
+    in_comptime_for: bool,
 }
+
+// Tokens, three positions, EventSink, optional Cow and Vec occupy 152 bytes.
+// Steps, depth and ten mode flags fill the final 16 bytes.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parser<'static>>() == 168);
 
 /// Lookahead shared by successive Rust 2015 trait parameters in a single list.
 #[derive(Default)]
@@ -118,7 +123,7 @@ const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15
 /// associative binary chains, postfix chains, `|` patterns/unions) use O(1) stack and do not
 /// count against this limit. 256 levels of true nesting covers real Rust code (twice rustc's
 /// default `#![recursion_limit]`) while staying safely within a 2 MiB debug thread stack.
-const PARSER_DEPTH_LIMIT: u32 = 256;
+const PARSER_DEPTH_LIMIT: u16 = 256;
 
 impl<'t> Parser<'t> {
     pub(super) fn new(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
@@ -171,7 +176,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             modifier_end: 0,
             sink,
             steps: 0,
-            last_unwind_error_pos: None,
+            unwind_reported: false,
             depth: 0,
             outline,
             closed_curlies: None,
@@ -184,7 +189,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             ret_type: false,
             in_cast: false,
             generic_closer: false,
-            comptime_for_depth: 0,
+            in_comptime_for: false,
         }
     }
 
@@ -207,6 +212,9 @@ impl<'t, S: Sink> Parser<'t, S> {
         // recording it. Even the end position fits alongside the EOF padding.
         let previous = self.pos;
         self.pos += count;
+        if count != 0 {
+            self.unwind_reported = false;
+        }
         debug_assert!(self.pos <= self.inp.len(), "a bump past the end of the input");
         self.steps = 0;
         if previous <= crate::wide(u32::MAX) && self.pos > crate::wide(u32::MAX) {
@@ -284,23 +292,23 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether the parser is currently inside a `comptime for` block of an `impl`.
     pub(crate) fn in_comptime_for(&self) -> bool {
-        self.comptime_for_depth > 0
+        self.in_comptime_for
     }
 
     /// Runs `parse` inside a `comptime for` associated-item block, enabling checked identifier
     /// interpolation (`{f.name}`, `set_{f.name}`) for associated item names inside it.
     pub(crate) fn with_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        self.comptime_for_depth = self.comptime_for_depth.saturating_add(1);
+        let saved = core::mem::replace(&mut self.in_comptime_for, true);
         parse(self);
-        self.comptime_for_depth = self.comptime_for_depth.saturating_sub(1);
+        self.in_comptime_for = saved;
     }
 
     /// Temporarily leaves `comptime for` item-header context (e.g. while parsing a `fn` body) so
     /// inner local items never parse as interpolated associated-item names.
     pub(crate) fn without_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let saved = core::mem::replace(&mut self.comptime_for_depth, 0);
+        let saved = core::mem::replace(&mut self.in_comptime_for, false);
         parse(self);
-        self.comptime_for_depth = saved;
+        self.in_comptime_for = saved;
     }
 
     /// Whether a typed binding pattern (`e: FsError`, `_: Stopped`) is permitted here under
@@ -988,7 +996,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// independent of an enclosing attribute's bracket. Keep flat and nested
     /// trees alike when their inner delimiters were all balanced.
     pub(crate) fn close_token_tree_root(&mut self, kind: SyntaxKind) {
-        if self.at(EOF) && self.last_unwind_error_pos != Some(self.pos) {
+        if self.at(EOF) && !self.unwind_reported {
             self.expect_token(kind);
         } else {
             self.unwind_closer(kind);
@@ -998,10 +1006,10 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Each call retires a marker. Only the innermost missing closer at a
     /// given token counts as an error, even when an outer delimiter matches.
     pub(crate) fn unwind_closer(&mut self, kind: SyntaxKind) {
-        if self.eat(kind) || self.last_unwind_error_pos == Some(self.pos) {
+        if self.eat(kind) || self.unwind_reported {
             return;
         }
-        self.last_unwind_error_pos = Some(self.pos);
+        self.unwind_reported = true;
         self.error(format!("expected {kind:?}"));
     }
 
@@ -1191,7 +1199,10 @@ impl CompletedMarker {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        EOF, ERROR, Edition, EventSink, PARSER_STEP_LIMIT, Parser, SyntaxKind, TokenSet, Tokens,
+        TraitParamScan,
+    };
     use crate::Input;
 
     fn input(kinds: &[SyntaxKind]) -> Input {
@@ -1239,6 +1250,19 @@ mod tests {
         assert_eq!(p.after_paren(0), EOF);
         assert_eq!(p.after_paren(1), EOF);
         assert_eq!(p.after_paren(2), SyntaxKind::COMMA);
+    }
+
+    #[test]
+    fn nested_comptime_blocks_restore_the_enclosing_mode() {
+        let tokens = input(&[]);
+        let mut p = Parser::new(&tokens);
+        p.with_comptime_for(|p| {
+            p.with_comptime_for(|p| assert!(p.in_comptime_for()));
+            assert!(p.in_comptime_for());
+            p.without_comptime_for(|p| assert!(!p.in_comptime_for()));
+            assert!(p.in_comptime_for());
+        });
+        assert!(!p.in_comptime_for());
     }
 
     #[test]

@@ -394,8 +394,11 @@ fn pos_key(p: [f32; 3]) -> PosKey {
 struct HalfEdge {
     lo: PosKey,
     hi: PosKey,
-    tri: usize,
+    normal: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HalfEdge>() == 28);
 
 fn table_len<T>(rows: usize, columns: usize, what: &'static str) -> Result<usize, ModelError> {
     rows.checked_mul(columns)
@@ -578,11 +581,11 @@ pub fn check_camera_fidelity_planted<'a>(
     let ignore_decal = plant.has(CameraFidelityPlant::IgnoreDecalBreakup);
 
     let mut sc = Scratch::new(s);
-    let mut tri_normals: VecGuard<'_, Option<Vec3>> = VecGuard::new(s);
+    let mut tri_normals: VecGuard<'_, Vec3> = VecGuard::new(s);
     let mut half_edges: VecGuard<'_, HalfEdge> = VecGuard::new(s);
     let mut seam_tri_counts: VecGuard<'_, u32> = VecGuard::new(s);
 
-    // Precompute per-LOD edge adjacency and seam triangle counts, then iterate cameras so output
+    // Precompute per-LOD seam triangle counts, then iterate cameras so output
     // rows follow deterministic `(camera, lod)` order.
     let mut all_passed = true;
 
@@ -646,18 +649,23 @@ pub fn check_camera_fidelity_planted<'a>(
                     .try_reserve(tris.len().saturating_mul(3))
                     .map_err(crate::allocation("camera fidelity edge adjacency"))?;
 
-                for (ti, &tri) in tris.iter().enumerate() {
+                let invalid_edge = ModelError::Argument {
+                    function: "check_camera_fidelity", arg: "edge adjacency", accepted: "a valid triangle normal index",
+                };
+                for &tri in tris {
                     let points = triangle_values(pos, tri)?;
                     let [a, b, c] = points.map(to_v3);
                     let local_n = (b - a).cross(c - a).normalized();
                     // Orthogonal placement (rotation or mirror) transforms outward normals via `lin`.
-                    let world_n = local_n.and_then(|n| lin.apply(n).normalized());
+                    let Some(world_n) = local_n.and_then(|n| lin.apply(n).normalized()) else {
+                        continue;
+                    };
+                    // MeshView bounds triangle count by u32::MAX / 3. Dense indices retain
+                    // triangle order while skipping degenerate faces and their edges together.
+                    let normal = u32::try_from(tri_normals.as_slice().len()).map_err(crate::out_of_range(invalid_edge))?;
                     tri_normals
                         .try_push(world_n)
                         .map_err(crate::push_failure("camera fidelity triangle normals"))?;
-                    if world_n.is_none() {
-                        continue;
-                    }
                     let [ka, kb, kc] = points.map(pos_key);
                     for (ku, kv) in [(ka, kb), (kb, kc), (kc, ka)] {
                         if ku == kv {
@@ -665,15 +673,16 @@ pub fn check_camera_fidelity_planted<'a>(
                         }
                         let (lo, hi) = if ku < kv { (ku, kv) } else { (kv, ku) };
                         half_edges
-                            .try_push(HalfEdge { lo, hi, tri: ti })
+                            .try_push(HalfEdge { lo, hi, normal })
                             .map_err(crate::push_failure("camera fidelity edge adjacency"))?;
                     }
                 }
 
-                half_edges.as_mut_slice().sort_unstable_by(|a, b| (a.lo, a.hi, a.tri).cmp(&(b.lo, b.hi, b.tri)));
+                half_edges.as_mut_slice().sort_unstable_by(|a, b| (a.lo, a.hi, a.normal).cmp(&(b.lo, b.hi, b.normal)));
 
-                let invalid_edge = ModelError::Argument {
-                    function: "check_camera_fidelity", arg: "edge adjacency", accepted: "an edge of an existing triangle",
+                let normal_of = |edge: &HalfEdge| {
+                    let i = usize::try_from(edge.normal).map_err(crate::out_of_range(invalid_edge))?;
+                    tri_normals.as_slice().get(i).copied().ok_or(invalid_edge)
                 };
                 let mut remaining = half_edges.as_slice();
                 while let Some(first) = remaining.first() {
@@ -691,26 +700,19 @@ pub fn check_camera_fidelity_planted<'a>(
                     };
 
                     let is_silhouette = if run.len() == 1 {
-                        let Some(n0) = *tri_normals.as_slice().get(first.tri).ok_or(invalid_edge)? else {
-                            continue;
-                        };
                         // Visible or grazing open boundary edge.
-                        n0.dot(vdir) >= -GRAZING_SILHOUETTE_COS
+                        normal_of(first)?.dot(vdir) >= -GRAZING_SILHOUETTE_COS
                     } else {
                         let mut min_dot = f64::INFINITY;
                         let mut max_dot = f64::NEG_INFINITY;
                         let mut min_abs = f64::INFINITY;
-                        let mut valid = false;
                         for he in run {
-                            if let Some(n) = *tri_normals.as_slice().get(he.tri).ok_or(invalid_edge)? {
-                                let d = n.dot(vdir);
-                                min_dot = min_dot.min(d);
-                                max_dot = max_dot.max(d);
-                                min_abs = min_abs.min(d.abs());
-                                valid = true;
-                            }
+                            let d = normal_of(he)?.dot(vdir);
+                            min_dot = min_dot.min(d);
+                            max_dot = max_dot.max(d);
+                            min_abs = min_abs.min(d.abs());
                         }
-                        valid && (min_dot * max_dot <= 0.0 || min_abs < GRAZING_SILHOUETTE_COS)
+                        min_dot * max_dot <= 0.0 || min_abs < GRAZING_SILHOUETTE_COS
                     };
                     if !is_silhouette {
                         continue;

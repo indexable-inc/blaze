@@ -720,20 +720,21 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
     } else {
         let b1_lo = lo_i.map(|v| v / GRID_BLOCK);
         let b1_hi = hi_i.map(|v| v / GRID_BLOCK);
-        let (edge, start, dims, first, last) = if volume(b1_lo, b1_hi) <= 256 {
-            (GRID_BLOCK, sum.b1_start, sum.b1_dims, b1_lo, b1_hi)
-        } else {
-            (GRID_SUPER, sum.b2_start, sum.b2_dims, lo_i.map(|i| i / GRID_SUPER), hi_i.map(|i| i / GRID_SUPER))
-        };
         // Each axis is bounded by its validated voxel dimension, so the
         // product and every row offset fit in the original voxel count.
-        let shape = n.map(|size| size / edge + usize::from(size % edge != 0));
-        if shape != dims.map(idx) {
-            return Interval::ENTIRE;
-        }
+        let b1 = n.map(tape::blocks_per_axis);
+        let (offset, shape, first, last) = if volume(b1_lo, b1_hi) <= 256 {
+            (0, b1, b1_lo, b1_hi)
+        } else {
+            let [bx, by, bz] = b1;
+            (bx * by * bz, b1.map(tape::blocks_per_axis), lo_i.map(|i| i / GRID_SUPER), hi_i.map(|i| i / GRID_SUPER))
+        };
         let [w, height, depth] = shape;
         let count = w * height * depth;
-        let Some(level) = blocks.get(idx(start)..).and_then(|tail| tail.get(..count)) else {
+        let Some(level) = blocks.get(idx(sum.start)..)
+            .and_then(|tail| tail.get(offset..))
+            .and_then(|tail| tail.get(..count))
+        else {
             return Interval::ENTIRE;
         };
         let [x0, y0, z0] = first;
@@ -1186,7 +1187,7 @@ mod tests {
         let p = [1.0, 0.0, 0.0];
         let value = grid_at(&h, &vals, p).0;
         assert_eq!(value, 1.0);
-        let summary = GridSummary { b1_start: 0, b1_dims: [0; 3], b2_start: 0, b2_dims: [0; 3] };
+        let summary = GridSummary { start: 0 };
         assert!(grid_box(&h, &vals, &summary, &[], p.map(Interval::point)).contains(value));
         let shifted = [1.0, 0.0, 0.0, 0.2, 0.0, 2.0, 2.0, 2.0];
         let end = [1.2, 0.0, 0.0];
@@ -1224,7 +1225,7 @@ mod tests {
         }
 
         // Verify `grid_box` contains every corner and midpoint for both interior and exterior boxes.
-        let summary = GridSummary { b1_start: 0, b1_dims: [0, 0, 0], b2_start: 0, b2_dims: [0, 0, 0] };
+        let summary = GridSummary { start: 0 };
         let boxes = [
             [Interval::hull_of(-0.4, 0.6), Interval::hull_of(-0.5, 0.3), Interval::hull_of(-0.2, 0.7)],
             [Interval::hull_of(1.2, 2.1), Interval::hull_of(-0.5, 0.5), Interval::hull_of(-0.5, 0.5)],

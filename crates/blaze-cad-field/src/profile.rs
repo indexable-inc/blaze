@@ -64,7 +64,7 @@ pub(crate) enum Closed {
     Rect { w: i64, h: i64, round: i64 },
     /// Exponent in millionths.
     Superellipse { w: i64, h: i64, e_ppm: i64 },
-    /// Rows `[start, len)` of the graph's segment table.
+    /// Rows `[start, start + len)` of the graph's segment table.
     Path { start: u32, len: u32 },
 }
 

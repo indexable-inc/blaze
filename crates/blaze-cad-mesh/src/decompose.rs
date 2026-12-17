@@ -40,7 +40,7 @@ use crate::hull::{Hull, HullError, HullOpts, convex_hull};
 use crate::ids::{TriId, VertexId};
 use crate::measure::{bounds, mass_properties};
 use crate::mesh::MeshView;
-use crate::vecs::{V, at, counting, push};
+use crate::vecs::{TreeSpan, V, at, counting, len32, push};
 
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
@@ -107,12 +107,15 @@ pub enum DecomposeError {
 
 /// The ray grid's hits: `hits[start[r]..start[r + 1]]` are ray `r`'s, as `(z, sign of n_z)`.
 struct Rays<'s> {
-    side: u32,
     lo: [f64; 2],
     step: [f64; 2],
-    start: V<'s, usize>,
+    start: V<'s, u32>,
     hits: V<'s, (f64, f64)>,
+    side: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Rays<'static>>() == 104);
 
 /// The barycentric weights of the point `xy` in triangle `abc`'s footprint, when it is inside
 /// (half-open, so two adjacent triangles cannot both own a shared diagonal).
@@ -185,8 +188,8 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
         }
     }
     tagged.as_mut_slice().sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
-    // Offsets count hits, not rays. Every partial sum is bounded by tagged.len().
-    let mut start = crate::vecs::filled(at(total) + 1, 0usize, s)?;
+    // Every partial sum is bounded by tagged.len() <= max_hits <= 2^28.
+    let mut start = crate::vecs::filled(at(total) + 1, 0u32, s)?;
     let mut hits = V::try_with_capacity_in(tagged.len(), s)?;
     for &(r, z, sign) in tagged.as_slice().iter() {
         *start.as_mut_slice().get_mut(at(r) + 1).ok_or(DecomposeError::BadRays { rays: side })? += 1;
@@ -222,7 +225,7 @@ impl Rays<'_> {
                     continue;
                 }
                 let r = at(i * self.side + j);
-                let range = *self.start.as_slice().get(r)?..*self.start.as_slice().get(r + 1)?;
+                let range = at(*self.start.as_slice().get(r)?)..at(*self.start.as_slice().get(r + 1)?);
                 for &(z, sign) in self.hits.as_slice().get(range)? {
                     total += sign * (z.clamp(z0, z1) - z0);
                 }
@@ -241,9 +244,11 @@ struct SpatialIndex<'s> {
 
 struct BoxNode {
     bounds: Aabb,
-    after: usize,
-    leaf: core::ops::Range<usize>,
+    span: TreeSpan,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<BoxNode>() == 32);
 
 impl<'s> SpatialIndex<'s> {
     fn new(
@@ -277,8 +282,9 @@ impl<'s> SpatialIndex<'s> {
         }
         let root = nodes.len();
         let split = ids.len() > 16 && depth < u32::BITS;
-        let leaf = if split { 0..0 } else { first..first + ids.len() };
-        push(nodes, BoxNode { bounds: cell, after: 0, leaf })?;
+        // Both endpoints lie in the original permutation of count: u32 IDs.
+        let span = TreeSpan::leaf(len32(first)..len32(first + ids.len()));
+        push(nodes, BoxNode { bounds: cell, span })?;
         if split {
             let [x, y, z] = cell.extent();
             let coordinate: fn(D3) -> f64 = if z > x && z > y {
@@ -301,9 +307,10 @@ impl<'s> SpatialIndex<'s> {
             let (left, right) = ids.split_at_mut(mid);
             Self::build(nodes, left, first, whole, bounds, depth + 1)?;
             Self::build(nodes, right, first + mid, whole, bounds, depth + 1)?;
+            // Each split leaves at least eight IDs per child, so nodes never outnumber IDs.
+            let after = u32::try_from(nodes.len()).map_err(|_| DecomposeError::InvalidHull { cell })?;
+            nodes.as_mut_slice().get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.span = TreeSpan::branch(after);
         }
-        let after = nodes.len();
-        nodes.as_mut_slice().get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.after = after;
         Ok(())
     }
 
@@ -311,21 +318,21 @@ impl<'s> SpatialIndex<'s> {
         let ids: &[u32] = self.ids.as_slice();
         let nodes: &[BoxNode] = self.nodes.as_slice();
         let mut cursor = 0usize;
-        let mut leaf = 0usize..0;
+        let mut leaf = 0u32..0;
         core::iter::from_fn(move || {
             while cursor < nodes.len() || !leaf.is_empty() {
                 if let Some(i) = leaf.next() {
-                    return ids.get(i).copied();
+                    return ids.get(at(i)).copied();
                 }
                 let node = nodes.get(cursor)?;
                 let b = node.bounds;
                 if b.min.iter().zip(query.max).any(|(&lo, hi)| lo > hi)
                     || b.max.iter().zip(query.min).any(|(&hi, lo)| hi < lo)
                 {
-                    cursor = node.after;
+                    cursor = node.span.after(cursor);
                 } else {
                     cursor += 1;
-                    leaf = node.leaf.clone();
+                    leaf = node.span.ids();
                 }
             }
             None
