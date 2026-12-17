@@ -2,7 +2,7 @@
   "crate": "blaze-consteval",
   "status": "clean",
   "wave": 4,
-  "last_pr": 0,
+  "last_pr": 4031,
   "fixed": [
     {
       "pr": 3879,
@@ -56,7 +56,7 @@
       ]
     },
     {
-      "pr": 0,
+      "pr": 4031,
       "lane": "H170",
       "severity": "P1",
       "summary": "Bound CTFE work and reject invalid widths, layouts, addresses and record columns before use",
