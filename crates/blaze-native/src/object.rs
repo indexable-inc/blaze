@@ -12,7 +12,7 @@
 use core::ops::Range;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
 /// The platform a native object is built for: it fixes the one object format accepted
 /// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 or x86-64).
@@ -221,12 +221,14 @@ pub enum ReadError {
     WrongFormat { want: Platform },
     /// A read at `at` runs past the end (`u32::MAX` when the offset is itself past 4 GiB).
     Truncated { at: u32 },
+    /// The relocation at file offset `at` reads past the section bytes at offset `place`.
+    TruncatedPlace { at: u32, place: u32 },
     /// A form the reader does not handle, named by `what`, with its value.
     Unsupported { what: &'static str, value: u32, at: u32 },
     /// The bytes break the format's rule named by `what`.
     Malformed { what: &'static str, at: u32 },
     /// The caller's allocator refused.
-    Alloc,
+    Alloc(AllocFailure),
 }
 
 /// Reads one relocatable object for `platform`: the magic must be the platform's format
@@ -304,15 +306,12 @@ pub(crate) use crate::ar::Names;
 
 impl From<crate::ar::NameError> for ReadError {
     fn from(error: crate::ar::NameError) -> Self {
-        match error {
-            crate::ar::NameError::Alloc => Self::Alloc,
-            crate::ar::NameError::Malformed { what, at } => Self::Malformed { what, at: at32(at) },
-        }
+        Self::Malformed { what: error.what, at: at32(error.at) }
     }
 }
 
 pub(crate) fn push<T>(into: &mut Vec<T>, value: T) -> Result<(), ReadError> using alloc: Alloc<'_> {
-    into.try_push(value).map_err(|_| ReadError::Alloc)
+    into.try_push(value).map_err(|e| ReadError::Alloc(e.why))
 }
 
 /// Bytes occupied by the field, or the instruction for a TLS call marker.

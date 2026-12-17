@@ -4103,6 +4103,8 @@ fn default_symbol_abi_hash(symbol: Symbol, is_x86_64: bool) -> [u8; 32] {
 /// Why encoding or decoding a canonical `BLZSLT01` [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotTableCodecError {
+    /// Reserving the output buffer failed before encoding began.
+    Alloc(blaze_own::AllocFailure),
     Integer { what: &'static str, cause: core::num::TryFromIntError },
     /// Input buffer is shorter than the fixed header + checksum, or shorter than its declared tables.
     Truncated { need: usize, have: usize },
@@ -4153,6 +4155,7 @@ impl core::fmt::Display for SlotTableCodecError {
                 write!(f, "BLZSLT01 slot table has an invalid {what} range")
             }
             SlotTableCodecError::Integer { what, cause } => write!(f, "BLZSLT01 slot table {what}: {cause}"),
+            SlotTableCodecError::Alloc(cause) => write!(f, "BLZSLT01 slot table output: {cause}"),
             SlotTableCodecError::TooLarge { what } => {
                 write!(f, "BLZSLT01 slot table {what} exceeds representable size")
             }
@@ -4162,10 +4165,13 @@ impl core::fmt::Display for SlotTableCodecError {
 
 impl core::error::Error for SlotTableCodecError {}
 
+pub use crate::commands::CommandsError;
+
 /// Explicit, typed reason why an in-place Mach-O delta patch-link cannot safely apply and the
 /// caller must run a full link (Rule 3: zero silent fallbacks).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PatchSkipReason {
+    Segment(CommandsError),
     Integer { what: &'static str, cause: core::num::TryFromIntError },
     Relocation(DeltaSlotRelocError),
     /// No previous Mach-O image bytes were provided (empty buffer).
@@ -4190,6 +4196,7 @@ pub enum PatchSkipReason {
 impl core::fmt::Display for PatchSkipReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            PatchSkipReason::Segment(cause) => write!(f, "invalid Mach-O segment: {cause:?}"),
             PatchSkipReason::Integer { what, cause } => write!(f, "Mach-O {what}: {cause}"),
             PatchSkipReason::Relocation(cause) => write!(f, "slot relocation failed: {cause:?}"),
             PatchSkipReason::MissingExistingImage => write!(f, "no existing Mach-O image bytes to patch"),
@@ -5068,8 +5075,7 @@ impl<'a> SlotTable<'a> {
             .ok_or(SlotTableCodecError::TooLarge { what: "total encoded length" })?;
 
         let mut out = LinearGuard::new(
-            CapVec::try_with_capacity(total)
-                .map_err(|_| SlotTableCodecError::TooLarge { what: "encoded slot table allocation" })?,
+            CapVec::try_with_capacity(total).map_err(SlotTableCodecError::Alloc)?,
             move |v| v.drop_with(alloc),
         );
         let mut flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };

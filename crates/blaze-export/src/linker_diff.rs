@@ -21,6 +21,7 @@ pub enum BinaryFormat {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiffError {
+    Allocation { field: &'static str, cause: blaze_own::AllocFailure },
     Integer { field: &'static str, cause: core::num::TryFromIntError },
     Encoding { field: &'static str, cause: core::str::Utf8Error },
     ExportTrieLeb(blaze_leb128::LebError),
@@ -32,6 +33,7 @@ pub enum DiffError {
 impl fmt::Display for DiffError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation { field, cause } => write!(out, "allocating {field}: {cause}"),
             Self::Integer { field, cause } => write!(out, "malformed {field}: {cause}"),
             Self::Encoding { field, cause } => write!(out, "malformed {field}: {cause}"),
             Self::ExportTrieLeb(cause) => write!(out, "malformed Mach-O export trie ULEB128: {cause}"),

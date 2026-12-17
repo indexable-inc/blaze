@@ -34,6 +34,9 @@ mod bytes;
 pub mod bundle;
 pub mod check;
 mod commands;
+#[path = "dwarf.rs"]
+mod dwarf_core;
+#[path = "dwarf_adapter.rs"]
 pub mod dwarf;
 pub mod eh_out;
 pub mod elf;
@@ -48,6 +51,9 @@ pub mod exttsp {
 }
 /// Headerless flat position-independent image exporter with caller-supplied function layout order.
 pub mod flat_pic;
+#[path = "icf.rs"]
+mod icf_core;
+#[path = "icf_adapter.rs"]
 pub mod icf;
 pub mod input;
 pub mod layout;
@@ -66,6 +72,9 @@ pub mod par;
 mod inplace_patch;
 pub mod pe;
 mod plant;
+#[path = "sign.rs"]
+mod sign_core;
+#[path = "sign_adapter.rs"]
 pub mod sign;
 pub mod start;
 

@@ -1851,7 +1851,8 @@ fn macho_refuses_out_of_range_chained_import_index() {
             macho::ImportRows::Plain,
             &imports,
         ) {
-            Err(error) => error,
+            Err(macho::ChainError::Format(error)) => error,
+            Err(error) => panic!("unexpected chained fixup failure: {error:?}"),
             Ok((data, words)) => {
                 data.free();
                 words.free();
@@ -2225,7 +2226,7 @@ fn export_par_scaling_benchmark() {
         {
             let mut warm = guard_bytes(CapVec::new());
             let warm_runner = ThreadExportRunner::new(8);
-            let _ = crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, &warm_runner)
+            crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, &warm_runner)
                 .expect("warmup export_records_par succeeds");
         }
 
@@ -2364,7 +2365,7 @@ fn make_synthetic_x86_64_records(
             syms.push(sym("main"));
         } else {
             scratch.clear();
-            let _ = write!(&mut scratch, "x64_bench::mod_{}::func_{i}", i % 32);
+            assert_eq!(write!(&mut scratch, "x64_bench::mod_{}::func_{i}", i % 32), Ok(()));
             syms.push(Symbol::of_name(scratch.as_str()));
         }
     }
@@ -3658,7 +3659,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
                 callee_sym
             } else {
                 name_buf.clear();
-                let _ = write!(name_buf, "delta_live_fn_{idx}");
+                assert_eq!(write!(name_buf, "delta_live_fn_{idx}"), Ok(()));
                 sym(name_buf.as_str())
             };
             syms.push(s);
@@ -5025,7 +5026,7 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
         let mut name_buf = FixedString::<64>::new();
         for i in 0..CHAIN_N {
             name_buf.clear();
-            let _ = write!(name_buf, "cdsort_chain_fn_{i}");
+            assert_eq!(write!(name_buf, "cdsort_chain_fn_{i}"), Ok(()));
             chain_syms.push(sym(name_buf.as_str()));
         }
         let mut chain_recs = CapVec::with_capacity(CHAIN_N);

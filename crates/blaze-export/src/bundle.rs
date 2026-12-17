@@ -87,6 +87,8 @@ fn digest_prefix(payload: &[u8]) -> [u8; 8] {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleError {
+    Allocation(blaze_own::AllocFailure),
+    Alignment { offset: u64, alignment: u64 },
     Integer { what: &'static str, cause: core::num::TryFromIntError },
     LauncherMarker,
     MissingTrailer,
@@ -100,6 +102,14 @@ pub enum BundleError {
 impl Show for BundleError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let message = match self {
+            Self::Allocation(cause) => {
+                out.str("allocating BZBUNDL1 executable: ").put_display(cause);
+                return;
+            }
+            Self::Alignment { offset, alignment } => {
+                out.str("cannot align BZBUNDL1 offset ").put_display(offset).str(" to ").put_display(alignment);
+                return;
+            }
             Self::Integer { what, cause } => {
                 out.str("BZBUNDL1 ").str(what).str(": ").put_display(cause);
                 return;
@@ -358,7 +368,9 @@ pub fn assemble(
 
     let signature = if let Some(signature) = layout.signature {
         let (text, linkedit) = layout.signed_segments(signature, file_len)?;
-        code_limit = crate::error::up(code_limit, bundle_size("signature alignment", sign::ALIGNMENT)?).map_err(|_| BundleError::TooLarge)?;
+        let alignment = bundle_size("signature alignment", sign::ALIGNMENT)?;
+        code_limit = crate::error::aligned(code_limit, alignment)
+            .ok_or(BundleError::Alignment { offset: code_limit, alignment })?;
         let dataoff = u32::try_from(code_limit)
             .map_err(|cause| BundleError::Integer { what: "signature offset", cause })?;
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
@@ -366,7 +378,8 @@ pub fn assemble(
         let file_end = signature_end(dataoff, datasize);
         let filesize = file_end.checked_sub(linkedit.offset).ok_or(BundleError::MachoSignature)?;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
-        let vmsize = crate::error::up(filesize, page).map_err(|_| BundleError::TooLarge)?;
+        let vmsize = crate::error::aligned(filesize, page)
+            .ok_or(BundleError::Alignment { offset: filesize, alignment: page })?;
         linkedit.vmaddr.checked_add(vmsize).ok_or(BundleError::TooLarge)?;
         Some((signature, text, linkedit, dataoff, datasize, filesize, vmsize))
     } else {
@@ -383,7 +396,7 @@ pub fn assemble(
         .map_err(|cause| BundleError::Integer { what: "payload offset", cause })?;
     let launcher = launcher.get(..payload_offset).ok_or(BundleError::Bounds)?;
     let marker = launcher_marker(launcher)?;
-    let mut out = LinearGuard::new(Vec::try_with_capacity(final_len).map_err(|_| BundleError::TooLarge)?, move |v| v.drop_with(alloc));
+    let mut out = LinearGuard::new(Vec::try_with_capacity(final_len).map_err(BundleError::Allocation)?, move |v| v.drop_with(alloc));
     out.extend_from_slice(launcher);
     *out.get_mut(marker + BUNDLE_LAUNCHER_MARKER.len() - 1).ok_or(BundleError::LauncherMarker)? = BUNDLE_REQUIRED_BYTE;
     out.extend_from_slice(payload);

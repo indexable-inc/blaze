@@ -261,7 +261,7 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
         }
         vm_end = vm.checked_add(mem).ok_or(DescriptorError::NotDylib)?;
         if len != 0 {
-            file_end = base.checked_add(len).ok_or(DescriptorError::NotDylib)?;
+            file_end = base.checked_add(len).ok_or(DescriptorError::Truncated { what: "a Mach-O segment", at: base })?;
         }
         if name16(file, c + 8, b"__DATA") {
             for k in 0..nsects {
@@ -282,8 +282,12 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
             }
         }
     }
-    if at != commands.len() || usize::try_from(file_end).map_err(|_| DescriptorError::NotDylib)? > file.len() {
+    if at != commands.len() {
         return Err(DescriptorError::NotDylib);
+    }
+    let past_file = DescriptorError::Truncated { what: "the Mach-O segment extent", at: file_end };
+    if usize::try_from(file_end).map_err(|_| past_file)? > file.len() {
+        return Err(past_file);
     }
     data.ok_or(DescriptorError::NoData)
 }

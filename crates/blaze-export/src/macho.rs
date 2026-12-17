@@ -419,7 +419,9 @@ pub(crate) struct ChainTooLarge {
     pub at: Option<u64>,
 }
 
-enum ChainError {
+#[derive(Debug)]
+pub(crate) enum ChainError {
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
     Format(ChainTooLarge),
     Runner { what: &'static str, error: RunnerError },
     Incomplete { what: &'static str },
@@ -443,15 +445,8 @@ pub(crate) fn chained_fixups<'n, F: Sync>(
     segs: &[ChainSeg],
     rows: ImportRows,
     imports: &[ChainImport<'n>],
-) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainError> using alloc: Alloc<'_> {
     chained_fixups_par(fixups, slot, segs, rows, imports, &SequentialExportRunner)
-        .map_err(|error| match error {
-            ChainError::Format(e) => e,
-            // SequentialExportRunner executes inline and always returns Ok(()).
-            ChainError::Runner { what, .. } | ChainError::Incomplete { what } => {
-                ChainTooLarge { cause: None, what, len: 0, at: None }
-            }
-        })
 }
 
 /// Parallel `chained_fixups`: encodes chained pointer values in parallel across `fixups` and
@@ -467,7 +462,8 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
 ) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainError> using alloc: Alloc<'_> {
     let slot_ref = &slot;
     let imports_len = usize_to_u64(imports.len());
-    let mut encoded = LinearGuard::new(CapVec::try_from_elem(None, fixups.len()).map_err(|_| ChainTooLarge { cause: None, what: "allocating chained pointers", len: usize_to_u64(fixups.len()), at: None })?, move |v| v.drop_with(alloc));
+    let mut encoded = LinearGuard::new(CapVec::try_from_elem(None, fixups.len())
+        .map_err(|cause| ChainError::Allocation { what: "chained pointers", cause })?, move |v| v.drop_with(alloc));
     runner.try_for_each_chunk_mut(encoded.as_mut_slice(), 512, |start, chunk| {
         for (i, out_slot) in chunk.iter_mut().enumerate() {
             let k = start + i;
@@ -506,7 +502,8 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
             });
         }
     }).map_err(|error| ChainError::Runner { what: "Mach-O chained pointers", error })?;
-    let mut slots = LinearGuard::new(CapVec::try_with_capacity(fixups.len()).map_err(|_| ChainTooLarge { cause: None, what: "allocating chained slots", len: usize_to_u64(fixups.len()), at: None })?, move |v| v.drop_with(alloc));
+    let mut slots = LinearGuard::new(CapVec::try_with_capacity(fixups.len())
+        .map_err(|cause| ChainError::Allocation { what: "chained slots", cause })?, move |v| v.drop_with(alloc));
     for &entry in encoded.iter() {
         slots.push(entry.ok_or(ChainError::Incomplete { what: "Mach-O chained pointers" })??);
     }
@@ -599,9 +596,8 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     if usize_to_u64(cursor) > u64::from(u32::MAX) {
         return Err(ChainTooLarge { what: "chained starts size", len: usize_to_u64(cursor), ..alignment }.into());
     }
-    blob.try_resize(cursor, 0).map_err(|_| ChainTooLarge {
-        what: "allocating chained page starts", len: usize_to_u64(cursor), ..alignment
-    })?;
+    blob.try_resize(cursor, 0)
+        .map_err(|cause| ChainError::Allocation { what: "chained page starts", cause })?;
     if !seg_plans.is_empty() {
         let mut seg_done = LinearGuard::new(CapVec::from_elem(None, seg_plans.len()), move |v| v.drop_with(alloc));
         let seg_plans_slice = seg_plans.as_slice();
@@ -696,7 +692,8 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         .filter(|&n| n <= u64::from(u32::MAX))
         .ok_or(pool_error)?;
     let padded_end = usize::try_from(padded_end).map_err(|cause| ChainTooLarge { cause: Some(cause), ..pool_error })?;
-    blob.try_reserve_exact(padded_end - symbols_at).map_err(|_| pool_error)?;
+    blob.try_reserve_exact(padded_end - symbols_at)
+        .map_err(|cause| ChainError::Allocation { what: "chained symbol pool", cause })?;
     for row in imports.iter() {
         blob.extend_from_slice(row.lead);
         blob.extend_from_slice(row.name);
@@ -1003,6 +1000,7 @@ fn chained_par<'n, R: ExportRunner>(
     }
     let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, runner)
         .map_err(|error| match error {
+            ChainError::Allocation { what, cause } => ExportError::Allocation { what, cause },
             ChainError::Runner { what, error } => ExportError::Runner { what, error },
             ChainError::Incomplete { what } => ExportError::IncompleteWorker { what },
             ChainError::Format(e) => match e.cause {
@@ -2165,7 +2163,7 @@ pub(crate) fn inspect_macho_for_patch(
                     return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
                 }
                 let sections = ends.accept(command, usize_to_u64(cmds_end))
-                    .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                    .map_err(PatchSkipReason::Segment)?;
                 let name = command.get(8..24).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
                 let fileoff = rd_u64(command, 40).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
                 let filesize = rd_u64(command, 48).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
@@ -2525,7 +2523,8 @@ mod par_tests {
             words.free();
             blob.free();
             match chained_fixups(&[large], slot, &segs, ImportRows::Plain, &[]) {
-                Err(error) => assert_eq!(error.what, "a segment's 16-bit page count"),
+                Err(ChainError::Format(error)) => assert_eq!(error.what, "a segment's 16-bit page count"),
+                Err(error) => panic!("unexpected chained fixup failure: {error:?}"),
                 Ok((blob, words)) => {
                     words.free();
                     blob.free();
