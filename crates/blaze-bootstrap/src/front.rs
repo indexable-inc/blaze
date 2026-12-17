@@ -10665,7 +10665,9 @@ fn resolve_callee(
         })?;
         return Ok(Instance { item: *handler, args: List::EMPTY });
     }
-    if world.items.get(&callee.item).map_or(false, |info| info.foreign_abi.is_some()) {
+    if world.items.get(&callee.item).map_or(false, |info| info.foreign_abi.is_some())
+        && !world.raw_dylibs.contains_key(&callee.item)
+    {
         let sig = world.fn_sigs.get(&callee.item).ok_or(BuildError::MissingRecord { item: callee.item })?;
         // Failed attributes have their original diagnostic at the import sink.
         if let Ok(Some(name)) = &sig.symbol {

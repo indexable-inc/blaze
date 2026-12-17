@@ -11,7 +11,7 @@ use blaze_sys::windows::{
     Handle, OwnedHandle, WinError,
     console::{StdStream, std_handle},
     foundation::{
-        ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NO_DATA,
+        ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_DATA,
         duplicate_handle, handle_inheritable, set_handle_inherit,
     },
     fs::write_file_sync,
@@ -47,7 +47,7 @@ pub(crate) fn pair(size: u32) -> Result<(Channel, [OwnedHandle; 2], OsString), W
 }
 
 fn os(op: ChannelOp, why: WinError) -> ChannelError {
-    ChannelError::Os { op, os: why.code().cast_signed() }
+    ChannelError::Os { op, os: why.code() as i32 }
 }
 
 fn invalid() -> ChannelError {
@@ -124,8 +124,8 @@ impl Channel {
         clock: &impl Clock,
     ) -> Result<Message, ChannelError> {
         loop {
-            let want = if let Some(prefix) = into.first_chunk::<PREFIX>() {
-                let len = u32::from_be_bytes(*prefix);
+            let want = if let [a, b, c, d, ..] = into.as_slice() {
+                let len = u32::from_be_bytes([*a, *b, *c, *d]);
                 if len > most {
                     return Err(ChannelError::TooLong { len, most });
                 }
@@ -139,10 +139,17 @@ impl Channel {
             }
             // Read only what the current frame lacks. Never allocate a body
             // until the prefix has been checked against the caller's bound.
-            into.resize(at + (want - at).min(CHUNK), 0);
-            let result = self.reader.read_some(&mut into[at..], deadline, clock);
-            let added = match &result { Ok(Read::Bytes(n)) => *n, _ => 0 };
-            into.truncate(at + added);
+            let ask = (want - at).min(CHUNK);
+            into.try_reserve(ask).map_err(|_| os(ChannelOp::Read, WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+            // Do not leave initialized padding in the inbox if the clock unwinds.
+            let mut pending = blaze_own::LinearGuard::new(&mut *into, |buf| buf.truncate(at));
+            pending.resize(at + ask, 0);
+            let result = self.reader.read_some(&mut pending.as_mut_slice()[at..], deadline, clock);
+            let added = match &result {
+                Ok(Read::Bytes(n)) => *n,
+                Ok(Read::Deadline | Read::Closed) | Err(_) => 0,
+            };
+            blaze_own::LinearGuard::dismiss(pending).truncate(at + added);
             match result? {
                 Read::Bytes(_) => {}
                 Read::Deadline => return Ok(Message::Deadline),

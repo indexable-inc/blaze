@@ -229,7 +229,7 @@ pub(crate) fn message_columns<const S: usize>(blocks: &[&[u8; BLOCK_LEN]; S]) ->
     let mut out = [Simd::<u32, S>::splat(0); 16];
     for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
-        for (lane, block) in input.iter_mut().zip(blocks) {
+        for (lane, &block) in input.iter_mut().zip(blocks) {
             let mut words = [0u32; S];
             for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4).skip(at * S)) {
                 if let [a, b, c, d] = bytes {

@@ -1759,7 +1759,9 @@ mod cache_tests {
         let record = emit(TargetSpec::LinuxArm64, 2, None, alloc);
         let key = FnCacheKey([7; 32]);
         let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
-        assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
+        let (decoded, code_len) = decode_cache_entry(&key, &frame, alloc).unwrap();
+        assert_eq!(decoded.as_slice(), record.as_slice());
+        assert_eq!(code_len, read(record.as_slice()).unwrap().code().len());
         let other = FnCacheKey([8; 32]);
         assert!(decode_cache_entry(&other, &frame, alloc).is_none());
         frame[8..40].copy_from_slice(&other.0);

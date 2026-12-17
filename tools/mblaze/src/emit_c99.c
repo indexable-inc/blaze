@@ -5846,6 +5846,8 @@ static void emit_iter_loop(MbEmitter *em, const MbExpr *e) {
     const MbExpr *plan = e->callee;
     MbStr it = iter_state(em, e->cond, false);
     MbStr next = em_fresh_tmp(em, "_mb_next");
+    const MbDropLocal *base = em->drop_locals;
+    register_iter_callbacks(em, e->cond->resolved_ty, it);
     MbLabelFrame *label = em_push_label(em, e, true, mb_str_empty(), NULL);
     if (label == NULL) { return; }
     iter_line(em, mb_str_from_cstr("for (;;) {"));

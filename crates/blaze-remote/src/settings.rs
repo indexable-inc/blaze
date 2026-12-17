@@ -286,8 +286,6 @@ pub(crate) fn read_whole<'a>(
     path: &std::path::Path, most: u64, alloc: Alloc<'a>,
 ) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
     use std::io::Read;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     reject_symlinks(path).map_err(FileWhy::Io)?;
     let file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -297,6 +295,10 @@ pub(crate) fn read_whole<'a>(
     let metadata = file.metadata().map_err(FileWhy::Io)?;
     if !metadata.is_file() {
         return Err(FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a regular cache file")));
+    }
+    #[cfg(windows)]
+    if _secret {
+        blaze_core::fs::check_secret_file(&file).map_err(FileWhy::Io)?;
     }
     #[cfg(unix)]
     let mode = metadata.permissions().mode();

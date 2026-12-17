@@ -52,7 +52,7 @@ impl TargetSpec {
         }
         #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
         {
-            Self::WindowsArm64
+            Some(Self::WindowsArm64)
         }
         #[cfg(not(any(
             all(target_arch = "aarch64", target_os = "macos"),
