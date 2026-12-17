@@ -16,6 +16,7 @@ use std::{
     vec::Vec,
 };
 
+use blaze_own::Int;
 use blaze_rng::SplitMix64 as Rng;
 use blaze_sim::{Broke, Config, Tape};
 
@@ -44,21 +45,125 @@ trait Case: RadixKey + Debug {
     }
 }
 
-macro_rules! int_case {
-    ($($t:ty),*) => {$(
-        impl Case for $t {
-            const NAME: &'static str = stringify!($t);
-            fn make(raw: u64, extra: u64) -> $t {
-                (u128::from(extra) << 64 | u128::from(raw)) as $t
-            }
-            fn order(a: &$t, b: &$t) -> Ordering {
-                a.cmp(b)
-            }
-        }
-    )*};
+impl Case for u8 {
+    const NAME: &'static str = "u8";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<u8>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
 }
 
-int_case!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+impl Case for u16 {
+    const NAME: &'static str = "u16";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<u16>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for u32 {
+    const NAME: &'static str = "u32";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<u32>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for u64 {
+    const NAME: &'static str = "u64";
+    fn make(raw: u64, _: u64) -> Self {
+        raw
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for u128 {
+    const NAME: &'static str = "u128";
+    fn make(raw: u64, extra: u64) -> Self {
+        u128::from(extra) << 64 | u128::from(raw)
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for usize {
+    const NAME: &'static str = "usize";
+    fn make(raw: u64, extra: u64) -> Self {
+        u128::make(raw, extra).truncate_to::<usize>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for i8 {
+    const NAME: &'static str = "i8";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<i8>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for i16 {
+    const NAME: &'static str = "i16";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<i16>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for i32 {
+    const NAME: &'static str = "i32";
+    fn make(raw: u64, _: u64) -> Self {
+        raw.truncate_to::<i32>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for i64 {
+    const NAME: &'static str = "i64";
+    fn make(raw: u64, _: u64) -> Self {
+        i64::from_ne_bytes(raw.to_ne_bytes())
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for i128 {
+    const NAME: &'static str = "i128";
+    fn make(raw: u64, extra: u64) -> Self {
+        i128::from_ne_bytes(u128::make(raw, extra).to_ne_bytes())
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+impl Case for isize {
+    const NAME: &'static str = "isize";
+    fn make(raw: u64, extra: u64) -> Self {
+        u128::make(raw, extra).truncate_to::<isize>()
+    }
+    fn order(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+}
 
 impl Case for bool {
     const NAME: &'static str = "bool";
@@ -73,7 +178,7 @@ impl Case for bool {
 impl Case for char {
     const NAME: &'static str = "char";
     fn make(raw: u64, _: u64) -> char {
-        let at = (raw % 0x11_0000) as u32;
+        let at = u32::try_from(raw % 0x11_0000).expect("Unicode range");
         char::from_u32(at).unwrap_or(char::from_u32(at % 0xD800).unwrap())
     }
     fn order(a: &char, b: &char) -> Ordering {
@@ -84,7 +189,7 @@ impl Case for char {
 impl Case for NonZero<u32> {
     const NAME: &'static str = "NonZero<u32>";
     fn make(raw: u64, _: u64) -> NonZero<u32> {
-        NonZero::new((raw as u32).max(1)).unwrap()
+        NonZero::new(raw.truncate_to::<u32>().max(1)).unwrap()
     }
     fn order(a: &NonZero<u32>, b: &NonZero<u32>) -> Ordering {
         a.cmp(b)
@@ -94,7 +199,7 @@ impl Case for NonZero<u32> {
 impl Case for NonZero<i16> {
     const NAME: &'static str = "NonZero<i16>";
     fn make(raw: u64, _: u64) -> NonZero<i16> {
-        NonZero::new(raw as i16).unwrap_or(NonZero::<i16>::MIN)
+        NonZero::new(raw.truncate_to::<i16>()).unwrap_or(NonZero::<i16>::MIN)
     }
     fn order(a: &NonZero<i16>, b: &NonZero<i16>) -> Ordering {
         a.cmp(b)
@@ -104,10 +209,13 @@ impl Case for NonZero<i16> {
 const F64_SPECIAL: [f64; 10] =
     [0.0, -0.0, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, -1.0, f64::MIN_POSITIVE, -5e-324];
 
+const F32_SPECIAL: [f32; 10] =
+    [0.0, -0.0, f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0, f32::MIN_POSITIVE, -f32::from_bits(1)];
+
 impl Case for f64 {
     const NAME: &'static str = "f64";
     fn make(raw: u64, _: u64) -> f64 {
-        if raw % 4 == 0 { F64_SPECIAL[(raw / 4 % 10) as usize] } else { f64::from_bits(raw) }
+        if raw % 4 == 0 { F64_SPECIAL[usize::try_from(raw / 4 % 10).expect("special index")] } else { f64::from_bits(raw) }
     }
     fn order(a: &f64, b: &f64) -> Ordering {
         a.total_cmp(b)
@@ -117,7 +225,7 @@ impl Case for f64 {
 impl Case for f32 {
     const NAME: &'static str = "f32";
     fn make(raw: u64, _: u64) -> f32 {
-        if raw % 4 == 0 { F64_SPECIAL[(raw / 4 % 10) as usize] as f32 } else { f32::from_bits(raw as u32) }
+        if raw % 4 == 0 { F32_SPECIAL[usize::try_from(raw / 4 % 10).expect("special index")] } else { f32::from_bits(raw.truncate_to::<u32>()) }
     }
     fn order(a: &f32, b: &f32) -> Ordering {
         a.total_cmp(b)
@@ -127,7 +235,7 @@ impl Case for f32 {
 impl Case for (u32, u32) {
     const NAME: &'static str = "(u32, u32)";
     fn make(raw: u64, _: u64) -> (u32, u32) {
-        ((raw >> 32) as u32, raw as u32)
+        ((raw >> 32).truncate_to::<u32>(), raw.truncate_to::<u32>())
     }
     fn order(a: &(u32, u32), b: &(u32, u32)) -> Ordering {
         a.cmp(b)
@@ -137,7 +245,7 @@ impl Case for (u32, u32) {
 impl Case for (i8, u64) {
     const NAME: &'static str = "(i8, u64)";
     fn make(raw: u64, extra: u64) -> (i8, u64) {
-        (extra as i8, raw)
+        (extra.truncate_to::<i8>(), raw)
     }
     fn order(a: &(i8, u64), b: &(i8, u64)) -> Ordering {
         a.cmp(b)
@@ -147,7 +255,7 @@ impl Case for (i8, u64) {
 impl Case for (f64, u8) {
     const NAME: &'static str = "(f64, u8)";
     fn make(raw: u64, extra: u64) -> (f64, u8) {
-        (f64::make(raw, 0), extra as u8)
+        (f64::make(raw, 0), extra.to_le_bytes()[0])
     }
     fn order(a: &(f64, u8), b: &(f64, u8)) -> Ordering {
         a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
@@ -157,7 +265,7 @@ impl Case for (f64, u8) {
 impl Case for [u16; 3] {
     const NAME: &'static str = "[u16; 3]";
     fn make(raw: u64, _: u64) -> [u16; 3] {
-        [(raw >> 32) as u16, (raw >> 16) as u16, raw as u16]
+        [(raw >> 32).truncate_to::<u16>(), (raw >> 16).truncate_to::<u16>(), raw.truncate_to::<u16>()]
     }
     fn order(a: &[u16; 3], b: &[u16; 3]) -> Ordering {
         a.cmp(b)
@@ -167,7 +275,7 @@ impl Case for [u16; 3] {
 impl Case for (u128, i64) {
     const NAME: &'static str = "(u128, i64)";
     fn make(raw: u64, extra: u64) -> (u128, i64) {
-        (u128::from(extra >> 60) << 100 | u128::from(raw >> 40), raw as i64)
+        (u128::from(extra >> 60) << 100 | u128::from(raw >> 40), i64::from_ne_bytes(raw.to_ne_bytes()))
     }
     fn order(a: &(u128, i64), b: &(u128, i64)) -> Ordering {
         a.cmp(b)
@@ -258,7 +366,7 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
     ensure(same_all(&got, &expect), || format!("sort_in differs (sort differs) for {n} {name}: {v:?} gave {got:?}"))?;
 
     // Stability: each key paired with its index; std's stable sort is the reference.
-    let mut tagged: Vec<(T, u32)> = v.iter().enumerate().map(|(at, &k)| (k, at as u32)).collect();
+    let mut tagged: Vec<(T, u32)> = v.iter().enumerate().map(|(at, &k)| (k, u32::try_from(at).expect("case index"))).collect();
     let mut stable = tagged.clone();
     stable.sort_by(|a, b| T::order(&a.0, &b.0));
     crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut tagged, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
@@ -430,7 +538,7 @@ fn images_order_as_the_standard_form() {
     pairs::<isize>(&make_all(&raws));
     pairs::<(i8, u64)>(&make_all(&raws));
     pairs::<f64>(&F64_SPECIAL);
-    pairs::<f32>(&F64_SPECIAL.map(|x| x as f32));
+    pairs::<f32>(&F32_SPECIAL);
 }
 
 #[test]
@@ -500,7 +608,7 @@ fn sort_by_key_moves_owned_values() {
         let mut rng = Rng::new(tape.next_u64("seed"));
         let distinct = 1 + tape.below(300, "distinct");
         let mut v: Vec<(u16, String)> =
-            (0..n).map(|at| (rng.below(distinct) as u16, format!("value {at}"))).collect();
+            (0..n).map(|at| (u16::try_from(rng.below(distinct)).expect("bounded key"), format!("value {at}"))).collect();
         let mut expect = v.clone();
         expect.sort_by_key(|pair| pair.0);
         crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut v, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
@@ -535,7 +643,7 @@ fn stable_sort_of_other_types_equals_std() {
         let mut rng = Rng::new(tape.next_u64("seed"));
         let distinct = 1 + tape.below(40, "distinct");
         let mut v: Vec<Keyed> =
-            (0..n).map(|at| Keyed { key: rng.below(distinct) as u8, payload: at as u32 }).collect();
+            (0..n).map(|at| Keyed { key: u8::try_from(rng.below(distinct)).expect("bounded key"), payload: u32::try_from(at).expect("case index") }).collect();
         if tape.coin("presorted") {
             v.sort_by_key(|k| u32::MAX - k.payload);
         }
@@ -588,7 +696,7 @@ fn a_panic_in_the_comparator_keeps_every_value() {
 fn vector_find_equals_scalar_at_every_length_and_alignment() {
     fn each<T: Copy + PartialEq + Debug>(make: impl Fn(u64) -> T, find: fn(&[T], T) -> Option<usize>) {
         let longest = if cfg!(miri) { 40 } else { 150 };
-        let buffer: Vec<T> = (0..longest + 16).map(|at| make(at as u64 % 7)).collect();
+        let buffer: Vec<T> = (0..longest + 16).map(|at| make(u64::try_from(at % 7).expect("small residue"))).collect();
         let needle = make(100);
         for offset in 0..16 {
             for len in 0..=longest {
@@ -611,15 +719,15 @@ fn vector_find_equals_scalar_at_every_length_and_alignment() {
             }
         }
     }
-    each(|x| x as u16, search::find_lanes::<u16, 8>);
-    each(|x| x as u32, search::find_lanes::<u32, 4>);
+    each(|x| u16::try_from(x).expect("small input"), search::find_lanes::<u16, 8>);
+    each(|x| u32::try_from(x).expect("small input"), search::find_lanes::<u32, 4>);
     each(|x| x, search::find_lanes::<u64, 2>);
 }
 
 #[test]
 fn vector_mismatch_equals_scalar_at_every_length_and_alignment() {
     let longest = if cfg!(miri) { 70 } else { 200 };
-    let a: Vec<u8> = (0..longest + 16).map(|at| (at * 7 % 251) as u8).collect();
+    let a: Vec<u8> = (0..longest + 16).map(|at| u8::try_from(at * 7 % 251).expect("residue")).collect();
     for offset in 0..16 {
         for len in 0..=longest {
             let x = &a[offset..offset + len];
@@ -658,14 +766,14 @@ fn compares<T: Ord + Copy + Debug>(tape: &Tape, make: impl Fn(u64) -> T) -> Resu
 
 fn any_compare(tape: &Tape) -> Result<(), Broke> {
     match tape.below(8, "type") {
-        0 => compares(tape, |x| x as u8),
-        1 => compares(tape, |x| x as i16 - 7),
-        2 => compares(tape, |x| x as u32 * 0x0101_0101),
-        3 => compares(tape, |x| x as i32 - 9),
-        4 => compares(tape, |x| (x as i64 - 3) << 40),
-        5 => compares(tape, |x| char::from_u32(x as u32 + 0x3b1).unwrap()),
-        6 => compares(tape, |x| [x as u8, 3, (x * 5) as u8]),
-        _ => compares(tape, |x| x as u128 * 0x1_0000_0001),
+        0 => compares(tape, |x| u8::try_from(x).expect("small input")),
+        1 => compares(tape, |x| i16::try_from(x).expect("small input") - 7),
+        2 => compares(tape, |x| u32::try_from(x).expect("small input") * 0x0101_0101),
+        3 => compares(tape, |x| i32::try_from(x).expect("small input") - 9),
+        4 => compares(tape, |x| (i64::try_from(x).expect("small input") - 3) << 40),
+        5 => compares(tape, |x| char::from_u32(u32::try_from(x).expect("small input") + 0x3b1).unwrap()),
+        6 => compares(tape, |x| [u8::try_from(x).expect("small input"), 3, u8::try_from(x * 5).expect("small product")]),
+        _ => compares(tape, |x| u128::from(x) * 0x1_0000_0001),
     }
 }
 
@@ -709,12 +817,12 @@ fn the_oracle_catches_a_short_lower_bound() {
 
 #[test]
 fn the_oracle_catches_a_misordered_find() {
-    control(Plant::FindSecondVectorFirst, "position differs", |tape| compares(tape, |x| x as u32));
+    control(Plant::FindSecondVectorFirst, "position differs", |tape| compares(tape, |x| u32::try_from(x).expect("small input")));
 }
 
 #[test]
 fn the_oracle_catches_a_skipped_mismatch_vector() {
-    control(Plant::MismatchSkipsVector, "cmp differs", |tape| compares(tape, |x| x as u64));
+    control(Plant::MismatchSkipsVector, "cmp differs", |tape| compares(tape, |x| x));
 }
 
 #[test]
@@ -733,7 +841,7 @@ fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     crate::sort_in(counting.handle(), &mut v).unwrap();
     let mut same = vec![5u64; n];
     crate::sort_in(counting.handle(), &mut same).unwrap();
-    let mut wide: Vec<_> = (0..crate::LSD_FROM).map(|i| [i as u64, 0, 0]).collect();
+    let mut wide: Vec<_> = (0..crate::LSD_FROM).map(|i| [u64::try_from(i).expect("case index"), 0, 0]).collect();
     crate::sort_in(counting.handle(), &mut wide).unwrap();
     wide.reverse();
     crate::sort_in(counting.handle(), &mut wide).unwrap();

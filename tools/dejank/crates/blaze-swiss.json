@@ -1,5 +1,15 @@
 {
   "crate": "blaze-swiss",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Public sync::SpinGuard Deref and DerefMut are required by crates/blaze-ids/src/lib.rs. Sharded::intern reads claimed.next and claimed.end at 715 and 721, assigns *claimed at 719 and increments claimed.next at 730. Model::run also calls self.made.lock().push at 1348 with the blaze_check guard alias.",
+    "At::index, find_or_vacant and vacant panic on overflow or exhaustion. Callers include crates/blaze-hash/src/raw.rs:188,213,442, cap.rs:249,335,722, frame_map.rs:312,401 and unmanaged_map.rs:283, plus crates/intern/src/arena.rs (probe, vacancy and hash index).",
+    "Index::vacancy, Index::insert, Index::table_failure, Built::swap and Backoff::long_round retain allocation, writer-state, capacity, publication and hang panics. crates/blaze-ids/src/lib.rs:675-683,707,737-739 relies on Grow::build, Built::publish, Backoff::snooze and Index::vacancy. crates/blaze-swiss/examples/index_cost.rs:116 calls Index::insert.",
+    "Unchecked production indexing remains in find_in and holds (probe groups), Grow::try_build (group values and successor log), and put (group and slot). Infallible writes cannot silently skip an invalid destination.",
+    "Table::try_new_in builds both allocator-owned boxed slices via blaze_own::Vec::try_with_capacity_in. The published tables must outlive the build scope.",
+    "Rust edition derives on the all-public fields of Ctrl, At, BackoffLimits and Hang require review when switching to Blaze auto-derives.",
+    "The no_std crate still imports std for tests. lib.rs uses scoped threads, Mutex, atomic keys, Vec, Box, BTreeMap and model Arc. sync.rs uses scoped threads, atomics, Vec, catch_unwind, String and format! to test initializer recovery and hang messages."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -83,6 +93,7 @@
     "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed probe and publication bounds, infallible insertion contracts and the synchronization hang guard.",
     "H368 source review. Restored .addr() in the cache-line alignment assertion after Stage-0 gained pointer address support in #4188.",
     "H407 source review. Grow::try_build returns AllocFailure. Table::try_new_in reserves both blocks before initializing either. A FailAt regression covers both refusals, storage cleanup, growth retry and retained keys. Vacancy carries a checked log entry to fill. The live group slice bounds doubling before layout checks.",
-    "H407 kept At::index, find_or_vacant and vacant for blaze-hash, Index::vacancy, Grow::build, Built::publish and Backoff::snooze for blaze-ids, and Index::insert for the unowned index_cost example. blaze-mem re-exports this crate. No public stored-allocator container signatures. The private group and log slices still use Vec into Box<[T], A> because cap::Box requires Sized and a scoped BrandedVec cannot escape into published levels of the allocator-generic Rust 2024 Index."
+    "H407 kept At::index, find_or_vacant and vacant for blaze-hash, Index::vacancy, Grow::build, Built::publish and Backoff::snooze for blaze-ids, and Index::insert for the unowned index_cost example. blaze-mem re-exports this crate. No public stored-allocator container signatures. The private group and log slices still use Vec into Box<[T], A> because cap::Box requires Sized and a scoped BrandedVec cannot escape into published levels of the allocator-generic Rust 2024 Index.",
+    "H428 source audit removed all numeric casts and changed Claim::fill to ManuallyDrop at the existing disarm point. A failing initializer still drops the live claim. Table creation and publication now avoid direct level indexing. The own module scopes unsafe operations with a reasoned unsafe_code expectation. mblaze bootstrap lists blaze_swiss and its resolver supports slice patterns, is_some_and and ManuallyDrop. No builds or tests ran."
   ]
 }

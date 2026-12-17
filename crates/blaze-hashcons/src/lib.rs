@@ -29,7 +29,7 @@
 
 // The tests' models and printing.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod content_map;
 

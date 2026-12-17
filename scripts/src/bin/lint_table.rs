@@ -631,23 +631,28 @@ fn table(rustc: &Rustc, commit: &str) -> String {
     let unregistered: Vec<Lint> = rustc.lints.values().filter(|it| !seen.contains(&it.ident)).cloned().collect();
 
     let mut body = String::new();
+    let emit = |result: std::fmt::Result| {
+        if let Err(error) = result {
+            fail(SCRIPT, &format!("format lint table: {error}"));
+        }
+    };
     let lints = |body: &mut String, doc: &str, name: &str, lints: &[Lint]| {
-        _ = writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[Lint] = &[");
+        emit(writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[Lint] = &["));
         for lint in lints {
             // blaze's own lint of the word in a string: say whose text it is.
             if lint.desc.contains("dyn ") {
                 body.push_str("    // dyn: rustc's text of the lint, no trait object\n");
             }
-            _ = write!(body, "    Lint::new({:?}, Level::{}, {:?})", lint.name, lint.level, lint.desc);
+            emit(write!(body, "    Lint::new({:?}, Level::{}, {:?})", lint.name, lint.level, lint.desc));
             if let Some(reason) = &lint.reason {
                 let deps = if lint.report_in_deps { "fcw_deps" } else { "fcw" };
-                _ = write!(body, ".{deps}({reason})");
+                emit(write!(body, ".{deps}({reason})"));
                 if !lint.explain_reason {
                     body.push_str(".unexplained()");
                 }
             }
             if let Some((edition, level)) = &lint.edition {
-                _ = write!(body, ".edition(Edition::{edition}, Level::{level})");
+                emit(write!(body, ".edition(Edition::{edition}, Level::{level})"));
             }
             if let Some(gate) = &lint.gate {
                 let issue = match rustc.issues.get(gate) {
@@ -655,7 +660,7 @@ fn table(rustc: &Rustc, commit: &str) -> String {
                     Some(None) => "None".to_owned(),
                     None => fail(SCRIPT, &format!("{}: no feature `{gate}` in rustc_feature's unstable.rs", lint.name)),
                 };
-                _ = write!(body, ".gate({gate:?}, {issue})");
+                emit(write!(body, ".gate({gate:?}, {issue})"));
             }
             for (flag, method) in [
                 (lint.external, "external"),
@@ -664,7 +669,7 @@ fn table(rustc: &Rustc, commit: &str) -> String {
                 (lint.ignore_deny_warnings, "ignore_deny_warnings"),
             ] {
                 if flag {
-                    _ = write!(body, ".{method}()");
+                    emit(write!(body, ".{method}()"));
                 }
             }
             body.push_str(",\n");
@@ -686,22 +691,22 @@ fn table(rustc: &Rustc, commit: &str) -> String {
     lints(&mut body, "/// `register_internals`: the internal early pass's, then the internal late pass's.", "INTERNAL", &internal);
 
     // The groups: `add_lint_group!("name", A, B, ..)`.
-    _ = writeln!(body, "\n/// `add_lint_group!`, in order.\n#[rustfmt::skip]\npub(super) const GROUPS: &[(&str, &[&str])] = &[");
+    emit(writeln!(body, "\n/// `add_lint_group!`, in order.\n#[rustfmt::skip]\npub(super) const GROUPS: &[(&str, &[&str])] = &["));
     for group in macro_calls(&rustc.lib, "add_lint_group") {
         let Some(Tok::Str(name)) = group.first() else { continue };
         let members: Vec<String> =
             group.iter().skip(1).filter_map(|it| ident(Some(it))).map(|it| format!("{:?}", rustc.name_of(it))).collect();
-        _ = writeln!(body, "    ({name:?}, &[{}]),", members.join(", "));
+        emit(writeln!(body, "    ({name:?}, &[{}]),", members.join(", ")));
     }
     body.push_str("];\n");
     let pairs = |body: &mut String, doc: &str, name: &str, method: &str, swap: bool| {
-        _ = writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[(&str, &str)] = &[");
+        emit(writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[(&str, &str)] = &["));
         for call in rustc.calls(method) {
             let [a, b] = call.as_slice() else {
                 fail(SCRIPT, &format!("`{method}` with other than two strings: {call:?}"))
             };
             let (a, b) = if swap { (b, a) } else { (a, b) };
-            _ = writeln!(body, "    ({a:?}, {b:?}),");
+            emit(writeln!(body, "    ({a:?}, {b:?}),"));
         }
         body.push_str("];\n");
     };
@@ -727,11 +732,11 @@ fn table(rustc: &Rustc, commit: &str) -> String {
         },
         None => Vec::new(),
     };
-    _ = writeln!(
+    emit(writeln!(
         body,
         "\n/// `register_ignored`: rustdoc's lints of old, before they were `rustdoc::`.\n#[rustfmt::skip]\npub(super) const IGNORED: &[&str] = &[{}];",
         ignored.join(", ")
-    );
+    ));
 
     // `rustc::internal`: `store.register_group(false, \"rustc::internal\", None, vec![LintId::of(X), ..])`.
     let mut members = Vec::new();
@@ -747,11 +752,11 @@ fn table(rustc: &Rustc, commit: &str) -> String {
             break;
         }
     }
-    _ = writeln!(
+    emit(writeln!(
         body,
         "\n/// The lints of the group `rustc::internal`, as `register_internals` lists them.\n#[rustfmt::skip]\npub(super) static INTERNAL_GROUP: &[&str] = &[{}];",
         members.join(", ")
-    );
+    ));
 
     let head = format!(
         "//! rustc's lints, groups and the renamed, removed and ignored names of its lint store, as\n\

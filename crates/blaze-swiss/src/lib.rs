@@ -639,7 +639,8 @@ impl<A: Allocator + Clone> Index<A> {
         if level == 0 {
             assert_eq!(len, 0, "nonzero length for an empty index");
             // clone: the allocator's handle, once per index.
-            let table = self.tables[0].get_or_init(|| match Table::try_new_in(1, self.alloc.clone()) {
+            let [first, ..] = &self.tables;
+            let table = first.get_or_init(|| match Table::try_new_in(1, self.alloc.clone()) {
                 Ok(table) => table,
                 Err(error) => self.table_failure(error),
             });
@@ -712,7 +713,7 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
     pub fn fill(self, hash: u64, value: u32) -> Option<Grow<'a, A>> {
         let index = self.index;
         let table = self.table;
-        put(&table.groups, hash, tag(hash), value, Ordering::Release);
+        let _ = put(&table.groups, hash, tag(hash), value, Ordering::Release);
         if let Some((entry, position)) = self.log {
             entry.store(value, Ordering::Relaxed);
             // Release: a grower that loads the count sees the entries below it.
@@ -817,8 +818,8 @@ impl<A: Allocator + Clone> Built<'_, A> {
         let Built { growing, level, table, copied: _ } = self;
         let index = growing.index;
         // Only vacancy can issue a Grow and it checks level < LEVELS first.
-        if index.tables[level].set(table).is_err() {
-            panic!("index level {level} published twice");
+        if !index.tables.get(level).is_some_and(|cell| cell.set(table).is_ok()) {
+            panic!("index level {level} out of bounds or published twice");
         }
         // Release: a reader that loads the new level sees the table's slots and, through the
         // caller's order, the values they name.
@@ -837,7 +838,7 @@ fn copy_log<'a, A: Allocator>(
         let value = entry.load(Ordering::Relaxed);
         let hash = hash_of(value);
         if !holds(&table.groups, hash, value) {
-            put(&table.groups, hash, tag(hash), value, Ordering::Relaxed);
+            let _ = put(&table.groups, hash, tag(hash), value, Ordering::Relaxed);
         }
     }
 }
@@ -906,12 +907,13 @@ mod tests {
             hit: impl Fn(usize) -> bool,
         ) -> Option<usize> {
             let mask = words.len() - 1;
-            let mut at = hash as usize & mask;
+            let masked = hash & u64::try_from(mask).expect("group mask");
+            let mut at = usize::try_from(masked).expect("masked hash");
             loop {
                 let word = words[at];
                 let mut hits = matching(word, tag, low);
                 while hits != 0 {
-                    let byte = (hits.trailing_zeros() / 8) as usize;
+                    let byte = blaze_int::idx(hits.trailing_zeros() / 8);
                     hits &= hits - 1;
                     if hit(at * slots + byte) {
                         return Some(at * slots + byte);
@@ -994,7 +996,7 @@ mod tests {
         let groups = 1usize << log_groups;
         let mut words = vec![0u64; groups];
         let mut keys = vec![u64::MAX; groups * SLOTS];
-        let total = (groups * SLOTS) as u64 * fill / 8;
+        let total = u64::try_from(groups * SLOTS).expect("small test table") * fill / 8;
         for _ in 0..total {
             let key = tape.next_u64("key") >> 60;
             let key_hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key << 57);
@@ -1054,20 +1056,21 @@ mod tests {
     #[should_panic(expected = "SwissTable miss without an empty slot")]
     fn exhausted_insert_probe_rejects_tombstones() {
         let mut word = Some(Ctrl::<2>(0x8080));
-        let _ = find_or_vacant(0, live_tag(0), 1, |_| word.take().expect("repeated group"), |_| None::<()>);
+        let result = find_or_vacant(0, live_tag(0), 1, |_| word.take().expect("repeated group"), |_| None::<()>);
+        assert!(result.is_err());
     }
 
     #[test]
     #[should_panic(expected = "SwissTable has no empty slot")]
     fn exhausted_vacancy_rejects_full_table() {
         let mut word = Some(Ctrl::<2>(0xffff));
-        vacant(0, 1, |_| word.take().expect("repeated group"));
+        let _ = vacant(0, 1, |_| word.take().expect("repeated group"));
     }
 
     #[test]
     fn tags_are_full_and_live_tags_never_dead() {
         for top in 0..128u64 {
-            assert_eq!(tag(top << 57), 0x80 | top as u8);
+            assert_eq!(tag(top << 57), 0x80 | u8::try_from(top).expect("seven tag bits"));
             assert!((0x81..=0xff).contains(&live_tag(top << 57)));
         }
     }
@@ -1111,7 +1114,7 @@ mod tests {
         {
             let want: Vec<usize> = (0..7)
                 .filter(|&slot| {
-                    let byte = (word >> (slot * 8)) as u8;
+                    let byte = word.to_le_bytes()[slot];
                     byte & 0x80 != 0 && byte != DEAD
                 })
                 .collect();
@@ -1152,15 +1155,15 @@ mod tests {
             let mut rng = blaze_rng::SplitMix64::new(seed);
             for step in 0..steps {
                 let key = rng.below(distinct);
-                let found = index.find(hash_of(key), |value| keys[value as usize] == key);
+                let found = index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key);
                 assert_eq!(found, model.get(&key).copied(), "seed {seed} step {step}");
                 if found.is_none() {
-                    let value = keys.len() as u32;
+                    let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
                     index.insert(model.len(), hash_of(key), value, |value| {
-                        hash_of(keys[value as usize])
+                        hash_of(keys[blaze_int::idx(value)])
                     });
-                    model.insert(key, value);
+                    assert_eq!(model.insert(key, value), None);
                 }
                 if step % (steps / 4) == 0 {
                     index.release_outgrown();
@@ -1169,7 +1172,7 @@ mod tests {
             assert!(index.capacity() >= model.len());
             index.release_outgrown();
             for (&key, &value) in &model {
-                assert_eq!(index.find(hash_of(key), |it| keys[it as usize] == key), Some(value));
+                assert_eq!(index.find(hash_of(key), |it| keys[blaze_int::idx(it)] == key), Some(value));
             }
         }
     }
@@ -1186,11 +1189,11 @@ mod tests {
             let held = tape.below(sized(400, 60), "held");
             for _ in 0..held {
                 let key = tape.below(500, "key");
-                if index.find(hash_of(key), |value| keys[value as usize] == key).is_none() {
-                    let value = keys.len() as u32;
+                if index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key).is_none() {
+                    let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
                     index.insert(keys.len() - 1, hash_of(key), value, |value| {
-                        hash_of(keys[value as usize])
+                        hash_of(keys[blaze_int::idx(value)])
                     });
                 }
             }
@@ -1200,11 +1203,11 @@ mod tests {
                 asked[7] = asked[tape.index(7, "duplicated")];
                 let found = index.find_many(
                     asked.map(hash_of),
-                    |value| assert!((value as usize) < keys.len(), "ahead of a held value"),
-                    |at, value| keys[value as usize] == asked[at],
+                    |value| assert!(blaze_int::idx(value) < keys.len(), "ahead of a held value"),
+                    |at, value| keys[blaze_int::idx(value)] == asked[at],
                 );
                 for (at, &key) in asked.iter().enumerate() {
-                    let one = index.find(hash_of(key), |value| keys[value as usize] == key);
+                    let one = index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key);
                     assert_eq!(found[at], one, "key {key} at {at} of {asked:?}");
                 }
             }
@@ -1228,7 +1231,7 @@ mod tests {
         let column: Box<[Key]> = (0..KEYS).map(|_| Key::new(u64::MAX)).collect();
         let len = Mutex::new(0usize);
         let intern = |key: u64| -> u32 {
-            let is = |value: u32| column[value as usize].load(Ordering::Relaxed) == key;
+            let is = |value: u32| column[blaze_int::idx(value)].load(Ordering::Relaxed) == key;
             if let Some(value) = index.find(hash_of(key), is) {
                 return value;
             }
@@ -1236,28 +1239,29 @@ mod tests {
             if let Some(value) = index.find(hash_of(key), is) {
                 return value;
             }
-            let value = *len as u32;
-            column[value as usize].store(key, Ordering::Relaxed);
+            let value = u32::try_from(*len).expect("test key count");
+            column[blaze_int::idx(value)].store(key, Ordering::Relaxed);
             index.insert(*len, hash_of(key), value, |value| {
-                hash_of(column[value as usize].load(Ordering::Relaxed))
+                hash_of(column[blaze_int::idx(value)].load(Ordering::Relaxed))
             });
             *len += 1;
             value
         };
+        let half = u64::try_from(KEYS / 2).expect("test key count");
         let early: Vec<u32> = (0..EARLY).map(intern).collect();
         std::thread::scope(|scope| {
             for worker in 0..sized(8u64, 3) {
                 let (intern, early, column, index) = (&intern, &early, &column, &index);
-                scope.spawn(move || {
-                    for n in 0..KEYS as u64 / 2 {
-                        let key = (n * 7 + worker * 131) % (KEYS as u64 / 2);
+                let _ = scope.spawn(move || {
+                    for n in 0..half {
+                        let key = (n * 7 + worker * 131) % half;
                         let value = intern(key);
-                        assert_eq!(column[value as usize].load(Ordering::Relaxed), key);
-                        let first = (n % EARLY) as usize;
-                        let found = index.find(hash_of(first as u64), |it| {
-                            column[it as usize].load(Ordering::Relaxed) == first as u64
+                        assert_eq!(column[blaze_int::idx(value)].load(Ordering::Relaxed), key);
+                        let first = n % EARLY;
+                        let found = index.find(hash_of(first), |it| {
+                            column[blaze_int::idx(it)].load(Ordering::Relaxed) == first
                         });
-                        assert_eq!(found, Some(early[first]));
+                        assert_eq!(found, Some(early[usize::try_from(first).expect("early key")]));
                     }
                 });
             }
@@ -1274,13 +1278,14 @@ mod tests {
         // Under Miri, enough for six levels: the sixth (32 groups) is made at the 73rd value.
         let keys: Vec<u64> = (0..sized(5_000, 200)).collect();
         for (len, &key) in keys.iter().enumerate() {
-            index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
+            let value = u32::try_from(len).expect("test key count");
+            index.insert(len, hash_of(key), value, |id| hash_of(keys[blaze_int::idx(id)]));
         }
         let levels = index.level.load(Ordering::Relaxed);
         assert!(levels > 5);
         for table in index.tables[..levels].iter().filter_map(Once::get) {
             for group in table.groups.iter() {
-                let at = std::ptr::from_ref(group).addr();
+                let at = core::ptr::from_ref(group).addr();
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
         }
@@ -1320,16 +1325,17 @@ mod tests {
         let index = blaze_alloc_count::assert_at_most(0, "a new index", || Index::new_in(heap().shared()));
         let keys: Vec<u64> = (0..sized(1_000, 100)).collect();
         for (len, &key) in keys.iter().enumerate() {
-            index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
+            let value = u32::try_from(len).expect("test key count");
+            index.insert(len, hash_of(key), value, |id| hash_of(keys[blaze_int::idx(id)]));
         }
         blaze_alloc_count::assert_at_most(0, "an index's finds", || {
             for &key in &keys {
                 assert_eq!(
-                    index.find(hash_of(key), |it| keys[it as usize] == key),
-                    Some(key as u32)
+                    index.find(hash_of(key), |it| keys[blaze_int::idx(it)] == key),
+                    Some(u32::try_from(key).expect("test key"))
                 );
             }
-            assert_eq!(index.find(hash_of(5_000), |it| keys[it as usize] == 5_000), None);
+            assert_eq!(index.find(hash_of(5_000), |it| keys[blaze_int::idx(it)] == 5_000), None);
         });
     }
 
@@ -1369,7 +1375,7 @@ mod model {
         blaze_check::model(|| {
             let index = Arc::new(Index::new_in(heap().shared()));
             for value in 0..4u32 {
-                index.insert(value as usize, HASH, value, |_| HASH);
+                index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
             }
             assert_eq!(index.capacity(), 4);
             let reader = {
@@ -1407,9 +1413,9 @@ mod model {
         blaze_check::model(move || {
             let index = Arc::new(Index::new_in(heap().shared()));
             for value in 0..BEFORE_GROWTH {
-                index.insert(value as usize, HASH, value, |_| HASH);
+                index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
             }
-            let len = Arc::new(Spin::new("swiss.test.writer", BEFORE_GROWTH as usize));
+            let len = Arc::new(Spin::new("swiss.test.writer", blaze_int::idx(BEFORE_GROWTH)));
             let grow = {
                 let mut len = len.lock();
                 let vacancy = index.vacancy(*len).expect("room below seven eighths");

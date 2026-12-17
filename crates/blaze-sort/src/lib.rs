@@ -70,6 +70,10 @@
 //! pair buffer's allocation and the gather are fixed costs); [`sort_in`] on 8-digit keys at
 //! 4096 (0.96x u64), the price of the varying-digit pass in front of [`lsd_from`].
 
+#![expect(
+    unsafe_code,
+    reason = "radix scatters, permutation, merge and SIMD reads carry local safety proofs"
+)]
 #![no_std]
 #![feature(min_specialization, rustc_attrs, portable_simd)]
 #![expect(internal_features, reason = "`min_specialization` and `rustc_specialization_trait`, within the subset std itself uses (the specializing impls' notes)")]

@@ -308,7 +308,8 @@ impl KnownNames {
         let mut remaining = members;
         while let [prefix @ .., last] = remaining {
             let [lo, hi, ..] = prefix.len().to_le_bytes();
-            by_declared[last.ordinal()] = u16::from_le_bytes([lo, hi]);
+            let (_, [slot, ..]) = by_declared.split_at_mut(last.ordinal()) else { return None };
+            *slot = u16::from_le_bytes([lo, hi]);
             remaining = prefix;
         }
         Some(KnownNames { by_declared })
@@ -323,9 +324,9 @@ impl KnownNames {
 
     /// The index in the set of the declared symbol `declared`, if it is a member.
     pub const fn get_declared(&self, declared: symbols::Declared) -> Option<u16> {
-        match self.by_declared[declared.ordinal()] {
-            KnownNames::NONE => None,
-            at => Some(at),
+        match self.by_declared.split_at(declared.ordinal()) {
+            (_, [at, ..]) if *at != KnownNames::NONE => Some(*at),
+            _ => None,
         }
     }
 }
@@ -343,7 +344,7 @@ mod tests {
         let q = Symbol::intern("?");
         assert_eq!(Symbol::intern("!"), bang);
         assert_eq!(Symbol::intern("hello"), hello);
-        assert!(text::end() as usize > symbols::STATIC + 1);
+        assert!(usize::try_from(text::end()).unwrap() > symbols::STATIC + 1);
         assert_ne!(hello, world);
         assert_ne!(bang, q);
         let default = Symbol::intern("default");
@@ -385,14 +386,15 @@ mod tests {
     #[test]
     fn declared_indices() {
         use crate::sym::Declared;
-        assert_eq!(sym::self_.declared_index(), Some(Declared::self_ as u16));
-        assert_eq!(Symbol::intern("self").declared_index(), Some(Declared::self_ as u16));
-        assert_eq!(sym::Self_.declared_index(), Some(Declared::Self_ as u16));
-        assert_eq!(Symbol::empty().declared_index(), Some(Declared::__empty as u16));
+        let ordinal = |d: Declared| Some(u16::try_from(d.ordinal()).unwrap());
+        assert_eq!(sym::self_.declared_index(), ordinal(Declared::self_));
+        assert_eq!(Symbol::intern("self").declared_index(), ordinal(Declared::self_));
+        assert_eq!(sym::Self_.declared_index(), ordinal(Declared::Self_));
+        assert_eq!(Symbol::empty().declared_index(), ordinal(Declared::__empty));
         assert_eq!(Symbol::intern("not a declared symbol").declared_index(), None);
         assert_eq!(sym::Integer::get(3).declared_index(), None);
         assert_eq!(sym::RaGeneratedName::get(3).declared_index(), None);
-        assert!(sym::DECLARED <= u16::MAX as usize);
+        assert!(sym::DECLARED <= usize::from(u16::MAX));
     }
 
     /// No two declared symbols share a text, and none is a list's: interning each text gives
@@ -404,7 +406,8 @@ mod tests {
         for (at, text) in symbols::TEXTS.iter().enumerate() {
             let symbol = Symbol::intern(text.str);
             assert_eq!(symbol, Symbol::from_index(at), "{:?}", text.str);
-            assert_eq!(symbol.declared_index(), (at < sym::DECLARED).then_some(at as u16));
+            let expected = (at < sym::DECLARED).then(|| u16::try_from(at).unwrap());
+            assert_eq!(symbol.declared_index(), expected);
             assert_eq!(symbol.order_key(), order_key(text.str.as_bytes()));
         }
     }
@@ -537,9 +540,9 @@ mod tests {
         });
         for (worker, symbols) in seen.iter().enumerate() {
             for (i, &symbol) in symbols.iter().enumerate() {
-                let n = (i as u32 + worker as u32 * 613) % 10_000;
+                let n = (u32::try_from(i).unwrap() + u32::try_from(worker).unwrap() * 613) % 10_000;
                 assert_eq!(symbol.as_str(), format!("racing {n}"));
-                assert_eq!(symbol, seen[0][n as usize]);
+                assert_eq!(symbol, seen[0][usize::try_from(n).unwrap()]);
             }
         }
     }

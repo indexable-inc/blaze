@@ -206,7 +206,6 @@ mod threads {
 #[cfg(blaze_check)]
 mod checked {
     use blaze_check::{model, sync::Arc, thread};
-    use std::vec::Vec;
 
     use blaze_own::testing::heap;
 
@@ -218,18 +217,16 @@ mod checked {
     fn ring_hands_over(plant: QueuePlant) {
         model(move || {
             let queue = Arc::new(ArrayQueue::try_new_in(1, heap().shared()).expect("model ring"));
-            let producers: Vec<_> = (1..3u32)
-                .map(|value| {
-                    let queue = queue.clone();
-                    thread::spawn(move || {
-                        let mut value = value;
-                        while let Err(back) = queue.push_with(value, plant) {
-                            value = back;
-                            thread::yield_now();
-                        }
-                    })
+            let producers = [1u32, 2].map(|value| {
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    let mut value = value;
+                    while let Err(back) = queue.push_with(value, plant) {
+                        value = back;
+                        thread::yield_now();
+                    }
                 })
-                .collect();
+            });
             let mut got = 0;
             let mut seen = 0u32;
             while got < 2 {
@@ -302,12 +299,10 @@ mod checked {
         model(|| {
             let queue = Arc::new(SegQueue::<u32, _, 2>::new_in(heap().shared()));
             queue.push(0);
-            let producers: Vec<_> = (1..3u32)
-                .map(|value| {
-                    let queue = queue.clone();
-                    thread::spawn(move || queue.push(value))
-                })
-                .collect();
+            let producers = [1u32, 2].map(|value| {
+                let queue = queue.clone();
+                thread::spawn(move || queue.push(value))
+            });
             let mut seen = 0u32;
             let mut got = 0;
             while got < 3 {

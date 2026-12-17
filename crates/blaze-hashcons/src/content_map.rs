@@ -31,6 +31,8 @@ pub struct ContentMap<V, A: Allocator> {
 }
 
 /// A value whose content is not what the id it came with says.
+// Rust 2024 needs these explicit derives for ContentInsertError and Error.
+#[blaze::no_auto(Clone, Copy, PartialEq, Eq, Debug)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mismatch {
     /// The id the value came with.
@@ -154,7 +156,7 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
                 return Err(ContentInsertError::Collision(id));
             }
         } else {
-            self.held
+            let _ = self.held
                 .try_get_or_insert_with(&id, |_| (id, value))
                 .map_err(ContentInsertError::Allocation)?;
         }
@@ -184,8 +186,7 @@ impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
 
 #[cfg(test)]
 mod tests {
-    // The models' vectors are std's (test code); every map is in the test heap.
-    use std::vec::Vec;
+    use alloc::{collections::BTreeMap, format, vec::Vec};
 
     use blaze_ids::{ContentId, Domain, Hasher, rng::SplitMix64 as Rng};
     use blaze_own::AllocFailure;
@@ -204,7 +205,7 @@ mod tests {
         }
 
         fn hash_content(&self, hasher: &mut Hasher) {
-            hasher.part(&self.0);
+            let _ = hasher.part(&self.0);
         }
     }
 
@@ -220,7 +221,7 @@ mod tests {
         }
 
         fn hash_content(&self, hasher: &mut Hasher) {
-            hasher.update(&[self.0]);
+            let _ = hasher.update(&[self.0]);
         }
     }
 
@@ -267,14 +268,14 @@ mod tests {
     fn debug_orders_entries_by_content_id() {
         let counted = Counting::new(TestHeap);
         let mut map = ContentMap::new_in(&counted);
-        let mut ordered = std::collections::BTreeMap::new();
+        let mut ordered = BTreeMap::new();
         for n in (0..=255u8).rev() {
             let id = content_of(&Half(n, 0));
             assert_eq!(map.insert(Half(n, 0)), Ok(id));
             assert!(ordered.insert(id, Half(n, 0)).is_none());
         }
         let before = counted.allocations();
-        assert_eq!(std::format!("{map:?}"), std::format!("{ordered:?}"));
+        assert_eq!(format!("{map:?}"), format!("{ordered:?}"));
         assert_eq!(counted.allocations() - before, 1);
         drop(map);
         assert!(counted.check().is_ok());
@@ -340,7 +341,7 @@ mod tests {
             assert!(map.contains(&id));
         }
         for it in 0..64u8 {
-            map.remove(&content_of(&Half(it, 0)));
+            assert_eq!(map.remove(&content_of(&Half(it, 0))), Some(Half(it, 0)));
         }
         assert_eq!((counted.allocations(), map.len()), (1, 192));
         drop(map);

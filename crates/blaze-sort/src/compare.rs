@@ -77,10 +77,10 @@ impl<T: Ord + PlainKey> CompareOrd for T {
         let shared = a.len().min(b.len());
         // shared fits both inputs. A differing byte in that prefix belongs
         // to an element strictly below shared because the element size is nonzero.
-        match mismatch(bytes(&a[..shared]), bytes(&b[..shared])) {
+        match mismatch(bytes(a.split_at(shared).0), bytes(b.split_at(shared).0)) {
             Some(byte) => {
                 let at = byte / size_of::<T>();
-                a[at].cmp(&b[at])
+                a.get(at).cmp(&b.get(at))
             }
             None => a.len().cmp(&b.len()),
         }
@@ -98,14 +98,12 @@ pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
     let (rest_a, rest_b) = (blocks_a.remainder(), blocks_b.remainder());
     for (k, (x, y)) in blocks_a.zip(blocks_b).enumerate() {
         // Each exact 64-byte block holds four full vectors. first is 0 or 1.
-        let differ = [
-            V::from_slice(x).simd_ne(V::from_slice(y)),
-            V::from_slice(&x[16..]).simd_ne(V::from_slice(&y[16..])),
-            V::from_slice(&x[32..]).simd_ne(V::from_slice(&y[32..])),
-            V::from_slice(&x[48..]).simd_ne(V::from_slice(&y[48..])),
-        ];
+        let mut vectors = x.chunks_exact(16).zip(y.chunks_exact(16))
+            .map(|(a, b)| V::from_slice(a).simd_ne(V::from_slice(b)));
+        let differ = [vectors.next()?, vectors.next()?, vectors.next()?, vectors.next()?];
+        let [a, b, c, d] = differ;
         let first = usize::from(plant::on(Plant::MismatchSkipsVector));
-        if (differ[first] | differ[1] | differ[2] | differ[3]).any() {
+        if (a | b | c | d).any() {
             for (v, mask) in differ.iter().enumerate().skip(first) {
                 if let Some(lane) = mask.first_set() {
                     return Some(k * 64 + v * 16 + lane);
@@ -173,7 +171,7 @@ fn is_sorted_word<T: RadixKey, W: Word>(v: &[T]) -> bool {
 /// Removes consecutive repeats from `v` (sorted or not), keeping the first of each run: the
 /// kept values move to the front, in order, and their count is returned; what lies past it is
 /// unspecified. For `Ord` types the values `Vec::dedup` keeps; for floats, repeats are equal
-/// bits (`total_cmp` equal). Branch-free: each value is written and the count advanced by
+/// bits (`total_cmp` equal). For images up to 16 bytes each value is written and the count advanced by
 /// whether it differs from the last kept, which, a value being its image, is unobservable
 /// against keeping the first.
 pub fn dedup<T: RadixKey>(v: &mut [T]) -> usize {
@@ -188,10 +186,15 @@ pub fn dedup<T: RadixKey>(v: &mut [T]) -> usize {
         dedup_word::<T, u128>(v)
     } else {
         let mut kept = usize::from(!v.is_empty());
-        // Each iteration starts with 1 <= kept <= at < v.len().
+        // Wide keys can be arbitrarily large. Compare in place and move only
+        // displaced keys. Each step starts with 1 <= kept <= at < v.len().
         for at in 1..v.len() {
-            if v[at].cmp_image(&v[kept - 1]).is_ne() {
-                v[kept] = v[at];
+            let Some(x) = v.get(at) else { break };
+            let Some(last) = v.get(kept - 1) else { break };
+            if x.cmp_image(last).is_ne() {
+                if kept != at {
+                    v.copy_within(at..at + 1, kept);
+                }
                 kept += 1;
             }
         }
@@ -201,13 +204,11 @@ pub fn dedup<T: RadixKey>(v: &mut [T]) -> usize {
 
 fn dedup_word<T: RadixKey, W: Word>(v: &mut [T]) -> usize {
     let n = v.len();
-    if n == 0 {
-        return 0;
-    }
+    let Some(first) = v.first() else { return 0 };
     let mut kept = 1;
-    let mut last = image::<T, W>(&v[0]);
+    let mut last = image::<T, W>(first);
     for at in 1..n {
-        let x = v[at];
+        let Some(&x) = v.get(at) else { break };
         let k = image::<T, W>(&x);
         // SAFETY: `kept <= at < n`: both start at 1 and `kept` grows by at most one a step,
         // as `at` does.

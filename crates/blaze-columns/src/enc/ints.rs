@@ -112,7 +112,7 @@ using alloc: Alloc<'_> {
     out.put(&[KIND_BLOCKS])?;
     out.put(&len.to_le_bytes())?;
     let dir = out.len();
-    out.zeros(ENTRY * blocks)?;
+    let _ = out.zeros(ENTRY * blocks)?;
     let bodies = out.len();
     let mut counts = [0usize; 5];
     for (b, chunk) in values.chunks(BLOCK).enumerate() {
@@ -141,7 +141,7 @@ fn dictionary<'a>(values: &[u64]) -> Result<(
 ), EncError> using alloc: Alloc<'a> {
     let mut dict = Dict::<u32, u64, Alloc<'a>>::new_in(alloc);
     for &v in values {
-        dict.try_push(v).map_err(|refused| EncError::Alloc(refused.why))?;
+        let _ = dict.try_push(v).map_err(|refused| EncError::Alloc(refused.why))?;
     }
     let mut distinct = super::scratch(dict.distinct())?;
     distinct.extend_from_slice(dict.values());
@@ -180,7 +180,7 @@ using alloc: Alloc<'_> {
             let size_at = out.len();
             out.put(&[0; 4])?;
             let values_at = out.len();
-            write_blocks(&distinct, policy, out)?;
+            let _ = write_blocks(&distinct, policy, out)?;
             let size = len32(out.len() - values_at, "a dictionary's values")?;
             patch32(out, size_at, size)?;
             (true, write_blocks(&codes, policy, out)?)
@@ -191,7 +191,7 @@ using alloc: Alloc<'_> {
 
 /// Bytes [`encode_ints`] would write, planned without writing them.
 pub fn ints_size(values: &[u64], policy: IntPolicy, alloc: Alloc<'_>) -> Result<usize, EncError> {
-    len32(values.len(), "an integer column")?;
+    let _ = len32(values.len(), "an integer column")?;
     let plain = blocks_size(values, policy);
     let size = match policy.dict {
         DictUse::Never => plain,
@@ -201,7 +201,10 @@ pub fn ints_size(values: &[u64], policy: IntPolicy, alloc: Alloc<'_>) -> Result<
             if policy.dict == DictUse::Always || dict < plain { dict } else { plain }
         }
     };
-    usize::try_from(size).map_err(|_| EncError::TooLong { what: "an integer column's bytes", len: usize::MAX })
+    let Ok(bytes) = usize::try_from(size) else {
+        return Err(EncError::AddressSpace { what: "an integer column's bytes", size });
+    };
+    Ok(bytes)
 }
 
 /// A column of blocks, checked by [`Blocks::open`].

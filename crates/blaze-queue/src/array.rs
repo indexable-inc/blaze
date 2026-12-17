@@ -28,7 +28,7 @@ use blaze_own::{
 use blaze_spin::SpinWait;
 
 use crate::{
-    Padded, QueuePlant, Snapshots,
+    QueuePlant, Snapshots,
     sync::{
         self,
         atomic::{self, AtomicUsize, Ordering},
@@ -56,6 +56,8 @@ impl<T> Slot<T> {
     }
 }
 
+// Keep independently written head and tail on separate pairs of cache lines.
+#[repr(align(128))]
 struct Cursor {
     index: AtomicUsize,
     snapshots: Snapshots,
@@ -70,8 +72,8 @@ impl Cursor {
 /// A bounded queue of `T` that any number of threads push to and pop from, its ring in `A`
 /// (no default: D170 C1). Shared between threads, `A` is `Send + Sync` (a `SharedAlloc`).
 pub struct ArrayQueue<T, A: Allocator> {
-    head: Padded<Cursor>,
-    tail: Padded<Cursor>,
+    head: Cursor,
+    tail: Cursor,
     buffer: Box<[Slot<T>], A>,
     cap: usize,
     one_lap: usize,
@@ -113,8 +115,8 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
         let buffer = Self::slots(cap, alloc)?;
         let one_lap = (cap + 1).next_power_of_two();
         Ok(ArrayQueue {
-            head: Padded(Cursor::new()),
-            tail: Padded(Cursor::new()),
+            head: Cursor::new(),
+            tail: Cursor::new(),
             buffer,
             cap,
             one_lap,
@@ -124,12 +126,13 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
     /// `cap` slots each at its first turn: zero bytes, from `alloc`'s zeroed allocation.
     fn slots(cap: usize, alloc: A) -> Result<Box<[Slot<T>], A>, AllocFailure> {
         const WHAT: &str = "an ArrayQueue's ring";
-        let layout = Layout::array::<Slot<T>>(cap)
-            .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: cap })?;
+        let Ok(layout) = Layout::array::<Slot<T>>(cap) else {
+            return Err(AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: cap });
+        };
         // A slot holds an `AtomicUsize`, so the layout has a size (`cap > 0`).
-        let block = alloc
-            .allocate_zeroed(layout)
-            .map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
+        let Ok(block) = alloc.allocate_zeroed(layout) else {
+            return Err(AllocFailure::Refused { what: WHAT, layout });
+        };
         let first: NonNull<Slot<T>> = block.cast();
         // Under the model checker the atomics are not plain bytes: each is made in place.
         #[cfg(blaze_check)]

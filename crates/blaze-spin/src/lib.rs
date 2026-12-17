@@ -198,8 +198,7 @@ impl SpinWait {
     /// Panics on timeout or clock failure.
     ///
     /// Deprecated: reads the clock itself (rule 75); use [`SpinWait::within_on`] with the
-    /// caller's clock. Goes with its last caller (blaze-core's uring and kqueue tests,
-    /// blaze-inproc's tests).
+    /// caller's clock. The remaining callers are blaze-core's uring and kqueue tests.
     #[cfg(any(unix, windows))]
     pub fn within(what: &str, long: Duration, done: impl FnMut() -> bool) {
         let start = monotonic();
@@ -221,8 +220,7 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
 /// Keeps this thread busy for `long` of the system's monotonic clock.
 ///
 /// Deprecated: reads the clock itself (rule 75); use [`busy_on`] with the caller's clock. Goes
-/// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs,
-/// blaze-graph's re-export).
+/// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs).
 #[cfg(any(unix, windows))]
 pub fn busy(long: Duration) {
     let start = monotonic();

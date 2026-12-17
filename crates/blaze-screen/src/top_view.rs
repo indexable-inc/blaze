@@ -747,7 +747,8 @@ impl TopView {
         let (fill, empty) = if self.unicode { ("█", "░") } else { ("#", ".") };
         for i in 0..cells {
             if i < filled {
-                let stop = u8::try_from(((i + 1) * 100) / cells).map_err(|_| fmt::Error)?;
+                // The loop bounds put the percentage in 0..=100.
+                let [stop, ..] = ((i + 1) * 100 / cells).to_le_bytes();
                 theme.write_styled(out, terminal, theme.thermal_color(stop), Theme::thermal_token(stop), false, fill)?;
             } else {
                 theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty)?;
@@ -1026,7 +1027,7 @@ impl TopView {
 
         let mut cpu_s = LineBuf::<16>::new();
         write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10)?;
-        let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).map_err(|_| fmt::Error)?;
+        let [cpu_heat, ..] = (row.slot.cpu_pct_x10 / 10).min(100).to_le_bytes();
         cells.cell(
             layout.cpu_w,
             cpu_s.as_str(),

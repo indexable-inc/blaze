@@ -53,6 +53,10 @@ pub enum EncError {
     Alloc(AllocFailure),
     /// A column of more than `u32::MAX` values or bytes: `what` has `len`.
     TooLong { what: &'static str, len: usize },
+    /// A computed size exceeds the host's address space.
+    AddressSpace { what: &'static str, size: u64 },
+    /// A borrowed table cannot be viewed as rows of its declared width.
+    Table { what: &'static str, at: usize, cause: blaze_own::pod::CastError },
     /// The bytes are not a column: `what` is wrong at byte `at` of the column.
     Corrupt { what: &'static str, at: usize },
     /// A caller's buffer of `have` bytes is too short for the string `index`, which may need
@@ -72,6 +76,12 @@ impl fmt::Display for EncError {
             EncError::Alloc(failure) => write!(f, "blaze_columns::enc: {failure}"),
             EncError::TooLong { what, len } => {
                 write!(f, "blaze_columns::enc: {what} has {len}, more than a column's u32 holds")
+            }
+            EncError::AddressSpace { what, size } => {
+                write!(f, "blaze_columns::enc: {what} has size {size}, past usize")
+            }
+            EncError::Table { what, at, cause } => {
+                write!(f, "blaze_columns::enc: {what} at byte {at}: {cause}")
             }
             EncError::Corrupt { what, at } => {
                 write!(f, "blaze_columns::enc: not a column: {what} at byte {at}")
@@ -115,7 +125,8 @@ impl Output for Vec<u8> {
 
 /// `len` as the `u32` a header holds.
 pub(crate) fn len32(len: usize, what: &'static str) -> Result<u32, EncError> {
-    blaze_int::len32(len).map_err(|_| EncError::TooLong { what, len })
+    let Ok(count) = u32::try_from(len) else { return Err(EncError::TooLong { what, len }) };
+    Ok(count)
 }
 
 /// Writes `value` over the four bytes at `at`, which a header reserved.

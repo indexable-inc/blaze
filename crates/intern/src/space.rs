@@ -342,7 +342,7 @@ mod tests {
         let base = 4096;
         for layout in [
             Layout::from_size_align(0, 4096).unwrap(),
-            Layout::from_size_align(isize::MAX as usize, 1).unwrap(),
+            Layout::from_size_align(usize::try_from(isize::MAX).unwrap(), 1).unwrap(),
         ] {
             assert_eq!(cursor.try_claim(base, layout), None);
         }
@@ -354,12 +354,12 @@ mod tests {
     #[test]
     fn large_indices_cannot_alias_committed_slots() {
         let slots = Slots::<u64>::new();
-        slots.ensure(0);
+        let _ = slots.ensure(0);
         let alias = usize::MAX / SLOT + 1;
         for index in [SLOTS, alias, usize::MAX] {
             assert!(slots.get(index).is_none());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                slots.ensure(index);
+                let _ = slots.ensure(index);
             }));
             assert!(result.is_err());
         }
@@ -452,10 +452,10 @@ mod tests {
     /// A warm claim allocates nothing from the global allocator.
     #[test]
     fn claims_allocate_nothing() {
-        claim(Layout::new::<u64>());
+        let _ = claim(Layout::new::<u64>());
         blaze_alloc_count::assert_at_most(0, "claiming interner space", || {
             for n in 1..10_000 {
-                claim(Layout::from_size_align(n % 3_000, 8).unwrap());
+                let _ = claim(Layout::from_size_align(n % 3_000, 8).unwrap());
             }
             place([7u64; 4]);
         });

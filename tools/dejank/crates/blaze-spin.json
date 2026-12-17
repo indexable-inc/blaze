@@ -1,5 +1,10 @@
 {
   "crate": "blaze-spin",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "SpinWait::within panics on timeout. The private monotonic clock used by within and busy panics on Unix clock errors, invalid timespec readings and Windows counter errors. Callers of within are crates/blaze-core/src/kqueue.rs:2191 and crates/blaze-core/src/uring.rs:4027,4077. Callers of busy are crates/blaze-core/src/iocp.rs:3052, crates/blaze-core/src/process/spawn/tests.rs:175 and crates/syntax-tree/src/flat.rs:3163.",
+    "SpinWait::until asserts its round limit. Returning early on timeout would violate the readiness guarantee. Callers through crates/blaze-std/src/sync.rs:308 are crates/blaze-cli/src/front_load.rs:1200,2196,4250. Direct callers are crates/blaze-queue/src/lib.rs:94,113, array.rs:214,222,277,284 and seg.rs:49,91,238,346."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -40,6 +45,7 @@
     "H278 source review, 1 file. System timing, yield and scheduling APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Backoff and shift counts are bounded. The wait and clock APIs retain their documented timeout and invalid clock guards.",
     "H368 source review. No production numeric or pointer casts found in backoff, clock or platform yield paths.",
-    "H407 changed SpinWait::within_on to return the observed Duration on timeout and removed its diagnostic label. Updated within and the ready case, and added deadline and overshoot cases. blaze-std re-exports SpinWait but no external within_on calls were found. Kept until for blaze-cli, within for blaze-core and busy for blaze-core and syntax-tree, including their panic contracts."
+    "H407 changed SpinWait::within_on to return the observed Duration on timeout and removed its diagnostic label. Updated within and the ready case, and added deadline and overshoot cases. blaze-std re-exports SpinWait but no external within_on calls were found. Kept until for blaze-cli, within for blaze-core and busy for blaze-core and syntax-tree, including their panic contracts.",
+    "H428 source audit retained the three externally used panic contracts and corrected stale caller documentation. No now_mono or wait_or_panic exists. No casts, unwrap or expect calls, unchecked indexing, std dependency or unsafe code found. SpinWait has a private field and derives only Default."
   ]
 }

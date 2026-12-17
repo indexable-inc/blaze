@@ -26,11 +26,13 @@ const KIND_IDS: u8 = 3;
 /// Supply the allocator of `out` for both growth and scratch.
 pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<usize, EncError> using alloc: Alloc<'_> {
     let start = out.len();
-    let width = u8::try_from(W).map_err(|_| EncError::TooLong { what: "an id's width", len: W })?;
-    len32(rows.len(), "an id column")?;
+    let Ok(width) = u8::try_from(W) else {
+        return Err(EncError::TooLong { what: "an id's width", len: W });
+    };
+    let _ = len32(rows.len(), "an id column")?;
     let mut dict = Dict::<u32, [u8; W], Alloc<'_>>::new_in(alloc);
     for &row in rows {
-        dict.try_push(row).map_err(|refused| EncError::Alloc(refused.why))?;
+        let _ = dict.try_push(row).map_err(|refused| EncError::Alloc(refused.why))?;
     }
     out.try_extend_from_slice(&[KIND_IDS, width])?;
     out.try_extend_from_slice(&len32(dict.distinct(), "an id column's table")?.to_le_bytes())?;
@@ -46,7 +48,7 @@ pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut
         let code = u64::from(code);
         codes.push(if plant::on(Plant::DictCodePlusOne) && row > 0 { code + 1 } else { code });
     }
-    encode_ints(&codes, IntPolicy::CONSTANT, out)?;
+    let _ = encode_ints(&codes, IntPolicy::CONSTANT, out)?;
     Ok(out.len() - start)
 }
 
@@ -76,7 +78,7 @@ impl<'a, const W: usize> IdView<'a, W> {
         // length alone cannot distinguish one such id from an empty table.
         let table: &'a [[u8; W]] = if W != 0 {
             blaze_own::pod::cast_slice::<u8, [u8; W]>(table)
-                .map_err(|_| EncError::Corrupt { what: "a partial id in the table", at: 6 })?
+                .map_err(|cause| EncError::Table { what: "id table", at: 6, cause })?
         } else if distinct == 0 {
             &[]
         } else if distinct == 1 {
@@ -91,7 +93,8 @@ impl<'a, const W: usize> IdView<'a, W> {
         })?;
         let codes = IntView::open(encoded).map_err(|e| match e {
             EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at.saturating_add(table_end) },
-            other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::Buffer { .. }) => other,
+            EncError::Table { what, at, cause } => EncError::Table { what, at: at.saturating_add(table_end), cause },
+            other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::AddressSpace { .. } | EncError::Buffer { .. }) => other,
         })?;
         // Verify once: no code past the table, so `get` indexes without a check that can fail.
         let mut block = [0u64; super::bits::BLOCK];

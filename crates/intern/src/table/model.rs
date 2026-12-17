@@ -71,7 +71,7 @@ type Histories = [History<Has>; 3];
 fn run(histories: &Histories, table: &Table, op: Op) -> Option<u32> {
     let mut id = None;
     let (Op::Intern(value) | Op::Find(value)) = op;
-    histories[value as usize].record(op, |&op| match op {
+    histories[usize::from(value)].record(op, |&op| match op {
         Op::Intern(value) => {
             id = Some(table.intern(&bytes(value)));
             true

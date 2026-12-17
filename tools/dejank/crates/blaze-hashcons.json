@@ -1,5 +1,7 @@
 {
   "crate": "blaze-hashcons",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -56,6 +58,7 @@
     "H278 source review, 2 files. Entry, allocator and content ID interfaces match. No Stage-0 changes needed. The placement issue remains open.",
     "H317 source-only sign-off across all six rules. No fixes needed. Debug sorts by content ID using fallible scratch sized to live entries. The documented collision assertion protects the Consed equality contract.",
     "H368 source review. ContentMap debug sorting uses cap::BrandedVec with an explicit allocator context for Rust 2024 compatibility. It reserves once in the map allocator and guards teardown. Allocation failures include the cause.",
-    "H407 source review. No legacy blaze-own containers remain. Debug scratch already uses cap::BrandedVec and LinearGuard. blaze-std re-exports ContentMap and Mismatch but no external code calls the changed methods. ContentMap::with_capacity_in now returns AllocFailure on failure. insert and insert_claimed return ContentInsertError for collisions and failed growth, with Mismatch preserved for invalid claims. Updated local callers and added coverage for refusal, capacity overflow and preservation of the original value on collision."
+    "H407 source review. No legacy blaze-own containers remain. Debug scratch already uses cap::BrandedVec and LinearGuard. blaze-std re-exports ContentMap and Mismatch but no external code calls the changed methods. ContentMap::with_capacity_in now returns AllocFailure on failure. insert and insert_claimed return ContentInsertError for collisions and failed growth, with Mismatch preserved for invalid claims. Updated local callers and added coverage for refusal, capacity overflow and preservation of the original value on collision.",
+    "H428 source audit found no numeric or pointer casts. Tests now use alloc for Vec, BTreeMap and format! without a direct std import (blaze-own/testing still enables std), and assert removed values. The insertion path propagates allocation failures and explicitly discards the successful reference. Mismatch keeps its explicit derives for Rust 2024 with matching Blaze auto-synthesis disabled. No public signatures changed. No builds or tests run."
   ]
 }

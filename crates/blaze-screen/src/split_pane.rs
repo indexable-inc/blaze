@@ -1871,7 +1871,8 @@ fn write_cpu_gauge(
     let mut painter = CellPainter::new(theme, terminal);
     for i in 0..width {
         if i < filled {
-            let pos_pct = u8::try_from((i + 1) * 100 / width).map_err(|_| fmt::Error)?;
+            // The loop bounds put the percentage in 0..=100.
+            let [pos_pct, ..] = ((i + 1) * 100 / width).to_le_bytes();
             painter.emit(out, pos_pct, fill_ch)?;
         } else {
             painter.emit(out, 0, empty_ch)?;

@@ -1,5 +1,12 @@
 {
   "crate": "blaze-queue",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "ArrayQueue::new panics on failure. Callers are crates/blaze-core/src/cgroup.rs:48 and crates/blaze-core/src/chan.rs:434. ArrayQueue::try_new_in asserts nonzero capacity because its AllocFailure return type has no invalid-capacity variant. tools/mblaze/bootstrap.c:3471, tools/mblaze/tests/link_real_crates.sh:115 and tools/mblaze/tests/25_wavej_live_paths_spin_data_semver_queue.rs:99 pin that type.",
+    "SegQueue::new_in asserts a valid block capacity. Direct callers are crates/blaze-cas/src/plain/sidecar.rs:684 and crates/blaze-launch-rt/src/table.rs:217. SegQueue::new forwards to it for crates/blaze-core/src/chan.rs:443,450 and crates/blaze-core/src/host.rs:655.",
+    "Block::new_in panics on allocation refusal in SegQueue::push. Callers are crates/blaze-core/src/chan.rs:239, crates/blaze-core/src/host.rs:484, crates/blaze-cas/src/plain/sidecar.rs:377 and crates/blaze-launch-rt/src/table.rs:387,395.",
+    "src/tests.rs real-thread tests use std::thread, std::sync::Arc and std::vec::Vec. The unwind tests also need std::panic::catch_unwind and AssertUnwindSafe."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -102,6 +109,7 @@
     "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts.",
     "H368 source review. No production numeric or pointer casts found. Array allocation errors retain the capacity or layout in AllocFailure.",
     "H407 removed ArrayQueue::new_in, migrated the global constructor and all test callers to try_new_in and iterated slots directly in the rollover case. ArrayQueue::new remains for blaze-core. tools/mblaze pins try_new_in to AllocFailure, which has no invalid-capacity variant, so zero remains a documented panic.",
-    "H407 retained SegQueue constructors and push for blaze-core, blaze-cas and blaze-launch-rt. The private ring Box<[Slot<T>], A> requires unsized slice ownership and segment boxes need raw publication and reclamation. cap::Box is sized and has no raw ownership transfer API."
+    "H407 retained SegQueue constructors and push for blaze-core, blaze-cas and blaze-launch-rt. The private ring Box<[Slot<T>], A> requires unsized slice ownership and segment boxes need raw publication and reclamation. cap::Box is sized and has no raw ownership transfer API.",
+    "H428 source review removed the private Padded Deref by aligning both cursor types directly, removed the unused global SegQueue Default impl, and disarmed Resume with ManuallyDrop only on normal return. Ring allocation retains failure details. Model tests use fixed producer arrays and no direct std imports. No numeric or pointer as casts remain. Block initialization uses pointer cast methods, including the conversion from the slot array to its first slot in seg.rs. No builds or tests run."
   ]
 }

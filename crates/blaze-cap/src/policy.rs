@@ -33,6 +33,8 @@ pub enum PathError {
     Empty,
     /// Input exceeded the fixed byte capacity.
     TooLong,
+    /// Inline storage refused a validated input at this byte capacity.
+    StorageFull(usize),
     /// Input contained a NUL byte or control character.
     ControlByte,
     /// Path was not an absolute canonical POSIX path starting with `/`.
@@ -58,6 +60,10 @@ impl Show for PathError {
         let msg = match self {
             Self::Empty => "empty identifier or path",
             Self::TooLong => "identifier or path exceeds fixed byte cap",
+            Self::StorageFull(cap) => {
+                let _ = out.str("validated input exceeds storage capacity of ").int(*cap).str(" bytes");
+                return;
+            }
             Self::ControlByte => "contains NUL or ASCII control byte",
             Self::NotAbsolute => "path must be absolute (start with '/')",
             Self::DotSegment => "path contains '.' or '..' segment",
@@ -153,7 +159,7 @@ impl FixedPath {
     pub fn from_canonical(raw: &str) -> Result<Self, PathError> {
         validate_canonical_path(raw)?;
         let mut inner = FixedString::<MAX_PATH_LEN>::new();
-        inner.try_push_str(raw).map_err(|_| PathError::TooLong)?;
+        inner.try_push_str(raw).map_err(|full| PathError::StorageFull(full.cap))?;
         Ok(Self { inner })
     }
 
@@ -280,7 +286,7 @@ impl FixedHost {
                 return Err(PathError::InvalidHost);
             }
             let lower = b.to_ascii_lowercase();
-            inner.try_push(char::from(lower)).map_err(|_| PathError::TooLong)?;
+            inner.try_push(char::from(lower)).map_err(|full| PathError::StorageFull(full.cap))?;
         }
         let s = inner.as_str();
         if s.contains(':') || raw.starts_with('[') {
@@ -378,7 +384,7 @@ impl FixedName {
             }
         }
         let mut inner = FixedString::<MAX_NAME_LEN>::new();
-        inner.try_push_str(raw).map_err(|_| PathError::TooLong)?;
+        inner.try_push_str(raw).map_err(|full| PathError::StorageFull(full.cap))?;
         Ok(Self { inner })
     }
 
@@ -512,6 +518,7 @@ impl Show for FsAccess {
 }
 
 /// Fine-grained filesystem capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FsRule {
     pub access: FsAccess,
@@ -661,6 +668,7 @@ impl Show for NetKind {
 }
 
 /// Inclusive TCP/UDP port range (`start..=end`).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PortRange {
     pub start: u16,
@@ -719,6 +727,7 @@ impl Show for PortRange {
 }
 
 /// Canonical IPv4 CIDR block (`addr` masked to `prefix_len`, `prefix_len <= 32`).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CidrV4 {
     pub addr: [u8; 4],
@@ -942,6 +951,7 @@ impl Show for HostPattern {
 }
 
 /// Fine-grained network capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NetRule {
     pub kind: NetKind,
@@ -957,17 +967,17 @@ impl NetRule {
     }
 
     pub(crate) fn validate(&self) -> Result<(), PathError> {
-        PortRange::new(self.port.start, self.port.end)?;
+        let _ = PortRange::new(self.port.start, self.port.end)?;
         match self.host {
             HostPattern::ExactHost(host) => {
-                canonical_host(host.as_str(), false)?;
+                let _ = canonical_host(host.as_str(), false)?;
             }
             HostPattern::SuffixDomain(host) => {
-                canonical_host(host.as_str(), true)?;
+                let _ = canonical_host(host.as_str(), true)?;
             }
             HostPattern::LoopbackOnly => {}
             HostPattern::CidrV4(cidr) => {
-                canonical_cidr(cidr.addr, cidr.prefix_len)?;
+                let _ = canonical_cidr(cidr.addr, cidr.prefix_len)?;
             }
         }
         Ok(())
@@ -1097,6 +1107,7 @@ pub fn is_cloud_metadata_host(host: &str) -> bool {
 }
 
 /// Environment variable capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EnvRule {
     pub var_name: FixedName,
@@ -1165,6 +1176,7 @@ fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
 }
 
 /// Subprocess execution capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProcRule {
     pub executable: FixedName,
@@ -1178,6 +1190,7 @@ impl ProcRule {
 }
 
 /// Quantitative resource bounds enforced alongside capabilities.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceLimits {
     /// Maximum linear heap / sandbox memory budget in bytes.
@@ -1245,10 +1258,6 @@ impl<'id, T: Copy> PolicyRules<'id, T> {
         Self { rules: Vec::new(), _brand: Brand::PHANTOM }
     }
 
-    pub fn as_slice(&self) -> &[T] {
-        self.rules.as_slice()
-    }
-
     /// Inherit a section without exceeding the manifest rule limit.
     pub fn try_extend_from_slice<A: Allocator>(
         &mut self,
@@ -1264,11 +1273,21 @@ impl<'id, T: Copy> PolicyRules<'id, T> {
     }
 }
 
-impl<T> core::ops::Deref for PolicyRules<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+impl<T> PolicyRules<'_, T> {
+    pub fn as_slice(&self) -> &[T] {
         self.rules.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
     }
 }
 
@@ -1444,7 +1463,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        FixedName::from_env_name(rule.var_name.as_str())?;
+        let _ = FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_allow, rule, alloc)
     }
 
@@ -1454,7 +1473,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        FixedName::from_env_name(rule.var_name.as_str())?;
+        let _ = FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_deny, rule, alloc)
     }
 
@@ -1464,7 +1483,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        FixedName::from_executable(rule.executable.as_str())?;
+        let _ = FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_allow, rule, alloc)
     }
 
@@ -1474,7 +1493,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        FixedName::from_executable(rule.executable.as_str())?;
+        let _ = FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_deny, rule, alloc)
     }
 
@@ -1551,7 +1570,7 @@ impl<'id> CapabilityPolicy<'id> {
         port: u16,
         plant: CapPlant,
     ) -> Result<(), NetDenyCause> {
-        let canonical = FixedHost::from_host(raw_host).map_err(|_| NetDenyCause::InvalidHost)?;
+        let canonical = FixedHost::from_host(raw_host).map_err(NetDenyCause::InvalidHost)?;
         let host = canonical.as_str();
         if self.enforce_builtin_denies
             && !plant.active(CapPlant::SkipMetadataIpDeny)
@@ -1657,7 +1676,7 @@ pub enum FsDenyCause {
 /// Internal network evaluation denial cause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NetDenyCause {
-    InvalidHost,
+    InvalidHost(PathError),
     CloudMetadataIp,
     ExplicitDeny,
     NotAllowed,

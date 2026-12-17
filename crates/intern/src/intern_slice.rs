@@ -26,8 +26,14 @@ use crate::{
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct HeaderSlice<H, S: ?Sized> {
-    pub header: H,
+    header: H,
     pub slice: S,
+}
+
+impl<H, S: ?Sized> HeaderSlice<H, S> {
+    pub fn header(&self) -> &H {
+        &self.header
+    }
 }
 
 /// A header with the length of the slice after it.
@@ -35,7 +41,7 @@ pub struct HeaderSlice<H, S: ?Sized> {
 #[repr(C)]
 pub struct HeaderWithLength<H> {
     pub header: H,
-    pub length: usize,
+    pub(crate) length: usize,
 }
 
 type Pointee<T> =
@@ -290,12 +296,12 @@ mod tests {
     /// A header smaller than the slice's alignment: the elements are still aligned.
     #[test]
     fn slices_are_aligned() {
-        for len in 0..64u128 {
-            let slice: Vec<u128> = (0..len).collect();
-            let interned = InternedSlice::<Wide>::from_header_and_slice(len as u8, &slice);
-            assert_eq!(interned.slice.as_ptr().addr() % align_of::<u128>(), 0);
-            assert_eq!(interned.slice, slice[..]);
-            assert_eq!(interned.header.header, len as u8);
+        for len in 0..64u8 {
+            let slice: Vec<u128> = (0..u128::from(len)).collect();
+            let interned = InternedSlice::<Wide>::from_header_and_slice(len, &slice);
+            assert_eq!(interned.get().slice.as_ptr().addr() % align_of::<u128>(), 0);
+            assert_eq!(interned.get().slice, slice[..]);
+            assert_eq!(interned.get().header().header, len);
         }
     }
 
@@ -330,8 +336,8 @@ mod tests {
         assert_eq!(<Racing as SliceInternable>::storage().get().len(), distinct.len());
         for (worker, handles) in seen.iter().enumerate() {
             for (i, handle) in handles.iter().enumerate() {
-                let n = (i as u64 + worker as u64 * 331) % VALUES;
-                assert_eq!(handle.slice, slice(n)[..]);
+                let n = (u64::try_from(i).unwrap() + u64::try_from(worker).unwrap() * 331) % VALUES;
+                assert_eq!(handle.as_ref().get().slice, slice(n)[..]);
                 assert_eq!(
                     handle.as_ref(),
                     InternedSlice::<Racing>::from_header_and_slice((), &slice(n))
@@ -354,11 +360,15 @@ mod tests {
             })
             .collect();
         for n in 0..100_000u32 {
-            InternedSlice::<Kept>::from_header_and_slice(format!("later {n}"), &[n as u16; 5]);
+            let [lo, hi, ..] = n.to_le_bytes();
+            let _ = InternedSlice::<Kept>::from_header_and_slice(
+                format!("later {n}"),
+                &[u16::from_le_bytes([lo, hi]); 5],
+            );
         }
         for (n, handle) in (0..256u16).zip(&early) {
-            assert_eq!(handle.header.header, format!("early {n}"));
-            assert_eq!(handle.slice, [n, n + 1]);
+            assert_eq!(handle.as_ref().get().header().header, format!("early {n}"));
+            assert_eq!(handle.as_ref().get().slice, [n, n + 1]);
             assert_eq!(
                 handle.as_ref(),
                 InternedSlice::<Kept>::from_header_and_slice(format!("early {n}"), &[n, n + 1])
@@ -464,9 +474,9 @@ mod model {
             let items = items(value);
             let interned = InternedSlice::<Modeled>::new_in(storage, header, &items);
             assert!(
-                interned.header.header.value == value
-                    && interned.header.length == items.len()
-                    && interned.slice == items[..],
+                interned.get().header().header.value == value
+                    && interned.get().header().length == items.len()
+                    && interned.get().slice == items[..],
                 "a handle reads its header, length and items whole"
             );
             handle = Some(interned.to_owned());

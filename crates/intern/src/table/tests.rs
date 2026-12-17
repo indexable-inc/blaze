@@ -11,8 +11,8 @@ const STATICS: [&str; 3] = ["a", "b", "a"];
 
 fn shape() -> Shape {
     Shape {
-        statics: STATICS.len() as u32,
-        static_bytes: |id| STATICS[id as usize - 1].as_bytes(),
+        statics: u32::try_from(STATICS.len()).unwrap(),
+        static_bytes: |id| STATICS[usize::try_from(id).unwrap() - 1].as_bytes(),
         key: order_key,
     }
 }
@@ -163,7 +163,10 @@ fn names_with_one_name_hash(n: usize) -> Vec<String> {
     assert_eq!(NAME_K.wrapping_mul(inverse), 1);
     let before = STATE.rotate_right(26).wrapping_mul(inverse);
     let hex = |word: u64| -> [u8; 8] {
-        std::array::from_fn(|at| b"0123456789abcdef"[(word >> (4 * at)) as usize & 15])
+        std::array::from_fn(|at| {
+            let nibble = (word >> (4 * at)) & 15;
+            b"0123456789abcdef"[usize::try_from(nibble).unwrap()]
+        })
     };
     let mut names = Vec::with_capacity(n);
     for tries in 0u64.. {
@@ -205,7 +208,7 @@ fn names_with_one_name_hash_take_bounded_probes() {
         assert_eq!(table.find(name.as_bytes()), Some(id));
     }
     let found = probes::take();
-    let bound = 16 * N as u64;
+    let bound = 16 * u64::try_from(N).unwrap();
     for (what, probes) in [("interning", interned), ("finding", found)] {
         assert!(
             probes <= bound,

@@ -23,7 +23,7 @@ use blaze_own::{
 use blaze_spin::SpinWait;
 
 use crate::{
-    Padded, QueuePlant,
+    QueuePlant,
     sync::{
         self,
         atomic::{self, AtomicPtr, AtomicUsize, Ordering},
@@ -76,8 +76,9 @@ impl<T, const CAP: usize> Block<T, CAP> {
         // UnsafeCell<MaybeUninit<T>> permits uninitialized payload bytes.
         unsafe {
             ptr::addr_of_mut!((*raw).next).write(AtomicPtr::new(ptr::null_mut()));
+            let slots = ptr::addr_of_mut!((*raw).slots).cast::<Slot<T>>();
             for at in 0..CAP {
-                ptr::addr_of_mut!((*raw).slots[at].state).write(AtomicUsize::new(0));
+                ptr::addr_of_mut!((*slots.add(at)).state).write(AtomicUsize::new(0));
             }
             let (initialized, alloc) = Box::into_raw_with_allocator(storage);
             Box::from_raw_in(initialized.cast::<Self>(), alloc)
@@ -142,6 +143,8 @@ impl<T, const CAP: usize> Block<T, CAP> {
 }
 
 /// A position: an index and the block it is in.
+// Keep independently written head and tail on separate pairs of cache lines.
+#[repr(align(128))]
 struct Position<T, const CAP: usize> {
     snapshots: crate::Snapshots,
     index: AtomicUsize,
@@ -153,8 +156,8 @@ struct Position<T, const CAP: usize> {
 /// block in `A` (no default: D170 C1). Shared between threads, `A` is `Send + Sync` (a
 /// `SharedAlloc`).
 pub struct SegQueue<T, A: Allocator, const CAP: usize = 31> {
-    head: Padded<Position<T, CAP>>,
-    tail: Padded<Position<T, CAP>>,
+    head: Position<T, CAP>,
+    tail: Position<T, CAP>,
     alloc: A,
     _values: PhantomData<T>,
 }
@@ -181,16 +184,16 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     pub const fn new_in(alloc: A) -> SegQueue<T, A, CAP> {
         assert!(CAP > 0 && CAP < (usize::MAX >> SHIFT), "invalid SegQueue block capacity");
         SegQueue {
-            head: Padded(Position {
+            head: Position {
                 snapshots: crate::Snapshots::new(),
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
-            }),
-            tail: Padded(Position {
+            },
+            tail: Position {
                 snapshots: crate::Snapshots::new(),
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
-            }),
+            },
             alloc,
             _values: PhantomData,
         }
@@ -290,14 +293,15 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                         self.tail.index.store(Self::advance(new_tail), Ordering::SeqCst);
                         current.next.store(next, Ordering::Release);
                     }
-                    // Modulo CAP + 1 and the sentinel branch above bound offset by CAP - 1.
-                    let slot = &current.slots[offset];
+                    // SAFETY: offset is modulo CAP + 1 and the sentinel branch
+                    // excluded CAP. The CAS keeps this slot live through WRITE.
+                    let slot = unsafe { &*current.slots.as_ptr().add(offset) };
                     let at = slot.value.get();
                     sync::wrote(at);
                     // SAFETY: this push won the slot and writes through its
                     // UnsafeCell before releasing WRITE to the sole reader.
                     unsafe { at.write(MaybeUninit::new(value)) };
-                    slot.state.fetch_or(WRITE, Ordering::Release);
+                    let _ = slot.state.fetch_or(WRITE, Ordering::Release);
                     return;
                 }
                 Err(_) => {
@@ -429,13 +433,6 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             drop(pin);
             spin.relax();
         }
-    }
-}
-
-/// Deprecated with [`SegQueue::new`] (the global heap is ambient): kept for this wave's callers.
-impl<T, const CAP: usize> Default for SegQueue<T, Global, CAP> {
-    fn default() -> SegQueue<T, Global, CAP> {
-        SegQueue::new()
     }
 }
 

@@ -1,5 +1,14 @@
 {
   "crate": "blaze-columns",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Test-only std supplies thread_local! in enc/plant.rs, println! in enc/front.rs, and Instant, env::var_os, format! and fs::write in factored_tree/tests.rs for SOCAL_BENCH_OUT.",
+    "Texts::push panics on try_push failure. External callers include blaze-arrow-ipc/src/tests.rs:15, blaze-parquet/src/tests.rs:336,962,973 and blaze-parquet/tests/duckdb.rs:43,139.",
+    "Batch::column asserts and indexes columns[at]. Its infallible signature is used by blaze-arrow-ipc/src/write.rs:584,656 and src/tests.rs:351,415, blaze-parquet/src/tests.rs:397,751 and tests/duckdb.rs:221-227,289-297.",
+    "Production indexing remains in enc/bits.rs (kernel tables and SIMD), enc/block.rs (directory bytes, windows, body and output slices, width counts), enc/fsst.rs (symbols, training, serialization and decode), enc/ints.rs (directory footer), enc/ef.rs (tail word) and enc/strs.rs (sample prefix). Bounds established elsewhere are not local evidence for UncheckedIndexInProd.",
+    "Stored blaze_own::Vec<T, A> remains in Texts, Values, Native, Column, Batch and enc::bits::pack, shared with blaze-arrow-ipc, blaze-parquet and blaze-causal.",
+    "The current edition needs explicit derives for the all-public IntPolicy, IntChoice, StrPolicy and StrChoice structs. Remove redundant derives when switching editions."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4071,
@@ -141,6 +150,7 @@
     "H407 migrated FactoredTree, FactoredCursor, ExprColumns, ColumnSlot, FactoredColumns and FactoredField to allocator-free types with cap::Vec buffers and cap::Box children. Shape::add_child, push_scalar, from_reflected, consuming encode_reflected and shrink_to_fit propagate errors. LinearGuard and DropWith release partial trees and test fixtures. Compaction copies only buffers with spare capacity. Added counter overflow and every-allocation-failure cases.",
     "H407 made Column::repeat, Column::nulls and empty return allocation errors, Column::texts_of and opt_texts_of return ColumnError, and Batch::field return Option. Added source tests for overflow, nulls, text and field bounds. The blaze-std columns glob remains valid and no external callers of the changed signatures were found.",
     "H407 retained stored Vec and String contracts in Name, Texts, Values, Native, Column and Batch for blaze-arrow-ipc, blaze-parquet and blaze-causal. Existing callers also require infallible Texts construction and push, slice and value constructors and Batch::column. Parquet passes stored vectors to enc::bits::pack. Source review only.",
-    "H407 review corrected the benchmark's wide skip byte count by measuring both stored slices and asserting that the breakdown sums to the payload."
+    "H407 review corrected the benchmark's wide skip byte count by measuring both stored slices and asserting that the breakdown sums to the payload.",
+    "H428 source audit replaced native! with seven sealed Native implementations. No as casts, macro_rules!, Deref implementations, mem::forget, allow attributes, production unwrap/expect or wildcard map_err closures remain. FrontView::find now returns Result<Result<usize, usize>, EncError> to separate decode failures from misses. Only local tests used it. Added a malformed-bucket regression case and retained table cast causes and oversized address values in EncError. No build or test run."
   ]
 }
