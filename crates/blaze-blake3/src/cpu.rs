@@ -88,32 +88,38 @@ const fn enabled(feature: Feature) -> bool {
 fn find() -> u8 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-    // SAFETY: CPUID exists on every x86-64 CPU, and leaf 0 says the highest leaf; leaves 1
-    // and 7 are read only below it. (`allow`: newer `core`s mark CPUID safe.)
+    // SAFETY: CPUID exists on x86-64. Leaf 0 bounds both subsequent basic leaves.
+    // Newer versions of core mark CPUID safe.
     #[allow(unused_unsafe)]
     let (leaf1, leaf7) = unsafe {
         let highest = __cpuid(0).eax;
+        if highest == 0 {
+            return 0;
+        }
         (__cpuid(1), if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None })
     };
-    let mut found = 0;
-    if leaf1.ecx & (1 << 20) != 0 {
-        found |= Feature::Sse42.bit();
+    // Target features include their prerequisites, even if a VM masks a CPUID bit.
+    // SSE3, SSSE3, SSE4.1 and SSE4.2 above the x86-64 SSE2 baseline.
+    const SSE42: u32 = (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20);
+    const XSAVE_OSXSAVE_AVX: u32 = (1 << 26) | (1 << 27) | (1 << 28);
+    const FMA_F16C: u32 = (1 << 12) | (1 << 29);
+    if leaf1.ecx & SSE42 != SSE42 {
+        return 0;
     }
-    // OSXSAVE: the OS uses XSAVE and lets XGETBV read XCR0.
+    let mut found = Feature::Sse42.bit();
     let Some(leaf7) = leaf7 else { return found };
-    if leaf1.ecx & (1 << 27) == 0 {
+    if leaf1.ecx & XSAVE_OSXSAVE_AVX != XSAVE_OSXSAVE_AVX || leaf7.ebx & (1 << 5) == 0 {
         return found;
     }
-    // SAFETY: OSXSAVE is set, so XGETBV is enabled and XCR0 (register 0) readable.
+    // SAFETY: XSAVE and OSXSAVE are set, so XGETBV can read XCR0.
     let xcr0 = unsafe { xcr0() };
     // XCR0 bits 1 and 2: the OS saves the SSE and AVX registers.
-    let avx_saved = xcr0 & 0b110 == 0b110;
-    // And bits 5 to 7: the opmask registers and the upper ZMM registers.
-    let avx512_saved = avx_saved && xcr0 & 0b1110_0000 == 0b1110_0000;
-    if avx_saved && leaf7.ebx & (1 << 5) != 0 {
-        found |= Feature::Avx2.bit();
+    if xcr0 & 0b110 != 0b110 {
+        return found;
     }
-    if avx512_saved && leaf7.ebx & (1 << 16) != 0 {
+    found |= Feature::Avx2.bit();
+    // AVX-512F also enables FMA and F16C. XCR0 bits 5..=7 cover opmask and ZMM.
+    if xcr0 & 0b1110_0000 == 0b1110_0000 && leaf7.ebx & (1 << 16) != 0 && leaf1.ecx & FMA_F16C == FMA_F16C {
         found |= Feature::Avx512f.bit();
     }
     found
@@ -123,12 +129,12 @@ fn find() -> u8 {
 ///
 /// # Safety
 ///
-/// The CPU's OSXSAVE bit is set.
+/// The CPU supports XSAVE and the OS has enabled it (OSXSAVE).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[allow(unsafe_code, reason = "calls `xgetbv` under the caller's OSXSAVE check")]
 #[target_feature(enable = "xsave")]
 unsafe fn xcr0() -> u64 {
-    // SAFETY: the caller checked OSXSAVE, and `xsave` is enabled in this function.
+    // SAFETY: XSAVE and OSXSAVE allow reading XCR0 (register zero).
     unsafe { core::arch::x86_64::_xgetbv(0) }
 }
 
@@ -137,10 +143,17 @@ unsafe fn xcr0() -> u64 {
 fn find() -> u8 {
     /// `AT_HWCAP` (linux/auxvec.h) and its bits (asm/hwcap.h, arm64).
     const AT_HWCAP: core::ffi::c_ulong = 16;
+    const HWCAP_FP: core::ffi::c_ulong = 1 << 0;
+    const HWCAP_ASIMD: core::ffi::c_ulong = 1 << 1;
+    const HWCAP_SHA1: core::ffi::c_ulong = 1 << 5;
     const HWCAP_SHA2: core::ffi::c_ulong = 1 << 6;
     const HWCAP_CRC32: core::ffi::c_ulong = 1 << 7;
+    const HWCAP_FPHP: core::ffi::c_ulong = 1 << 9;
+    const HWCAP_ASIMDHP: core::ffi::c_ulong = 1 << 10;
     const HWCAP_SHA3: core::ffi::c_ulong = 1 << 17;
     const HWCAP_SHA512: core::ffi::c_ulong = 1 << 21;
+    // SAFETY: Linux libc takes and returns unsigned long. The scalar selector
+    // requires no pointer or lifetime guarantees from the caller.
     unsafe extern "C" {
         /// glibc's and musl's: the value of an auxiliary vector entry, 0 if absent.
         safe fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
@@ -150,9 +163,15 @@ fn find() -> u8 {
     if hwcap & HWCAP_CRC32 != 0 {
         found |= Feature::Crc.bit();
     }
-    if hwcap & HWCAP_SHA2 != 0 {
-        found |= Feature::Sha2.bit();
+    // Match std_detect's NEON requirement, including vector FP16 when scalar FP16 is present.
+    let asimd = hwcap & HWCAP_FP != 0 && hwcap & HWCAP_ASIMD != 0
+        && (hwcap & HWCAP_FPHP == 0 || hwcap & HWCAP_ASIMDHP != 0);
+    // Rust's sha2 enables NEON and both SHA-1 and SHA-256. sha3 implies sha2.
+    const SHA2: core::ffi::c_ulong = HWCAP_SHA1 | HWCAP_SHA2;
+    if !asimd || hwcap & SHA2 != SHA2 {
+        return found;
     }
+    found |= Feature::Sha2.bit();
     // Rust's `sha3` is both, as std's `is_aarch64_feature_detected!("sha3")` asks.
     if hwcap & HWCAP_SHA3 != 0 && hwcap & HWCAP_SHA512 != 0 {
         found |= Feature::Sha3.bit();

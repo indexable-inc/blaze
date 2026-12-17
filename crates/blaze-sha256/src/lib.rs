@@ -11,7 +11,8 @@
 //!
 //! Which compression runs is decided as the crate compiles, by the target's features: the
 //! instructions where the build enables them for every CPU it runs on (`target_feature =
-//! "sha2"` on aarch64, which Apple's targets enable; `sha`, `ssse3` and `sse4.1` on x86-64),
+//! "sha2"` with NEON on little-endian aarch64, which Apple's targets enable; `sha`, `ssse3`
+//! and `sse4.1` with SSE2 on x86-64),
 //! the portable one elsewhere. Nothing is detected at run time: D170 puts CPU feature detection
 //! in blaze-sys, which has no such call yet, and this crate is a `no_std` core. Until it has
 //! one, a build for a generic aarch64 Linux or x86-64 target hashes with the portable code
@@ -19,6 +20,19 @@
 
 #![no_std]
 #![deny(unsafe_code)]
+#![cfg_attr(
+    any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+            all(
+                target_arch = "x86_64", target_feature = "sse2",
+                any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+            )
+        ))
+    ),
+    forbid(unsafe_code)
+)]
 // `#![blaze::trust]` below names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -34,11 +48,19 @@
 extern crate std;
 
 /// Whether the build enables the ARMv8 SHA-256 instructions for every CPU it runs on.
-const AARCH64_SHA2: bool = cfg!(all(target_arch = "aarch64", target_feature = "sha2"));
+const AARCH64_SHA2: bool = cfg!(all(
+    not(miri),
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "sha2"
+));
 
 /// Whether the build enables SHA-NI, SSSE3 and SSE4.1 for every CPU it runs on.
 const X86_SHA_NI: bool = cfg!(all(
+    not(miri),
     target_arch = "x86_64",
+    target_feature = "sse2",
     target_feature = "sha",
     target_feature = "ssse3",
     target_feature = "sse4.1"
@@ -146,41 +168,43 @@ impl Sha256 {
 }
 
 /// `state` after the whole 64-byte blocks of `blocks`.
-#[allow(unsafe_code)]
+#[cfg_attr(
+    all(
+        not(miri),
+        any(
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+            all(
+                target_arch = "x86_64", target_feature = "sse2",
+                any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+            )
+        )
+    ),
+    allow(unsafe_code, reason = "calls the SHA intrinsics only when the target guarantees their features")
+)]
 fn compress(state: &mut [u32; 8], blocks: &[u8]) {
     debug_assert_eq!(blocks.len() % 64, 0, "whole blocks");
     if blocks.is_empty() {
         return;
     }
-    // SAFETY: the build enables the SHA-256 instructions for every CPU it runs on
-    // (`AARCH64_SHA2`'s target features).
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
-    unsafe {
-        aarch64::compress(state, blocks)
-    };
-    // SAFETY: the build enables SHA-NI, SSSE3 and SSE4.1 for every CPU it runs on
-    // (`X86_SHA_NI`'s target features).
-    #[cfg(all(target_arch = "x86_64", target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))]
-    unsafe {
-        x86::compress(state, blocks)
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "sha2"),
-        all(target_arch = "x86_64", target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1")
-    )))]
+    #[cfg(all(
+        not(miri), target_arch = "aarch64", target_endian = "little",
+        target_feature = "neon", any(test, target_feature = "sha2")
+    ))]
+    if AARCH64_SHA2 {
+        // SAFETY: AARCH64_SHA2 requires both NEON and SHA-256 across the target.
+        return unsafe { aarch64::compress(state, blocks) };
+    }
+    #[cfg(all(
+        not(miri), target_arch = "x86_64", target_feature = "sse2",
+        any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+    ))]
+    if X86_SHA_NI {
+        // SAFETY: X86_SHA_NI requires SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
+        return unsafe { x86::compress(state, blocks) };
+    }
     portable(state, blocks);
 }
 
-#[cfg_attr(
-    all(
-        not(test),
-        any(
-            all(target_arch = "aarch64", target_feature = "sha2"),
-            all(target_arch = "x86_64", target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1")
-        )
-    ),
-    expect(dead_code, reason = "this build compresses with the instructions; the tests hold them to this")
-)]
 fn portable(state: &mut [u32; 8], blocks: &[u8]) {
     for block in blocks.chunks_exact(64) {
         let mut w = [0u32; 64];
@@ -210,7 +234,11 @@ fn portable(state: &mut [u32; 8], blocks: &[u8]) {
 
 // Built where the build enables the instructions, and in the tests, which run it where std
 // detects them.
-#[cfg(all(target_arch = "aarch64", any(test, target_feature = "sha2")))]
+// The schedule reverses bytes in each little-endian word before the SHA rounds.
+#[cfg(all(
+    not(miri), target_arch = "aarch64", target_endian = "little",
+    target_feature = "neon", any(test, target_feature = "sha2")
+))]
 #[allow(unsafe_code)]
 mod aarch64 {
     use core::arch::aarch64::{
@@ -224,22 +252,21 @@ mod aarch64 {
     #[inline(always)]
     fn words(words: &[u32]) -> uint32x4_t {
         let words: &[u32; 4] = words[..4].try_into().expect("four words");
-        // SAFETY: `words` is 4 readable `u32`s, the 16 bytes `vld1q_u32` reads; NEON is in
-        // every aarch64 target, so the load needs no detection.
+        // SAFETY: the module requires NEON. The array supplies four initialized, aligned u32s.
         unsafe { vld1q_u32(words.as_ptr()) }
     }
 
     #[inline(always)]
     fn bytes(bytes: &[u8]) -> uint8x16_t {
         let bytes: &[u8; 16] = bytes[..16].try_into().expect("16 bytes");
-        // SAFETY: `bytes` is 16 readable bytes, what `vld1q_u8` reads, at any alignment.
+        // SAFETY: the module requires NEON. The array supplies 16 readable bytes at any alignment.
         unsafe { vld1q_u8(bytes.as_ptr()) }
     }
 
     #[inline(always)]
     fn store(out: &mut [u32], value: uint32x4_t) {
         let out: &mut [u32; 4] = (&mut out[..4]).try_into().expect("four words");
-        // SAFETY: `out` is 4 writable `u32`s, the 16 bytes `vst1q_u32` writes.
+        // SAFETY: the module requires NEON. The array exclusively borrows four writable u32s.
         unsafe { vst1q_u32(out.as_mut_ptr(), value) }
     }
 
@@ -307,7 +334,9 @@ mod aarch64 {
 // Built where the build enables the instructions, and in the tests, which run it where std
 // detects them.
 #[cfg(all(
+    not(miri),
     target_arch = "x86_64",
+    target_feature = "sse2",
     any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
 ))]
 #[allow(unsafe_code)]
@@ -320,27 +349,35 @@ mod x86 {
 
     use super::K;
 
-    /// Whether this processor has SHA-NI, SSSE3 and SSE4.1, as std detects them: the tests'.
+    /// Detect the SHA-NI backend's features for direct calls in tests. SSE2 is required at build time.
     #[cfg(test)]
     pub(super) fn detected() -> bool {
         std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse3")
             && std::arch::is_x86_feature_detected!("ssse3")
             && std::arch::is_x86_feature_detected!("sse4.1")
     }
 
-    /// The 16 bytes at the start of `bytes`, as one vector.
     #[inline(always)]
-    fn load<T>(bytes: &[T]) -> __m128i {
-        assert!(size_of_val(bytes) >= 16, "16 bytes to load");
-        // SAFETY: `bytes` has at least the 16 readable bytes `_mm_loadu_si128` reads, at any
-        // alignment; SSE2 is in every x86-64 target, so the load needs no detection.
+    fn load(bytes: &[u8]) -> __m128i {
+        let bytes: &[u8; 16] = bytes[..16].try_into().expect("16 bytes");
+        // SAFETY: the module requires SSE2. The array supplies 16 readable bytes at any alignment.
         unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn words(words: &[u32]) -> __m128i {
+        let words: &[u32; 4] = words[..4].try_into().expect("four words");
+        // SAFETY: the module requires SSE2. Four initialized u32s occupy 16 bytes without
+        // padding, and loadu does not require vector alignment.
+        unsafe { _mm_loadu_si128(words.as_ptr().cast()) }
     }
 
     #[inline(always)]
     fn store(out: &mut [u32], value: __m128i) {
         let out: &mut [u32; 4] = (&mut out[..4]).try_into().expect("four words");
-        // SAFETY: `out` is the 16 writable bytes `_mm_storeu_si128` writes, at any alignment.
+        // SAFETY: the module requires SSE2. The array exclusively borrows 16 writable bytes.
+        // Every bit pattern is valid for u32, and storeu does not require vector alignment.
         unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), value) }
     }
 
@@ -348,12 +385,12 @@ mod x86 {
     ///
     /// # Safety
     ///
-    /// The processor has SHA-NI, SSSE3 and SSE4.1 ([`detected`]).
+    /// The processor has SHA-NI, SSE2, SSE3, SSSE3 and SSE4.1.
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
     pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
         let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
-        let dcba = _mm_shuffle_epi32(load(&state[..4]), 0xb1);
-        let efgh = _mm_shuffle_epi32(load(&state[4..]), 0x1b);
+        let dcba = _mm_shuffle_epi32(words(&state[..4]), 0xb1);
+        let efgh = _mm_shuffle_epi32(words(&state[4..]), 0x1b);
         let mut abef = _mm_alignr_epi8(dcba, efgh, 8);
         let mut cdgh = _mm_blend_epi16(efgh, dcba, 0xf0);
         for block in blocks.chunks_exact(64) {
@@ -373,7 +410,7 @@ mod x86 {
                     );
                     words[at] = _mm_sha256msg2_epu32(early, words[(at + 3) % 4]);
                 }
-                let mixed = _mm_add_epi32(words[at], load(&K[group * 4..group * 4 + 4]));
+                let mixed = _mm_add_epi32(words[at], self::words(&K[group * 4..group * 4 + 4]));
                 cdgh = _mm_sha256rnds2_epu32(cdgh, abef, mixed);
                 abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(mixed, 0x0e));
             }

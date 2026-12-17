@@ -20,8 +20,9 @@ use core::fmt;
 
 use crate::{DERIVE_KEY_MATERIAL, Engine, IV, KEYED_HASH, OUT_LEN, many, many_on, words_of};
 
-/// The BLAKE3 mode a batch hashes in, its key with it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The BLAKE3 mode a batch hashes in, its key with it. Debug output omits the
+/// key. Equality is ordinary array equality and may short-circuit.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// [`crate::hash`]: the plain mode.
     Hash,
@@ -30,6 +31,16 @@ pub enum Mode {
     /// [`crate::derive_key_with`] under this context key ([`crate::context_key`] of the
     /// context string, derived once by the caller).
     DeriveKey([u8; OUT_LEN]),
+}
+
+impl fmt::Debug for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mode::Hash => "Hash",
+            Mode::Keyed(_) => "Keyed([redacted])",
+            Mode::DeriveKey(_) => "DeriveKey([redacted])",
+        })
+    }
 }
 
 impl Mode {
@@ -169,5 +180,10 @@ impl<const N: usize> Drop for Many<'_, N> {
     /// quietly left unwritten.
     fn drop(&mut self) {
         self.flush();
+        // Best effort for the batcher's own copy, as in Hasher::drop.
+        if self.flags != 0 {
+            self.key.fill(0);
+            core::hint::black_box(&self.key);
+        }
     }
 }

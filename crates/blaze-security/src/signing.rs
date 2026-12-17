@@ -1,11 +1,11 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, constant-time RFC 8032 Ed25519 signing
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, RFC 8032 Ed25519 signing
 //! paired with strict verification from [`blaze_ed25519`].
 //!
 //! - Uses `blaze_ed25519::sha512::Sha512` for SHA-512 key expansion, deterministic nonce
 //!   derivation, and challenge hashing.
-//! - Uses constant-time `GF(2^255 - 19)` arithmetic (5x 51-bit limbs) and constant-time
-//!   scalar-basepoint multiplication (`ct_select`) for key generation and signing.
-//! - Wipes secret key material on [`Drop`] and redacts [`core::fmt::Debug`] output.
+//! - Uses fixed iteration counts and masked selection for secret scalars. Constant-time
+//!   execution still depends on generated code and the target processor.
+//! - Scrubs key fields on [`Drop`] on a best-effort basis and redacts [`core::fmt::Debug`] output.
 //! - Verification always delegates directly to [`blaze_ed25519::VerifyingKey`] (strict RFC 8032
 //!   cofactorless verification refusing small-order, mixed-order, non-canonical, and malleable
 //!   signatures).
@@ -442,7 +442,8 @@ fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
 
 /// Deterministic RFC 8032 Ed25519 signing keypair derived from a 32-byte secret seed.
 ///
-/// Secret key material is scrubbed on [`Drop`] and never printed in [`fmt::Debug`].
+/// [`Drop`] overwrites the two secret fields. This cannot guarantee erasure of copies
+/// created by moves or compiler temporaries. [`fmt::Debug`] prints only public data.
 pub struct Ed25519SigningKey {
     public_key: [u8; 32],
     clamped_scalar: [u8; 32],
@@ -468,22 +469,26 @@ impl fmt::Debug for Ed25519SigningKey {
 
 impl Ed25519SigningKey {
     /// Derives an Ed25519 signing keypair from a 32-byte secret seed (RFC 8032 section 5.1.5).
+    /// The caller remains responsible for clearing its own copy of the seed.
     #[must_use]
     pub fn from_seed(mut seed: [u8; 32]) -> Self {
         let mut h = Sha512::new();
         h.update(&seed);
         scrub_bytes(&mut seed);
         let mut digest = h.finalize_and_clear();
-        let mut clamped = [0u8; 32];
-        clamped.copy_from_slice(&digest[0..32]);
-        clamped[0] &= 248;
-        clamped[31] &= 127;
-        clamped[31] |= 64;
-        let mut nonce_prefix = [0u8; 32];
-        nonce_prefix.copy_from_slice(&digest[32..64]);
+        let mut key = Self {
+            public_key: [0; 32],
+            clamped_scalar: [0; 32],
+            nonce_prefix: [0; 32],
+        };
+        key.clamped_scalar.copy_from_slice(&digest[..32]);
+        key.clamped_scalar[0] &= 248;
+        key.clamped_scalar[31] &= 127;
+        key.clamped_scalar[31] |= 64;
+        key.nonce_prefix.copy_from_slice(&digest[32..]);
         scrub_bytes(&mut digest);
-        let public_key = ExtPoint::scalar_mul_base(&clamped).encode();
-        Self { public_key, clamped_scalar: clamped, nonce_prefix }
+        key.public_key = ExtPoint::scalar_mul_base(&key.clamped_scalar).encode();
+        key
     }
 
     /// Returns the 32-byte canonical compressed Ed25519 public key.

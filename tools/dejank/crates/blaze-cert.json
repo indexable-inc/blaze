@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cert",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3976,
+  "wave": 3,
+  "last_pr": 4020,
   "fixed": [
     {
       "pr": 3870,
@@ -60,19 +60,42 @@
         "crates/blaze-security/src/signing.rs",
         "crates/blaze-sha1/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4020,
+      "lane": "H143",
+      "severity": "P0",
+      "summary": "Close both #3974 (blaze-solve) FnPtr & object-replay follow-ups in blaze-cert and enforce #![forbid(unsafe_code)] + Miri/SIMD audit across all 7 cert/crypto crates",
+      "mechanism": "Aligned blaze-cert FnPtr equality/verification in check.rs with #3974 (binder counts, declared effects, FnPtrHeader, non-empty output, argument/output sorts, escaping bound-var refusal preserving existential ExTrait/ExProj scopes, scoped ReParam equality, and Pred::ForFields matching). Aligned object replay in check.rs, emit.rs, and derivation.rs with #3974 (exact trait & unary lang-item arity, complete existential lifetime prefixes, supertrait elaboration with 4096 Limit::Table parity on principal and auto-bound paths, cost.headers accounting, binder-depth-shifting projection substitution, type-only projection result sort checks, and transitive RegionEq::Exact witness merging). Added regression tests in tests.rs and emit_tests.rs. Verified #![forbid(unsafe_code)] across blaze-cert, blaze-security, blaze-ed25519, blaze-sha1, and blaze-rng; added portable/Miri conditional #![cfg_attr(..., forbid(unsafe_code))] and Miri-grade SIMD/CPUID/AT_HWCAP/safety hardening in blaze-blake3 and blaze-sha256, plus secret-scrubbing tightening in blaze-security/src/signing.rs and blaze-ed25519/src/sha512.rs.",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/tests.rs",
+        "crates/blaze-blake3/src/cpu.rs",
+        "crates/blaze-blake3/src/engine.rs",
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/many.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), H78 (#3936), and H106 (#3976)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), H78 (#3936), H106 (#3976), and H143 (#4020)."
   },
   "conclusions": [
     "k-induction certificate verification checks every base step 0..k (#3870).",
     "Lean kernel, CIC/SMT lowering, BV-LRAT caps, constant-time PCC digests, and O(N) opt_gate DAG checks are hardened by construction (#3912).",
     "Auto-trait certificate emission and checking match blaze-solve #3887 with zero split-brain divergence across &T: Send <-> T: Sync, raw-pointer Send/Sync exclusions, unconditional pointer/ref Unpin, PhantomData, immovable ADTs, scoped impls, higher-ranked impl where-clauses, opaque bounds/hidden reads, and closure capture sentinels (#3936).",
     "Arithmetic translation validation (tv.rs, cic_ir.rs, cic_solver.rs, bv_lrat.rs) matches blaze-lir/src/arith.rs on signed MIN / -1 -> Trap vs MIN % -1 -> Ok(0), boundary/dynamic shifts, signed overshift sign-fill, exact word contract lowering, and unbounded Nat overflow falsification; cross-crate crypto/trust seam across blaze-cert, blaze-security, blaze-ed25519, blaze-blake3, blaze-sha1, blaze-sha256, and blaze-rng is hardened by construction (#3976).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate sync (#3912, #3936, #3976)."
+    "Both #3974 (blaze-solve) follow-ups (FnPtr binder counts/declared effects/escaping bound vars and object replay arity/existential lifetimes/supertraits/projections/exact witness merging) are closed in blaze-cert, and #![forbid(unsafe_code)] + Miri/SIMD/feature-detection audits are enforced across all 7 cert/crypto crates (#4020). Cross-crate follow-up for blaze-solve: builtin.rs:1718-1723 (replace_projections) should track binder depth and shift free bound variables to match blaze-cert's sound shift_in.",
+    "Zero open P0/P1 issues remain after Wave-3 hardening and cross-crate sync (#3912, #3936, #3976, #4020)."
   ]
 }

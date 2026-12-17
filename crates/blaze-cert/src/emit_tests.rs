@@ -16,7 +16,7 @@ use blaze_solve::assembly::Rule;
 use blaze_solve::builtin;
 use blaze_solve::eval::Answer;
 use blaze_solve::facts::Question;
-use blaze_solve::term::{Lang, Mutbl, Pred, Shape, TyKind, TypingMode, UintTy};
+use blaze_solve::term::{Lang, Mutbl, Polarity, Pred, Shape, TyKind, TypingMode, UintTy};
 use blaze_solve::testing::world::def_of;
 use blaze_solve::tys::Tys;
 use blaze_solve::witness::Derivations;
@@ -30,6 +30,16 @@ use crate::tests::{CHAIN, Fx, K, Row, SIZED, alloc, by, bytes, chain_rows, fixtu
 
 fn recording() -> Derivations<'static> {
     Derivations::new_in(alloc())
+}
+
+/// Record a goal with terms the fixture grammar cannot spell.
+fn record(fx: &mut Fx<Derivations<'static>>, pred: Pred) -> Answer {
+    let goal = blaze_solve::assembly::Goal { env: fx.env, pred, bound: 0 };
+    let mut reads = blaze_own::Vec::new_in(alloc());
+    let snap = fx.tys.snapshot();
+    let answer = fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads).expect("solve");
+    fx.tys.rollback_to(snap);
+    answer
 }
 
 /// Goal `i` of `fx` solved (`yes`), then its certificate.
@@ -173,8 +183,11 @@ goal u32: Sized => yes
 
 const OBJECT: &str = "
 case object = cert object bound
+trait Super
+trait Sub: Super
 goal dyn Debug + Send: Send => yes
 goal dyn Debug: Debug => yes
+goal dyn Sub: Super => yes
 ";
 
 const CLOSURE: &str = "
@@ -219,10 +232,6 @@ fn unpin_handles_are_auto_leaves_and_error_stays_builtin() {
 
 #[test]
 fn out_reference_and_extended_coroutine_use_their_send_constituent() {
-    use blaze_own::Vec;
-    use blaze_solve::assembly::Goal;
-    use blaze_solve::term::Polarity;
-
     // The fixture grammar cannot spell OutRef or Coroutine. The interior is Send
     // but neither Sync nor Unpin, and neither other coroutine argument is Send.
     let mut fx = fixture_with(
@@ -247,12 +256,7 @@ goal Interior: Send => yes
     for (ty, name, children) in [(out, "Send", 1), (out, "Unpin", 0), (coroutine, "Send", 1)] {
         let args = fx.tys.mk_list(&[ty]).expect("self");
         let pred = Pred::Trait { trait_: def_of("trait", name), args, polarity: Polarity::Positive };
-        let goal = Goal { env: fx.env, pred, bound: 0 };
-        let mut reads = Vec::new_in(alloc());
-        let snap = fx.tys.snapshot();
-        let answer = fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads).expect("solve");
-        fx.tys.rollback_to(snap);
-        assert_eq!(answer, Answer::Yes);
+        assert_eq!(record(&mut fx, pred), Answer::Yes);
         let b = emit_pred(&mut fx, &mut em, pred).unwrap_or_else(|e| panic!("{e:?}"));
         let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(view.rows(), children + 1);
@@ -293,11 +297,106 @@ fn every_fixture_root_is_accepted() {
         let (mut fx, b) = root_certificate(text, "");
         fx.check(&b.0).unwrap_or_else(|e| panic!("{}: {e}", fx.case.name));
     }
-    // The object fixture's second root: the principal.
+    // The principal and its supertrait both use the first predicate.
     let mut fx = fixture_with(OBJECT, "", recording());
     let mut em = Emitter::new_in(alloc());
-    let b = certify(&mut fx, &mut em, 1).unwrap_or_else(|e| panic!("{e:?}"));
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    for i in [1, 2] {
+        let b = certify(&mut fx, &mut em, i).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(b.0, bytes(&mut fx, &[(i, by(K::Object(0), &[], &[]))], &[]).0);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn object_emission_uses_the_complete_lifetime_prefix_and_the_selected_binding() {
+    use blaze_solve::term::{AliasKind, Rigid};
+
+    let mut fx = fixture_with(OBJECT, "", recording());
+    let mut em = Emitter::new_in(alloc());
+    let trait_ = def_of("trait", "Iterator");
+    let item = def_of("assoc", "Iterator::Item");
+    let a = fx.tys.mk(TyKind::ReParam(0)).expect("first lifetime");
+    let b = fx.tys.mk(TyKind::ReParam(1)).expect("second lifetime");
+    let outer = fx.tys.mk(TyKind::ReStatic).expect("outer lifetime");
+    let slots = fx.tys.mk_list(&[a, b]).expect("lifetime prefix");
+    let term = fx.tys.mk(TyKind::Char).expect("item");
+    let wrong = fx.tys.mk(TyKind::Bool).expect("different item");
+    let principal = fx.tys.mk(TyKind::ExTrait(trait_, slots)).expect("principal");
+    let binding = fx.tys.mk(TyKind::ExProj(item, slots, term)).expect("binding");
+    let bounds = fx.tys.mk_list(&[principal, binding]).expect("bounds");
+    let obj = fx.tys.mk(TyKind::Dynamic(bounds, outer)).expect("object");
+    for args in [fx.tys.mk_list(&[obj]).expect("implicit"), fx.tys.mk_list(&[obj, a, b]).expect("explicit")] {
+        let alias = fx.tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("alias");
+        let implemented = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+        for (pred, index) in [(implemented, 0), (Pred::Projection { alias, term }, 1)] {
+            assert_eq!(record(&mut fx, pred), Answer::Yes);
+            let bytes = emit_pred(&mut fx, &mut em, pred).expect("emit object");
+            let view = View::read(&bytes.0).expect("object bytes");
+            assert!(matches!(view.step(StepId(view.rows() - 1)), crate::Step::Object { bound } if bound == index));
+            fx.check(&bytes.0).expect("check object");
+        }
+        // The recorded NormalizesTo choice is keyed by the alias and a fresh variable.
+        // The requested result must still agree with the binding.
+        let forged = Pred::Projection { alias, term: wrong };
+        assert!(matches!(
+            emit_pred(&mut fx, &mut em, forged),
+            Err(NotCertifiable::Refused(CheckError::ObjectProjections { step: StepId(0) }))
+        ));
+    }
+    let args = fx.tys.mk_list(&[obj, b]).expect("partial prefix");
+    let partial = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+    assert_eq!(record(&mut fx, partial), Answer::No);
+    assert!(matches!(emit_pred(&mut fx, &mut em, partial), Err(NotCertifiable::NoChoice { .. })));
+}
+
+#[test]
+fn fn_ptr_emission_preserves_header_binder_and_effects_and_requires_an_output() {
+    use blaze_solve::canon::Decode;
+    use blaze_solve::error::{Malformed, SolveError, Stop};
+    use blaze_solve::term::{Abi, FnPtrHeader, List, Safety};
+    use blaze_solve::tys::FnBinder;
+
+    let mut fx = fixture_with(OBJECT, "", recording());
+    let mut em = Emitter::new_in(alloc());
+    let trait_ = def_of("trait", "FnPtr");
+    let header = FnPtrHeader { abi: Abi::C, safety: Safety::Unsafe, c_variadic: true };
+    let binder = FnBinder { bound_vars: 2, effects: Some(0) };
+    let region = fx.tys.mk(TyKind::ReBound(0, 0)).expect("bound lifetime");
+    let output = fx.tys.mk(TyKind::Bool).expect("output");
+    let input = fx.tys.mk(TyKind::Ref(region, output, Mutbl::Not)).expect("input");
+    let io = fx.tys.mk_list(&[input, output]).expect("signature");
+    let ptr = fx.tys.mk_fn_ptr(io, header, binder).expect("pointer");
+    let args = fx.tys.mk_list(&[ptr]).expect("self");
+    let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+    assert_eq!(record(&mut fx, pred), Answer::Yes);
+    let bytes = emit_pred(&mut fx, &mut em, pred).expect("emit pointer");
+    fx.check(&bytes.0).expect("check pointer");
+    let view = View::read(&bytes.0).expect("pointer bytes");
+    let mut words = guard(CapVec::new(), alloc());
+    with alloc = words.1 {
+        view.goal(StepId(0)).copy_into(&mut words.0);
+    }
+    let decoded = Decode::new_in(alloc()).run(&mut fx.tys, &words.0).expect("decode pointer");
+    assert_eq!(decoded, Some(pred));
+
+    // FnPtr selection only inspects the outer kind. The signature still has to
+    // bind the lifetime of its argument before it can become a certificate.
+    let unbound = fx.tys.mk(TyKind::FnPtr(io, header)).expect("missing binder");
+    let args = fx.tys.mk_list(&[unbound]).expect("unbound self");
+    let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+    assert_eq!(record(&mut fx, pred), Answer::Yes);
+    assert!(matches!(
+        emit_pred(&mut fx, &mut em, pred),
+        Err(NotCertifiable::Refused(CheckError::Solve { error: SolveError::Malformed(_), .. }))
+    ));
+
+    let malformed = fx.tys.mk(TyKind::FnPtr(List::EMPTY, header)).expect("missing output");
+    let args = fx.tys.mk_list(&[malformed]).expect("malformed self");
+    let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+    assert!(matches!(
+        emit_pred(&mut fx, &mut em, pred),
+        Err(NotCertifiable::Stop(Stop::Error(SolveError::Malformed(Malformed::Canonical { .. }))))
+    ));
 }
 
 #[test]

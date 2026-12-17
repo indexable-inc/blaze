@@ -121,8 +121,9 @@ pub enum By<'x> {
     /// The structural impl of an auto trait (`consider_auto_trait_candidate`); nested: one step
     /// per constituent type, in the rule's order.
     Auto,
-    /// The bound at this index of the `dyn` self type's list; nested: the trait's supertraits
-    /// and its non-generic associated types' bounds, as the solver adds them.
+    /// The bound at this index in the `dyn` self type's list. For a trait goal, children
+    /// prove the supertraits and non-generic associated type bounds in solver order.
+    /// For a `Pred::Projection` goal, the sole child proves the parent trait goal.
     Object { bound: u32 },
     /// The item bound at this index of the self type's rigid alias (its associated type's
     /// bounds, or an opaque type's).

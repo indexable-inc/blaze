@@ -150,6 +150,11 @@ fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_LEN]) {
     for (word, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
         *word = word.wrapping_add(add);
     }
+    // Signing can feed a secret prefix through update before finalize_and_clear
+    // gets control. Scrub the local message schedule while it is still in scope.
+    w.fill(0);
+    core::hint::black_box(&w);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// A SHA-512 computation fed in pieces: equal to [`hash`] of the pieces joined, however they
