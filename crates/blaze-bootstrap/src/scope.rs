@@ -532,7 +532,7 @@ pub fn verify_workspace_scopes<'a>(
             continue;
         }
         // Apply the reporting limit in module order, independent of hash layout.
-        let mut failing = Buffer::new_in(alloc);
+        let mut failing: Buffer<'_, (ItemKey, &blaze_surface::ScopeBuilder<&str>)> = Buffer::new_in(alloc);
         for (&key, done) in c.done.iter() {
             let scope = done.scope.as_ref();
             if !scope.errors.is_empty() {

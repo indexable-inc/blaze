@@ -3680,6 +3680,7 @@ static bool builtin_iterator_name(MbStr sn) {
         (sn.len > 9u && memcmp(sn.ptr, "IterMap__", 9u) == 0) ||
         (sn.len > 12u && memcmp(sn.ptr, "IterFilter__", 12u) == 0) ||
         (sn.len > 15u && memcmp(sn.ptr, "IterFilterMap__", 15u) == 0) ||
+        (sn.len > 14u && memcmp(sn.ptr, "IterMapWhile__", 14u) == 0) ||
         (sn.len > 15u && memcmp(sn.ptr, "IterEnumerate__", 15u) == 0) ||
         (sn.len > 10u && memcmp(sn.ptr, "IterTake__", 10u) == 0) ||
         (sn.len > 10u && memcmp(sn.ptr, "IterSkip__", 10u) == 0) ||

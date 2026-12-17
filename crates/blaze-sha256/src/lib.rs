@@ -163,7 +163,7 @@ impl Sha256 {
         // The rest, the bit 1, zeros and the length in bits, in one or two blocks.
         let mut tail = [0u8; 64];
         let prefix = self.pending.iter().take(self.pending_len).copied();
-        for (dst, byte) in tail.iter_mut().zip(prefix.chain(core::iter::once(0x80))) {
+        for (dst, byte) in tail.iter_mut().zip(prefix.chain(core::iter::once(0x80u8))) {
             *dst = byte;
         }
         if self.pending_len >= 56 {

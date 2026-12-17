@@ -113,7 +113,7 @@ const fn syntax_index(kind: SyntaxKind) -> usize {
     }
 }
 
-const SYNTAX_KINDS: usize = syntax_index(SyntaxKind::__LAST) + 1;
+const SYNTAX_KINDS: usize = SyntaxKind::__LAST as usize + 1;
 
 // The sentinel covers every discriminant, including transparent parser nodes.
 const fn syntax_table<T: Copy>(default: T, mut entries: &[(SyntaxKind, T)]) -> [T; SYNTAX_KINDS] {

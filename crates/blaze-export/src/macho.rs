@@ -2009,8 +2009,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
 
         let t_uuid = runner.now_ns();
         let digest = out.digest(UUID_DOMAIN, seed, code_limit_usize, runner)?;
-        let uuid: [u8; 16] = digest.get(..16).and_then(|bytes| bytes.try_into().ok())
-            .ok_or(ExportError::IncompleteWorker { what: "Mach-O UUID digest" })?;
+        let uuid = *digest.first_chunk::<16>().ok_or(ExportError::IncompleteWorker { what: "Mach-O UUID digest" })?;
         out.copy(usize_to_u64(uuid_at), &uuid, runner)?;
         times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
 

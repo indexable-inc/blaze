@@ -158,7 +158,16 @@ fn mapped_slices() {
     assert_eq!(bytes[..].windows(6).map(|part| part.len()).len(), 0usize);
 }
 
+fn prefix() -> impl Iterator<Item = usize> {
+    (0usize..5).map_while(|i| if i == 2 { None } else { Some(i) })
+}
+
 fn main() {
+    let mut total = 0usize;
+    for i in prefix() {
+        total += i;
+    }
+    assert_eq!(total, 1usize);
     mapped_slices();
     skipped_enumeration();
     slice_keys();

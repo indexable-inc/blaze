@@ -524,7 +524,7 @@ pub(crate) fn resize_zero(buf: &mut Vec<u8>, new_len: usize) -> Result<(), Expor
 
 /// Allocates an exact-size zero-filled byte buffer using bulk `memcpy` chunks.
 pub(crate) fn alloc_zeroed(len: usize) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    let out = Vec::try_with_capacity(len)
+    let out = Vec::<u8>::try_with_capacity(len)
         .map_err(|cause| ExportError::Allocation { what: "zeroed text buffer", cause })?;
     let mut out = LinearGuard::new(out, move |v| v.drop_with(alloc));
     resize_zero(&mut out, len)?;
@@ -630,7 +630,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
     const STRIPE: usize = 256 * b3::CHUNK_LEN;
     const READ: usize = 16 << 10;
     let total = len.checked_add(seed.len()).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
-    let mut buffer = [0; READ];
+    let mut buffer = [0u8; READ];
     if total <= STRIPE {
         let mut hash = Hasher::new(domain);
         hash.update(seed);
@@ -653,7 +653,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         outcomes.push(None);
     }
     runner.try_for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
-        let mut scratch = [0; READ];
+        let mut scratch = [0u8; READ];
         for (i, outcome) in chunk.iter_mut().enumerate() {
             *outcome = Some((|| {
                 let stripe = first.checked_add(i).filter(|&idx| idx < count)
@@ -674,7 +674,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
             })());
         }
     }).map_err(|error| ExportError::Runner { what: "BLAKE3 image read", error })?;
-    let mut cvs = Vec::try_with_capacity(count)
+    let mut cvs = Vec::<[u32; 8]>::try_with_capacity(count)
         .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read subtrees", cause })?;
     let result = outcomes.iter_mut().try_for_each(|outcome| {
         let done = outcome.take().ok_or(EmitError::Export(ExportError::IncompleteWorker {

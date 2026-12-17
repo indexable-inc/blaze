@@ -1982,7 +1982,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 arity(count + usize::from(max.is_some()))?;
                 let mut operands = [Ssa(0); 6];
                 if call.is_scalar() {
-                    let first = operands.first_mut().ok_or_else(|| refuse("missing NEON operand"))?;
+                    let first = operands.get_mut(0).ok_or_else(|| refuse("missing NEON operand"))?;
                     *first = scalar(0)?;
                     if builder.ty(*first) != Ty::I64 {
                         return Err(refuse("a scalar NEON intrinsic operand type"));
@@ -3526,7 +3526,7 @@ fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
     let bits = bits & mask;
     let negative = format >> 8 == 1 && (bits >> (width - 1)) & 1 != 0;
     let mut magnitude = if negative { bits.wrapping_neg() & mask } else { bits };
-    let mut bytes = [0; 40];
+    let mut bytes = [0u8; 40];
     let mut start = bytes.len();
     loop {
         start = start.checked_sub(1)?;

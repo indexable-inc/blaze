@@ -111,7 +111,7 @@ impl<const N: usize> TextHead<N> {
     /// The bytes kept: whole chars of the text, so valid UTF-8 ([`TextHead::of`]).
     pub fn kept(&self) -> &str {
         let bytes = self.head.get(..usize::from(self.kept)).unwrap_or_default();
-        core::str::from_utf8(bytes).unwrap_or_default()
+        core::str::from_utf8(bytes).unwrap_or("")
     }
 
     /// Whether the text was longer than what is kept.

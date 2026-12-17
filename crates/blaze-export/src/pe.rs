@@ -115,15 +115,17 @@ impl Arm64Runtime {
     fn bind_calls(
         &self, text: &mut [u8], text_at: u64, imports: &[crate::layout::Import<'_>], iat: &[u64],
     ) -> Result<(), ExportError> {
-        let start = text.len() - self.code.len();
+        let start = text.len().checked_sub(self.code.len())
+            .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
         for &(offset, name) in self.calls.as_slice() {
             let slot = imports.iter().position(|item| item.name == name)
                 .and_then(|i| iat.get(i))
                 .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
-            let at = start + offset;
-            let pc = text_at + usize_to_u64(at);
+            let at = start.checked_add(offset).ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+            let pc = text_at.checked_add(usize_to_u64(at)).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
             crate::layout::emit_got_stub(text, usize_to_u64(at), pc, *slot, blaze_code::record::Symbol::of_name(name), false)?;
-            bytes::set32(text, at + 8, blaze_code::a64::BLR_X16);
+            bytes::put32(text, at + 8, blaze_code::a64::BLR_X16)
+                .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
         }
         Ok(())
     }
@@ -437,16 +439,18 @@ impl Arm64Saves {
     fn prologue(self, code: &[u8]) -> bool {
         use blaze_code::a64::{self, Reg};
         match self {
-            Self::Pairs(_) => bytes::get32(code, 0) == a64::STP_FP_LR && self.matches_pairs(code, 4, false),
+            Self::Pairs(_) => bytes::rd_u32(code, 0) == Some(a64::STP_FP_LR) && self.matches_pairs(code, 4, false),
             Self::Variadic => {
-                if code.len() < 28 || bytes::get32(code, 0) != 0xa9bb_7bfd { // stp fp, lr, [sp, #-80]!
+                if code.len() < 28 || bytes::rd_u32(code, 0) != Some(0xa9bb_7bfd) { // stp fp, lr, [sp, #-80]!
                     return false;
                 }
                 // Require the four argument homes from blaze-emit/pass.rs. An arbitrary
                 // frame without a frame word (e.g. naked asm) is not a variadic function.
                 for pair in 0u8..4 {
-                    let store = a64::stp(Reg::new(2 * pair), Reg::new(2 * pair + 1), Reg::FP, 16 * (1 + i32::from(pair)));
-                    if store != Some(bytes::get32(code, 8 + 4 * usize::from(pair))) {
+                    let Some(store) = a64::stp(Reg::new(2 * pair), Reg::new(2 * pair + 1), Reg::FP, 16 * (1 + i32::from(pair))) else {
+                        return false;
+                    };
+                    if bytes::rd_u32(code, 8 + 4 * usize::from(pair)) != Some(store) {
                         return false;
                     }
                 }
@@ -484,7 +488,7 @@ impl Arm64Saves {
                     if pos < 4 { return false; }
                     pos -= 4;
                 }
-                if bytes::get32(code, pos) != Self::pair_word(bit, pop) {
+                if bytes::rd_u32(code, pos) != Some(Self::pair_word(bit, pop)) {
                     return false;
                 }
                 if !pop { pos += 4; }
@@ -562,7 +566,7 @@ impl Arm64Unwind {
         let fp = 4 + 4 * u32_to_usize(saves.count());
         if code.len() < fp + 8 || code.len() % 4 != 0
             || !saves.prologue(code)
-            || bytes::get32(code, fp) != (a64::MOV_FP_SP | ((16 * saves.count()) << 10))
+            || bytes::rd_u32(code, fp) != Some(a64::MOV_FP_SP | ((16 * saves.count()) << 10))
         {
             return false;
         }
@@ -571,17 +575,14 @@ impl Arm64Unwind {
         let pop_fp_lr = saves.pop_fp_lr();
         let mut at = fp + 4;
         while at < code.len() {
-            let word = bytes::get32(code, at);
+            let Some(word) = bytes::rd_u32(code, at) else { return false };
             // Ignore the immediate for recognition, then require exactly the entry allocation.
             if (word & !(0x7f << 15)) == (a64::LDP_FP_LR & !(0x7f << 15)) {
                 if word != pop_fp_lr || !saves.matches_pairs(code, at, true) {
                     return false;
                 }
                 at += 4;
-                if at == code.len() {
-                    return false;
-                }
-                let exit = bytes::get32(code, at);
+                let Some(exit) = bytes::rd_u32(code, at) else { return false };
                 if exit != a64::RET && exit & a64::BR.0 != a64::BR.1 && exit & a64::B.0 != a64::B.1 {
                     return false;
                 }
@@ -613,9 +614,9 @@ impl Arm64Unwind {
             let mut count = 0u16;
             let mut end = start;
             while end < code.len() {
-                let restore = bytes::get32(code, end) == reset_sp;
+                let restore = bytes::rd_u32(code, end).ok_or(PeEmitError::UnwindOutOfBounds)? == reset_sp;
                 let pop = end + pair_bytes + if restore { 4 } else { 0 };
-                let epilogue = pop < code.len() && bytes::get32(code, pop) == pop_fp_lr;
+                let epilogue = bytes::rd_u32(code, pop) == Some(pop_fp_lr);
                 let next = if epilogue { pop + 8 } else { end + 4 };
                 if next - start > u32_to_usize(Self::MAX_BYTES) || (epilogue && count == u16::MAX) {
                     break;
@@ -1704,7 +1705,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         }
 
         let mut sum = 0;
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         for start in (0..total_file_usize).step_by(scratch.len()) {
             let count = scratch.len().min(total_file_usize - start);
             let block = scratch.get_mut(..count)
@@ -2541,14 +2542,15 @@ fn verify_build_id(file: &[u8], section: VerifiedSection, dir: (u32, u32)) -> Re
     {
         return Err(PeVerifyError::Bounds { what: "debug.directory", at: dir.0 });
     }
-    let data = &file[u32_to_usize(raw)..u32_to_usize(end)];
-    if bytes::get32(data, 12) != IMAGE_DEBUG_TYPE_CODEVIEW
-        || bytes::get32(data, 16) != RSDS_SIZE
-        || bytes::get32(data, 20) != section.virtual_address + DEBUG_DIRECTORY_SIZE
-        || bytes::get32(data, 24) != raw + DEBUG_DIRECTORY_SIZE
-        || &data[28..32] != b"RSDS"
-        || bytes::get32(data, 48) != 1
-        || data[52] != 0
+    let data = file.get(u32_to_usize(raw)..u32_to_usize(end))
+        .ok_or(PeVerifyError::Bounds { what: "debug.directory", at: dir.0 })?;
+    if bytes::rd_u32(data, 12) != Some(IMAGE_DEBUG_TYPE_CODEVIEW)
+        || bytes::rd_u32(data, 16) != Some(RSDS_SIZE)
+        || bytes::rd_u32(data, 20) != Some(add_u32(section.virtual_address, DEBUG_DIRECTORY_SIZE, "debug.rva")?)
+        || bytes::rd_u32(data, 24) != Some(add_u32(raw, DEBUG_DIRECTORY_SIZE, "debug.offset")?)
+        || bytes::rd_u32(data, 28) != Some(u32::from_le_bytes(*b"RSDS"))
+        || bytes::rd_u32(data, 48) != Some(1)
+        || data.get(52).copied() != Some(0)
     {
         return Err(PeVerifyError::Bounds { what: "debug.codeview", at: dir.0 });
     }
@@ -2855,7 +2857,7 @@ impl Arm64Xdata<'_> {
 // Decode the frame recipes emitted by Arm64Unwind::write_xdata independently.
 // Return the unpadded recipe for checking end_c fragments.
 fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<Arm64Xdata<'a>> {
-    let header = bytes::get32(data.get(..8)?, 0);
+    let header = bytes::rd_u32(data.get(..8)?, 0)?;
     let words = header & 0x3_ffff;
     let protected = header & (1 << 20) != 0;
     if words == 0 || header & (3 << 18) != 0 { // version 0
@@ -2866,7 +2868,7 @@ fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<Arm64Xdata<
     let mut code_words = header >> 27;
     let mut at = 4;
     if count == 0 && code_words == 0 {
-        let ext = bytes::get32(data, 4);
+        let ext = bytes::rd_u32(data, 4)?;
         count = ext & 0xffff;
         code_words = (ext >> 16) & 0xff;
         if ext >> 24 != 0 || single || count <= 31 {
@@ -2932,7 +2934,7 @@ fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<Arm64Xdata<
         end += epilogue_len(count)?;
     } else {
         for scope in data[at..code_at].chunks_exact(4) {
-            let value = bytes::get32(scope, 0);
+            let value = bytes::rd_u32(scope, 0)?;
             let start = value & 0x3_ffff;
             if value & (15 << 18) != 0 || start < end {
                 return None;
@@ -2945,10 +2947,10 @@ fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<Arm64Xdata<
     let mut rows: &[u8] = &[];
     if protected {
         let table = data.get(size..size + 8)?;
-        handler = bytes::get32(table, 0);
+        handler = bytes::rd_u32(table, 0)?;
         if handler == 0 || handler % 4 != 0 { return None; }
         // Every nonoverlapping call-site row covers at least one instruction.
-        let row_count = bytes::get32(table, 4);
+        let row_count = bytes::rd_u32(table, 4)?;
         if row_count > words { return None; }
         let len = u32_to_usize(row_count) * 16;
         size += 8;
@@ -2989,10 +2991,10 @@ impl Arm64Actions {
         self.personality = data.handler;
         let mut next = begin.max(self.body);
         for row in data.rows.chunks_exact(16) {
-            let start = bytes::get32(row, 0);
-            let len = bytes::get32(row, 4);
-            let pad = bytes::get32(row, 8);
-            let action = bytes::get32(row, 12);
+            let start = bytes::rd_u32(row, 0)?;
+            let len = bytes::rd_u32(row, 4)?;
+            let pad = bytes::rd_u32(row, 8)?;
+            let action = bytes::rd_u32(row, 12)?;
             if start < next || len == 0 || (start | len | pad) & 3 != 0 || action > 3
                 || (action == 0) != (pad == 0) || (pad != 0 && pad < self.body)
             {
@@ -3205,7 +3207,7 @@ fn verify_relocs(
         let entry_count = (block_size - 8) / 2;
         // One bit per byte, plus a spill byte for unaligned slots crossing a page.
         let mut used = [0u8; 513];
-        *used.first_mut().ok_or(PeVerifyError::InvalidReloc {
+        *used.get_mut(0).ok_or(PeVerifyError::InvalidReloc {
             what: "reloc_bitmap", at: page_rva,
         })? = spill;
         for e in 0..entry_count {
@@ -3972,12 +3974,16 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     let debug_rva = next_rva;
     let debug_file = next_file;
     let mut build_id = [0u8; 28 + 25]; // IMAGE_DEBUG_DIRECTORY followed by RSDS
-    bytes::set32(&mut build_id, 12, IMAGE_DEBUG_TYPE_CODEVIEW);
-    bytes::set32(&mut build_id, 16, RSDS_SIZE);
-    bytes::set32(&mut build_id, 20, debug_rva + DEBUG_DIRECTORY_SIZE);
-    bytes::set32(&mut build_id, 24, debug_file + DEBUG_DIRECTORY_SIZE);
-    build_id[28..32].copy_from_slice(b"RSDS");
-    bytes::set32(&mut build_id, 48, 1); // Age
+    for (at, word) in [
+        (12usize, IMAGE_DEBUG_TYPE_CODEVIEW),
+        (16, RSDS_SIZE),
+        (20, debug_rva + DEBUG_DIRECTORY_SIZE),
+        (24, debug_file + DEBUG_DIRECTORY_SIZE),
+        (28, u32::from_le_bytes(*b"RSDS")),
+        (48, 1), // Age
+    ] {
+        bytes::put32(&mut build_id, at, word).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+    }
     *sections.get_mut(sec_cursor).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))? = PlannedSection {
         name: *b".buildid",
         virtual_size: BUILD_ID_SIZE,
@@ -4467,7 +4473,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         }
         out.copy(u64::from(debug_file) + 32, &identity, runner)?;
         let mut sum = 0;
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         for start in (0..total_file_usize).step_by(scratch.len()) {
             let count = scratch.len().min(total_file_usize - start);
             let block = scratch.get_mut(..count)
