@@ -701,13 +701,15 @@ fn mark<A: Allocator>(
     if mounts.iter().any(|it| it.fsid == fsid) {
         return Ok((fsid, handle));
     }
-    let marked = linux::fanotify_mark(
-        Fd::new(fanotify),
-        linux::FanMark::ADD | linux::FanMark::FILESYSTEM,
-        linux::FanMask::from_bits(MASK),
-        linux::CWD,
-        SysPath::new(path),
-    );
+    let marked = crate::raw::retry_intr(|| {
+        linux::fanotify_mark(
+            Fd::new(fanotify),
+            linux::FanMark::ADD | linux::FanMark::FILESYSTEM,
+            linux::FanMask::from_bits(MASK),
+            linux::CWD,
+            SysPath::new(path),
+        )
+    });
     *calls += 1;
     if let Err(errno) = marked {
         let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
@@ -887,10 +889,10 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
         let mask = u64::from_ne_bytes([
             head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
         ]);
-        if metadata_len < METADATA || metadata_len > len {
+        if metadata_len < METADATA || metadata_len > len || len > remaining.len() {
             return true;
         }
-        let Some((event, rest)) = remaining.split_at_checked(len) else { return true };
+        let (event, rest) = remaining.split_at(len);
         remaining = rest;
         if mask & Q_OVERFLOW != 0 {
             lost = true;
@@ -901,7 +903,10 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
         while !info.is_empty() {
             let Some(&[kind, _, lo, hi]) = info.first_chunk::<4>() else { return true };
             let size = usize::from(u16::from_ne_bytes([lo, hi]));
-            let Some((item, rest)) = info.split_at_checked(size) else { return true };
+            if size > info.len() {
+                return true;
+            }
+            let (item, rest) = info.split_at(size);
             let Some(body) = item.get(4..) else { return true };
             info = rest;
             if kind == INFO_DFID_NAME || kind == INFO_DFID {
@@ -924,11 +929,11 @@ fn fid(body: &[u8], named: bool) -> Option<Record<'_>> {
     let fsid = &head[..8];
     let size = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
     let size = usize::try_from(size).ok()?;
-    if size > MAX_HANDLE {
+    if size > MAX_HANDLE || size > body.len() - head.len() {
         return None;
     }
     let kind = i32::from_ne_bytes([head[12], head[13], head[14], head[15]]);
-    let (key, rest) = body.split_at_checked(16 + size)?;
+    let (key, rest) = body.split_at(head.len() + size);
     let handle = &key[16..];
     let name = match named {
         true => &rest[..rest.iter().position(|&it| it == 0)?],
@@ -967,14 +972,14 @@ impl Key {
 
 /// The id of the file system of `fd`, as fanotify's events carry it.
 fn fsid(fd: RawFd) -> io::Result<[u8; 8]> {
-    let stat = linux::fstatfs(Fd::new(fd))
+    let stat = crate::raw::retry_intr(|| linux::fstatfs(Fd::new(fd)))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
     Ok(fsid_of(&stat))
 }
 
 /// The id of the file system that holds `path`, as fanotify's events carry it.
 fn fsid_at(path: &CStr) -> io::Result<[u8; 8]> {
-    linux::task::statfs(SysPath::new(path))
+    crate::raw::retry_intr(|| linux::task::statfs(SysPath::new(path)))
         .map(|stat| fsid_of(&stat))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
@@ -999,7 +1004,7 @@ fn handle_at(path: &CStr) -> io::Result<FileHandle> {
 }
 
 fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Result<FileHandle> {
-    linux::name_to_handle_at(fd, path, flags)
+    crate::raw::retry_intr(|| linux::name_to_handle_at(fd, path, flags))
         .map(|(handle, _mount_id)| handle)
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
@@ -1008,11 +1013,13 @@ fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Resul
 fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> {
     let handle = FileHandle::new(kind, bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file handle longer than any"))?;
-    let opened = linux::open_by_handle_at(
-        Fd::new(mount),
-        &handle,
-        linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC),
-    )
+    let opened = crate::raw::retry_intr(|| {
+        linux::open_by_handle_at(
+            Fd::new(mount),
+            &handle,
+            linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC),
+        )
+    })
     .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `open_by_handle_at` returned a newly opened descriptor owned exclusively by `opened`.
     Ok(unsafe { OwnedFd::from_raw_fd(opened.into_raw()) })
@@ -1027,12 +1034,14 @@ fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
     if link.len() < PATH_MAX as usize {
         link.resize(PATH_MAX as usize, 0);
     }
-    let target = linux::readlinkat(linux::CWD, SysPath::new(proc), link)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    match target.ends_with(b" (deleted)") {
-        true => Err(io::Error::from_raw_os_error(i32::from(Errno::Stale.raw()))),
-        false => Ok(target.len()),
-    }
+    crate::raw::retry_intr(|| {
+        let target = linux::readlinkat(linux::CWD, SysPath::new(proc), link)?;
+        match target.ends_with(b" (deleted)") {
+            true => Err(Errno::Stale),
+            false => Ok(target.len()),
+        }
+    })
+    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
 /// `root` with its links resolved (as [`std::fs::canonicalize`] does), into `into`.
@@ -1302,7 +1311,7 @@ mod tests {
         let mut buffer = vec![0u8; crate::watch::BUFFER];
         let clock = crate::wait::Monotonic::new();
         let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
-        while !heard.contains(until) {
+        while !heard.contains(until) && !deadline.passed(clock.now()) {
             let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
             let waited =
                 crate::wait::readable("a test's fanotify events", &mut fds, Some(deadline), &clock)
@@ -1310,12 +1319,16 @@ mod tests {
             if matches!(waited, crate::wait::Waited::Deadline) {
                 break;
             }
-            if let Ok(n @ 1..) = linux::read(Fd::new(watch.raw()), &mut buffer) {
-                let Done::Changed { files, .. } = watch.take(&buffer[..n]) else {
-                    unreachable!()
-                };
-                heard.extend(files);
-            }
+            let n = match crate::raw::retry_intr(|| linux::read(Fd::new(watch.raw()), &mut buffer)) {
+                Ok(0) => panic!("unexpected EOF reading fanotify events"),
+                Ok(n) => n,
+                Err(Errno::Again) => continue,
+                Err(error) => panic!("reading fanotify events: {error:?}"),
+            };
+            let Done::Changed { files, .. } = watch.take(&buffer[..n]) else {
+                unreachable!()
+            };
+            heard.extend(files);
         }
         assert!(heard.contains(until), "{until} never heard: {heard:?}");
         heard
@@ -1469,33 +1482,8 @@ mod tests {
             std::fs::create_dir_all(root.join(&deep)).unwrap();
             std::fs::write(root.join(&deep).join("lib.rs"), b"fn f() {}").unwrap();
             std::fs::write(root.join("outside"), b"not watched").unwrap();
-            let mut heard = BTreeSet::new();
-            let mut buffer = vec![0u8; crate::watch::BUFFER];
-            // One deadline for the whole watch, on a clock made as it begins.
-            let clock = crate::wait::Monotonic::new();
-            let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
             let want = FileName::new(&format!("{deep}/lib.rs")).unwrap();
-            while !heard.contains(&want) {
-                let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
-                // Until an event comes or the deadline passes; the watch reads nonblocking.
-                let waited = crate::wait::readable(
-                    "the fanotify watch's events",
-                    &mut fds,
-                    Some(deadline),
-                    &clock,
-                )
-                .unwrap();
-                if matches!(waited, crate::wait::Waited::Deadline) {
-                    break;
-                }
-                if let Ok(n @ 1..) = linux::read(Fd::new(watch.raw()), &mut buffer) {
-                    let Done::Changed { files, .. } = watch.take(&buffer[..n]) else {
-                        unreachable!()
-                    };
-                    heard.extend(files);
-                }
-            }
-            assert!(heard.contains(&want), "{heard:?}");
+            let heard = listen(&mut watch, &want);
             assert!(heard.contains(&FileName::new(&deep).unwrap()), "{heard:?}");
             assert!(heard.iter().all(|it| it.is_under(&src)), "{heard:?}");
             room = Some(watch.end());

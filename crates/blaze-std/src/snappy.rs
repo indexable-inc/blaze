@@ -738,10 +738,8 @@ pub fn compress_framed_in<A: Allocator + Copy>(
         }
         let [l0, l1, l2, _] = body_u32.to_le_bytes();
         let [c0, c1, c2, c3] = masked_crc.to_le_bytes();
-        if let Some(d8) =
-            out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.first_chunk_mut::<8>())
-        {
-            *d8 = [chunk_type, l0, l1, l2, c0, c1, c2, c3];
+        if let Some(d8) = out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.get_mut(..8)) {
+            d8.copy_from_slice(&[chunk_type, l0, l1, l2, c0, c1, c2, c3]);
         }
     }
 

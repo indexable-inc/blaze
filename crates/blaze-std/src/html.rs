@@ -349,7 +349,7 @@ impl<'a> Tokens<'a> {
     fn consume_literal_lt(&mut self) -> Token<'a> {
         let tail_bytes = self.rest.as_bytes().get(1..).unwrap_or(&[]);
         let next_lt = tail_bytes.iter().position(|&b| b == b'<').map_or(self.rest.len(), |p| p + 1);
-        let (head, tail) = self.rest.split_at_checked(next_lt).unwrap_or((self.rest, ""));
+        let (head, tail) = crate::strx::split_str_at(self.rest, next_lt).unwrap_or((self.rest, ""));
         self.rest = tail;
         Token::Text(head)
     }
@@ -363,7 +363,7 @@ impl<'a> Iterator for Tokens<'a> {
         let first = *bytes.first()?;
         if first != b'<' {
             let next_lt = bytes.iter().position(|&b| b == b'<').unwrap_or(self.rest.len());
-            let (head, tail) = self.rest.split_at_checked(next_lt).unwrap_or((self.rest, ""));
+            let (head, tail) = crate::strx::split_str_at(self.rest, next_lt).unwrap_or((self.rest, ""));
             self.rest = tail;
             return Some(Token::Text(head));
         }

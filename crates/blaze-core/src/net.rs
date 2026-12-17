@@ -195,15 +195,18 @@ pub(crate) fn listen(root: &Path, at: &Address, options: &crate::sockopt::Tcp) -
         Address::Unix(name) => {
             let path = root.join(name.as_str());
             crate::fs::make_parent_unsynced(&path)?;
-            if path.exists() {
-                if UnixStream::connect(&path).is_ok() {
-                    return Err(io::Error::new(
+            if path.try_exists()? {
+                match crate::raw::retry_io(|| UnixStream::connect(&path)) {
+                    Ok(_) => return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         // alloc: an error path.
                         format!("{}: another process listens on it", path.display()),
-                    ));
+                    )),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(error) => return Err(error),
                 }
-                std::fs::remove_file(&path)?;
             }
             if std::os::unix::net::SocketAddr::from_pathname(&path).is_err() {
                 return Err(io::Error::new(
@@ -301,7 +304,7 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
             format!("the socket passed as fd {fd} for {}: {what}", path.display()),
         )
     };
-    let copy = blaze_sys::posix::io::dup_at_least(Fd::new(fd), 0, true).map_err(|error| {
+    let copy = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(Fd::new(fd), 0, true)).map_err(|error| {
         let error = io::Error::from_raw_os_error(i32::from(error.raw()));
         // alloc: an error path.
         refused(format!("not open ({error})"))
@@ -531,7 +534,8 @@ pub(crate) fn connect(root: &Path, at: &Address, options: &crate::sockopt::Tcp) 
             let stream = blaze_mem::scratch::with_path(|path| {
                 path.push(root);
                 path.push(name.as_str());
-                UnixStream::connect(&*path)
+                // Each interrupted attempt drops its socket inside std.
+                crate::raw::retry_io(|| UnixStream::connect(&*path))
             })?;
             Ok(Socket::Unix(stream))
         }
@@ -603,6 +607,14 @@ fn set_len(storage: &mut sys::sockaddr_storage, len: usize) {
 #[cfg(not(target_os = "macos"))]
 fn set_len(_: &mut sys::sockaddr_storage, _: usize) {}
 
+/// Resolve a pending connect after the socket becomes writable.
+pub(crate) fn connect_result(socket: Fd) -> Result<(), Errno> {
+    match crate::raw::retry_intr(|| sys::pending_error(socket)) {
+        Ok(None) => Ok(()),
+        Ok(Some(errno)) | Err(errno) => Err(errno),
+    }
+}
+
 /// A socket of `domain`, of the kind `connect` takes, not yet connected.
 pub(crate) fn stream_socket(domain: c_int) -> io::Result<OwnedFd> {
     socket(domain, sys::SOCK_STREAM).map_err(|(_, error)| error)
@@ -622,7 +634,7 @@ pub(crate) fn socket(domain: c_int, kind: c_int) -> Result<OwnedFd, (&'static st
 }
 
 pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
-    blaze_sys::posix::io::set_close_on_exec(Fd::new(fd), true)
+    crate::raw::retry_intr(|| blaze_sys::posix::io::set_close_on_exec(Fd::new(fd), true))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 

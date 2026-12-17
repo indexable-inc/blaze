@@ -974,7 +974,15 @@ impl Uring {
         if hot.links != 0 {
             return Step::Held;
         }
-        let results = mem::take(&mut self.ops.cold_mut(id).results);
+        // A soft link cancels its suffix on failure. Keep the successful prefix (and
+        // its descriptors) until the interrupted link and its suffix have completed.
+        // A close can have freed its slot even when interrupted.
+        if hot.kind != Kind::Close && hot.phase != CLOSING
+            && cold.results.contains(&-i32::from(Errno::Intr.raw()))
+        {
+            return Step::Again;
+        }
+        let results = mem::take(&mut cold.results);
         if hot.phase == MAKING {
             return self.made(id, results[0]);
         }
@@ -1499,7 +1507,7 @@ impl Uring {
         let made = std::path::Path::new(std::ffi::OsStr::from_bytes(made.to_bytes()));
         match made.parent().filter(|it| !it.as_os_str().is_empty()) {
             // durable: the folders rule; a directory's own name is its parent's.
-            Some(parent) => File::open(parent)?.sync_all(),
+            Some(parent) => crate::fs::sync_dir(parent),
             None => Ok(()),
         }
     }

@@ -853,10 +853,8 @@ pub fn compress_frame_in<A: Allocator + Copy>(
             }
         };
 
-        if let Some(d4) =
-            out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.first_chunk_mut::<4>())
-        {
-            *d4 = header_u32.to_le_bytes();
+        if let Some(d4) = out.as_mut_slice().get_mut(header_pos..).and_then(|s| s.get_mut(..4)) {
+            d4.copy_from_slice(&header_u32.to_le_bytes());
         }
 
         if opts.block_checksum {

@@ -110,27 +110,36 @@ fn read_file<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scra
 /// links are followed (a dangling hash link) and files with no certificate are passed over,
 /// as OpenSSL does; a broken certificate is not.
 fn read_dir<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scratch: &S) -> Why {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Why::Absent,
-        Err(e) => return Why::Unreadable(e.kind()),
-    };
     let mut names = Vec::new_in(scratch);
-    for entry in entries {
-        match entry {
-            Ok(entry) => names.push(entry.path()),
-            Err(e) => return Why::Unreadable(e.kind()),
+    // ReadDir can mark the stream exhausted on an error. Restart before using any names.
+    let scan = crate::raw::retry_io(|| {
+        names.clear();
+        // Only an absent directory is optional. A failed entry makes the scan incomplete.
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.take(MOST_ENTRIES + 1) {
+            names.push(entry?.path());
         }
-        if names.len() > MOST_ENTRIES {
-            return Why::Over(super::Over::Roots);
-        }
+        Ok(Some(names.len()))
+    });
+    match scan {
+        Ok(Some(count)) if count > MOST_ENTRIES => return Why::Over(super::Over::Roots),
+        Ok(Some(_)) => {}
+        Ok(None) => return Why::Absent,
+        Err(e) => return Why::Unreadable(e.kind()),
     }
     // The system's order is the directory's; sorted, two reads add roots in one order.
     names.sort_unstable();
     let mut gave = 0u32;
     for name in &names {
-        if !std::fs::metadata(name).is_ok_and(|it| it.is_file()) {
-            continue;
+        match crate::raw::retry_io(|| std::fs::metadata(name)) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Why::Unreadable(e.kind()),
         }
         match read_file(name, roots, scratch) {
             Why::Gave(n) => gave = gave.saturating_add(n),

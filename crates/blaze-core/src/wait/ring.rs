@@ -233,7 +233,7 @@ struct WaitRing {
     /// the request ends.
     info: Box<siginfo_t, Global>,
     sleep: Box<Timespec, Global>,
-    /// A cancel that did not end its request in time: the ring is let go after this wait.
+    /// A cancel or wake left a request unresolved. Drop the ring before reusing it.
     lost: bool,
     _rings: Map,
     _sqe_map: Map,
@@ -446,8 +446,8 @@ impl WaitRing {
         }
     }
 
-    /// Takes every completion posted: the result of the wait's own request, if it ended.
-    fn take(&mut self) -> Option<i32> {
+    /// Drain all completions, returning the result of the selected request if it ended.
+    fn take(&mut self, target: u64) -> Option<i32> {
         // SAFETY: only this thread writes the head.
         let mut head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
         // SAFETY: the kernel moves the tail; the acquire pairs with its release of entries.
@@ -458,7 +458,7 @@ impl WaitRing {
             // and not reused until the head moves past it.
             let Cqe { user_data, res, .. } =
                 unsafe { self.cqes.add(u32_usize(head & self.cq_mask)).read() };
-            if user_data == WAITED {
+            if user_data == target {
                 waited = Some(res);
             }
             head = head.wrapping_add(1);
@@ -477,13 +477,24 @@ impl WaitRing {
         deadline: Option<Deadline>,
         clock: &impl Clock,
     ) -> Result<Waited<i32>, WaitError> {
-        _ = self.take();
-        if !self.push(Sqe { user_data: WAITED, ..sqe }) {
+        _ = self.take(WAITED);
+        let request = Sqe { user_data: WAITED, ..sqe };
+        if !self.push(request) {
             return Err(WaitError::io(what, io::Error::other("this thread's wait ring is full")));
         }
         let waited = until(what, clock, deadline, |left| {
             let entered = self.enter(true, left)?;
-            if let Some(res) = self.take() {
+            if let Some(res) = self.take(WAITED) {
+                // An interrupted completion retired the request, unlike EINTR from
+                // enter itself. Reissue it under the original deadline. If the ring
+                // has no room, report that failure without cancelling a retired SQE.
+                if res == -i32::from(Errno::Intr.raw()) {
+                    return Ok(if self.push(request) {
+                        Once::Interrupted
+                    } else {
+                        Once::Ready(-i32::from(Errno::Busy.raw()))
+                    });
+                }
                 return Ok(Once::Ready(res));
             }
             Ok(match entered {
@@ -495,7 +506,9 @@ impl WaitRing {
         match waited {
             Ok(Waited::Ready(res)) => Ok(Waited::Ready(res)),
             Ok(Waited::Deadline) => match self.cancel(what)? {
-                res if res == -i32::from(Errno::Canceled.raw()) => Ok(Waited::Deadline),
+                res if res == -i32::from(Errno::Canceled.raw()) || res == -i32::from(Errno::Intr.raw()) => {
+                    Ok(Waited::Deadline)
+                }
                 // It ended between the deadline and the cancel: what it ended with.
                 res => Ok(Waited::Ready(res)),
             },
@@ -522,7 +535,7 @@ impl WaitRing {
         let deadline = Deadline::after(clock.now(), LETTING_GO);
         let ended = until(what, &clock, Some(deadline), |left| {
             let entered = self.enter(true, left)?;
-            if let Some(res) = self.take() {
+            if let Some(res) = self.take(WAITED) {
                 return Ok(Once::Ready(res));
             }
             Ok(match entered {
@@ -577,9 +590,9 @@ impl WaitRing {
         }
     }
 
-    /// Wakes one waiter on `word` through the ring: false where it could not be submitted.
+    /// Wakes one waiter on `word` through the ring: false without a successful completion.
     fn futex_wake(&mut self, word: &crate::atomic::AtomicU32) -> bool {
-        _ = self.take();
+        _ = self.take(WAKE);
         let sqe = Sqe {
             opcode: OP_FUTEX_WAKE,
             fd: FUTEX2_U32_PRIVATE,
@@ -589,10 +602,17 @@ impl WaitRing {
             user_data: WAKE,
             ..Sqe::default()
         };
-        // Submitted and done inside the enter: the wake is issued inline.
-        let woke = self.push(sqe) && matches!(self.enter(false, None), Ok(Once::Ready(())));
-        _ = self.take();
-        woke
+        if !self.push(sqe) {
+            return false;
+        }
+        // An enter can return busy or interrupted without submitting the wake.
+        // Only its inline completion proves success. Never submit an outstanding
+        // wake on a later call, after the borrow of the word has ended.
+        if let (Ok(_), Some(res)) = (self.enter(false, None), self.take(WAKE)) {
+            return res >= 0;
+        }
+        self.lost = true;
+        false
     }
 
     fn waitid(
@@ -732,7 +752,14 @@ impl Futex for Futexes {
     fn wake(&self, word: &crate::atomic::AtomicU32) {
         let woke = RING
             .try_with(|cell| match cell.try_borrow_mut() {
-                Ok(mut held) => held.as_mut().is_some_and(|ring| ring.futex_wake(word)),
+                Ok(mut held) => {
+                    let Some(ring) = held.as_mut() else { return false };
+                    let woke = ring.futex_wake(word);
+                    if ring.lost {
+                        *held = None;
+                    }
+                    woke
+                }
                 Err(_) => false,
             })
             .unwrap_or(false);

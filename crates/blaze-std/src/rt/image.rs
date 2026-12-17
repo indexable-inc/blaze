@@ -49,11 +49,12 @@ fn note_in(notes: &[u8]) -> Option<BuildId> {
         let descsz = usize::try_from(u32_at(notes, at.checked_add(4)?)?).ok()?;
         let kind = u32_at(notes, at.checked_add(8)?)?;
         let name = at.checked_add(12)?;
-        let desc = name.checked_add(namesz.checked_next_multiple_of(4)?)?;
+        // ELF notes pad both fields to four bytes. Check before rounding up.
+        let desc = name.checked_add(namesz.checked_add(3)? & !3)?;
         if kind == NT_GNU_BUILD_ID && notes.get(name..name.checked_add(namesz)?) == Some(b"GNU\0".as_slice()) {
             return BuildId::of(notes.get(desc..desc.checked_add(descsz)?)?);
         }
-        at = desc.checked_add(descsz.checked_next_multiple_of(4)?)?;
+        at = desc.checked_add(descsz.checked_add(3)? & !3)?;
     }
     None
 }

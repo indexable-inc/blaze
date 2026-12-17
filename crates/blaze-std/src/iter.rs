@@ -301,8 +301,11 @@ macro_rules! zip_iterators {
             fn nth(&mut self, n: usize) -> Option<Self::Item> {
                 let left = core::mem::take(&mut self.left);
                 let right = core::mem::take(&mut self.right);
-                let (_, left_tail) = left.$left_at(n)?;
-                let (_, right_tail) = right.$right_at(n)?;
+                if n > left.len() || n > right.len() {
+                    return None;
+                }
+                let (_, left_tail) = left.$left_at(n);
+                let (_, right_tail) = right.$right_at(n);
                 self.left = left_tail;
                 self.right = right_tail;
                 self.next()
@@ -337,8 +340,11 @@ macro_rules! zip_iterators {
                 let left = core::mem::take(&mut self.left);
                 let right = core::mem::take(&mut self.right);
                 let keep = left.len().checked_sub(n)?;
-                let (left_head, _) = left.$left_at(keep)?;
-                let (right_head, _) = right.$right_at(keep)?;
+                if keep > right.len() {
+                    return None;
+                }
+                let (left_head, _) = left.$left_at(keep);
+                let (right_head, _) = right.$right_at(keep);
                 self.left = left_head;
                 self.right = right_head;
                 self.next_back()
@@ -369,18 +375,18 @@ macro_rules! zip_iterators {
 
 zip_iterators!(
     ZipExact, copy_slice,
-    [] split_first, split_last, split_at_checked,
-    [] split_first, split_last, split_at_checked
+    [] split_first, split_last, split_at,
+    [] split_first, split_last, split_at
 );
 zip_iterators!(
     ZipExactMut, core::mem::take,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked
+    [mut] split_first_mut, split_last_mut, split_at_mut,
+    [mut] split_first_mut, split_last_mut, split_at_mut
 );
 zip_iterators!(
     ZipExactMutLeft, core::mem::take,
-    [mut] split_first_mut, split_last_mut, split_at_mut_checked,
-    [] split_first, split_last, split_at_checked
+    [mut] split_first_mut, split_last_mut, split_at_mut,
+    [] split_first, split_last, split_at
 );
 
 #[cfg(test)]

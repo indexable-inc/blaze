@@ -319,7 +319,7 @@ impl<'a> Iterator for WrapTokenizer<'a> {
                     None => break,
                 }
             }
-            let (tok, tail) = self.rest.split_at_checked(pos).unwrap_or((self.rest, ""));
+            let (tok, tail) = crate::strx::split_str_at(self.rest, pos).unwrap_or((self.rest, ""));
             self.rest = tail;
             return Some(WrapToken::Spaces(tok));
         }
@@ -327,7 +327,7 @@ impl<'a> Iterator for WrapTokenizer<'a> {
             let after = skip_escapes(self.rest, 0);
             let next_byte = self.rest.as_bytes().get(after).copied();
             if matches!(next_byte, None | Some(b' ' | b'\n')) && after > 0 {
-                let (tok, tail) = self.rest.split_at_checked(after).unwrap_or((self.rest, ""));
+                let (tok, tail) = crate::strx::split_str_at(self.rest, after).unwrap_or((self.rest, ""));
                 self.rest = tail;
                 return Some(WrapToken::Escapes(tok));
             }
@@ -362,7 +362,7 @@ impl<'a> Iterator for WrapTokenizer<'a> {
                 None => break,
             }
         }
-        let (tok, tail) = self.rest.split_at_checked(pos).unwrap_or((self.rest, ""));
+        let (tok, tail) = crate::strx::split_str_at(self.rest, pos).unwrap_or((self.rest, ""));
         self.rest = tail;
         Some(WrapToken::Word(tok))
     }

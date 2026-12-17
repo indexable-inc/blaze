@@ -342,7 +342,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn open_fd_count() -> usize {
         // `F_GETFD` inspects descriptor existence without side effects; a closed number is EBADF.
-        (0..1024).filter(|&fd| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd)).is_ok()).count()
+        (0..1024)
+            .filter(|&fd| crate::raw::retry_intr(|| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd))).is_ok())
+            .count()
     }
 
     /// Spawning many linked children (piped stdout/stderr, channel on fd 3, own process group)

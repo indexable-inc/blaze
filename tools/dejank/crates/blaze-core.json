@@ -175,13 +175,59 @@
         "crates/blaze-core/src/world/threads.rs",
         "crates/blaze-core/src/world/weak.rs"
       ]
+    },
+    {
+      "lane": "H210",
+      "severity": "P1",
+      "summary": "Eliminate remaining Stage-0 split_at_checked/let-chain traps and harden ARM64 wake-pipe ordering, EINTR retries, and RAII FD/handle ownership across blaze-core",
+      "mechanism": "Replaced all remaining split_at_checked calls (dgram, fanotify, fs/bulk, watch) and let-chains (wait/tests) with Stage-0 compatible bounds checks; fixed linked-channel WakePipe SeqCst consume-before-clear + WRITE_FAILED retry semantics, uring eventfd wake retry, and wait/ring lost-wake on failed submit; centralized bounded EINTR retries in raw.rs (never retrying close()) across fs, fs/beneath, fs/linux, cgroup, cpu_slots, threads/opening, net, sockopt (poll+SO_ERROR for interrupted TCP connect), kqueue, fanotify, watch, process/spawn, process/linked, interrupt, trust/linux, and uring/files+flight (preserving completed linked prefixes); hardened unwind-safe RAII ownership for macOS posix_spawn/CoreFoundation/dlopen handles, Windows token/FindClose handles, and fdopendir/socket FDs; and narrowed safe lint suppressions while preserving required unsafe_code and cfg-sensitive ABI allowances.",
+      "files": [
+        "crates/blaze-core/src/cgroup.rs",
+        "crates/blaze-core/src/cpu_slots.rs",
+        "crates/blaze-core/src/dgram.rs",
+        "crates/blaze-core/src/fanotify.rs",
+        "crates/blaze-core/src/fs.rs",
+        "crates/blaze-core/src/fs/beneath.rs",
+        "crates/blaze-core/src/fs/bulk.rs",
+        "crates/blaze-core/src/fs/linux.rs",
+        "crates/blaze-core/src/fsevents.rs",
+        "crates/blaze-core/src/home.rs",
+        "crates/blaze-core/src/host.rs",
+        "crates/blaze-core/src/interrupt.rs",
+        "crates/blaze-core/src/iocp/rundirs.rs",
+        "crates/blaze-core/src/kqueue.rs",
+        "crates/blaze-core/src/lib.rs",
+        "crates/blaze-core/src/net.rs",
+        "crates/blaze-core/src/process/linked.rs",
+        "crates/blaze-core/src/process/linked/channel.rs",
+        "crates/blaze-core/src/process/linked/run.rs",
+        "crates/blaze-core/src/process/linked/tests.rs",
+        "crates/blaze-core/src/process/spawn.rs",
+        "crates/blaze-core/src/process/spawn/streams.rs",
+        "crates/blaze-core/src/raw.rs",
+        "crates/blaze-core/src/sockopt.rs",
+        "crates/blaze-core/src/threads.rs",
+        "crates/blaze-core/src/threads/opening.rs",
+        "crates/blaze-core/src/trust/linux.rs",
+        "crates/blaze-core/src/trust/macos.rs",
+        "crates/blaze-core/src/uring.rs",
+        "crates/blaze-core/src/uring/files.rs",
+        "crates/blaze-core/src/uring/flight.rs",
+        "crates/blaze-core/src/uring/ops.rs",
+        "crates/blaze-core/src/wait/direct.rs",
+        "crates/blaze-core/src/wait/filtered.rs",
+        "crates/blaze-core/src/wait/ring.rs",
+        "crates/blaze-core/src/wait/tests.rs",
+        "crates/blaze-core/src/watch.rs",
+        "crates/blaze-core/src/world/threads.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) cleared all in-scope blaze-core P0/P1 findings across interrupt.rs, interrupt/fault.rs, and temp.rs. H175 keeps mapping checks and unsafe access contracts in the runtime backends and watch startup errors in footprint.rs."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) cleared all in-scope blaze-core P0/P1 findings across interrupt.rs, interrupt/fault.rs, and temp.rs. H175 keeps mapping checks and unsafe access contracts in the runtime backends and watch startup errors in footprint.rs. H210 closed remaining Stage-0 split_at_checked/let-chain traps and hardened ARM64 WakePipe/wait-ring ordering, EINTR retries (excluding close()), and RAII FD/handle cleanup across all 38 touched modules."
   },
   "conclusions": [
     "Rendezvous channel uses monotonic ticket pairing with checked timeout deadlines (#3877).",
@@ -192,6 +238,7 @@
     "Linux errno sign conversion, short/zero I/O loops, CLOEXEC on open/pipe/dup/socket/accept, thread parking (wait/parking.rs + wait/retry.rs), and fanotify hash-assisted byte confirmation were source-verified clean across the sys/core/std seam (H74).",
     "CommandInterrupt preserves full c_int errno on macOS signal handlers, re-exports TRAP_OUT_OF_FUEL/TrapCode, pins wake-FD lifetimes via WakeFdGuard + split writer/reader/signal Readers + monotonic generation isolation, and TempDir creates exclusively with OS CSPRNG suffixes without ever removing pre-existing paths (H133).",
     "The wait ring rejects misaligned or out-of-bounds offsets before typed access, and file mappings check slack plus length against the slice size limit (H175).",
-    "Footprint watch thread and slab startup failures propagate as I/O errors without panicking (H175)."
+    "Footprint watch thread and slab startup failures propagate as I/O errors without panicking (H175).",
+    "Zero Stage-0 split_at_checked/first_chunk_mut/checked_next_multiple_of/let-chain/+ use< traps remain in blaze-core; WakePipe, wait/ring, uring, sockopt, spawn, fsevents, and POSIX/Win32 FD/handle paths are hardened for ARM64 weak memory, EINTR (never retrying close), and unwind safety (H210)."
   ]
 }

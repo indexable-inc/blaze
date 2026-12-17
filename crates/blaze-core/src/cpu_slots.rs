@@ -246,7 +246,7 @@ fn try_lock(file: &File) -> io::Result<SlotTry> {
     use blaze_sys::posix::io::{LockOp, flock};
     use blaze_sys::{Errno, Fd};
 
-    match flock(Fd::new(file.as_raw_fd()), LockOp::EXCLUSIVE | LockOp::NONBLOCK) {
+    match crate::raw::retry_intr(|| flock(Fd::new(file.as_raw_fd()), LockOp::EXCLUSIVE | LockOp::NONBLOCK)) {
         Ok(()) => Ok(SlotTry::Acquired),
         Err(Errno::Again) => Ok(SlotTry::Contended),
         Err(error) => Err(io::Error::from_raw_os_error(i32::from(error.raw()))),
@@ -260,7 +260,7 @@ fn unlock(file: &File) {
     use blaze_sys::Fd;
     use blaze_sys::posix::io::{LockOp, flock};
 
-    let _ = flock(Fd::new(file.as_raw_fd()), LockOp::UNLOCK);
+    let _ = crate::raw::retry_intr(|| flock(Fd::new(file.as_raw_fd()), LockOp::UNLOCK));
 }
 
 #[cfg(windows)]

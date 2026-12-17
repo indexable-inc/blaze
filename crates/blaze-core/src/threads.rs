@@ -1060,12 +1060,11 @@ impl Threads {
 
     #[cfg(unix)]
     fn listen(&mut self, at: &crate::Address, options: &crate::sockopt::Tcp, tag: Tag) -> io::Result<()> {
-        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::fd::AsFd as _;
         let listener = crate::net::listen(&self.shared.root, at, options)?;
-        let (read_end, write_end) = std::io::pipe()?;
-        let (read_end, write_end) = (OwnedFd::from(read_end), OwnedFd::from(write_end));
-        crate::net::set_cloexec(read_end.as_raw_fd())?;
-        crate::net::set_cloexec(write_end.as_raw_fd())?;
+        let (read_end, write_end) = crate::raw::pipe()?;
+        // Repeated unlisten requests must never block the driver on a full stop pipe.
+        crate::raw::set_nonblocking(write_end.as_fd())?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr();
         let (listen, old) = self.listens.insert(tag, Listening { stop: write_end, local });

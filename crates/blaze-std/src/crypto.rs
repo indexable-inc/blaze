@@ -588,9 +588,8 @@ impl ChaCha20Poly1305 {
         let Some(ct_len) = ciphertext_and_tag.len().checked_sub(TAG_LEN) else {
             return Err(CryptoError::CiphertextTooShort { len: ciphertext_and_tag.len() });
         };
-        let Some((ct, tag_slice)) = ciphertext_and_tag.split_at_checked(ct_len) else {
-            return Err(CryptoError::CiphertextTooShort { len: ciphertext_and_tag.len() });
-        };
+        // The checked subtraction above bounds ct_len by the input length.
+        let (ct, tag_slice) = ciphertext_and_tag.split_at(ct_len);
         let Ok(tag): Result<[u8; TAG_LEN], _> = tag_slice.try_into() else {
             return Err(CryptoError::CiphertextTooShort { len: ciphertext_and_tag.len() });
         };

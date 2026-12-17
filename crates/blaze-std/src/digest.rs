@@ -199,15 +199,14 @@ impl Xxh32 {
                 self.buf_len += bytes.len();
                 return self;
             }
-            if let Some((head, tail)) = bytes.split_at_checked(need) {
-                if let Some(dst) = self.buf.get_mut(self.buf_len..16) {
-                    dst.copy_from_slice(head);
-                }
-                let stripe = self.buf;
-                self.consume_stripe(&stripe);
-                self.buf_len = 0;
-                bytes = tail;
+            let (head, tail) = bytes.split_at(need);
+            if let Some(dst) = self.buf.get_mut(self.buf_len..16) {
+                dst.copy_from_slice(head);
             }
+            let stripe = self.buf;
+            self.consume_stripe(&stripe);
+            self.buf_len = 0;
+            bytes = tail;
         }
 
         let mut chunks = bytes.chunks_exact(16);
@@ -240,7 +239,8 @@ impl Xxh32 {
         h = h.wrapping_add(u32::from_le_bytes([l0, l1, l2, l3]));
 
         let mut rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
-        while let Some((head, tail)) = rem.split_at_checked(4) {
+        while rem.len() >= 4 {
+            let (head, tail) = rem.split_at(4);
             h = h
                 .wrapping_add(read_u32_le(head).wrapping_mul(XXH32_P3))
                 .rotate_left(17)

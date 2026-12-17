@@ -1686,12 +1686,8 @@ impl<A: Allocator> RenderTarget<A> {
         let Some(dst) = self.pixels.as_mut_slice().get_mut(idx..end) else {
             return false;
         };
-        let [r, g, b, a] = rgba;
-        if let Some(chunk) = dst.first_chunk_mut::<4>() {
-            *chunk = [r, g, b, a];
-            return true;
-        }
-        false
+        dst.copy_from_slice(&rgba);
+        true
     }
 
     /// Reads the RGBA8 pixel at `(x, y)`, or `None` if out of bounds.
@@ -3467,10 +3463,10 @@ pub trait GpuBackend {
 
     /// Releases a read-only unified-memory host borrow acquired via [`Self::unified_slice`].
     ///
-    /// Only guards may call this hook, after clearing their views. Calling it directly
-    /// can invalidate live references. Use [`Self::borrow_unified_bytes`] or
-    /// [`Self::with_unified_bytes`]. H118 removes ID-based release once
-    /// `MetalGpuBackend` migrates.
+    /// Guards release only after clearing their views. Direct release can invalidate
+    /// live references. Use [`Self::with_unified_bytes`]. Metal's regression test
+    /// (`crates/blaze-silicon/src/tests.rs:1864`) calls this hook to verify that it
+    /// cannot release a callback's borrow.
     fn release_unified_slice(&self, id: GpuBufId) {
         let _ = id;
     }
@@ -3478,10 +3474,10 @@ pub trait GpuBackend {
     /// Releases an exclusive mutable unified-memory host borrow acquired via
     /// [`Self::unified_slice_mut`].
     ///
-    /// Only guards may call this hook, after clearing their views. Calling it directly
-    /// can invalidate live references. Use [`Self::borrow_unified_bytes_mut`] or
-    /// [`Self::with_unified_bytes_mut`]. H118 removes ID-based release once
-    /// `MetalGpuBackend` migrates.
+    /// Guards release only after clearing their views. Direct release can invalidate
+    /// live references. Use [`Self::with_unified_bytes_mut`]. Metal's regression test
+    /// (`crates/blaze-silicon/src/tests.rs:1848`) calls this hook to verify that it
+    /// cannot release a callback's borrow.
     fn release_unified_slice_mut(&self, id: GpuBufId) {
         let _ = id;
     }

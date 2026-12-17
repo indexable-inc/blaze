@@ -193,6 +193,7 @@ mod unix {
     impl Stop {
         fn new() -> io::Result<Stop> {
             let (read, write) = crate::raw::pipe()?;
+            crate::raw::set_nonblocking(write.as_fd())?;
             Ok(Stop { read, write })
         }
 

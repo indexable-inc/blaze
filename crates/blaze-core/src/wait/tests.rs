@@ -399,9 +399,7 @@ impl FutexSim<'_> {
         let mut end: Option<(Duration, Once<()>)> =
             left.map(|it| (t0.saturating_add(it), Once::TimedOut));
         for (at, why) in [(eintr, Once::Interrupted), (spurious, Once::Spurious)] {
-            if let Some(at) = at
-                && end.as_ref().is_none_or(|(e, _)| at < *e)
-            {
+            if let Some(at) = at.filter(|at| end.as_ref().is_none_or(|(e, _)| at < e)) {
                 end = Some((at, why));
             }
         }
@@ -548,9 +546,7 @@ fn run_parks(tape: &Tape, plan: &ParkPlan, plant: ParkPlant) -> Result<(), Strin
                 }
             }
         }
-        if let Some(deadline) = deadline
-            && end > deadline.get() + bound
-        {
+        if deadline.is_some_and(|deadline| end > deadline.get().saturating_add(bound)) {
             return Err(said(&format!("past its deadline by more than {bound:?}")));
         }
         // The unparks still to come land now, after the park, and a stray one: a token for
@@ -702,7 +698,10 @@ impl ChildSim<'_> {
         self.now.set(end.0.max(t0) + latency);
         if end.1 == Once::Ready(()) {
             self.settle();
-            if !keep && let Some(kid) = self.kids.borrow_mut().get_mut(&pid) {
+            if keep {
+                return Ok(end.1);
+            }
+            if let Some(kid) = self.kids.borrow_mut().get_mut(&pid) {
                 // Reaped by the wait itself: its status goes to no one.
                 kid.life = Life::Reaped;
             }
@@ -859,9 +858,7 @@ fn run_reaps(tape: &Tape, plan: &ReapPlan, plant: ReapPlant) -> Result<(), Strin
                 }
             }
         }
-        if let Some(deadline) = deadline
-            && end > deadline.get() + bound
-        {
+        if deadline.is_some_and(|deadline| end > deadline.get().saturating_add(bound)) {
             return Err(said(&format!("past its deadline by more than {bound:?}")));
         }
     }

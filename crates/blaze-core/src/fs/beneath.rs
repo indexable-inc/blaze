@@ -22,9 +22,8 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, 
 
 use crate::{FileName, threads::inline::LentRead};
 
-/// Maximum `EINTR` retries on one kernel call (bounded-progress invariant).
 #[cfg(unix)]
-const INTERRUPTS_MOST: u32 = 64;
+use crate::raw::INTERRUPTS_MOST;
 
 /// A cached kernel directory descriptor (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) for a driver's
 /// root directory. Kept once per [`crate::threads::inline::Inline`] so confined opens start
@@ -633,17 +632,6 @@ fn for_each_entry(
         assert!(size_of::<MacDirent>() == 1048);
     };
 
-    let raw_fd = dir_fd.into_raw_fd();
-    #[expect(unsafe_code, reason = "fdopendir takes ownership of the freshly opened directory fd")]
-    // SAFETY: `raw_fd` is a valid open directory descriptor transferred to `fdopendir`.
-    let dir_ptr = unsafe { cold::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = io::Error::last_os_error();
-        #[expect(unsafe_code, reason = "fdopendir failed so raw_fd is still owned by us and must be closed")]
-        // SAFETY: `fdopendir` failed, so `raw_fd` was not consumed and remains solely owned here.
-        drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-        return Err(err);
-    }
     struct DirGuard(*mut c_void);
     impl Drop for DirGuard {
         fn drop(&mut self) {
@@ -654,7 +642,17 @@ fn for_each_entry(
             }
         }
     }
-    let guard = DirGuard(dir_ptr);
+    let guard = crate::raw::retry_io(|| {
+        #[expect(unsafe_code, reason = "fdopendir takes ownership only on success")]
+        // SAFETY: the directory is open and exclusively owned throughout each failed attempt.
+        let dir = unsafe { cold::fdopendir(dir_fd.as_raw_fd()) };
+        if dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DirGuard(dir))
+    })?;
+    // The stream now owns the descriptor. Only closedir may close it.
+    let _ = dir_fd.into_raw_fd();
     #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
     // SAFETY: `guard.0` is a live `DIR *` for the duration of this scope.
     let borrowed_raw = unsafe { cold::dirfd(guard.0) };

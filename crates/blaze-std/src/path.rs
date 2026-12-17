@@ -216,7 +216,10 @@ impl Path {
     pub fn strip_prefix(&self, base: &Path) -> Option<&str> {
         let text = self.as_str();
         let base_bytes = base.as_str().as_bytes();
-        let (head, tail) = text.as_bytes().split_at_checked(base_bytes.len())?;
+        if base_bytes.len() > text.len() {
+            return None;
+        }
+        let (head, tail) = text.as_bytes().split_at(base_bytes.len());
         if head != base_bytes || tail.first() != Some(&b'/') {
             return None;
         }

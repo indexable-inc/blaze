@@ -101,7 +101,7 @@ fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> 
 /// A copy of this process's descriptor `own` (0, 1 or 2) past 2, closed on exec.
 fn inherited(own: RawFd) -> io::Result<OwnedFd> {
     // On a closed `own` the call fails with EBADF, which is returned.
-    let copied = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true)
+    let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: the call made it; owned once from here, handed from blaze-sys's owner.
     Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })

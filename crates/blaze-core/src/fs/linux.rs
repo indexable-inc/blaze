@@ -22,9 +22,8 @@ use blaze_sys::{
     linux::{self as sys, OpenFlags, OwnedFd},
 };
 
-/// How many times in a row one call may be interrupted by a signal before the interruption
-/// is the effect's error. A signal handler runs in microseconds; 64 in a row is a storm.
-pub(crate) const INTERRUPTS_MOST: u32 = 64;
+use crate::raw::retry_intr;
+pub(crate) use crate::raw::INTERRUPTS_MOST;
 
 /// A bug planted for a test's control.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,26 +80,9 @@ fn open(path: &Path, flags: OpenFlags, plant: Plant) -> io::Result<OwnedFd> {
     let flags = flags.with(OpenFlags::CLOSE_ON_EXEC);
     super::with_c_path(path, |path| {
         let path = blaze_sys::Path::new(path);
-        // Bounded: one more open per interruption, at most `INTERRUPTS_MOST`.
-        let mut interrupted = 0;
-        loop {
-            match sys::openat(sys::CWD, path, flags, 0o666) {
-                Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => interrupted += 1,
-                opened => return opened.map_err(|errno| os_error(errno, plant)),
-            }
-        }
+        retry_intr(|| sys::openat(sys::CWD, path, flags, 0o666))
+            .map_err(|errno| os_error(errno, plant))
     })
-}
-
-/// One call until it is not interrupted, at most [`INTERRUPTS_MOST`] times in a row.
-fn uninterrupted<T>(mut call: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
-    let mut interrupted = 0;
-    loop {
-        match call() {
-            Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => interrupted += 1,
-            done => return done,
-        }
-    }
 }
 
 /// Up to `into.len()` bytes of `fd` from `at`: how many were read, fewer only at the file's
@@ -117,7 +99,7 @@ pub(crate) fn read_full(
     let mut read = 0;
     // Bounded: every pass reads at least one byte or ends the loop.
     while let Some(left) = into.get_mut(read..).filter(|left| !left.is_empty()) {
-        match uninterrupted(|| calls.pread(fd, left, at + read as u64))? {
+        match retry_intr(|| calls.pread(fd, left, at + read as u64))? {
             0 => break,
             n if n > left.len() => return Err(Errno::Io),
             n => read += n,
@@ -141,7 +123,7 @@ pub(crate) fn write_all(
     let mut written = 0;
     // Bounded: every pass writes at least one byte or ends the loop.
     while let Some(left) = bytes.get(written..).filter(|left| !left.is_empty()) {
-        let wrote = uninterrupted(|| match at {
+        let wrote = retry_intr(|| match at {
             Some(at) => calls.pwrite(fd, left, at + written as u64),
             None => calls.write(fd, left),
         })
@@ -209,7 +191,7 @@ pub(crate) fn sync_existing(path: &Path) -> io::Result<()> {
 
 fn sync_file(file: OwnedFd) -> io::Result<()> {
     // durable: the effect is the sync its caller asked for.
-    uninterrupted(|| sys::fsync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
+    retry_intr(|| sys::fsync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::Barrier`]: the file at `path`, made where it is missing, with its data
@@ -218,7 +200,7 @@ fn sync_file(file: OwnedFd) -> io::Result<()> {
 pub(crate) fn barrier(path: &Path) -> io::Result<()> {
     let file = to_sync(path)?;
     // durable: the effect is the ordering its caller asked for; Linux's cheapest call for it is a data sync.
-    uninterrupted(|| sys::fdatasync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
+    retry_intr(|| sys::fdatasync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::WriteBack`]: the file's data that is only in memory written to its
@@ -229,7 +211,7 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     let file = open(path, OpenFlags::READ, Plant::None)?;
     let flags = sys::SyncRange::WAIT_BEFORE | sys::SyncRange::WRITE | sys::SyncRange::WAIT_AFTER;
     // A length of 0 is to the file's end.
-    uninterrupted(|| sys::sync_file_range(file.fd(), 0, 0, flags))
+    retry_intr(|| sys::sync_file_range(file.fd(), 0, 0, flags))
         .map_err(|errno| os_error(errno, Plant::None))
 }
 
@@ -238,7 +220,7 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = open(path, OpenFlags::READ | OpenFlags::DIRECTORY, Plant::None)?;
     // durable: the effect is the sync its caller asked for.
-    uninterrupted(|| sys::fsync(dir.fd())).map_err(|errno| os_error(errno, Plant::None))
+    retry_intr(|| sys::fsync(dir.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::Truncate`]: as [`super::truncate`], whose error message wraps this one.
@@ -253,7 +235,7 @@ pub(crate) fn truncate_existing(path: &Path, len: u64) -> io::Result<()> {
 }
 
 fn resize(file: OwnedFd, len: u64) -> io::Result<()> {
-    uninterrupted(|| sys::ftruncate(file.fd(), len)).map_err(|errno| os_error(errno, Plant::None))
+    retry_intr(|| sys::ftruncate(file.fd(), len)).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::WriteAt`]: `bytes` at `at` of the file at `path`, which exists.
@@ -380,9 +362,9 @@ mod tests {
         assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(storm.calls.get(), INTERRUPTS_MOST + 1, "the bound, and one call past it");
 
-        // Generic `uninterrupted<()>` used by `fsync`/`fdatasync`/`ftruncate` retries boundedly.
+        // Generic `retry_intr<()>` used by `fsync`/`fdatasync`/`ftruncate` retries boundedly.
         let mut attempts = 0u32;
-        let ok = uninterrupted(|| -> Result<(), Errno> {
+        let ok = retry_intr(|| -> Result<(), Errno> {
             attempts += 1;
             if attempts < 4 { Err(Errno::Intr) } else { Ok(()) }
         });
@@ -390,7 +372,7 @@ mod tests {
         assert_eq!(attempts, 4);
 
         let mut storm_unit = 0u32;
-        let err = uninterrupted(|| -> Result<(), Errno> {
+        let err = retry_intr(|| -> Result<(), Errno> {
             storm_unit += 1;
             Err(Errno::Intr)
         });

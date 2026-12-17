@@ -138,7 +138,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         }
         Effect::WriteBack { file, .. } => {
             let opened = kept.file(root, &file, Cache::Kept)?;
-            sys_io::fsync(Fd::new(opened.as_raw_fd()))
+            crate::raw::retry_intr(|| sys_io::fsync(Fd::new(opened.as_raw_fd())))
                 .map_err(|errno| named(&file, &io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
             Ok(Done::WrittenBack)
         }
@@ -204,7 +204,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         }
         Effect::Barrier { file, tag } => match kept.file(root, &file, Cache::Kept) {
             Ok(opened) => {
-                sys_io::barrier_fsync(Fd::new(opened.as_raw_fd()))
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(opened.as_raw_fd())))
                     .map_err(|errno| named(&file, &io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
                 Ok(Done::Ordered)
             }
@@ -217,7 +217,7 @@ pub(crate) fn run<O: Opening>(root: &Path, kept: &Descriptors, count: &OpenCount
         Effect::Sync { file, tag } => match kept.file(root, &file, Cache::Kept) {
             Ok(opened) => {
                 // durable: the effect is the sync its caller asked for (`F_FULLFSYNC` here).
-                opened.sync_all().map_err(|error| named(&file, &error))?;
+                crate::raw::retry_io(|| opened.sync_all()).map_err(|error| named(&file, &error))?;
                 Ok(Done::Synced)
             }
             // Missing: made by its name (the module's rule).

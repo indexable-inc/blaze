@@ -310,17 +310,7 @@ fn resolve(
 /// A pipe, its read end first, both closed on exec and numbered past 2.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    #[cfg(target_os = "linux")]
-    let made = blaze_sys::posix::io::pipe2(blaze_sys::posix::io::PipeFlags::CLOSE_ON_EXEC);
-    // macOS has no `pipe2`: `above_stdio` sets close-on-exec, and its spawns close what they
-    // are not given.
-    #[cfg(target_os = "macos")]
-    let made = blaze_sys::posix::io::pipe();
-    let (read, write) = made.map_err(os_error)?;
-    // SAFETY: the call made both; each is owned once from here, handed from blaze-sys's owner.
-    let read = unsafe { OwnedFd::from_raw_fd(read.into_raw()) };
-    // SAFETY: as above.
-    let write = unsafe { OwnedFd::from_raw_fd(write.into_raw()) };
+    let (read, write) = crate::raw::pipe()?;
     Ok((above_stdio(read)?, above_stdio(write)?))
 }
 
@@ -349,11 +339,10 @@ fn open(path: &CStr, flags: blaze_sys::posix::io::OpenFlags) -> io::Result<Owned
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     if fd.as_raw_fd() > 2 {
-        #[cfg(target_os = "macos")]
-        crate::net::set_cloexec(fd.as_raw_fd())?;
         return Ok(fd);
     }
-    let moved = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(fd.as_raw_fd()), 3, true).map_err(os_error)?;
+    let moved = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(fd.as_raw_fd()), 3, true))
+        .map_err(os_error)?;
     // SAFETY: the copy is a descriptor of its own, handed from blaze-sys's owner.
     Ok(unsafe { OwnedFd::from_raw_fd(moved.into_raw()) })
 }
@@ -611,19 +600,19 @@ fn run(child: &mut Child<'_>) -> i32 {
         }
     }
     for (target, fd) in (0..).zip(child.fds) {
-        if let Err(errno) = fdctl::dup2(Fd::new(fd), Fd::new(target)) {
+        if let Err(errno) = crate::raw::retry_intr(|| fdctl::dup2(Fd::new(fd), Fd::new(target))) {
             fail(child, 1, errno);
         }
     }
     // After the standard three, so none of these lands on a descriptor they still read; each
     // source is past every target (`spawn_with`), so none lands on a later one's source.
     for &(source, target) in child.extra {
-        if let Err(errno) = fdctl::dup2(Fd::new(source), Fd::new(target)) {
+        if let Err(errno) = crate::raw::retry_intr(|| fdctl::dup2(Fd::new(source), Fd::new(target))) {
             fail(child, 6, errno);
         }
     }
     if child.procs >= 0 {
-        match linux::write(Fd::new(child.procs), b"0") {
+        match crate::raw::retry_intr(|| linux::write(Fd::new(child.procs), b"0")) {
             Ok(1) => {}
             Ok(_) => fail(child, 2, Errno::Io),
             Err(errno) => fail(child, 2, errno),
@@ -688,6 +677,20 @@ fn posix_spawn(
     const SETPGROUP: i16 = 0x0002;
     /// The child starts a new session (`setsid`) before the program runs (Apple `<sys/spawn.h>`).
     const SETSID: i16 = 0x0400;
+    struct Actions(proc::posix_spawn_file_actions_t);
+    impl Drop for Actions {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after successful initialization, owned once.
+            unsafe { proc::posix_spawn_file_actions_destroy(&mut self.0) };
+        }
+    }
+    struct Attr(proc::posix_spawnattr_t);
+    impl Drop for Attr {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after successful initialization, owned once.
+            unsafe { proc::posix_spawnattr_destroy(&mut self.0) };
+        }
+    }
     let check = |code: core::ffi::c_int| match code {
         0 => Ok(()),
         _ => Err(io::Error::from_raw_os_error(code)),
@@ -695,76 +698,67 @@ fn posix_spawn(
     let mut actions: proc::posix_spawn_file_actions_t = ptr::null_mut();
     // SAFETY: a `posix_spawn_file_actions_t` to make.
     check(unsafe { proc::posix_spawn_file_actions_init(&mut actions) })?;
+    let mut actions = Actions(actions);
     let mut attr: proc::posix_spawnattr_t = ptr::null_mut();
     // SAFETY: a `posix_spawnattr_t` to make.
-    if let Err(error) = check(unsafe { proc::posix_spawnattr_init(&mut attr) }) {
-        // SAFETY: made above.
-        unsafe { proc::posix_spawn_file_actions_destroy(&mut actions) };
-        return Err(error);
+    check(unsafe { proc::posix_spawnattr_init(&mut attr) })?;
+    let mut attr = Attr(attr);
+    for (target, fd) in (0..).zip(fds) {
+        // SAFETY: made above; an open descriptor onto one of 0, 1 and 2.
+        check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions.0, fd, target) })?;
     }
-    let spawned = (|| {
-        for (target, fd) in (0..).zip(fds) {
-            // SAFETY: made above; an open descriptor onto one of 0, 1 and 2.
-            check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions, fd, target) })?;
-        }
-        for &(source, target) in extra {
-            // SAFETY: made above; an open descriptor onto a target past 2 that no later action
-            // reads (`spawn_with`).
-            check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions, source, target) })?;
-        }
-        if group && !session {
-            // SAFETY: made above; group 0 is the child's own pid.
-            check(unsafe { posix_spawnattr_setpgroup(&mut attr, 0) })?;
-        }
-        // SAFETY: made above; a NUL-terminated path kept until the spawn.
-        check(unsafe { posix_spawn_file_actions_addchdir_np(&mut actions, plan.dir) })?;
-        // SIGPIPE, which std ignores in the daemon, back to its default in the child, and the
-        // child's mask empty, as std's spawn makes them. On macOS `sigset_t` is an integer.
-        let mut defaults: signal::sigset_t = 0;
-        signal::add_to_set(&mut defaults, signal::SIGPIPE).map_err(os_error)?;
-        // SAFETY: made above; a `sigset_t` to read.
-        check(unsafe { proc::posix_spawnattr_setsigdefault(&mut attr, &defaults) })?;
-        let none: signal::sigset_t = 0;
-        // SAFETY: as above.
-        check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr, &none) })?;
-        let flags = CLOEXEC_DEFAULT
-            | proc::POSIX_SPAWN_SETSIGDEF as core::ffi::c_short
-            | proc::POSIX_SPAWN_SETSIGMASK as core::ffi::c_short
-            | if session {
-                SETSID
-            } else if group {
-                SETPGROUP
-            } else {
-                0
-            };
-        // SAFETY: made above.
-        check(unsafe { proc::posix_spawnattr_setflags(&mut attr, flags) })?;
-        let mut pid = 0;
-        while_busy(|| {
-            loop {
-                // SAFETY: a NUL-terminated path, the actions and attributes made above, and two
-                // NULL-terminated arrays of NUL-terminated strings kept by `plan`.
-                let result = check(unsafe {
-                    proc::posix_spawn(
-                        &mut pid,
-                        plan.program,
-                        &actions,
-                        &attr,
-                        plan.argv.as_ptr().cast(),
-                        plan.envp.as_ptr().cast(),
-                    )
-                });
-                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
-                    continue;
-                }
-                return result;
-            }
-        })?;
-        Ok(pid)
-    })();
-    // SAFETY: made above, destroyed once.
-    unsafe { proc::posix_spawnattr_destroy(&mut attr) };
+    for &(source, target) in extra {
+        // SAFETY: made above; an open descriptor onto a target past 2 that no later action
+        // reads (`spawn_with`).
+        check(unsafe { proc::posix_spawn_file_actions_adddup2(&mut actions.0, source, target) })?;
+    }
+    if group && !session {
+        // SAFETY: made above; group 0 is the child's own pid.
+        check(unsafe { posix_spawnattr_setpgroup(&mut attr.0, 0) })?;
+    }
+    // SAFETY: made above; a NUL-terminated path kept until the spawn.
+    check(unsafe { posix_spawn_file_actions_addchdir_np(&mut actions.0, plan.dir) })?;
+    // SIGPIPE, which std ignores in the daemon, back to its default in the child, and the
+    // child's mask empty, as std's spawn makes them. On macOS `sigset_t` is an integer.
+    let mut defaults: signal::sigset_t = 0;
+    signal::add_to_set(&mut defaults, signal::SIGPIPE).map_err(os_error)?;
+    // SAFETY: made above; a `sigset_t` to read.
+    check(unsafe { proc::posix_spawnattr_setsigdefault(&mut attr.0, &defaults) })?;
+    let none: signal::sigset_t = 0;
     // SAFETY: as above.
-    unsafe { proc::posix_spawn_file_actions_destroy(&mut actions) };
-    spawned
+    check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr.0, &none) })?;
+    let flags = CLOEXEC_DEFAULT
+        | proc::POSIX_SPAWN_SETSIGDEF as core::ffi::c_short
+        | proc::POSIX_SPAWN_SETSIGMASK as core::ffi::c_short
+        | if session {
+            SETSID
+        } else if group {
+            SETPGROUP
+        } else {
+            0
+        };
+    // SAFETY: made above.
+    check(unsafe { proc::posix_spawnattr_setflags(&mut attr.0, flags) })?;
+    let mut pid = 0;
+    while_busy(|| {
+        loop {
+            // SAFETY: a NUL-terminated path, the actions and attributes made above, and two
+            // NULL-terminated arrays of NUL-terminated strings kept by `plan`.
+            let result = check(unsafe {
+                proc::posix_spawn(
+                    &mut pid,
+                    plan.program,
+                    &actions.0,
+                    &attr.0,
+                    plan.argv.as_ptr().cast(),
+                    plan.envp.as_ptr().cast(),
+                )
+            });
+            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+                continue;
+            }
+            return result;
+        }
+    })?;
+    Ok(pid)
 }

@@ -192,7 +192,11 @@ impl Batch {
     pub fn runs(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
         let mut remaining = self.bytes.as_slice();
         self.heads.iter().map_while(move |head| {
-            let (bytes, rest) = remaining.split_at_checked(head.len as usize)?;
+            let len = head.len as usize;
+            if len > remaining.len() {
+                return None;
+            }
+            let (bytes, rest) = remaining.split_at(len);
             remaining = rest;
             Some((head, bytes))
         }).fuse()

@@ -404,7 +404,7 @@ impl Grow {
                                  fanotify (CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH)"
                             )));
                         }
-                        let wd = match linux::inotify_add_watch(fd, SysPath::new(path), MASK) {
+                        let wd = match crate::raw::retry_intr(|| linux::inotify_add_watch(fd, SysPath::new(path), MASK)) {
                             Ok(wd) => wd.0,
                             Err(Errno::NoEnt) => return Ok(Visit::Skip),
                             Err(errno) => {
@@ -602,7 +602,7 @@ impl Tree {
 
     /// One read of the queued events into `buffer`: how many bytes.
     pub(crate) fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        linux::read(Fd::new(self.raw()), buffer)
+        crate::raw::retry_intr(|| linux::read(Fd::new(self.raw()), buffer))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
     }
 }
@@ -911,6 +911,7 @@ fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) -> io::
     loop {
         let entries = match linux::getdents64(Fd::new(fd), buffer) {
             Ok(entries) => entries,
+            Err(Errno::Intr) => continue,
             Err(errno) => {
                 let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
                 if is_gone(&error) {
@@ -946,7 +947,7 @@ fn is_dir_at(dir: RawFd, name: &[u8]) -> io::Result<bool> {
     // NAME_MAX (255) and its NUL: every name getdents64 gives fits.
     let mut c = [0u8; 256];
     let path = SysPath::in_buffer(name, &mut c).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-    match linux::task::fstatat(Fd::new(dir), path, AtFlags::NO_FOLLOW) {
+    match crate::raw::retry_intr(|| linux::task::fstatat(Fd::new(dir), path, AtFlags::NO_FOLLOW)) {
         Ok(stat) => Ok(stat.st_mode & S_IFMT == S_IFDIR),
         Err(Errno::NoEnt) => Ok(false),
         Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
@@ -1139,7 +1140,7 @@ impl Inotify {
                         dirs.len()
                     )));
                 }
-                let wd = match linux::inotify_add_watch(fd, SysPath::new(path), MASK) {
+                let wd = match crate::raw::retry_intr(|| linux::inotify_add_watch(fd, SysPath::new(path), MASK)) {
                     Ok(wd) => wd.0,
                     // Gone before it was watched: its removal is an event of its parent's.
                     Err(Errno::NoEnt) if !dirs.is_empty() => return Ok(Visit::Skip),
@@ -1195,10 +1196,11 @@ impl Inotify {
                 *lost = true;
                 return;
             };
-            let Some((event, rest)) = remaining.split_at_checked(end) else {
+            if end > remaining.len() {
                 *lost = true;
                 return;
-            };
+            }
+            let (event, rest) = remaining.split_at(end);
             let name_bytes = &event[HEAD..];
             remaining = rest;
             if mask & InotifyMask::OVERFLOW.bits() != 0 {

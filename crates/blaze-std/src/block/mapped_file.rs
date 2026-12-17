@@ -27,6 +27,7 @@ use blaze_sys::{Errno, Fd, Path as SysPath};
 
 use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, check_page_buffer};
 use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, Blocks, Lba, Range};
+use crate::rt::retry_intr;
 
 /// Maximum syscall retries on `EINTR` or partial `pread`/`pwrite` per call (bounded progress, Rule 18).
 const MAX_IO_ITERS: usize = 64;
@@ -57,10 +58,10 @@ impl MappedFileIo {
         }
 
         let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::CLOSE_ON_EXEC;
-        let fd = open(path, flags, 0o644)
+        let fd = retry_intr(|| open(path, flags, 0o644))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "open", e))?;
 
-        let stat = stat_fd(fd.fd())
+        let stat = retry_intr(|| stat_fd(fd.fd()))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
         let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
             errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
@@ -203,18 +204,14 @@ impl BlockIo for MappedFileIo {
                 return Ok(());
             }
             match pread(self.fd.fd(), &mut buf[done..], offset + done as u64) {
-                Ok(0) => {
-                    return Err(errno_err(
-                        &self.device,
-                        BlockOp::Read,
-                        Some(Range { at, len: pages }),
-                        BlockKind::Short { moved: done as u64 },
-                    ));
-                }
+                Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
                 Err(e) => return Err(sys_err(&self.device, BlockOp::Read, Some(Range { at, len: pages }), "pread", e)),
             }
+        }
+        if done == len {
+            return Ok(());
         }
         Err(errno_err(
             &self.device,
@@ -235,18 +232,14 @@ impl BlockIo for MappedFileIo {
                 return Ok(());
             }
             match pwrite(self.fd.fd(), &bytes[done..], offset + done as u64) {
-                Ok(0) => {
-                    return Err(errno_err(
-                        &self.device,
-                        BlockOp::Write,
-                        Some(Range { at, len: pages }),
-                        BlockKind::Short { moved: done as u64 },
-                    ));
-                }
+                Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
                 Err(e) => return Err(sys_err(&self.device, BlockOp::Write, Some(Range { at, len: pages }), "pwrite", e)),
             }
+        }
+        if done == bytes.len() {
+            return Ok(());
         }
         Err(errno_err(
             &self.device,
@@ -297,21 +290,21 @@ fn preallocate_and_extend(
         #[cfg(target_os = "linux")]
         {
             use blaze_sys::posix::io::{FallocateFlags, fallocate};
-            fallocate(fd, FallocateFlags::NONE, current_bytes, delta)
+            retry_intr(|| fallocate(fd, FallocateFlags::NONE, current_bytes, delta))
                 .map_err(|e| sys_err(device, op, None, "fallocate", e))?;
         }
     }
-    ftruncate(fd, target_bytes).map_err(|e| sys_err(device, op, None, "ftruncate", e))
+    retry_intr(|| ftruncate(fd, target_bytes)).map_err(|e| sys_err(device, op, None, "ftruncate", e))
 }
 
 fn sync_fd(fd: Fd, device: &DirName, op: BlockOp) -> Result<(), BlockError> {
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::io::full_fsync(fd).map_err(|e| sys_err(device, op, None, "F_FULLFSYNC", e))
+        retry_intr(|| blaze_sys::posix::io::full_fsync(fd)).map_err(|e| sys_err(device, op, None, "F_FULLFSYNC", e))
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::linux::fdatasync(fd).map_err(|e| sys_err(device, op, None, "fdatasync", e))
+        retry_intr(|| blaze_sys::linux::fdatasync(fd)).map_err(|e| sys_err(device, op, None, "fdatasync", e))
     }
 }
 

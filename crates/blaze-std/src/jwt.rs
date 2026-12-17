@@ -511,13 +511,13 @@ fn split_compact(token: &str) -> Result<(&str, &str, &str, &str), JwtError> {
     let (Some(d1), Some(d2)) = (dot1, dot2) else {
         return Err(JwtError::MalformedCompact);
     };
-    let Some((signing_input, rest_after_d2)) = token.split_at_checked(d2) else {
+    let Some((signing_input, rest_after_d2)) = crate::strx::split_str_at(token, d2) else {
         return Err(JwtError::MalformedCompact);
     };
     let Some(sig_b64) = rest_after_d2.strip_prefix('.') else {
         return Err(JwtError::MalformedCompact);
     };
-    let Some((header_b64, rest_after_d1)) = signing_input.split_at_checked(d1) else {
+    let Some((header_b64, rest_after_d1)) = crate::strx::split_str_at(signing_input, d1) else {
         return Err(JwtError::MalformedCompact);
     };
     let Some(payload_b64) = rest_after_d1.strip_prefix('.') else {

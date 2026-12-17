@@ -82,10 +82,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             }
             Op::Clone(_) | Op::Drop(_) | Op::Read(_) => {}
         }
-        if let Some(first) = handles.first()
-            && Frozen::handles(first) != handles.len()
-        {
-            return Err(format!("step {step}: {} handles alive, the value counts {}", handles.len(), Frozen::handles(first)));
+        if let Some(first) = handles.first() {
+            if Frozen::handles(first) != handles.len() {
+                return Err(format!("step {step}: {} handles alive, the value counts {}", handles.len(), Frozen::handles(first)));
+            }
         }
         if !handles.is_empty() && drops.get() != 0 {
             return Err(format!("step {step}: the value was dropped with {} handles alive", handles.len()));

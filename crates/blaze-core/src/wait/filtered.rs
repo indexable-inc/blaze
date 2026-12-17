@@ -222,12 +222,12 @@ mod tests {
 
         sleep_until("a filtered test's sleep", soon(&clock), &clock).unwrap();
 
-        let (read, write) = linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC).expect("create test pipe");
+        let (read, write) = crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)).expect("create test pipe");
         let what = "a filtered test's pipe";
         let events = linux::PollEvents::IN.bits();
         let polled = pollable(what, read.fd().raw(), events, Some(soon(&clock)), &clock);
         assert_eq!(polled.unwrap(), Waited::Deadline, "an empty pipe polled readable");
-        assert_eq!(linux::write(write.fd(), &[1]), Ok(1));
+        assert_eq!(crate::raw::retry_intr(|| linux::write(write.fd(), &[1])), Ok(1));
         match pollable(what, read.fd().raw(), events, long(&clock), &clock).unwrap() {
             Waited::Ready(revents) => assert_ne!(revents & events, 0),
             Waited::Deadline => panic!("a written pipe did not poll readable within 60 s"),
