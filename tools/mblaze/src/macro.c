@@ -433,9 +433,12 @@ static const char *module_arch(const MbTokenList *in) {
     return mb_target_cfg_host().target_arch;
 }
 
-static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char *arch) {
+/* A valid predicate always advances the cursor, even when false. Leave it
+ * untouched on error so not(...) cannot invert a recursion failure. */
+static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char *arch,
+                     uint32_t depth) {
     size_t p = *pos_io;
-    if (p >= len) {
+    if (p >= len || depth > MB_MACRO_MAX_DEPTH) {
         return false;
     }
     if (toks[p].kind == MB_TOK_IDENT || toks[p].kind == MB_TOK_KW_TRUE || toks[p].kind == MB_TOK_KW_FALSE) {
@@ -445,37 +448,27 @@ static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char
             size_t close_idx = find_matching_delim(toks, len, p);
             size_t cur = p + 1u;
             if (close_idx >= len) {
-                *pos_io = len;
                 return false;
             }
             if (mb_str_eq_cstr(name, "not")) {
-                bool inner = eval_cfg(toks, close_idx, &cur, arch);
+                bool inner = eval_cfg(toks, close_idx, &cur, arch, depth + 1u);
+                if (cur == p + 1u) { return false; }
+                if (cur < close_idx && toks[cur].kind == MB_TOK_COMMA) { ++cur; }
+                if (cur != close_idx) { return false; }
                 *pos_io = close_idx + 1u;
                 return !inner;
             }
-            if (mb_str_eq_cstr(name, "all")) {
-                bool acc = true;
+            if (mb_str_eq_cstr(name, "all") || mb_str_eq_cstr(name, "any")) {
+                bool all = mb_str_eq_cstr(name, "all");
+                bool acc = all;
                 while (cur < close_idx) {
-                    bool sub = eval_cfg(toks, close_idx, &cur, arch);
-                    if (!sub) { acc = false; }
-                    if (cur < close_idx && toks[cur].kind == MB_TOK_COMMA) {
-                        cur += 1u;
-                    } else {
-                        break;
-                    }
-                }
-                *pos_io = close_idx + 1u;
-                return acc;
-            }
-            if (mb_str_eq_cstr(name, "any")) {
-                bool acc = false;
-                while (cur < close_idx) {
-                    bool sub = eval_cfg(toks, close_idx, &cur, arch);
-                    if (sub) { acc = true; }
-                    if (cur < close_idx && toks[cur].kind == MB_TOK_COMMA) {
-                        cur += 1u;
-                    } else {
-                        break;
+                    size_t before = cur;
+                    bool sub = eval_cfg(toks, close_idx, &cur, arch, depth + 1u);
+                    if (cur == before) { return false; }
+                    acc = all ? (acc && sub) : (acc || sub);
+                    if (cur < close_idx) {
+                        if (toks[cur].kind != MB_TOK_COMMA) { return false; }
+                        ++cur;
                     }
                 }
                 *pos_io = close_idx + 1u;
@@ -493,6 +486,7 @@ static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char
             if (mb_str_eq_cstr(name, "target_endian")) { return mb_str_eq_cstr(val, cfg.target_endian); }
             if (mb_str_eq_cstr(name, "target_os")) { return mb_str_eq_cstr(val, cfg.target_os); }
             if (mb_str_eq_cstr(name, "target_arch")) { return mb_str_eq_cstr(val, arch); }
+            if (mb_str_eq_cstr(name, "target_vendor")) { return mb_str_eq_cstr(val, cfg.target_vendor); }
             if (mb_str_eq_cstr(name, "target_family")) { return mb_str_eq_cstr(val, cfg.target_family); }
             if (mb_str_eq_cstr(name, "feature")) {
                 if (g_active_features != NULL) {
@@ -522,8 +516,65 @@ static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char
         }
         return false;
     }
-    *pos_io = p + 1u;
     return false;
+}
+
+/* Project an outer meta item back into #[...] tokens so the parser sees
+ * exactly the same repr, derive and path attributes as in unconditional code.
+ * A selected cfg(false) removes the whole item, including earlier attributes. */
+static bool expand_outer_meta(const MbToken *toks, size_t start, size_t end,
+                              size_t hash, size_t close, const char *arch,
+                              MbTokVec *out, MbStr *mod_path, uint32_t depth, bool *keep) {
+    size_t pos = start + 2u;
+    if (start >= end || depth > MB_MACRO_MAX_DEPTH) { return false; }
+    if (toks[start].kind == MB_TOK_IDENT) {
+        MbStr name = toks[start].text;
+        if (start + 1u == end && mb_str_eq_cstr(name, "test")) {
+            *keep = false;
+            return true;
+        }
+        if (pos < end && toks[start + 1u].kind == MB_TOK_LPAREN &&
+            (mb_str_eq_cstr(name, "cfg") || mb_str_eq_cstr(name, "cfg_attr"))) {
+            size_t limit = end - 1u;
+            bool active;
+            if (toks[limit].kind != MB_TOK_RPAREN || pos >= limit) { return false; }
+            active = eval_cfg(toks, limit, &pos, arch, depth);
+            if (pos == start + 2u) { return false; }
+            if (mb_str_eq_cstr(name, "cfg")) {
+                if (pos < limit && toks[pos].kind == MB_TOK_COMMA) { ++pos; }
+                if (pos != limit) { return false; }
+                *keep = active;
+                return true;
+            }
+            if (pos >= limit || toks[pos].kind != MB_TOK_COMMA) { return false; }
+            if (!active) { return true; }
+            while (++pos < limit) {
+                size_t first = pos;
+                while (pos < limit && toks[pos].kind != MB_TOK_COMMA) {
+                    if (is_open_delim(toks[pos].kind)) {
+                        pos = find_matching_delim(toks, limit, pos);
+                        if (pos >= limit) { return false; }
+                    }
+                    ++pos;
+                }
+                if (!expand_outer_meta(toks, first, pos, hash, close, arch,
+                                       out, mod_path, depth + 1u, keep)) { return false; }
+                if (!*keep) { break; }
+            }
+            return true;
+        }
+    }
+    if (mod_path != NULL && end - start == 3u && toks[start].kind == MB_TOK_IDENT &&
+        mb_str_eq_cstr(toks[start].text, "path") && toks[start + 1u].kind == MB_TOK_EQ &&
+        toks[pos].kind == MB_TOK_STRING) {
+        *mod_path = toks[pos].str_val;
+    }
+    if (out != NULL) {
+        tv_push_slice(out, toks + hash, 2u);
+        tv_push_slice(out, toks + start, end - start);
+        tv_push(out, toks[close]);
+    }
+    return true;
 }
 
 /* Skip one item starting at toks[i] (after attributes), returning next index */
@@ -2037,8 +2088,12 @@ static bool expand_builtin_macro(
     /* cfg!(pred) -> true / false */
     if (mb_str_eq_cstr(name, "cfg")) {
         size_t pos = 0u;
-        bool val = eval_cfg(args, arg_len, &pos, env->target_arch);
+        bool val = eval_cfg(args, arg_len, &pos, env->target_arch, 0u);
         *handled_out = true;
+        if (pos == 0u || (pos < arg_len && (args[pos].kind != MB_TOK_COMMA || pos + 1u != arg_len))) {
+            m_diag_report(err_out, filename, &span, "invalid or too deeply nested cfg! predicate");
+            return false;
+        }
         tv_push(out, make_syn_tok(val ? MB_TOK_KW_TRUE : MB_TOK_KW_FALSE, val ? "true" : "false", span));
         return true;
     }
@@ -2486,7 +2541,11 @@ static bool expand_builtin_macro(
                         args[p + 3u].kind == MB_TOK_LPAREN) {
                         size_t ccl = find_matching_delim(args, acl, p + 3u);
                         size_t cpos = p + 4u;
-                        cond_ok = eval_cfg(args, ccl, &cpos, env->target_arch);
+                        cond_ok = eval_cfg(args, ccl, &cpos, env->target_arch, 0u);
+                        if (cpos == p + 4u) {
+                            m_diag_report(err_out, filename, &span, "invalid or too deeply nested cfg_if! predicate");
+                            return false;
+                        }
                     }
                     p = (acl < arg_len) ? (acl + 1u) : arg_len;
                 }
@@ -2546,7 +2605,11 @@ static bool expand_tokens_rec(
                 toks[i + 4u].kind == MB_TOK_LPAREN) {
                 size_t ccl = find_matching_delim(toks, acl, i + 4u);
                 size_t cpos = i + 5u;
-                if (!eval_cfg(toks, ccl, &cpos, env->target_arch)) {
+                if (!eval_cfg(toks, ccl, &cpos, env->target_arch, 0u)) {
+                    if (cpos == i + 5u) {
+                        m_diag_report(err_out, filename, &toks[i].span, "invalid or too deeply nested inner cfg predicate");
+                        return false;
+                    }
                     /* Entire file/module disabled by #![cfg(...)] */
                     return true;
                 }
@@ -2558,31 +2621,25 @@ static bool expand_tokens_rec(
             }
         }
 
-        /* Outer attribute #[cfg(...)] -> skip entire following item if false */
+        /* Stage 0 has no test harness. Filter before expanding test-only code. */
         if (toks[i].kind == MB_TOK_HASH && i + 1u < len && toks[i + 1u].kind == MB_TOK_LBRACKET) {
-            size_t acl = find_matching_delim(toks, len, i + 1u);
-            /* Stage 0 builds without a test harness. Like cfg(test), #[test]
-             * must disappear before expanding references to test-only code. */
-            if (acl < len && acl == i + 3u && toks[i + 2u].kind == MB_TOK_IDENT &&
-                mb_str_eq_cstr(toks[i + 2u].text, "test")) {
-                i = skip_one_item_tokens(toks, len, acl + 1u);
-                continue;
-            }
-            if (acl < len && i + 3u < acl &&
-                toks[i + 2u].kind == MB_TOK_IDENT &&
-                mb_str_eq_cstr(toks[i + 2u].text, "cfg") &&
-                toks[i + 3u].kind == MB_TOK_LPAREN) {
-                size_t ccl = find_matching_delim(toks, acl, i + 3u);
-                size_t cpos = i + 4u;
-                i = eval_cfg(toks, ccl, &cpos, env->target_arch)
-                    ? acl + 1u : skip_one_item_tokens(toks, len, acl + 1u);
-                continue;
-            }
-            if (acl < len) {
-                tv_push_slice(out, toks + i, (acl + 1u) - i);
+            size_t mark = out->len;
+            do {
+                bool keep = true;
+                size_t acl = find_matching_delim(toks, len, i + 1u);
+                if (acl >= len || !expand_outer_meta(toks, i + 2u, acl, i, acl,
+                                                     env->target_arch, out, NULL, 0u, &keep)) {
+                    m_diag_report(err_out, filename, &toks[i].span, "invalid or too deeply nested outer attribute");
+                    return false;
+                }
                 i = acl + 1u;
-                continue;
-            }
+                if (!keep) {
+                    out->len = mark;
+                    i = skip_one_item_tokens(toks, len, i);
+                    break;
+                }
+            } while (i + 1u < len && toks[i].kind == MB_TOK_HASH && toks[i + 1u].kind == MB_TOK_LBRACKET);
+            continue;
         }
 
         /* macro_rules! definition */
@@ -2850,7 +2907,7 @@ static void prescan_macro_aliases(const MbTokenList *in, MbMacroEnv *env) {
 
 bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
     if (toks == NULL || pos_io == NULL) { return false; }
-    return eval_cfg(toks, len, pos_io, mb_target_cfg_host().target_arch);
+    return eval_cfg(toks, len, pos_io, mb_target_cfg_host().target_arch, 0u);
 }
 
 void mb_prescan_macros(
@@ -3012,19 +3069,12 @@ void mb_prescan_mod_tree(
         }
         if (bdepth == 0u && k == MB_TOK_HASH && i + 1u < in->len && in->items[i + 1u].kind == MB_TOK_LBRACKET) {
             size_t cl = find_matching_delim(in->items, in->len, i + 1u);
-            if (cl < in->len && i + 4u < cl &&
-                in->items[i + 2u].kind == MB_TOK_IDENT && mb_str_eq_cstr(in->items[i + 2u].text, "cfg") &&
-                in->items[i + 3u].kind == MB_TOK_LPAREN) {
-                size_t cfg_pos = i + 4u;
-                size_t cfg_cl = find_matching_delim(in->items, cl, i + 3u);
-                if (cfg_cl < cl && !eval_cfg(in->items, cfg_cl, &cfg_pos, arch)) {
-                    skip_next_mod = true;
-                }
-            } else if (cl < in->len && i + 4u < cl &&
-                       in->items[i + 2u].kind == MB_TOK_IDENT && mb_str_eq_cstr(in->items[i + 2u].text, "path") &&
-                       in->items[i + 3u].kind == MB_TOK_EQ &&
-                       in->items[i + 4u].kind == MB_TOK_STRING) {
-                custom_mod_path = in->items[i + 4u].str_val;
+            bool keep = true;
+            /* Follow the same selected cfg and path as expansion. Invalid
+             * attributes are diagnosed during expansion, never load a guess. */
+            if (cl >= in->len || !expand_outer_meta(in->items, i + 2u, cl, i, cl, arch,
+                                                     NULL, &custom_mod_path, 0u, &keep) || !keep) {
+                skip_next_mod = true;
             }
             i = (cl < in->len) ? (cl + 1u) : in->len;
             continue;

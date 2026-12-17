@@ -465,10 +465,10 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-unicode/src/lib.rs", "" },
     { "crates/blaze-phf/src/lib.rs", "" },
     { "crates/blaze-int/src/lib.rs", "" },
-    { "crates/rustc_lexer/src/lib.rs", "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs " },
+    { "crates/rustc_lexer/src/lib.rs", "--workspace crates/blaze-bootstrap --workspace-pkg rustc_lexer " },
     /* Wave F: +5 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (11/11 total!) */
     { "crates/blaze-rng/src/lib.rs", "" },
-    { "crates/blaze-leb128/src/lib.rs", "" },
+    { "crates/blaze-leb128/src/lib.rs", "--workspace crates/blaze-bootstrap --workspace-pkg blaze-leb128 " },
     { "crates/blaze-memchr/src/lib.rs", "--extern blaze_int=crates/blaze-int/src/lib.rs " },
     { "crates/blaze-bitflags/src/lib.rs", "" },
     { "crates/blaze-sha256/src/lib.rs", "" },
@@ -499,7 +499,7 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-paths/src/lib.rs", "" },
     { "crates/blaze-spin/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs " },
     { "crates/blaze-data/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
-    { "crates/blaze-semver/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs --extern blaze_data=crates/blaze-data/src/lib.rs " },
+    { "crates/blaze-semver/src/lib.rs", "--workspace crates/blaze-bootstrap --workspace-pkg blaze-semver " },
     { "crates/blaze-queue/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_spin=crates/blaze-spin/src/lib.rs " },
     /* Wave K: +10 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (39/39 total + blaze_sys PAL = 40!)
      * `blaze-machine`, `blaze-regex`, `blaze-reclaim`, `blaze-trace`, `blaze-roots`, `blaze-meter`,
@@ -511,7 +511,7 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-trace/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
     { "crates/blaze-roots/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_blake3=crates/blaze-blake3/src/lib.rs --extern blaze_glob=crates/blaze-glob/src/lib.rs " },
     { "crates/blaze-meter/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs " },
-    { "crates/blaze-text/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
+    { "crates/blaze-text/src/lib.rs", "--workspace crates/blaze-bootstrap --workspace-pkg blaze-text " },
     { "crates/blaze-units/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs --extern blaze_text=crates/blaze-text/src/lib.rs " },
     { "crates/blaze-tar/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
     { "crates/blaze-cond/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_blake3=crates/blaze-blake3/src/lib.rs " }

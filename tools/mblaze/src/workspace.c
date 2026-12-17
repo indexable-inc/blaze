@@ -801,7 +801,9 @@ MbTargetCfg mb_target_cfg_host(void) {
     MbTargetCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
 
+    cfg.target_vendor = "unknown";
 #if defined(__APPLE__)
+    cfg.target_vendor = "apple";
     cfg.target_os = "macos";
     cfg.target_family = "unix";
     cfg.target_env = "";
@@ -810,6 +812,7 @@ MbTargetCfg mb_target_cfg_host(void) {
     cfg.target_family = "unix";
     cfg.target_env = "gnu";
 #elif defined(_WIN32)
+    cfg.target_vendor = "pc";
     cfg.target_os = "windows";
     cfg.target_family = "windows";
     cfg.target_env = "msvc";
@@ -1011,6 +1014,9 @@ static bool mb_cfg_eval_kv(const MbCfgParser *p, const char *key, const char *va
     }
     if (strcmp(key, "target_arch") == 0) {
         return cfg->target_arch != NULL && strcmp(cfg->target_arch, val) == 0;
+    }
+    if (strcmp(key, "target_vendor") == 0) {
+        return cfg->target_vendor != NULL && strcmp(cfg->target_vendor, val) == 0;
     }
     if (strcmp(key, "target_family") == 0) {
         return cfg->target_family != NULL && strcmp(cfg->target_family, val) == 0;

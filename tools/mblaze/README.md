@@ -119,8 +119,10 @@ Indices refer to zero-based output rows. Lists use commas.
 For a static bootstrap audit, each row of [stage1_graph.txt](tests/stage1_graph.txt)
 lists a package followed by its direct dependencies with the bootstrap features
 enabled. Use package names even for renamed imports. When manifests change,
-review the affected rows against the manifests. `test-ladder` compares the
-fixture with `--print-graph-deps` independently of dependency order.
+review the affected rows against the manifests and update the active
+`package/feature` entries in [stage1_graph.awk](tests/stage1_graph.awk).
+`test-ladder` runs the workspace driver's `--stage1` cases and compares
+packages, edges and features with `--print-graph-deps` in any dependency order.
 
 From the repository root, summarize the fixture before updating the package
 counts in the Makefile and `tests/test_workspace.c`. Each row contributes

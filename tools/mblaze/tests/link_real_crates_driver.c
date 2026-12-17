@@ -171,6 +171,7 @@ typedef struct ChunkState {
     uint8_t block[64];
     uint8_t block_len;
     uint8_t blocks_compressed;
+    struct { uint8_t tag; } feed;
     uint32_t flags;
 } ChunkState;
 
@@ -240,6 +241,10 @@ typedef struct SfiVerifyError {
         struct { size_t index; uint32_t word; } UnknownInstruction;
         struct { size_t index; uint32_t word; } ForbiddenIndirectTransfer;
         struct { size_t index; uint32_t word; } UnverifiedHostcallTrampoline;
+        struct { size_t index; uint32_t word; } InvalidSpUpdate;
+        struct { size_t index; uint32_t word; } FrameTooLarge;
+        struct { size_t index; uint32_t word; } StackAccessOutOfBounds;
+        struct { size_t index; uint32_t word; uint16_t slot; } HostcallSlotOutOfBounds;
         struct { size_t index; uint32_t word; } DisallowedMemoryBase;
         struct { size_t index; uint32_t word; uint8_t reg; } PinnedAbiRegModified;
         struct { size_t index; uint32_t word; } UncheckedFuelRegWrite;
@@ -383,6 +388,7 @@ typedef struct Cursor {
     size_t len_remaining;
     MbChars chars;
     FrontmatterAllowed frontmatter_allowed;
+    size_t oversized;
 } Cursor;
 
 extern bool rustc_lexer__mb_fn_is_ident(MbStrSlice string);
@@ -500,7 +506,7 @@ extern SniffResult blaze_sniff__mb_fn_sniff_file(MbStrSlice name, MbSliceConst_u
 
 /* ---- 15. edition ---- */
 typedef struct Edition {
-    uint32_t tag;
+    uint8_t tag;
 } Edition;
 
 typedef struct ParseEditionError {
@@ -785,7 +791,7 @@ typedef struct value__Kind {
 } value__Kind;
 
 typedef struct reflect__TypeTag {
-    uint32_t tag;
+    uint8_t tag;
 } reflect__TypeTag;
 
 extern value__Int blaze_data__value__Int__from_u64(uint64_t n);
@@ -851,7 +857,16 @@ typedef struct Result__u64__SemverError {
 extern Result__SemverCursor__SemverError blaze_semver__Cursor__new(MbStrSlice text, SemverLimits limits);
 extern bool blaze_semver__Cursor__eat(SemverCursor *self, uint8_t byte);
 extern Result__u64__SemverError blaze_semver__Cursor__number(SemverCursor *self, SemverPart part);
-extern MbOrdering blaze_semver__mb_fn_ident__cmp_pre_text(MbStrSlice a, MbStrSlice b);
+typedef struct SemverLong {
+    size_t start;
+    size_t end;
+    Option__usize digits;
+} SemverLong;
+typedef struct SemverLongSlice {
+    const SemverLong *ptr;
+    size_t len;
+} SemverLongSlice;
+extern MbOrdering blaze_semver__mb_fn_ident__cmp_pre_text(MbStrSlice a, MbStrSlice b, SemverLongSlice indexed);
 
 /* ---- 29. blaze-queue (monomorphized lock-free ArrayQueue FIFO) ---- */
 extern uint64_t mb_fn_c3_array_queue_fifo_test(void);
@@ -1049,11 +1064,13 @@ int main(int argc, char **argv) {
         memset(&fm_no, 0, sizeof(fm_no));
         fm_no.tag = 1u; /* FrontmatterAllowed::No */
         cursor = rustc_lexer__Cursor__new(src_slice, fm_no);
+        CHECK(cursor.oversized == 0u);
         for (;;) {
             Token tok = rustc_lexer__Cursor__advance_token(&cursor);
             if (tok.kind.tag == 42u) { /* TokenKind::Eof */
                 break;
             }
+            CHECK(tok.len != 0u && (size_t)tok.len <= src_slice.len - tok_bytes);
             tok_count += 1u;
             tok_bytes += (size_t)tok.len;
             if (tok.kind.tag == 1u) { /* TokenKind::BlockComment */
@@ -1378,8 +1395,11 @@ int main(int argc, char **argv) {
         n_pat = blaze_semver__Cursor__number(&cur_res.data.Ok._0, p_patch);
         CHECK(n_pat.tag == 0u && n_pat.data.Ok._0 == UINT64_C(7));
 
-        CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(make_str("alpha"), make_str("beta")) == MB_ORD_LESS);
-        CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(make_str("2"), make_str("10")) == MB_ORD_LESS);
+        const SemverLong two = {0u, 1u, {1u, {.Some = {1u}}}};
+        CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(make_str("alpha"), make_str("beta"),
+              (SemverLongSlice){&two, 0u}) == MB_ORD_LESS);
+        CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(make_str("2"), make_str("10"),
+              (SemverLongSlice){&two, 1u}) == MB_ORD_LESS);
     }
 
     /* 29. blaze-queue: live lock-free ArrayQueue<u64> FIFO push/pop */

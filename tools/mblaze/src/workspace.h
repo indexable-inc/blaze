@@ -52,6 +52,7 @@ void mb_ws_error_clear(MbWsError *err);
 typedef struct MbTargetCfg {
     const char *target_os;            /* e.g. "macos", "linux", "windows" */
     const char *target_arch;          /* e.g. "aarch64", "x86_64" */
+    const char *target_vendor;        /* e.g. "apple", "pc", "unknown" */
     const char *target_family;        /* e.g. "unix", "windows" */
     const char *target_pointer_width; /* e.g. "64", "32" */
     const char *target_endian;        /* e.g. "little", "big" */
