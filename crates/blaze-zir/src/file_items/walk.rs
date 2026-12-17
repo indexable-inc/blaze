@@ -16,6 +16,7 @@ use parser::{
 
 use crate::lower::MAX_OPEN_NODES;
 use crate::scratch::vector;
+use crate::syntax::edition_byte;
 use self::rows::is_error_entry;
 use super::digest::{self, By, Feed, Keyed, Lexed, digest};
 use super::flags::Scan;
@@ -215,16 +216,6 @@ pub(super) fn push_error(
 fn relative(part: Range, base: u32) -> Range {
     let at = |offset: u32| offset.saturating_sub(base);
     Range::new(at(part.start), at(part.end))
-}
-
-/// The edition as one byte of a hash, by name, so a reordering of `Edition` changes no hash.
-fn edition_byte(edition: Edition) -> u8 {
-    match edition {
-        Edition::Edition2015 => 0,
-        Edition::Edition2018 => 1,
-        Edition::Edition2021 => 2,
-        Edition::Edition2024 => 3,
-    }
 }
 
 /// The kinds of node an item list holds as items (and a body holds as items or macro calls).

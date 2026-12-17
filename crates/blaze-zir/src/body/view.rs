@@ -227,7 +227,7 @@ impl<'a> Columns<'a> {
             mark_bytes: cap::Vec::new(),
         };
         Columns {
-            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as for<'b> fn((ColumnBuffers, Alloc<'b>))),
+            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }

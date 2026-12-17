@@ -16,6 +16,7 @@
 use parser::{Done, JOINT, Joiner, Message, Output, Sink, Tokens, TopEntryPoint};
 
 use crate::scratch::Guarded;
+use crate::syntax::wide;
 use crate::{RangeU32, ZirFile};
 use super::*;
 
@@ -435,7 +436,7 @@ impl<'a> Columns<'a> {
                 return Err(TokensRefused::OutsideText { token: narrow(at), end, len });
             }
             for cut in [start, end] {
-                if !text.is_char_boundary(cut as usize) {
+                if !text.is_char_boundary(wide(cut)) {
                     return Err(TokensRefused::SplitsChar { token: narrow(at), at: cut });
                 }
             }
@@ -443,7 +444,7 @@ impl<'a> Columns<'a> {
                 joiner.gap();
             }
             before = end;
-            let bytes = text.as_bytes().get(start as usize..end as usize);
+            let bytes = text.as_bytes().get(wide(start)..wide(end));
             // A token is never empty (`TokenColumns::push`), and a UTF-8 continuation byte is
             // never `.`.
             let joins = joiner.token(parser::word_kind(word), || bytes.and_then(|span| span.last()) == Some(&b'.'));
@@ -621,7 +622,7 @@ pub(crate) fn project<'s, 'a, C: Compress, F: Feed>(
 ) -> (Output, &'s Outline<'a>) {
     scratch.empty();
     let input = Lexed { words: &file.raw_tokens, ranges: &file.token_ranges };
-    let source = file.strings.get(..file.source_len as usize).map(core::str::from_utf8);
+    let source = file.strings.get(..wide(file.source_len)).map(core::str::from_utf8);
     let text = match source {
         Some(Ok(text)) if input.words.iter().take(input.ranges.len()).all(|&word| {
             crate::body::valid_word(word)
@@ -727,7 +728,7 @@ impl Sink for Holds {
         self.0 = true;
     }
     fn last_token(&self, end: u32, input: Tokens<'_>) -> Option<SyntaxKind> {
-        end.checked_sub(1).filter(|&at| (at as usize) < input.len()).map(|at| input.kind(at as usize))
+        end.checked_sub(1).map(wide).filter(|&at| at < input.len()).map(|at| input.kind(at))
     }
 }
 
@@ -794,7 +795,7 @@ pub(super) fn is_error_entry(kind: SyntaxKind) -> bool {
 
 impl RowKind {
     fn classify(syntax: SyntaxKind) -> Self {
-        ROW_KIND.get(syntax as usize).copied().unwrap_or(Self::Unhandled)
+        ROW_KIND.get(usize::from(u16::from(syntax))).copied().unwrap_or(Self::Unhandled)
     }
 
     fn starts_body(self, child: SyntaxKind, first: Option<SyntaxKind>, after_eq: bool) -> bool {
@@ -865,7 +866,7 @@ impl Rows<'_, '_, '_> {
     /// start.
     fn offset_before(&self, at: u32) -> u32 {
         match at.checked_sub(1) {
-            Some(before) => self.ranges.get(before as usize).map_or(0, |range| range.end),
+            Some(before) => self.ranges.get(wide(before)).map_or(0, |range| range.end),
             None => 0,
         }
     }
@@ -873,7 +874,7 @@ impl Rows<'_, '_, '_> {
     /// The bytes of tokens `start..end`, or the empty range where the walk stands.
     fn range(&self, start: u32, end: u32) -> Range {
         if end > start {
-            let lo = self.ranges.get(start as usize).map_or(0, |range| range.start);
+            let lo = self.ranges.get(wide(start)).map_or(0, |range| range.start);
             Range::new(lo, self.offset_before(end).max(lo))
         } else {
             let at = self.offset_before(start);
@@ -884,7 +885,7 @@ impl Rows<'_, '_, '_> {
     /// Moves the flags set by the tokens before `upto` to those not yet given to an entry.
     fn scan_to(&mut self, upto: u32) {
         for token in self.scanned..upto {
-            let at = token as usize;
+            let at = wide(token);
             let Some(&word) = self.words.get(at) else { break };
             let Some(range) = self.ranges.get(at) else { break };
             let set = self.scan.token(parser::word_kind(word), || self.text.get(range.as_range()).unwrap_or_default());
@@ -919,7 +920,7 @@ impl Rows<'_, '_, '_> {
     }
 
     fn pop(&mut self, mark: u32) -> Option<Frame> {
-        if self.failed || self.s.frames.len().checked_sub(1) != Some(mark as usize) {
+        if self.failed || self.s.frames.len().checked_sub(1) != Some(wide(mark)) {
             self.failed = true;
             return None;
         }
@@ -928,7 +929,7 @@ impl Rows<'_, '_, '_> {
 
     fn record(&mut self, tokens: (u32, u32)) {
         self.s.tokens.clear();
-        for at in tokens.0 as usize..tokens.1 as usize {
+        for at in wide(tokens.0)..wide(tokens.1) {
             let Some(range) = self.ranges.get(at) else { break };
             let range = Range::new(range.start, range.end);
             with alloc = self.s.tokens.alloc() {
@@ -961,7 +962,7 @@ impl Rows<'_, '_, '_> {
         while at > lo {
             let node = at - 1;
             with alloc = self.s.order.alloc() { self.s.order.push(node); }
-            let Some(next) = self.s.nodes.get(node as usize).and_then(|n| node.checked_sub(n.kept)) else {
+            let Some(next) = self.s.nodes.get(wide(node)).and_then(|n| node.checked_sub(n.kept)) else {
                 self.failed = true;
                 break;
             };
@@ -982,7 +983,7 @@ impl Rows<'_, '_, '_> {
         let from = self.children(lo, hi);
         let mut at = start;
         for child in (from..self.s.order.len()).rev() {
-            let Some(&c) = self.s.order.get(child).and_then(|&i| self.s.nodes.get(i as usize)) else {
+            let Some(&c) = self.s.order.get(child).and_then(|&i| self.s.nodes.get(wide(i))) else {
                 self.failed = true;
                 break;
             };
@@ -1009,7 +1010,7 @@ impl Rows<'_, '_, '_> {
                 o.head_start = o.head_start.or(head);
                 continue;
             }
-            if o.body.is_none() && form.starts_body(c.kind, self.kind(c.start as usize), o.after_eq) {
+            if o.body.is_none() && form.starts_body(c.kind, self.kind(wide(c.start)), o.after_eq) {
                 o.before_body = Some(self.offset_before(c.start));
                 o.body = Some(range);
                 if is_list(c.kind) {
@@ -1115,7 +1116,7 @@ impl Rows<'_, '_, '_> {
             R::Fn | R::Struct | R::Enum | R::Union | R::Trait | R::Const | R::Static
             | R::TypeAlias | R::Mod | R::ExternCrate | R::MacroRules | R::MacroDef
             | R::Variant | R::RecordField => By::Name(o.name.map(|name| {
-                let raw = self.text.get(name.start as usize..name.end as usize).is_some_and(|s| s.starts_with("r#"));
+                let raw = self.text.get(wide(name.start)..wide(name.end)).is_some_and(|s| s.starts_with("r#"));
                 rel(Range::new(if raw { name.start.saturating_add(2) } else { name.start }, name.end))
             })),
             R::Impl | R::Use | R::ExternBlock | R::MacroCall | R::For | R::Machine
@@ -1127,7 +1128,7 @@ impl Rows<'_, '_, '_> {
         let flags = self.take_flags(start, end);
         let parent = self.s.frames.last().filter(|list| list.row != NONE).map(|list| ItemIndex(list.row));
         let row_end = ItemIndex(narrow(self.out.items.len()));
-        let Some(slot) = self.out.items.get_mut(row as usize) else { self.failed = true; return };
+        let Some(slot) = self.out.items.get_mut(wide(row)) else { self.failed = true; return };
         *slot = Item {
             detail: kind,
             parent,
@@ -1147,9 +1148,9 @@ impl Rows<'_, '_, '_> {
 
     /// The tokens `from..to` directly in the entry that starts at token `first`.
     fn gap(&self, o: &mut Facts, from: u32, to: u32, first: u32) {
-        for at in from as usize..to as usize {
+        for at in wide(from)..wide(to) {
             let Some(start) = self.ranges.get(at).map(|range| range.start) else { break };
-            let before = match at > first as usize {
+            let before = match at > wide(first) {
                 true => self.offset_before(narrow(at)),
                 false => start,
             };
@@ -1169,19 +1170,19 @@ impl Rows<'_, '_, '_> {
     /// The entry `frame`, given up at token `at`: its row goes, and each node directly in it
     /// is an entry of the list in its place, as the walk finds them there.
     fn abandon_entry(&mut self, frame: Frame, at: u32) {
-        if self.out.items.len().checked_sub(1) != Some(frame.row as usize) {
+        if self.out.items.len().checked_sub(1) != Some(wide(frame.row)) {
             self.failed = true;
             return;
         }
         self.out.items.pop();
-        self.out.attrs.truncate(frame.attrs.start as usize);
+        self.out.attrs.truncate(wide(frame.attrs.start));
         self.scan_to(at);
         let Some(list) = self.s.frames.last_mut() else { self.failed = true; return };
         list.count = list.count.saturating_sub(1);
         let from = self.children(frame.base, narrow(self.s.nodes.len()));
         for child in (from..self.s.order.len()).rev() {
             let Some(&index) = self.s.order.get(child) else { self.failed = true; break };
-            let Some(&c) = self.s.nodes.get(index as usize) else { self.failed = true; break };
+            let Some(&c) = self.s.nodes.get(wide(index)) else { self.failed = true; break };
             let row = narrow(self.out.items.len());
             with alloc = self.out.items.alloc() { self.out.items.push(PLACEHOLDER); }
             let Some(list) = self.s.frames.last_mut() else { self.failed = true; break };
@@ -1195,13 +1196,13 @@ impl Rows<'_, '_, '_> {
 
 impl Sink for Rows<'_, '_, '_> {
     fn start(&mut self, at: u32) -> u32 {
-        if self.failed || at as usize > self.ranges.len() || self.s.frames.len() >= MAX_OPEN_NODES {
+        if self.failed || wide(at) > self.ranges.len() || self.s.frames.len() >= MAX_OPEN_NODES {
             self.failed = true;
             return NONE;
         }
-        let first = self.kind(at as usize);
+        let first = self.kind(wide(at));
         let inner = first == Some(INNER_DOC_COMMENT)
-            || (first == Some(POUND) && self.kind((at as usize).saturating_add(1)) == Some(BANG));
+            || (first == Some(POUND) && self.kind(wide(at).saturating_add(1)) == Some(BANG));
         let base = narrow(self.s.nodes.len());
         let mut frame = Frame {
             shape: Shape::Plain,
@@ -1260,7 +1261,7 @@ impl Sink for Rows<'_, '_, '_> {
 
     fn complete(&mut self, mark: u32, kind: SyntaxKind, at: u32) -> Done {
         let Some(frame) = self.pop(mark) else { return Done { start: NONE, end: at } };
-        if at < frame.start || at as usize > self.ranges.len() || narrow(self.s.nodes.len()) == NONE {
+        if at < frame.start || wide(at) > self.ranges.len() || narrow(self.s.nodes.len()) == NONE {
             self.failed = true;
             return Done { start: NONE, end: at };
         }
@@ -1275,24 +1276,24 @@ impl Sink for Rows<'_, '_, '_> {
                 // Every node keeps what is below it: the entry around it may be given up.
                 node.kept = narrow(self.s.nodes.len()).saturating_sub(frame.base);
                 if let Some((Shape::Entry, first)) = parent.filter(|_| matches!(kind, ATTR | DOC_COMMENT)) {
-                    let base = self.ranges.get(first as usize).map_or_else(|| self.offset_before(first), |r| r.start);
+                    let base = self.ranges.get(wide(first)).map_or_else(|| self.offset_before(first), |r| r.start);
                     let end = self.push_attr(kind, frame.start, at, base);
                     if let Some(entry) = self.s.frames.last_mut() { entry.attrs.end = end; }
                 }
             }
             Shape::List => {
                 if kind != frame.list { self.failed = true; }
-                self.s.nodes.truncate(frame.base as usize);
+                self.s.nodes.truncate(wide(frame.base));
             }
             Shape::InnerAttr => {
                 if !matches!(kind, ATTR | DOC_COMMENT) { self.failed = true; }
-                self.s.nodes.truncate(frame.base as usize);
+                self.s.nodes.truncate(wide(frame.base));
                 // The list's owner: the entry below the list, or the file.
                 let owner = self.s.frames.len().checked_sub(2);
                 match owner {
                     Some(entry) => {
                         let Some(base) = self.s.frames.get(entry)
-                            .and_then(|owner| self.ranges.get(owner.start as usize))
+                            .and_then(|owner| self.ranges.get(wide(owner.start)))
                             .map(|range| range.start) else {
                             self.failed = true;
                             return Done { start: NONE, end: at };
@@ -1307,7 +1308,7 @@ impl Sink for Rows<'_, '_, '_> {
             Shape::Entry => {
                 let hi = narrow(self.s.nodes.len());
                 self.finish(kind, frame.start, at, frame.base, hi, frame.row, frame.attrs, frame.list_at, true);
-                self.s.nodes.truncate(frame.base as usize);
+                self.s.nodes.truncate(wide(frame.base));
                 return Done { start: NONE, end: at };
             }
         }
@@ -1325,10 +1326,10 @@ impl Sink for Rows<'_, '_, '_> {
                     return;
                 }
                 // Its children are the entry's now, each still above its own.
-                let base = self.ranges.get(above.start as usize).map(|range| range.start);
+                let base = self.ranges.get(wide(above.start)).map(|range| range.start);
                 let from = self.children(frame.base, narrow(self.s.nodes.len()));
                 for child in (from..self.s.order.len()).rev() {
-                    let Some(&node) = self.s.order.get(child).and_then(|&i| self.s.nodes.get(i as usize)) else {
+                    let Some(&node) = self.s.order.get(child).and_then(|&i| self.s.nodes.get(wide(i))) else {
                         self.failed = true;
                         break;
                     };
@@ -1342,7 +1343,7 @@ impl Sink for Rows<'_, '_, '_> {
             }
             Shape::Entry => {
                 self.abandon_entry(frame, at);
-                self.s.nodes.truncate(frame.base as usize);
+                self.s.nodes.truncate(wide(frame.base));
             }
             Shape::List | Shape::InnerAttr => self.failed = true,
         }
@@ -1353,11 +1354,11 @@ impl Sink for Rows<'_, '_, '_> {
             self.failed = true;
             return NONE;
         }
-        let Some(&node) = self.s.nodes.get(done as usize) else { self.failed = true; return NONE };
+        let Some(&node) = self.s.nodes.get(wide(done)) else { self.failed = true; return NONE };
         let Some(base) = done.checked_sub(node.kept) else { self.failed = true; return NONE };
         if let Some(above) = self.s.frames.last() {
             if above.shape == Shape::List || (above.shape == Shape::Entry
-                && (self.s.nodes.len().checked_sub(1) != Some(done as usize)
+                && (self.s.nodes.len().checked_sub(1) != Some(wide(done))
                     || matches!(node.kind, ATTR | DOC_COMMENT))) {
                 self.failed = true;
                 return NONE;
@@ -1366,7 +1367,7 @@ impl Sink for Rows<'_, '_, '_> {
         let mut holds = false;
         let mut at = narrow(self.s.nodes.len());
         while at > base {
-            let Some(child) = self.s.nodes.get(at as usize - 1) else { self.failed = true; return NONE };
+            let Some(child) = self.s.nodes.get(wide(at) - 1) else { self.failed = true; return NONE };
             holds |= child.holds || is_item(child.kind);
             let Some(next) = (at - 1).checked_sub(child.kept) else { self.failed = true; return NONE };
             at = next;
@@ -1388,18 +1389,18 @@ impl Sink for Rows<'_, '_, '_> {
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
         let Some(frame) = self.pop(mark) else { return NONE };
-        if frame.shape != Shape::Plain || self.s.nodes.len().checked_sub(1) != Some(done as usize) {
+        if frame.shape != Shape::Plain || self.s.nodes.len().checked_sub(1) != Some(wide(done)) {
             self.failed = true;
             return NONE;
         }
-        let Some(&last) = self.s.nodes.get(done as usize) else { self.failed = true; return NONE };
+        let Some(&last) = self.s.nodes.get(wide(done)) else { self.failed = true; return NONE };
         let Some(before) = done.checked_sub(last.kept) else { self.failed = true; return NONE };
-        let Some(prefix) = self.s.nodes.get(frame.base as usize..before as usize) else {
+        let Some(prefix) = self.s.nodes.get(wide(frame.base)..wide(before)) else {
             self.failed = true;
             return NONE;
         };
         let holds = last.holds || prefix.iter().any(|node| node.holds || is_item(node.kind));
-        if let Some(slot) = self.s.nodes.get_mut(done as usize) {
+        if let Some(slot) = self.s.nodes.get_mut(wide(done)) {
             *slot = Node { kind: last.kind, holds, start: frame.start, end: last.end, kept: done - frame.base };
         }
         if let Some(above) = self.s.frames.last_mut() {
@@ -1427,17 +1428,17 @@ impl Sink for Rows<'_, '_, '_> {
     }
 
     fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32, at: u32) {
-        let Some(end) = at.checked_add(n_input_tokens).filter(|&n| n as usize <= self.ranges.len()) else {
+        let Some(end) = at.checked_add(n_input_tokens).filter(|&n| wide(n) <= self.ranges.len()) else {
             self.failed = true;
             return;
         };
         if self.failed || kind != BLOCK_EXPR { self.failed = true; return; }
-        let (from, len) = (at as usize, n_input_tokens as usize);
+        let (from, len) = (wide(at), wide(n_input_tokens));
         let mut holds = false;
         if may_hold_items(self.tokens, from, len) {
             // The body's words alone, with a pad of their own: a block's parse alone is the
             // subtree a full parse makes there (crates/parser/src/outline.rs).
-            let Some(span) = self.words.get(from..end as usize) else { self.failed = true; return };
+            let Some(span) = self.words.get(from..wide(end)) else { self.failed = true; return };
             let body = &mut self.s.body;
             body.clear();
             with alloc = body.alloc() {
@@ -1457,7 +1458,7 @@ impl Sink for Rows<'_, '_, '_> {
     }
 
     fn last_token(&self, end: u32, _input: Tokens<'_>) -> Option<SyntaxKind> {
-        end.checked_sub(1).and_then(|at| self.kind(at as usize))
+        end.checked_sub(1).and_then(|at| self.kind(wide(at)))
     }
 }
 

@@ -282,7 +282,7 @@ fn try_extract_item_for_blocks<'a>(
             continue;
         }
         let data = *view.data.get(inst_idx).ok_or(invalid)?;
-        if data & 0xffff != K::FOR_EXPR as u64 {
+        if data & 0xffff != u64::from(u16::from(K::FOR_EXPR)) {
             continue;
         }
         let parent_item = *view.inst_item.get(inst_idx).ok_or(invalid)?;

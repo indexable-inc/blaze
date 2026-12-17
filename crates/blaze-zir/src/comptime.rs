@@ -71,7 +71,7 @@ pub fn synthesize_struct_slab(
         repr: struct_repr_to_zir_metadata(entry.repr),
         blaze: blaze_flags::REFLECT,
     };
-    let struct_data = (K::STRUCT as u64) | (u64::from(total_insts) << 32);
+    let struct_data = u64::from(u16::from(K::STRUCT)) | (u64::from(total_insts) << 32);
     push_synth_inst(&mut file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0)?;
     push_synth_item(
         &mut file,
@@ -98,7 +98,7 @@ pub fn synthesize_struct_slab(
         let fname = arena.str_at(field.name);
         let fname_ptr = push_zir_name_with_detail(&mut file, fname, ty_spelling)?;
         let fflags = if field.vis.is_pub() { inst_flags::PUBLIC } else { 0 };
-        let fdata = (K::RECORD_FIELD as u64) | (1u64 << 32);
+        let fdata = u64::from(u16::from(K::RECORD_FIELD)) | (1u64 << 32);
         push_synth_inst(&mut file, ZirTag::Item, fflags, fdata, field_item)?;
 
         let fhash = derive_child_hash(
@@ -153,12 +153,12 @@ pub fn expand_impl_for_to_slab(
     topology.open().map_err(|_| ParseError::BadExpansion("expanded impl topology open"))?;
 
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
-    let impl_data = (K::IMPL as u64) | (u64::from(total_insts) << 32);
+    let impl_data = u64::from(u16::from(K::IMPL)) | (u64::from(total_insts) << 32);
     push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0)?;
     // The field expansion alone is shared by impls on different receivers.
     // Commit to the full receiver spelling, including its generic arguments.
     let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
-    key.update(&[edition as u8, extensions.bits()]);
+    key.update(&[crate::syntax::edition_byte(edition), extensions.bits()]);
     let name_len = u64::try_from(impl_target_name.len()).map_err(|_| ParseError::TooLarge)?;
     key.update(&name_len.to_le_bytes());
     key.update(impl_target_name.as_bytes());
@@ -190,7 +190,7 @@ pub fn expand_impl_for_to_slab(
         if item.vis.is_pub() {
             flags |= inst_flags::PUBLIC;
         }
-        let data = (syntax as u64) | (1u64 << 32);
+        let data = u64::from(u16::from(syntax)) | (1u64 << 32);
         push_synth_inst(&mut file, tag, flags, data, child_idx)?;
 
         let hash = derive_child_hash(
@@ -267,7 +267,7 @@ pub fn extract_comptime_type_alias<'a>(
         return None;
     }
     let idx = usize::try_from(item.0).ok()?;
-    if *view.item_kind.get(idx)? != ItemKind::Type as u8 {
+    if *view.item_kind.get(idx)? != ItemKind::Type.byte() {
         return None;
     }
     let toks = *view.item_tokens.get(idx)?;
@@ -396,7 +396,7 @@ pub fn extract_comptime_for_blocks<'a>(
         return LinearGuard::dismiss(out);
     }
     let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
+    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl.byte()) {
         return LinearGuard::dismiss(out);
     }
     let Some(body) = view.item_body_range.get(idx) else { return LinearGuard::dismiss(out) };
@@ -404,11 +404,11 @@ pub fn extract_comptime_for_blocks<'a>(
         let Ok(i) = usize::try_from(inst) else { return CapVec::new() };
         let Some(&tag) = view.tags.get(i) else { break };
         // A nested method or local impl owns its own loops.
-        if tag != ZirTag::Loop as u8 || view.inst_item.get(i) != Some(&impl_item.0) {
+        if tag != ZirTag::Loop.byte() || view.inst_item.get(i) != Some(&impl_item.0) {
             continue;
         }
         let Some(&data) = view.data.get(i) else { break };
-        if data & 0xffff != K::FOR_EXPR as u64 {
+        if data & 0xffff != u64::from(u16::from(K::FOR_EXPR)) {
             continue;
         }
         let Some(&toks) = view.inst_tokens.get(i) else { break };
@@ -538,7 +538,7 @@ pub fn extract_comptime_for_template_items<'a>(
     // The loop's preorder instruction range indexes only its own declarations.
     // Jump over each child subtree, including any items nested in its body.
     let Ok(root) = usize::try_from(block.for_inst.0) else { return LinearGuard::dismiss(out) };
-    if view.tags.get(root).copied() != Some(ZirTag::Loop as u8) {
+    if view.tags.get(root).copied() != Some(ZirTag::Loop.byte()) {
         return LinearGuard::dismiss(out);
     }
     let Some(&data) = view.data.get(root) else { return LinearGuard::dismiss(out) };
@@ -617,7 +617,7 @@ pub fn synthesized_item_detail_text<'a>(view: ZirView<'a>, index: usize) -> Opti
 /// `impl Trait for Receiver { ... }`) directly from `view`'s signature tokens.
 pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> Option<&'a str> {
     let idx = usize::try_from(impl_item.0).ok()?;
-    if *view.item_kind.get(idx)? != ItemKind::Impl as u8 {
+    if *view.item_kind.get(idx)? != ItemKind::Impl.byte() {
         return None;
     }
     // The parser already delimited the generic list, optional trait and
@@ -632,20 +632,20 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
         let tag = *view.tags.get(cursor)?;
         let data = *view.data.get(cursor)?;
         let syntax = u16::try_from(data & 0xffff).ok()?;
-        if tag == ZirTag::Token as u8 {
-            if syntax == K::IMPL_KW as u16 {
+        if tag == ZirTag::Token.byte() {
+            if syntax == u16::from(K::IMPL_KW) {
                 after_impl = true;
-            } else if syntax == K::FOR_KW as u16 {
+            } else if syntax == u16::from(K::FOR_KW) {
                 receiver = None;
             }
             cursor += 1;
-        } else if tag == ZirTag::MacroCall as u8 {
+        } else if tag == ZirTag::MacroCall.byte() {
             cursor += 1;
         } else {
-            if syntax == K::WHERE_CLAUSE as u16 || syntax == K::IMPL_DELEGATE as u16 {
+            if syntax == u16::from(K::WHERE_CLAUSE) || syntax == u16::from(K::IMPL_DELEGATE) {
                 break;
             }
-            if after_impl && syntax != K::GENERIC_PARAM_LIST as u16 {
+            if after_impl && syntax != u16::from(K::GENERIC_PARAM_LIST) {
                 receiver = Some(*view.inst_tokens.get(cursor)?);
             }
             let width = usize::try_from(data >> 32).ok()?;
@@ -678,7 +678,7 @@ pub fn extract_explicit_impl_items<'a>(
         move |v: CapVec<ExistingAssocItem<'a>>| v.drop_with(alloc),
     );
     let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
-    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
+    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl.byte()) {
         return LinearGuard::dismiss(out);
     }
     // An item belongs to a loop iff a loop starting no later than the item
@@ -753,7 +753,7 @@ fn push_zir_name_with_detail(
 fn push_synth_inst(file: &mut ZirFile, tag: ZirTag, flag: u8, data: u64, item: u32) -> Result<(), ParseError>
 using alloc: Alloc<'_>
 {
-    file.tags.try_push(tag as u8).map_err(|_| ParseError::TooLarge)?;
+    file.tags.try_push(tag.byte()).map_err(|_| ParseError::TooLarge)?;
     file.flags.try_push(flag).map_err(|_| ParseError::TooLarge)?;
     file.data.try_push(data).map_err(|_| ParseError::TooLarge)?;
     file.inst_tokens.try_push(RangeU32 { start: 0, end: 0 }).map_err(|_| ParseError::TooLarge)?;
@@ -774,7 +774,7 @@ fn push_synth_item(
     insts: RangeU32,
     hash: [u8; 32],
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
-    file.item_kind.try_push(kind as u8).map_err(|_| ParseError::TooLarge)?;
+    file.item_kind.try_push(kind.byte()).map_err(|_| ParseError::TooLarge)?;
     file.item_flags.try_push(0).map_err(|_| ParseError::TooLarge)?;
     file.item_metadata.try_push(metadata).map_err(|_| ParseError::TooLarge)?;
     file.item_parent.try_push(parent).map_err(|_| ParseError::TooLarge)?;

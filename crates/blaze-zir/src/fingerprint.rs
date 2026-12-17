@@ -7,6 +7,7 @@ use parser::SyntaxKind as K;
 
 use crate::file_items::INITIAL_ROWS;
 use crate::scratch::{Guarded, guard};
+use crate::syntax::{edition_byte, wide};
 use crate::{Edition, ItemIdx, ItemKind, ItemSpan, NONE, RangeU32, ZirFile, ZirTag, ZirView,
     inst_flags};
 
@@ -61,17 +62,18 @@ fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = u
     let range = view.item_sig_range.get(item).copied().unwrap_or_default().as_range();
     let end = range.end;
     range.take_while(move |&inst| inst < view.tags.len()).filter(move |&inst| {
-        view.inst_item.get(inst).is_some_and(|&owner| owner as usize == item)
+        view.inst_item.get(inst).is_some_and(|&owner| wide(owner) == item)
             && view.tags.get(inst).is_some_and(|&tag| {
-                if tag != ZirTag::Token as u8 {
-                    return tag != ZirTag::MacroCall as u8;
+                let tag = ZirTag::from_byte(tag);
+                if tag != Some(ZirTag::Token) {
+                    return tag != Some(ZirTag::MacroCall);
                 }
                 // Unlike async, gen has no instruction flag. The parser emits
                 // the modifier and fn as adjacent tokens, even across trivia.
-                view.data.get(inst) == Some(&(K::GEN_KW as u64))
+                view.data.get(inst) == Some(&u64::from(u16::from(K::GEN_KW)))
                     && inst + 1 < end
-                    && view.tags.get(inst + 1) == Some(&(ZirTag::Token as u8))
-                    && view.data.get(inst + 1) == Some(&(K::FN_KW as u64))
+                    && view.tags.get(inst + 1).copied().and_then(ZirTag::from_byte) == Some(ZirTag::Token)
+                    && view.data.get(inst + 1) == Some(&u64::from(u16::from(K::FN_KW)))
                     && view.inst_item.get(inst + 1) == view.inst_item.get(inst)
             })
     })
@@ -184,15 +186,16 @@ fn item_exports_body_with_cache(
         | ItemKind::MacroCall | ItemKind::ExternBlock => true,
         ItemKind::Fn => {
             let Some(range) = view.item_sig_range.get(item) else { return true };
-            let Some(&flags) = view.flags.get(range.start as usize) else { return true };
+            let Some(&flags) = view.flags.get(wide(range.start)) else { return true };
             // `IMPL_TRAIT_TYPE` covers both APIT generics (`fn f(_: impl T)`) and RPIT opaque
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
             if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
                 || signature_nodes(view, item).any(|inst| {
-                    [K::TYPE_PARAM as u64, K::CONST_PARAM as u64, K::IMPL_TRAIT_TYPE as u64, K::GEN_KW as u64]
+                    [K::TYPE_PARAM, K::CONST_PARAM, K::IMPL_TRAIT_TYPE, K::GEN_KW]
+                        .map(|kind| u64::from(u16::from(kind)))
                         .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
-                        || ((view.tags.get(inst).is_some_and(|&tag| tag == ZirTag::Attr as u8
-                            || tag == ZirTag::CfgGate as u8)) && is_inline_attr(view, inst))
+                        || (matches!(view.tags.get(inst).copied().and_then(ZirTag::from_byte),
+                            Some(ZirTag::Attr | ZirTag::CfgGate)) && is_inline_attr(view, inst))
                 })
             {
                 return true;
@@ -201,7 +204,7 @@ fn item_exports_body_with_cache(
             if parent == NONE {
                 return false;
             }
-            let owner = parent as usize;
+            let owner = wide(parent);
             let owner_kind = kind(view, owner);
             if owner_kind == ItemKind::Trait && view.item_body_range.get(item).map_or(true, |body| !body.is_empty()) {
                 return true;
@@ -224,7 +227,7 @@ fn item_exports_body_with_cache(
 
 fn declares_generics(view: ZirView<'_>, owner: usize) -> bool {
     signature_nodes(view, owner).any(|inst| {
-        [K::TYPE_PARAM as u64, K::CONST_PARAM as u64]
+        [u64::from(u16::from(K::TYPE_PARAM)), u64::from(u16::from(K::CONST_PARAM))]
             .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
     })
 }
@@ -281,7 +284,7 @@ impl MacroTtTracker {
 #[inline]
 #[blaze::max_complexity(O(1))]
 fn hash_token_bytes(hash: &mut Hasher, kind: K, bytes: &[u8], joint: bool) {
-    let [a, b] = (kind as u16).to_le_bytes();
+    let [a, b] = u16::from(kind).to_le_bytes();
     let Ok(len) = u32::try_from(bytes.len()) else { return };
     let [c, d, e, f] = len.to_le_bytes();
     let header = [a, b, c, d, e, f];
@@ -355,7 +358,7 @@ fn hash_normalized_tokens<const N: usize>(
                 hash.update(&header);
                 hash.update(bytes);
                 for &context in input_contexts {
-                    let Some(digest) = contexts.get(context as usize) else { return };
+                    let Some(digest) = contexts.get(wide(context)) else { return };
                     hash.update(digest);
                 }
             }
@@ -367,7 +370,7 @@ fn hash_normalized_tokens<const N: usize>(
 pub fn normalized_token_hash(text: &str, edition: Edition, domain: &str) -> [u8; 32] {
     let mut hash = Hasher::new_derive_key(domain);
     // The lexer stores u32 offsets. Give oversized text a separate raw framing.
-    if text.len() >= u32::MAX as usize {
+    if text.len() >= wide(u32::MAX) {
         hash.update(b"\xff\xffoversized").update(text.as_bytes());
         return hash.finalize();
     }
@@ -413,7 +416,7 @@ fn context_digests<'a>(view: ZirView<'_>) -> Guarded<'a, Vec<[u8; 32]>> using al
     for row in view.hygiene {
         let crate::CtxNode { parent, mark } = row.node();
         let mut hash = Hasher::new_from_context_key(&key);
-        let Some(parent_digest) = digests.get(parent.raw() as usize) else { return digests };
+        let Some(parent_digest) = digests.get(wide(parent.raw())) else { return digests };
         hash.update(&[1]).update(parent_digest);
         match mark.of {
             MarkOf::This => hash.update(&[0]),
@@ -466,7 +469,7 @@ fn hash_item<P: FingerprintPolicy>(
     let contexts = keys.contexts.as_slice();
     let signature = view.item_sig_tokens.get(item).copied().unwrap_or_default();
     let body = RangeU32 { start: signature.end, end: view.item_tokens.get(item).map_or(signature.end, |tokens| tokens.end) };
-    let settings = [view.edition as u8, view.extensions.bits(), u8::from(view.verification.is_enabled()), view.item_kind.get(item).copied().unwrap_or(u8::MAX)];
+    let settings = [edition_byte(view.edition), view.extensions.bits(), u8::from(view.verification.is_enabled()), view.item_kind.get(item).copied().unwrap_or(u8::MAX)];
     let mut sig_hash = Hasher::new_from_context_key(&keys.signature);
     let mut body_hash = Hasher::new_from_context_key(&keys.body);
     sig_hash.update(&settings);
@@ -577,8 +580,9 @@ pub fn item_identity_key(view: ZirView<'_>, item: usize) -> ItemIdentityKey {
         if parent == NONE {
             return ItemIdentityKey(hash.finalize());
         }
-        if parent as usize >= step { return ItemIdentityKey::default(); }
-        step = parent as usize;
+        let parent = wide(parent);
+        if parent >= step { return ItemIdentityKey::default(); }
+        step = parent;
     }
 }
 
@@ -626,12 +630,12 @@ impl<'a> SpanMapView<'a> {
     }
 
     pub fn item_file_start(&self, item: ItemIdx) -> Option<u32> {
-        self.item_file_starts.get(item.0 as usize).copied()
+        self.item_file_starts.get(wide(item.0)).copied()
     }
 
     pub fn item_byte_range(&self, item: ItemIdx) -> Option<RangeU32> {
         let start = self.item_file_start(item)?;
-        let tokens = self.item_tokens.get(item.0 as usize)?;
+        let tokens = self.item_tokens.get(wide(item.0))?;
         let end = if tokens.is_empty() { start } else {
             self.token_ranges.get(tokens.as_range())?.last()?.end
         };
@@ -684,11 +688,11 @@ impl SpanMap {
     pub fn source_len(&self) -> u32 { self.source_len }
 
     pub fn item_file_start(&self, item: ItemIdx) -> Option<u32> {
-        self.item_file_starts.get(item.0 as usize).copied()
+        self.item_file_starts.get(wide(item.0)).copied()
     }
 
     pub fn item_byte_range(&self, item: ItemIdx) -> Option<RangeU32> {
-        self.item_byte_ranges.get(item.0 as usize).copied()
+        self.item_byte_ranges.get(wide(item.0)).copied()
     }
 
     pub fn resolve_item_span(&self, item: ItemIdx, rel: ItemSpan) -> Option<ItemSpan> {
@@ -865,7 +869,7 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
         // selecting the planted policy cannot persist a file offset in a hash.
         if P::LEAK_ABSOLUTE_SPAN {
             if let (Some(a), Some(b)) = (decision.old_item, decision.new_item) {
-                if old.item_file_starts.get(a.0 as usize) != new.item_file_starts.get(b.0 as usize) {
+                if old.item_file_starts.get(wide(a.0)) != new.item_file_starts.get(wide(b.0)) {
                     decision.verdict = ItemCutoff::SignatureChanged;
                     decision.head_green = false;
                     decision.needs_body_recheck = true;

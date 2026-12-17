@@ -419,7 +419,7 @@ struct Message<F>(F);
 
 impl<F: FnMut(&[u8])> Message<F> {
     fn part(&mut self, bytes: &[u8]) -> &mut Self {
-        (self.0)(&(bytes.len() as u64).to_le_bytes());
+        (self.0)(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
         (self.0)(bytes);
         self
     }
@@ -441,7 +441,8 @@ pub fn surface_digest(
     let mut hasher = blaze_ids::Hasher::new(crate::SURFACE_DOMAIN);
     hasher.id(&file_names);
     if items.len() != names.len() {
-        hasher.part(b"invalid names count").part(&(items.len() as u64).to_le_bytes());
+        let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        hasher.part(b"invalid names count").part(&count.to_le_bytes());
         for name in names {
             hasher.id(name);
         }

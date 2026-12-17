@@ -3,6 +3,7 @@
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use crate::scratch::{Guarded, vector};
+use crate::syntax::wide;
 use blaze_surface::{Attr, ErrorOrigin, FileItem, FileItemsView, Item, ItemIndex, Range, SyntaxError, WrittenVis};
 use parser::{OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
@@ -45,7 +46,7 @@ impl<'a> Outline<'a> {
     pub fn view(self) -> ZirView<'a> { self.view }
 
     pub fn source(self) -> &'a str {
-        core::str::from_utf8(self.view.strings.get(..self.view.source_len as usize).unwrap_or_default())
+        core::str::from_utf8(self.view.strings.get(..wide(self.view.source_len)).unwrap_or_default())
             .unwrap_or_default()
     }
 
@@ -116,7 +117,7 @@ impl<'a> Outline<'a> {
         let mut existing = self.errors().peekable();
         let mut words = vector::<u32>(alloc);
         for (i, &tag) in self.view.tags.iter().enumerate() {
-            if tag != ZirTag::LazyBody as u8 {
+            if ZirTag::from_byte(tag) != Some(ZirTag::LazyBody) {
                 continue;
             }
             let Some(range) = self.view.inst_tokens.get(i) else { break };
@@ -147,7 +148,7 @@ impl<'a> Outline<'a> {
                 match step {
                     OutlineStep::Step(Step::Error { msg }) => {
                         let byte = if at == range.start { start } else {
-                            self.view.token_ranges.get(at.saturating_sub(1) as usize).map_or(start, |row| row.end)
+                            self.view.token_ranges.get(wide(at.saturating_sub(1))).map_or(start, |row| row.end)
                         };
                         errors.push(Range::new(byte, byte), ErrorOrigin::Parser, msg);
                     }
@@ -180,7 +181,7 @@ impl<'a> Outline<'a> {
     pub fn is_empty(self) -> bool { self.len() == 0 }
 
     pub fn item(self, idx: ItemIdx) -> Option<OutlineItem<'a>> {
-        ((idx.0 as usize) < self.len()).then_some(OutlineItem { outline: self, idx })
+        (wide(idx.0) < self.len()).then_some(OutlineItem { outline: self, idx })
     }
 
     pub fn items(self) -> impl ExactSizeIterator<Item = OutlineItem<'a>> + 'a {
@@ -243,16 +244,16 @@ impl<'a> OutlineItem<'a> {
     pub fn idx(self) -> ItemIdx { self.idx }
 
     pub fn kind(self) -> ItemKind {
-        self.outline.view.item_kind.get(self.idx.0 as usize).copied()
+        self.outline.view.item_kind.get(wide(self.idx.0)).copied()
             .and_then(ItemKind::from_byte).unwrap_or(ItemKind::Field)
     }
 
-    pub fn flags(self) -> u16 { self.outline.view.item_flags.get(self.idx.0 as usize).copied().unwrap_or_default() }
+    pub fn flags(self) -> u16 { self.outline.view.item_flags.get(wide(self.idx.0)).copied().unwrap_or_default() }
 
-    pub fn metadata(self) -> ItemMetadata { self.outline.view.item_metadata(self.idx.0 as usize) }
+    pub fn metadata(self) -> ItemMetadata { self.outline.view.item_metadata(wide(self.idx.0)) }
 
     pub fn name(self) -> Option<&'a str> {
-        let name = self.outline.view.item_name_text(self.idx.0 as usize);
+        let name = self.outline.view.item_name_text(wide(self.idx.0));
         (!name.is_empty()).then_some(name)
     }
 
@@ -263,15 +264,15 @@ impl<'a> OutlineItem<'a> {
         ItemIdx(self.idx.0.saturating_add(self.outline.topology.subtree_size(self.idx.0)))
     }
 
-    pub fn disambiguator(self) -> u32 { self.outline.view.item_disambig.get(self.idx.0 as usize).copied().unwrap_or_default() }
+    pub fn disambiguator(self) -> u32 { self.outline.view.item_disambig.get(wide(self.idx.0)).copied().unwrap_or_default() }
 
-    pub fn token_range(self) -> RangeU32 { self.outline.view.item_tokens.get(self.idx.0 as usize).copied().unwrap_or_default() }
+    pub fn token_range(self) -> RangeU32 { self.outline.view.item_tokens.get(wide(self.idx.0)).copied().unwrap_or_default() }
 
     pub fn range(self) -> RangeU32 {
         let view = self.outline.view;
         let tokens = self.token_range();
         token_bytes(view, tokens).unwrap_or_else(|| {
-            let start = view.token_ranges.get(tokens.start as usize).map_or(view.source_len, |r| r.start);
+            let start = view.token_ranges.get(wide(tokens.start)).map_or(view.source_len, |r| r.start);
             RangeU32 { start, end: start }
         })
     }
@@ -279,7 +280,7 @@ impl<'a> OutlineItem<'a> {
     pub fn signature(self) -> RangeU32 {
         let start = self.range().start;
         let view = self.outline.view;
-        let mut tokens = view.item_sig_tokens.get(self.idx.0 as usize).copied().unwrap_or_default();
+        let mut tokens = view.item_sig_tokens.get(wide(self.idx.0)).copied().unwrap_or_default();
         if self.kind() == ItemKind::MacroCall {
             if let Some(input) = self.macro_input() {
                 tokens.end = input.start;
@@ -287,7 +288,7 @@ impl<'a> OutlineItem<'a> {
         } else if let Some(body) = self.adt_body() {
             if let Some(row) = view.inst_tokens.get(body) { tokens.end = row.start; }
         } else if tokens.end > tokens.start
-            && view.raw_tokens.get(tokens.end.saturating_sub(1) as usize)
+            && view.raw_tokens.get(wide(tokens.end.saturating_sub(1)))
                 .is_some_and(|&word| crate::body::valid_word(word) && parser::word_kind(word) == K::SEMICOLON)
         {
             tokens.end -= 1;
@@ -304,7 +305,7 @@ impl<'a> OutlineItem<'a> {
         if let Some(body) = self.adt_body() {
             return token_bytes(view, *view.inst_tokens.get(body)?);
         }
-        let range = *view.item_body_range.get(self.idx.0 as usize)?;
+        let range = *view.item_body_range.get(wide(self.idx.0))?;
         if range.is_empty() {
             return None;
         }
@@ -316,12 +317,12 @@ impl<'a> OutlineItem<'a> {
         } else {
             range.start
         };
-        token_bytes(view, *view.inst_tokens.get(node as usize)?)
+        token_bytes(view, *view.inst_tokens.get(wide(node))?)
     }
 
     fn macro_input(self) -> Option<RangeU32> {
         let view = self.outline.view;
-        let inst = crate::ZirInst(view.item_sig_range.get(self.idx.0 as usize)?.start);
+        let inst = crate::ZirInst(view.item_sig_range.get(wide(self.idx.0))?.start);
         let call = view.macro_call(inst)?;
         (call.delim != 0).then_some(RangeU32 { start: call.tok_start, end: call.tok_start.checked_add(call.tok_len)? })
     }
@@ -333,8 +334,8 @@ impl<'a> OutlineItem<'a> {
                 self.direct_nodes().find(|&inst| {
                     let Some(&data) = view.data.get(inst) else { return false };
                     let kind = data & u64::from(u16::MAX);
-                    kind == K::VARIANT_LIST as u64 || kind == K::RECORD_FIELD_LIST as u64
-                        || kind == K::TUPLE_FIELD_LIST as u64
+                    kind == u64::from(u16::from(K::VARIANT_LIST)) || kind == u64::from(u16::from(K::RECORD_FIELD_LIST))
+                        || kind == u64::from(u16::from(K::TUPLE_FIELD_LIST))
                 })
             }
             ItemKind::Fn | ItemKind::Trait | ItemKind::Impl | ItemKind::Mod | ItemKind::Use
@@ -346,49 +347,49 @@ impl<'a> OutlineItem<'a> {
 
     fn direct_nodes(self) -> impl Iterator<Item = usize> + 'a {
         let view = self.outline.view;
-        let nodes = view.item_sig_range.get(self.idx.0 as usize).copied().unwrap_or_default();
+        let nodes = view.item_sig_range.get(wide(self.idx.0)).copied().unwrap_or_default();
         let first = nodes.start.saturating_add(1);
         core::iter::successors((first < nodes.end).then_some(first), move |&at| {
-            let tag = *view.tags.get(at as usize)?;
-            let size = if tag == ZirTag::MacroCall as u8 || tag == ZirTag::Token as u8 {
+            let tag = *view.tags.get(wide(at))?;
+            let size = if matches!(ZirTag::from_byte(tag), Some(ZirTag::MacroCall | ZirTag::Token)) {
                 1
             } else {
-                u32::try_from(*view.data.get(at as usize)? >> 32).ok()?
+                u32::try_from(*view.data.get(wide(at))? >> 32).ok()?
             };
             if size == 0 { return None; }
             let next = at.checked_add(size)?;
             (next < nodes.end).then_some(next)
-        }).map(|at| at as usize).filter(move |&inst| {
+        }).map(wide).filter(move |&inst| {
             let Some(&tag) = view.tags.get(inst) else { return false };
-            tag != ZirTag::MacroCall as u8 && tag != ZirTag::Token as u8
+            !matches!(ZirTag::from_byte(tag), Some(ZirTag::MacroCall | ZirTag::Token))
         })
     }
 
     /// ZIR's normalized token hash, used for slab identity.
     pub fn signature_hash(self) -> &'a [u8; 32] {
-        self.outline.view.item_sig_hash.get(self.idx.0 as usize).unwrap_or(&[0; 32])
+        self.outline.view.item_sig_hash.get(wide(self.idx.0)).unwrap_or(&[0; 32])
     }
 
     /// ZIR's normalized token hash of the instructions' body input.
     pub fn body_hash(self) -> &'a [u8; 32] {
-        self.outline.view.item_body_hash.get(self.idx.0 as usize).unwrap_or(&[0; 32])
+        self.outline.view.item_body_hash.get(wide(self.idx.0)).unwrap_or(&[0; 32])
     }
 
     /// Whether callers can observe this item's body through its signature fingerprint.
     pub fn exports_body(self) -> bool {
-        self.outline.view.item_exports_body(self.idx.0 as usize)
+        self.outline.view.item_exports_body(wide(self.idx.0))
     }
 
     /// Span-free item-relative fingerprint for early-cutoff verification.
     pub fn fingerprint(self) -> ItemFingerprint {
-        self.outline.view.item_fingerprint(self.idx.0 as usize)
+        self.outline.view.item_fingerprint(wide(self.idx.0))
     }
 
     /// The visibility written on the declaration, including the path of a restriction.
     pub fn visibility(self) -> WrittenVis<Range> {
         let view = self.outline.view;
         let Some(inst) = self.direct_nodes().find(|&inst| view.data.get(inst)
-            .is_some_and(|&data| data & u64::from(u16::MAX) == K::VISIBILITY as u64)) else {
+            .is_some_and(|&data| data & u64::from(u16::MAX) == u64::from(u16::from(K::VISIBILITY)))) else {
             return WrittenVis::Private;
         };
         let Some(tokens) = view.inst_tokens.get(inst) else { return WrittenVis::Private };
@@ -576,7 +577,7 @@ impl OutlineScratch<'_> {
         &mut self, text: &str, words: &[u32], ranges: &[RangeU32], edition: Edition,
         extensions: Extensions,
     ) -> Result<ZirFile, TokensRefused> using alloc: Alloc<'_> {
-        if text.len() > u32::MAX as usize || words.len() > u32::MAX as usize {
+        if text.len() > wide(u32::MAX) || words.len() > wide(u32::MAX) {
             return Err(TokensRefused::TooLarge);
         }
         if words.len() != ranges.len() {

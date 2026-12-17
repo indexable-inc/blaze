@@ -45,12 +45,31 @@ impl Name {
     }
 }
 
+/// Widen a column index in const contexts, where TryFrom is unavailable.
+#[inline]
+pub(super) const fn u32_to_usize(value: u32) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes(value.to_le_bytes())
+    }
+    #[cfg(target_pointer_width = "16")]
+    {
+        let [a, b, _, _] = value.to_le_bytes();
+        usize::from_le_bytes([a, b])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub u32);
 
 impl ExprId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -59,7 +78,7 @@ pub struct PatId(pub u32);
 
 impl PatId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -68,7 +87,7 @@ pub struct StmtId(pub u32);
 
 impl StmtId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -77,7 +96,7 @@ pub struct PathIdx(pub u32);
 
 impl PathIdx {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -86,7 +105,7 @@ pub struct ScopeId(pub u32);
 
 impl ScopeId {
     pub const fn ix(self) -> usize {
-        self.0 as usize
+        u32_to_usize(self.0)
     }
 }
 
@@ -103,8 +122,8 @@ impl List {
 
     /// The range as `usize`s.
     pub const fn range(self) -> core::ops::Range<usize> {
-        let start = self.start as usize;
-        start..start.saturating_add(self.len as usize)
+        let start = u32_to_usize(self.start);
+        start..start.saturating_add(u32_to_usize(self.len))
     }
 }
 
@@ -220,7 +239,7 @@ impl IntTy {
     /// Canonical `u32` code (matching [`Self::code_u8`]).
     #[inline]
     pub const fn code(self) -> u32 {
-        self.code_u8() as u32
+        u32::from_le_bytes([self.code_u8(), 0, 0, 0])
     }
 
     /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
@@ -357,7 +376,7 @@ impl UintTy {
     /// Canonical `u32` code (matching [`Self::code_u8`]).
     #[inline]
     pub const fn code(self) -> u32 {
-        self.code_u8() as u32
+        u32::from_le_bytes([self.code_u8(), 0, 0, 0])
     }
 
     /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
@@ -631,7 +650,7 @@ impl Lit {
     /// The literal in `flags`' low byte and two fields.
     pub(crate) fn encode(self) -> (u16, u32, u32) {
         match self {
-            Lit::Bool(b) => (0, b as u32, 0),
+            Lit::Bool(b) => (0, u32::from(b), 0),
             Lit::Char => (1, 0, 0),
             Lit::Byte => (2, 0, 0),
             Lit::Str => (3, 0, 0),
@@ -741,13 +760,33 @@ impl LangItem {
         }
     }
 
+    const fn code(self) -> u16 {
+        match self {
+            Self::IntoIterIntoIter => 1,
+            Self::IteratorNext => 2,
+            Self::OptionSome => 3,
+            Self::OptionNone => 4,
+            Self::TryTraitBranch => 5,
+            Self::TryTraitFromResidual => 6,
+            Self::ControlFlowContinue => 7,
+            Self::ControlFlowBreak => 8,
+            Self::Range => 9,
+            Self::RangeFrom => 10,
+            Self::RangeTo => 11,
+            Self::RangeFull => 12,
+            Self::RangeInclusiveNew => 13,
+            Self::RangeToInclusive => 14,
+            Self::TryTraitFromOutput => 15,
+        }
+    }
+
     /// Its bit in a body's set of lang items read.
     pub const fn bit(self) -> u64 {
-        1 << (self as u8)
+        1 << self.code()
     }
 
     pub(crate) fn of(code: u16) -> Option<LangItem> {
-        LangItem::ALL.iter().copied().find(|l| *l as u16 == code)
+        LangItem::ALL.iter().copied().find(|l| l.code() == code)
     }
 }
 
@@ -813,9 +852,9 @@ impl Segment {
     pub(crate) fn encode(self) -> Node {
         let kind = wire_tag(&SEG_KINDS, self.kind);
         let flags = kind
-            | (self.has_args as u16) << 4
-            | (self.parenthesized as u16) << 5
-            | (self.return_notation as u16) << 6;
+            | u16::from(self.has_args) << 4
+            | u16::from(self.parenthesized) << 5
+            | u16::from(self.return_notation) << 6;
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.args.start,
@@ -832,7 +871,7 @@ impl Segment {
         if n.tag != ROW_SEGMENT {
             return Err(bad("segments", n.tag));
         }
-        let kind = *SEG_KINDS.get((n.flags & 0xf) as usize).ok_or(bad("segments", n.tag))?;
+        let kind = *SEG_KINDS.get(usize::from(n.flags & 0xf)).ok_or(bad("segments", n.tag))?;
         Ok(Segment {
             kind,
             name: unopt(n.a).map(NameIdx),
@@ -860,7 +899,7 @@ pub struct PathRef {
 
 impl PathRef {
     pub(crate) fn encode(self) -> Node {
-        let lang = self.lang.map_or(0, |l| l as u16);
+        let lang = self.lang.map_or(0, LangItem::code);
         Node {
             a: self.segments.start,
             b: self.segments.len,
@@ -869,7 +908,7 @@ impl PathRef {
             e: NONE,
             f: NONE,
             tag: 0,
-            flags: lang | (self.absolute as u16) << 8,
+            flags: lang | u16::from(self.absolute) << 8,
         }
     }
 
@@ -993,11 +1032,11 @@ pub struct BoundMods {
 
 impl BoundMods {
     fn bits(self) -> u16 {
-        (self.maybe as u16)
-            | (self.negative as u16) << 1
-            | (self.konst as u16) << 2
-            | (self.maybe_const as u16) << 3
-            | (self.asyncness as u16) << 4
+        u16::from(self.maybe)
+            | u16::from(self.negative) << 1
+            | u16::from(self.konst) << 2
+            | u16::from(self.maybe_const) << 3
+            | u16::from(self.asyncness) << 4
     }
 
     fn of(bits: u16) -> BoundMods {
@@ -1658,7 +1697,7 @@ fn bin_code(op: BinOp) -> u16 {
 }
 
 fn bin_of(code: u16) -> Option<BinOp> {
-    BIN_OPS.get(code as usize).copied()
+    BIN_OPS.get(usize::from(code)).copied()
 }
 
 const fn block_code(k: BlockKind) -> u16 {
@@ -1722,7 +1761,14 @@ impl Expr {
                     LoopSource::ForIndices { pat, col_root } => (pat.0, col_root.0),
                     LoopSource::Loop | LoopSource::While | LoopSource::ForLoop => (0, 0),
                 };
-                Node { a: body.0, b, c, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
+                let cost: u16 = match cost {
+                    LoopCost::Normal => 0,
+                    LoopCost::Bounded => 1,
+                    LoopCost::Amortized => 2,
+                    LoopCost::Reset => 3,
+                    LoopCost::Invalid => 4,
+                };
+                Node { a: body.0, b, c, ..n(9).with(loop_code(source) | (cost << 2)) }
             }
             E::Break { value, target } => {
                 Node { a: opt(value.map(|e| e.0)), b: opt(target.map(|e| e.0)), ..n(10) }
@@ -1743,7 +1789,7 @@ impl Expr {
             E::Assign { lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(21) },
             E::AssignOp { op, lhs, rhs } => Node { a: lhs.0, b: rhs.0, ..n(22).with(bin_code(op)) },
             E::Ref { mutbl, raw, operand } => {
-                Node { a: operand.0, ..n(23).with(mut_bit(mutbl) | (raw as u16) << 1) }
+                Node { a: operand.0, ..n(23).with(mut_bit(mutbl) | u16::from(raw) << 1) }
             }
             E::Cast { operand, ty } => Node { a: operand.0, b: ty.0, ..n(24) },
             E::Tuple { elems } => Node { a: elems.start, b: elems.len, ..n(25) },
@@ -1869,7 +1915,7 @@ impl Expr {
             16 => E::MethodCall { row: RowIdx(n.a), scope: ScopeId(n.b) },
             17 => E::Field { base: ExprId(n.a), name: NameIdx(n.b) },
             18 => E::TupleField { base: ExprId(n.a), index: n.b },
-            19 => E::Unary { op: *UN_OPS.get(n.flags as usize).ok_or(err)?, operand: ExprId(n.a) },
+            19 => E::Unary { op: *UN_OPS.get(usize::from(n.flags)).ok_or(err)?, operand: ExprId(n.a) },
             20 => E::Binary { op: bin_of(n.flags).ok_or(err)?, lhs: ExprId(n.a), rhs: ExprId(n.b) },
             21 => E::Assign { lhs: ExprId(n.a), rhs: ExprId(n.b) },
             22 => {
@@ -2035,7 +2081,7 @@ fn ann_bits(ann: BindAnn) -> u16 {
         Some(Mutbl::Not) => 1,
         Some(Mutbl::Mut) => 2,
     };
-    by_ref | (ann.mutable as u16) << 2
+    by_ref | u16::from(ann.mutable) << 2
 }
 
 fn ann_of(bits: u16) -> BindAnn {
@@ -2079,7 +2125,7 @@ impl Pat {
                 Node { a: path.0, b: elems.start, c: elems.len, d: opt(rest), ..n(9) }
             }
             P::Struct { path, fields, rest } => {
-                Node { a: path.0, b: fields.start, c: fields.len, ..n(10).with(rest as u16) }
+                Node { a: path.0, b: fields.start, c: fields.len, ..n(10).with(u16::from(rest)) }
             }
             P::Or { alts } => Node { a: alts.start, b: alts.len, ..n(11) },
             P::Slice { elems, rest } => {
@@ -2088,7 +2134,7 @@ impl Pat {
             P::Range { lo, hi, inclusive } => Node {
                 a: opt(lo.map(|p| p.0)),
                 b: opt(hi.map(|p| p.0)),
-                ..n(13).with(inclusive as u16)
+                ..n(13).with(u16::from(inclusive))
             },
             P::Rest => n(14),
             P::MacroCall { row } => Node { a: row.0, ..n(15) },
@@ -2192,7 +2238,7 @@ impl Stmt {
                 d: opt(else_.map(|e| e.0)),
                 ..Node::of(0)
             },
-            Stmt::Expr { expr, semi } => Node { a: expr.0, ..Node::of(1).with(semi as u16) },
+            Stmt::Expr { expr, semi } => Node { a: expr.0, ..Node::of(1).with(u16::from(semi)) },
             Stmt::Item { row } => Node { a: row.0, ..Node::of(2) },
         }
     }
@@ -2288,7 +2334,7 @@ impl FieldInit {
         Node {
             a: self.name.0,
             b: self.expr.0,
-            ..Node::of(ROW_FIELD_INIT).with(self.shorthand as u16)
+            ..Node::of(ROW_FIELD_INIT).with(u16::from(self.shorthand))
         }
     }
 
@@ -2311,7 +2357,7 @@ impl FieldPat {
         Node {
             a: self.name.0,
             b: self.pat.0,
-            ..Node::of(ROW_FIELD_PAT).with(self.shorthand as u16)
+            ..Node::of(ROW_FIELD_PAT).with(u16::from(self.shorthand))
         }
     }
 
@@ -2341,7 +2387,7 @@ impl MethodCall {
             d: self.generic_args.len,
             e: self.args.start,
             f: self.args.len,
-            ..Node::of(ROW_METHOD).with(self.has_args as u16)
+            ..Node::of(ROW_METHOD).with(u16::from(self.has_args))
         }
     }
 
@@ -2406,9 +2452,9 @@ impl Closure {
         };
         let flags = kind
             | source << 2
-            | (self.capture_by_value as u16) << 4
-            | (self.konst as u16) << 5
-            | (self.immovable as u16) << 6;
+            | u16::from(self.capture_by_value) << 4
+            | u16::from(self.konst) << 5
+            | u16::from(self.immovable) << 6;
         Node {
             a: self.params.start,
             b: self.params.len,
@@ -2841,7 +2887,7 @@ impl FormatArgs {
             d: self.pieces.len,
             e: self.args.start,
             f: self.args.len,
-            ..Node::of(ROW_FORMAT).with(self.newline as u16)
+            ..Node::of(ROW_FORMAT).with(u16::from(self.newline))
         }
     }
 
@@ -2906,7 +2952,7 @@ impl FmtArg {
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.expr.0,
-            ..Node::of(ROW_FMT_ARG).with(self.captured as u16)
+            ..Node::of(ROW_FMT_ARG).with(u16::from(self.captured))
         }
     }
 
@@ -3040,7 +3086,7 @@ impl Attr {
             b: self.path.raw().end,
             c: self.args.raw().start,
             d: self.args.raw().end,
-            ..Node::of(ROW_ATTR).with(meta | (self.inner as u16) << 2)
+            ..Node::of(ROW_ATTR).with(meta | u16::from(self.inner) << 2)
         }
     }
 
@@ -3410,7 +3456,7 @@ impl CfgRead {
     pub(crate) fn encode(self) -> Node {
         let (a, b) = words(self.name);
         let (c, d) = words(self.value);
-        Node { a, b, c, d, ..Node::of(0).with(self.answer as u16) }
+        Node { a, b, c, d, ..Node::of(0).with(u16::from(self.answer)) }
     }
 
     pub(crate) fn decode(n: Node) -> CfgRead {

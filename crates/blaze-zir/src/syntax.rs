@@ -3,6 +3,11 @@
 use blaze_surface::Edition;
 use parser::{Extensions, SyntaxKind, VerificationEnabled};
 
+/// Convert a ZIR offset to a slice index without wrapping on narrower targets.
+pub(crate) fn wide(at: u32) -> usize {
+    usize::try_from(at).unwrap_or(usize::MAX)
+}
+
 /// Scans leading inner attributes (`#![blaze::uniq]`, `#![blaze::records]`,
 /// `#![blaze::error_unions]`, `#![blaze::compute]`, `#![blaze::numeric]`,
 /// `#![blaze::schedule]`, and `#![blaze::edition = "2027"]`) at the top of `text` before the
@@ -54,7 +59,7 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
     let mut offset = 0usize;
     let mut words = tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE).filter_map(|token| {
         let start = offset;
-        offset = offset.checked_add(token.len as usize)?;
+        offset = offset.checked_add(wide(token.len))?;
         if matches!(
             token.kind,
             K::Whitespace
@@ -170,6 +175,16 @@ pub const fn skip_options(edition: Edition) -> blaze_lex::SkipOptions {
     }
 }
 
+/// The edition as one byte of a hash, by name, so a reordering of `Edition` changes no hash.
+pub(crate) fn edition_byte(edition: parser::Edition) -> u8 {
+    match edition {
+        parser::Edition::Edition2015 => 0,
+        parser::Edition::Edition2018 => 1,
+        parser::Edition::Edition2021 => 2,
+        parser::Edition::Edition2024 => 3,
+    }
+}
+
 /// The schema's edition as the parser's.
 pub fn parser_edition(edition: Edition) -> parser::Edition {
     match edition {
@@ -183,7 +198,7 @@ pub fn parser_edition(edition: Edition) -> parser::Edition {
 /// The parser's `SyntaxKind` of an [`ItemDetail::Unhandled`](blaze_surface::ItemDetail::Unhandled)
 /// entry, whose number is this crate's parser's. Unknown discriminants denote a syntax error.
 pub fn syntax_kind(syntax: u16) -> SyntaxKind {
-    if syntax >= SyntaxKind::__LAST as u16 { return SyntaxKind::ERROR; }
+    if syntax >= u16::from(SyntaxKind::__LAST) { return SyntaxKind::ERROR; }
     SyntaxKind::from(syntax)
 }
 

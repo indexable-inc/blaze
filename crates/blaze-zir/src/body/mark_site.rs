@@ -133,7 +133,7 @@ impl<'t> TextMarks<'t> {
 /// The offset of a borrowed slice within its original text.
 pub(super) fn offset_in(text: &str, part: &str) -> Option<u32> {
     // Stage-0 supports pointer casts. The slices may come from unrelated allocations.
-    let (base, at) = (text.as_ptr() as usize, part.as_ptr() as usize);
+    let (base, at) = (text.as_ptr().addr(), part.as_ptr().addr());
     let offset = at.checked_sub(base)?;
     if offset.checked_add(part.len())? > text.len() {
         return None;

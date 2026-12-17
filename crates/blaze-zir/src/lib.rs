@@ -45,6 +45,7 @@ mod syntax;
 mod tests;
 
 pub use blaze_lex::SkipOptions;
+use crate::syntax::wide;
 use blaze_own::cap::Vec;
 pub use blaze_own::{Alloc, DropWith, LinearGuard};
 pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
@@ -92,13 +93,31 @@ pub use repr::{
 /// A mapped file and a file under construction share one column interface.
 pub use record::ZirView as ZirFlatView;
 
-const SYNTAX_KINDS: usize = SyntaxKind::__LAST as usize + 1;
+// A parser word with zero contextual kind and edition contains only the kind.
+const fn syntax_index(kind: SyntaxKind) -> usize {
+    let [lo, hi, _, _] =
+        parser::word(kind, SyntaxKind::TOMBSTONE, Edition::Edition2015).to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    {
+        usize::from_le_bytes([lo, hi, 0, 0, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes([lo, hi, 0, 0])
+    }
+    #[cfg(target_pointer_width = "16")]
+    {
+        usize::from_le_bytes([lo, hi])
+    }
+}
+
+const SYNTAX_KINDS: usize = syntax_index(SyntaxKind::__LAST) + 1;
 
 // The sentinel covers every discriminant, including transparent parser nodes.
 const fn syntax_table<T: Copy>(default: T, mut entries: &[(SyntaxKind, T)]) -> [T; SYNTAX_KINDS] {
     let mut table = [default; SYNTAX_KINDS];
     while let Some((&(kind, value), rest)) = entries.split_first() {
-        if let (_, [slot, ..]) = table.split_at_mut(kind as usize) {
+        if let (_, [slot, ..]) = table.split_at_mut(syntax_index(kind)) {
             *slot = value;
         }
         entries = rest;
@@ -148,7 +167,7 @@ blaze_format::record! {
 
 impl RangeU32 {
     pub fn as_range(self) -> core::ops::Range<usize> {
-        self.start as usize..self.end as usize
+        wide(self.start)..wide(self.end)
     }
     pub fn is_empty(self) -> bool { self.start >= self.end }
     pub fn len(self) -> u32 { self.end.saturating_sub(self.start) }
@@ -190,7 +209,14 @@ blaze_format::record! {
 }
 impl Hole {
     pub fn new(token: u32, kind: blaze_expand::HoleOf) -> Self {
-        Self { token, kind: kind as u32 }
+        use blaze_expand::HoleOf;
+        let kind = match kind {
+            HoleOf::Line => 0,
+            HoleOf::Column => 1,
+            HoleOf::File => 2,
+            HoleOf::ModulePath => 3,
+        };
+        Self { token, kind }
     }
 
     pub fn kind(self) -> Option<blaze_expand::HoleOf> {
@@ -198,57 +224,50 @@ impl Hole {
     }
 }
 
-/// Hot tags are exactly one byte. `Syntax` preserves less common parser constructs with
-/// their exact `SyntaxKind` in `data`; consumers never have to reparse them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ZirTag {
-    Token, Syntax, Item, Mod, Use, Glob, MacroCall, Attr, CfgGate,
-    FnSig, AdtSig, TraitSig, ImplHead, Block, MatchArm, Closure, Async,
-    UsingClause, Refine, Machine, Bind, Name, Literal, Call, Binary, Unary,
-    Return, If, Loop, Match, Borrow, Field, Index, Assign, Await, LazyBody,
-    Pattern, Array, Slice, Range, Try, PointerType, Cast, Capability, Generic, Where,
-    MatchGuard, MethodCall, Receiver, Tuple, Record, RecordField, PatternField,
+// Keep the wire discriminants and both conversion directions in one place.
+macro_rules! byte_enum {
+    ($(#[$attr:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum $name { $($variant = $value),+ }
+
+        impl $name {
+            pub const fn byte(self) -> u8 {
+                match self { $(Self::$variant => $value),+ }
+            }
+
+            pub fn from_byte(value: u8) -> Option<Self> {
+                match value { $($value => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
 }
-impl ZirTag {
-    pub fn from_byte(tag: u8) -> Option<Self> {
-        Some(match tag {
-            0 => Self::Token, 1 => Self::Syntax, 2 => Self::Item, 3 => Self::Mod,
-            4 => Self::Use, 5 => Self::Glob, 6 => Self::MacroCall, 7 => Self::Attr,
-            8 => Self::CfgGate, 9 => Self::FnSig, 10 => Self::AdtSig, 11 => Self::TraitSig,
-            12 => Self::ImplHead, 13 => Self::Block, 14 => Self::MatchArm,
-            15 => Self::Closure, 16 => Self::Async, 17 => Self::UsingClause,
-            18 => Self::Refine, 19 => Self::Machine, 20 => Self::Bind, 21 => Self::Name,
-            22 => Self::Literal, 23 => Self::Call, 24 => Self::Binary, 25 => Self::Unary,
-            26 => Self::Return, 27 => Self::If, 28 => Self::Loop, 29 => Self::Match,
-            30 => Self::Borrow, 31 => Self::Field, 32 => Self::Index, 33 => Self::Assign,
-            34 => Self::Await, 35 => Self::LazyBody, 36 => Self::Pattern,
-            37 => Self::Array, 38 => Self::Slice, 39 => Self::Range, 40 => Self::Try,
-            41 => Self::PointerType, 42 => Self::Cast, 43 => Self::Capability,
-            44 => Self::Generic, 45 => Self::Where, 46 => Self::MatchGuard,
-            47 => Self::MethodCall, 48 => Self::Receiver, 49 => Self::Tuple,
-            50 => Self::Record, 51 => Self::RecordField, 52 => Self::PatternField,
-            _ => return None,
-        })
+
+byte_enum! {
+    /// Hot tags are exactly one byte. `Syntax` preserves less common parser constructs with
+    /// their exact `SyntaxKind` in `data`; consumers never have to reparse them.
+    ZirTag {
+        Token = 0, Syntax = 1, Item = 2, Mod = 3, Use = 4,
+        Glob = 5, MacroCall = 6, Attr = 7, CfgGate = 8, FnSig = 9,
+        AdtSig = 10, TraitSig = 11, ImplHead = 12, Block = 13, MatchArm = 14,
+        Closure = 15, Async = 16, UsingClause = 17, Refine = 18, Machine = 19,
+        Bind = 20, Name = 21, Literal = 22, Call = 23, Binary = 24,
+        Unary = 25, Return = 26, If = 27, Loop = 28, Match = 29,
+        Borrow = 30, Field = 31, Index = 32, Assign = 33, Await = 34,
+        LazyBody = 35, Pattern = 36, Array = 37, Slice = 38, Range = 39,
+        Try = 40, PointerType = 41, Cast = 42, Capability = 43, Generic = 44,
+        Where = 45, MatchGuard = 46, MethodCall = 47, Receiver = 48, Tuple = 49,
+        Record = 50, RecordField = 51, PatternField = 52,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ItemKind {
-    Fn, Struct, Enum, Union, Trait, Impl, Mod, Use, Const, Static, Type,
-    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field, MacroRules, TraitAlias, Machine,
-}
-impl ItemKind {
-    pub fn from_byte(kind: u8) -> Option<Self> {
-        Some(match kind {
-            0 => Self::Fn, 1 => Self::Struct, 2 => Self::Enum, 3 => Self::Union,
-            4 => Self::Trait, 5 => Self::Impl, 6 => Self::Mod, 7 => Self::Use,
-            8 => Self::Const, 9 => Self::Static, 10 => Self::Type, 11 => Self::MacroDef,
-            12 => Self::MacroCall, 13 => Self::ExternBlock, 14 => Self::ExternCrate,
-            15 => Self::Variant, 16 => Self::Field, 17 => Self::MacroRules,
-            18 => Self::TraitAlias, 19 => Self::Machine, _ => return None,
-        })
+byte_enum! {
+    ItemKind {
+        Fn = 0, Struct = 1, Enum = 2, Union = 3, Trait = 4,
+        Impl = 5, Mod = 6, Use = 7, Const = 8, Static = 9,
+        Type = 10, MacroDef = 11, MacroCall = 12, ExternBlock = 13, ExternCrate = 14,
+        Variant = 15, Field = 16, MacroRules = 17, TraitAlias = 18, Machine = 19,
     }
 }
 
@@ -455,22 +474,22 @@ impl ZirFile {
     /// Lower only the requested outlined function body. The parent remains byte-identical.
     /// A body slab has the same record schema as a file or macro expansion slab.
     pub fn lower_body(&self, item: ItemIdx) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
-        let i = item.0 as usize;
-        if self.item_kind.get(i) != Some(&(ItemKind::Fn as u8))
+        let i = wide(item.0);
+        if self.item_kind.get(i) != Some(&ItemKind::Fn.byte())
             || self.item_flags.get(i).copied().unwrap_or_default() & item_flags::LAZY_BODY == 0 {
             return Err(ParseError::NotBody(item));
         }
         let body = *self.item_body_range.get(i).ok_or(ParseError::NotBody(item))?;
-        if body.is_empty() || self.tags.get(body.start as usize) != Some(&(ZirTag::LazyBody as u8)) {
+        if body.is_empty() || self.tags.get(wide(body.start)) != Some(&ZirTag::LazyBody.byte()) {
             return Err(ParseError::NotBody(item));
         }
         let invalid = || ParseError::NotBody(item);
-        let tokens = *self.inst_tokens.get(body.start as usize).ok_or_else(invalid)?;
+        let tokens = *self.inst_tokens.get(wide(body.start)).ok_or_else(invalid)?;
         let ranges = self.token_ranges.get(tokens.as_range()).ok_or_else(invalid)?;
         let words = self.raw_tokens.get(tokens.as_range()).ok_or_else(invalid)?;
         let lo = ranges.first().ok_or_else(invalid)?.start;
         let hi = ranges.last().ok_or_else(invalid)?.end;
-        let bytes = self.strings.get(lo as usize..hi as usize).ok_or_else(invalid)?;
+        let bytes = self.strings.get(wide(lo)..wide(hi)).ok_or_else(invalid)?;
         let source = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
         if hi > self.source_len { return Err(invalid()); }
         let parent = self.view();

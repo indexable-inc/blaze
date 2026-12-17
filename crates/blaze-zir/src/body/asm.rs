@@ -619,7 +619,7 @@ impl Machine<'_, '_, '_, '_> {
                 let mut rule = None;
                 for v in values {
                     if let V::Tok(k) = v.v {
-                        match OPTION_BIT.get(k as usize).copied().flatten() {
+                        match OPTION_BIT.get(usize::from(u16::from(k))).copied().flatten() {
                             Some(bit) if bits & bit == 0 => bits |= bit,
                             None if matches!(k, OPTIONS_KW | L_PAREN | R_PAREN | COMMA) => {}
                             Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
@@ -691,7 +691,7 @@ impl Machine<'_, '_, '_, '_> {
             match v.v {
                 V::Name if name.is_none() => name = Some(NameIdx(v.id)),
                 V::Name => rule = rule.or(Some(AsmRule::Malformed)),
-                V::Tok(k) => match OPERAND_KIND.get(k as usize).copied().flatten() {
+                V::Tok(k) => match OPERAND_KIND.get(usize::from(u16::from(k))).copied().flatten() {
                     Some(op) if kind.is_none() => kind = Some(op),
                     None if k == STRING && explicit.is_none() => explicit = Some(v.range),
                     None if k == FAT_ARROW && !split && n_exprs == 1 => split = true,
