@@ -454,6 +454,8 @@ fn collect_item_ident_refs(
 #[derive(Debug, Default)]
 pub(crate) struct CrateSliceIndex {
     pub(crate) items: Vec<ParsedItem>,
+    /// Standard imports in source order, keyed by the file that owns them.
+    pub(crate) std_uses_by_file: BTreeMap<String, Vec<usize>>,
     /// Definition name -> indices into `items`.
     pub(crate) defs_by_name: BTreeMap<String, Vec<usize>>,
     /// Target type/trait name -> indices of `impl` blocks in `items`.
@@ -472,6 +474,9 @@ impl CrateSliceIndex {
             let parsed = parse_top_level_items(rel, src, extensions, alloc);
             for item in parsed {
                 let item_idx = idx.items.len();
+                if item.is_std_use {
+                    idx.std_uses_by_file.entry(rel.clone()).or_default().push(item_idx);
+                }
                 if let Some(name) = item.name.as_ref().filter(|_| item.kind.is_def())
                 {
                     idx.defs_by_name.entry(name.clone()).or_default().push(item_idx);
@@ -518,12 +523,11 @@ pub(crate) fn extract_1hop_candidate_sources(
             }
         }
     }
-    for (i, it) in index.items.iter().enumerate() {
-        if it.kind == SliceItemKind::Fn
-            && it.name.as_deref() == Some("main")
-            && !root_indices.contains(&i)
-        {
-            root_indices.push(i);
+    if target_hint != Some("main") {
+        for (i, it) in index.items.iter().enumerate() {
+            if it.kind == SliceItemKind::Fn && it.name.as_deref() == Some("main") {
+                root_indices.push(i);
+            }
         }
     }
     if root_indices.is_empty() {
@@ -557,10 +561,8 @@ pub(crate) fn extract_1hop_candidate_sources(
         };
         let mut keep: BTreeSet<usize> = BTreeSet::new();
         keep.insert(root_idx);
-        for (i, it) in index.items.iter().enumerate() {
-            if it.file_rel == root.file_rel && it.is_std_use {
-                keep.insert(i);
-            }
+        if let Some(imports) = index.std_uses_by_file.get(&root.file_rel) {
+            keep.extend(imports.iter().copied());
         }
         let mut direct_defs: BTreeSet<String> = BTreeSet::new();
         for ident in &root.refs {
@@ -581,7 +583,7 @@ pub(crate) fn extract_1hop_candidate_sources(
         if keep.len() >= total_items {
             continue;
         }
-        let mut candidate = String::with_capacity(source.len() / 2);
+        let mut candidate = String::new();
         if !file_attr_header.is_empty() {
             candidate.push_str(&file_attr_header);
             candidate.push('\n');

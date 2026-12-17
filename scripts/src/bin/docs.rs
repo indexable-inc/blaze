@@ -907,6 +907,10 @@ fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
 }
 
 fn read_doc(path: &Path) -> String {
+    let meta = std::fs::symlink_metadata(path).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display())));
+    if !meta.is_file() {
+        fail(SAYS, &format!("{}: expected a regular Markdown file", path.display()));
+    }
     universal_newlines(std::fs::read_to_string(path).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display()))))
 }
 
@@ -964,7 +968,12 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
 
 fn load(root: &Path, p: &Patterns) -> (Vec<Doc>, Vec<String>) {
     let (mut docs, mut errors) = (Vec::new(), Vec::new());
-    walk(root, &root.join("docs"), p, &mut docs, &mut errors);
+    let dir = root.join("docs");
+    let meta = std::fs::symlink_metadata(&dir).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", dir.display())));
+    if !meta.is_dir() {
+        fail(SAYS, &format!("{}: expected a directory without a symlink", dir.display()));
+    }
+    walk(root, &dir, p, &mut docs, &mut errors);
     (docs, errors)
 }
 
@@ -1037,13 +1046,21 @@ fn check_link(
     let path = unquote(path.split('?').next().unwrap_or(""));
     let doc_dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
     let full = if path.is_empty() { root.join(&doc.path) } else { join_normal(&root.join(doc_dir), &path) };
-    if !target_exists(&full) {
-        errors.push(format!("{}: links to {target}, which does not exist", doc.path));
-        return;
-    }
+    // The checkout may have another spelling, e.g. /tmp on macOS.
+    let resolved = match std::fs::canonicalize(&full) {
+        Ok(path) if path.starts_with(root) => path,
+        Ok(_) => {
+            errors.push(format!("{}: link {target} resolves outside the checkout", doc.path));
+            return;
+        }
+        Err(e) => {
+            errors.push(format!("{}: cannot resolve link {target}: {e}", doc.path));
+            return;
+        }
+    };
     if anchored && !anchor.is_empty() && full.to_string_lossy().ends_with(".md") {
         if !cache.contains_key(&full) {
-            let text = read_doc(&full);
+            let text = read_doc(&resolved);
             cache.insert(full.clone(), anchors(p, &strip_fences(p, &text)));
         }
         let decoded = unquote(anchor);
@@ -1299,6 +1316,18 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
         let full = root.join(&path);
         if full.is_symlink() && full.is_dir() {
             continue;
+        }
+        let full = match std::fs::canonicalize(&full) {
+            Ok(full) if full.starts_with(root) => full,
+            Ok(_) => fail(SAYS, &format!("{path}: tracked path resolves outside the checkout")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
+        };
+        match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => fail(SAYS, &format!("{path}: expected a regular tracked file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
         }
         let text = match std::fs::read_to_string(&full) {
             Ok(text) => blaze_script::universal_newlines(text),
@@ -1819,6 +1848,7 @@ pub(crate) fn run_cli(args: &[String]) {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // The checkout root: current working directory (hermetic builds set virtual CARGO_MANIFEST_DIR=/workspace/scripts).
     let (checkout, _) = checkout::resolve(SAYS, ".", None);
+    let checkout = std::fs::canonicalize(&checkout).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", checkout.display())));
     let root = checkout.as_path();
     let p = Patterns::new();
     let end = |errors: Vec<String>| {

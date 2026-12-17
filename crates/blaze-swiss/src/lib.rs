@@ -403,8 +403,9 @@ fn holds(groups: &[Group], hash: u64, value: u32) -> bool {
 /// lock again, [`Built::publish`] re-checks the log, copies what came in during the build and
 /// publishes the level with one release store. A reader never waits: it finishes on the level
 /// it loaded, and the levels outgrown stay readable until [`Index::release_outgrown`] frees
-/// them with `&mut`. So the lock is held for O(1) per insert and O(inserts during the build)
-/// per growth, never for the O(n) copy. A value costs 7.6 to 15.2 bytes of table and log, and
+/// them with `&mut`. With well-distributed hashes the lock is held for expected O(1) per
+/// insert and O(inserts during the build) per growth, outside the bulk copy.
+/// A value costs 7.6 to 15.2 bytes of table and log, and
 /// nothing is stored of its hash: growing asks the caller for it. [`Index::insert`] does all
 /// of it in one call, for a writer whose lock nobody else waits on.
 ///
@@ -694,7 +695,7 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
     pub fn fill(self, hash: u64, value: u32) -> Option<Grow<'a, A>> {
         let index = self.index;
         let table = self.table;
-        put(&table.groups, hash, value, Ordering::Release);
+        put(&table.groups, hash, tag(hash), value, Ordering::Release);
         if let Some(entry) = self.log {
             table.log[entry].store(value, Ordering::Relaxed);
             // Release: a grower that loads the count sees the entries below it.
@@ -706,7 +707,8 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
 
 impl<'a, A: Allocator + Clone> Grow<'a, A> {
     /// The next level, built outside the writer's lock from the level in use and the log so
-    /// far: O(n), while writers go on inserting into the level in use and readers probe it.
+    /// far: expected O(n) with well-distributed hashes. Replaying concurrent inserts
+    /// still searches for duplicates and can take a linear probe per log entry.
     pub fn build(self, hash_of: impl Fn(u32) -> u64) -> Built<'a, A> {
         let index = self.growing.index;
         let level = self.level;
@@ -718,7 +720,40 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
             // Acquire: a full slot's value was stored before its tag was released.
             for slot in Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire)).full() {
                 let value = group.values[slot].load(Ordering::Relaxed);
-                put(&table.groups, hash_of(value), value, Ordering::Relaxed);
+                let hash = hash_of(value);
+                // The unpublished log doubles as a successor forest. Zero means room,
+                // otherwise the one-based link skips only full groups. The next growth
+                // overwrites each log entry before publishing its count.
+                let start = home(hash, self.next_groups);
+                let mut dest = start;
+                loop {
+                    let link = table.log[dest].load(Ordering::Relaxed);
+                    if link == 0 {
+                        break;
+                    }
+                    dest = (link - 1).widen_to::<usize>();
+                }
+                // Compress the path so repeated collisions needn't rescan the cluster.
+                // There are at most 2^30 groups, and the doubled table always has room,
+                // so even a cluster crossing group zero ends at an unlinked group.
+                let mut at = start;
+                let target = (dest + 1).narrow_or_stop::<u32>();
+                while at != dest {
+                    let link = table.log[at].load(Ordering::Relaxed);
+                    table.log[at].store(target, Ordering::Relaxed);
+                    at = (link - 1).widen_to::<usize>();
+                }
+                let slot = put(
+                    &table.groups,
+                    u64::from(target - 1),
+                    tag(hash),
+                    value,
+                    Ordering::Relaxed,
+                );
+                if slot + 1 == INDEX_SLOTS {
+                    let next = (dest + 1) & (self.next_groups - 1);
+                    table.log[dest].store((next + 1).narrow_or_stop::<u32>(), Ordering::Relaxed);
+                }
             }
         }
         // Acquire: pairs with each logging writer's release of the count.
@@ -730,7 +765,7 @@ impl<'a, A: Allocator + Clone> Grow<'a, A> {
 
 impl<A: Allocator + Clone> Built<'_, A> {
     /// Re-checks the log under the writer's lock, copies the values inserted since
-    /// [`Grow::build`] read it, and publishes the level: O(inserts during the build).
+    /// [`Grow::build`] read it, and publishes the level: expected O(inserts during the build).
     pub fn publish(self, hash_of: impl Fn(u32) -> u64) {
         self.publish_planted(hash_of, NoPlant);
     }
@@ -771,19 +806,20 @@ fn copy_log<'a, A: Allocator>(
         let value = entry.load(Ordering::Relaxed);
         let hash = hash_of(value);
         if !holds(&table.groups, hash, value) {
-            put(&table.groups, hash, value, Ordering::Relaxed);
+            put(&table.groups, hash, tag(hash), value, Ordering::Relaxed);
         }
     }
 }
 
-/// Fills the first empty slot from `hash`'s home group of `groups`, for the one writer.
-fn put(groups: &[Group], hash: u64, value: u32, publish: Ordering) {
-    let at = vacant(hash, groups.len(), |at: usize| {
+/// Fills and returns the first free slot from `start` (the hash or a known successor).
+fn put(groups: &[Group], start: u64, key_tag: u8, value: u32, publish: Ordering) -> usize {
+    let at = vacant(start, groups.len(), |at: usize| {
         Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed))
     });
     let group = &groups[at.group];
     group.values[at.slot].store(value, Ordering::Relaxed);
-    group.ctrl.store(at.tagged(tag(hash)).0, publish);
+    group.ctrl.store(at.tagged(key_tag).0, publish);
+    at.slot
 }
 
 #[cfg(test)]

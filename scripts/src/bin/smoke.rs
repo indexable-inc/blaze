@@ -611,6 +611,12 @@ fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain:
     }
     let expected_id = ToolchainId(expected_bytes);
     let src_manifest = src_toolchain.join(pin_hex);
+    match src_manifest.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{}: expected a regular manifest", src_manifest.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+    }
     let manifest_bytes = match std::fs::read(&src_manifest) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -618,32 +624,33 @@ fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain:
     };
     let view = ToolchainView::open(&manifest_bytes, expected_id)
         .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
-    let mut pack_names: Vec<String, Global> = Vec::new_in(Global);
+    let mut pack_names = std::collections::BTreeSet::new();
     for krate in view.crates() {
-        let hex_name = blaze_hex::Hex(&krate.pack).to_string();
-        if !pack_names.iter().any(|seen| seen == &hex_name) {
-            let pack = src_toolchain.join(&hex_name);
-            match pack.symlink_metadata() {
-                Ok(meta) if meta.is_file() => {}
-                Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(format!("{}: {e}", pack.display())),
-            }
-            pack_names.push(hex_name);
+        pack_names.insert(blaze_hex::Hex(&krate.pack).to_string());
+    }
+    for name in &pack_names {
+        let pack = src_toolchain.join(name);
+        match pack.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", pack.display())),
         }
     }
     std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
     let link_or_copy = |name: &str| -> Result<(), String> {
         let src = src_toolchain.join(name);
         let dst = dst_toolchain.join(name);
-        if dst.is_file() {
-            return Ok(());
-        }
         match std::fs::hard_link(&src, &dst) {
             Ok(()) => Ok(()),
-            Err(_) => std::fs::copy(&src, &dst)
-                .map(|_| ())
-                .map_err(|e| format!("copying {} to {}: {e}", src.display(), dst.display())),
+            Err(link) => {
+                let copy = || -> std::io::Result<u64> {
+                    let mut source = File::open(&src)?;
+                    let mut target = std::fs::OpenOptions::new().create_new(true).write(true).open(&dst)?;
+                    std::io::copy(&mut source, &mut target)
+                };
+                copy().map(|_| ()).map_err(|e| format!("linking {} to {}: {link}; copying: {e}", src.display(), dst.display()))
+            }
         }
     };
     for pack in &pack_names {
@@ -681,7 +688,8 @@ impl Smoke {
     /// The project's copy of its fixture, with the source of the cold step.
     fn make(&self, project: &str, dir: &Path) -> Result<(), String> {
         let fixture = self.root.join(FIXTURES).join(project);
-        std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir(dir.join("src")).map_err(|e| format!("{}/src: {e}", dir.display()))?;
         for name in FIXTURE_FILES {
             let from = fixture.join(name);
             if name == "Cargo.toml" || from.try_exists().map_err(|e| format!("{}: {e}", from.display()))? {
@@ -784,7 +792,7 @@ impl Smoke {
     fn project(&self, project: &str, lines: &mut Vec<Line, Global>, failures: &mut Vec<String, Global>) {
         let dir = self.work.join(project);
         let home = self.work.join(format!("{project}-home"));
-        if let Err(why) = std::fs::create_dir_all(&home)
+        if let Err(why) = std::fs::create_dir(&home)
             .map_err(|e| format!("{}: {e}", home.display()))
             .and_then(|()| {
                 let dst_toolchain = home.join(blaze_paths::home::names::TOOLCHAIN);
@@ -945,8 +953,10 @@ fn smoke(it: &Run) -> ! {
     let work = PathBuf::from(&it.work);
     match std::fs::read_dir(&work) {
         Ok(mut listed) => {
-            if listed.next().is_some() {
-                fail(SCRIPT, &format!("the work directory {} is not empty", work.display()));
+            match listed.next() {
+                Some(Ok(_)) => fail(SCRIPT, &format!("the work directory {} is not empty", work.display())),
+                Some(Err(e)) => fail(SCRIPT, &format!("reading the work directory {}: {e}", work.display())),
+                None => {}
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

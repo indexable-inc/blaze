@@ -981,8 +981,8 @@ impl NetRule {
         if self.kind != other.kind {
             return None;
         }
-        let host = self.host.intersect(&other.host)?;
         let port = self.port.intersect(other.port)?;
+        let host = self.host.intersect(&other.host)?;
         Some(Self { kind: self.kind, host, port })
     }
 }

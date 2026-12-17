@@ -4193,21 +4193,27 @@ fn load_rustc_suites(
             checkout.join("fixed")
         };
         let paths = discover_rustc_inputs(&directory, prefix == "rustc-perf")?;
-        let tests = paths.into_iter().filter_map(|path| {
-            let relative = path.strip_prefix(&directory).ok()?.to_str()?;
+        let mut remaining = args.limit.unwrap_or(default_limit);
+        for path in paths {
+            if remaining == 0 {
+                break;
+            }
+            let relative = path.strip_prefix(&directory)
+                .map_err(|e| format!("strip {} from {}: {e}", directory.display(), path.display()))?
+                .to_str().ok_or_else(|| format!("non-UTF-8 suite path: {path:?}"))?;
             let name = format!("{prefix}/{relative}");
             if !args.selects(&name, &revision) {
-                return None;
+                continue;
             }
-            Some(CrateSpec {
+            specs.push(CrateSpec {
                 name,
                 version: revision.clone(),
                 tarball: None,
                 project: Some(project(path)),
                 estimated_weight: weight,
-            })
-        });
-        specs.extend(tests.take(args.limit.unwrap_or(default_limit)));
+            });
+            remaining -= 1;
+        }
     }
     Ok(specs)
 }

@@ -285,9 +285,32 @@ struct Disk {
     root: PathBuf,
 }
 
+impl Disk {
+    // A lexically relative manifest path can still cross a checkout symlink.
+    // Reject special files too, before a read can block on a FIFO.
+    fn path(&self, relative: &str) -> std::io::Result<PathBuf> {
+        use std::io::{Error, ErrorKind};
+        if cfg!(windows) && relative.contains(':') {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("invalid checkout path {relative:?}")));
+        }
+        let mut path = self.root.clone();
+        for component in Path::new(relative).components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("invalid checkout path {relative:?}")));
+            };
+            path.push(name);
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if !kind.is_dir() && !kind.is_file() {
+                return Err(Error::new(ErrorKind::InvalidInput, format!("expected a regular file or directory at {}", path.display())));
+            }
+        }
+        Ok(path)
+    }
+}
+
 impl Tree for Disk {
     fn read(&self, path: &str) -> Result<Option<String>, DepsError> {
-        match std::fs::read(self.root.join(path)) {
+        match self.path(path).and_then(|file| std::fs::read(file)) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(|text| Some(universal_newlines(text)))
                 .map_err(|_| DepsError::Unreadable { path: path.to_owned(), why: "it is not UTF-8".to_owned() }),
@@ -298,15 +321,25 @@ impl Tree for Disk {
 
     fn manifest_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
         let unreadable = |e: std::io::Error| DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() };
-        let path = if dir.is_empty() { self.root.clone() } else { self.root.join(dir) };
+        let path = self.path(dir).map_err(unreadable)?;
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&path).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
-            if entry.file_type().map_err(unreadable)?.is_dir() && entry.path().join("Cargo.toml").try_exists().map_err(unreadable)? {
-                let name = entry.file_name().into_string().map_err(|name| DepsError::Unreadable {
-                    path: dir.to_owned(), why: format!("non-UTF-8 directory {name:?}"),
-                })?;
-                out.push(if dir.is_empty() { name } else { format!("{dir}/{name}") });
+            if entry.file_type().map_err(unreadable)?.is_dir() {
+                let manifest = entry.path().join(ROOT);
+                match manifest.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        let name = entry.file_name().into_string().map_err(|name| DepsError::Unreadable {
+                            path: dir.to_owned(), why: format!("non-UTF-8 directory {name:?}"),
+                        })?;
+                        out.push(if dir.is_empty() { name } else { format!("{dir}/{name}") });
+                    }
+                    Ok(_) => return Err(DepsError::Unreadable {
+                        path: manifest.display().to_string(), why: "expected a regular manifest".to_owned(),
+                    }),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(unreadable(e)),
+                }
             }
         }
         out.sort();
@@ -314,8 +347,7 @@ impl Tree for Disk {
     }
 
     fn child_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
-        let path = if dir.is_empty() { self.root.clone() } else { self.root.join(dir) };
-        let entries = match std::fs::read_dir(&path) {
+        let entries = match self.path(dir).and_then(|path| std::fs::read_dir(path)) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() }),
@@ -1337,13 +1369,13 @@ fn summary(census: &Census) -> String {
 
 fn main_with(it: &Args) {
     let (root, resolved) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
+    let disk = Disk { root: root.clone() };
     let _guard = if matches!(it.command.as_str(), "write" | "reach-write") {
-        let dir = root.join("tools/ratchets");
+        let dir = disk.path("tools/ratchets").unwrap_or_else(|e| fail(SCRIPT, &format!("tools/ratchets: {e}")));
         Some(lock::directory(&dir).unwrap_or_else(|e| fail(SCRIPT, &format!("locking {}: {e}", dir.display()))))
     } else {
         None
     };
-    let disk = Disk { root: root.clone() };
     if let Some(what) = it.command.strip_prefix("reach-") {
         if let Err(why) = reach::run(&disk, &root, what, it.metadata.as_deref()) {
             eprintln!("{why}");

@@ -153,15 +153,32 @@ impl Table {
 
     /// Fills the first empty slot from `hash`'s home group. Called by the holder of the shard's
     /// lock, the only writer, on a table that stays at most half full.
-    fn put(&self, hash: u64, value: *mut u8, publish: Ordering) {
-        let at = swiss::vacant(hash, self.groups.len(), |at: usize| {
+    /// During growth, return the home and destination for the next insertion.
+    fn put(
+        &self,
+        hash: u64,
+        value: *mut u8,
+        publish: Ordering,
+        previous: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        // Linear probing takes the low bits as the home. Every group before the
+        // previous destination on that walk was full and stays full, even across
+        // wraparound. Revisit the destination since it may still have space.
+        let home = hash as usize & (self.groups.len() - 1);
+        let seed = match previous {
+            Some((last, destination)) if last == home => destination as u64,
+            Some(_) | None => hash,
+        };
+        let at = swiss::vacant(seed, self.groups.len(), |at: usize| {
             crate::table::probes::count();
             Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Relaxed))
         });
         let group = &self.groups[at.group];
         group.values[at.slot].store(value, Ordering::Relaxed);
         self.hashes[at.index()].store(hash, Ordering::Relaxed);
+        let destination = at.group;
         group.ctrl.store(at.tagged(swiss::tag(hash)).0, publish);
+        (home, destination)
     }
 }
 
@@ -271,7 +288,7 @@ impl Vacant<'_> {
         let table = vacant.table_for_one_more();
         let at = vacant.state.bump.alloc(layout);
         write(at);
-        table.put(vacant.hash, at.as_ptr(), Ordering::Release);
+        table.put(vacant.hash, at.as_ptr(), Ordering::Release, None);
         vacant.state.len += 1;
         at
     }
@@ -290,11 +307,13 @@ impl Vacant<'_> {
         });
         let grown = Table::new(groups);
         if let Some(old) = current {
+            let mut previous = None;
             // Relaxed: every write to the table was made by a holder of the lock we hold.
             for (at, group) in old.groups.iter().enumerate() {
                 for slot in Ctrl::<GROUP>(group.ctrl.load(Ordering::Relaxed)).full() {
                     let hash = old.hashes[at * GROUP + slot].load(Ordering::Relaxed);
-                    grown.put(hash, group.values[slot].load(Ordering::Relaxed), Ordering::Relaxed);
+                    let value = group.values[slot].load(Ordering::Relaxed);
+                    previous = Some(grown.put(hash, value, Ordering::Relaxed, previous));
                 }
             }
         }

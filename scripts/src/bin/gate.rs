@@ -31,6 +31,7 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
 "#;
 
 use std::{
+    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -127,6 +128,7 @@ struct Row {
 /// The rows of the list's `text`, in order.
 fn parse_list(text: &str) -> Result<Vec<Row>, GateError> {
     let mut rows: Vec<Row> = Vec::new();
+    let mut names = BTreeSet::new();
     for (at, raw) in text.lines().enumerate() {
         let line = at + 1;
         let trimmed = raw.trim();
@@ -153,7 +155,7 @@ fn parse_list(text: &str) -> Result<Vec<Row>, GateError> {
         if base && !command.ends_with("}'") {
             return Err(GateError::Row { line, what: "a `base` row whose last word is no JSON object in single quotes" });
         }
-        if rows.iter().any(|it| it.name == name) {
+        if !names.insert(name) {
             return Err(GateError::TwoRows { line, name: name.to_owned() });
         }
         rows.push(Row { name: name.to_owned(), seconds, base, command: command.to_owned(), line });

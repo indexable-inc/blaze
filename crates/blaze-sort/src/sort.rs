@@ -65,6 +65,10 @@ fn sort_word<T: RadixKey, W: Word>(v: &mut [T]) {
 /// path starts at [`lsd_from`] of the varying digits for word keys, or [`LSD_FROM`] for
 /// keys wider than 16 bytes. Both skip digits every key shares.
 pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
+    // A ZST slice can have usize::MAX entries, all with the same image.
+    if size_of::<T>() == 0 {
+        return Ok(());
+    }
     if const { T::BYTES <= 4 } {
         sort_in_word::<T, u32>(alloc, v)
     } else if const { T::BYTES <= 8 } {
@@ -131,6 +135,9 @@ pub mod kernels {
 
     /// Insertion sort on the images, comparing wider keys in full.
     pub fn insertion<T: RadixKey>(v: &mut [T]) {
+        if size_of::<T>() == 0 {
+            return;
+        }
         if const { T::BYTES <= 8 } {
             radix::insertion(v, image::<T, u64>);
         } else {
@@ -152,7 +159,7 @@ pub mod kernels {
         if const { T::BYTES > 8 } {
             return core_on_images(v);
         }
-        if v.len() < 2 {
+        if v.len() < 2 || size_of::<T>() == 0 {
             return;
         }
         let digits = radix::varying(v, image::<T, u64>);
@@ -161,6 +168,9 @@ pub mod kernels {
 
     /// The radix sort through scratch at any length.
     pub fn lsd<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
+        if v.len() < 2 || size_of::<T>() == 0 {
+            return Ok(());
+        }
         let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
         if const { T::BYTES <= 8 } {
             let digits = radix::varying(v, image::<T, u64>);
@@ -220,8 +230,10 @@ pub fn sort_by_key_in<T, K: RadixKey>(
     v: &mut [T],
     key: impl Fn(&T) -> K,
 ) -> Result<(), AllocFailure> {
-    if v.len() < 2 {
-        if let Some(value) = v.first() {
+    // No permutation is observable here, but key calls can have side effects.
+    // Avoid allocating pairs for ZST slices that can span the full usize range.
+    if v.len() < 2 || size_of::<T>() == 0 {
+        for value in v.iter() {
             let _ = key(value);
         }
         return Ok(());
@@ -327,11 +339,6 @@ fn permute<T, P: Copy, I: Index>(
 ) -> Result<(), AllocFailure> {
     let n = v.len();
     assert_eq!(order.len(), n, "blaze_sort: a permutation of {} positions for {n} values", order.len());
-    // All key calls are complete. ZSTs have no bytes to permute and retain
-    // all n drop obligations in the original slice.
-    if size_of::<T>() == 0 {
-        return Ok(());
-    }
     if const { size_of::<T>() <= size_of::<(P, I)>() && align_of::<T>() <= align_of::<(P, I)>() } {
         // SAFETY: `spare` has room for `n` pairs apart from `order` and `v`, and a `T` is no
         // larger nor more aligned than a pair, so it has room for `n` values at their

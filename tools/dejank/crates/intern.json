@@ -1,8 +1,8 @@
 {
   "crate": "intern",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -10,7 +10,9 @@
       "severity": "P0",
       "summary": "Prevent arena claims and ID column indices from wrapping into live storage.",
       "mechanism": "Align the absolute address with checked arithmetic and reserve disjoint, bounded ranges by CAS. Reject out-of-range slot indices before computing byte offsets and compare reads against committed slots.",
-      "files": ["crates/intern/src/space.rs"]
+      "files": [
+        "crates/intern/src/space.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -18,7 +20,9 @@
       "severity": "P1",
       "summary": "Avoid reentrant writer deadlocks and partial publication during growth or allocation failure.",
       "mechanism": "Run equality outside the lock, then validate the table identity and first non-full control word under the lock. Check half capacity without multiplying the count. Finish growth before initialization and unlock before dropping captured values on allocation failure.",
-      "files": ["crates/intern/src/arena.rs"]
+      "files": [
+        "crates/intern/src/arena.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -38,7 +42,9 @@
       "severity": "P1",
       "summary": "Keep compiled symbols canonical when a caller supplies a stale name hash.",
       "mechanism": "Use direct PHF lookup for ordinary names and validate the supplied hash on every prehashed PHF miss before accessing the overlay.",
-      "files": ["crates/intern/src/symbol.rs"]
+      "files": [
+        "crates/intern/src/symbol.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -46,7 +52,9 @@
       "severity": "P1",
       "summary": "Reject oversized symbol concatenations before allocating a buffer.",
       "mechanism": "Use checked addition for joined lengths and enforce the u32 record bound before selecting stack or heap storage.",
-      "files": ["crates/intern/src/concat.rs"]
+      "files": [
+        "crates/intern/src/concat.rs"
+      ]
     },
     {
       "pr": 4044,
@@ -64,6 +72,18 @@
         "crates/intern/src/table.rs",
         "crates/intern/src/typed.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Remove Stage-0 traps and compress repeated same-home rehashes.",
+      "mechanism": "Replace checked_next_multiple_of in space.rs, remove #[allow] in intern_slice.rs via explicit visibility, and resume same-home rehashes in arena.rs Table::put.",
+      "files": [
+        "crates/intern/src/arena.rs",
+        "crates/intern/src/intern_slice.rs",
+        "crates/intern/src/space.rs"
+      ]
     }
   ],
   "open": [],
@@ -76,6 +96,7 @@
     "H85 traced keyed hashes through shard selection, power-of-two groups, tag matching and equality. The append-only arena stays at most half full and preserves cached hashes and live 0x80 tags during growth.",
     "Readers acquire the table and control word before reading a slot. Published values remain in place for the process lifetime. Typed pointer sharing requires Sync.",
     "Static review found no remaining P0 or P1 issue in this pair.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility."
   ]
 }

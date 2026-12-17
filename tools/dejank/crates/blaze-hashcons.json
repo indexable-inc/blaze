@@ -1,8 +1,8 @@
 {
   "crate": "blaze-hashcons",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3945,
@@ -10,7 +10,9 @@
       "severity": "P1",
       "summary": "Keep ContentMap debug sorting within the explicit allocator budget.",
       "mechanism": "Stable slice sorting can allocate global scratch. Sort the caller-allocated entries in place with blaze_own::Vec::sort_unstable_by_key. Unique ContentIds make the order deterministic. Compare debug output with a BTreeMap and count the single temporary vector allocation.",
-      "files": ["crates/blaze-hashcons/src/content_map.rs"]
+      "files": [
+        "crates/blaze-hashcons/src/content_map.rs"
+      ]
     },
     {
       "pr": 4044,
@@ -38,13 +40,17 @@
   ],
   "placement": {
     "optimal": false,
-    "split_candidates": ["blaze-std", "blaze-ids"],
+    "split_candidates": [
+      "blaze-std",
+      "blaze-ids"
+    ],
     "notes": "The only workspace consumer is crates/blaze-std. Its batteries feature re-exports Consed as Content, ContentMap, Mismatch and content_of in bstd::map. No other crate calls blaze-hashcons directly. Following docs/plan/design/std.md, move Consed and content_of beside Domain and ContentId in blaze-ids, move ContentMap and Mismatch into blaze-std, preserve the four bstd::map exports and remove the standalone dependency."
   },
   "conclusions": [
     "H42 (#3919) made no changes to this crate.",
     "H85 found no remaining P0 or P1 defect by static inspection. Claimed IDs are recomputed before insertion and occupied entries compare values for equality.",
     "The shared HashCons interner was removed. This no_std crate forbids unsafe code, has no shard locks or atomics and delegates capacity and drop handling to blaze-hash and blaze-own.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited hashcons worst-case probes, edge cases, and Stage-0 compatibility; clean within crate scope."
   ]
 }

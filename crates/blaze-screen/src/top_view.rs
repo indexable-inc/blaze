@@ -1113,7 +1113,7 @@ impl TopView {
         let _ = detail.write_str(" W=");
         format_bytes_short(row.slot.write_bytes, &mut detail);
         if !row.slot.workspace_str().is_empty() {
-            write!(detail, " ws={}", row.slot.workspace_str())?;
+            write!(detail, " ws={}", row.slot.workspace)?;
         }
         detail.write_char(' ')?;
 
@@ -1639,6 +1639,22 @@ mod tests {
         assert!(!plain.as_str().contains('\x1b'), "plain terminal must emit zero ANSI escapes");
         assert!(plain.as_str().contains("blaze-cli"));
         assert!(plain.as_str().contains("14:32:09"));
+    }
+
+    #[test]
+    fn process_fields_cannot_inject_controls_into_table_or_detail() {
+        let mut row = make_proc(1, LiveKind::Run, "a\x1b[2J", "b\x07\x08\r", 0, 0, 0, 0);
+        row.slot.set_workspace("c\u{9b}\u{9d}\x7fdir");
+        let mut snapshot = TopSnapshot::empty(0);
+        snapshot.push_proc(row);
+        let mut view = TopView::new(TopViewOpts::DEFAULT);
+        view.update(snapshot);
+        let mut buf = LineBuf::<8192>::new();
+        view.render(160, 16, &Terminal::PIPE, &Theme::GRUVBOX, &mut buf).expect("plain frame");
+        let text = buf.as_str();
+        assert!(text.contains("a[2J"));
+        assert_eq!(text.matches("cdir").count(), 2);
+        assert!(text.split("\r\n").all(|line| !line.chars().any(char::is_control)));
     }
 
     #[test]

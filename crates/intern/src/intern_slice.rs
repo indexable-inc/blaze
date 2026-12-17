@@ -226,16 +226,19 @@ pub trait SliceInternable: Sized + 'static {
 }
 
 /// Implements `SliceInternable` for a given list of types, making them usable with `InternedSlice`.
+/// Tags default to public. Use `pub(crate) Tag` for a tag in a private module.
 /// `gc;` is accepted and means the same: every interned slice lives for the process.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! _impl_slice_internable {
-    ( gc; $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        $crate::_impl_slice_internable!($tag, $h, $t);
+    ( gc; $($args:tt)+ ) => {
+        $crate::_impl_slice_internable!($($args)+);
     };
     ( $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        #[allow(unreachable_pub, reason = "the tag may be exported or used in a private module")]
-        pub struct $tag;
+        $crate::_impl_slice_internable!(pub $tag, $h, $t);
+    };
+    ( $vis:vis $tag:ident, $h:ty, $t:ty $(,)? ) => {
+        $vis struct $tag;
         impl $crate::SliceInternable for $tag {
             type Header = $h;
             type SliceType = $t;
@@ -253,7 +256,7 @@ pub use crate::_impl_slice_internable as impl_slice_internable;
 mod tests {
     use super::*;
 
-    crate::impl_slice_internable!(gc; Numbers, String, u32);
+    crate::impl_slice_internable!(gc; pub(crate) Numbers, String, u32);
     type NumbersSlice = InternedSlice<Numbers>;
 
     const _: () = assert!(size_of::<InternedSlice<Numbers>>() == size_of::<usize>());
@@ -282,7 +285,7 @@ mod tests {
         assert_eq!(longer_life, d);
     }
 
-    crate::impl_slice_internable!(Wide, u8, u128);
+    crate::impl_slice_internable!(pub(crate) Wide, u8, u128);
 
     /// A header smaller than the slice's alignment: the elements are still aligned.
     #[test]
@@ -297,7 +300,7 @@ mod tests {
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(Racing, (), u64);
+    crate::impl_slice_internable!(pub(crate) Racing, (), u64);
 
     /// Threads interning overlapping new slices in different orders get pointer-equal handles.
     #[cfg(not(blaze_check))]
@@ -338,7 +341,7 @@ mod tests {
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(Kept, String, u16);
+    crate::impl_slice_internable!(pub(crate) Kept, String, u16);
 
     /// Enough slices to fill many chunks of every shard: the first still read their contents.
     #[cfg(not(blaze_check))]

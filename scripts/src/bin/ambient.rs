@@ -879,6 +879,9 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
     while let Some(dir) = todo.pop() {
         let full: PathBuf = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part));
         let unreadable = |e: std::io::Error| TreeError::Unreadable { path: dir.join("/"), why: e.to_string() };
+        if dir.len() == 1 && !std::fs::symlink_metadata(&full).map_err(unreadable)?.is_dir() {
+            return Err(TreeError::Unreadable { path: dir.join("/"), why: "expected a directory without a symlink".to_owned() });
+        }
         let listed = std::fs::read_dir(&full).map_err(unreadable)?;
         for entry in listed {
             let entry = entry.map_err(unreadable)?;
@@ -888,10 +891,17 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
             })?;
             let mut parts = dir.clone();
             parts.push(name.clone());
-            let is_dir = entry.file_type().map_err(|e| TreeError::Unreadable {
+            let kind = entry.file_type().map_err(|e| TreeError::Unreadable {
                 path: parts.join("/"),
                 why: e.to_string(),
-            })?.is_dir();
+            })?;
+            let is_dir = kind.is_dir();
+            if !is_dir && !kind.is_file() && (name.ends_with(".rs") || name == "Cargo.toml") {
+                return Err(TreeError::Unreadable {
+                    path: parts.join("/"),
+                    why: "expected a regular source file or manifest".to_owned(),
+                });
+            }
             // A directory right under crates/ that neither workspace holds (its own
             // workspace, or a parked crate) is not the repository's code: not counted.
             if is_dir && parts.len() == 2 && !members.holds(&parts.join("/")) {
@@ -943,6 +953,14 @@ fn manifest_targets(text: &str, manifest: &str) -> Result<Option<(Option<String>
         let Some(path) = value.strip_prefix('"').and_then(|it| it.strip_suffix('"')) else {
             return Err(TreeError::NotAPath { manifest: manifest.to_owned(), line: at + 1 });
         };
+        if path.is_empty() || Path::new(path).has_root()
+            || matches!(Path::new(path).components().next(), Some(std::path::Component::Prefix(_)))
+        {
+            return Err(TreeError::Unreadable {
+                path: format!("{manifest}:{}", at + 1),
+                why: format!("expected a relative target path, got {path:?}"),
+            });
+        }
         *wanted = Some(path.to_owned());
     }
     Ok(package.then_some((lib, bin)))
@@ -962,10 +980,19 @@ fn crate_root(root: &Path, parts: &[String]) -> Result<Option<String>, TreeError
     let candidates = [lib, Some("src/lib.rs".to_owned()), bin, Some("src/main.rs".to_owned())];
     for path in candidates.into_iter().flatten() {
         let path = format!("{dir}/{}", path.trim_start_matches("./"));
-        match std::fs::metadata(root.join(&path)) {
+        let resolved = match root.join(&path).canonicalize() {
+            Ok(resolved) => resolved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(TreeError::Unreadable { path, why: e.to_string() }),
+        };
+        let workspace = root.canonicalize()
+            .map_err(|e| TreeError::Unreadable { path: root.display().to_string(), why: e.to_string() })?;
+        if !resolved.starts_with(&workspace) {
+            return Err(TreeError::Unreadable { path, why: format!("target in {manifest} leaves the workspace") });
+        }
+        match std::fs::metadata(&resolved) {
             Ok(meta) if meta.is_file() => return Ok(Some(path)),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(TreeError::Unreadable { path, why: e.to_string() }),
         }
     }

@@ -948,15 +948,15 @@ impl CorpusLedger {
                 // them or transitively dependent on them in `dep_graph`.
                 let mut selected = BTreeSet::new();
                 let mut queue = VecDeque::new();
-                let mut repro_files = Vec::new();
+                let mut repro_files = BTreeSet::new();
 
                 if let Some(dir) = repro_dir {
                     let single_file = dir.join(format!("{target_cluster}.rs"));
                     let multi_dir = dir.join(target_cluster);
                     if single_file.is_file() {
-                        repro_files.push(single_file);
+                        repro_files.insert(single_file);
                     } else if multi_dir.is_dir() && multi_dir.join("Cargo.toml").is_file() {
-                        repro_files.push(multi_dir);
+                        repro_files.insert(multi_dir);
                     }
                 }
 
@@ -968,10 +968,8 @@ impl CorpusLedger {
                     if entry.cluster_id.as_deref() == Some(target_cluster.as_str()) {
                         if let Some(rp) = &entry.repro_path {
                             let p = PathBuf::from(rp);
-                            if (p.is_file() || p.join("Cargo.toml").is_file())
-                                && !repro_files.contains(&p)
-                            {
-                                repro_files.push(p);
+                            if !repro_files.contains(&p) && (p.is_file() || p.join("Cargo.toml").is_file()) {
+                                repro_files.insert(p);
                             }
                         }
                         if selected.insert(id.clone()) {
@@ -1008,7 +1006,7 @@ impl CorpusLedger {
                         skipped_out_of_cluster.push(id.clone());
                     }
                 }
-                repro_files.sort();
+                let repro_files = repro_files.into_iter().collect();
                 IterationPlan { to_run, skipped_passing, skipped_out_of_cluster, repro_files }
             }
         }

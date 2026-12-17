@@ -1,8 +1,8 @@
 {
   "crate": "blaze-queue",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -23,7 +23,9 @@
       "severity": "P0",
       "summary": "Keep segment slot selection, publication and reclamation valid at block boundaries.",
       "mechanism": "Wrap only after complete laps for arbitrary capacities, normalize sentinels for length and emptiness, and order cursor transitions with SeqCst. Wait for the value and next link before claiming the head so a spin timeout cannot strand a claim. Track the planted premature free using raw addresses without constructing an owning box over live readers. Cover rollover with sequential and model cases.",
-      "files": ["crates/blaze-queue/src/seg.rs"]
+      "files": [
+        "crates/blaze-queue/src/seg.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -71,6 +73,7 @@
   "conclusions": [
     "H85 static review traced release publication to acquire reads, including zero-sized values. The segment READ and DESTROY handoff delegates reclamation to the last outstanding reader.",
     "SpinWait bounds individual publication and admission waits. CAS contention has no per-thread fairness guarantee. No further P0 or P1 defect was confirmed.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean."
   ]
 }

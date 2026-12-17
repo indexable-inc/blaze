@@ -1,8 +1,8 @@
 {
   "crate": "scripts",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3908,
@@ -172,6 +172,33 @@
         "scripts/src/bin/toolchain_pins.rs",
         "scripts/src/bin/unicode_tables.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Harden script path/symlink containment, error propagation, complexity, and Stage-0 compatibility.",
+      "mechanism": "Replace split_at_checked in land.rs and #[allow] in allocs.rs; enforce path containment and regular-file checks across changed/ambient/thirdparty/docs/kb/corpus/smoke; replace quadratic scans in gate/corpus/smoke/smith.",
+      "files": [
+        "scripts/src/bin/allocs.rs",
+        "scripts/src/bin/ambient.rs",
+        "scripts/src/bin/bootstrap_fixpoint.rs",
+        "scripts/src/bin/changed.rs",
+        "scripts/src/bin/corpus.rs",
+        "scripts/src/bin/corpus/driver.rs",
+        "scripts/src/bin/corpus/ledger.rs",
+        "scripts/src/bin/corpus/perses.rs",
+        "scripts/src/bin/docs.rs",
+        "scripts/src/bin/gate.rs",
+        "scripts/src/bin/kb.rs",
+        "scripts/src/bin/land.rs",
+        "scripts/src/bin/perfladder.rs",
+        "scripts/src/bin/smith/extract.rs",
+        "scripts/src/bin/smith/slicer.rs",
+        "scripts/src/bin/smoke.rs",
+        "scripts/src/bin/superopt.rs",
+        "scripts/src/bin/thirdparty.rs"
+      ]
     }
   ],
   "open": [],
@@ -186,6 +213,7 @@
     "Follow-up: scripts/Cargo.toml comments claim 20 bundled scripts while CI invokes 16 plus standalone changed; tools/orc/kpis.tab is absent in-tree so KPI schema checks were verified against the REPL reader and fixtures.",
     "Cross-crate follow-up (blaze-script): crates/blaze-script/src/{lib,child}.rs still conflate missing files with read errors, perform unchecked deadline addition, have a Stage-0-incompatible let-chain, and can leave subprocess descendants alive on timeout.",
     "Cross-crate follow-up (blaze-core): crates/blaze-core/src/temp.rs removes predictable pre-existing temporary paths.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited Stage-0 compatibility, script path/symlink security, error propagation, ARM64 atomics, and quadratic scans."
   ]
 }

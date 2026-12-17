@@ -1,8 +1,8 @@
 {
   "crate": "blaze-spin",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -10,7 +10,9 @@
       "severity": "P1",
       "summary": "Avoid duplicate yield implementations on WebAssembly targets with platform APIs.",
       "mechanism": "Select the WebAssembly no-op only outside Unix, Windows and the model checker. Cover the transition from pause to yield and the persistent stop signal at the park boundary.",
-      "files": ["crates/blaze-spin/src/lib.rs"]
+      "files": [
+        "crates/blaze-spin/src/lib.rs"
+      ]
     },
     {
       "pr": 4044,
@@ -32,6 +34,7 @@
   "conclusions": [
     "H85 static review found bounded shifts and saturating relax rounds. Pause stops before yielding. SpinWait::until checks readiness first, uses the model scheduler under blaze_check and excludes the native macOS sleep path under mblaze.",
     "The queue acquires publication in its predicates. A spin hint or yield provides no synchronization or fairness guarantee. No further P0 or P1 defect was confirmed.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 backoff semantics, synchronization boundaries, and Stage-0 compatibility; clean."
   ]
 }

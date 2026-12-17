@@ -375,6 +375,9 @@ fn normalize_rel_path(raw: &str) -> Result<String, String> {
     if cleaned.is_empty() {
         return Err(format!("path {raw:?} resolves to root itself"));
     }
+    if matches!(cleaned.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]) {
+        return Err(format!("path {raw:?} must not have a drive prefix"));
+    }
     for seg in cleaned.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
             return Err(format!("path {raw:?} has invalid segment {seg:?}"));
@@ -1170,6 +1173,20 @@ enum DiskHash {
     Hash(String),
 }
 
+fn resolve_anchor(root: &Path, relative: &str) -> Result<Option<PathBuf>, String> {
+    let base = std::fs::canonicalize(root)
+        .map_err(|e| format!("resolving KB root '{}': {e}", root.display()))?;
+    let path = base.join(relative);
+    match std::fs::canonicalize(&path) {
+        Ok(full) if full.starts_with(&base) => Ok(Some(full)),
+        Ok(full) => Err(format!(
+            "anchor '{relative}' resolves to '{}' outside '{}'", full.display(), base.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("resolving anchor '{}': {e}", path.display())),
+    }
+}
+
 fn read_disk_hash_cached(
     root: &Path,
     rel_path: &str,
@@ -1178,7 +1195,10 @@ fn read_disk_hash_cached(
     if let Some(hit) = cache.get(rel_path) {
         return hit.clone();
     }
-    let full = root.join(rel_path);
+    let Some(full) = resolve_anchor(root, rel_path).unwrap_or_else(|e| fail(SCRIPT, &e)) else {
+        cache.insert(rel_path.to_owned(), DiskHash::Missing);
+        return DiskHash::Missing;
+    };
     let state = match std::fs::metadata(&full) {
         Ok(meta) if meta.is_file() => match std::fs::read(&full) {
             Ok(bytes) => DiskHash::Hash(sha256_hex(&bytes)),
@@ -1199,7 +1219,9 @@ fn compute_path_hashes(
     let mut hashes = BTreeMap::new();
     for rel in paths {
         let norm = normalize_rel_path(rel)?;
-        let full = root.join(&norm);
+        let full = resolve_anchor(root, &norm)?.ok_or_else(|| {
+            format!("anchored path '{norm}' does not exist under '{}'", root.display())
+        })?;
         let meta = std::fs::metadata(&full).map_err(|e| {
             format!(
                 "anchored path '{norm}' does not exist under '{}': {e}",
@@ -2365,13 +2387,20 @@ fn run_check(args: &CheckArgs) -> CheckReport {
     }
 
     let facts_path = TableKind::Facts.path_under(root);
-    let facts_bytes = std::fs::metadata(&facts_path).map(|m| m.len()).unwrap_or(0);
+    let mut errors = Vec::new();
+    let facts_bytes = match std::fs::metadata(&facts_path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            errors.push(format!("inspecting '{}': {e}", facts_path.display()));
+            0
+        }
+    };
 
     let facts = load_facts(root);
     let dead_ends = load_dead_ends(root);
     let baselines = load_baselines(root);
 
-    let mut errors = Vec::new();
     errors.extend(facts.errors);
     errors.extend(dead_ends.errors);
     errors.extend(baselines.errors);

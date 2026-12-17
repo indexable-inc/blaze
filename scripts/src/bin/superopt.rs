@@ -481,7 +481,16 @@ fn cmd_verify_table(args: &Args) -> Result<(), String> {
             ));
         }
         match verify::verify_rule(rule, budget, args.smt_cmd.as_deref(), Some(work_dir.as_path())) {
-            verify::VerifyOutcome::Verified { .. } => verified_count += 1,
+            verify::VerifyOutcome::Verified { proof, .. } => {
+                // A search-time SAT result cannot certify a declared exhaustive proof.
+                if matches!(&rule.proof, ir::ProofTag::ExhaustiveWidth(_)) && proof != rule.proof {
+                    return Err(format!(
+                        "rule `{}` claims `{}`, but verification produced `{}`",
+                        rule.name, rule.proof.format(), proof.format()
+                    ));
+                }
+                verified_count += 1;
+            }
             verify::VerifyOutcome::Rejected { stage, reason, .. } => {
                 return Err(format!("rule `{}` REJECTED at {stage}: {reason}", rule.name));
             }
