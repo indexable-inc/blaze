@@ -48,8 +48,8 @@ const MEMO_FN: AirTy = AirTy(21);
 const SUB_ROOTS: u32 = 1024;
 
 const KEYS: &[u128] = &[
-    0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
-    0x61, 0x72, 0x99,
+    0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50,
+    0x51, 0x60, 0x61, 0x68, 0x72, 0x99,
 ];
 
 /// The world: bodies by key, statics, foreign functions, and callable bounds.
@@ -60,8 +60,15 @@ struct World {
 
 const WORLD: World = World { pending: &[] };
 
+#[track_caller]
+fn fixture_index(index: usize) -> u32 {
+    let Ok(id) = u32::try_from(index) else { panic!("fixture index {index} exceeds u32") };
+    id
+}
+
 fn item(key: u128) -> ItemId {
-    ItemId(u32::try_from(KEYS.binary_search(&key).expect("fixture item")).expect("fixture item id"))
+    let Ok(index) = KEYS.binary_search(&key) else { panic!("missing fixture item k{key:x}") };
+    ItemId(fixture_index(index))
 }
 
 fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
@@ -203,12 +210,12 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
                 let local = f.local(MEMO_FN, LocalKind::Temp(1));
                 let value = f.constant(MEMO_FN, ConstKind::FnItem { item: item(0x40), args: Range::EMPTY });
                 f.assign(local, Value::Use(value), (4, 5));
-                let id = CalleeId(u32::try_from(f.body.callees.len()).expect("fixture callee"));
+                let id = CalleeId(fixture_index(f.body.callees.len()));
                 f.body.callees.push(Callee::Value(Operand::Copy(local)));
                 let args = f.operands(&[Operand::Move(dest)]);
                 f.stmt(StmtKind::TailCall { callee: id, args }, (5, 25));
             } else if inst == 0x82 {
-                let id = CalleeId(u32::try_from(f.body.callees.len()).expect("fixture callee"));
+                let id = CalleeId(fixture_index(f.body.callees.len()));
                 f.body.callees.push(Callee::Value(Operand::Move(dest)));
                 f.stmt(StmtKind::TailCall { callee: id, args: Range::EMPTY }, (5, 25));
             } else {
@@ -221,6 +228,15 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             f.call(0x61, &[], (0, 10));
             f.call(0x50, &[], (12, 24));
         }
+        // A trusted blocking operation and a barrier, each local or behind a call.
+        0x64..=0x67 | 0x6a => {
+            let block = if inst <= 0x65 { 0x51 } else { 0x68 };
+            let barrier = if matches!(inst, 0x64 | 0x6a) { 0x60 } else { 0x61 };
+            let (first, second) = if inst == 0x67 { (barrier, block) } else { (block, barrier) };
+            f.call(first, &[], (0, 10));
+            f.call(second, &[], (12, 24));
+        }
+        0x68 | 0x69 => f.call(0x51, &[], (0, 10)),
         0x70 => f.call(0x99, &[], (0, 8)),
         0x71 | 0x73 => {
             let context = f.local(SHARED_CELL, LocalKind::Param(0));
@@ -506,8 +522,8 @@ struct Fixture {
 
 impl Fixture {
     fn local(&mut self, ty: AirTy, kind: LocalKind) -> PlaceId using alloc: Alloc<'_> {
-        let local = Local(u32::try_from(self.body.locals.len()).expect("fixture locals"));
-        let place = PlaceId(u32::try_from(self.body.places.len()).expect("fixture places"));
+        let local = Local(fixture_index(self.body.locals.len()));
+        let place = PlaceId(fixture_index(self.body.places.len()));
         self.body.locals.push(LocalDecl {
             ty,
             kind,
@@ -521,7 +537,7 @@ impl Fixture {
 
     fn project(&mut self, base: PlaceId, projection: Proj, ty: AirTy) -> PlaceId using alloc: Alloc<'_>
     {
-        let place = PlaceId(u32::try_from(self.body.places.len()).expect("fixture places"));
+        let place = PlaceId(fixture_index(self.body.places.len()));
         let local = self.body.places[base.index()].local;
         self.body.places.push(Place {
             local,
@@ -533,19 +549,19 @@ impl Fixture {
     }
 
     fn constant(&mut self, ty: AirTy, kind: ConstKind) -> Operand using alloc: Alloc<'_> {
-        let id = ConstId(u32::try_from(self.body.consts.len()).expect("fixture constants"));
+        let id = ConstId(fixture_index(self.body.consts.len()));
         self.body.consts.push(ConstDecl { ty, kind });
         Operand::Const(id)
     }
 
     fn operands(&mut self, ops: &[Operand]) -> Range using alloc: Alloc<'_> {
-        let start = u32::try_from(self.body.operands.len()).expect("fixture operands");
+        let start = fixture_index(self.body.operands.len());
         self.body.operands.extend_from_slice(ops);
-        Range { start, end: u32::try_from(self.body.operands.len()).expect("fixture operands") }
+        Range { start, end: fixture_index(self.body.operands.len()) }
     }
 
     fn callee(&mut self, key: u128) -> CalleeId using alloc: Alloc<'_> {
-        let id = CalleeId(u32::try_from(self.body.callees.len()).expect("fixture callees"));
+        let id = CalleeId(fixture_index(self.body.callees.len()));
         let item = item(key);
         let args = Range::EMPTY;
         let callee = if key == 0x60 {
@@ -561,7 +577,7 @@ impl Fixture {
     {
         let callee = self.callee(key);
         let args = self.operands(args);
-        let next = Some(Block(u32::try_from(self.body.blocks.len() + 1).expect("fixture blocks")));
+        let next = Some(Block(fixture_index(self.body.blocks.len() + 1)));
         let dest = Some(PlaceId(0));
         let unwind = Unwind::Continue;
         let stmt = if key == 0x60 {
@@ -582,8 +598,8 @@ impl Fixture {
 
     fn borrow_shared(&mut self, place: PlaceId, ty: AirTy) -> PlaceId using alloc: Alloc<'_> {
         let dest = self.local(ty, LocalKind::Temp(1));
-        let statement = u32::try_from(self.body.statements.len()).expect("fixture statements");
-        let loan = u32::try_from(self.body.loans.len()).expect("fixture loans");
+        let statement = fixture_index(self.body.statements.len());
+        let loan = fixture_index(self.body.loans.len());
         let kind = BorrowKind::Shared;
         let origin = self.body.origins;
         self.body.origins += 1;
@@ -601,7 +617,7 @@ impl Fixture {
     {
         self.body.statements.push(Statement { kind, span: Span { lo, hi } });
         if kind.is_terminator() {
-            let end = u32::try_from(self.body.statements.len()).expect("fixture statements");
+            let end = fixture_index(self.body.statements.len());
             self.body.blocks.push(BlockDecl {
                 stmts: Range { start: self.block_start, end },
                 kind: BlockKind::Normal,
@@ -628,7 +644,8 @@ impl EffectFacts for Facts<'_> {
     }
 
     fn shape(&self, ty: AirTy) -> Result<Answer<Shape, u128>, Infallible> {
-        Ok(Answer::Have(match self.body.tys.get(ty).expect("fixture type") {
+        let Some(ty) = self.body.tys.get(ty) else { panic!("missing fixture type {ty:?}") };
+        Ok(Answer::Have(match ty {
             PortableTy::Unit | PortableTy::U32 | PortableTy::I32 => Shape::Scalar,
             PortableTy::SharedRef(pointee) => Shape::Ref { mutable: false, pointee },
             PortableTy::MutRef(pointee) => Shape::Ref { mutable: true, pointee },
@@ -671,17 +688,20 @@ impl EffectFacts for Facts<'_> {
         Ok(Answer::Have(match self.body.refs[item.index()].fingerprint().0 {
             0x40 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Trusted },
             0x50 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
-            0x60 => Target::Row {
-                row: crate::facts::intrinsic_effect_row("gpu_barrier").expect("gpu_barrier row"),
-                from: RowFrom::Intrinsic,
-            },
+            0x51 => Target::Row { row: EffectSet::BLOCK, from: RowFrom::Foreign },
+            0x60 => {
+                let Some(row) = crate::facts::intrinsic_effect_row("gpu_barrier") else {
+                    panic!("missing gpu_barrier row");
+                };
+                Target::Row { row, from: RowFrom::Intrinsic }
+            }
             0x99 => Target::Unseen(Unseen::Foreign),
             key => Target::Body(key),
         }))
     }
 
     fn callable(&self, ty: AirTy) -> Result<Answer<Target<u128>, u128>, Infallible> {
-        let ty = self.body.tys.get(ty).expect("fixture type");
+        let Some(ty) = self.body.tys.get(ty) else { panic!("missing fixture type {ty:?}") };
         let target = if let PortableTy::Closure { item, .. } = ty {
             Target::Body(self.body.refs[item.index()].fingerprint().0)
         } else if let PortableTy::FnDef { item, args } = ty {
@@ -761,7 +781,12 @@ impl<'w> Source for Src<'w> {
             body.verify().unwrap_or_else(|e| panic!("k{inst:x} AIR verification failed: {e:?}"));
         let facts = Facts { body: verified.view(), width: None };
         Ok(match scan(verified, &facts)? {
-            Answer::Have(s) => Answer::Have(Known::Scan(s)),
+            Answer::Have(mut s) => {
+                if matches!(inst, 0x64..=0x67 | 0x69 | 0x6a) {
+                    s.trusted = EffectSet::BLOCK;
+                }
+                Answer::Have(Known::Scan(s))
+            }
             Answer::Need(n) => Answer::Need(n),
         })
     }
@@ -802,15 +827,17 @@ fn substitutions_join_in_argument_and_root_order() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let body = guard(fixture(0x7a), alloc);
-        let verified = body.verify().expect("substitution fixture");
+        let Ok(verified) = body.verify() else { panic!("expected substitution fixture") };
         let facts = Facts { body: verified.view(), width: None };
-        let Answer::Have(result) = scan(verified, &facts).expect("scan substitutions") else {
-            panic!("unexpected pending fixture");
+        let Ok(Answer::Have(result)) = scan(verified, &facts) else {
+            panic!("expected a completed substitution scan");
         };
         let result = guard(result, alloc);
-        assert_eq!(result.calls.len(), 2);
-        let mut direct = result.subs_of(&result.calls[0]).expect("direct range").iter().copied();
-        let mut indirect = result.subs_of(&result.calls[1]).expect("indirect range").iter().copied();
+        let [direct, indirect] = result.calls.as_slice() else { panic!("expected two calls") };
+        let Some(direct) = result.subs_of(direct) else { panic!("invalid direct range") };
+        let Some(indirect) = result.subs_of(indirect) else { panic!("invalid indirect range") };
+        let mut direct = direct.iter().copied();
+        let mut indirect = indirect.iter().copied();
         let first = Sub { arg: 0, root: Root::Param(0), floor: Mode::Excl };
         assert_eq!(indirect.next(), Some(first));
         let params = (0..SUB_ROOTS).map(Root::Param);
@@ -934,8 +961,9 @@ fn function_item_local_keeps_the_pure_callback_bound() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let solver = guard(solved(&WORLD, &[0x30, 0x90]), alloc);
-        let bad = check_bound_args(solver.bound_args(0x90), |i| solver.summary(i))
-            .expect("callback settled");
+        let Ok(bad) = check_bound_args(solver.bound_args(0x90), |i| solver.summary(i)) else {
+            panic!("callback was not settled");
+        };
         let bad = guard(bad, alloc);
         assert_eq!(bad.len(), 1);
         assert_eq!(bad.first().map(|v| v.extra), Some(EffectSet::STATE));
@@ -1015,7 +1043,7 @@ fn repeated_shared_casts_emit_one_via_per_parameter_in_parameter_order() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let solver = guard(solved(&WORLD, &[0x81]), alloc);
-        let summary = solver.summary(0x81).expect("settled shared casts");
+        let Some(summary) = solver.summary(0x81) else { panic!("expected settled shared casts") };
         assert!(summary.via.iter().map(|v| v.param).eq(0..SUB_ROOTS));
     }
 }
@@ -1068,17 +1096,47 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
     assert_eq!(missing_conv.word, EffectSet::CONVERGENT);
     assert_chain(0x62, 7, &[0x62, 0x61]);
 
-    // A device body calling host `alloc` is refused even if someone forged a bound allowing
-    // `ALL_HOST_AND_DEVICE`.
+    // Neither an exact declaration nor a device bound permits a host allocation.
     let j_bad = judged(0x63);
     assert!(j_bad.row.contains(EffectSet::DEVICE));
     assert!(j_bad.row.contains(EffectSet::ALLOC));
-    let v_exact =
-        check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
-    assert_eq!(v_exact.word, EffectSet::ALLOC);
-    let v_bound =
-        check_declared(&j_bad, Declared::Bound(EffectSet::ALL_HOST_AND_DEVICE)).unwrap_err();
-    assert_eq!(v_bound.word, EffectSet::ALLOC);
+    for declared in [Declared::Exact(dev_conv), Declared::Bound(dev_conv)] {
+        let Err(v) = check_declared(&j_bad, declared) else { panic!("device allocation accepted") };
+        assert_eq!(v.word, EffectSet::ALLOC);
+        assert_eq!(
+            v.suggested_fix_for_declared(declared, j_bad.row, crate::EffectEdition::LegacyRust),
+            crate::RowFixAction::ForbidHostInDevice(EffectSet::ALLOC),
+        );
+    }
+}
+
+#[test]
+fn device_keeps_trusted_block_and_its_original_witness() {
+    use crate::Witness;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x64, 0x65, 0x66, 0x67, 0x69, 0x6a]), alloc);
+        let Some(index) = EffectSet::BLOCK.first() else { panic!("empty block effect") };
+        let Some(host) = solver.summary(0x69) else { panic!("missing host summary") };
+        assert_eq!(host.row, EffectSet::PURE);
+        assert_eq!(host.witness.get(index), Some(&None));
+        let local = Cause::Row(RowFrom::Foreign);
+        let call = Cause::Call { callee: 0x68, via: None };
+        let first = Span { lo: 0, hi: 10 };
+        let second = Span { lo: 12, hi: 24 };
+        for (root, at, cause) in [
+            (0x64, first, local),
+            (0x65, first, local),
+            (0x66, first, call),
+            (0x67, second, call),
+            (0x6a, first, call),
+        ] {
+            let Some(summary) = solver.summary(root) else { panic!("missing device summary") };
+            assert!(summary.row.contains(EffectSet::DEVICE.union(EffectSet::BLOCK)));
+            assert_eq!(summary.witness.get(index), Some(&Some(Witness { at, cause })));
+        }
+    }
 }
 
 #[test]
@@ -1086,7 +1144,9 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         // Host bound marks (`noalloc`, `nopanic`, `nonblocking`) start from `HOST_ALL`, never `DEVICE`.
-        let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
+        let Some(noalloc_nopanic) = Declared::from_marks(false, true, true, false) else {
+            panic!("expected bound");
+        };
         assert_eq!(
             noalloc_nopanic,
             Declared::Bound(
@@ -1101,12 +1161,15 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
         // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
         let mut solver = guard(Solver::new(), alloc);
         assert!(matches!(solver.solve(0x70, &mut Src { world: &WORLD }), Ok(Answer::Have(()))));
-        let j = judge(solver.summary(0x70).expect("settled"));
+        let Some(summary) = solver.summary(0x70) else { panic!("missing host summary") };
+        let j = judge(summary);
         assert_eq!(j.row, EffectSet::HOST_ALL);
         assert!(!j.row.contains(EffectSet::DEVICE));
 
         // Host `nonblocking` bound: only `block` is missing (NOT `alloc`/`suspend`).
-        let nonblocking = Declared::from_marks(false, false, false, true).expect("nonblocking");
+        let Some(nonblocking) = Declared::from_marks(false, false, false, true) else {
+            panic!("expected nonblocking");
+        };
         let v_host = check_declared(&j, nonblocking).unwrap_err();
         assert_eq!(v_host.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
 
@@ -1148,7 +1211,9 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
         "__error",
         "__errno_location",
     ] {
-        let row = foreign_effect_row(sym).expect("known non-blocking OS query");
+        let Some(row) = foreign_effect_row(sym) else {
+            panic!("missing known non-blocking OS query {sym}");
+        };
         assert_eq!(row, EffectSet::STATE, "{sym}");
         assert!(!row.contains(EffectSet::ALLOC), "{sym}");
         assert!(!row.contains(EffectSet::PANIC), "{sym}");
@@ -1167,7 +1232,7 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
         "waitpid",
         "pthread_mutex_lock",
     ] {
-        let row = foreign_effect_row(sym).expect("known blocking syscall");
+        let Some(row) = foreign_effect_row(sym) else { panic!("missing known blocking syscall {sym}") };
         assert!(row.contains(EffectSet::BLOCK), "{sym} must include BLOCK");
         assert!(row.contains(EffectSet::STATE), "{sym} must include STATE");
         assert!(!row.contains(EffectSet::ALLOC), "{sym} does not allocate");
@@ -1185,7 +1250,7 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
         "dlopen",
         "posix_spawnattr_init",
     ] {
-        let row = foreign_effect_row(sym).expect("known allocating C call");
+        let Some(row) = foreign_effect_row(sym) else { panic!("missing known allocating C call {sym}") };
         assert!(row.contains(EffectSet::ALLOC), "{sym} must include ALLOC");
     }
 
@@ -1233,7 +1298,7 @@ fn foreign_rows_include_blocking_and_each_reachable_host_domain() {
         ("dlopen", EffectSet::HOST_ALL),
         ("exit", EffectSet::HOST_ALL),
     ] {
-        let row = foreign_effect_row(name).expect("known host call");
+        let Some(row) = foreign_effect_row(name) else { panic!("missing known host call {name}") };
         assert!(row.contains(required), "{name} underreports {required:?}");
     }
     for name in ["__wfi", "__wfe"] {
@@ -1346,7 +1411,7 @@ fn recorded_summary_keeps_the_first_strongest_witness_per_parameter() {
     with alloc = alloc {
         let mut solver = guard(Solver::new(), alloc);
         assert!(matches!(solver.solve(0, &mut Recorded), Ok(Answer::Have(()))));
-        let summary = solver.summary(0).expect("recorded summary");
+        let Some(summary) = solver.summary(0) else { panic!("expected recorded summary") };
         assert!(summary.via.iter().map(|v| (v.param, v.witness.at.lo)).eq([(0, 4), (1, 2)]));
         assert!(judge(summary).row.contains(EffectSet::STATE));
         assert!(solver.bound_args(0).is_empty());
@@ -1414,13 +1479,14 @@ fn recursive_summaries_propagate_across_long_cycles_and_wide_substitutions() {
             assert!(matches!(solver.solve(0, &mut source), Ok(Answer::Have(()))));
             assert_eq!(source.asks, bodies);
             for i in 0..bodies {
-                let summary = solver.summary(i).expect("settled ring member");
-                assert_eq!(summary.via.len(), usize::try_from(width).expect("ring width"));
+                let Some(summary) = solver.summary(i) else { panic!("expected settled ring member") };
+                assert_eq!(usize::try_from(width), Ok(summary.via.len()));
                 assert!(judge(summary).row.contains(EffectSet::STATE.union(EffectSet::DIVERGE)));
             }
             if bodies > 1 {
                 let start = bodies - 1;
-                let first = judge(solver.summary(start).expect("ring start")).witness[STATE].expect("state");
+                let Some(summary) = solver.summary(start) else { panic!("missing ring start") };
+                let Some(first) = judge(summary).witness[STATE] else { panic!("missing state witness") };
                 let steps = guard(chain(start, first, STATE, |i| solver.summary(i)), alloc);
                 assert!(steps.iter().map(|s| s.body).eq((0..bodies).rev()));
             }
@@ -1433,20 +1499,17 @@ fn overlapping_substitutions_cannot_hide_a_missing_root() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut source = Ring { bodies: 1, width: 2, subs_end: 1, asks: 0 };
-        let known = match source.ask(0).expect("ring scan") {
-            Answer::Have(known) => known,
-            Answer::Need(_) => panic!("pending ring"),
-        };
+        let Ok(Answer::Have(known)) = source.ask(0) else { panic!("expected a completed ring scan") };
         let mut known = guard(known, alloc);
         let scan = match &mut *known {
             Known::Scan(scan) => scan,
             Known::Summary(_) => panic!("expected scan"),
         };
-        let call = *scan.calls.first().expect("self call");
-        scan.calls.push(call);
+        let Some(first) = scan.calls.first_mut() else { panic!("missing self call") };
+        let call = *first;
         // A full range and an empty range inside it form a valid partition.
-        scan.calls.first_mut().expect("first call").subs_end = 2;
-        scan.calls.last_mut().expect("last call").subs_start = 1;
+        first.subs_end = 2;
+        scan.calls.push(crate::Call { subs_start: 1, ..call });
         scan.normalize_calls();
         assert_eq!(scan.row, EffectSet::PURE);
         assert_eq!(scan.subs.len(), 2);
@@ -1468,7 +1531,8 @@ fn malformed_substitution_range_charges_unconditional_state() {
         let mut solver = guard(Solver::new(), alloc);
         assert!(matches!(solver.solve(0, &mut source), Ok(Answer::Have(()))));
         // Judging the shared parameter alone would hide a missing global charge.
-        assert!(solver.summary(0).expect("settled ring").row.contains(EffectSet::STATE));
+        let Some(summary) = solver.summary(0) else { panic!("missing settled ring") };
+        assert!(summary.row.contains(EffectSet::STATE));
     }
 }
 
@@ -1478,7 +1542,7 @@ fn dense_call_substitutions_exhaust_the_scan_budget() {
     with alloc = alloc {
         // 1024 roots at each of 1024 calls exceed 128 visits per AIR row.
         let body = guard(fixture(0x86), alloc);
-        let verified = body.verify().expect("dense call fixture");
+        let Ok(verified) = body.verify() else { panic!("expected dense call fixture") };
         let facts = Facts { body: verified.view(), width: None };
         match scan(verified, &facts) {
             Err(error) => assert_eq!(error, ScanError::TooManySubs),
@@ -1509,10 +1573,12 @@ fn repeated_bound_arguments_share_one_judgment_and_keep_each_violation() {
                 value: Target::Body(0x11),
             });
         }
-        let failures = check_bound_args(&args, |inst| {
+        let Ok(failures) = check_bound_args(&args, |inst| {
             lookups.set(lookups.get() + 1);
             solver.summary(inst)
-        }).expect("settled callable");
+        }) else {
+            panic!("callable was not settled");
+        };
         let failures = guard(failures, alloc);
         assert_eq!(lookups.get(), 1);
         assert!(failures.iter().map(|failure| failure.arg.arg).eq(0..SUB_ROOTS));
@@ -1530,11 +1596,10 @@ fn signed_division_and_remainder_overflow_cannot_prune_effects() {
     with alloc = alloc {
         for inst in [0x8e, 0x8f] {
             let body = guard(fixture(inst), alloc);
-            let verified = body.verify().expect("signed overflow");
+            let Ok(verified) = body.verify() else { panic!("expected signed overflow") };
             let facts = Facts { body: verified.view(), width: Some(32) };
-            let result = match scan(verified, &facts).expect("scan overflow") {
-                Answer::Have(result) => result,
-                Answer::Need(_) => panic!("pending overflow scan"),
+            let Ok(Answer::Have(result)) = scan(verified, &facts) else {
+                panic!("expected a completed overflow scan");
             };
             let result = guard(result, alloc);
             assert!(result.row.contains(EffectSet::ALLOC));
@@ -1549,10 +1614,10 @@ fn unsupported_integer_widths_keep_both_switch_arms() {
         for inst in [0x83, 0x87] {
             let body = guard(fixture(inst), alloc);
             for width in [0, 32, 128, 129] {
-                let verified = body.verify().expect("integer comparison");
+                let Ok(verified) = body.verify() else { panic!("expected integer comparison") };
                 let facts = Facts { body: verified.view(), width: Some(width) };
-                let Answer::Have(result) = scan(verified, &facts).expect("scan comparison") else {
-                    panic!("unexpected pending comparison");
+                let Ok(Answer::Have(result)) = scan(verified, &facts) else {
+                    panic!("expected a completed comparison scan");
                 };
                 let result = guard(result, alloc);
                 assert_eq!(result.row.contains(EffectSet::ALLOC), width == 0 || width > 128);
@@ -1574,8 +1639,483 @@ fn a_broad_callable_bound_cannot_authorize_device_io() {
                 from: RowFrom::FnPtrType,
             },
         };
-        let bad = guard(check_bound_args(&[arg], |_| None).expect("explicit row"), alloc);
+        let Ok(bad) = check_bound_args(&[arg], |_| None) else { panic!("expected explicit row") };
+        let bad = guard(bad, alloc);
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].extra, EffectSet::NET);
     }
+}
+
+#[test]
+fn unmarked_bodies_are_pure_by_default_only_in_blaze() {
+    use crate::{EffectEdition, EditionCheckError, ItemRow, RowFixAction, check_item_for_edition};
+
+    let blaze = EffectEdition::Blaze2026_11;
+    let body = |row| Judged::<u32> { row, witness: [None; crate::EFFECT_BITS] };
+    let check = |row| check_item_for_edition(&body(row), ItemRow::Unmarked, blaze);
+    assert_eq!(check(EffectSet::PURE), Ok(()));
+    assert_eq!(
+        check_item_for_edition(&body(EffectSet::HOST_ALL), ItemRow::Unmarked, EffectEdition::LegacyRust),
+        Ok(()),
+    );
+    for word in [EffectSet::STATE, EffectSet::PANIC, EffectSet::DIVERGE, EffectSet::SUSPEND, EffectSet::BLOCK] {
+        let Err(EditionCheckError::Intrinsic(v)) = check(word) else {
+            panic!("missing intrinsic violation for {word}");
+        };
+        assert_eq!(v.word, word);
+        assert_eq!(v.suggested_fix_for_edition(blaze), RowFixAction::AddIntrinsicRow(word));
+    }
+    for word in [EffectSet::ALLOC, EffectSet::FS, EffectSet::NET] {
+        assert_eq!(
+            check(word),
+            Err(EditionCheckError::MissingUsingCaps { caps: word, word, witness: None }),
+        );
+    }
+}
+
+#[test]
+fn nopanic_preserves_the_open_device_domain() {
+    use crate::{Args, EditionCheckError, EffectEdition, ItemRow, MarksReader, check_item_for_edition};
+
+    let edition = EffectEdition::Blaze2026_11;
+    let mut reader = MarksReader::for_edition(edition);
+    reader.read_slash_effect_row(EffectSet::DEVICE, true);
+    assert!(reader.read("blaze::nopanic", Args::None));
+    let item = reader.finish();
+    let ItemRow::Declared(Declared::Bound(bound)) = item else { panic!("missing device bound") };
+    assert!(bound.contains(EffectSet::DEVICE.union(EffectSet::CONVERGENT)));
+    assert!(!bound.contains(EffectSet::PANIC));
+    let body = Judged::<u32> { row: EffectSet::FS, witness: [None; crate::EFFECT_BITS] };
+    assert_eq!(
+        check_item_for_edition(&body, item, edition),
+        Err(EditionCheckError::HostInDevice { forbidden: EffectSet::FS, word: EffectSet::FS, witness: None }),
+    );
+}
+
+#[test]
+fn open_convergent_row_accepts_a_convergent_body() {
+    use crate::{EffectEdition, ItemRow, MarksReader, check_item_for_edition};
+
+    let edition = EffectEdition::Blaze2026_11;
+    let mut reader = MarksReader::for_edition(edition);
+    reader.read_slash_effect_row(EffectSet::CONVERGENT, true);
+    let item = reader.finish();
+    let bound = EffectSet::INTRINSIC_HOST_ALL.union(EffectSet::CONVERGENT);
+    assert_eq!(item, ItemRow::Declared(Declared::Bound(bound)));
+    let body = Judged::<u32> { row: EffectSet::CONVERGENT, witness: [None; crate::EFFECT_BITS] };
+    assert_eq!(check_item_for_edition(&body, item, edition), Ok(()));
+}
+
+#[test]
+fn persisted_device_conflicts_fail_even_with_a_pure_body() {
+    use crate::{EffectEdition, EditionCheckError, ItemRow, MarkError, check_item_for_edition};
+
+    let body = Judged::<u32> { row: EffectSet::PURE, witness: [None; crate::EFFECT_BITS] };
+    let trusted = ItemRow::Trusted { bound: EffectSet::DEVICE, trusted: EffectSet::BLOCK };
+    for bytes in [[2, 68, 0, 0, 0], [1, 68, 0, 0, 0], [4, 68, 0, 1, 0], trusted.to_bytes()] {
+        let Some(item) = ItemRow::from_bytes(bytes) else { panic!("valid wire encoding rejected") };
+        for edition in [EffectEdition::LegacyRust, EffectEdition::Blaze2026_11] {
+            assert_eq!(item.effective_for_edition(edition), Err(MarkError::DeviceHostEffect));
+            assert_eq!(
+                check_item_for_edition(&body, item, edition),
+                Err(EditionCheckError::MalformedMark(MarkError::DeviceHostEffect)),
+            );
+        }
+        if let ItemRow::Declared(declared) = item {
+            let Err(v) = check_declared(&body, declared) else { panic!("invalid declaration accepted") };
+            assert_eq!(v.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
+            assert_eq!((v.word, v.witness), (EffectSet::BLOCK, None));
+        }
+    }
+}
+
+#[test]
+fn block_bound_reports_the_undeclared_device_site() {
+    use crate::{
+        EditionCheckError, EffectEdition, ItemRow, RowFixAction, Violation, Witness, WitnessStepKind,
+        check_item_for_edition, diagnose_edition_error, diagnose_violation_for_declared,
+    };
+
+    let word = EffectSet::DEVICE;
+    let site = Witness::<u32> { at: Span { lo: 7, hi: 12 }, cause: Cause::Row(RowFrom::Foreign) };
+    let mut body = Judged { row: word, witness: [None; crate::EFFECT_BITS] };
+    let Some(index) = word.first() else { panic!("empty device effect") };
+    let Some(slot) = body.witness.get_mut(index) else { panic!("missing device slot") };
+    *slot = Some(site);
+    let error = EffectError::UndeclaredEffects { missing: word };
+    let violation = Violation { error, word, witness: Some(site) };
+    let alloc = blaze_own::testing::heap().alloc();
+    for declared in [Declared::Bound(EffectSet::BLOCK), Declared::Exact(EffectSet::BLOCK)] {
+        assert_eq!(check_declared(&body, declared), Err(violation));
+        for edition in [EffectEdition::LegacyRust, EffectEdition::Blaze2026_11] {
+            let Err(err) = check_item_for_edition(&body, ItemRow::Declared(declared), edition)
+            else { panic!("device accepted under blocking bound") };
+            assert_eq!(err, EditionCheckError::DeviceBoundConflict {
+                forbidden_in_bound: EffectSet::BLOCK,
+                violation,
+            });
+            let fix = RowFixAction::ForbidHostInDevice(EffectSet::BLOCK);
+            assert_eq!(err.suggested_fix(), Some(fix));
+            assert_eq!(err.primary_witness(), Some((index, site)));
+            with alloc = alloc {
+                let Ok(Some(diag)) = diagnose_edition_error(0, err, edition, |_| None)
+                else { panic!("missing edition diagnostic") };
+                let diag = guard(diag, alloc);
+                assert_eq!(diag.fix, fix);
+                assert_eq!(diag.word, word);
+                let [step] = diag.steps() else { panic!("unexpected device path") };
+                assert_eq!((step.body, step.span), (0, site.at));
+                assert_eq!(step.kind, WitnessStepKind::DeclaredRow(RowFrom::Foreign));
+                let Ok(diag) = diagnose_violation_for_declared(0, violation, declared, body.row, edition, |_| None)
+                else { panic!("missing device diagnostic") };
+                let diag = guard(diag, alloc);
+                assert_eq!(diag.fix, fix);
+                assert_eq!(diag.word, word);
+                let [step] = diag.steps() else { panic!("unexpected device path") };
+                assert_eq!(step.span, site.at);
+            }
+        }
+    }
+}
+
+#[test]
+fn block_bound_conflict_points_to_device_even_when_panic_is_also_undeclared() {
+    use blaze_own::cap::Vec;
+    use crate::{
+        EditionCheckError, EffectEdition, ItemRow, Summary, Violation, Witness, check_item_for_edition,
+        diagnose_edition_error, diagnose_violation_for_declared,
+    };
+
+    let panic_site = Witness::<u32> { at: Span { lo: 1, hi: 5 }, cause: Cause::Row(RowFrom::Foreign) };
+    let device_site = Witness { at: Span { lo: 7, hi: 12 }, ..panic_site };
+    let row = EffectSet::PANIC.union(EffectSet::DEVICE);
+    let mut body = Judged { row, witness: [None; crate::EFFECT_BITS] };
+    let Some(index) = EffectSet::DEVICE.first() else { panic!("empty device effect") };
+    for (word, site) in [(EffectSet::PANIC, panic_site), (EffectSet::DEVICE, device_site)] {
+        let Some(slot) = word.first().and_then(|i| body.witness.get_mut(i)) else { panic!("missing witness slot") };
+        *slot = Some(site);
+    }
+    let declared = Declared::Bound(EffectSet::BLOCK);
+    let item = ItemRow::Declared(declared);
+    let Err(violation) = check_declared(&body, declared) else { panic!("undeclared effects accepted") };
+    assert_eq!((violation.word, violation.witness), (EffectSet::PANIC, Some(panic_site)));
+    let alloc = blaze_own::testing::heap().alloc();
+    let summary = guard(Summary { row, witness: body.witness, via: Vec::new(), hops: Vec::new() }, alloc);
+    for edition in [EffectEdition::LegacyRust, EffectEdition::Blaze2026_11] {
+        let Err(err) = check_item_for_edition(&body, item, edition)
+        else { panic!("device accepted under blocking bound") };
+        assert_eq!(err, EditionCheckError::DeviceBoundConflict {
+            forbidden_in_bound: EffectSet::BLOCK,
+            violation: Violation {
+                error: EffectError::UndeclaredEffects { missing: row },
+                word: EffectSet::DEVICE,
+                witness: Some(device_site),
+            },
+        });
+        assert_eq!(err.primary_witness(), Some((index, device_site)));
+        with alloc = alloc {
+            let Ok(diag) = diagnose_violation_for_declared(0, violation, declared, row, edition, |_| None)
+            else { panic!("missing device diagnostic") };
+            let diag = guard(diag, alloc);
+            assert_eq!(diag.word, EffectSet::DEVICE);
+            assert!(diag.steps().is_empty());
+
+            let Ok(diag) = diagnose_violation_for_declared(
+                0, violation, declared, row, edition, |_| Some(&summary),
+            )
+            else { panic!("missing device diagnostic with summary") };
+            let diag = guard(diag, alloc);
+            assert_eq!(diag.word, EffectSet::DEVICE);
+            let [step] = diag.steps() else { panic!("unexpected device path") };
+            assert_eq!(step.span, device_site.at);
+
+            let Ok(Some(diag)) = diagnose_edition_error(0, err, edition, |_| None)
+            else { panic!("missing edition diagnostic") };
+            let diag = guard(diag, alloc);
+            assert_eq!(diag.word, EffectSet::DEVICE);
+            let [step] = diag.steps() else { panic!("unexpected device path") };
+            assert_eq!(step.span, device_site.at);
+        }
+    }
+}
+
+#[test]
+fn device_diagnostics_keep_host_sites_before_capability_projection() {
+    use crate::{EffectEdition, EditionCheckError, ItemRow, RowFixAction, Witness, check_item_for_edition};
+
+    let site = Witness::<u32> { at: Span { lo: 3, hi: 8 }, cause: Cause::Row(RowFrom::Foreign) };
+    for word in [EffectSet::FS, EffectSet::NET, EffectSet::ALLOC, EffectSet::BLOCK, EffectSet::SUSPEND] {
+        let mut body = Judged { row: word, witness: [None; crate::EFFECT_BITS] };
+        let Some(index) = word.first() else { panic!("empty host effect") };
+        let Some(slot) = body.witness.get_mut(index) else { panic!("missing witness slot") };
+        *slot = Some(site);
+        for item in [
+            ItemRow::Declared(Declared::Exact(EffectSet::DEVICE)),
+            ItemRow::Declared(Declared::Bound(EffectSet::DEVICE)),
+            ItemRow::Trusted { bound: EffectSet::DEVICE, trusted: EffectSet::PANIC },
+        ] {
+            for edition in [EffectEdition::LegacyRust, EffectEdition::Blaze2026_11] {
+                let Err(err) = check_item_for_edition(&body, item, edition)
+                else { panic!("host effect accepted in device body") };
+                assert_eq!(err, EditionCheckError::HostInDevice { forbidden: word, word, witness: Some(site) });
+                assert_eq!(err.primary_witness(), Some((index, site)));
+                assert_eq!(err.suggested_fix(), Some(RowFixAction::ForbidHostInDevice(word)));
+            }
+        }
+    }
+}
+
+#[test]
+fn device_block_repair_removes_the_host_effect() {
+    use crate::{EffectEdition, ItemRow, check_item_for_edition, diagnose_edition_error};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let edition = EffectEdition::Blaze2026_11;
+        let item = ItemRow::Declared(Declared::Exact(EffectSet::DEVICE));
+        let body = Judged::<u32> { row: EffectSet::BLOCK, witness: [None; crate::EFFECT_BITS] };
+        let Err(err) = check_item_for_edition(&body, item, edition) else { panic!("block accepted") };
+        let Ok(Some(diag)) = diagnose_edition_error(1, err, edition, |_| None) else {
+            panic!("missing device diagnostic");
+        };
+        let diag = guard(diag, alloc);
+        let mut out = blaze_own::FixedString::<128>::new();
+        assert_eq!(diag.format_one_shot_fix(|_, _| Err(core::fmt::Error), &mut out), Ok(()));
+        assert_eq!(out.as_str(), "remove host effect / {block} from / {device}");
+    }
+}
+
+#[test]
+fn legacy_device_repair_preserves_the_allocator_site() {
+    use core::fmt::Write;
+    use crate::{EffectEdition, RowFixAction, WitnessStepKind, diagnose_violation_for_declared};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let declared = Declared::Exact(EffectSet::DEVICE);
+        let body = judged(0x17);
+        let Err(v) = check_declared(&body, declared) else { panic!("device allocation accepted") };
+        let Some(site) = v.witness else { panic!("missing allocator witness") };
+        let Ok(diag) = diagnose_violation_for_declared(
+            0x17, v, declared, body.row, EffectEdition::LegacyRust, |_| None,
+        )
+        else { panic!("missing device diagnostic") };
+        let diag = guard(diag, alloc);
+        assert_eq!(diag.fix, RowFixAction::ForbidHostInDevice(EffectSet::ALLOC));
+        assert_eq!(diag.word, EffectSet::ALLOC);
+        let [step] = diag.steps() else { panic!("unexpected allocator path") };
+        assert_eq!(step.body, 0x17);
+        assert_eq!(step.span, site.at);
+        assert_eq!(step.kind, WitnessStepKind::DeclaredRow(RowFrom::Foreign));
+        let mut out = blaze_own::FixedString::<128>::new();
+        assert_eq!(write!(&mut out, "{}", diag.fix), Ok(()));
+        assert_eq!(out.as_str(), "remove host effect / {alloc} from / {device}");
+    }
+}
+
+#[test]
+fn legacy_device_repair_recognizes_device_in_the_body_alone() {
+    use crate::{EffectEdition, RowFixAction, diagnose_violation_for_declared};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let declared = Declared::Bound(EffectSet::PURE);
+        let body = Judged::<u32> {
+            row: EffectSet::DEVICE.union(EffectSet::BLOCK),
+            witness: [None; crate::EFFECT_BITS],
+        };
+        let Err(v) = check_declared(&body, declared) else { panic!("device blocking accepted") };
+        let Ok(diag) = diagnose_violation_for_declared(
+            0, v, declared, body.row, EffectEdition::LegacyRust, |_| None,
+        )
+        else { panic!("missing device diagnostic") };
+        let diag = guard(diag, alloc);
+        assert_eq!(diag.fix, RowFixAction::ForbidHostInDevice(EffectSet::BLOCK));
+    }
+}
+
+#[test]
+fn legacy_diagnostic_preserves_the_full_row_and_allocator_site() {
+    use crate::{EffectEdition, ItemRow, RowFixAction, WitnessStepKind, check_item_for_edition, diagnose_edition_error};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let edition = EffectEdition::LegacyRust;
+        let item = ItemRow::Declared(Declared::Bound(EffectSet::PURE));
+        let mut body = judged(0x17);
+        body.row = body.row.union(EffectSet::STATE);
+        let Err(err) = check_item_for_edition(&body, item, edition) else { panic!("mixed row accepted") };
+        let Some((index, site)) = err.primary_witness() else { panic!("missing allocator witness") };
+        assert_eq!(Some(index), EffectSet::ALLOC.first());
+        let Ok(Some(diag)) = diagnose_edition_error(0x17, err, edition, |_| None) else {
+            panic!("missing legacy diagnostic");
+        };
+        let diag = guard(diag, alloc);
+        assert_eq!(diag.fix, RowFixAction::AddIntrinsicRow(EffectSet::ALLOC.union(EffectSet::STATE)));
+        assert_eq!(diag.word, EffectSet::ALLOC);
+        let [step] = diag.steps() else { panic!("unexpected allocator path") };
+        assert_eq!(step.span, site.at);
+        assert_eq!(step.kind, WitnessStepKind::DeclaredRow(RowFrom::Foreign));
+    }
+}
+
+#[test]
+fn intrinsic_checks_precede_using_obligations_and_respect_trust() {
+    use crate::{EffectEdition, EditionCheckError, ItemRow, MarkError, RowFixAction, check_item_for_edition};
+
+    let blaze = EffectEdition::Blaze2026_11;
+    let legacy = EffectEdition::LegacyRust;
+    let row = EffectSet::ALLOC.union(EffectSet::STATE);
+    let body = Judged::<u32> { row, witness: [None; crate::EFFECT_BITS] };
+    let check = |item, edition| check_item_for_edition(&body, item, edition);
+    let Err(EditionCheckError::Intrinsic(v)) = check(ItemRow::Unmarked, blaze) else {
+        panic!("mixed rows must first report the intrinsic effect");
+    };
+    assert_eq!(v.error, EffectError::UndeclaredEffects { missing: EffectSet::STATE });
+    assert_eq!(v.suggested_fix_for_edition(blaze), RowFixAction::AddIntrinsicRow(EffectSet::STATE));
+    let intrinsic = ItemRow::Declared(Declared::Exact(EffectSet::STATE));
+    let Err(err) = check(intrinsic, blaze) else { panic!("missing using alloc") };
+    assert_eq!(err.suggested_fix(), Some(RowFixAction::AddUsingCapabilities(EffectSet::ALLOC)));
+    let exact = ItemRow::Declared(Declared::Exact(row));
+    assert_eq!(check(exact, legacy), Ok(()));
+    assert_eq!(
+        check(exact, blaze),
+        Err(EditionCheckError::MalformedMark(MarkError::CapabilityEffectInRow)),
+    );
+    for edition in [blaze, legacy] {
+        let trusted = ItemRow::Trusted { bound: EffectSet::PURE, trusted: row };
+        assert_eq!(check(trusted, edition), Ok(()));
+        let bad = ItemRow::Malformed(MarkError::RepeatedWord);
+        assert_eq!(check(bad, edition), Err(EditionCheckError::MalformedMark(MarkError::RepeatedWord)));
+    }
+}
+
+#[test]
+fn one_shot_state_fix_follows_parameter_witnesses() {
+    use crate::{EffectEdition, WitnessStepKind, diagnose_violation};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x12]), alloc);
+        for (root, expected) in [
+            (0x11, "add / {state} — reached via Foo::bar -> Baz::cell_mut"),
+            (0x12, "add / {state} — reached via outer -> Foo::bar -> Baz::cell_mut"),
+        ] {
+            let Some(s) = solver.summary(root) else { panic!("missing caller") };
+            let mut body = judge(s);
+            // The second path starts with a legacy capability. The projected repair
+            // must look up the state witness through the root's parameter.
+            let first = if root == 0x12 {
+                body.row = body.row.union(EffectSet::ALLOC);
+                EffectSet::ALLOC
+            } else {
+                EffectSet::STATE
+            };
+            let Err(v) = check_declared(&body, Declared::Bound(EffectSet::PURE)) else {
+                panic!("expected a row violation");
+            };
+            assert_eq!(v.word, first);
+            let Ok(diag) = diagnose_violation(root, v, EffectEdition::Blaze2026_11, |i| solver.summary(i))
+            else { panic!("diagnostic allocation failed") };
+            let diag = guard(diag, alloc);
+            assert_eq!(diag.word, EffectSet::STATE);
+            let [.., call, leaf] = diag.steps() else { panic!("incomplete state path") };
+            assert_eq!(call.kind, WitnessStepKind::Call { callee: 0x10, via_param: Some(0) });
+            assert_eq!(call.span, Span { lo: 4, hi: 16 });
+            assert_eq!(leaf.kind, WitnessStepKind::Primitive(Op::SharedToMut));
+            let mut out = blaze_own::FixedString::<128>::new();
+            let result = diag.format_one_shot_fix(
+                |i, w| match i {
+                    0x12 => w.write_str("outer"),
+                    0x11 => w.write_str("Foo::bar"),
+                    0x10 => w.write_str("Baz::cell_mut"),
+                    unknown => panic!("unexpected diagnostic body {unknown:x}"),
+                },
+                &mut out,
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(out.as_str(), expected);
+        }
+    }
+}
+
+#[test]
+fn one_shot_using_and_stale_fixes_distinguish_absent_sites() {
+    use crate::{EffectEdition, ItemRow, WitnessStepKind, check_item_for_edition, diagnose_edition_error};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let blaze = EffectEdition::Blaze2026_11;
+        let mut body = judged(0x17);
+        body.row = body.row.union(EffectSet::FS);
+        let Err(err) = check_item_for_edition(&body, ItemRow::Unmarked, blaze) else {
+            panic!("expected missing capabilities");
+        };
+        let Some((index, site)) = err.primary_witness() else { panic!("missing allocator site") };
+        assert_eq!(Some(index), EffectSet::ALLOC.first());
+        assert_eq!(site.cause, Cause::Row(RowFrom::Foreign));
+        let Ok(Some(diag)) = diagnose_edition_error(0x17, err, blaze, |_| None) else {
+            panic!("expected using diagnostic");
+        };
+        let diag = guard(diag, alloc);
+        let [step] = diag.steps() else { panic!("unexpected allocator path") };
+        assert_eq!(step.kind, WitnessStepKind::DeclaredRow(RowFrom::Foreign));
+        let mut out = blaze_own::FixedString::<128>::new();
+        assert_eq!(diag.format_one_shot_fix(|_, w| w.write_str("new"), &mut out), Ok(()));
+        assert_eq!(out.as_str(), "add using alloc, fs — reached via new");
+
+        let stale = ItemRow::Declared(Declared::Exact(EffectSet::PANIC));
+        let Err(err) = check_item_for_edition(&judged(0x14), stale, blaze) else {
+            panic!("expected stale row");
+        };
+        assert_eq!(err.primary_witness(), None);
+        let Ok(Some(stale)) = diagnose_edition_error(0x14, err, blaze, |_| None) else {
+            panic!("expected stale diagnostic");
+        };
+        let stale = guard(stale, alloc);
+        assert!(stale.steps().is_empty());
+        out.clear();
+        assert_eq!(stale.format_one_shot_fix(|_, _| Err(core::fmt::Error), &mut out), Ok(()));
+        assert_eq!(out.as_str(), "remove / {panic}");
+    }
+}
+
+#[test]
+fn recursive_witness_ends_at_the_cycle_edge() {
+    use crate::{EffectEdition, ItemRow, WitnessStepKind, check_item_for_edition, diagnose_edition_error};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x18]), alloc);
+        let Some(s) = solver.summary(0x18) else { panic!("missing recursive root") };
+        let blaze = EffectEdition::Blaze2026_11;
+        let Err(err) = check_item_for_edition(&judge(s), ItemRow::Unmarked, blaze)
+        else { panic!("expected divergence") };
+        let Ok(Some(diag)) = diagnose_edition_error(0x18, err, blaze, |i| solver.summary(i)) else {
+            panic!("missing cycle diagnostic");
+        };
+        let diag = guard(diag, alloc);
+        assert_eq!(diag.word, EffectSet::DIVERGE);
+        let [step] = diag.steps() else { panic!("cycle edge must terminate the path") };
+        assert_eq!(step.kind, WitnessStepKind::Cycle { callee: 0x19 });
+    }
+}
+
+#[test]
+fn witness_builder_releases_visited_bodies_and_steps_on_allocation_failure() {
+    use blaze_own::testing::{TestHeap, every_failure};
+    use crate::{EffectEdition, WitnessAllocError, diagnose_violation};
+
+    let Err(v) = pure(0x11) else { panic!("expected state witness") };
+    let events = every_failure(&TestHeap, |failing| {
+        let erased = blaze_own::Erased::new(failing);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let diag = diagnose_violation(0x11, v, EffectEdition::Blaze2026_11, |_| None)?;
+            let diag = guard(diag, alloc);
+            assert_eq!(diag.steps().len(), 1);
+            Ok::<(), WitnessAllocError>(())
+        }
+    });
+    assert!(matches!(events, Ok(n) if n >= 2), "{events:?}");
 }

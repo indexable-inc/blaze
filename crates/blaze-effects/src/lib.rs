@@ -12,8 +12,8 @@
 //! - [`check`]: a summary judged at its root (its parameters' types decide whether memory
 //!   reached through them is held exclusively), against a declared row or a bound, and a
 //!   closure argument against the row its parameter demands; each refusal with its chain.
-//! - [`marks`]: an item's `blaze::` effect attributes read to the row its head keeps
-//!   ([`marks::ItemRow`], two bytes of the head record), a wrong form an error, never unmarked.
+//! - [`marks`]: signature rows and effect attributes form an [`marks::ItemRow`] encoded in five bytes.
+//!   The edition determines what an unmarked item promises. Malformed marks remain errors.
 //!
 //! `state` is decided by one primitive, not by type names: a pointer made mutable from a shared
 //! one (`*const T as *mut T`, a transmute to `&mut`), which is the only way any `Cell`,
@@ -52,13 +52,16 @@ mod tests;
 
 pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
 pub use check::{
-    ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
+    ArgViolation, Declared, EditionCheckError, Judged, RowFixAction, Step, StructuredStep, Violation,
+    WitnessAllocError, WitnessDiagnostic, WitnessStepKind, build_witness_diagnostic, chain,
+    check_bound_args, check_declared, check_item_for_edition, diagnose_edition_error,
+    diagnose_violation, diagnose_violation_for_declared, judge,
 };
 pub use facts::{
     Answer, DropStyle, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen,
     core_arch_intrinsic_effect_row, foreign_effect_row, intrinsic_effect_row,
 };
-pub use marks::{Args, ItemRow, MarkError, MarksReader};
+pub use marks::{Args, EffectEdition, ItemRow, MarkError, MarksReader};
 #[cfg(feature = "cap")]
 pub use marks::{EffectCapBridge, EffectCapSummary};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};

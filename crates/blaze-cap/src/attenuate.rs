@@ -16,7 +16,7 @@ use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
 use crate::policy::{
-    CapError, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
+    CapError, CapSet, CapabilityPolicy, EnvDenyCause, FixedHost, FixedName, FixedPath, FsAccess,
     FsDenyCause, FsRule, NetDenyCause, NetKind, NetRule, PathError, ProcDenyCause, ResourceLimits,
     SensitivePathKind, push_unique,
 };
@@ -535,8 +535,8 @@ struct CratePolicyEntry<'id> {
 
 /// Per-crate capability isolation table mapping [`CrateId`] -> [`CapabilityPolicy`].
 ///
-/// Every transitive dependency defaults to [`CapabilityPolicy::pure_dependency`] (ZERO
-/// capabilities) unless explicitly granted an attenuated subset of the root crate's policy.
+/// Every transitive dependency defaults to [`CapabilityPolicy::pure_dependency`] (no host
+/// access) unless explicitly granted an attenuated subset of the root crate's policy.
 #[blaze::linear]
 pub struct CrateCapabilityTable<'id> {
     root_crate: CrateId,
@@ -577,7 +577,7 @@ impl<'id> CrateCapabilityTable<'id> {
         }
     }
 
-    /// Registers a dependency crate name with zero capabilities (`pure_dependency()`) so denial
+    /// Registers a dependency crate name with no host access (`pure_dependency()`) so denial
     /// diagnostics name the exact crate (e.g. `serde_json`).
     pub fn register_pure_dependency<A: Allocator>(
         &mut self,
@@ -689,7 +689,7 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CrateCapabili
 
 /// Sans-IO capability broker invoked directly by Blaze's Lean-4 SFI `x23` PAL hostcalls.
 ///
-/// Every `check_*` call evaluates the calling crate's effective policy and either mints an
+/// Each hostcall evaluates the calling crate's effective policy and either mints an
 /// unforgeable Rule-74 [`CapGrant`] token or returns a structured actionable [`CapDenied`].
 #[blaze::linear]
 pub struct CapabilityBroker<'id> {
@@ -727,6 +727,12 @@ impl<'id> CapabilityBroker<'id> {
     #[inline]
     pub fn table_mut(&mut self) -> &mut CrateCapabilityTable<'id> {
         &mut self.table
+    }
+
+    /// Checks declared domains without issuing a hostcall grant or changing counters.
+    pub fn check_using_caps(&self, crate_id: CrateId, required: CapSet) -> Result<(), CapSet> {
+        let (_, policy) = self.table.lookup(crate_id);
+        policy.permits_caps(required)
     }
 
     /// Checks a filesystem hostcall for `crate_id`.

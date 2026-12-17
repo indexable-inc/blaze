@@ -5,11 +5,12 @@
 
 #![blaze::sans_io]
 
-use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::testing::{Counting, FailAt, TestHeap};
 use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, Verdict, broke, check, search};
 use blaze_text::Show;
 
+use crate::{CAP_DOMAIN_BITS, CapSet};
 use crate::attenuate::{
     CapabilityBroker, CrateCapabilityTable, CrateId, DenyReason, write_cap_denied,
 };
@@ -74,6 +75,151 @@ pub(crate) fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id,
     let out = BrandedAlloc::scope(Alloc::of(&erased), f);
     erased.inner().assert_empty();
     out
+}
+
+#[test]
+fn using_domains_have_stable_bits_names_and_spelling() {
+    let names = ["Alloc", "Fs", "Net", "Env", "Proc", "Stdio", "Clock", "Rng"];
+    assert!(CAP_DOMAIN_BITS == names.len());
+    let mut all = CapSet::default();
+    assert!(all.is_empty());
+    for (i, ((name, domain), pascal)) in CapSet::DOMAINS.into_iter().zip(names).enumerate() {
+        assert!(domain.bits() == 1u16 << i);
+        assert!(CapSet::from_name(name) == Some(domain));
+        assert!(CapSet::from_name(pascal) == Some(domain));
+        assert!(all.intersection(domain).is_empty());
+        all = all.union(domain);
+        assert!(all.contains(domain) && domain.is_subset_of(all));
+        assert!(!all.difference(domain).contains(domain));
+    }
+    assert!(all == CapSet::ALL && CapSet::from_bits(u16::MAX) == all);
+    for invalid in ["FS", "Net ", "panic", ""] {
+        assert!(CapSet::from_name(invalid).is_none());
+    }
+    for (caps, expected) in [
+        (CapSet::NONE, "using {}"),
+        (CapSet::NET.union(CapSet::ALLOC).union(CapSet::FS), "using {alloc, fs, net}"),
+        (all, "using {alloc, fs, net, env, proc, stdio, clock, rng}"),
+    ] {
+        let mut rendered = FixedString::<64>::new();
+        caps.show(&mut rendered);
+        assert!(rendered.as_str() == expected);
+    }
+}
+
+#[test]
+fn standalone_using_policy_budgets_do_not_invent_rules() {
+    run_leak_checked(|alloc| {
+        let pure = ResourceLimits::pure_dependency();
+        let dev = ResourceLimits::workspace_dev_default();
+        let rules = CapSet::FS.union(CapSet::NET).union(CapSet::ENV).union(CapSet::PROC);
+        let fds = CapSet::FS.union(CapSet::NET).union(CapSet::PROC).union(CapSet::STDIO);
+        for bits in 0..=CapSet::ALL.bits() {
+            let caps = CapSet::from_bits(bits);
+            let mut policy = LinearGuard::new(CapabilityPolicy::for_caps(caps), |p| p.free(alloc));
+            assert!(!policy.allow_all && policy.enforce_builtin_denies);
+            assert!(policy.limits.max_fuel == pure.max_fuel);
+            let memory = if caps.contains(CapSet::ALLOC) { dev } else { pure };
+            let files = if caps.intersection(fds).is_empty() { pure } else { dev };
+            assert!(policy.limits.max_memory_bytes == memory.max_memory_bytes);
+            assert!(policy.limits.max_open_fds == files.max_open_fds);
+            // Even the pure budget has positive sandbox memory.
+            let granted = caps.difference(rules).union(CapSet::ALLOC);
+            assert!(policy.granted_caps() == granted);
+            assert!(policy.permits_caps(granted).is_ok());
+            assert!(policy.permits_caps(CapSet::ALL) == Err(CapSet::ALL.difference(granted)));
+            policy.limits.max_memory_bytes = 0;
+            assert!(policy.permits_caps(CapSet::ALLOC) == Err(CapSet::ALLOC));
+        }
+    });
+}
+
+#[test]
+fn using_attenuation_filters_rules_and_preserves_denials() {
+    run_leak_checked(|alloc| {
+        let mut parent = LinearGuard::new(CapabilityPolicy::allow_all(), |p| p.free(alloc));
+        assert!(parent.granted_caps() == CapSet::ALL);
+        parent.limits = ResourceLimits { max_memory_bytes: 0, max_fuel: 17, max_open_fds: 2 };
+        ok(parent.allow_fs(ok(FsRule::new(FsAccess::Read, "/app")), alloc));
+        ok(parent.allow_net(
+            NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::any()),
+            alloc,
+        ));
+        ok(parent.allow_env(ok(EnvRule::new("TERM")), alloc));
+        ok(parent.allow_proc(ok(ProcRule::new("git")), alloc));
+        ok(parent.deny_fs(ok(FsRule::new(FsAccess::Read, "/app/private")), alloc));
+        ok(parent.deny_net(
+            NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(80)),
+            alloc,
+        ));
+        ok(parent.deny_env(ok(EnvRule::new("TOKEN")), alloc));
+        ok(parent.deny_proc(ok(ProcRule::new("sh")), alloc));
+        for (_, domain) in CapSet::DOMAINS {
+            let child =
+                LinearGuard::new(ok(parent.attenuate_to_caps(domain, alloc)), |p| p.free(alloc));
+            assert!(!child.allow_all);
+            assert!(child.granted_caps() == domain.difference(CapSet::ALLOC));
+            let limits = CapabilityPolicy::limits_for_caps(domain);
+            assert!(child.limits == limits.attenuate(parent.limits));
+            assert!(child.fs_deny.as_slice() == parent.fs_deny.as_slice());
+            assert!(child.net_deny.as_slice() == parent.net_deny.as_slice());
+            assert!(child.env_deny.as_slice() == parent.env_deny.as_slice());
+            assert!(child.proc_deny.as_slice() == parent.proc_deny.as_slice());
+            let fs = child.evaluate_fs(FsAccess::Read, "/app/data", CapPlant::None);
+            let net = child.evaluate_net(NetKind::Connect, "127.0.0.1", 81, CapPlant::None);
+            assert!(fs.is_ok() == (domain == CapSet::FS));
+            assert!(net.is_ok() == (domain == CapSet::NET));
+            assert!(child.evaluate_env("TERM").is_ok() == (domain == CapSet::ENV));
+            assert!(child.evaluate_proc("git").is_ok() == (domain == CapSet::PROC));
+        }
+        parent.allow_stdio = false;
+        parent.allow_monotonic_clock = false;
+        parent.allow_deterministic_rng = false;
+        let child =
+            LinearGuard::new(ok(parent.attenuate_to_caps(CapSet::ALL, alloc)), |p| p.free(alloc));
+        let rules = CapSet::FS.union(CapSet::NET).union(CapSet::ENV).union(CapSet::PROC);
+        assert!(child.granted_caps() == rules);
+    });
+}
+
+#[test]
+fn empty_attenuation_never_allocates_and_partial_copies_free_on_failure() {
+    let erased = Erased::new(FailAt::never(Counting::new(TestHeap)));
+    let faults = erased.inner();
+    BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
+        let mut parent = LinearGuard::new(
+            ok(CapabilityPolicy::workspace_dev_default("/app", alloc)),
+            |p| p.free(alloc),
+        );
+        ok(parent.deny_proc(ok(ProcRule::new("sh")), alloc));
+        parent.limits.max_fuel = 1;
+        let start = faults.seen();
+        let pure = ok(parent.attenuate_to_caps(CapSet::NONE, alloc));
+        assert!(pure.limits == ResourceLimits::pure_dependency().attenuate(parent.limits));
+        assert!(pure.granted_caps() == CapSet::ALLOC && pure.proc_deny.is_empty());
+        pure.free(alloc);
+        assert!(faults.seen() == start);
+
+        ok(parent.attenuate_to_caps(CapSet::ALL, alloc)).free(alloc);
+        let copies = faults.seen() - start;
+        assert!(copies > 1);
+        for offset in 0..copies {
+            faults.fail_at(faults.seen() + offset);
+            match parent.attenuate_to_caps(CapSet::ALL, alloc) {
+                Err(crate::policy::CapError::Alloc(_)) => {}
+                Err(e) => {
+                    let mut message = FixedString::<128>::new();
+                    e.show(&mut message);
+                    panic!("unexpected error: {}", message.as_str());
+                }
+                Ok(child) => {
+                    child.free(alloc);
+                    panic!("allocation failure ignored");
+                }
+            }
+        }
+    });
+    faults.inner().assert_empty();
 }
 
 #[test]
@@ -312,6 +458,13 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
         );
         ok(overbroad.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
         ok(broker.table_mut().grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
+        let required = CapSet::FS.union(CapSet::ENV);
+        ok(broker.check_using_caps(CrateId::ROOT, required));
+        ok(broker.check_using_caps(helper_id, CapSet::FS));
+        let fs_net = CapSet::FS.union(CapSet::NET);
+        assert!(broker.check_using_caps(helper_id, fs_net) == Err(CapSet::NET));
+        assert!(broker.check_using_caps(serde_id, required) == Err(required));
+        assert!(broker.check_using_caps(unregistered_id, required) == Err(required));
 
         // `main` allowed inside `/work/proj` and `TERM`.
         let grant = ok(broker.check_fs(CrateId::ROOT, FsAccess::Read, "/work/proj/Cargo.toml"));

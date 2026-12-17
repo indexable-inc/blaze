@@ -341,11 +341,17 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
 
     /// Every outgoing edge now points to a settled node or to this component. A mark is
     /// still present exactly for the latter among those targets (Tarjan's root condition).
+    /// A host callee's own `ItemRow::Trusted` settles its summary because it promises `bound` to callers (see `marks.rs`).
+    /// A `DEVICE` body cannot mask `DEVICE_FORBIDDEN` effects from its scan or its callees' settled summaries.
     fn settle(&mut self, members: &[u32]) -> Option<()> using alloc: Alloc<'_> {
         let mut edges = guard(Vec::<Dependency>::new(), alloc);
         for &n in members {
             let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
-            let mask = scan.trusted;
+            let mask = if scan.row.contains(EffectSet::DEVICE) {
+                scan.trusted.difference(EffectSet::DEVICE_FORBIDDEN)
+            } else {
+                scan.trusted
+            };
             let mut witness = scan.witness;
             for (slot, (_, one)) in witness.iter_mut().zip(EffectSet::WORDS.iter()) {
                 if mask.contains(*one) {
@@ -435,8 +441,48 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         let source = self.settled.get(usize_of(callee))?.as_ref()?;
         let words = match sub {
             None => {
-                let mask = if call.allocator { scan.trusted.union(EffectSet::STATE) } else { scan.trusted };
-                source.row.difference(mask)
+                let caller_row = self.settled.get(usize_of(caller))?.as_ref()?.row;
+                let has_device = scan.row.contains(EffectSet::DEVICE)
+                    || source.row.contains(EffectSet::DEVICE)
+                    || caller_row.contains(EffectSet::DEVICE);
+                let mut mask = scan.trusted;
+                if call.allocator {
+                    mask = mask.union(EffectSet::STATE);
+                }
+                if has_device {
+                    mask = mask.difference(EffectSet::DEVICE_FORBIDDEN);
+                }
+                let words = source.row.difference(mask);
+                let hidden = scan.trusted.intersection(EffectSet::DEVICE_FORBIDDEN);
+                if words.contains(EffectSet::DEVICE)
+                    && !caller_row.contains(EffectSet::DEVICE)
+                    && !hidden.is_pure()
+                {
+                    // The first device edge invalidates earlier masking. Restore local
+                    // witnesses first, then revisit calls once, including settled siblings.
+                    // Adding DEVICE below queues the entire change for the caller.
+                    let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+                    let local = scan.row.intersection(hidden);
+                    target.row = target.row.union(local);
+                    let sites = target.witness.iter_mut().zip(scan.witness.iter());
+                    for ((slot, site), (_, one)) in sites.zip(EffectSet::WORDS.iter()) {
+                        if local.contains(*one) {
+                            *slot = *site;
+                        }
+                    }
+                    for sibling in scan.calls.iter() {
+                        let host = self.summary(sibling.target)?.row.intersection(hidden);
+                        if !host.is_pure() {
+                            let witness = Witness {
+                                at: sibling.at,
+                                cause: Cause::Call { callee: sibling.target, via: None },
+                            };
+                            let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+                            let _grew = target.word(host, witness);
+                        }
+                    }
+                }
+                words
             }
             Some(s) => {
                 let Some(&slot) = self.via_slot.get(&(callee, s.arg)) else { return Some(()) };

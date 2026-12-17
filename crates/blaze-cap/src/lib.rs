@@ -55,7 +55,8 @@ pub use os_profile::{
 };
 pub use plant::CapPlant;
 pub use policy::{
-    CapError, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedName, FixedPath, FsAccess, FsRule,
+    CAP_DOMAIN_BITS, CapError, CapSet, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedName,
+    FixedPath, FsAccess, FsRule,
     HostPattern, MAX_HOST_LEN, MAX_NAME_LEN, MAX_PATH_LEN, NetKind, NetRule, PathError, PortRange,
     ProcRule, ResourceLimits, SensitivePathKind, is_builtin_sensitive_path,
     is_cloud_metadata_host, is_loopback_host, is_secret_looking_env, path_matches_prefix,

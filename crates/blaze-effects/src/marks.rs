@@ -17,23 +17,51 @@ use core::alloc::Allocator;
 use core::fmt;
 
 #[cfg(feature = "cap")]
-use blaze_cap::{CapError, CapabilityPolicy, ResourceLimits};
+use blaze_cap::{CapError, CapSet, CapabilityPolicy, ResourceLimits};
 #[cfg(feature = "cap")]
-use blaze_own::BrandedAlloc;
+use blaze_own::{BrandedAlloc, LinearGuard};
 use blaze_ty::effect_ty::EffectSet;
 
 use crate::check::Declared;
+
+/// Interpretation of an item's marks at the declaration and checking boundaries.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EffectEdition {
+    LegacyRust,
+    Blaze2026_11,
+}
+
+impl EffectEdition {
+    pub const fn unmarked_default(self) -> EffectSet {
+        match self {
+            Self::LegacyRust => EffectSet::HOST_ALL,
+            Self::Blaze2026_11 => EffectSet::EDITION_2026_11_DEFAULT,
+        }
+    }
+
+    pub const fn is_pure_by_default(self) -> bool {
+        self.unmarked_default().is_pure()
+    }
+
+    pub const fn forbids_capability_effects(self) -> bool {
+        matches!(self, Self::Blaze2026_11)
+    }
+
+    pub const fn default_declared(self) -> Declared {
+        Declared::Bound(self.unmarked_default())
+    }
+}
 
 /// An effect attribute the reader could not take.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MarkError {
     /// `#[blaze::expect]` or `#[blaze::expect = ..]`: the row is a parenthesized list.
     ExpectNeedsList,
-    /// A word in `expect(..)` or `! {..}` that is none of `panic`, `alloc`, `block`, `diverge`,
+    /// A word in `expect(..)` or `/ {..}` that is none of `panic`, `alloc`, `block`, `diverge`,
     /// `state`, `suspend`, `device`, `convergent`, `fs`, `net` (`pure` is a bound, not a word:
     /// write `pure fn` or `#[blaze::pure]`).
     UnknownWord,
-    /// A word listed twice in one `expect(..)` or `! {..}`.
+    /// A word listed twice in one `expect(..)` or `/ {..}`.
     RepeatedWord,
     /// Two `expect(..)` on one item.
     ExpectTwice,
@@ -43,15 +71,16 @@ pub enum MarkError {
     /// `expect(..)` and a bound on one item: the exact row already says everything the bound
     /// does, or contradicts it.
     ExactWithBound,
-    /// `#[blaze::expect(device, ..)]` also lists a host-only effect (`alloc`, `block`, `suspend`,
-    /// `fs`, `net`).
+    /// A device declaration allows or trusts a host-only effect.
     DeviceHostEffect,
-    /// `pure fn` combined with a non-empty effect row `! {..}` or polymorphic row `! E`.
+    /// `pure fn` combined with a non-empty effect row `/ {..}` or polymorphic row `/ e0`.
     PureWithEffects,
+    /// A capability was written in an intrinsic effect row.
+    CapabilityEffectInRow,
 }
 
 impl MarkError {
-    const ALL: [MarkError; 8] = [
+    const ALL: [MarkError; 9] = [
         MarkError::ExpectNeedsList,
         MarkError::UnknownWord,
         MarkError::RepeatedWord,
@@ -60,9 +89,10 @@ impl MarkError {
         MarkError::ExactWithBound,
         MarkError::DeviceHostEffect,
         MarkError::PureWithEffects,
+        MarkError::CapabilityEffectInRow,
     ];
 
-    /// Its byte in the head record (`1..=8`).
+    /// Its byte in the head record (`1..=9`).
     pub const fn code(self) -> u8 {
         match self {
             MarkError::ExpectNeedsList => 1,
@@ -73,6 +103,7 @@ impl MarkError {
             MarkError::ExactWithBound => 6,
             MarkError::DeviceHostEffect => 7,
             MarkError::PureWithEffects => 8,
+            MarkError::CapabilityEffectInRow => 9,
         }
     }
 
@@ -84,14 +115,15 @@ impl MarkError {
 impl fmt::Display for MarkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            MarkError::ExpectNeedsList => "`#[blaze::expect]` takes a parenthesized list of effect words: `#[blaze::expect(alloc, panic)]`",
-            MarkError::UnknownWord => "`#[blaze::expect(..)]` / `! {..}` names a word that is none of `panic`, `alloc`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`, `fs`, `net`",
-            MarkError::RepeatedWord => "`#[blaze::expect(..)]` / `! {..}` lists one word twice",
-            MarkError::ExpectTwice => "two `#[blaze::expect(..)]` on one item",
+            MarkError::ExpectNeedsList => "`#[blaze::expect]` requires a parenthesized list of effect words",
+            MarkError::UnknownWord => "unknown effect in `/ {..}`. Intrinsic effects are `panic`, `block`, `diverge`, `state`, `suspend`, `device` and `convergent`",
+            MarkError::RepeatedWord => "each word in `/ {..}` may appear only once",
+            MarkError::ExpectTwice => "an item may have only one exact effect row",
             MarkError::MarkWithArgs => "`#[blaze::pure]`, `noalloc`, `nopanic` and `nonblocking` take no arguments other than `(trusted = \"<reason>\")`",
-            MarkError::ExactWithBound => "`#[blaze::expect(..)]` beside `pure`, `noalloc`, `nopanic` or `nonblocking`: the exact row says it all; keep one",
-            MarkError::DeviceHostEffect => "`#[blaze::expect(device, ..)]` forbids host-only effects (`alloc`, `block`, `suspend`, `fs`, `net`)",
-            MarkError::PureWithEffects => "`pure fn` forbids a non-empty or polymorphic effect row `! {..}`",
+            MarkError::ExactWithBound => "keep either the exact effect row or the effect bound",
+            MarkError::DeviceHostEffect => "`/ {device}` forbids host-only effects (`block`, `suspend` and legacy `alloc`, `fs`, `net`)",
+            MarkError::PureWithEffects => "`pure fn` requires the empty effect row `/ {}`",
+            MarkError::CapabilityEffectInRow => "`alloc`, `fs` and `net` are capabilities. Write `using alloc`, `using fs` or `using net` and keep only intrinsic effects in the row, e.g. `/ {diverge, suspend}`",
         })
     }
 }
@@ -99,7 +131,7 @@ impl fmt::Display for MarkError {
 /// What an item declares of its effects, as its head keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ItemRow {
-    /// No effect attribute: the check asks nothing of it.
+    /// No effect attribute. The edition determines the default.
     Unmarked,
     Declared(Declared),
     /// Bound mark(s) where a non-empty subset `trusted` of the forbidden words (`!bound`) carries
@@ -111,6 +143,24 @@ pub enum ItemRow {
 }
 
 impl ItemRow {
+    /// Resolve persisted and freshly read rows identically. Legacy unmarked bodies are unchecked.
+    pub fn effective_for_edition(self, edition: EffectEdition) -> Result<Option<Declared>, MarkError> {
+        let (declared, trusted) = match self {
+            Self::Malformed(error) => return Err(error),
+            Self::Unmarked => return Ok(edition.is_pure_by_default().then_some(edition.default_declared())),
+            Self::Declared(declared) => (declared, EffectSet::PURE),
+            Self::Trusted { bound, trusted } => (Declared::Bound(bound), trusted),
+        };
+        let (Declared::Exact(row) | Declared::Bound(row)) = declared;
+        if !row.union(trusted).device_violations().is_pure() {
+            return Err(MarkError::DeviceHostEffect);
+        }
+        if edition.forbids_capability_effects() && row.has_legacy_capability_bits() {
+            return Err(MarkError::CapabilityEffectInRow);
+        }
+        Ok(Some(declared))
+    }
+
     /// The head record's five bytes `[tag, row_lo, row_hi, trusted_lo, trusted_hi]`:
     /// - `tag == 0`: unmarked (`[0, 0, 0, 0, 0]`)
     /// - `tag == 1`: exact row (`[1, row_lo, row_hi, 0, 0]`)
@@ -183,12 +233,14 @@ pub enum Args<'t> {
 /// The effect attributes and signature effect clauses of one item, read in written order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MarksReader {
+    edition: EffectEdition,
     pure: bool,
     noalloc: bool,
     nopanic: bool,
     nonblocking: bool,
     sig_pure: bool,
     sig_has_effects: bool,
+    sig_open_bound: Option<EffectSet>,
     sig_row: Option<EffectSet>,
     trusted: EffectSet,
     exact: Option<EffectSet>,
@@ -203,13 +255,19 @@ impl Default for MarksReader {
 
 impl MarksReader {
     pub const fn new() -> MarksReader {
+        Self::for_edition(EffectEdition::LegacyRust)
+    }
+
+    pub const fn for_edition(edition: EffectEdition) -> MarksReader {
         MarksReader {
+            edition,
             pure: false,
             noalloc: false,
             nopanic: false,
             nonblocking: false,
             sig_pure: false,
             sig_has_effects: false,
+            sig_open_bound: None,
             sig_row: None,
             trusted: EffectSet::PURE,
             exact: None,
@@ -227,9 +285,17 @@ impl MarksReader {
         }
     }
 
-    /// Records a 2040 `! {Alloc, Fs, Net, Panic}` / `! {}` / `! E` signature effect row
-    /// (`head::EFFECT_ROW`).
+    /// Records a lowered signature row (`head::EFFECT_ROW`).
     pub fn read_sig_effect_row(&mut self, concrete: EffectSet, has_row_var: bool) {
+        self.read_slash_effect_row(concrete, has_row_var);
+    }
+
+    /// Check each clause before intersection or deferral of an open row can hide a capability.
+    pub fn read_slash_effect_row(&mut self, concrete: EffectSet, has_row_var: bool) {
+        if self.edition.forbids_capability_effects() && concrete.has_legacy_capability_bits() {
+            self.fail(MarkError::CapabilityEffectInRow);
+            return;
+        }
         if !concrete.device_violations().is_pure() {
             self.fail(MarkError::DeviceHostEffect);
             return;
@@ -241,7 +307,17 @@ impl MarksReader {
             self.fail(MarkError::PureWithEffects);
             return;
         }
-        if !has_row_var {
+        if has_row_var {
+            let open = if concrete.contains(EffectSet::DEVICE) {
+                EffectSet::INTRINSIC_MASK.difference(EffectSet::DEVICE_FORBIDDEN)
+            } else {
+                EffectSet::INTRINSIC_HOST_ALL.union(concrete)
+            };
+            self.sig_open_bound = Some(match self.sig_open_bound {
+                Some(prev) => prev.intersection(open),
+                None => open,
+            });
+        } else {
             self.sig_row = Some(match self.sig_row {
                 Some(prev) => prev.intersection(concrete),
                 None => concrete,
@@ -249,7 +325,7 @@ impl MarksReader {
         }
     }
 
-    /// Records a named error discovered while decoding a signature effect row (`! {..}`).
+    /// Records a named error discovered while decoding a signature effect row (`/ {..}`).
     pub fn read_sig_error(&mut self, err: MarkError) {
         self.fail(err);
     }
@@ -303,13 +379,26 @@ impl MarksReader {
             return ItemRow::Malformed(e);
         }
         let attr_bound = Declared::from_marks(self.pure, self.noalloc, self.nopanic, self.nonblocking);
+        // Legacy negative marks start from HOST_ALL. Its implicit capabilities were
+        // never written by the user, so project only these generated bounds.
+        let attr_bound = attr_bound.map(|mark| match mark {
+            Declared::Bound(row) if self.edition.forbids_capability_effects() => {
+                Declared::Bound(row.intrinsic_only())
+            }
+            Declared::Bound(_) | Declared::Exact(_) => mark,
+        });
         let sig_bound = if self.sig_pure {
             Some(EffectSet::PURE)
+        } else if let Some(open) = self.sig_open_bound && self.edition == EffectEdition::Blaze2026_11 {
+            Some(self.sig_row.map_or(open, |closed| open.intersection(closed)))
         } else {
             self.sig_row
         };
         let combined_bound = match (attr_bound, sig_bound) {
-            (Some(Declared::Bound(a)), Some(s)) => Some(Declared::Bound(a.intersection(s))),
+            // Negative marks restrict host words only. Keep explicit device and convergent words.
+            (Some(Declared::Bound(a)), Some(s)) => {
+                Some(Declared::Bound(s.difference(EffectSet::HOST_ALL.difference(a))))
+            }
             (Some(b), None) => Some(b),
             (None, Some(s)) => Some(Declared::Bound(s)),
             (Some(Declared::Exact(a)), Some(s)) => Some(Declared::Bound(a.intersection(s))),
@@ -317,9 +406,16 @@ impl MarksReader {
         };
         match (self.exact, combined_bound) {
             (Some(_), Some(_)) => ItemRow::Malformed(MarkError::ExactWithBound),
+            (Some(row), None) if self.edition.forbids_capability_effects() && row.has_legacy_capability_bits() => {
+                ItemRow::Malformed(MarkError::CapabilityEffectInRow)
+            }
             (Some(row), None) => ItemRow::Declared(Declared::Exact(row)),
-            (None, Some(Declared::Bound(b))) if !self.trusted.is_pure() => {
-                ItemRow::Trusted { bound: b, trusted: self.trusted.difference(b) }
+            (None, Some(Declared::Bound(bound))) if !self.trusted.is_pure() => {
+                let trusted = self.trusted.difference(bound);
+                if bound.contains(EffectSet::DEVICE) && !trusted.intersection(EffectSet::DEVICE_FORBIDDEN).is_pure() {
+                    return ItemRow::Malformed(MarkError::DeviceHostEffect);
+                }
+                ItemRow::Trusted { bound, trusted }
             }
             (None, Some(b)) => ItemRow::Declared(b),
             (None, None) => ItemRow::Unmarked,
@@ -363,13 +459,8 @@ impl EffectCapSummary {
     }
 }
 
-/// Bridge between unified compiler [`EffectSet`] rows (`{Alloc, Fs, Net, Panic, Block, Diverge,
-/// State, Suspend}`) and `blaze-cap`'s [`CapabilityPolicy`].
-///
-/// Enforces that an empty effect row (`∅` / `pure fn`) maps directly to
-/// [`CapabilityPolicy::pure_dependency()`] (zero filesystem, zero network, zero stdio/clock/RNG,
-/// `max_open_fds = 0`), while non-empty rows monotonically attenuate a parent policy to only the
-/// capability domains declared in the effect row.
+/// Combine explicit `using` domains with an intrinsic effect budget. Only divergence
+/// changes the fuel ceiling. Legacy row entry points retain their implicit permissions.
 #[cfg(feature = "cap")]
 pub struct EffectCapBridge;
 
@@ -381,118 +472,126 @@ impl EffectCapBridge {
         EffectCapSummary::of(effects)
     }
 
-    /// Computes the quantitative [`ResourceLimits`] associated with an [`EffectSet`] without
-    /// constructing a linear [`CapabilityPolicy`].
-    #[inline]
-    pub const fn limits_for_row(effects: EffectSet) -> ResourceLimits {
-        if effects.is_pure() {
-            return ResourceLimits::pure_dependency();
+    /// Decode legacy rows, including inferred clock and RNG access during attenuation.
+    pub const fn legacy_caps_from_effects(effects: EffectSet) -> CapSet {
+        let s = Self::summary(effects);
+        let mut caps = CapSet::NONE;
+        if s.needs_alloc {
+            caps = caps.union(CapSet::ALLOC);
         }
-        let s = EffectCapSummary::of(effects);
-        let pure_limits = ResourceLimits::pure_dependency();
-        let dev_limits = ResourceLimits::workspace_dev_default();
-        ResourceLimits {
-            max_memory_bytes: if s.needs_alloc {
-                dev_limits.max_memory_bytes
-            } else {
-                pure_limits.max_memory_bytes
-            },
-            max_fuel: if s.may_diverge {
-                dev_limits.max_fuel
-            } else {
-                pure_limits.max_fuel
-            },
-            max_open_fds: if s.needs_fs || s.needs_net {
-                dev_limits.max_open_fds
-            } else {
-                0
-            },
+        if s.needs_fs {
+            caps = caps.union(CapSet::FS);
         }
+        if s.needs_net {
+            caps = caps.union(CapSet::NET);
+        }
+        if s.may_block || s.may_suspend {
+            caps = caps.union(CapSet::CLOCK);
+        }
+        if s.uses_state {
+            caps = caps.union(CapSet::RNG);
+        }
+        caps
     }
 
-    /// Synthesizes a standalone [`CapabilityPolicy`] directly from an [`EffectSet`].
-    ///
-    /// - Empty row (`EffectSet::PURE` / `pure fn`) maps directly to
-    ///   [`CapabilityPolicy::pure_dependency()`].
-    /// - Capability effects (`FS`, `NET`) enable `max_open_fds` and `allow_stdio` while keeping
-    ///   `allow_all = false` and `enforce_builtin_denies = true` (explicit path/host rules must
-    ///   still be supplied or inherited via [`Self::attenuate_policy`]).
-    /// - `ALLOC` raises memory headroom from the pure 64 MiB budget to the dev ceiling;
-    ///   `DIVERGE` raises fuel headroom; `BLOCK | SUSPEND` enables monotonic clock reads.
-    pub const fn policy_for_row<'id>(effects: EffectSet) -> CapabilityPolicy<'id> {
-        let mut policy = CapabilityPolicy::pure_dependency();
-        if effects.is_pure() {
-            return policy;
+    /// Set resource ceilings independently of concrete allow rules.
+    pub const fn limits_for_caps_and_effects(
+        caps: CapSet,
+        intrinsic_effects: EffectSet,
+    ) -> ResourceLimits {
+        let mut limits = CapabilityPolicy::limits_for_caps(caps);
+        if intrinsic_effects.contains(EffectSet::DIVERGE) {
+            limits.max_fuel = ResourceLimits::workspace_dev_default().max_fuel;
         }
-        let s = EffectCapSummary::of(effects);
-        policy.allow_stdio = s.needs_fs || s.needs_net;
-        policy.allow_monotonic_clock = s.may_block || s.may_suspend;
-        policy.limits = Self::limits_for_row(effects);
+        limits
+    }
+
+    /// Synthesize a standalone policy. Path and host rules still require explicit grants.
+    pub const fn policy_for_caps_and_effects<'id>(
+        caps: CapSet,
+        intrinsic_effects: EffectSet,
+    ) -> CapabilityPolicy<'id> {
+        let mut policy = CapabilityPolicy::for_caps(caps);
+        policy.limits = Self::limits_for_caps_and_effects(caps, intrinsic_effects);
         policy
     }
 
-    /// Monotonically attenuates `parent` down to the exact capability domains permitted by
-    /// `effects`:
-    /// - `EffectSet::PURE` (`∅` / `pure fn`) grants no capabilities and caps the parent's
-    ///   limits at the pure budget without allocating.
-    /// - `fs_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::FS)`.
-    /// - `net_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::NET)`.
-    /// - Nonempty rows preserve explicit deny rules. Pure rows deny all access already.
-    /// - Resource limits are component-wise attenuated against `parent.limits`.
+    /// Inherit only requested domains, bounding even divergent code by the parent budget.
+    pub fn attenuate_for_caps_and_effects<'id, A: Allocator>(
+        caps: CapSet,
+        intrinsic_effects: EffectSet,
+        parent: &CapabilityPolicy<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<CapabilityPolicy<'id>, CapError> {
+        let mut out = parent.attenuate_to_caps(caps, alloc)?;
+        out.limits = Self::limits_for_caps_and_effects(caps, intrinsic_effects).attenuate(parent.limits);
+        Ok(out)
+    }
+
+    /// Return all missing `using` domains.
+    pub fn check_policy_permits_caps(
+        caps: CapSet,
+        policy: &CapabilityPolicy<'_>,
+    ) -> Result<(), CapSet> {
+        policy.permits_caps(caps)
+    }
+
+    /// Resource ceilings for a legacy effect row.
+    pub const fn limits_for_row(effects: EffectSet) -> ResourceLimits {
+        Self::limits_for_caps_and_effects(Self::legacy_caps_from_effects(effects), effects)
+    }
+
+    /// Legacy FS and network rows also enabled standard streams.
+    const fn legacy_policy_caps(effects: EffectSet) -> CapSet {
+        let caps = Self::legacy_caps_from_effects(effects);
+        if caps.contains(CapSet::FS) || caps.contains(CapSet::NET) {
+            caps.union(CapSet::STDIO)
+        } else {
+            caps
+        }
+    }
+
+    /// Standalone legacy policies never enabled RNG, even for stateful code.
+    pub const fn policy_for_row<'id>(effects: EffectSet) -> CapabilityPolicy<'id> {
+        let caps = Self::legacy_policy_caps(effects).difference(CapSet::RNG);
+        Self::policy_for_caps_and_effects(caps, effects)
+    }
+
+    /// Attenuate a legacy policy, preserving explicit denies for every nonempty row.
     pub fn attenuate_policy<'id, A: Allocator>(
         effects: EffectSet,
         parent: &CapabilityPolicy<'id>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CapabilityPolicy<'id>, CapError> {
-        let mut out = CapabilityPolicy::pure_dependency();
-        out.limits = Self::limits_for_row(effects).attenuate(parent.limits);
-        if effects.is_pure() {
-            return Ok(out);
+        let caps = Self::legacy_policy_caps(effects);
+        let out = Self::attenuate_for_caps_and_effects(caps, effects, parent, alloc)?;
+        if caps.is_empty() && !effects.is_pure() {
+            let mut guarded = LinearGuard::new(out, |p: CapabilityPolicy<'id>| p.free(alloc));
+            guarded.copy_denies_from(parent, alloc)?;
+            return Ok(LinearGuard::dismiss(guarded));
         }
-        let s = EffectCapSummary::of(effects);
-        out.allow_stdio = parent.allow_stdio && (s.needs_fs || s.needs_net);
-        out.allow_monotonic_clock = parent.allow_monotonic_clock && (s.may_block || s.may_suspend);
-        out.allow_deterministic_rng = parent.allow_deterministic_rng && s.uses_state;
-
-        let copy_res = (|| -> Result<(), CapError> {
-            if s.needs_fs {
-                out.fs_allow.try_extend_from_slice(alloc, parent.fs_allow.as_slice())?;
-            }
-            out.fs_deny.try_extend_from_slice(alloc, parent.fs_deny.as_slice())?;
-            if s.needs_net {
-                out.net_allow.try_extend_from_slice(alloc, parent.net_allow.as_slice())?;
-            }
-            out.net_deny.try_extend_from_slice(alloc, parent.net_deny.as_slice())?;
-            out.env_deny.try_extend_from_slice(alloc, parent.env_deny.as_slice())?;
-            out.proc_deny.try_extend_from_slice(alloc, parent.proc_deny.as_slice())?;
-            Ok(())
-        })();
-        match copy_res {
-            Ok(()) => Ok(out),
-            Err(err) => {
-                out.free(alloc);
-                Err(err)
-            }
-        }
+        Ok(out)
     }
 
-    /// Checks whether `policy` permits every capability-effect domain required by `effects`,
-    /// returning `Err(denied)` naming the exact unsatisfied effect bits (`FS`, `NET`, `ALLOC`).
+    /// Legacy permission checks report only missing allocation, filesystem and network bits.
     pub fn check_policy_permits(
         effects: EffectSet,
         policy: &CapabilityPolicy<'_>,
     ) -> Result<(), EffectSet> {
-        let mut missing = EffectSet::PURE;
-        if effects.contains(EffectSet::FS) && !policy.allow_all && policy.fs_allow.is_empty() {
-            missing = missing.union(EffectSet::FS);
-        }
-        if effects.contains(EffectSet::NET) && !policy.allow_all && policy.net_allow.is_empty() {
-            missing = missing.union(EffectSet::NET);
-        }
-        if effects.contains(EffectSet::ALLOC) && policy.limits.max_memory_bytes == 0 {
-            missing = missing.union(EffectSet::ALLOC);
-        }
-        if missing.is_pure() { Ok(()) } else { Err(missing) }
+        let required = Self::legacy_caps_from_effects(effects.capability_bits());
+        policy.permits_caps(required).map_err(|missing| {
+            let mut denied = EffectSet::PURE;
+            if missing.contains(CapSet::ALLOC) {
+                denied = denied.union(EffectSet::ALLOC);
+            }
+            if missing.contains(CapSet::FS) {
+                denied = denied.union(EffectSet::FS);
+            }
+            if missing.contains(CapSet::NET) {
+                denied = denied.union(EffectSet::NET);
+            }
+            denied
+        })
     }
 }
 
@@ -569,6 +668,140 @@ fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edition_resolves_defaults_and_rechecks_stored_rows() {
+        let legacy = EffectEdition::LegacyRust;
+        let blaze = EffectEdition::Blaze2026_11;
+        assert_eq!(legacy.unmarked_default(), EffectSet::HOST_ALL);
+        assert!(!legacy.is_pure_by_default());
+        assert_eq!(ItemRow::Unmarked.effective_for_edition(legacy), Ok(None));
+        assert!(blaze.is_pure_by_default());
+        assert_eq!(ItemRow::Unmarked.effective_for_edition(blaze), Ok(Some(Declared::Bound(EffectSet::PURE))));
+        let error = MarkError::CapabilityEffectInRow;
+        let malformed = ItemRow::Malformed(error);
+        assert_eq!(malformed.to_bytes(), [3, 9, 0, 0, 0]);
+        assert_eq!(ItemRow::from_bytes(malformed.to_bytes()), Some(malformed));
+        assert_eq!(ItemRow::from_bytes([3, 10, 0, 0, 0]), None);
+        for edition in [legacy, blaze] {
+            assert_eq!(malformed.effective_for_edition(edition), Err(error));
+            let trusted = ItemRow::Trusted { bound: EffectSet::STATE, trusted: EffectSet::FS };
+            assert_eq!(trusted.effective_for_edition(edition), Ok(Some(Declared::Bound(EffectSet::STATE))));
+        }
+        for cap in [EffectSet::ALLOC, EffectSet::FS, EffectSet::NET] {
+            for declared in [Declared::Bound(cap), Declared::Exact(cap)] {
+                let item = ItemRow::Declared(declared);
+                assert_eq!(item.effective_for_edition(blaze), Err(error));
+                assert_eq!(item.effective_for_edition(legacy), Ok(Some(declared)));
+            }
+            let trusted = ItemRow::Trusted { bound: cap, trusted: EffectSet::STATE };
+            assert_eq!(trusted.effective_for_edition(blaze), Err(error));
+            assert_eq!(trusted.effective_for_edition(legacy), Ok(Some(Declared::Bound(cap))));
+        }
+    }
+
+    #[test]
+    fn device_bounds_reject_trusted_host_effects() {
+        for edition in [EffectEdition::LegacyRust, EffectEdition::Blaze2026_11] {
+            let mut reader = MarksReader::for_edition(edition);
+            reader.read_sig_effect_row(EffectSet::DEVICE, false);
+            assert!(reader.read("blaze::nonblocking", Args::Tokens(r#"(trusted = "prechecked")"#)));
+            assert_eq!(reader.finish(), ItemRow::Malformed(MarkError::DeviceHostEffect));
+            for trusted in [EffectSet::BLOCK, EffectSet::ALLOC, EffectSet::SUSPEND, EffectSet::FS, EffectSet::NET] {
+                let item = ItemRow::Trusted { bound: EffectSet::DEVICE, trusted };
+                assert_eq!(item.effective_for_edition(edition), Err(MarkError::DeviceHostEffect));
+            }
+        }
+    }
+
+    #[test]
+    fn open_rows_allow_intrinsic_instantiations_in_their_domain() {
+        use crate::{EditionCheckError, Judged, check_item_for_edition};
+
+        let edition = EffectEdition::Blaze2026_11;
+        let body = |row| Judged::<u32> { row, witness: [None; crate::EFFECT_BITS] };
+        let device = EffectSet::DEVICE.union(EffectSet::CONVERGENT)
+            .union(EffectSet::STATE).union(EffectSet::PANIC).union(EffectSet::DIVERGE);
+        for (base, allowed) in [
+            (EffectSet::PURE, EffectSet::INTRINSIC_HOST_ALL),
+            (EffectSet::STATE, EffectSet::INTRINSIC_HOST_ALL),
+            (EffectSet::DEVICE, device),
+        ] {
+            let mut reader = MarksReader::for_edition(edition);
+            reader.read_sig_effect_row(base, true);
+            let item = reader.finish();
+            assert_eq!(item, ItemRow::Declared(Declared::Bound(allowed)));
+            assert_eq!(item.effective_for_edition(edition), Ok(Some(Declared::Bound(allowed))));
+            assert_eq!(check_item_for_edition(&body(allowed), item, edition), Ok(()));
+            for cap in [EffectSet::ALLOC, EffectSet::FS, EffectSet::NET] {
+                let error = if base.contains(EffectSet::DEVICE) {
+                    EditionCheckError::HostInDevice { forbidden: cap, word: cap, witness: None }
+                } else {
+                    EditionCheckError::MissingUsingCaps { caps: cap, word: cap, witness: None }
+                };
+                assert_eq!(check_item_for_edition(&body(cap), item, edition), Err(error));
+                let mut invalid = MarksReader::for_edition(edition);
+                invalid.read_slash_effect_row(base.union(cap), true);
+                assert_eq!(invalid.finish(), ItemRow::Malformed(MarkError::CapabilityEffectInRow));
+            }
+            let mut legacy = MarksReader::new();
+            legacy.read_sig_effect_row(base, true);
+            assert_eq!(legacy.finish(), ItemRow::Unmarked);
+        }
+    }
+
+    #[test]
+    fn open_host_and_device_rows_intersect_in_either_order() {
+        let shared = EffectSet::PANIC.union(EffectSet::DIVERGE).union(EffectSet::STATE);
+        for (first, second) in [(EffectSet::PURE, EffectSet::DEVICE), (EffectSet::DEVICE, EffectSet::PURE)] {
+            let mut reader = MarksReader::for_edition(EffectEdition::Blaze2026_11);
+            reader.read_sig_effect_row(first, true);
+            reader.read_sig_effect_row(second, true);
+            assert_eq!(reader.finish(), ItemRow::Declared(Declared::Bound(shared)));
+        }
+    }
+
+    #[test]
+    fn open_rows_intersect_with_closed_rows_and_marks() {
+        let mut reader = MarksReader::for_edition(EffectEdition::Blaze2026_11);
+        reader.read_sig_effect_row(EffectSet::DEVICE, true);
+        reader.read_sig_effect_row(EffectSet::PURE, true);
+        reader.read_sig_effect_row(EffectSet::PANIC.union(EffectSet::STATE).union(EffectSet::BLOCK), false);
+        assert!(reader.read("blaze::nopanic", Args::None));
+        assert_eq!(reader.finish(), ItemRow::Declared(Declared::Bound(EffectSet::STATE)));
+    }
+
+    #[test]
+    fn slash_rows_separate_capabilities_before_intersection() {
+        let edition = EffectEdition::Blaze2026_11;
+        let malformed = ItemRow::Malformed(MarkError::CapabilityEffectInRow);
+        for cap in [EffectSet::ALLOC, EffectSet::FS, EffectSet::NET] {
+            for open in [false, true] {
+                let mut reader = MarksReader::for_edition(edition);
+                reader.read_slash_effect_row(EffectSet::PURE, false);
+                reader.read_slash_effect_row(cap, open);
+                assert_eq!(reader.finish(), malformed);
+                let mut sig = MarksReader::for_edition(edition);
+                sig.read_sig_effect_row(cap.union(EffectSet::DEVICE), open);
+                assert_eq!(sig.finish(), malformed);
+            }
+            let mut legacy = MarksReader::new();
+            legacy.read_slash_effect_row(cap, false);
+            assert_eq!(legacy.finish(), ItemRow::Declared(Declared::Bound(cap)));
+        }
+        for row in [EffectSet::PURE, EffectSet::DIVERGE.union(EffectSet::SUSPEND)] {
+            let mut reader = MarksReader::for_edition(edition);
+            reader.read_slash_effect_row(row, false);
+            assert_eq!(reader.finish(), ItemRow::Declared(Declared::Bound(row)));
+        }
+        let mut exact = MarksReader::for_edition(edition);
+        assert!(exact.read("blaze::expect", Args::Tokens("(fs)")));
+        assert_eq!(exact.finish(), malformed);
+        let mut bound = MarksReader::for_edition(edition);
+        assert!(bound.read("blaze::nopanic", Args::None));
+        let allowed = EffectSet::INTRINSIC_HOST_ALL.difference(EffectSet::PANIC);
+        assert_eq!(bound.finish(), ItemRow::Declared(Declared::Bound(allowed)));
+    }
 
     fn row_of(attrs: &[(&str, Args<'_>)]) -> ItemRow {
         let mut r = MarksReader::new();
@@ -787,6 +1020,53 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cap")]
+    #[test]
+    fn explicit_caps_are_independent_of_intrinsic_effects() {
+        let heap = blaze_own::testing::heap();
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
+            let dev = ResourceLimits::workspace_dev_default();
+            let pure = ResourceLimits::pure_dependency();
+            let row = EffectSet::BLOCK.union(EffectSet::STATE).union(EffectSet::SUSPEND);
+            let policy = EffectCapBridge::policy_for_caps_and_effects(CapSet::FS, row);
+            assert!(!policy.allow_stdio && !policy.allow_monotonic_clock && !policy.allow_deterministic_rng);
+            assert_eq!(policy.limits.max_open_fds, dev.max_open_fds);
+            assert_eq!(policy.limits.max_fuel, pure.max_fuel);
+            assert_eq!(policy.limits.max_memory_bytes, pure.max_memory_bytes);
+            let required = CapSet::CLOCK.union(CapSet::FS);
+            assert!(EffectCapBridge::check_policy_permits_caps(required, &policy) == Err(required));
+            policy.free(alloc);
+
+            let caps = CapSet::STDIO.union(CapSet::CLOCK).union(CapSet::ALLOC);
+            let parent = EffectCapBridge::policy_for_caps_and_effects(caps, EffectSet::DIVERGE);
+            assert!(EffectCapBridge::check_policy_permits_caps(caps, &parent).is_ok());
+            assert!(parent.limits == dev);
+            let requested = CapSet::CLOCK.union(CapSet::RNG);
+            let Ok(child) = EffectCapBridge::attenuate_for_caps_and_effects(
+                requested, row, &parent, alloc,
+            ) else {
+                panic!("attenuating explicit clock and RNG");
+            };
+            assert!(child.limits == pure);
+            assert!(child.allow_monotonic_clock && !child.allow_stdio && !child.allow_deterministic_rng);
+            assert!(EffectCapBridge::check_policy_permits_caps(requested, &child) == Err(CapSet::RNG));
+            child.free(alloc);
+            parent.free(alloc);
+
+            let parent = CapabilityPolicy::remote_run_default();
+            let Ok(divergent) = EffectCapBridge::attenuate_for_caps_and_effects(
+                CapSet::NONE, EffectSet::DIVERGE, &parent, alloc,
+            ) else {
+                panic!("attenuating divergent code");
+            };
+            assert_eq!(divergent.limits.max_fuel, parent.limits.max_fuel);
+            assert_eq!(divergent.limits.max_open_fds, 0);
+            assert_eq!(divergent.limits.max_memory_bytes, pure.max_memory_bytes);
+            divergent.free(alloc);
+            parent.free(alloc);
+        });
+    }
+
     /// `EffectCapBridge` maps `∅` / `pure fn` directly to `CapabilityPolicy::pure_dependency()`
     /// and attenuates parent FS/Net/Alloc/Diverge/Block/Suspend policies monotonically.
     #[cfg(feature = "cap")]
@@ -837,7 +1117,17 @@ mod tests {
             assert!(att_pure.net_allow.is_empty());
             att_pure.free(alloc);
 
-            // `! {Fs}` keeps FS allow + denies, strips Net allow.
+            let legacy = EffectCapBridge::policy_for_row(EffectSet::FS.union(EffectSet::STATE));
+            assert!(legacy.allow_stdio && !legacy.allow_deterministic_rng);
+            legacy.free(alloc);
+            let Ok(panic_only) = EffectCapBridge::attenuate_policy(EffectSet::PANIC, &parent, alloc) else {
+                panic!("attenuating panic-only legacy row");
+            };
+            assert_eq!(panic_only.fs_deny.len(), 1);
+            assert!(panic_only.fs_allow.is_empty() && !panic_only.allow_stdio);
+            panic_only.free(alloc);
+
+            // Legacy FS keeps FS allow + denies, strips Net allow.
             let Ok(att_fs) = EffectCapBridge::attenuate_policy(EffectSet::FS, &parent, alloc) else {
                 panic!("attenuate fs failed");
             };
@@ -848,7 +1138,7 @@ mod tests {
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::NET, &att_fs), Err(EffectSet::NET));
             att_fs.free(alloc);
 
-            // `! {Net}` keeps Net allow + denies, strips FS allow.
+            // Legacy Net keeps Net allow + denies, strips FS allow.
             let Ok(att_net) = EffectCapBridge::attenuate_policy(EffectSet::NET, &parent, alloc) else {
                 panic!("attenuate net failed");
             };
@@ -859,7 +1149,7 @@ mod tests {
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::FS, &att_net), Err(EffectSet::FS));
             att_net.free(alloc);
 
-            // `! {Alloc, Diverge, Block, Suspend, State}` grants zero FS/Net fds.
+            // Legacy compute-only rows grant zero FS/Net fds.
             let compute = EffectSet::ALLOC
                 .union(EffectSet::DIVERGE)
                 .union(EffectSet::BLOCK)
